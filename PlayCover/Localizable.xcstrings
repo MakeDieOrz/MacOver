@@ -44816,6 +44816,57 @@
           }
         }
       }
+    },
+    "alert.ipa.install.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Install %@?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "是否安装 %@？"
+          }
+        }
+      }
+    },
+    "alert.ipa.install.message": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MacOver was asked to install an IPA package from:\n%@\n\nOnly install packages from sources you trust."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MacOver 收到安装以下路径 IPA 安装包的请求：\n%@\n\n仅安装来自可信来源的安装包。"
+          }
+        }
+      }
+    },
+    "notification.playmap.importHint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select an app and import %@ from Keymapping Settings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先在应用中选择目标游戏，并在按键映射设置中导入 %@。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

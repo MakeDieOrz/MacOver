@@ -480,5 +480,33 @@ final class PlayedAppleDBBackupTests {
             )
         )
     }
+
+    @Test
+    func perAppPlayChainKeyFileDerivationAndNoFollowValidation() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory
+            .appendingPathComponent("PlayChainKeyTest-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let dbPath = tempDir.appendingPathComponent("com.example.app.db").path
+        let expectedKeyPath = tempDir.appendingPathComponent("com.example.app.key").path
+        #expect(PlayedAppleDBBackup.perAppKeyFilePath(forDBPath: dbPath) == expectedKeyPath)
+
+        // Exact 32-byte regular file succeeds
+        let keyData = Data((0..<32).map { UInt8($0 &+ 1) })
+        try keyData.write(to: URL(fileURLWithPath: expectedKeyPath))
+        #expect(PlayedAppleDBBackup.readExactKeyFileNoFollow(atPath: expectedKeyPath) == keyData)
+
+        // Symlinked key file must be rejected by O_NOFOLLOW
+        let symKeyPath = tempDir.appendingPathComponent("com.example.sym.key").path
+        try fm.createSymbolicLink(atPath: symKeyPath, withDestinationPath: expectedKeyPath)
+        #expect(PlayedAppleDBBackup.readExactKeyFileNoFollow(atPath: symKeyPath) == nil)
+
+        // Wrong-length file must be rejected
+        let badLenPath = tempDir.appendingPathComponent("com.example.short.key").path
+        try Data([1, 2, 3]).write(to: URL(fileURLWithPath: badLenPath))
+        #expect(PlayedAppleDBBackup.readExactKeyFileNoFollow(atPath: badLenPath) == nil)
+    }
 }
 }

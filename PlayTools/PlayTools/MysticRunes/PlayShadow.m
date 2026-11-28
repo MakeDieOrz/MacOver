@@ -36,6 +36,12 @@ __attribute__((visibility("hidden"))) void ps_swizzle_instance_method(Class cls,
                             origTypes);
         pt_register_hidden_swizzle_selector(newSelector);
         pt_register_swizzled_imp((const void *)hookIMP, (const void *)origIMP);
+        pt_register_swizzled_method_backup(
+            class_getInstanceMethod(cls, origSelector),
+            class_getInstanceMethod(cls, newSelector),
+            hookIMP,
+            origIMP
+        );
     } else {
         IMP prevIMP = class_replaceMethod(cls,
                                           origSelector,
@@ -48,6 +54,12 @@ __attribute__((visibility("hidden"))) void ps_swizzle_instance_method(Class cls,
                             origTypes);
         pt_register_hidden_swizzle_selector(newSelector);
         pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
+        pt_register_swizzled_method_backup(
+            class_getInstanceMethod(cls, origSelector),
+            class_getInstanceMethod(cls, newSelector),
+            hookIMP,
+            actualOrig
+        );
     }
 }
 
@@ -95,6 +107,12 @@ __attribute__((visibility("hidden"))) void ps_swizzle_class_method(Class cls, SE
                             origTypes);
         pt_register_hidden_swizzle_selector(newSelector);
         pt_register_swizzled_imp((const void *)hookIMP, (const void *)origIMP);
+        pt_register_swizzled_method_backup(
+            class_getInstanceMethod(metaCls, origSelector),
+            class_getInstanceMethod(metaCls, newSelector),
+            hookIMP,
+            origIMP
+        );
     } else {
         IMP prevIMP = class_replaceMethod(metaCls,
                                           origSelector,
@@ -107,6 +125,12 @@ __attribute__((visibility("hidden"))) void ps_swizzle_class_method(Class cls, SE
                             origTypes);
         pt_register_hidden_swizzle_selector(newSelector);
         pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
+        pt_register_swizzled_method_backup(
+            class_getInstanceMethod(metaCls, origSelector),
+            class_getInstanceMethod(metaCls, newSelector),
+            hookIMP,
+            actualOrig
+        );
     }
 }
 
@@ -271,27 +295,18 @@ __attribute__((visibility("hidden"))) BOOL ps_class_defines_instance_method(Clas
     ps_install_network_blocker_hooks();
     pt_install_frame_rate_hooks_if_loaded();
     ps_install_custom_input_view_host();
+    ps_install_game_controller_hooks_if_loaded();
     if (pt_is_bypass_enabled() &&
         ![[NSProcessInfo processInfo].environment[@"DISABLE_PLAYSHADOW_BYPASS"] isEqualToString:@"1"]) {
         [self loadJailbreakBypass];
         [self loadEnvironmentBypass];
+    } else if (![PTSafeMode isActive] && [[PlaySettings shared] disableBuiltinMouse]) {
+        ps_install_notification_center_hooks();
     }
 
     // Swizzle ATTrackingManager
     ps_replace_class_method(objc_getClass("ATTrackingManager"), @selector(requestTrackingAuthorizationWithCompletionHandler:), @selector(pm_return_2_with_completion_handler:));
     ps_replace_class_method(objc_getClass("ATTrackingManager"), @selector(trackingAuthorizationStatus), @selector(pm_return_2));
-    
-    // Block UIAlertController presentation to bypass Endfield jailbreak message
-    NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
-    if ([bundleID isEqualToString:@"com.gryphline.endfield.ios"] || 
-    [bundleID isEqualToString:@"com.hypergryph.endfield"]) {
-        [self debugLogger:@"loading UIAlertController bypass"];
-        ps_swizzle_instance_method(objc_getClass("UIViewController"), @selector(presentViewController:animated:completion:), @selector(pm_endfield_presentViewController:animated:completion:));
-    }
-    
-    if ([bundleID isEqualToString:@"com.kurogame.wutheringwaves.global"] || [bundleID isEqualToString:@"com.kurogame.mingchao"]) {
-        ps_replace_instance_method(objc_getClass("KRDeclaredAgeRangeService"), @selector(isAgeRangeRequestAvailable), @selector(pm_return_false));
-    }
 }
 
 + (void) loadJailbreakBypass {

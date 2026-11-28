@@ -6,8 +6,6 @@ public enum PlayCoverError: Error, Equatable, Sendable {
     case waitDownload
     case appEncrypted
     case appCorrupted
-    case appProhibited
-    case appMaliciousProhibited
     case failedToStripBinary
     case invalidUserDylib
     case shellExecutionFailed(binary: String, status: Int32, output: String)
@@ -31,10 +29,6 @@ extension PlayCoverError: LocalizedError {
             return NSLocalizedString("error.appEncrypted", comment: "")
         case .appCorrupted:
             return NSLocalizedString("error.appCorrupted", comment: "")
-        case .appProhibited:
-            return NSLocalizedString("error.appProhibited", comment: "")
-        case .appMaliciousProhibited:
-            return NSLocalizedString("error.appMaliciousProhibited", comment: "")
         case .failedToStripBinary:
             return NSLocalizedString("error.failedToStripBinary", comment: "")
         case .invalidUserDylib:

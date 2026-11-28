@@ -155,6 +155,7 @@ __attribute__((visibility("hidden"))) void pt_ensure_playloader_early_init(void)
         pthread_once(&s_pt_device_info_once, pt_init_device_info);
         if (bypass && ![PTSafeMode isActive]) {
             pt_init_linkedit_cs_blob_cloaking();
+            pt_sanitize_main_image_header_early();
             pt_refresh_hidden_image_bounds();
         }
         if (rootWorkDir) {

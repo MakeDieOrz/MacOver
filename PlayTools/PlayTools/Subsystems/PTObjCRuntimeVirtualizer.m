@@ -6,6 +6,11 @@
 #import "PTDyldInternal.h"
 #import "PTSystemSpooferInternal.h"
 #import "PTFSInternal.h"
+#include <libkern/OSCacheControl.h>
+
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+#define PT_RUNTIME_CS_OPS_STATUS 0U
+#define PT_RUNTIME_CS_RUNTIME 0x00010000U
 
 
 extern const void *pt_orig_objc_getClass(const char *name) __asm__("_objc_getClass");
@@ -2011,6 +2016,97 @@ static inline BOOL pt_is_playtools_injected_method(Method m, SEL sel) {
     return pt_is_address_in_playtools(imp) || pt_is_swizzled_orig_imp(imp);
 }
 
+#define PT_SWIZZLED_METHOD_BACKUP_CAP 1024U
+typedef struct {
+    Method orig_method;
+    Method backup_method;
+    IMP hook_imp;
+    IMP orig_imp;
+} pt_swizzled_method_backup_entry_t;
+
+static os_unfair_lock s_swizzled_method_backups_lock = OS_UNFAIR_LOCK_INIT;
+static pt_swizzled_method_backup_entry_t s_swizzled_method_backups[PT_SWIZZLED_METHOD_BACKUP_CAP];
+static size_t s_swizzled_method_backups_count = 0;
+
+__attribute__((visibility("hidden"))) void pt_register_swizzled_method_backup(Method orig_method,
+                                                                              Method backup_method,
+                                                                              IMP hook_imp,
+                                                                              IMP orig_imp) {
+    if (orig_method == NULL || backup_method == NULL || hook_imp == NULL || orig_imp == NULL) {
+        return;
+    }
+    os_unfair_lock_lock(&s_swizzled_method_backups_lock);
+    for (size_t i = 0; i < s_swizzled_method_backups_count; i++) {
+        if (s_swizzled_method_backups[i].orig_method == orig_method) {
+            s_swizzled_method_backups[i].backup_method = backup_method;
+            s_swizzled_method_backups[i].hook_imp = hook_imp;
+            s_swizzled_method_backups[i].orig_imp = orig_imp;
+            os_unfair_lock_unlock(&s_swizzled_method_backups_lock);
+            return;
+        }
+    }
+    if (s_swizzled_method_backups_count < PT_SWIZZLED_METHOD_BACKUP_CAP) {
+        s_swizzled_method_backups[s_swizzled_method_backups_count++] = (pt_swizzled_method_backup_entry_t){
+            .orig_method = orig_method,
+            .backup_method = backup_method,
+            .hook_imp = hook_imp,
+            .orig_imp = orig_imp,
+        };
+    }
+    os_unfair_lock_unlock(&s_swizzled_method_backups_lock);
+}
+
+static BOOL pt_lookup_swizzled_method_backup(Method m,
+                                             Method *out_backup,
+                                             IMP *out_hook,
+                                             IMP *out_orig) {
+    if (m == NULL) {
+        return NO;
+    }
+    BOOL found = NO;
+    os_unfair_lock_lock(&s_swizzled_method_backups_lock);
+    for (size_t i = 0; i < s_swizzled_method_backups_count; i++) {
+        if (s_swizzled_method_backups[i].orig_method == m) {
+            if (out_backup != NULL) *out_backup = s_swizzled_method_backups[i].backup_method;
+            if (out_hook != NULL) *out_hook = s_swizzled_method_backups[i].hook_imp;
+            if (out_orig != NULL) *out_orig = s_swizzled_method_backups[i].orig_imp;
+            found = YES;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&s_swizzled_method_backups_lock);
+    return found;
+}
+
+static IMP pt_resolve_guest_visible_swizzled_imp(Method m, IMP imp) {
+    if (imp == NULL) {
+        return NULL;
+    }
+    if (m != NULL) {
+        Method backup_m = NULL;
+        IMP hook_imp = NULL;
+        IMP orig_imp = NULL;
+        if (pt_lookup_swizzled_method_backup(m, &backup_m, &hook_imp, &orig_imp) &&
+            hook_imp != NULL &&
+            pt_strip_code_ptr((const void *)imp) == pt_strip_code_ptr((const void *)hook_imp)) {
+            if (backup_m != NULL) {
+                IMP cur_backup = method_getImplementation(backup_m);
+                if (cur_backup != NULL) {
+                    return cur_backup;
+                }
+            }
+            if (orig_imp != NULL) {
+                return orig_imp;
+            }
+        }
+    }
+    const void *orig = pt_lookup_swizzled_raw_orig_imp((const void *)imp);
+    if (orig != NULL) {
+        return (IMP)orig;
+    }
+    return imp;
+}
+
 static Method pt_class_getInstanceMethod(Class cls, SEL name) {
     if (!pt_is_valid_user_pointer((__bridge const void *)cls) ||
         !pt_is_valid_user_pointer((const void *)name)) {
@@ -2078,10 +2174,7 @@ static IMP pt_method_getImplementation(Method m) {
         if (sel != NULL && pt_is_playtools_injected_method(m, sel)) {
             return NULL;
         }
-        const void *orig = pt_lookup_swizzled_raw_orig_imp((const void *)imp);
-        if (orig != NULL) {
-            return (IMP)orig;
-        }
+        return pt_resolve_guest_visible_swizzled_imp(m, imp);
     }
     return imp;
 }
@@ -2113,10 +2206,7 @@ static IMP pt_class_getMethodImplementation(Class cls, SEL name) {
             if (m != NULL && pt_is_playtools_injected_method(m, name)) {
                 return class_getMethodImplementation(cls, sel_registerName("__pt_ps_nonexistent_sel_lookup__"));
             }
-            const void *orig = pt_lookup_swizzled_raw_orig_imp((const void *)imp);
-            if (orig != NULL) {
-                return (IMP)orig;
-            }
+            return pt_resolve_guest_visible_swizzled_imp(m, imp);
         }
     }
     return imp;
@@ -2151,10 +2241,7 @@ static IMP pt_object_getMethodImplementation(__unsafe_unretained id obj, SEL nam
             if (m != NULL && pt_is_playtools_injected_method(m, name)) {
                 return class_getMethodImplementation(cls, sel_registerName("__pt_ps_nonexistent_sel_lookup__"));
             }
-            const void *orig = pt_lookup_swizzled_raw_orig_imp((const void *)imp);
-            if (orig != NULL) {
-                return (IMP)orig;
-            }
+            return pt_resolve_guest_visible_swizzled_imp(m, imp);
         }
     }
     return imp;
@@ -2262,6 +2349,17 @@ static IMP pt_method_setImplementation(Method m, IMP imp) {
             return NULL;
         }
         IMP cur = method_getImplementation(m);
+        Method backup_m = NULL;
+        IMP hook_imp = NULL;
+        IMP backup_orig = NULL;
+        if (cur != NULL &&
+            pt_lookup_swizzled_method_backup(m, &backup_m, &hook_imp, &backup_orig) &&
+            backup_m != NULL &&
+            hook_imp != NULL &&
+            pt_strip_code_ptr((const void *)cur) == pt_strip_code_ptr((const void *)hook_imp)) {
+            IMP prev_backup = method_setImplementation(backup_m, imp);
+            return prev_backup ?: backup_orig;
+        }
         const void *cloaked_orig = (cur != NULL) ? pt_lookup_swizzled_raw_orig_imp((const void *)cur) : NULL;
         if (cloaked_orig != NULL) {
             pt_record_protected_method(m, cur, (IMP)cloaked_orig);
@@ -2298,6 +2396,17 @@ static IMP pt_class_replaceMethod(Class cls, SEL name, IMP imp, const char *type
         Method superM = (superCls != Nil) ? class_getInstanceMethod(superCls, name) : NULL;
         if (m != NULL && m != superM) {
             IMP cur = method_getImplementation(m);
+            Method backup_m = NULL;
+            IMP hook_imp = NULL;
+            IMP backup_orig = NULL;
+            if (cur != NULL &&
+                pt_lookup_swizzled_method_backup(m, &backup_m, &hook_imp, &backup_orig) &&
+                backup_m != NULL &&
+                hook_imp != NULL &&
+                pt_strip_code_ptr((const void *)cur) == pt_strip_code_ptr((const void *)hook_imp)) {
+                IMP prev_backup = method_setImplementation(backup_m, imp);
+                return prev_backup ?: backup_orig;
+            }
             const void *cloaked_orig = (cur != NULL) ? pt_lookup_swizzled_raw_orig_imp((const void *)cur) : NULL;
             if (cloaked_orig != NULL) {
                 pt_record_protected_method(m, cur, (IMP)cloaked_orig);
@@ -2323,6 +2432,8 @@ static void pt_method_exchangeImplementations(Method m1, Method m2) {
     if (m1 == NULL || m2 == NULL) {
         return;
     }
+    Method eff1 = m1;
+    Method eff2 = m2;
     IMP imp1 = NULL;
     IMP imp2 = NULL;
     const void *orig1 = NULL;
@@ -2338,28 +2449,45 @@ static void pt_method_exchangeImplementations(Method m1, Method m2) {
         }
         imp1 = method_getImplementation(m1);
         imp2 = method_getImplementation(m2);
+        Method backup1 = NULL, backup2 = NULL;
+        IMP hook1 = NULL, hook2 = NULL;
+        IMP backupOrig1 = NULL, backupOrig2 = NULL;
+        if (imp1 != NULL &&
+            pt_lookup_swizzled_method_backup(m1, &backup1, &hook1, &backupOrig1) &&
+            backup1 != NULL && hook1 != NULL &&
+            pt_strip_code_ptr((const void *)imp1) == pt_strip_code_ptr((const void *)hook1)) {
+            eff1 = backup1;
+            imp1 = NULL;
+        }
+        if (imp2 != NULL &&
+            pt_lookup_swizzled_method_backup(m2, &backup2, &hook2, &backupOrig2) &&
+            backup2 != NULL && hook2 != NULL &&
+            pt_strip_code_ptr((const void *)imp2) == pt_strip_code_ptr((const void *)hook2)) {
+            eff2 = backup2;
+            imp2 = NULL;
+        }
         orig1 = (imp1 != NULL) ? pt_lookup_swizzled_raw_orig_imp((const void *)imp1) : NULL;
         orig2 = (imp2 != NULL) ? pt_lookup_swizzled_raw_orig_imp((const void *)imp2) : NULL;
         if (orig1 != NULL) {
-            pt_record_protected_method(m1, imp1, (IMP)orig1);
+            pt_record_protected_method(eff1, imp1, (IMP)orig1);
             if (imp2 != NULL && pt_strip_code_ptr((const void *)imp2) == pt_strip_code_ptr(orig1)) {
                 return;
             }
         }
         if (orig2 != NULL) {
-            pt_record_protected_method(m2, imp2, (IMP)orig2);
+            pt_record_protected_method(eff2, imp2, (IMP)orig2);
             if (imp1 != NULL && pt_strip_code_ptr((const void *)imp1) == pt_strip_code_ptr(orig2)) {
                 return;
             }
         }
     }
-    method_exchangeImplementations(m1, m2);
+    method_exchangeImplementations(eff1, eff2);
     if (appCaller) {
         if (orig1 != NULL && imp1 != NULL) {
-            pt_record_protected_method(m2, imp1, (IMP)orig1);
+            pt_record_protected_method(eff2, imp1, (IMP)orig1);
         }
         if (orig2 != NULL && imp2 != NULL) {
-            pt_record_protected_method(m1, imp2, (IMP)orig2);
+            pt_record_protected_method(eff1, imp2, (IMP)orig2);
         }
     }
 }
@@ -3487,7 +3615,23 @@ BOOL pt_is_sanitized_mach_header_cow_range(uintptr_t cur_addr, uintptr_t cur_siz
     return hit;
 }
 
+static void pt_try_sanitize_mach_header_page0_impl(const struct mach_header *mh, BOOL allow_early_exec_page);
+
 static void pt_try_sanitize_mach_header_page0_in_place(const struct mach_header *mh) {
+    pt_try_sanitize_mach_header_page0_impl(mh, NO);
+}
+
+__attribute__((visibility("hidden"))) void pt_sanitize_main_image_header_early(void) {
+    if (!pt_is_bypass_enabled()) {
+        return;
+    }
+    const struct mach_header *main_mh = _dyld_get_image_header(0);
+    if (main_mh != NULL) {
+        pt_try_sanitize_mach_header_page0_impl(main_mh, YES);
+    }
+}
+
+static void pt_try_sanitize_mach_header_page0_impl(const struct mach_header *mh, BOOL allow_early_exec_page) {
     if (mh == NULL || !pt_is_bypass_enabled() || !pt_is_valid_user_pointer((const void *)mh)) {
         return;
     }
@@ -3506,19 +3650,21 @@ static void pt_try_sanitize_mach_header_page0_in_place(const struct mach_header 
             return;
         }
     }
-    if (s_inplace_mh_checked_count >= s_inplace_mh_checked_cap) {
-        size_t new_cap = (s_inplace_mh_checked_cap == 0U) ? 64U : (s_inplace_mh_checked_cap * 2U);
-        if (new_cap <= 16384U) {
-            const struct mach_header **grown =
-                (const struct mach_header **)realloc(s_inplace_mh_checked, new_cap * sizeof(const struct mach_header *));
-            if (grown != NULL) {
-                s_inplace_mh_checked = grown;
-                s_inplace_mh_checked_cap = new_cap;
+    if (!allow_early_exec_page) {
+        if (s_inplace_mh_checked_count >= s_inplace_mh_checked_cap) {
+            size_t new_cap = (s_inplace_mh_checked_cap == 0U) ? 64U : (s_inplace_mh_checked_cap * 2U);
+            if (new_cap <= 16384U) {
+                const struct mach_header **grown =
+                    (const struct mach_header **)realloc(s_inplace_mh_checked, new_cap * sizeof(const struct mach_header *));
+                if (grown != NULL) {
+                    s_inplace_mh_checked = grown;
+                    s_inplace_mh_checked_cap = new_cap;
+                }
             }
         }
-    }
-    if (s_inplace_mh_checked_count < s_inplace_mh_checked_cap) {
-        s_inplace_mh_checked[s_inplace_mh_checked_count++] = mh;
+        if (s_inplace_mh_checked_count < s_inplace_mh_checked_cap) {
+            s_inplace_mh_checked[s_inplace_mh_checked_count++] = mh;
+        }
     }
     os_unfair_lock_unlock(&s_inplace_mh_lock);
 
@@ -3538,8 +3684,8 @@ static void pt_try_sanitize_mach_header_page0_in_place(const struct mach_header 
     if (page_end == 0U || page_end > (256U * 1024U)) {
         return;
     }
-    // W^X safety guard: NEVER change page protections on any page that shares executable
-    // instructions (__TEXT,__text / __stubs / __auth_stubs) to avoid SIGBUS on concurrent fetch.
+    // W^X safety guard: only sanitize a header page containing instructions when running
+    // single-threaded in early init before guest code begins executing, and only without CS_RUNTIME.
     BOOL has_exec_in_header_pages = NO;
     const uint8_t *lc_ptr = (const uint8_t *)mh64 + sizeof(struct mach_header_64);
     size_t lc_off = 0;
@@ -3569,9 +3715,20 @@ static void pt_try_sanitize_mach_header_page0_in_place(const struct mach_header 
             }
         }
         if (has_exec_in_header_pages) {
-            return;
+            break;
         }
         lc_off += lc->cmdsize;
+    }
+
+    if (has_exec_in_header_pages) {
+        if (!allow_early_exec_page) {
+            return;
+        }
+        uint32_t cs_flags = 0;
+        if (csops(getpid(), PT_RUNTIME_CS_OPS_STATUS, &cs_flags, sizeof(cs_flags)) != 0 ||
+            (cs_flags & PT_RUNTIME_CS_RUNTIME) != 0U) {
+            return;
+        }
     }
 
     uint8_t *scratch = (uint8_t *)calloc(1, total);
@@ -3588,11 +3745,46 @@ static void pt_try_sanitize_mach_header_page0_in_place(const struct mach_header 
         if (kr == KERN_SUCCESS) {
             pt_record_sanitized_mach_header_cow_range((uintptr_t)mh64, page_end);
             memcpy((void *)mh64, scratch, total);
-            (void)vm_protect(mach_task_self(),
-                             (vm_address_t)(uintptr_t)mh64,
-                             (vm_size_t)page_end,
-                             FALSE,
-                             VM_PROT_READ | VM_PROT_EXECUTE);
+            if (has_exec_in_header_pages) {
+                sys_icache_invalidate((void *)mh64, page_end);
+            }
+            kern_return_t restore_kr = vm_protect(mach_task_self(),
+                                                  (vm_address_t)(uintptr_t)mh64,
+                                                  (vm_size_t)page_end,
+                                                  FALSE,
+                                                  VM_PROT_READ | VM_PROT_EXECUTE);
+            if (restore_kr != KERN_SUCCESS) {
+                (void)vm_protect(mach_task_self(),
+                                 (vm_address_t)(uintptr_t)mh64,
+                                 (vm_size_t)page_end,
+                                 FALSE,
+                                 VM_PROT_READ);
+            }
+            os_unfair_lock_lock(&s_inplace_mh_lock);
+            BOOL already_cached = NO;
+            for (size_t i = 0; i < s_inplace_mh_checked_count; i++) {
+                if (s_inplace_mh_checked[i] == mh) {
+                    already_cached = YES;
+                    break;
+                }
+            }
+            if (!already_cached) {
+                if (s_inplace_mh_checked_count >= s_inplace_mh_checked_cap) {
+                    size_t new_cap = (s_inplace_mh_checked_cap == 0U) ? 64U : (s_inplace_mh_checked_cap * 2U);
+                    if (new_cap <= 16384U) {
+                        const struct mach_header **grown =
+                            (const struct mach_header **)realloc(s_inplace_mh_checked, new_cap * sizeof(const struct mach_header *));
+                        if (grown != NULL) {
+                            s_inplace_mh_checked = grown;
+                            s_inplace_mh_checked_cap = new_cap;
+                        }
+                    }
+                }
+                if (s_inplace_mh_checked_count < s_inplace_mh_checked_cap) {
+                    s_inplace_mh_checked[s_inplace_mh_checked_count++] = mh;
+                }
+            }
+            os_unfair_lock_unlock(&s_inplace_mh_lock);
         }
     }
     free(scratch);
@@ -4142,10 +4334,11 @@ static IMP ps_hook_nsobject_methodForSelector(__unsafe_unretained id self, SEL _
     if (imp != NULL &&
         pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(caller)) {
-        const void *orig = pt_lookup_swizzled_raw_orig_imp((const void *)imp);
-        if (orig != NULL) {
-            return (IMP)orig;
-        }
+        Class cls = object_getClass(self);
+        Method m = (cls != Nil && pt_is_valid_user_pointer((const void *)aSelector))
+            ? class_getInstanceMethod(cls, aSelector)
+            : NULL;
+        return pt_resolve_guest_visible_swizzled_imp(m, imp);
     }
     return imp;
 }
@@ -4161,10 +4354,11 @@ static IMP ps_hook_nsobject_instanceMethodForSelector(__unsafe_unretained id sel
     if (imp != NULL &&
         pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(caller)) {
-        const void *orig = pt_lookup_swizzled_raw_orig_imp((const void *)imp);
-        if (orig != NULL) {
-            return (IMP)orig;
-        }
+        Class cls = (__bridge Class)(__bridge const void *)self;
+        Method m = (cls != Nil && pt_is_valid_user_pointer((const void *)aSelector))
+            ? class_getInstanceMethod(cls, aSelector)
+            : NULL;
+        return pt_resolve_guest_visible_swizzled_imp(m, imp);
     }
     return imp;
 }

@@ -30,6 +30,7 @@ extern __attribute__((visibility("hidden"))) double pt_get_device_native_scale(v
 extern __attribute__((visibility("hidden"))) uint32_t pt_get_device_max_fps(void);
 extern __attribute__((visibility("hidden"))) const char *pt_get_device_model_cstr(void);
 extern __attribute__((visibility("hidden"))) void pt_register_swizzled_imp(const void *hook_imp, const void *orig_imp);
+extern __attribute__((visibility("hidden"))) void pt_register_swizzled_method_backup(Method orig_method, Method backup_method, IMP hook_imp, IMP orig_imp);
 extern __attribute__((visibility("hidden"))) void pt_register_hidden_swizzle_selector(SEL sel);
 extern __attribute__((visibility("hidden"))) BOOL pt_is_address_in_playtools(const void *addr);
 
@@ -69,6 +70,12 @@ void pt_swizzle_instance_method(Class cls, SEL origSelector, SEL newSelector)
                             origTypes);
         pt_register_hidden_swizzle_selector(newSelector);
         pt_register_swizzled_imp((const void *)hookIMP, (const void *)origIMP);
+        pt_register_swizzled_method_backup(
+            class_getInstanceMethod(cls, origSelector),
+            class_getInstanceMethod(cls, newSelector),
+            hookIMP,
+            origIMP
+        );
     } else {
         IMP prevIMP = class_replaceMethod(cls,
                                           origSelector,
@@ -81,6 +88,12 @@ void pt_swizzle_instance_method(Class cls, SEL origSelector, SEL newSelector)
                             origTypes);
         pt_register_hidden_swizzle_selector(newSelector);
         pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
+        pt_register_swizzled_method_backup(
+            class_getInstanceMethod(cls, origSelector),
+            class_getInstanceMethod(cls, newSelector),
+            hookIMP,
+            actualOrig
+        );
     }
 }
 

@@ -323,7 +323,7 @@ static CFTypeRef pt_spoof_ioreg_value_for_key(CFStringRef key, CFTypeRef orig_va
     if (CFStringCompare(key, CFSTR("metal-plugin-name"), 0) == kCFCompareEqualTo ||
         CFStringCompare(key, CFSTR("MetalPluginName"), 0) == kCFCompareEqualTo) {
         char plugin[64];
-        const char *ggen = (profile->gpu_gen != NULL) ? profile->gpu_gen : "G13G";
+        const char *ggen = pt_get_effective_gpu_gen_cstr();
         snprintf(plugin, sizeof(plugin), "AGXMetal%s", ggen);
         return pt_create_ioreg_cstr_like(plugin, orig_val, allocator);
     }
@@ -339,7 +339,7 @@ static CFTypeRef pt_spoof_ioreg_value_for_key(CFStringRef key, CFTypeRef orig_va
             }
         }
         char plugin[96];
-        const char *ggen = (profile->gpu_gen != NULL) ? profile->gpu_gen : "G13G";
+        const char *ggen = pt_get_effective_gpu_gen_cstr();
         if (strstr(orig_buf, "Device") != NULL) {
             snprintf(plugin, sizeof(plugin), "AGXMetal%sDevice", ggen);
         } else {
@@ -726,7 +726,7 @@ __attribute__((visibility("hidden"))) void pt_sanitize_io_hardware_name(char *bu
         buf,
         cap,
         (profile != NULL) ? profile->soc_code : NULL,
-        (profile != NULL) ? profile->gpu_gen : NULL,
+        pt_get_effective_gpu_gen_cstr(),
         (profile != NULL) ? profile->oem_id : NULL,
         (profile != NULL) ? profile->gpu_arch : NULL,
         pt_is_compat13_7_active() ? true : false

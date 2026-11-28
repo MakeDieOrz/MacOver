@@ -298,37 +298,24 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
     private static let keyFileByteCount = 32
 
     private static func readExactKeyFileNoFollow(atPath path: String) -> Data? {
-        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        defer { Darwin.close(fd) }
-        var st = Darwin.stat()
-        guard Darwin.fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_size == off_t(keyFileByteCount) else {
-            return nil
-        }
-        _ = Darwin.fchmod(fd, mode_t(0o600))
-        var buf = [UInt8](repeating: 0, count: keyFileByteCount)
-        var offset = 0
-        while offset < keyFileByteCount {
-            let n = buf.withUnsafeMutableBytes { raw -> Int in
-                guard let base = raw.baseAddress else { return -1 }
-                return Darwin.read(fd, base.advanced(by: offset), keyFileByteCount - offset)
-            }
-            if n < 0 {
-                if errno == EINTR { continue }
-                return nil
-            }
-            if n == 0 {
-                return nil
-            }
-            offset += n
-        }
-        return Data(buf)
+        PlayedAppleDBBackup.readExactKeyFileNoFollow(atPath: path, byteCount: keyFileByteCount)
     }
 
     private func loadOrCreatePerUserKeyFileLocked(forDBPath dbPath: String) -> Data? {
         let playChainDir = (dbPath as NSString).deletingLastPathComponent
+        let dbFileName = (dbPath as NSString).lastPathComponent
+        let perAppKeyName = PlayedAppleDBBackup.perAppKeyFileName(forDBFileName: dbFileName)
+        var resolvedBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let resolvedDir = Darwin.realpath(playChainDir, &resolvedBuf)
+            .map { String(cString: $0) } ?? playChainDir
+
+        // 1. Prefer the sandbox-accessible per-app `<BundleID>.key` pre-created by the MacOver host.
+        let perAppKeyPath = (resolvedDir as NSString).appendingPathComponent(perAppKeyName)
+        if let perAppSecret = Self.readExactKeyFileNoFollow(atPath: perAppKeyPath) {
+            return perAppSecret
+        }
+
+        // 2. Fallback to legacy shared `.playchain_key` when running unsandboxed or in unit tests.
         var dirSt = Darwin.stat()
         if Darwin.lstat(playChainDir, &dirSt) != 0 {
             try? FileManager.default.createDirectory(
@@ -346,10 +333,9 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         if dirSt.st_uid == Darwin.geteuid() {
             _ = Darwin.chmod(playChainDir, mode_t(0o700))
         }
-        var resolvedBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
-        let resolvedDir = Darwin.realpath(playChainDir, &resolvedBuf)
-            .map { String(cString: $0) } ?? playChainDir
-        let keyPath = (resolvedDir as NSString).appendingPathComponent(Self.keyFileName)
+        let resolvedAfter = Darwin.realpath(playChainDir, &resolvedBuf)
+            .map { String(cString: $0) } ?? resolvedDir
+        let keyPath = (resolvedAfter as NSString).appendingPathComponent(Self.keyFileName)
 
         if let existing = Self.readExactKeyFileNoFollow(atPath: keyPath) {
             return existing

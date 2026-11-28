@@ -666,6 +666,8 @@ nonisolated class Uninstaller {
             }
             if name.hasSuffix(".keyCover") {
                 name = String(name.dropLast(".keyCover".count))
+            } else if name.hasSuffix(".key") {
+                name = String(name.dropLast(".key".count))
             }
             if let bakMatch = name.firstMatch(of: /\.v\d+\.bak$/) {
                 name = String(name[..<bakMatch.range.lowerBound])

@@ -12,6 +12,49 @@ public enum PlayedAppleDBBackup {
         "\(dbPath).v\(fromVersion).bak"
     }
 
+    public static func perAppKeyFileName(forDBFileName fileName: String) -> String {
+        if fileName.hasSuffix(".db") {
+            return String(fileName.dropLast(".db".count)) + ".key"
+        }
+        return fileName + ".key"
+    }
+
+    public static func perAppKeyFilePath(forDBPath dbPath: String) -> String {
+        let dir = (dbPath as NSString).deletingLastPathComponent
+        let dbFileName = (dbPath as NSString).lastPathComponent
+        return (dir as NSString).appendingPathComponent(perAppKeyFileName(forDBFileName: dbFileName))
+    }
+
+    public static func readExactKeyFileNoFollow(atPath path: String, byteCount: Int = 32) -> Data? {
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size == off_t(byteCount) else {
+            return nil
+        }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+        var buf = [UInt8](repeating: 0, count: byteCount)
+        var offset = 0
+        while offset < byteCount {
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base.advanced(by: offset), byteCount - offset)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 {
+                return nil
+            }
+            offset += n
+        }
+        return Data(buf)
+    }
+
     public static func queryUserVersion(_ sqlite3DB: OpaquePointer) -> Int32 {
         var currentVersion: Int32 = 0
         var verStmt: OpaquePointer?

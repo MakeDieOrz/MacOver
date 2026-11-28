@@ -253,6 +253,26 @@ static const char *pt_group_format_virtual(const pt_group_container_entry_t *ent
     return (n >= 0 && (size_t)n < bufsize) ? buf : NULL;
 }
 
+static BOOL pt_is_valid_group_entry_name(const char *name, size_t len) {
+    if (name == NULL || len == 0U || len > 255U || name[0] == '.') {
+        return NO;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        BOOL ok = ((c >= '0' && c <= '9') ||
+                   (c >= 'A' && c <= 'Z') ||
+                   (c >= 'a' && c <= 'z') ||
+                   c == '.' || c == '-' || c == '_');
+        if (!ok) {
+            return NO;
+        }
+        if (c == '.' && i + 1U < len && name[i + 1U] == '.') {
+            return NO;
+        }
+    }
+    return YES;
+}
+
 static const char *pt_group_match_candidate_locked(const char *cand,
                                                    char *buf,
                                                    size_t bufsize,
@@ -274,14 +294,22 @@ static const char *pt_group_match_candidate_locked(const char *cand,
             if (gid[0] != '\0' && gid[0] != '/') {
                 const char *slash = strchr(gid, '/');
                 size_t gid_len = (slash != NULL) ? (size_t)(slash - gid) : strlen(gid);
-                char group_dir[PATH_MAX];
-                int n = snprintf(group_dir, sizeof(group_dir), "%s/%.*s",
-                                 s_real_group_containers_root, (int)gid_len, gid);
-                if (n > 0 && (size_t)n < sizeof(group_dir)) {
-                    const pt_group_container_entry_t *entry = pt_group_register_dir_locked(group_dir);
-                    if (entry != NULL) {
-                        const char *suffix = (slash != NULL) ? slash : "";
-                        return pt_group_format_virtual(entry, suffix, buf, bufsize, use_private_prefix);
+                if (pt_is_valid_group_entry_name(gid, gid_len)) {
+                    char group_dir[PATH_MAX];
+                    int n = snprintf(group_dir, sizeof(group_dir), "%s/%.*s",
+                                     s_real_group_containers_root, (int)gid_len, gid);
+                    if (n > 0 && (size_t)n < sizeof(group_dir)) {
+                        pt_enter_internal_scope();
+                        struct stat gst;
+                        BOOL valid_dir = (lstat(group_dir, &gst) == 0 && S_ISDIR(gst.st_mode));
+                        pt_leave_internal_scope();
+                        if (valid_dir) {
+                            const pt_group_container_entry_t *entry = pt_group_register_dir_locked(group_dir);
+                            if (entry != NULL) {
+                                const char *suffix = (slash != NULL) ? slash : "";
+                                return pt_group_format_virtual(entry, suffix, buf, bufsize, use_private_prefix);
+                            }
+                        }
                     }
                 }
             }
@@ -316,36 +344,107 @@ static const char *pt_group_try_virtualize_known_or_root(const char *p,
     return res;
 }
 
+static void pt_seed_declared_app_groups_from_entitlements_locked(void) {
+    const char *user_root = pt_get_host_user_root_cstr();
+    char bid[256];
+    bid[0] = '\0';
+    NSString *mainBid = [[NSBundle mainBundle] bundleIdentifier];
+    if (mainBid.length > 0) {
+        strlcpy(bid, [mainBid UTF8String], sizeof(bid));
+    } else {
+        (void)pt_read_main_bundle_id_early(bid, sizeof(bid));
+    }
+    if (user_root == NULL || bid[0] == '\0') {
+        return;
+    }
+    char ent_path[PATH_MAX];
+    int en = snprintf(ent_path, sizeof(ent_path),
+                      "%s/Library/Containers/app.makedie.MacOver/Entitlements/%s.plist",
+                      user_root, bid);
+    if (en <= 0 || (size_t)en >= sizeof(ent_path)) {
+        return;
+    }
+    pt_enter_internal_scope();
+    int fd = open(ent_path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        pt_leave_internal_scope();
+        return;
+    }
+    size_t len = 0;
+    size_t map_size = 0;
+    uint8_t *bytes = pt_read_fd_plist_bytes(fd, &len, &map_size);
+    close(fd);
+    pt_leave_internal_scope();
+    if (bytes != NULL && len > 0) {
+        NSData *data = [NSData dataWithBytes:bytes length:len];
+        munmap(bytes, map_size);
+        id plist = [NSPropertyListSerialization propertyListWithData:data
+                                                             options:NSPropertyListImmutable
+                                                              format:nil
+                                                               error:nil];
+        if ([plist isKindOfClass:[NSDictionary class]]) {
+            id groupsObj = ((NSDictionary *)plist)[@"com.apple.security.application-groups"];
+            if ([groupsObj isKindOfClass:[NSArray class]]) {
+                for (id item in (NSArray *)groupsObj) {
+                    if (![item isKindOfClass:[NSString class]]) {
+                        continue;
+                    }
+                    const char *gid = [(NSString *)item UTF8String];
+                    if (gid == NULL) {
+                        continue;
+                    }
+                    size_t gid_len = strlen(gid);
+                    if (!pt_is_valid_group_entry_name(gid, gid_len)) {
+                        continue;
+                    }
+                    char group_dir[PATH_MAX];
+                    int gn = snprintf(group_dir, sizeof(group_dir), "%s/%s",
+                                      s_real_group_containers_root, gid);
+                    if (gn > 0 && (size_t)gn < sizeof(group_dir)) {
+                        pt_group_register_dir_locked(group_dir);
+                    }
+                }
+            }
+        }
+    } else if (bytes != NULL) {
+        munmap(bytes, map_size);
+    }
+}
+
 static void pt_scan_group_containers_root_locked(void) {
     if (s_group_root_scanned || s_real_group_containers_root_len == 0) {
         return;
     }
     s_group_root_scanned = YES;
+    pt_seed_declared_app_groups_from_entitlements_locked();
+    pt_enter_internal_scope();
     DIR *dirp = opendir(s_real_group_containers_root);
-    if (dirp == NULL) {
-        return;
-    }
-    struct dirent *ent = NULL;
-    while ((ent = readdir(dirp)) != NULL) {
-        if (ent->d_name[0] == '.') {
-            continue;
-        }
-        if (ent->d_type != DT_DIR && ent->d_type != DT_UNKNOWN && ent->d_type != DT_LNK) {
-            continue;
-        }
-        char child[PATH_MAX];
-        int n = snprintf(child, sizeof(child), "%s/%s", s_real_group_containers_root, ent->d_name);
-        if (n > 0 && (size_t)n < sizeof(child)) {
-            if (ent->d_type == DT_UNKNOWN) {
+    if (dirp != NULL) {
+        struct dirent *ent = NULL;
+        while ((ent = readdir(dirp)) != NULL) {
+            if (ent->d_name[0] == '.') {
+                continue;
+            }
+            if (ent->d_type != DT_DIR && ent->d_type != DT_UNKNOWN && ent->d_type != DT_LNK) {
+                continue;
+            }
+            size_t dlen = strlen(ent->d_name);
+            if (!pt_is_valid_group_entry_name(ent->d_name, dlen)) {
+                continue;
+            }
+            char child[PATH_MAX];
+            int n = snprintf(child, sizeof(child), "%s/%s", s_real_group_containers_root, ent->d_name);
+            if (n > 0 && (size_t)n < sizeof(child)) {
                 struct stat st;
-                if (stat(child, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                if (lstat(child, &st) != 0 || !S_ISDIR(st.st_mode)) {
                     continue;
                 }
+                pt_group_register_dir_locked(child);
             }
-            pt_group_register_dir_locked(child);
         }
+        closedir(dirp);
     }
-    closedir(dirp);
+    pt_leave_internal_scope();
 }
 
 static BOOL pt_lookup_virtual_group_container(const char *work,

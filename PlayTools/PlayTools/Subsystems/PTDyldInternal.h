@@ -33,6 +33,8 @@ __attribute__((visibility("hidden"))) const struct mach_header *pt_uncloak_shado
 __attribute__((visibility("hidden"))) BOOL pt_build_sanitized_mach_header_copy(const struct mach_header_64 *src_mh, uint8_t *dst_buf, size_t dst_cap, size_t *out_sanitized_len);
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_vm_region_range(uintptr_t addr, uintptr_t size);
 __attribute__((visibility("hidden"))) void pt_register_swizzled_imp(const void *hook_imp, const void *orig_imp);
+__attribute__((visibility("hidden"))) void pt_register_swizzled_method_backup(Method orig_method, Method backup_method, IMP hook_imp, IMP orig_imp);
+__attribute__((visibility("hidden"))) void pt_sanitize_main_image_header_early(void);
 __attribute__((visibility("hidden"))) void pt_register_hidden_swizzle_selector(SEL sel);
 __attribute__((visibility("hidden"))) BOOL pt_is_address_in_playtools(const void *addr);
 __attribute__((visibility("hidden"))) void pt_init_nonlazy_got_cloaking(void);

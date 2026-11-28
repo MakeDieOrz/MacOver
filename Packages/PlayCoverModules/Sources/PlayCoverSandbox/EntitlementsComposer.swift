@@ -512,6 +512,7 @@ public enum EntitlementsComposer {
                     "\(macOverBase)/Certificates/${BundleID}",
                     "\(macOverBase)/PlayChain",
                     "\(macOverBase)/Certificates/${BundleID}/runtime.certs",
+                    "\(macOverBase)/PlayChain/${BundleID}.key",
                     "\(macOverBase)/PlayChain/${BundleID}.db",
                     "\(macOverBase)/PlayChain/${BundleID}.db-wal",
                     "\(macOverBase)/PlayChain/${BundleID}.db-shm",
@@ -519,7 +520,7 @@ public enum EntitlementsComposer {
                 ],
                 bundleID: bundleID
             )
-            if renderedPaths.count == 8 {
+            if renderedPaths.count == 9 {
                 let metadataFilters = renderedPaths[0...2]
                     .flatMap { expandSandboxDenyAliases($0) }
                     .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
@@ -527,14 +528,15 @@ public enum EntitlementsComposer {
                     sandboxProfile.append("(allow file-read-metadata \(metadataFilters.joined(separator: " ")))")
                 }
 
-                let certFilters = expandSandboxDenyAliases(renderedPaths[3])
+                let roFilters = renderedPaths[3...4]
+                    .flatMap { expandSandboxDenyAliases($0) }
                     .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
-                if !certFilters.isEmpty {
-                    let certOps = "file-read* file-read-metadata file-ioctl"
-                    sandboxProfile.append("(allow \(certOps) \(certFilters.joined(separator: " ")))")
+                if !roFilters.isEmpty {
+                    let roOps = "file-read* file-read-metadata file-ioctl"
+                    sandboxProfile.append("(allow \(roOps) \(roFilters.joined(separator: " ")))")
                 }
 
-                let playChainFilters = renderedPaths[4...7]
+                let playChainFilters = renderedPaths[5...8]
                     .flatMap { expandSandboxDenyAliases($0) }
                     .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
                 if !playChainFilters.isEmpty {

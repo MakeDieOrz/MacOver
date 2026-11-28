@@ -122,9 +122,6 @@ characterEncodingName:(NSString *)characterEncodingName
 + (bool) pm_clsm_return_true;
 + (BOOL) pm_clsm_return_yes;
 + (BOOL) pm_clsm_return_no;
-- (void) pm_endfield_presentViewController:(UIViewController *)viewControllerToPresent
-                                  animated:(BOOL)flag
-                                completion:(void (^)(void))completion;
 + (UIImage *) pm_ps_uiimage_systemImageNamed:(NSString *)name;
 + (UIImage *) pm_ps_uiimage_systemImageNamed:(NSString *)name withConfiguration:(UIImageConfiguration *)configuration;
 + (UIImage *) pm_ps_uiimage_systemImageNamed:(NSString *)name compatibleWithTraitCollection:(UITraitCollection *)traitCollection;
@@ -218,6 +215,10 @@ characterEncodingName:(NSString *)characterEncodingName
 + (NSString *) pm_stringWithContentsOfURL:(NSURL *)url encoding:(NSStringEncoding)enc error:(NSError **)error;
 - (BOOL) pm_str_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile encoding:(NSStringEncoding)enc error:(NSError **)error;
 - (BOOL) pm_str_writeToURL:(NSURL *)url atomically:(BOOL)useAuxiliaryFile encoding:(NSStringEncoding)enc error:(NSError **)error;
+- (NSDictionary<NSString *, id> *) pm_ps_persistentDomainForName:(NSString *)domainName;
+- (NSDictionary<NSString *, id> *) pm_ps_volatileDomainForName:(NSString *)domainName;
+- (void) pm_ps_setPersistentDomain:(NSDictionary<NSString *, id> *)domain forName:(NSString *)domainName;
+- (void) pm_ps_removePersistentDomainForName:(NSString *)domainName;
 @end
 
 // Swizzle infrastructure (defined in PlayShadow.m)
@@ -277,6 +278,7 @@ __attribute__((visibility("hidden"))) NSURL *ps_virtualize_bundle_url_for_caller
 __attribute__((visibility("hidden"))) NSString *ps_app_settings_plist_path(void);
 __attribute__((visibility("hidden"))) BOOL ps_get_cached_ios_sysver(NSOperatingSystemVersion *outVer, NSString * __autoreleasing *outVerString);
 __attribute__((visibility("hidden"))) void ps_install_system_jailbreak_bypass_hooks(void);
+__attribute__((visibility("hidden"))) void ps_install_notification_center_hooks(void);
 __attribute__((visibility("hidden"))) void ps_load_environment_bypass_hooks(void);
 __attribute__((visibility("hidden"))) void ps_install_dynamic_system_bundle_hooks(void);
 __attribute__((visibility("hidden"))) void ps_install_uifont_hooks_if_loaded(void);

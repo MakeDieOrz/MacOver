@@ -9,6 +9,7 @@ import Foundation
 import IOKit.pwr_mgt
 import Observation
 import PlayCoverCore
+import Security
 import Synchronization
 
 @Observable
@@ -291,14 +292,6 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                 throw PlayCoverError.playToolsError(
                     "Refused to launch app with invalid or reserved bundle identifier: \(launchBundleID)"
                 )
-            }
-            if prohibitedToPlay {
-                await clearAllCache()
-                throw PlayCoverError.appProhibited
-            } else if maliciousProhibited {
-                await clearAllCache()
-                deleteApp()
-                throw PlayCoverError.appMaliciousProhibited
             }
 
             if let versionCheck = dependencies?.versionCheck,
@@ -1131,6 +1124,11 @@ nonisolated extension PlayApp {
         let appKeymapDir = keymappingRoot.appendingPathComponent(bundleID, isDirectory: true)
         try Self.ensureSecureDirectory(at: appKeymapDir)
 
+        let playChainRoot = containerRoot.appendingPathComponent("PlayChain", isDirectory: true)
+        try Self.ensureSecureDirectory(at: playChainRoot)
+        Self.ensurePerAppPlayChainKeyFile(bundleID: bundleID, in: playChainRoot)
+        Self.cleanupLegacyPlayChainBackups(bundleID: bundleID, in: playChainRoot)
+
         if FileManager.default.fileExists(atPath: entitlements.path),
            let entDict = try? [String: Any].read(entitlements) {
             let declaredGroups = EntitlementsComposer.declaredApplicationGroups(from: entDict)
@@ -1161,8 +1159,62 @@ nonisolated extension PlayApp {
         return false
     }
 
+    private static func ensurePerAppPlayChainKeyFile(bundleID: String, in playChainRoot: URL) {
+        let keyURL = playChainRoot.appendingPathComponent("\(bundleID).key")
+        var st = Darwin.stat()
+        if Darwin.lstat(keyURL.path, &st) == 0 {
+            if (st.st_mode & S_IFMT) == S_IFREG, st.st_size == 32 {
+                _ = Darwin.chmod(keyURL.path, mode_t(0o600))
+            }
+            return
+        }
+        var randomBytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, randomBytes.count, &randomBytes) == errSecSuccess else {
+            return
+        }
+        let tmpPath = playChainRoot
+            .appendingPathComponent("\(bundleID).key.tmp.\(Darwin.getpid()).\(UUID().uuidString)")
+            .path
+        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { return }
+        var written = 0
+        var writeOK = true
+        while written < randomBytes.count {
+            let n = randomBytes.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.write(fd, base.advanced(by: written), randomBytes.count - written)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                writeOK = false
+                break
+            }
+            written += n
+        }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+        Darwin.close(fd)
+        if writeOK {
+            _ = Darwin.link(tmpPath, keyURL.path)
+        }
+        _ = Darwin.unlink(tmpPath)
+    }
+
+    private static func cleanupLegacyPlayChainBackups(bundleID: String, in playChainRoot: URL) {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: playChainRoot,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) else {
+            return
+        }
+        for entry in entries where Self.isPlayChainVersionBackup(entry.lastPathComponent, baseName: bundleID) {
+            FileManager.default.delete(at: entry)
+        }
+    }
+
     func clearPlayChain() {
         FileManager.default.delete(at: playChainURL)
+        FileManager.default.delete(at: playChainURL.appendingPathExtension("key"))
         FileManager.default.delete(at: playChainURL.appendingPathExtension("keyCover"))
         FileManager.default.delete(at: playChainURL.appendingPathExtension("db"))
         FileManager.default.delete(at: URL(fileURLWithPath: playChainURL.path + ".db-wal"))
@@ -1221,35 +1273,4 @@ nonisolated extension PlayApp {
             PlayCoverDiagnostics.reportError(error)
         }
     }
-}
-
-// MARK: - Policies
-nonisolated extension PlayApp {
-    var prohibitedToPlay: Bool {
-        PlayApp.PROHIBITED_APPS.contains(info.bundleIdentifier)
-    }
-
-    var maliciousProhibited: Bool {
-        PlayApp.MALICIOUS_APPS.contains(info.bundleIdentifier)
-    }
-
-    static let PROHIBITED_APPS = [
-        "com.activision.callofduty.shooter",
-        "com.ea.ios.apexlegendsmobilefps",
-        "com.tencent.tmgp.cod",
-        "com.tencent.ig",
-        "com.pubg.newstate",
-        "com.pubg.imobile",
-        "com.tencent.tmgp.pubgmhd",
-        "com.dts.freefireth",
-        "com.dts.freefiremax",
-        "vn.vng.codmvn",
-        "com.ngame.allstar.eu",
-        "com.axlebolt.standoff2",
-        "com.tencent.lolm"
-    ]
-
-    static let MALICIOUS_APPS = [
-        "com.zhiliaoapp.musically"
-    ]
 }

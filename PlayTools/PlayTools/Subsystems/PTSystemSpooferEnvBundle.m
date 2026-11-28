@@ -1458,12 +1458,14 @@ static NSDictionary<NSString *, NSString *> *pt_get_declared_app_group_pref_map(
                              "%s/Library/Containers/app.makedie.MacOver/Entitlements/%s.plist",
                              user_root, bidBuf);
             if (n > 0 && (size_t)n < sizeof(ent_path)) {
+                pt_enter_internal_scope();
                 int fd = open(ent_path, O_RDONLY | O_NOFOLLOW);
                 if (fd >= 0) {
                     size_t len = 0;
                     size_t map_size = 0;
                     uint8_t *bytes = pt_read_fd_plist_bytes(fd, &len, &map_size);
                     close(fd);
+                    pt_leave_internal_scope();
                     if (bytes != NULL && len > 0) {
                         NSData *data = [NSData dataWithBytes:bytes length:len];
                         munmap(bytes, map_size);
@@ -1478,6 +1480,8 @@ static NSDictionary<NSString *, NSString *> *pt_get_declared_app_group_pref_map(
                     } else if (bytes != NULL) {
                         munmap(bytes, map_size);
                     }
+                } else {
+                    pt_leave_internal_scope();
                 }
             }
         }
@@ -1518,6 +1522,19 @@ static NSString *pt_unmap_namespaced_app_group_pref_domain(NSString *domain) {
         return grp;
     }
     return nil;
+}
+
+__attribute__((visibility("hidden")))
+CFStringRef pt_unmap_app_group_pref_domain_cstr(CFStringRef domain) CF_RETURNS_RETAINED {
+    if (domain == NULL) {
+        return NULL;
+    }
+    NSString *dom = (__bridge NSString *)domain;
+    if (![dom isKindOfClass:[NSString class]] || dom.length == 0) {
+        return NULL;
+    }
+    NSString *unmapped = pt_unmap_namespaced_app_group_pref_domain(dom);
+    return (unmapped != nil) ? (CFStringRef)CFBridgingRetain(unmapped) : NULL;
 }
 
 static CFPropertyListRef pt_CFPreferencesCopyAppValue(CFStringRef key, CFStringRef applicationID) CF_RETURNS_RETAINED {

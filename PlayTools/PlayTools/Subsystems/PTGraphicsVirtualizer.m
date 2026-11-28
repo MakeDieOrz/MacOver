@@ -1531,21 +1531,41 @@ static BOOL pt_mtl_effective_gpu_identity_override(id dev,
     if (hostFam <= 0 || hostFam >= profileFam) {
         return NO;
     }
+    const pt_device_profile_t *prof = pt_get_active_device_profile();
+    BOOL isIPad = (prof != NULL && prof->is_ipad);
     NSString *name = nil;
     NSString *arch = nil;
     const char *gen = NULL;
     if (hostFam <= 1007) {
-        name = @"Apple A14 GPU";
-        arch = @"applegpu_g13p";
-        gen = "G13P";
+        if (isIPad) {
+            name = @"Apple M1 GPU";
+            arch = @"applegpu_g13g";
+            gen = "G13G";
+        } else {
+            name = @"Apple A14 GPU";
+            arch = @"applegpu_g13p";
+            gen = "G13P";
+        }
     } else if (hostFam == 1008) {
-        name = @"Apple A16 GPU";
-        arch = @"applegpu_g15p";
-        gen = "G15P";
+        if (isIPad) {
+            name = @"Apple M2 GPU";
+            arch = @"applegpu_g14g";
+            gen = "G14G";
+        } else {
+            name = @"Apple A16 GPU";
+            arch = @"applegpu_g15p";
+            gen = "G15P";
+        }
     } else if (hostFam == 1009) {
-        name = @"Apple A18 Pro GPU";
-        arch = @"applegpu_g17p";
-        gen = "G17P";
+        if (isIPad) {
+            name = @"Apple M3 GPU";
+            arch = @"applegpu_g15g";
+            gen = "G15G";
+        } else {
+            name = @"Apple A18 Pro GPU";
+            arch = @"applegpu_g17p";
+            gen = "G17P";
+        }
     } else {
         return NO;
     }
@@ -1553,6 +1573,16 @@ static BOOL pt_mtl_effective_gpu_identity_override(id dev,
     if (outArch != NULL) *outArch = arch;
     if (outGen != NULL) *outGen = gen;
     return YES;
+}
+
+__attribute__((visibility("hidden"))) const char *pt_get_effective_gpu_gen_cstr(void) {
+    const pt_device_profile_t *prof = pt_get_active_device_profile();
+    const char *overrideGen = NULL;
+    if (pt_mtl_effective_gpu_identity_override(nil, NULL, NULL, &overrideGen) &&
+        overrideGen != NULL && overrideGen[0] != '\0') {
+        return overrideGen;
+    }
+    return (prof != NULL && prof->gpu_gen != NULL && prof->gpu_gen[0] != '\0') ? prof->gpu_gen : "G13G";
 }
 
 static uint64_t ps_mtl_spoofed_ram_bytes(void) {

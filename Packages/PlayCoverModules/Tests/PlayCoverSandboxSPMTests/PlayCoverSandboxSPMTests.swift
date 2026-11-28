@@ -500,6 +500,10 @@ struct PlayCoverSandboxSPMTests {
         // Keymapping/<BundleID> must get a trailing SBPL symlink-create deny rule (last-match-wins)
         // wrapping multiple firmlink subpath aliases inside (require-any ...).
         let sbpl = try #require(filteredComposed["com.apple.security.temporary-exception.sbpl"] as? [String])
+        let playChainKeyAllowed = sbpl.contains {
+            $0.contains("file-read*") && $0.contains("/PlayChain/com.example.game.key")
+        }
+        #expect(playChainKeyAllowed)
         let allowIdx = try #require(sbpl.firstIndex {
             $0.contains("allow file*") && $0.contains("/Keymapping/com.example.game")
         })

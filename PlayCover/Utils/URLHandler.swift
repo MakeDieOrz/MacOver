@@ -50,9 +50,14 @@ final class URLHandler {
         }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Install \(url.lastPathComponent)?"
-        alert.informativeText = "MacOver was asked to install an IPA package from:\n\(url.path)\n\n" +
-            "Only install packages from sources you trust."
+        alert.messageText = String(
+            format: NSLocalizedString("alert.ipa.install.title", comment: ""),
+            url.lastPathComponent
+        )
+        alert.informativeText = String(
+            format: NSLocalizedString("alert.ipa.install.message", comment: ""),
+            url.path
+        )
         alert.addButton(withTitle: NSLocalizedString("button.Cancel", comment: ""))
         alert.addButton(withTitle: NSLocalizedString("button.Install", comment: ""))
         NSApp.activate(ignoringOtherApps: true)
@@ -61,7 +66,26 @@ final class URLHandler {
 
     func processURL(url: URL) {
         if url.isFileURL {
-            guard url.pathExtension.lowercased() == "ipa",
+            let ext = url.pathExtension.lowercased()
+            if ext == "playmap" {
+                guard FileManager.default.fileExists(atPath: url.path) else {
+                    return
+                }
+                if !ProcessInfo.isRunningUnitTests {
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                let message = String(
+                    format: NSLocalizedString("notification.playmap.importHint", comment: ""),
+                    url.lastPathComponent
+                )
+                PlayCoverDiagnostics.showToast(
+                    toastType: .notice,
+                    toastDetails: message,
+                    timeRemaining: 5
+                )
+                return
+            }
+            guard ext == "ipa",
                   FileManager.default.fileExists(atPath: url.path) else {
                 return
             }

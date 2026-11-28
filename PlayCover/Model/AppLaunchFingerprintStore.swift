@@ -261,7 +261,7 @@ nonisolated final class AppLaunchFingerprintStore: Sendable {
             }
         }
 
-        feed("v2")
+        feed("v3")
         feed(bundleID)
         feed(bundlePath)
         feed("effectiveBypass=\(settings.effectiveBypass)")

@@ -257,6 +257,7 @@ struct ConfigInfoPane: View {
         let fm = FileManager.default
         let exactNames: Set<String> = [
             bundleID,
+            "\(bundleID).key",
             "\(bundleID).keyCover",
             "\(bundleID).db",
             "\(bundleID).db-wal",

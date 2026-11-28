@@ -1753,14 +1753,23 @@ static NSDictionary<NSString *, id> *ps_sanitize_user_defaults_dict(NSDictionary
 - (NSArray<NSString *> *) pm_ps_persistentDomainNames {
     NSArray<NSString *> *orig = [self pm_ps_persistentDomainNames];
     if (orig.count == 0 ||
-        !pt_is_bypass_enabled() ||
         ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         return orig;
     }
+    BOOL bypassEnabled = pt_is_bypass_enabled();
     NSString *mainBid = [[NSBundle mainBundle] bundleIdentifier];
     NSMutableArray<NSString *> *filtered = [NSMutableArray arrayWithCapacity:orig.count];
     for (NSString *dom in orig) {
-        if ((mainBid.length > 0 && [dom isEqualToString:mainBid]) ||
+        CFStringRef unmappedRef = pt_unmap_app_group_pref_domain_cstr((__bridge CFStringRef)dom);
+        if (unmappedRef != NULL) {
+            NSString *unmapped = (__bridge_transfer NSString *)unmappedRef;
+            if (![filtered containsObject:unmapped]) {
+                [filtered addObject:unmapped];
+            }
+            continue;
+        }
+        if (!bypassEnabled ||
+            (mainBid.length > 0 && [dom isEqualToString:mainBid]) ||
             [dom isEqualToString:@"Apple Global Domain"] ||
             [dom isEqualToString:@"NSGlobalDomain"]) {
             [filtered addObject:dom];
@@ -1781,13 +1790,43 @@ static NSDictionary<NSString *, id> *ps_sanitize_user_defaults_dict(NSDictionary
 }
 
 - (NSDictionary<NSString *, id> *) pm_ps_persistentDomainForName:(NSString *)domainName {
-    NSDictionary<NSString *, id> *dict = [self pm_ps_persistentDomainForName:domainName];
-    if (dict != nil &&
-        pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    BOOL isAppCaller = !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    NSString *effDomain = domainName;
+    if (isAppCaller && domainName.length > 0) {
+        CFStringRef rewritten = pt_rewrite_declared_app_group_pref_domain((__bridge CFStringRef)domainName);
+        if (rewritten != NULL) {
+            effDomain = (__bridge_transfer NSString *)rewritten;
+        }
+    }
+    NSDictionary<NSString *, id> *dict = [self pm_ps_persistentDomainForName:effDomain];
+    if (dict != nil && pt_is_bypass_enabled() && isAppCaller) {
         return ps_sanitize_user_defaults_dict(dict);
     }
     return dict;
+}
+
+- (void) pm_ps_setPersistentDomain:(NSDictionary<NSString *, id> *)domain forName:(NSString *)domainName {
+    NSString *effDomain = domainName;
+    if (domainName.length > 0 &&
+        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        CFStringRef rewritten = pt_rewrite_declared_app_group_pref_domain((__bridge CFStringRef)domainName);
+        if (rewritten != NULL) {
+            effDomain = (__bridge_transfer NSString *)rewritten;
+        }
+    }
+    [self pm_ps_setPersistentDomain:domain forName:effDomain];
+}
+
+- (void) pm_ps_removePersistentDomainForName:(NSString *)domainName {
+    NSString *effDomain = domainName;
+    if (domainName.length > 0 &&
+        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        CFStringRef rewritten = pt_rewrite_declared_app_group_pref_domain((__bridge CFStringRef)domainName);
+        if (rewritten != NULL) {
+            effDomain = (__bridge_transfer NSString *)rewritten;
+        }
+    }
+    [self pm_ps_removePersistentDomainForName:effDomain];
 }
 
 - (NSDictionary<NSString *, id> *) pm_ps_volatileDomainForName:(NSString *)domainName {
@@ -1941,24 +1980,38 @@ static UIWindow *ps_first_non_internal_window(NSArray<UIWindow *> *windows) {
     return firstVisible ?: firstNonInternal;
 }
 
-static BOOL ps_is_hidden_gc_input_notification_name(NSNotificationName name) {
+static BOOL ps_is_hidden_gc_mouse_notification_name(NSNotificationName name) {
     if (![name isKindOfClass:[NSString class]] || name.length == 0) {
         return NO;
     }
     return ([name isEqualToString:@"GCMouseDidConnectNotification"] ||
             [name isEqualToString:@"GCMouseDidDisconnectNotification"] ||
             [name isEqualToString:@"GCMouseDidBecomeCurrentNotification"] ||
-            [name isEqualToString:@"GCMouseDidStopBeingCurrentNotification"] ||
+            [name isEqualToString:@"GCMouseDidStopBeingCurrentNotification"]);
+}
+
+static BOOL ps_is_hidden_gc_input_notification_name(NSNotificationName name) {
+    if (![name isKindOfClass:[NSString class]] || name.length == 0) {
+        return NO;
+    }
+    return (ps_is_hidden_gc_mouse_notification_name(name) ||
             [name isEqualToString:@"GCKeyboardDidConnectNotification"] ||
             [name isEqualToString:@"GCKeyboardDidDisconnectNotification"]);
+}
+
+static BOOL ps_is_hidden_gc_mouse_object(id obj) {
+    if (obj == nil) {
+        return NO;
+    }
+    Class mouseCls = objc_getClass("GCMouse");
+    return (mouseCls != Nil && [obj isKindOfClass:mouseCls]);
 }
 
 static BOOL ps_is_hidden_gc_input_object(id obj) {
     if (obj == nil) {
         return NO;
     }
-    Class mouseCls = objc_getClass("GCMouse");
-    if (mouseCls != Nil && [obj isKindOfClass:mouseCls]) {
+    if (ps_is_hidden_gc_mouse_object(obj)) {
         return YES;
     }
     Class keyCls = objc_getClass("GCKeyboard");
@@ -1968,23 +2021,39 @@ static BOOL ps_is_hidden_gc_input_object(id obj) {
     return NO;
 }
 
+static BOOL ps_should_disable_builtin_mouse_events(void) {
+    return (![PTSafeMode isActive] && [[PlaySettings shared] disableBuiltinMouse]);
+}
+
 static BOOL ps_is_filtered_notification_name(NSNotificationName name) {
     if (name == nil) {
         return YES;
     }
-    return ([name isEqualToString:UIWindowDidBecomeKeyNotification] ||
-            [name isEqualToString:UIWindowDidResignKeyNotification] ||
-            [name isEqualToString:UIWindowDidBecomeVisibleNotification] ||
-            [name isEqualToString:UIWindowDidBecomeHiddenNotification] ||
-            [name isEqualToString:NSProcessInfoThermalStateDidChangeNotification] ||
-            ps_is_hidden_gc_input_notification_name(name));
+    if (ps_is_hidden_gc_mouse_notification_name(name)) {
+        return (pt_is_bypass_enabled() || ps_should_disable_builtin_mouse_events());
+    }
+    return (pt_is_bypass_enabled() &&
+            ([name isEqualToString:UIWindowDidBecomeKeyNotification] ||
+             [name isEqualToString:UIWindowDidResignKeyNotification] ||
+             [name isEqualToString:UIWindowDidBecomeVisibleNotification] ||
+             [name isEqualToString:UIWindowDidBecomeHiddenNotification] ||
+             [name isEqualToString:NSProcessInfoThermalStateDidChangeNotification] ||
+             ps_is_hidden_gc_input_notification_name(name)));
 }
 
 static BOOL ps_should_suppress_notification_for_app(NSNotification *note) {
-    if (note == nil || !pt_is_bypass_enabled()) {
+    if (note == nil) {
         return NO;
     }
     NSNotificationName name = note.name;
+    BOOL bypass = pt_is_bypass_enabled();
+    if ((bypass || ps_should_disable_builtin_mouse_events()) &&
+        (ps_is_hidden_gc_mouse_notification_name(name) || ps_is_hidden_gc_mouse_object(note.object))) {
+        return YES;
+    }
+    if (!bypass) {
+        return NO;
+    }
     if (ps_is_hidden_gc_input_notification_name(name) ||
         ps_is_hidden_gc_input_object(note.object)) {
         return YES;
@@ -2144,10 +2213,12 @@ static NSArray<UIWindow *> *ps_filter_windows_array(NSArray<UIWindow *> *orig, c
                                       object:(id)obj
                                        queue:(NSOperationQueue *)queue
                                   usingBlock:(void (^)(NSNotification * _Nonnull))block {
+    BOOL bypass = pt_is_bypass_enabled();
     if (block != nil &&
-        pt_is_bypass_enabled() &&
+        (bypass || ps_should_disable_builtin_mouse_events()) &&
         !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        (ps_is_filtered_notification_name(name) || ps_is_hidden_gc_input_object(obj))) {
+        (ps_is_filtered_notification_name(name) ||
+         (bypass ? ps_is_hidden_gc_input_object(obj) : ps_is_hidden_gc_mouse_object(obj)))) {
         void (^origBlock)(NSNotification * _Nonnull) = [block copy];
         void (^wrappedBlock)(NSNotification * _Nonnull) = ^(NSNotification * _Nonnull note) {
             if (ps_should_suppress_notification_for_app(note)) {
@@ -2164,12 +2235,14 @@ static NSArray<UIWindow *> *ps_filter_windows_array(NSArray<UIWindow *> *orig, c
                      selector:(SEL)aSelector
                          name:(NSNotificationName)aName
                        object:(id)anObject {
+    BOOL bypass = pt_is_bypass_enabled();
     if (observer != nil &&
         aSelector != NULL &&
         ![observer isKindOfClass:[PSNotifFilterProxy class]] &&
-        pt_is_bypass_enabled() &&
+        (bypass || ps_should_disable_builtin_mouse_events()) &&
         !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        (ps_is_filtered_notification_name(aName) || ps_is_hidden_gc_input_object(anObject))) {
+        (ps_is_filtered_notification_name(aName) ||
+         (bypass ? ps_is_hidden_gc_input_object(anObject) : ps_is_hidden_gc_mouse_object(anObject)))) {
         PSNotifFilterProxy *proxy = [[PSNotifFilterProxy alloc] init];
         proxy.target = observer;
         proxy.action = aSelector;
@@ -2453,22 +2526,6 @@ static NSArray<NSString *> *ps_sanitize_process_arguments(NSArray<NSString *> *o
 }
 
 
-// Endfield UIAlertController hook
-- (void)pm_endfield_presentViewController:(UIViewController *)viewControllerToPresent
-                                 animated:(BOOL)flag
-                               completion:(void (^)(void))completion {
-    // If it's a UIAlertController, silently ignore it
-    if ([viewControllerToPresent isKindOfClass:[UIAlertController class]]) {
-        if (completion) {
-            completion();
-        }
-        return;
-    }
-
-    // Otherwise, present normally
-    [self pm_endfield_presentViewController:viewControllerToPresent animated:flag completion:completion];
-}
-
 // Class methods
 
 + (void) pm_return_2_with_completion_handler:(void (^)(NSInteger))completionHandler {
@@ -2498,10 +2555,6 @@ static NSArray<NSString *> *ps_sanitize_process_arguments(NSArray<NSString *> *o
 
 + (BOOL) pm_clsm_return_no {
     return NO;
-}
-
-+ (int) pm_clsm_do_nothing_with_callback:(void (^)(int))callback {
-    return 0;
 }
 
 + (UIImage *) pm_ps_uiimage_priv_systemImageNamed:(NSString *)name
@@ -2732,6 +2785,12 @@ void ps_load_environment_bypass_hooks(void) {
         if (class_getInstanceMethod(udCls, @selector(volatileDomainForName:)) != NULL) {
             ps_swizzle_instance_method(udCls, @selector(volatileDomainForName:), @selector(pm_ps_volatileDomainForName:));
         }
+        if (class_getInstanceMethod(udCls, @selector(setPersistentDomain:forName:)) != NULL) {
+            ps_swizzle_instance_method(udCls, @selector(setPersistentDomain:forName:), @selector(pm_ps_setPersistentDomain:forName:));
+        }
+        if (class_getInstanceMethod(udCls, @selector(removePersistentDomainForName:)) != NULL) {
+            ps_swizzle_instance_method(udCls, @selector(removePersistentDomainForName:), @selector(pm_ps_removePersistentDomainForName:));
+        }
     }
 
     Class viewCls = objc_getClass("UIView");
@@ -2778,30 +2837,7 @@ void ps_load_environment_bypass_hooks(void) {
     if (winCls != Nil && class_getInstanceMethod(winCls, @selector(isKeyWindow)) != NULL) {
         ps_swizzle_instance_method(winCls, @selector(isKeyWindow), @selector(pm_ps_window_isKeyWindow));
     }
-    pt_register_hidden_class("PSNotifFilterProxy");
-    Class ncCls = objc_getClass("NSNotificationCenter");
-    if (ncCls != Nil) {
-        if (class_getInstanceMethod(ncCls, @selector(addObserverForName:object:queue:usingBlock:)) != NULL) {
-            ps_swizzle_instance_method(ncCls,
-                                       @selector(addObserverForName:object:queue:usingBlock:),
-                                       @selector(pm_ps_nc_addObserverForName:object:queue:usingBlock:));
-        }
-        if (class_getInstanceMethod(ncCls, @selector(addObserver:selector:name:object:)) != NULL) {
-            ps_swizzle_instance_method(ncCls,
-                                       @selector(addObserver:selector:name:object:),
-                                       @selector(pm_ps_nc_addObserver:selector:name:object:));
-        }
-        if (class_getInstanceMethod(ncCls, @selector(removeObserver:)) != NULL) {
-            ps_swizzle_instance_method(ncCls,
-                                       @selector(removeObserver:),
-                                       @selector(pm_ps_nc_removeObserver:));
-        }
-        if (class_getInstanceMethod(ncCls, @selector(removeObserver:name:object:)) != NULL) {
-            ps_swizzle_instance_method(ncCls,
-                                       @selector(removeObserver:name:object:),
-                                       @selector(pm_ps_nc_removeObserver:name:object:));
-        }
-    }
+    ps_install_notification_center_hooks();
     Class menuBuilderCls = objc_getClass("_UIMenuBuilder");
     if (menuBuilderCls != Nil) {
         SEL menuForIdSel = sel_registerName("menuForIdentifier:");
@@ -2819,6 +2855,37 @@ void ps_load_environment_bypass_hooks(void) {
         (void)note;
         ps_install_dynamic_system_bundle_hooks();
     }];
+}
+
+__attribute__((visibility("hidden")))
+void ps_install_notification_center_hooks(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        pt_register_hidden_class("PSNotifFilterProxy");
+        Class ncCls = objc_getClass("NSNotificationCenter");
+        if (ncCls != Nil) {
+            if (class_getInstanceMethod(ncCls, @selector(addObserverForName:object:queue:usingBlock:)) != NULL) {
+                ps_swizzle_instance_method(ncCls,
+                                           @selector(addObserverForName:object:queue:usingBlock:),
+                                           @selector(pm_ps_nc_addObserverForName:object:queue:usingBlock:));
+            }
+            if (class_getInstanceMethod(ncCls, @selector(addObserver:selector:name:object:)) != NULL) {
+                ps_swizzle_instance_method(ncCls,
+                                           @selector(addObserver:selector:name:object:),
+                                           @selector(pm_ps_nc_addObserver:selector:name:object:));
+            }
+            if (class_getInstanceMethod(ncCls, @selector(removeObserver:)) != NULL) {
+                ps_swizzle_instance_method(ncCls,
+                                           @selector(removeObserver:),
+                                           @selector(pm_ps_nc_removeObserver:));
+            }
+            if (class_getInstanceMethod(ncCls, @selector(removeObserver:name:object:)) != NULL) {
+                ps_swizzle_instance_method(ncCls,
+                                           @selector(removeObserver:name:object:),
+                                           @selector(pm_ps_nc_removeObserver:name:object:));
+            }
+        }
+    });
 }
 
 __attribute__((visibility("hidden")))
@@ -3141,122 +3208,4 @@ void ps_install_system_jailbreak_bypass_hooks(void) {
     ps_replace_class_method(objc_getClass("UIDevice"), @selector(isJailbroken), @selector(pm_clsm_return_no));
     ps_replace_instance_method(objc_getClass("UIDevice"), @selector(isJailBreak), @selector(pm_return_no));
     ps_replace_instance_method(objc_getClass("UIDevice"), @selector(isJailBroken), @selector(pm_return_no));
-
-    // Class: JailbreakDetectionVC
-    ps_replace_instance_method(objc_getClass("JailbreakDetectionVC"), @selector(isJailbroken), @selector(pm_return_no));
-
-    // Class: DTTJailbreakDetection
-    ps_replace_class_method(objc_getClass("DTTJailbreakDetection"), @selector(isJailbroken), @selector(pm_clsm_return_no));
-
-    // Class: ANSMetadata
-    ps_replace_instance_method(objc_getClass("ANSMetadata"), @selector(computeIsJailbroken), @selector(pm_return_no));
-    ps_replace_instance_method(objc_getClass("ANSMetadata"), @selector(isJailbroken), @selector(pm_return_no));
-
-    // Class: AppsFlyerUtils
-    ps_replace_class_method(objc_getClass("AppsFlyerUtils"), @selector(isJailBreakon), @selector(pm_clsm_return_no));
-    ps_replace_class_method(objc_getClass("AppsFlyerUtils"), @selector(isJailbroken), @selector(pm_clsm_return_no));
-    ps_replace_class_method(objc_getClass("AppsFlyerUtils"), @selector(isJailbrokenWithSkipAdvancedJailbreakValidation:), @selector(pm_clsm_return_false));
-
-    // Class: jailBreak
-    ps_replace_class_method(objc_getClass("jailBreak"), @selector(isJailBreak), @selector(pm_clsm_return_false));
-
-    // Class: GBDeviceInfo
-    ps_replace_instance_method(objc_getClass("GBDeviceInfo"), @selector(isJailbroken), @selector(pm_return_no));
-
-    // Class: CMARAppRestrictionsDelegate
-    ps_replace_instance_method(objc_getClass("CMARAppRestrictionsDelegate"), @selector(isDeviceNonCompliant), @selector(pm_return_false));
-
-    // Class: ADYSecurityChecks
-    ps_replace_class_method(objc_getClass("ADYSecurityChecks"), @selector(isDeviceJailbroken), @selector(pm_clsm_return_false));
-
-    // Class: UBReportMetadataDevice
-    ps_replace_instance_method(objc_getClass("UBReportMetadataDevice"), @selector(is_rooted), @selector(pm_return_null));
-
-    // Class: UtilitySystem
-    ps_replace_class_method(objc_getClass("UtilitySystem"), @selector(isJailbreak), @selector(pm_clsm_return_false));
-
-    // Class: GemaltoConfiguration
-    ps_replace_class_method(objc_getClass("GemaltoConfiguration"), @selector(isJailbreak), @selector(pm_clsm_return_false));
-
-    // Class: CPWRDeviceInfo
-    ps_replace_instance_method(objc_getClass("CPWRDeviceInfo"), @selector(isJailbroken), @selector(pm_return_false));
-
-    // Class: CPWRSessionInfo
-    ps_replace_instance_method(objc_getClass("CPWRSessionInfo"), @selector(isJailbroken), @selector(pm_return_false));
-
-    // Class: KSSystemInfo
-    ps_replace_class_method(objc_getClass("KSSystemInfo"), @selector(isJailbroken), @selector(pm_clsm_return_false));
-
-    // Class: EMDSKPPConfiguration
-    ps_replace_instance_method(objc_getClass("EMDSKPPConfiguration"), @selector(jailBroken), @selector(pm_return_false));
-
-    // Class: EnrollParameters
-    ps_replace_instance_method(objc_getClass("EnrollParameters"), @selector(jailbroken), @selector(pm_return_null));
-
-    // Class: EMDskppConfigurationBuilder
-    ps_replace_instance_method(objc_getClass("EMDskppConfigurationBuilder"), @selector(jailbreakStatus), @selector(pm_return_false));
-
-    // Class: FCRSystemMetadata
-    ps_replace_instance_method(objc_getClass("FCRSystemMetadata"), @selector(isJailbroken), @selector(pm_return_false));
-
-    // Class: v_VDMap
-    ps_replace_instance_method(objc_getClass("v_VDMap"), @selector(isJailbrokenDetected), @selector(pm_return_false));
-    ps_replace_instance_method(objc_getClass("v_VDMap"), @selector(isJailBrokenDetectedByVOS), @selector(pm_return_false));
-    ps_replace_instance_method(objc_getClass("v_VDMap"), @selector(isDFPHookedDetecedByVOS), @selector(pm_return_false));
-    ps_replace_instance_method(objc_getClass("v_VDMap"), @selector(isCodeInjectionDetectedByVOS), @selector(pm_return_false));
-    ps_replace_instance_method(objc_getClass("v_VDMap"), @selector(isDebuggerCheckDetectedByVOS), @selector(pm_return_false));
-    ps_replace_instance_method(objc_getClass("v_VDMap"), @selector(isAppSignerCheckDetectedByVOS), @selector(pm_return_false));
-    ps_replace_instance_method(objc_getClass("v_VDMap"), @selector(v_checkAModified), @selector(pm_return_false));
-    ps_replace_instance_method(objc_getClass("v_VDMap"), @selector(isRuntimeTamperingDetected), @selector(pm_return_false));
-
-    // Class: SDMUtils
-    ps_replace_instance_method(objc_getClass("SDMUtils"), @selector(isJailBroken), @selector(pm_return_no));
-
-    // Class: OneSignalJailbreakDetection
-    ps_replace_class_method(objc_getClass("OneSignalJailbreakDetection"), @selector(isJailbroken), @selector(pm_clsm_return_no));
-
-    // Class: DigiPassHandler
-    ps_replace_instance_method(objc_getClass("DigiPassHandler"), @selector(rootedDeviceTestResult), @selector(pm_return_no));
-
-    // Class: AWMyDeviceGeneralInfo
-    ps_replace_instance_method(objc_getClass("AWMyDeviceGeneralInfo"), @selector(isCompliant), @selector(pm_return_true));
-
-    // Class: DTXSessionInfo
-    ps_replace_instance_method(objc_getClass("DTXSessionInfo"), @selector(isJailbroken), @selector(pm_return_false));
-
-    // Class: DTXDeviceInfo
-    ps_replace_instance_method(objc_getClass("DTXDeviceInfo"), @selector(isJailbroken), @selector(pm_return_false));
-
-    // Class: JailbreakDetection
-    ps_replace_instance_method(objc_getClass("JailbreakDetection"), @selector(jailbroken), @selector(pm_return_false));
-
-    // Class: jailBrokenJudge
-    ps_replace_instance_method(objc_getClass("jailBrokenJudge"), @selector(isJailBreak), @selector(pm_return_false));
-    ps_replace_instance_method(objc_getClass("jailBrokenJudge"), @selector(isCydiaJailBreak), @selector(pm_return_false));
-    ps_replace_instance_method(objc_getClass("jailBrokenJudge"), @selector(isApplicationsJailBreak), @selector(pm_return_false));
-    ps_replace_instance_method(objc_getClass("jailBrokenJudge"), @selector(ischeckCydiaJailBreak), @selector(pm_return_false));
-    ps_replace_instance_method(objc_getClass("jailBrokenJudge"), @selector(isPathJailBreak), @selector(pm_return_false));
-    ps_replace_instance_method(objc_getClass("jailBrokenJudge"), @selector(boolIsjailbreak), @selector(pm_return_false));
-
-    // Class: FBAdBotDetector
-    ps_replace_instance_method(objc_getClass("FBAdBotDetector"), @selector(isJailBrokenDevice), @selector(pm_return_false));
-
-    // Class: TNGDeviceTool
-    ps_replace_class_method(objc_getClass("TNGDeviceTool"), @selector(isJailBreak), @selector(pm_clsm_return_false));
-    ps_replace_class_method(objc_getClass("TNGDeviceTool"), @selector(isJailBreak_file), @selector(pm_clsm_return_false));
-    ps_replace_class_method(objc_getClass("TNGDeviceTool"), @selector(isJailBreak_cydia), @selector(pm_clsm_return_false));
-    ps_replace_class_method(objc_getClass("TNGDeviceTool"), @selector(isJailBreak_appList), @selector(pm_clsm_return_false));
-    ps_replace_class_method(objc_getClass("TNGDeviceTool"), @selector(isJailBreak_env), @selector(pm_clsm_return_false));
-
-    // Class: DTDeviceInfo
-    ps_replace_class_method(objc_getClass("DTDeviceInfo"), @selector(isJailbreak), @selector(pm_clsm_return_false));
-
-    // Class: SecVIDeviceUtil
-    ps_replace_class_method(objc_getClass("SecVIDeviceUtil"), @selector(isJailbreak), @selector(pm_clsm_return_false));
-
-    // Class: RVPBridgeExtension4Jailbroken
-    ps_replace_instance_method(objc_getClass("RVPBridgeExtension4Jailbroken"), @selector(isJailbroken), @selector(pm_return_false));
-
-    // Class: ZDetection
-    ps_replace_class_method(objc_getClass("ZDetection"), @selector(isRootedOrJailbroken), @selector(pm_clsm_return_false));
 }

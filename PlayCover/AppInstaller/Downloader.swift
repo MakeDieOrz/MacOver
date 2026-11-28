@@ -186,27 +186,6 @@ nonisolated final class DownloadApp: Sendable {
         let presenter = dependencies?.alertPresenter ?? AlertPresenter()
         let installPrefs = dependencies?.installPreferences
         Task { @MainActor in
-            if let app = app, PlayApp.PROHIBITED_APPS.contains(app.bundleID) {
-                let response = await presenter.present(
-                    PlayCoverAlertRequest(
-                        title: NSLocalizedString("alert.error", comment: ""),
-                        message: String(
-                            format: NSLocalizedString("error.appProhibited", comment: ""),
-                            arguments: [app.name]
-                        ),
-                        style: .warning,
-                        buttons: [
-                            PlayCoverAlertButton(title: NSLocalizedString("button.OK", comment: ""), isCancel: true),
-                            PlayCoverAlertButton(title: NSLocalizedString("alert.download.downloadAnyway", comment: ""))
-                        ],
-                        defaultCancelIndex: 0
-                    )
-                )
-                if response.buttonIndex == 0 {
-                    return
-                }
-            }
-
             if let warningMessage = warning, let app = app {
                 let response = await presenter.present(
                     PlayCoverAlertRequest(
