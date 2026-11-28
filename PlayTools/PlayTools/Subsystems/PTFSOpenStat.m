@@ -65,10 +65,12 @@ int pt_fs_openat_with_caller(int fd, const char *path, int oflag, mode_t mode, c
                                                                &path,
                                                                pt_open_flags_are_readonly(oflag));
     if (disp == PT_FS_PATH_HIDDEN) {
+        pt_shield_hit(PT_SHIELD_FS_JAILBREAK_HOST_BLOCKED);
         errno = ENOENT;
         return -1;
     }
     if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
+        pt_shield_hit(PT_SHIELD_FS_JAILBREAK_HOST_BLOCKED);
         errno = (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) ? EACCES : EPERM;
         return -1;
     }
@@ -117,12 +119,17 @@ static int pt_open_nocancel(char const* restrict filename, int oflag, ...) {
                                                             &resolved,
                                                             pt_open_flags_are_readonly(oflag));
     if (disp == PT_FS_PATH_HIDDEN) {
+        pt_shield_hit(PT_SHIELD_FS_JAILBREAK_HOST_BLOCKED);
         errno = ENOENT;
         return -1;
     }
     if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
+        pt_shield_hit(PT_SHIELD_FS_JAILBREAK_HOST_BLOCKED);
         errno = (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) ? EACCES : EPERM;
         return -1;
+    }
+    if (resolved != NULL && filename != NULL && resolved != filename) {
+        pt_shield_hit(PT_SHIELD_FS_CONTAINER_REDIRECT);
     }
     if (oflag & O_CREAT) {
         va_list ap;
@@ -144,10 +151,12 @@ static int pt_openat_nocancel(int fd, const char *path, int oflag, ...) {
                                                                &path,
                                                                pt_open_flags_are_readonly(oflag));
     if (disp == PT_FS_PATH_HIDDEN) {
+        pt_shield_hit(PT_SHIELD_FS_JAILBREAK_HOST_BLOCKED);
         errno = ENOENT;
         return -1;
     }
     if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
+        pt_shield_hit(PT_SHIELD_FS_JAILBREAK_HOST_BLOCKED);
         errno = (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) ? EACCES : EPERM;
         return -1;
     }

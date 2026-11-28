@@ -1627,6 +1627,7 @@ static NSString *ps_sanitize_process_name(NSString *orig) {
 - (NSProcessInfoThermalState) pm_ps_thermalState {
     if (pt_is_bypass_enabled() &&
         !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        pt_shield_hit(PT_SHIELD_PROCESSINFO_THERMAL_SPOOF);
         return NSProcessInfoThermalStateNominal;
     }
     return [self pm_ps_thermalState];
@@ -1635,6 +1636,7 @@ static NSString *ps_sanitize_process_name(NSString *orig) {
 - (NSProcessInfoThermalState) pm_ps_swift_thermalState {
     if (pt_is_bypass_enabled() &&
         !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        pt_shield_hit(PT_SHIELD_PROCESSINFO_THERMAL_SPOOF);
         return NSProcessInfoThermalStateNominal;
     }
     return [self pm_ps_swift_thermalState];
@@ -2049,6 +2051,7 @@ static BOOL ps_should_suppress_notification_for_app(NSNotification *note) {
     BOOL bypass = pt_is_bypass_enabled();
     if ((bypass || ps_should_disable_builtin_mouse_events()) &&
         (ps_is_hidden_gc_mouse_notification_name(name) || ps_is_hidden_gc_mouse_object(note.object))) {
+        pt_shield_hit(PT_SHIELD_GC_MOUSE_KBD_CLOAK);
         return YES;
     }
     if (!bypass) {
@@ -2056,6 +2059,7 @@ static BOOL ps_should_suppress_notification_for_app(NSNotification *note) {
     }
     if (ps_is_hidden_gc_input_notification_name(name) ||
         ps_is_hidden_gc_input_object(note.object)) {
+        pt_shield_hit(PT_SHIELD_GC_MOUSE_KBD_CLOAK);
         return YES;
     }
     if (name == nil) {

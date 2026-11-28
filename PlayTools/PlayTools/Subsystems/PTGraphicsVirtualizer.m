@@ -311,6 +311,9 @@ static CFMutableDictionaryRef s_mtl_orig_cb_comp_enc_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_cb_comp_enc_desc_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_cb_comp_enc_disp_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_cb_rend_enc_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_cb_present_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_cb_present_at_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_cb_present_after_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_cenc_set_pipe_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_cenc_set_tex_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_cenc_set_texs_imps = NULL;
@@ -1826,25 +1829,31 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
     if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         // Hide macOS (2000..2999) and Mac Catalyst (4000..4999) GPU families on spoofed iOS
         if ((gpuFamily >= 2000 && gpuFamily < 3000) || (gpuFamily >= 4000 && gpuFamily < 5000)) {
+            pt_shield_hit(PT_SHIELD_METAL_GPU_SPOOF);
             return NO;
         }
         int32_t maxAppleFam = pt_mtl_effective_max_apple_gpu_family(self);
         if (gpuFamily >= 1001 && gpuFamily < 1100 && gpuFamily > (NSInteger)maxAppleFam) {
+            pt_shield_hit(PT_SHIELD_METAL_GPU_SPOOF);
             return NO;
         }
         if (gpuFamily == 3002 && maxAppleFam < 1004) { // MTLGPUFamilyCommon2 requires Apple4+
+            pt_shield_hit(PT_SHIELD_METAL_GPU_SPOOF);
             return NO;
         }
         if (gpuFamily == 3003 && maxAppleFam < 1005) { // MTLGPUFamilyCommon3 requires Apple5+
+            pt_shield_hit(PT_SHIELD_METAL_GPU_SPOOF);
             return NO;
         }
         if (gpuFamily == 5001 && (pt_is_compat13_7_active() || maxAppleFam < 1007)) {
             // MTLGPUFamilyMetal3 introduced in iOS 16 and requires Apple7+
+            pt_shield_hit(PT_SHIELD_METAL_GPU_SPOOF);
             return NO;
         }
         if (gpuFamily == 5002 &&
             (pt_get_reported_ios_version_override(NULL) != NULL || maxAppleFam < 1007)) {
             // MTLGPUFamilyMetal4 does not exist on iOS 13.7/18.3 and requires Apple7+
+            pt_shield_hit(PT_SHIELD_METAL_GPU_SPOOF);
             return NO;
         }
     }
@@ -2448,12 +2457,14 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
         NSString *overrideArch = nil;
         if (pt_mtl_effective_gpu_identity_override(nil, NULL, &overrideArch, NULL) &&
             overrideArch.length > 0) {
+            pt_shield_hit(PT_SHIELD_METAL_GPU_SPOOF);
             return overrideArch;
         }
         const char *archCStr = pt_get_spoofed_gpu_arch_cstr();
         if (archCStr != NULL && archCStr[0] != '\0') {
             NSString *spoofed = [NSString stringWithUTF8String:archCStr];
             if (spoofed.length > 0) {
+                pt_shield_hit(PT_SHIELD_METAL_GPU_SPOOF);
                 return spoofed;
             }
         }
@@ -2494,6 +2505,19 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
     return arch;
 }
 
+static inline void pt_mtl_record_compile_since(uint64_t t0_ns) {
+    if (t0_ns == 0ULL) {
+        return;
+    }
+    uint64_t t1_ns = pt_telemetry_continuous_ns_now();
+    if (t1_ns > t0_ns) {
+        uint64_t dt_us = (t1_ns - t0_ns) / 1000ULL;
+        if (dt_us > 0ULL && dt_us < 60000000ULL) {
+            pt_telemetry_record_shader_compile_us((uint32_t)dt_us);
+        }
+    }
+}
+
 - (id) pm_ps_mtl_newLibraryWithSource:(NSString *)source options:(id)options error:(NSError **)error NS_RETURNS_RETAINED {
     const void *caller = __builtin_return_address(0);
     NSString *nearestSource = nil;
@@ -2512,6 +2536,7 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
             compileOptionsCopy = [options copy];
         }
     }
+    uint64_t compileT0 = appCaller ? pt_telemetry_continuous_ns_now() : 0ULL;
     SEL sel = sel_registerName("newLibraryWithSource:options:error:");
     BOOL pushed = NO;
     IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_new_lib_sync_imps, self, &pushed);
@@ -2524,8 +2549,11 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
             ps_pop_orig_imp_frame(pushed);
         }
     }
-    if (appCaller && lib != nil && nearestSource != nil) {
-        ps_mtl_attach_library_32f_info(lib, self, nearestSource, compileOptionsCopy);
+    if (appCaller) {
+        pt_mtl_record_compile_since(compileT0);
+        if (lib != nil && nearestSource != nil) {
+            ps_mtl_attach_library_32f_info(lib, self, nearestSource, compileOptionsCopy);
+        }
     }
     return lib;
 }
@@ -2550,12 +2578,15 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
             compileOptionsCopy = [options copy];
         }
     }
+    uint64_t compileT0 = appCaller ? pt_telemetry_continuous_ns_now() : 0ULL;
     void (^effectiveHandler)(id, NSError *) = completionHandler;
-    if (appCaller && nearestSource != nil && completionHandler != nil) {
+    if (appCaller && completionHandler != nil) {
         id dev = self;
+        BOOL attach32F = (nearestSource != nil);
         void (^origHandler)(id, NSError *) = [completionHandler copy];
         effectiveHandler = ^(id library, NSError *error) {
-            if (library != nil) {
+            pt_mtl_record_compile_since(compileT0);
+            if (attach32F && library != nil) {
                 ps_mtl_attach_library_32f_info(library, dev, nearestSource, compileOptionsCopy);
             }
             origHandler(library, error);
@@ -2726,6 +2757,7 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
 - (id) pm_ps_mtl_newComputePipelineStateWithFunction:(id)function error:(NSError **)error NS_RETURNS_RETAINED {
     const void *caller = __builtin_return_address(0);
     BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    uint64_t compileT0 = appCaller ? pt_telemetry_continuous_ns_now() : 0ULL;
     SEL sel = sel_registerName("newComputePipelineStateWithFunction:error:");
     BOOL pushed = NO;
     IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_new_comp_pipe_fn_imps, self, &pushed);
@@ -2738,8 +2770,11 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
             ps_pop_orig_imp_frame(pushed);
         }
     }
-    if (appCaller && pipe != nil) {
-        ps_mtl_attach_compute_pipeline_32f_info(pipe, self, function, nil, NO, 0U);
+    if (appCaller) {
+        pt_mtl_record_compile_since(compileT0);
+        if (pipe != nil) {
+            ps_mtl_attach_compute_pipeline_32f_info(pipe, self, function, nil, NO, 0U);
+        }
     }
     return pipe;
 }
@@ -2748,13 +2783,15 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
                                      completionHandler:(void (^)(id pipeline, NSError *error))completionHandler {
     const void *caller = __builtin_return_address(0);
     BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    uint64_t compileT0 = appCaller ? pt_telemetry_continuous_ns_now() : 0ULL;
     void (^effectiveHandler)(id, NSError *) = completionHandler;
-    if (appCaller && completionHandler != nil &&
-        function != nil && objc_getAssociatedObject(function, &kPSMTLFunction32FInfoKey) != nil) {
+    if (appCaller && completionHandler != nil) {
+        BOOL attach32F = (function != nil && objc_getAssociatedObject(function, &kPSMTLFunction32FInfoKey) != nil);
         id dev = self;
         void (^origHandler)(id, NSError *) = [completionHandler copy];
         effectiveHandler = ^(id pipe, NSError *error) {
-            if (pipe != nil) {
+            pt_mtl_record_compile_since(compileT0);
+            if (attach32F && pipe != nil) {
                 ps_mtl_attach_compute_pipeline_32f_info(pipe, dev, function, nil, NO, 0U);
             }
             origHandler(pipe, error);
@@ -2778,6 +2815,7 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
                                                error:(NSError **)error NS_RETURNS_RETAINED {
     const void *caller = __builtin_return_address(0);
     BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    uint64_t compileT0 = appCaller ? pt_telemetry_continuous_ns_now() : 0ULL;
     SEL sel = sel_registerName("newComputePipelineStateWithFunction:options:reflection:error:");
     BOOL pushed = NO;
     IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_new_comp_pipe_fn_opts_imps, self, &pushed);
@@ -2790,8 +2828,11 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
             ps_pop_orig_imp_frame(pushed);
         }
     }
-    if (appCaller && pipe != nil) {
-        ps_mtl_attach_compute_pipeline_32f_info(pipe, self, function, nil, YES, options);
+    if (appCaller) {
+        pt_mtl_record_compile_since(compileT0);
+        if (pipe != nil) {
+            ps_mtl_attach_compute_pipeline_32f_info(pipe, self, function, nil, YES, options);
+        }
     }
     return pipe;
 }
@@ -2801,13 +2842,15 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
                                      completionHandler:(void (^)(id pipeline, id reflection, NSError *error))completionHandler {
     const void *caller = __builtin_return_address(0);
     BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    uint64_t compileT0 = appCaller ? pt_telemetry_continuous_ns_now() : 0ULL;
     void (^effectiveHandler)(id, id, NSError *) = completionHandler;
-    if (appCaller && completionHandler != nil &&
-        function != nil && objc_getAssociatedObject(function, &kPSMTLFunction32FInfoKey) != nil) {
+    if (appCaller && completionHandler != nil) {
+        BOOL attach32F = (function != nil && objc_getAssociatedObject(function, &kPSMTLFunction32FInfoKey) != nil);
         id dev = self;
         void (^origHandler)(id, id, NSError *) = [completionHandler copy];
         effectiveHandler = ^(id pipe, id refl, NSError *error) {
-            if (pipe != nil) {
+            pt_mtl_record_compile_since(compileT0);
+            if (attach32F && pipe != nil) {
                 ps_mtl_attach_compute_pipeline_32f_info(pipe, dev, function, nil, YES, options);
             }
             origHandler(pipe, refl, error);
@@ -2829,6 +2872,7 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
                                                  error:(NSError **)error NS_RETURNS_RETAINED {
     const void *caller = __builtin_return_address(0);
     BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    uint64_t compileT0 = appCaller ? pt_telemetry_continuous_ns_now() : 0ULL;
     SEL sel = sel_registerName("newComputePipelineStateWithDescriptor:error:");
     BOOL pushed = NO;
     IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_new_comp_pipe_desc_imps, self, &pushed);
@@ -2841,8 +2885,11 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
             ps_pop_orig_imp_frame(pushed);
         }
     }
-    if (appCaller && pipe != nil) {
-        ps_mtl_attach_compute_pipeline_32f_info(pipe, self, nil, descriptor, NO, 0U);
+    if (appCaller) {
+        pt_mtl_record_compile_since(compileT0);
+        if (pipe != nil) {
+            ps_mtl_attach_compute_pipeline_32f_info(pipe, self, nil, descriptor, NO, 0U);
+        }
     }
     return pipe;
 }
@@ -2851,13 +2898,16 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
                                        completionHandler:(void (^)(id pipeline, NSError *error))completionHandler {
     const void *caller = __builtin_return_address(0);
     BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    uint64_t compileT0 = appCaller ? pt_telemetry_continuous_ns_now() : 0ULL;
     void (^effectiveHandler)(id, NSError *) = completionHandler;
-    if (appCaller && completionHandler != nil && descriptor != nil) {
+    if (appCaller && completionHandler != nil) {
+        BOOL attach32F = (descriptor != nil);
         id dev = self;
-        id descCopy = [descriptor respondsToSelector:@selector(copy)] ? [descriptor copy] : descriptor;
+        id descCopy = (attach32F && [descriptor respondsToSelector:@selector(copy)]) ? [descriptor copy] : descriptor;
         void (^origHandler)(id, NSError *) = [completionHandler copy];
         effectiveHandler = ^(id pipe, NSError *error) {
-            if (pipe != nil) {
+            pt_mtl_record_compile_since(compileT0);
+            if (attach32F && pipe != nil) {
                 ps_mtl_attach_compute_pipeline_32f_info(pipe, dev, nil, descCopy, NO, 0U);
             }
             origHandler(pipe, error);
@@ -2881,6 +2931,7 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
                                                  error:(NSError **)error NS_RETURNS_RETAINED {
     const void *caller = __builtin_return_address(0);
     BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    uint64_t compileT0 = appCaller ? pt_telemetry_continuous_ns_now() : 0ULL;
     SEL sel = sel_registerName("newComputePipelineStateWithDescriptor:options:reflection:error:");
     BOOL pushed = NO;
     IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_new_comp_pipe_desc_opts_imps, self, &pushed);
@@ -2893,8 +2944,11 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
             ps_pop_orig_imp_frame(pushed);
         }
     }
-    if (appCaller && pipe != nil) {
-        ps_mtl_attach_compute_pipeline_32f_info(pipe, self, nil, descriptor, YES, options);
+    if (appCaller) {
+        pt_mtl_record_compile_since(compileT0);
+        if (pipe != nil) {
+            ps_mtl_attach_compute_pipeline_32f_info(pipe, self, nil, descriptor, YES, options);
+        }
     }
     return pipe;
 }
@@ -2904,13 +2958,16 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
                                        completionHandler:(void (^)(id pipeline, id reflection, NSError *error))completionHandler {
     const void *caller = __builtin_return_address(0);
     BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    uint64_t compileT0 = appCaller ? pt_telemetry_continuous_ns_now() : 0ULL;
     void (^effectiveHandler)(id, id, NSError *) = completionHandler;
-    if (appCaller && completionHandler != nil && descriptor != nil) {
+    if (appCaller && completionHandler != nil) {
+        BOOL attach32F = (descriptor != nil);
         id dev = self;
-        id descCopy = [descriptor respondsToSelector:@selector(copy)] ? [descriptor copy] : descriptor;
+        id descCopy = (attach32F && [descriptor respondsToSelector:@selector(copy)]) ? [descriptor copy] : descriptor;
         void (^origHandler)(id, id, NSError *) = [completionHandler copy];
         effectiveHandler = ^(id pipe, id refl, NSError *error) {
-            if (pipe != nil) {
+            pt_mtl_record_compile_since(compileT0);
+            if (attach32F && pipe != nil) {
                 ps_mtl_attach_compute_pipeline_32f_info(pipe, dev, nil, descCopy, YES, options);
             }
             origHandler(pipe, refl, error);
@@ -2931,6 +2988,7 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
 - (id) pm_ps_mtl_newRenderPipelineStateWithDescriptor:(id)descriptor error:(NSError **)error NS_RETURNS_RETAINED {
     const void *caller = __builtin_return_address(0);
     BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    uint64_t compileT0 = appCaller ? pt_telemetry_continuous_ns_now() : 0ULL;
     SEL sel = sel_registerName("newRenderPipelineStateWithDescriptor:error:");
     BOOL pushed = NO;
     IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_new_rend_pipe_desc_imps, self, &pushed);
@@ -2943,8 +3001,11 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
             ps_pop_orig_imp_frame(pushed);
         }
     }
-    if (appCaller && pipe != nil) {
-        ps_mtl_attach_render_pipeline_32f_info(pipe, self, descriptor, NO, 0U);
+    if (appCaller) {
+        pt_mtl_record_compile_since(compileT0);
+        if (pipe != nil) {
+            ps_mtl_attach_render_pipeline_32f_info(pipe, self, descriptor, NO, 0U);
+        }
     }
     return pipe;
 }
@@ -2953,13 +3014,16 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
                                       completionHandler:(void (^)(id pipeline, NSError *error))completionHandler {
     const void *caller = __builtin_return_address(0);
     BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    uint64_t compileT0 = appCaller ? pt_telemetry_continuous_ns_now() : 0ULL;
     void (^effectiveHandler)(id, NSError *) = completionHandler;
-    if (appCaller && completionHandler != nil && descriptor != nil) {
+    if (appCaller && completionHandler != nil) {
+        BOOL attach32F = (descriptor != nil);
         id dev = self;
-        id descCopy = [descriptor respondsToSelector:@selector(copy)] ? [descriptor copy] : descriptor;
+        id descCopy = (attach32F && [descriptor respondsToSelector:@selector(copy)]) ? [descriptor copy] : descriptor;
         void (^origHandler)(id, NSError *) = [completionHandler copy];
         effectiveHandler = ^(id pipe, NSError *error) {
-            if (pipe != nil) {
+            pt_mtl_record_compile_since(compileT0);
+            if (attach32F && pipe != nil) {
                 ps_mtl_attach_render_pipeline_32f_info(pipe, dev, descCopy, NO, 0U);
             }
             origHandler(pipe, error);
@@ -2983,6 +3047,7 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
                                                 error:(NSError **)error NS_RETURNS_RETAINED {
     const void *caller = __builtin_return_address(0);
     BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    uint64_t compileT0 = appCaller ? pt_telemetry_continuous_ns_now() : 0ULL;
     SEL sel = sel_registerName("newRenderPipelineStateWithDescriptor:options:reflection:error:");
     BOOL pushed = NO;
     IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_new_rend_pipe_desc_opts_imps, self, &pushed);
@@ -2995,8 +3060,11 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
             ps_pop_orig_imp_frame(pushed);
         }
     }
-    if (appCaller && pipe != nil) {
-        ps_mtl_attach_render_pipeline_32f_info(pipe, self, descriptor, YES, options);
+    if (appCaller) {
+        pt_mtl_record_compile_since(compileT0);
+        if (pipe != nil) {
+            ps_mtl_attach_render_pipeline_32f_info(pipe, self, descriptor, YES, options);
+        }
     }
     return pipe;
 }
@@ -3006,13 +3074,16 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
                                       completionHandler:(void (^)(id pipeline, id reflection, NSError *error))completionHandler {
     const void *caller = __builtin_return_address(0);
     BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    uint64_t compileT0 = appCaller ? pt_telemetry_continuous_ns_now() : 0ULL;
     void (^effectiveHandler)(id, id, NSError *) = completionHandler;
-    if (appCaller && completionHandler != nil && descriptor != nil) {
+    if (appCaller && completionHandler != nil) {
+        BOOL attach32F = (descriptor != nil);
         id dev = self;
-        id descCopy = [descriptor respondsToSelector:@selector(copy)] ? [descriptor copy] : descriptor;
+        id descCopy = (attach32F && [descriptor respondsToSelector:@selector(copy)]) ? [descriptor copy] : descriptor;
         void (^origHandler)(id, id, NSError *) = [completionHandler copy];
         effectiveHandler = ^(id pipe, id refl, NSError *error) {
-            if (pipe != nil) {
+            pt_mtl_record_compile_since(compileT0);
+            if (attach32F && pipe != nil) {
                 ps_mtl_attach_render_pipeline_32f_info(pipe, dev, descCopy, YES, options);
             }
             origHandler(pipe, refl, error);
@@ -3353,6 +3424,116 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
         ps_swizzle_mtl_compute_encoder_class(object_getClass(enc));
     }
     return enc;
+}
+
+static void pt_mtl_record_present(id cmdBuf, id drawable) {
+    uint64_t now_ns = pt_telemetry_continuous_ns_now();
+    uint32_t dw = 0U, dh = 0U, lw = 0U, lh = 0U;
+    float scale = 1.0f;
+    if (drawable != nil && [drawable respondsToSelector:@selector(texture)]) {
+        id tex = ((id (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("texture"));
+        if (tex != nil && [tex respondsToSelector:@selector(width)] && [tex respondsToSelector:@selector(height)]) {
+            dw = (uint32_t)((NSUInteger (*)(id, SEL))objc_msgSend)(tex, sel_registerName("width"));
+            dh = (uint32_t)((NSUInteger (*)(id, SEL))objc_msgSend)(tex, sel_registerName("height"));
+        }
+    }
+    if (drawable != nil && [drawable respondsToSelector:@selector(layer)]) {
+        id layer = ((id (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("layer"));
+        if (layer != nil && [layer isKindOfClass:[CALayer class]]) {
+            CALayer *ca = (CALayer *)layer;
+            CGFloat cscale = ca.contentsScale;
+            if (cscale > 0.0) {
+                scale = (float)cscale;
+            }
+            CGSize sz = ca.bounds.size;
+            if (sz.width > 0.0 && sz.height > 0.0) {
+                lw = (uint32_t)llround(sz.width);
+                lh = (uint32_t)llround(sz.height);
+            }
+        }
+    }
+    pt_telemetry_record_frame_present(now_ns, dw, dh, scale, lw, lh);
+    static _Atomic uint32_t s_gpu_sample_counter = 0U;
+    uint32_t sample_idx = atomic_fetch_add_explicit(&s_gpu_sample_counter, 1U, memory_order_relaxed);
+    if ((sample_idx & 3U) == 0U &&
+        cmdBuf != nil &&
+        [cmdBuf respondsToSelector:@selector(status)] &&
+        ((NSUInteger (*)(id, SEL))objc_msgSend)(cmdBuf, sel_registerName("status")) < 2U &&
+        [cmdBuf respondsToSelector:@selector(addCompletedHandler:)]) {
+        typedef void (^PTMTLCompletedBlock)(id);
+        PTMTLCompletedBlock blk = ^(id cb) {
+            if (cb == nil) {
+                return;
+            }
+            uint32_t gpu_us = 0U, kernel_us = 0U;
+            if ([cb respondsToSelector:@selector(GPUStartTime)] && [cb respondsToSelector:@selector(GPUEndTime)]) {
+                CFTimeInterval gs = ((CFTimeInterval (*)(id, SEL))objc_msgSend)(cb, sel_registerName("GPUStartTime"));
+                CFTimeInterval ge = ((CFTimeInterval (*)(id, SEL))objc_msgSend)(cb, sel_registerName("GPUEndTime"));
+                if (ge > gs && gs > 0.0) {
+                    double dus = (ge - gs) * 1e6;
+                    if (dus > 0.0 && dus < 1e7) {
+                        gpu_us = (uint32_t)dus;
+                    }
+                }
+            }
+            if ([cb respondsToSelector:@selector(kernelStartTime)] && [cb respondsToSelector:@selector(kernelEndTime)]) {
+                CFTimeInterval ks = ((CFTimeInterval (*)(id, SEL))objc_msgSend)(cb, sel_registerName("kernelStartTime"));
+                CFTimeInterval ke = ((CFTimeInterval (*)(id, SEL))objc_msgSend)(cb, sel_registerName("kernelEndTime"));
+                if (ke > ks && ks > 0.0) {
+                    double dus = (ke - ks) * 1e6;
+                    if (dus > 0.0 && dus < 1e7) {
+                        kernel_us = (uint32_t)dus;
+                    }
+                }
+            }
+            if (gpu_us > 0U || kernel_us > 0U) {
+                pt_telemetry_record_gpu_pass_us(gpu_us, kernel_us);
+            }
+        };
+        ((void (*)(id, SEL, id))objc_msgSend)(cmdBuf, sel_registerName("addCompletedHandler:"), blk);
+    }
+}
+
+- (void) pm_ps_mtl_cb_presentDrawable:(id)drawable {
+    pt_mtl_record_present(self, drawable);
+    SEL sel = sel_registerName("presentDrawable:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_cb_present_imps, self, &pushed);
+    if (origIMP != NULL) {
+        @try {
+            ((void (*)(id, SEL, id))origIMP)(self, sel, drawable);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+}
+
+- (void) pm_ps_mtl_cb_presentDrawable:(id)drawable atTime:(CFTimeInterval)presentationTime {
+    pt_mtl_record_present(self, drawable);
+    SEL sel = sel_registerName("presentDrawable:atTime:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_cb_present_at_imps, self, &pushed);
+    if (origIMP != NULL) {
+        @try {
+            ((void (*)(id, SEL, id, CFTimeInterval))origIMP)(self, sel, drawable, presentationTime);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+}
+
+- (void) pm_ps_mtl_cb_presentDrawable:(id)drawable afterMinimumDuration:(CFTimeInterval)duration {
+    pt_mtl_record_present(self, drawable);
+    SEL sel = sel_registerName("presentDrawable:afterMinimumDuration:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_cb_present_after_imps, self, &pushed);
+    if (origIMP != NULL) {
+        @try {
+            ((void (*)(id, SEL, id, CFTimeInterval))origIMP)(self, sel, drawable, duration);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
 }
 
 - (id) pm_ps_mtl_cb_renderCommandEncoderWithDescriptor:(id)descriptor {
@@ -4112,6 +4293,15 @@ static void ps_swizzle_mtl_command_buffer_class(Class cls) {
     ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_cb_rend_enc_imps, cls,
                                      sel_registerName("renderCommandEncoderWithDescriptor:"),
                                      @selector(pm_ps_mtl_cb_renderCommandEncoderWithDescriptor:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_cb_present_imps, cls,
+                                     sel_registerName("presentDrawable:"),
+                                     @selector(pm_ps_mtl_cb_presentDrawable:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_cb_present_at_imps, cls,
+                                     sel_registerName("presentDrawable:atTime:"),
+                                     @selector(pm_ps_mtl_cb_presentDrawable:atTime:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_cb_present_after_imps, cls,
+                                     sel_registerName("presentDrawable:afterMinimumDuration:"),
+                                     @selector(pm_ps_mtl_cb_presentDrawable:afterMinimumDuration:));
 }
 
 static void ps_swizzle_mtl_compute_encoder_class(Class cls) {

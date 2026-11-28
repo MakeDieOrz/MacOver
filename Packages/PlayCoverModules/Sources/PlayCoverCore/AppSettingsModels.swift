@@ -668,4 +668,5 @@ public enum PlayCoverRestartField: String, CaseIterable, Equatable, Hashable, Se
     case strictEmulationMode
     case strictViewportOrientation
     case strictViewportScaleMode
+    case runtimeTelemetry
 }

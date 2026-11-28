@@ -11,6 +11,7 @@
 #import "UIApplication+Private.h"
 #import "UIEvent+Private.h"
 #import "CoreFoundation/CFRunLoop.h"
+#import "../../Subsystems/PTTelemetryShm.h"
 #import <PlayTools/PlayTools-Swift.h>
 #import <math.h>
 #import <os/lock.h>
@@ -25,6 +26,7 @@ __attribute__((visibility("hidden")))
 @property (nonatomic, assign) uint64_t generation;
 @property (nonatomic, assign) UITouchPhase phase;
 @property (nonatomic, assign) CGPoint point;
+@property (nonatomic, assign) uint64_t enqueueContinuousNs;
 @property (nonatomic, strong, nullable) UIWindow *window;
 @property (nonatomic, strong, nullable) UIView *view;
 @end
@@ -125,6 +127,8 @@ static void eventSendCallback(void *info) {
     }
 
     BOOL dirty = NO;
+    uint64_t maxProcessedEnqueueNs = 0ULL;
+    uint32_t processedCount = 0U;
     for (PTPendingTouchOp *op in ops) {
         uint32_t slot = op.slotId;
         if (slot >= PT_MAX_FAKE_TOUCHES) {
@@ -155,6 +159,10 @@ static void eventSendCallback(void *info) {
                 s_mainTouches[slot] = touch;
                 s_mainGenerations[slot] = op.generation;
                 s_mainLastPoint[slot] = op.point;
+                if (op.enqueueContinuousNs > maxProcessedEnqueueNs) {
+                    maxProcessedEnqueueNs = op.enqueueContinuousNs;
+                }
+                processedCount++;
                 dirty = YES;
             } else {
                 pt_release_abandoned_slot(slot, op.generation);
@@ -196,6 +204,10 @@ static void eventSendCallback(void *info) {
         [touch pm_kif_setLocationInWindow:pointInWindow];
         [touch pm_kif_setPhaseAndUpdateTimestamp:op.phase fingerIndex:slot];
         s_mainLastPoint[slot] = op.point;
+        if (op.enqueueContinuousNs > maxProcessedEnqueueNs) {
+            maxProcessedEnqueueNs = op.enqueueContinuousNs;
+        }
+        processedCount++;
         dirty = YES;
 
         if (op.phase == UITouchPhaseEnded || op.phase == UITouchPhaseCancelled) {
@@ -206,6 +218,17 @@ static void eventSendCallback(void *info) {
 
     if (dirty) {
         pt_flush_main_touches();
+    }
+    if (processedCount > 0U && maxProcessedEnqueueNs > 0ULL) {
+        uint64_t flushNowNs = pt_telemetry_continuous_ns_now();
+        for (PTPendingTouchOp *op in ops) {
+            if (op.enqueueContinuousNs > 0ULL && flushNowNs >= op.enqueueContinuousNs) {
+                uint64_t dtUs = (flushNowNs - op.enqueueContinuousNs) / 1000ULL;
+                if (dtUs < 10000000ULL) {
+                    pt_telemetry_record_input_latency_us((uint32_t)dtUs);
+                }
+            }
+        }
     }
 }
 
@@ -266,6 +289,7 @@ static void eventSendCallback(void *info) {
         op.generation = gen;
         op.phase = UITouchPhaseBegan;
         op.point = point;
+        op.enqueueContinuousNs = pt_telemetry_continuous_ns_now();
         op.window = window;
         op.view = view;
         [s_pendingOps addObject:op];
@@ -295,6 +319,7 @@ static void eventSendCallback(void *info) {
             if (prev.slotId == slot && prev.generation == gen) {
                 if (prev.phase == UITouchPhaseMoved) {
                     prev.point = point;
+                    prev.enqueueContinuousNs = pt_telemetry_continuous_ns_now();
                     if (window != nil) {
                         prev.window = window;
                     }
@@ -314,6 +339,7 @@ static void eventSendCallback(void *info) {
         op.generation = gen;
         op.phase = phase;
         op.point = point;
+        op.enqueueContinuousNs = pt_telemetry_continuous_ns_now();
         op.window = window;
         op.view = view;
         [s_pendingOps addObject:op];

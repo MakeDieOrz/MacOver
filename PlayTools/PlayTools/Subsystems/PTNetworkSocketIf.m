@@ -2090,8 +2090,10 @@ static int pt_getifaddrs(struct ifaddrs **ifap) {
     struct ifaddrs *orig_head = *ifap;
     struct ifaddrs *new_head = NULL;
     struct ifaddrs *tail = NULL;
+    BOOL skipped_hidden = NO;
     for (struct ifaddrs *cur = orig_head; cur != NULL; cur = cur->ifa_next) {
         if (pt_is_hidden_ifname(cur->ifa_name)) {
+            skipped_hidden = YES;
             continue;
         }
         if (new_head == NULL) {
@@ -2100,6 +2102,9 @@ static int pt_getifaddrs(struct ifaddrs **ifap) {
             tail->ifa_next = cur;
         }
         tail = cur;
+    }
+    if (skipped_hidden) {
+        pt_shield_hit(PT_SHIELD_IFADDRS_UTUN_CLOAK);
     }
     if (tail != NULL) {
         tail->ifa_next = NULL;

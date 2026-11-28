@@ -537,9 +537,11 @@ __attribute__((visibility("hidden")))
             } while (0);
 
             if (failErr != nil) {
+                pt_shield_hit(PT_SHIELD_WK_SANDBOX_BLOCKED);
                 ps_vfile_fail_on_main(urlSchemeTask, state, failErr);
                 return;
             }
+            pt_shield_hit(PT_SHIELD_WK_VFILE_SERVED);
 
             if (!ps_vfile_is_state_active(state)) {
                 return;
@@ -1847,9 +1849,11 @@ static void ps_finish_wkwebview_init(id initialized, id cfg) {
         id cfg = [self respondsToSelector:@selector(configuration)]
             ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(configuration))
             : nil;
+        pt_shield_hit(PT_SHIELD_WK_UA_SPOOF);
         [self pm_wk_setCustomUserAgent:ps_build_default_wk_user_agent(cfg)];
         return;
     }
+    pt_shield_hit(PT_SHIELD_WK_UA_SPOOF);
     NSString *sanitized = ps_sanitize_mac_token_in_ua(customUserAgent);
     objc_setAssociatedObject(self, &kPSWKExplicitCustomUAKey, sanitized, OBJC_ASSOCIATION_COPY_NONATOMIC);
     [self pm_wk_setCustomUserAgent:sanitized];

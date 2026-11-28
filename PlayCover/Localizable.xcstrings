@@ -28879,6 +28879,35 @@
         }
       }
     },
+    "restart.field.runtimeTelemetry": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Runtime Telemetry"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ランタイムテレメトリ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行时遥测"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "執行期遙測"
+          }
+        }
+      }
+    },
     "restart.field.resolution": {
       "extractionState": "manual",
       "localizations": {

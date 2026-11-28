@@ -140,6 +140,8 @@
 		AA71A1992F00000C00623C15 /* PTArm64StubMath.c in Sources */ = {isa = PBXBuildFile; fileRef = AA71A1982F00000C00623C15 /* PTArm64StubMath.c */; };
 		AA71A19B2F00000C00623C15 /* PTCodeSignParser.c in Sources */ = {isa = PBXBuildFile; fileRef = AA71A19A2F00000C00623C15 /* PTCodeSignParser.c */; };
 		AA71A19D2F00000C00623C15 /* PTDetectionRules.c in Sources */ = {isa = PBXBuildFile; fileRef = AA71A19C2F00000C00623C15 /* PTDetectionRules.c */; };
+		AA71A2212F00000E00623C15 /* PTTelemetryShm.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A2202F00000E00623C15 /* PTTelemetryShm.h */; };
+		AA71A2232F00000E00623C15 /* PTTelemetryShm.c in Sources */ = {isa = PBXBuildFile; fileRef = AA71A2222F00000E00623C15 /* PTTelemetryShm.c */; };
 		AA71A1612F00000C00623C15 /* PTCommon.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1602F00000C00623C15 /* PTCommon.h */; };
 		AA71A1632F00000C00623C15 /* PTDyldInternal.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1622F00000C00623C15 /* PTDyldInternal.h */; };
 		AA71A1652F00000C00623C15 /* PTEntitlementsInternal.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1642F00000C00623C15 /* PTEntitlementsInternal.h */; };
@@ -332,6 +334,8 @@
 		AA71A1982F00000C00623C15 /* PTArm64StubMath.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PTArm64StubMath.c; sourceTree = "<group>"; };
 		AA71A19A2F00000C00623C15 /* PTCodeSignParser.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PTCodeSignParser.c; sourceTree = "<group>"; };
 		AA71A19C2F00000C00623C15 /* PTDetectionRules.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PTDetectionRules.c; sourceTree = "<group>"; };
+		AA71A2202F00000E00623C15 /* PTTelemetryShm.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTTelemetryShm.h; sourceTree = "<group>"; };
+		AA71A2222F00000E00623C15 /* PTTelemetryShm.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PTTelemetryShm.c; sourceTree = "<group>"; };
 		AA71A1602F00000C00623C15 /* PTCommon.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTCommon.h; sourceTree = "<group>"; };
 		AA71A1622F00000C00623C15 /* PTDyldInternal.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTDyldInternal.h; sourceTree = "<group>"; };
 		AA71A1642F00000C00623C15 /* PTEntitlementsInternal.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTEntitlementsInternal.h; sourceTree = "<group>"; };
@@ -755,6 +759,7 @@
 				AA71A1922F00000C00623C15 /* PTArm64StubMath.h */,
 				AA71A1942F00000C00623C15 /* PTCodeSignParser.h */,
 				AA71A1962F00000C00623C15 /* PTDetectionRules.h */,
+				AA71A2202F00000E00623C15 /* PTTelemetryShm.h */,
 				AA71A1602F00000C00623C15 /* PTCommon.h */,
 				AA71A1622F00000C00623C15 /* PTDyldInternal.h */,
 				AA71A1642F00000C00623C15 /* PTEntitlementsInternal.h */,
@@ -783,6 +788,7 @@
 				AA71A1982F00000C00623C15 /* PTArm64StubMath.c */,
 				AA71A19A2F00000C00623C15 /* PTCodeSignParser.c */,
 				AA71A19C2F00000C00623C15 /* PTDetectionRules.c */,
+				AA71A2222F00000E00623C15 /* PTTelemetryShm.c */,
 				AA71A1702F00000C00623C15 /* PTDyldLoaders.m */,
 				AA71A1722F00000C00623C15 /* PTFSAttrStatfs.m */,
 				AA71A1742F00000C00623C15 /* PTFSMutatorsWalkers.m */,
@@ -915,6 +921,7 @@
 				AA71A1932F00000C00623C15 /* PTArm64StubMath.h in Headers */,
 				AA71A1952F00000C00623C15 /* PTCodeSignParser.h in Headers */,
 				AA71A1972F00000C00623C15 /* PTDetectionRules.h in Headers */,
+				AA71A2212F00000E00623C15 /* PTTelemetryShm.h in Headers */,
 				AA71A1612F00000C00623C15 /* PTCommon.h in Headers */,
 				AA71A1632F00000C00623C15 /* PTDyldInternal.h in Headers */,
 				AA71A1652F00000C00623C15 /* PTEntitlementsInternal.h in Headers */,
@@ -1290,6 +1297,7 @@
 				"$(SRCROOT)/PlayTools/Subsystems/PTArm64StubMath.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTCodeSignParser.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTDetectionRules.h",
+				"$(SRCROOT)/PlayTools/Subsystems/PTTelemetryShm.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTSFSymbols13Allowlist.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTCommon.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTDyldInternal.h",
@@ -1319,6 +1327,7 @@
 				"$(SRCROOT)/PlayTools/Subsystems/PTArm64StubMath.c",
 				"$(SRCROOT)/PlayTools/Subsystems/PTCodeSignParser.c",
 				"$(SRCROOT)/PlayTools/Subsystems/PTDetectionRules.c",
+				"$(SRCROOT)/PlayTools/Subsystems/PTTelemetryShm.c",
 				"$(SRCROOT)/PlayTools/Subsystems/PTDyldLoaders.m",
 				"$(SRCROOT)/PlayTools/Subsystems/PTFSAttrStatfs.m",
 				"$(SRCROOT)/PlayTools/Subsystems/PTFSMutatorsWalkers.m",
@@ -1428,6 +1437,7 @@
 				AA71A1992F00000C00623C15 /* PTArm64StubMath.c in Sources */,
 				AA71A19B2F00000C00623C15 /* PTCodeSignParser.c in Sources */,
 				AA71A19D2F00000C00623C15 /* PTDetectionRules.c in Sources */,
+				AA71A2232F00000E00623C15 /* PTTelemetryShm.c in Sources */,
 				AA71A1712F00000C00623C15 /* PTDyldLoaders.m in Sources */,
 				AA71A1732F00000C00623C15 /* PTFSAttrStatfs.m in Sources */,
 				AA71A1752F00000C00623C15 /* PTFSMutatorsWalkers.m in Sources */,

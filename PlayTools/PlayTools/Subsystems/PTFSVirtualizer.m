@@ -1484,10 +1484,14 @@ const char *pt_copy_virtual_mobileprovision_path(char *buf, size_t bufsize) {
     if (!pt_has_backup_mobileprovision() || s_virtual_private_bundle_len == 0) {
         return NULL;
     }
-    return pt_join_path_fast(buf, bufsize,
-                             s_virtual_private_bundle_dir,
-                             s_virtual_private_bundle_len,
-                             "/embedded.mobileprovision");
+    const char *joined = pt_join_path_fast(buf, bufsize,
+                                           s_virtual_private_bundle_dir,
+                                           s_virtual_private_bundle_len,
+                                           "/embedded.mobileprovision");
+    if (joined != NULL) {
+        pt_shield_hit(PT_SHIELD_MOBILEPROVISION_SPOOF);
+    }
+    return joined;
 }
 
 static BOOL pt_bundle_relpath_is_swift_reexport_proxy(NSString *relPath) {

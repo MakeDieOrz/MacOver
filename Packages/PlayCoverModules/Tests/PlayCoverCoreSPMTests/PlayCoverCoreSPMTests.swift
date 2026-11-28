@@ -332,7 +332,7 @@ struct PlayCoverCoreSPMTests {
         #expect(!ReportedIOSVersionMode.isMinimumOSVersion("12.4", higherThan: 13, minor: 7))
         #expect(!ReportedIOSVersionMode.isMinimumOSVersion("", higherThan: 13, minor: 7))
 
-        #expect(PlayCoverRestartField.allCases.count == 33)
+        #expect(PlayCoverRestartField.allCases.count == 34)
         #expect(PlayCoverRestartField.allCases.contains(.networkProxy))
         #expect(PlayCoverRestartField.allCases.contains(.windowCompatibility))
         #expect(PlayCoverRestartField.allCases.contains(.frameRateTarget))
@@ -346,6 +346,7 @@ struct PlayCoverCoreSPMTests {
         #expect(PlayCoverRestartField.allCases.contains(.strictViewportOrientation))
         #expect(PlayCoverRestartField.allCases.contains(.strictViewportScaleMode))
         #expect(PlayCoverRestartField.allCases.contains(.injectIosFrameworks))
+        #expect(PlayCoverRestartField.allCases.contains(.runtimeTelemetry))
     }
 
     @Test

@@ -954,7 +954,17 @@ __attribute__((visibility("hidden"))) void pt_sanitize_vm_read_buffer(uintptr_t 
         return;
     }
 
-    uintptr_t mh_end = mh_base + real_hdr_total;
+    size_t backup_len = 0;
+    const uint8_t *backup_hdr = (mh == pt_get_main_executable_header())
+        ? pt_get_cached_backup_main_mach_header(&backup_len)
+        : NULL;
+    size_t eff_hdr_total = (backup_hdr != NULL && backup_len >= sizeof(struct mach_header_64) && backup_len > real_hdr_total)
+        ? backup_len
+        : real_hdr_total;
+    if (mh_base > UINTPTR_MAX - eff_hdr_total) {
+        return;
+    }
+    uintptr_t mh_end = mh_base + eff_hdr_total;
     uintptr_t ov_start = (read_start > mh_base) ? read_start : mh_base;
     uintptr_t ov_end = (read_end < mh_end) ? read_end : mh_end;
     if (ov_start < ov_end) {
@@ -963,11 +973,8 @@ __attribute__((visibility("hidden"))) void pt_sanitize_vm_read_buffer(uintptr_t 
         size_t ov_len = (size_t)(ov_end - ov_start);
         BOOL handled_hdr = NO;
 
-        if (mh == pt_get_main_executable_header()) {
-            size_t backup_len = 0;
-            const uint8_t *backup_hdr = pt_get_cached_backup_main_mach_header(&backup_len);
-            if (backup_hdr != NULL && backup_len >= sizeof(struct mach_header_64)) {
-                const uint8_t *copy_src = backup_hdr;
+        if (backup_hdr != NULL && backup_len >= sizeof(struct mach_header_64)) {
+            const uint8_t *copy_src = backup_hdr;
                 size_t copy_total = backup_len;
                 uint8_t stack_bkp[16384];
                 uint8_t *heap_bkp = NULL;
@@ -991,9 +998,8 @@ __attribute__((visibility("hidden"))) void pt_sanitize_vm_read_buffer(uintptr_t 
                 } else {
                     memset(dst + dst_off, 0, ov_len);
                 }
-                free(heap_bkp);
-                handled_hdr = YES;
-            }
+            free(heap_bkp);
+            handled_hdr = YES;
         }
 
         if (!handled_hdr) {
@@ -1440,6 +1446,7 @@ kern_return_t pt_vm_region_64_with_caller(vm_map_read_t target_task,
             (void)pt_sanitize_vm_region_info((uintptr_t)cur_addr, (uintptr_t)cur_size, flavor, info, *infoCnt, NO);
             return kr;
         }
+        pt_shield_hit(PT_SHIELD_MACH_VM_REGION_CLOAK);
         if (object_name != NULL && MACH_PORT_VALID(*object_name)) {
             mach_port_deallocate(mach_task_self(), *object_name);
             *object_name = MACH_PORT_NULL;
@@ -1489,6 +1496,7 @@ kern_return_t pt_vm_region_recurse_64_with_caller(vm_map_read_t target_task,
             (void)pt_sanitize_vm_region_info((uintptr_t)cur_addr, (uintptr_t)cur_size, 0, (vm_region_info_t)info, *infoCnt, YES);
             return kr;
         }
+        pt_shield_hit(PT_SHIELD_MACH_VM_REGION_CLOAK);
         if (cur_size == 0 || cur_addr + cur_size <= cur_addr) {
             return KERN_INVALID_ADDRESS;
         }
@@ -1536,6 +1544,7 @@ kern_return_t pt_mach_vm_region_with_caller(vm_map_read_t target_task,
             (void)pt_sanitize_vm_region_info((uintptr_t)cur_addr, (uintptr_t)cur_size, flavor, info, *infoCnt, NO);
             return kr;
         }
+        pt_shield_hit(PT_SHIELD_MACH_VM_REGION_CLOAK);
         if (object_name != NULL && MACH_PORT_VALID(*object_name)) {
             mach_port_deallocate(mach_task_self(), *object_name);
             *object_name = MACH_PORT_NULL;
@@ -1585,6 +1594,7 @@ kern_return_t pt_mach_vm_region_recurse_with_caller(vm_map_read_t target_task,
             (void)pt_sanitize_vm_region_info((uintptr_t)cur_addr, (uintptr_t)cur_size, 0, (vm_region_info_t)info, *infoCnt, YES);
             return kr;
         }
+        pt_shield_hit(PT_SHIELD_MACH_VM_REGION_CLOAK);
         if (cur_size == 0 || cur_addr + cur_size <= cur_addr) {
             return KERN_INVALID_ADDRESS;
         }

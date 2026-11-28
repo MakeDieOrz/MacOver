@@ -1108,6 +1108,9 @@ static NSArray *ps_filter_audio_ports_array(NSArray *ports, BOOL keepOneFallback
     if (keepOneFallback && filtered.count == 0 && ports.count > 0) {
         [filtered addObject:ports.firstObject];
     }
+    if (filtered.count < ports.count) {
+        pt_shield_hit(PT_SHIELD_AUDIO_ROUTE_SPOOF);
+    }
     return [filtered copy];
 }
 
@@ -2324,7 +2327,11 @@ static NSArray<UIFontDescriptor *> *ps_filter_matching_uifont_descriptors(NSArra
             [filtered addObject:entry];
         }
     }
-    return (filtered != nil) ? [filtered copy] : orig;
+    if (filtered != nil) {
+        pt_shield_hit(PT_SHIELD_DESKTOP_FONT_FILTERED);
+        return [filtered copy];
+    }
+    return orig;
 }
 
 - (NSArray<UIFontDescriptor *> *) pm_ps_uifontdesc_matchingFontDescriptorsWithMandatoryKeys:(NSSet *)mandatoryKeys {

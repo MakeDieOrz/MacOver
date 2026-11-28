@@ -603,6 +603,7 @@ static int pt_fs_proc_pidinfo_ex(int pid,
                 exhausted = NO;
                 break;
             }
+            pt_shield_hit(PT_SHIELD_PROC_PIDINFO_CLOAK);
             if (raddr > UINT64_MAX - rsize || raddr + rsize <= query_arg) {
                 errno = ESRCH;
                 return raw_syscall_abi ? -1 : 0;

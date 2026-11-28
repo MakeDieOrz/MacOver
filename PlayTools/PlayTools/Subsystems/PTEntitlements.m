@@ -538,6 +538,7 @@ static CFTypeRef pt_SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef 
     BOOL bypass = pt_is_bypass_enabled();
     BOOL is_sys = pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
     if (bypass && key != nil && !is_sys && pt_is_hidden_entitlement_key(key)) {
+        pt_shield_hit(PT_SHIELD_SECTASK_ENTITLEMENT_CLOAK);
         PT_DEBUG_TRACE("entitlements", "hid SecTask entitlement=%s", [key UTF8String] ?: "<nil>");
         if (error != NULL) {
             *error = NULL;
@@ -549,6 +550,7 @@ static CFTypeRef pt_SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef 
     if (val != NULL && bypass && !is_sys && key != nil) {
         id sanVal = pt_sanitize_entitlement_value_for_key(key, (__bridge id)val);
         if (sanVal != (__bridge id)val && ![sanVal isEqual:(__bridge id)val]) {
+            pt_shield_hit(PT_SHIELD_SECTASK_ENTITLEMENT_CLOAK);
             CFRelease(val);
             val = CFBridgingRetain(sanVal);
         }
@@ -557,6 +559,7 @@ static CFTypeRef pt_SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef 
         id fallback = bypass ? pt_get_synthesized_app_entitlements_dict()[key]
                              : pt_get_fallback_entitlements_dict()[key];
         if (fallback != nil) {
+            pt_shield_hit(PT_SHIELD_SECTASK_ENTITLEMENT_CLOAK);
             if (localErr != NULL) {
                 CFRelease(localErr);
                 localErr = NULL;
@@ -1810,10 +1813,12 @@ int pt_csops_with_caller(pid_t pid, unsigned int ops, void *useraddr, size_t use
         (pid == 0 || pid == getpid())) {
         int handled = pt_handle_spoofed_csops_query(pid, ops, useraddr, usersize, NO, NULL);
         if (handled != -2) {
+            pt_shield_hit(PT_SHIELD_CSOPS_FLAGS_SPOOF);
             return handled;
         }
         int ret = csops(pid, ops, useraddr, usersize);
         if (ret == 0 && ops == PT_CS_OPS_STATUS && useraddr != NULL && usersize >= sizeof(uint32_t)) {
+            pt_shield_hit(PT_SHIELD_CSOPS_FLAGS_SPOOF);
             uint32_t *flags = (uint32_t *)useraddr;
             *flags &= ~PT_CS_DESKTOP_CLEAR_MASK;
             *flags |= PT_CS_VALID;
@@ -1841,10 +1846,12 @@ int pt_csops_audittoken_with_caller(pid_t pid,
         (pid == 0 || pid == getpid())) {
         int handled = pt_handle_spoofed_csops_query(pid, ops, useraddr, usersize, YES, token);
         if (handled != -2) {
+            pt_shield_hit(PT_SHIELD_CSOPS_FLAGS_SPOOF);
             return handled;
         }
         int ret = csops_audittoken(pid, ops, useraddr, usersize, token);
         if (ret == 0 && ops == PT_CS_OPS_STATUS && useraddr != NULL && usersize >= sizeof(uint32_t)) {
+            pt_shield_hit(PT_SHIELD_CSOPS_FLAGS_SPOOF);
             uint32_t *flags = (uint32_t *)useraddr;
             *flags &= ~PT_CS_DESKTOP_CLEAR_MASK;
             *flags |= PT_CS_VALID;
@@ -1866,6 +1873,7 @@ __attribute__((visibility("hidden")))
 int pt_ptrace_with_caller(int request, pid_t pid, caddr_t addr, int data, const void *caller) {
     (void)caller;
     if (request == PT_DENY_ATTACH && pt_is_bypass_enabled()) {
+        pt_shield_hit(PT_SHIELD_ANTI_DEBUG_PTRACE_EXC);
         PT_DEBUG_TRACE("entitlements", "bypassed ptrace PT_DENY_ATTACH pid=%d", pid);
         return 0;
     }

@@ -504,6 +504,10 @@ struct PlayCoverSandboxSPMTests {
             $0.contains("file-read*") && $0.contains("/PlayChain/com.example.game.key")
         }
         #expect(playChainKeyAllowed)
+        let telemetryShmAllowed = sbpl.contains {
+            $0.contains("file-write*") && $0.contains("/Telemetry/com.example.game.shm")
+        }
+        #expect(telemetryShmAllowed)
         let allowIdx = try #require(sbpl.firstIndex {
             $0.contains("allow file*") && $0.contains("/Keymapping/com.example.game")
         })

@@ -4213,7 +4213,7 @@ def build_mock_app(work_dir: Path, playtools_fw: Path) -> Path:
     return target_bin
 
 
-def parse_scenarios_spec(spec: Optional[str], max_scenario: int = 16) -> set[int]:
+def parse_scenarios_spec(spec: Optional[str], max_scenario: int = 17) -> set[int]:
     if not spec:
         return set(range(1, max_scenario + 1))
     selected: set[int] = set()
@@ -4366,7 +4366,7 @@ def run_scenarios(
     jobs: int = 1,
     cover_use_bridge: Optional[Path] = None,
 ) -> list[ScenarioResult]:
-    selected = selected_scenarios if selected_scenarios is not None else set(range(1, 17))
+    selected = selected_scenarios if selected_scenarios is not None else set(range(1, 18))
     results: list[ScenarioResult] = []
     isolated_home = work_dir / "IsolatedHome"
     isolated_home.mkdir(parents=True, exist_ok=True)
@@ -8046,6 +8046,286 @@ int main(int argc, char *argv[]) {
         )
         return [(16, res16, [f"  Scenario 16 payload: {payload16}"])]
 
+    def run_s17() -> list[tuple[int, ScenarioResult, list[str]]]:
+        t17 = time.monotonic()
+        tool_env17, sdk_path17, fw_parent17 = resolve_sdk_and_tool_env(playtools_fw)
+        ios_sup_fw17 = f"{sdk_path17}/System/iOSSupport/System/Library/Frameworks"
+        b17_dir = work_dir / "Scenario17Telemetry"
+        b17_app_dir = b17_dir / "MockTelemetry.app"
+        b17_app_dir.mkdir(parents=True, exist_ok=True)
+        with open(b17_app_dir / "Info.plist", "wb") as fp:
+            plistlib.dump({
+                "CFBundleIdentifier": "app.makedie.harness.telemetry",
+                "CFBundleExecutable": "MockTelemetry",
+                "CFBundleName": "MockTelemetry",
+                "CFBundlePackageType": "APPL",
+                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": "1",
+                "LSRequiresIPhoneOS": True,
+                "UIDeviceFamily": [1, 2],
+            }, fp)
+
+        b17_m = b17_dir / "mock_telemetry.m"
+        b17_m.write_text(r'''
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#include <fcntl.h>
+#include <libproc.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <objc/runtime.h>
+#include <sys/proc_info.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+extern const struct mach_header_64 _mh_execute_header;
+
+static BOOL check_zero_shm_fds(void) {
+    pid_t pid = getpid();
+    int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (bytes <= 0) {
+        return YES;
+    }
+    struct proc_fdinfo *fds = (struct proc_fdinfo *)calloc(1, (size_t)bytes + sizeof(struct proc_fdinfo) * 16U);
+    if (!fds) {
+        return NO;
+    }
+    int used = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, bytes + (int)(sizeof(struct proc_fdinfo) * 16U));
+    BOOL clean = YES;
+    if (used > 0) {
+        int count = used / (int)sizeof(struct proc_fdinfo);
+        for (int i = 0; i < count; i++) {
+            if (fds[i].proc_fdtype == PROX_FDTYPE_VNODE) {
+                char pbuf[PATH_MAX] = {0};
+                if (fcntl(fds[i].proc_fd, F_GETPATH, pbuf) == 0 &&
+                    (strstr(pbuf, ".shm") != NULL || strstr(pbuf, "/Telemetry/") != NULL)) {
+                    clean = NO;
+                    break;
+                }
+            }
+        }
+    }
+    free(fds);
+    return clean;
+}
+
+static BOOL check_shm_vm_invisible(void) {
+    pid_t pid = getpid();
+    uint64_t arg = 0;
+    for (int i = 0; i < 2048; i++) {
+        struct proc_regionwithpathinfo rpi;
+        memset(&rpi, 0, sizeof(rpi));
+        int pr = proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, arg, &rpi, (int)sizeof(rpi));
+        if (pr <= 0) {
+            break;
+        }
+        if (rpi.prp_vip.vip_path[0] != '\0' &&
+            (strstr(rpi.prp_vip.vip_path, ".shm") != NULL ||
+             strstr(rpi.prp_vip.vip_path, "/Telemetry/") != NULL)) {
+            return NO;
+        }
+        if (rpi.prp_prinfo.pri_size == 0 ||
+            rpi.prp_prinfo.pri_address + rpi.prp_prinfo.pri_size <= arg) {
+            break;
+        }
+        arg = rpi.prp_prinfo.pri_address + rpi.prp_prinfo.pri_size;
+    }
+    return YES;
+}
+
+static BOOL check_r4_med_02_header_clean(void) {
+    const struct mach_header_64 *mh = &_mh_execute_header;
+    if (mh->magic != MH_MAGIC_64 || mh->sizeofcmds == 0) {
+        return NO;
+    }
+    const uint8_t *base = (const uint8_t *)mh;
+    size_t total = sizeof(struct mach_header_64) + (size_t)mh->sizeofcmds;
+    size_t off = sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < mh->ncmds && off + sizeof(struct load_command) <= total; i++) {
+        const struct load_command *lc = (const struct load_command *)(base + off);
+        if (lc->cmdsize < sizeof(struct load_command) || off + lc->cmdsize > total) {
+            break;
+        }
+        if (lc->cmd == LC_LOAD_DYLIB || lc->cmd == LC_LOAD_WEAK_DYLIB) {
+            const struct dylib_command *dc = (const struct dylib_command *)lc;
+            uint32_t noff = dc->dylib.name.offset;
+            if (noff < lc->cmdsize) {
+                const char *nm = (const char *)lc + noff;
+                if (strstr(nm, "PlayTools") != NULL) {
+                    return NO;
+                }
+            }
+        } else if (lc->cmd == LC_BUILD_VERSION && lc->cmdsize >= sizeof(struct build_version_command)) {
+            const struct build_version_command *bv = (const struct build_version_command *)lc;
+            if (bv->platform == 6U) { // PLATFORM_MACCATALYST
+                return NO;
+            }
+        }
+        off += lc->cmdsize;
+    }
+    return YES;
+}
+
+int main(int argc, char *argv[]) {
+    @autoreleasepool {
+        (void)argc;
+        (void)argv;
+        char mach[128] = {0};
+        size_t machLen = sizeof(mach);
+        uint64_t memSz = 0;
+        size_t memLen = sizeof(memSz);
+
+        for (int i = 0; i < 12; i++) {
+            machLen = sizeof(mach);
+            sysctlbyname("hw.machine", mach, &machLen, NULL, 0);
+            memLen = sizeof(memSz);
+            sysctlbyname("hw.memsize", &memSz, &memLen, NULL, 0);
+        }
+        usleep(550000);
+        for (int i = 0; i < 16; i++) {
+            machLen = sizeof(mach);
+            sysctlbyname("hw.machine", mach, &machLen, NULL, 0);
+        }
+        for (int i = 0; i < 4; i++) {
+            memLen = sizeof(memSz);
+            sysctlbyname("hw.memsize", &memSz, &memLen, NULL, 0);
+        }
+
+        BOOL zeroShmFds = check_zero_shm_fds();
+        BOOL vmInvisible = check_shm_vm_invisible();
+        BOOL headerClean = check_r4_med_02_header_clean();
+
+        Method thm = class_getInstanceMethod([NSProcessInfo class], @selector(thermalState));
+        IMP impA = method_getImplementation(thm);
+        IMP prevSet = (thm != NULL && impA != NULL) ? method_setImplementation(thm, impA) : NULL;
+        IMP impB = (thm != NULL) ? method_getImplementation(thm) : NULL;
+        BOOL r4Med03OK = (impA != NULL && prevSet == impA && impB == impA &&
+                          [[NSProcessInfo processInfo] thermalState] == NSProcessInfoThermalStateNominal);
+
+        NSDictionary *out = @{
+            @"pid": @(getpid()),
+            @"machine": [NSString stringWithUTF8String:mach],
+            @"zeroShmFds": @(zeroShmFds),
+            @"vmInvisible": @(vmInvisible),
+            @"headerClean": @(headerClean),
+            @"r4Med03OK": @(r4Med03OK),
+        };
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
+        printf("HARNESS_JSON:%s\n", [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding].UTF8String);
+        fflush(stdout);
+    }
+    return 0;
+}
+''', encoding="utf-8")
+
+        b17_bin = b17_app_dir / "MockTelemetry"
+        run_cmd([
+            "xcrun", "clang", "-fobjc-arc", "-fmodules", "-O2", "-w",
+            "-target", "arm64-apple-ios15.0-macabi",
+            "-isysroot", sdk_path17,
+            "-iframework", ios_sup_fw17,
+            "-F", fw_parent17,
+            "-framework", "Foundation",
+            "-framework", "UIKit",
+            "-Wl,-needed_framework,PlayTools",
+            "-Wl,-rpath,@executable_path/Frameworks",
+            f"-Wl,-rpath,{fw_parent17}",
+            str(b17_m),
+            "-o", str(b17_bin),
+        ], env=tool_env17)
+        run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b17_app_dir)], env=tool_env17)
+
+        iso_root_17 = work_dir / "IsolatedHome17"
+        data_home_17 = iso_root_17 / "Library/Containers/app.makedie.harness.telemetry/Data"
+        data_home_17.mkdir(parents=True, exist_ok=True)
+        plist17_dir = iso_root_17 / "Library/Containers/app.makedie.MacOver/App Settings"
+        plist17_dir.mkdir(parents=True, exist_ok=True)
+        plist17 = plist17_dir / "app.makedie.harness.telemetry.plist"
+        with open(plist17, "wb") as fp:
+            plistlib.dump({"bypass": True, "enableRuntimeTelemetry": True}, fp)
+
+        shm_path = iso_root_17 / "Library/Containers/app.makedie.MacOver/Telemetry/app.makedie.harness.telemetry.shm"
+        if shm_path.exists():
+            shm_path.unlink()
+
+        env17_live = make_env(
+            data_home_17, plist17, work_dir / "tmp_s17_live", work_dir / "marker_17_live.txt",
+            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.telemetry",
+            PLAYTOOLS_SAFE_MODE="0",
+        )
+        proc17_live = run_cmd([str(b17_bin)], env=env17_live, check=False)
+        info17_live = parse_harness_json(proc17_live.stdout) if proc17_live.returncode == 0 else {"stderr": proc17_live.stderr}
+
+        shm_checks: dict[str, Any] = {}
+        if shm_path.is_file():
+            raw_shm = shm_path.read_bytes()
+            shm_checks["size"] = len(raw_shm)
+            if len(raw_shm) == 16384:
+                magic, ver, shm_pid, flags, seq = struct.unpack_from("<IIiIQ", raw_shm, 0)
+                probes = struct.unpack_from("<64Q", raw_shm, 256)
+                top_sysctl_0_id, _, top_sysctl_0_hits = struct.unpack_from("<IIQ", raw_shm, 896)
+                shm_checks.update({
+                    "magicHex": hex(magic),
+                    "version": ver,
+                    "pid": shm_pid,
+                    "flags": flags,
+                    "seq": seq,
+                    "probeSysctlHwCpu": probes[0],
+                    "topSysctl0Id": top_sysctl_0_id,
+                    "topSysctl0Hits": top_sysctl_0_hits,
+                })
+
+        # Subcase B: strictEmulationMode suppresses .shm unless allowStealthTelemetryInStrictMode is enabled.
+        if shm_path.exists():
+            shm_path.unlink()
+        plist17_strict = plist17_dir / "app.makedie.harness.telemetry.strict.plist"
+        with open(plist17_strict, "wb") as fp:
+            plistlib.dump({
+                "bypass": True,
+                "strictEmulationMode": True,
+                "enableRuntimeTelemetry": True,
+                "allowStealthTelemetryInStrictMode": False,
+            }, fp)
+        env17_strict = make_env(
+            data_home_17, plist17_strict, work_dir / "tmp_s17_strict", work_dir / "marker_17_strict.txt",
+            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.telemetry",
+            PLAYTOOLS_SAFE_MODE="0",
+        )
+        proc17_strict = run_cmd([str(b17_bin)], env=env17_strict, check=False)
+        strict_suppressed = (not shm_path.exists())
+
+        checks17 = [
+            proc17_live.returncode == 0,
+            info17_live.get("zeroShmFds") is True,
+            info17_live.get("vmInvisible") is True,
+            info17_live.get("headerClean") is True,
+            info17_live.get("r4Med03OK") is True,
+            shm_checks.get("size") == 16384,
+            shm_checks.get("magicHex") == hex(0x4D43544D),
+            shm_checks.get("version") == 1,
+            shm_checks.get("pid") == info17_live.get("pid"),
+            (shm_checks.get("flags", 0) & 0x3) == 0x3,
+            shm_checks.get("seq", 0) >= 4 and (shm_checks.get("seq", 1) % 2) == 0,
+            shm_checks.get("probeSysctlHwCpu", 0) >= 36,
+            shm_checks.get("topSysctl0Hits", 0) > 0,
+            proc17_strict.returncode == 0,
+            strict_suppressed is True,
+        ]
+        payload17 = {
+            "live": info17_live,
+            "shm": shm_checks,
+            "strictSuppressed": strict_suppressed,
+        }
+        res17 = ScenarioResult(
+            name="17. Stealth SHM Seqlock telemetry, 0-FD/VM cloak, 64-probe shield, Strict suppression, R4-MED-02/03",
+            passed=all(checks17),
+            duration_sec=time.monotonic() - t17,
+            details=json.dumps(payload17, sort_keys=True),
+        )
+        return [(17, res17, [f"  Scenario 17 payload: {payload17}"])]
+
     tasks = []
     if selected & {1, 2, 3}:
         tasks.append(run_chain_1_to_3)
@@ -8063,6 +8343,7 @@ int main(int argc, char *argv[]) {
         14: run_s14,
         15: run_s15,
         16: run_s16,
+        17: run_s17,
     }
     for sid in sorted(selected):
         if sid in runners:

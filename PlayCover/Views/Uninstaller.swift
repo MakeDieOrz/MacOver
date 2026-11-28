@@ -25,6 +25,7 @@ nonisolated class Uninstaller {
         PlayTools.playCoverContainer.appendingPathComponent("Keymapping"),
         PlayTools.playCoverContainer.appendingPathComponent("PlayChain"),
         PlayTools.playCoverContainer.appendingPathComponent("SVCPatches"),
+        PlayTools.playCoverContainer.appendingPathComponent("Telemetry"),
         PlayTools.playCoverContainer.appendingPathComponent("PlayTools").appendingPathComponent("UserPlugins")
     ]
     private static let cacheURLs: [URL] = [
@@ -585,6 +586,13 @@ nonisolated class Uninstaller {
                 firstError = error
             }
         }
+        let telemetryShmFile = PlayTools.playCoverContainer
+            .appendingPathComponent("Telemetry", isDirectory: true)
+            .appendingPathComponent("\(bundleId).shm")
+        var telemetryStat = Darwin.stat()
+        if Darwin.lstat(telemetryShmFile.path, &telemetryStat) == 0 {
+            _ = Darwin.unlink(telemetryShmFile.path)
+        }
 
         guard isSafeHostCaches else {
             PlayCoverDiagnostics.log(
@@ -649,6 +657,10 @@ nonisolated class Uninstaller {
             return name
         case "SVCPatches":
             return file.pathExtension == "json"
+                ? file.deletingPathExtension().lastPathComponent
+                : file.lastPathComponent
+        case "Telemetry":
+            return file.pathExtension == "shm"
                 ? file.deletingPathExtension().lastPathComponent
                 : file.lastPathComponent
         case "AppBackups":

@@ -15,6 +15,7 @@
 #import "UIKit/UIKit.h"
 #import <PlayTools/PlayTools-Swift.h>
 #import "PTFakeMetaTouch.h"
+#import "../../Subsystems/PTTelemetryShm.h"
 #import <VideoSubscriberAccount/VideoSubscriberAccount.h>
 #import <AVFoundation/AVFoundation.h>
 #import <AVFAudio/AVFAudio.h>
@@ -538,6 +539,7 @@ static CGRect pt_hook_screen_bounds_resizable(id self, SEL _cmd) {
 static CGRect pt_hook_screen_nativeBounds(id self, SEL _cmd) {
     CGRect spoofed = CGRectZero;
     if (pt_try_get_spoofed_native_bounds_for_caller(self, __builtin_return_address(0), &spoofed)) {
+        pt_shield_hit(PT_SHIELD_DISPLAY_SCALE_VIRT);
         return spoofed;
     }
     CGRect orig = s_orig_screen_nativeBounds ? s_orig_screen_nativeBounds(self, _cmd) : CGRectZero;
@@ -553,6 +555,7 @@ static CGFloat pt_hook_screen_nativeScale(id self, SEL _cmd) {
     if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
         double s = pt_get_device_native_scale();
         if (s > 0) {
+            pt_shield_hit(PT_SHIELD_DISPLAY_SCALE_VIRT);
             return (CGFloat)s;
         }
     }
@@ -565,6 +568,7 @@ static CGFloat pt_hook_screen_scale(id self, SEL _cmd) {
     if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
         double s = pt_get_device_native_scale();
         if (s > 0) {
+            pt_shield_hit(PT_SHIELD_DISPLAY_SCALE_VIRT);
             return (CGFloat)s;
         }
     }

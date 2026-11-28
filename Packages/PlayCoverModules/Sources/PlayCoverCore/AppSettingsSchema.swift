@@ -77,6 +77,8 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
     public var strictViewportScaleMode: StrictViewportScaleMode = .fitScreen
     public var storedHasIntrospection = false
     public var storedHasIosFrameworks = false
+    public var enableRuntimeTelemetry = true
+    public var allowStealthTelemetryInStrictMode = false
 
     public init() {}
 
@@ -174,6 +176,10 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         )
         storedHasIntrospection = (try? container.decodeIfPresent(Bool.self, forKey: .storedHasIntrospection)) ?? false
         storedHasIosFrameworks = (try? container.decodeIfPresent(Bool.self, forKey: .storedHasIosFrameworks)) ?? false
+        enableRuntimeTelemetry = (try? container.decodeIfPresent(Bool.self, forKey: .enableRuntimeTelemetry)) ?? true
+        allowStealthTelemetryInStrictMode = (try? container.decodeIfPresent(
+            Bool.self, forKey: .allowStealthTelemetryInStrictMode
+        )) ?? false
     }
 
     private static func decodeFloat<K: CodingKey>(
@@ -264,6 +270,10 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
 
     public var effectiveNotch: Bool {
         strictEmulationMode ? false : notch
+    }
+
+    public var effectiveRuntimeTelemetry: Bool {
+        strictEmulationMode ? allowStealthTelemetryInStrictMode : enableRuntimeTelemetry
     }
 
     public func effectiveHasIntrospection(_ storedHasIntrospection: Bool) -> Bool {

@@ -2221,8 +2221,11 @@ static inline id ps_cm_cached_pull_sample(BOOL active,
         return currentSample;
     }
     id fresh = ps_make_virtual_sample_instance_with_state(objc_getClass(className), state);
-    if (fresh != nil && saveBlock != nil) {
-        saveBlock(fresh, now);
+    if (fresh != nil) {
+        pt_shield_hit(PT_SHIELD_COREMOTION_SYNTH);
+        if (saveBlock != nil) {
+            saveBlock(fresh, now);
+        }
     }
     return fresh;
 }

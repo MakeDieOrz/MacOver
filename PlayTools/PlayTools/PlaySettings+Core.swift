@@ -238,6 +238,8 @@ public final class PTUnfairLock: Sendable {
         self.configuredStrictEmulationMode = decoded.strictEmulationMode
         self.configuredStrictViewportOrientation = decoded.strictViewportOrientation.rawValue
         self.configuredStrictViewportScaleMode = decoded.strictViewportScaleMode.rawValue
+        self.configuredEnableRuntimeTelemetry = decoded.enableRuntimeTelemetry
+        self.configuredAllowStealthTelemetryInStrictMode = decoded.allowStealthTelemetryInStrictMode
 
         super.init()
     }
@@ -312,6 +314,17 @@ public final class PTUnfairLock: Sendable {
     private let configuredStrictEmulationMode: Bool
     private let configuredStrictViewportOrientation: String
     private let configuredStrictViewportScaleMode: String
+    private let configuredEnableRuntimeTelemetry: Bool
+    private let configuredAllowStealthTelemetryInStrictMode: Bool
+
+    @objc public var effectiveRuntimeTelemetry: Bool {
+        if PTSafeMode.isActive {
+            return false
+        }
+        return configuredStrictEmulationMode
+            ? configuredAllowStealthTelemetryInStrictMode
+            : configuredEnableRuntimeTelemetry
+    }
 
     private var isStrictEmulationActive: Bool {
         !PTSafeMode.isActive && configuredStrictEmulationMode

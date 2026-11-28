@@ -625,6 +625,7 @@ static void *pt_dlopen_from(const char *path, int mode, void *addressInCaller) {
         path = pt_resolve_virtual_bundle_path(path, resolved_buf, sizeof(resolved_buf));
     }
     if (pt_should_block_resolved_dlopen_path(orig_path, path, caller)) {
+        pt_shield_hit(PT_SHIELD_DLOPEN_DLSYM_FILTERED);
         PT_DEBUG_TRACE("dyld", "blocked dlopen_from path=%s", path != NULL ? path : "<null>");
         const char *base = (path != NULL) ? strrchr(path, '/') : NULL;
         const char *shown = (base != NULL && base[1] != '\0') ? (base + 1) : (path != NULL ? path : "<null>");
@@ -658,6 +659,7 @@ static void *pt_dlopen(const char *path, int mode) {
         path = pt_resolve_virtual_bundle_path(path, resolved_buf, sizeof(resolved_buf));
     }
     if (pt_should_block_resolved_dlopen_path(orig_path, path, caller)) {
+        pt_shield_hit(PT_SHIELD_DLOPEN_DLSYM_FILTERED);
         PT_DEBUG_TRACE("dyld", "blocked dlopen path=%s", path != NULL ? path : "<null>");
         const char *base = (path != NULL) ? strrchr(path, '/') : NULL;
         const char *shown = (base != NULL && base[1] != '\0') ? (base + 1) : (path != NULL ? path : "<null>");

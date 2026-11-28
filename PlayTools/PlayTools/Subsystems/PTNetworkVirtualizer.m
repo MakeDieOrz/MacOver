@@ -1093,6 +1093,8 @@ __attribute__((visibility("hidden")))
     if (atomic_load_explicit(&_cancelled, memory_order_acquire)) {
         return;
     }
+    pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
+    pt_telemetry_record_inproc_net(true, false, mock200 ? true : false);
     if (mock200) {
         static NSData *s_mockBody = nil;
         static dispatch_once_t onceToken;
@@ -1766,6 +1768,8 @@ static NW_RETURNS_RETAINED nw_connection_t pt_nw_connection_create(
                     }
                 }
                 if (shouldBlockUDP) {
+                    pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
+                    pt_telemetry_record_inproc_net(false, true, false);
                     PT_DEBUG_TRACE("network", "blocked UDP/QUIC nw_connection host=%s port=%u",
                                    host != NULL ? host : "<null>", (unsigned)port);
                     effectiveEndpoint = nw_endpoint_create_host("0.0.0.0", "1");
@@ -1923,6 +1927,7 @@ static CFDictionaryRef pt_CFNetworkCopySystemProxySettings(void) {
     PSNetworkRuleSnapshot *snap = [PTSafeMode isActive] ? nil : ps_get_network_snapshot();
     if (snap != nil && snap.hideProxyFromApp && snap.activeProxyDictionary.count > 0 &&
         pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller)) {
+        pt_shield_hit(PT_SHIELD_CFNET_PROXY_CLOAK);
         return CFDictionaryCreateCopy(kCFAllocatorDefault, (__bridge CFDictionaryRef)@{});
     }
     CFDictionaryRef orig = CFNetworkCopySystemProxySettings();
@@ -1948,6 +1953,7 @@ static CFDictionaryRef pt_CFNetworkCopySystemProxySettings(void) {
                 cleanedScoped[key] = obj;
             }];
             if (cleanedScoped.count != scopedDict.count) {
+                pt_shield_hit(PT_SHIELD_CFNET_PROXY_CLOAK);
                 NSMutableDictionary *mut = [origDict mutableCopy];
                 if (cleanedScoped.count > 0) {
                     mut[@"__SCOPED__"] = [cleanedScoped copy];

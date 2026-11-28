@@ -158,6 +158,35 @@ __attribute__((visibility("hidden"))) void pt_ensure_playloader_early_init(void)
             pt_sanitize_main_image_header_early();
             pt_refresh_hidden_image_bounds();
         }
+        char telemetry_bid[256] = {0};
+        if (!pt_read_main_bundle_id_early(telemetry_bid, sizeof(telemetry_bid)) || telemetry_bid[0] == '\0') {
+            const char *ns_bid = [[[NSBundle mainBundle] bundleIdentifier] UTF8String];
+            if (ns_bid != NULL) {
+                strlcpy(telemetry_bid, ns_bid, sizeof(telemetry_bid));
+            }
+        }
+        BOOL export_shm = [settings effectiveRuntimeTelemetry];
+        uint32_t telemetry_flags = export_shm ? PT_TELEMETRY_FLAG_SHM_ACTIVE : 0U;
+        if (bypass && ![PTSafeMode isActive]) {
+            telemetry_flags |= PT_TELEMETRY_FLAG_BYPASS_ENABLED;
+        }
+        if ([settings strictEmulationMode]) {
+            telemetry_flags |= PT_TELEMETRY_FLAG_STRICT_MODE;
+        }
+        if ([PTSafeMode isActive]) {
+            telemetry_flags |= PT_TELEMETRY_FLAG_SAFE_MODE;
+        }
+        if (pt_has_automation_bootstrap()) {
+            telemetry_flags |= PT_TELEMETRY_FLAG_BRIDGE_ACTIVE;
+        }
+        pt_telemetry_shm_init(telemetry_bid,
+                              pt_get_host_user_root_cstr(),
+                              export_shm,
+                              telemetry_flags,
+                              pt_get_spoofed_physical_memory(),
+                              pt_get_device_max_fps(),
+                              pt_get_device_model_cstr(),
+                              pt_get_spoofed_ios_version_cstr());
         if (rootWorkDir) {
             chdir("/");
         }

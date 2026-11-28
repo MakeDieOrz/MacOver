@@ -1416,6 +1416,9 @@ static intptr_t pt_syscall(int number, ...) {
     BOOL handled = NO;
     intptr_t res = pt_syscall_dispatch_with_caller(number, args, caller, &handled);
     if (handled) {
+        if (!pt_is_effective_system_or_playtools_caller(caller)) {
+            pt_shield_hit(PT_SHIELD_LIBC_SYSCALL_INDIRECT);
+        }
         return res;
     }
     return pt_orig_syscall(number, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]);
@@ -2624,6 +2627,7 @@ static void pt_sanitize_mig_reply_if_needed(void *rcv_buf,
         memcpy(payload, &vm64_local, copy_bytes);
     } else if (reply_id == 3505 && target_is_self && req_id == 3405) {
         if (req_flavor == TASK_VM_INFO || req_flavor == TASK_VM_INFO_PURGEABLE) {
+            pt_shield_hit(PT_SHIELD_MIG_TASK_VM_JETSAM);
             task_vm_info_data_t vm_local;
             memset(&vm_local, 0, sizeof(vm_local));
             size_t copy_bytes = (payload_bytes < sizeof(vm_local)) ? payload_bytes : sizeof(vm_local);

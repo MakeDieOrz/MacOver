@@ -1103,21 +1103,29 @@ __attribute__((visibility("hidden"))) void pt_sanitize_statfs_entry(struct statf
     if (*inout_is_sys != 0) {
         return;
     }
+    BOOL sanitized = NO;
     if (strcmp(buf->f_mntonname, "/System/Volumes/Data") == 0 ||
         strncmp(buf->f_mntonname, "/Volumes/", 9) == 0 ||
         strncmp(buf->f_mntonname, "/Users/", 7) == 0 ||
         strncmp(buf->f_mntonname, "/System/Volumes/Data/Users/", 27) == 0) {
         strlcpy(buf->f_mntonname, "/private/var", sizeof(buf->f_mntonname));
         strlcpy(buf->f_mntfromname, "/dev/disk0s1s2", sizeof(buf->f_mntfromname));
+        sanitized = YES;
     } else if (strncmp(buf->f_mntonname, "/System/Volumes/Data/", 21) == 0) {
         char stripped[MFSTYPENAMELEN + MAXPATHLEN];
         strlcpy(stripped, buf->f_mntonname + 20, sizeof(stripped));
         strlcpy(buf->f_mntonname, stripped, sizeof(buf->f_mntonname));
+        sanitized = YES;
     }
     if (strcmp(buf->f_mntonname, "/") == 0) {
         strlcpy(buf->f_mntfromname, "/dev/disk0s1s1", sizeof(buf->f_mntfromname));
+        sanitized = YES;
     } else if (strcmp(buf->f_mntonname, "/private/var") == 0) {
         strlcpy(buf->f_mntfromname, "/dev/disk0s1s2", sizeof(buf->f_mntfromname));
+        sanitized = YES;
+    }
+    if (sanitized) {
+        pt_shield_hit(PT_SHIELD_STATFS_GID_SANITIZED);
     }
 }
 

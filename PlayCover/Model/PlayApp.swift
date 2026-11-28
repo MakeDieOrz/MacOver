@@ -313,10 +313,11 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
             }
             let launchBackupsDir = BaseApp.appBackupsRoot.appendingEscapedPathComponent(diskBundleID)
             try Installer.validateOrInvalidateAppBackupsForLaunch(at: launchBackupsDir, for: launchInfo)
-            try prepareLaunchDirectories(bundleID: diskBundleID)
+            let currentSettings = settings.settings
+            let wantsTelemetryShm = !safeModeOneShot && currentSettings.effectiveRuntimeTelemetry
+            try prepareLaunchDirectories(bundleID: diskBundleID, enableTelemetryShm: wantsTelemetryShm)
 
             let svcBundleID = diskBundleID
-            let currentSettings = settings.settings
             // Only copy CoverUseBridge into Frameworks/UserPlugins when the persistent setting is enabled.
             // One-shot automation (automationOneShot == true) loads CoverUseBridge from the read-only
             // PlayTools.framework/Versions/A/Frameworks/BuiltInPlugins/CoverUseBridge directory without
@@ -1103,7 +1104,7 @@ nonisolated extension PlayApp {
         }
     }
 
-    private func prepareLaunchDirectories(bundleID: String) throws {
+    private func prepareLaunchDirectories(bundleID: String, enableTelemetryShm: Bool) throws {
         let containerRoot = PlayTools.playCoverContainer
         if !FileManager.default.fileExists(atPath: containerRoot.path) {
             try FileManager.default.createDirectory(
@@ -1128,6 +1129,15 @@ nonisolated extension PlayApp {
         try Self.ensureSecureDirectory(at: playChainRoot)
         Self.ensurePerAppPlayChainKeyFile(bundleID: bundleID, in: playChainRoot)
         Self.cleanupLegacyPlayChainBackups(bundleID: bundleID, in: playChainRoot)
+
+        let telemetryRoot = containerRoot.appendingPathComponent("Telemetry", isDirectory: true)
+        if enableTelemetryShm {
+            try Self.ensureSecureDirectory(at: telemetryRoot)
+            Self.prepareTelemetryShmFile(bundleID: bundleID, in: telemetryRoot)
+        } else if FileManager.default.fileExists(atPath: telemetryRoot.path) {
+            let shmURL = telemetryRoot.appendingPathComponent("\(bundleID).shm")
+            FileManager.default.delete(at: shmURL)
+        }
 
         if FileManager.default.fileExists(atPath: entitlements.path),
            let entDict = try? [String: Any].read(entitlements) {
@@ -1197,6 +1207,22 @@ nonisolated extension PlayApp {
             _ = Darwin.link(tmpPath, keyURL.path)
         }
         _ = Darwin.unlink(tmpPath)
+    }
+
+    private static func prepareTelemetryShmFile(bundleID: String, in telemetryRoot: URL) {
+        let shmURL = telemetryRoot.appendingPathComponent("\(bundleID).shm")
+        var st = Darwin.stat()
+        if Darwin.lstat(shmURL.path, &st) == 0, (st.st_mode & S_IFMT) != S_IFREG {
+            _ = Darwin.unlink(shmURL.path)
+        }
+        let fd = Darwin.open(shmURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+        if Darwin.ftruncate(fd, 16384) == 0 {
+            var zeroHeader = [UInt8](repeating: 0, count: 1088)
+            _ = Darwin.pwrite(fd, &zeroHeader, zeroHeader.count, 0)
+        }
     }
 
     private static func cleanupLegacyPlayChainBackups(bundleID: String, in playChainRoot: URL) {

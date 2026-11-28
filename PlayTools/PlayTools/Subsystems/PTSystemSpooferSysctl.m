@@ -150,6 +150,43 @@ static const char *pt_lookup_mib_name(const int *name, u_int types) {
     return NULL;
 }
 
+static int32_t pt_lookup_sysctl_mib_slot(const char *name) {
+    if (name == NULL) {
+        return -1;
+    }
+    size_t count = sizeof(s_sysctl_mibs) / sizeof(s_sysctl_mibs[0]);
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(name, s_sysctl_mibs[i].name) == 0) {
+            return (int32_t)i;
+        }
+    }
+    static const char * const kExtraSysctlNames[10] = {
+        "hw.machine",
+        "hw.memsize",
+        "hw.model",
+        "hw.product",
+        "hw.target",
+        "hw.ncpu",
+        "kern.ostype",
+        "kern.osrelease",
+        "kern.osversion",
+        "kern.version",
+    };
+    for (size_t i = 0; i < sizeof(kExtraSysctlNames) / sizeof(kExtraSysctlNames[0]); i++) {
+        if (strcmp(name, kExtraSysctlNames[i]) == 0) {
+            return (int32_t)(count + i);
+        }
+    }
+    return -1;
+}
+
+static inline void pt_record_sysctl_mib_name(const char *name) {
+    int32_t slot = pt_lookup_sysctl_mib_slot(name);
+    if (slot >= 0) {
+        pt_telemetry_record_sysctl_mib((uint32_t)slot);
+    }
+}
+
 static inline BOOL pt_sysctl_resolve_is_sys(const void *caller, int *inout_is_sys_caller) {
     if (*inout_is_sys_caller < 0) {
         *inout_is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
@@ -580,6 +617,11 @@ static BOOL pt_handle_sysctl_name(const char *name,
         if (!pt_is_bypass_enabled() || pt_sysctl_resolve_is_sys(caller, inout_is_sys_caller)) {
             return NO;
         }
+        pt_shield_hit(PT_SHIELD_SYSCTL_MACOS_CLOAK);
+        int32_t slot = pt_lookup_sysctl_mib_slot(name);
+        if (slot >= 0) {
+            pt_telemetry_record_sysctl_mib((uint32_t)slot);
+        }
         errno = ENOENT;
         *out_ret = -1;
         return YES;
@@ -591,6 +633,13 @@ static BOOL pt_handle_sysctl_name(const char *name,
         BOOL matched = pt_handle_sysctl_name_inner(name, NULL, &probe_len, NULL, 0,
                                                    caller, inout_is_sys_caller, &probe_ret);
         if (matched) {
+            pt_shield_hit((strncmp(name, "kern.", 5) == 0)
+                          ? PT_SHIELD_SYSCTL_MACOS_CLOAK
+                          : PT_SHIELD_SYSCTL_HW_CPU);
+            int32_t slot = pt_lookup_sysctl_mib_slot(name);
+            if (slot >= 0) {
+                pt_telemetry_record_sysctl_mib((uint32_t)slot);
+            }
             if (probe_ret == -1 && errno == ENOENT) {
                 *out_ret = -1;
                 return YES;
@@ -602,8 +651,18 @@ static BOOL pt_handle_sysctl_name(const char *name,
         errno = saved_errno;
         return NO;
     }
-    return pt_handle_sysctl_name_inner(name, oldp, oldlenp, newp, newlen,
-                                       caller, inout_is_sys_caller, out_ret);
+    if (pt_handle_sysctl_name_inner(name, oldp, oldlenp, newp, newlen,
+                                    caller, inout_is_sys_caller, out_ret)) {
+        pt_shield_hit((strncmp(name, "kern.", 5) == 0)
+                      ? PT_SHIELD_SYSCTL_MACOS_CLOAK
+                      : PT_SHIELD_SYSCTL_HW_CPU);
+        int32_t slot = pt_lookup_sysctl_mib_slot(name);
+        if (slot >= 0) {
+            pt_telemetry_record_sysctl_mib((uint32_t)slot);
+        }
+        return YES;
+    }
+    return NO;
 }
 
 static int pt_sysctlnametomib(const char *sname, int *mibp, size_t *sizep) {
@@ -1312,6 +1371,7 @@ static void pt_sanitize_kinfo_proc(struct kinfo_proc *info, BOOL is_sys) {
     if (is_sys || !pt_is_bypass_enabled()) {
         return;
     }
+    pt_shield_hit(PT_SHIELD_SYSCTL_PTRACED);
     info->kp_proc.p_flag &= ~P_TRACED;
     info->kp_eproc.e_ppid = 1;
     strlcpy(info->kp_eproc.e_login, "mobile", sizeof(info->kp_eproc.e_login));
@@ -1555,18 +1615,24 @@ int pt_sysctl_with_caller(int *name,
                 switch (name[1]) {
                     case KERN_OSTYPE:
                         if (!pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
+                            pt_shield_hit(PT_SHIELD_SYSCTL_MACOS_CLOAK);
+                            pt_record_sysctl_mib_name("kern.ostype");
                             if (arg0 != NULL && arg1 > 0) { errno = EPERM; return -1; }
                             return pt_write_sysctl_string("Darwin", buf, size);
                         }
                         break;
                     case KERN_OSRELEASE:
                         if (!pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
+                            pt_shield_hit(PT_SHIELD_SYSCTL_MACOS_CLOAK);
+                            pt_record_sysctl_mib_name("kern.osrelease");
                             if (arg0 != NULL && arg1 > 0) { errno = EPERM; return -1; }
                             return pt_write_sysctl_string(pt_get_effective_kern_release(), buf, size);
                         }
                         break;
                     case KERN_OSVERSION:
                         if (!pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
+                            pt_shield_hit(PT_SHIELD_SYSCTL_MACOS_CLOAK);
+                            pt_record_sysctl_mib_name("kern.osversion");
                             if (arg0 != NULL && arg1 > 0) { errno = EPERM; return -1; }
                             pt_ensure_host_kernel_info();
                             const char *ov_build = NULL;
@@ -1576,6 +1642,8 @@ int pt_sysctl_with_caller(int *name,
                         break;
                     case KERN_VERSION:
                         if (!pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
+                            pt_shield_hit(PT_SHIELD_SYSCTL_MACOS_CLOAK);
+                            pt_record_sysctl_mib_name("kern.version");
                             if (arg0 != NULL && arg1 > 0) { errno = EPERM; return -1; }
                             char kver[256];
                             pt_format_kernel_version(pt_get_active_device_profile(), kver, sizeof(kver));
@@ -1584,12 +1652,14 @@ int pt_sysctl_with_caller(int *name,
                         break;
                     case KERN_HOSTNAME:
                         if (!pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
+                            pt_shield_hit(PT_SHIELD_SYSCTL_MACOS_CLOAK);
                             if (arg0 != NULL && arg1 > 0) { errno = EPERM; return -1; }
                             return pt_write_sysctl_string(pt_get_active_device_profile()->is_ipad ? "iPad" : "iPhone", buf, size);
                         }
                         break;
                     case KERN_OSREV:
                         if (!pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
+                            pt_shield_hit(PT_SHIELD_SYSCTL_MACOS_CLOAK);
                             if (arg0 != NULL && arg1 > 0) { errno = EPERM; return -1; }
                             return pt_write_sysctl_int(199506, buf, size);
                         }
@@ -1602,6 +1672,8 @@ int pt_sysctl_with_caller(int *name,
                     case HW_MACHINE:
                     case HW_PRODUCT:
                         if (!pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
+                            pt_shield_hit(PT_SHIELD_SYSCTL_HW_CPU);
+                            pt_record_sysctl_mib_name(name[1] == HW_MACHINE ? "hw.machine" : "hw.product");
                             if (arg0 != NULL && arg1 > 0) { errno = EPERM; return -1; }
                             return pt_write_sysctl_string(DEVICE_MODEL, buf, size);
                         }
@@ -1609,6 +1681,8 @@ int pt_sysctl_with_caller(int *name,
                     case HW_MODEL:
                     case HW_TARGET:
                         if (!pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
+                            pt_shield_hit(PT_SHIELD_SYSCTL_HW_CPU);
+                            pt_record_sysctl_mib_name(name[1] == HW_MODEL ? "hw.model" : "hw.target");
                             if (arg0 != NULL && arg1 > 0) { errno = EPERM; return -1; }
                             return pt_write_sysctl_string(OEM_ID, buf, size);
                         }
@@ -1616,12 +1690,16 @@ int pt_sysctl_with_caller(int *name,
                     case HW_NCPU:
                     case HW_AVAILCPU:
                         if (!pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
+                            pt_shield_hit(PT_SHIELD_SYSCTL_HW_CPU);
+                            pt_record_sysctl_mib_name("hw.ncpu");
                             if (arg0 != NULL && arg1 > 0) { errno = EPERM; return -1; }
                             return pt_write_sysctl_int((int)pt_get_active_device_profile()->cores, buf, size);
                         }
                         break;
                     case HW_MEMSIZE:
                         if (!pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
+                            pt_shield_hit(PT_SHIELD_SYSCTL_HW_CPU);
+                            pt_record_sysctl_mib_name("hw.memsize");
                             if (arg0 != NULL && arg1 > 0) { errno = EPERM; return -1; }
                             return pt_write_sysctl_uint64(buf, size, NULL, pt_get_active_device_profile()->ram_bytes);
                         }

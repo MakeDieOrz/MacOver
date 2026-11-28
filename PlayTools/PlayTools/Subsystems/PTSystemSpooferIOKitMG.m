@@ -1070,6 +1070,7 @@ static kern_return_t pt_IORegistryEntryGetProperty(io_registry_entry_t entry,
     if (filter && propertyName != NULL) {
         key = CFStringCreateWithCString(kCFAllocatorDefault, propertyName, kCFStringEncodingUTF8);
         if (key != NULL && pt_is_blocked_ioreg_key(key)) {
+            pt_shield_hit(PT_SHIELD_IOREG_MAC_BLOCKED);
             CFRelease(key);
             return kIOReturnNotFound;
         }
@@ -1105,6 +1106,7 @@ static kern_return_t pt_IORegistryEntryGetProperty(io_registry_entry_t entry,
             replData = pt_sanitize_io_nul_delimited_bytes((const uint8_t *)buffer, (size_t)cur_len, kCFAllocatorDefault);
         }
         if (replData != NULL) {
+            pt_shield_hit(PT_SHIELD_IOREG_SPOOFED);
             CFIndex rlen = CFDataGetLength(replData);
             if (rlen > 0 && (uint32_t)rlen <= cap) {
                 memcpy(buffer, CFDataGetBytePtr(replData), (size_t)rlen);
@@ -2295,6 +2297,7 @@ __attribute__((visibility("hidden"))) bool pt_MGGetBoolAnswer(CFStringRef questi
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         CFTypeRef spoofed = NULL;
         if (pt_mg_lookup_spoofed(question, &spoofed)) {
+            pt_shield_hit(PT_SHIELD_MOBILEGESTALT_SPOOFED);
             bool res = false;
             if (spoofed != NULL) {
                 if (CFGetTypeID(spoofed) == CFBooleanGetTypeID()) {
@@ -2313,6 +2316,7 @@ __attribute__((visibility("hidden"))) int32_t pt_MGGetSInt32Answer(CFStringRef q
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         CFTypeRef spoofed = NULL;
         if (pt_mg_lookup_spoofed(question, &spoofed)) {
+            pt_shield_hit(PT_SHIELD_MOBILEGESTALT_SPOOFED);
             int32_t res = defaultVal;
             if (spoofed != NULL) {
                 if (CFGetTypeID(spoofed) == CFNumberGetTypeID()) {
@@ -2331,6 +2335,7 @@ __attribute__((visibility("hidden"))) int64_t pt_MGGetSInt64Answer(CFStringRef q
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         CFTypeRef spoofed = NULL;
         if (pt_mg_lookup_spoofed(question, &spoofed)) {
+            pt_shield_hit(PT_SHIELD_MOBILEGESTALT_SPOOFED);
             int64_t res = defaultVal;
             if (spoofed != NULL) {
                 if (CFGetTypeID(spoofed) == CFNumberGetTypeID()) {
@@ -2349,6 +2354,7 @@ __attribute__((visibility("hidden"))) float pt_MGGetFloat32Answer(CFStringRef qu
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         CFTypeRef spoofed = NULL;
         if (pt_mg_lookup_spoofed(question, &spoofed)) {
+            pt_shield_hit(PT_SHIELD_MOBILEGESTALT_SPOOFED);
             float res = defaultVal;
             if (spoofed != NULL) {
                 if (CFGetTypeID(spoofed) == CFNumberGetTypeID()) {
@@ -2368,6 +2374,7 @@ __attribute__((visibility("hidden"))) CFStringRef pt_MGGetStringAnswer(CFStringR
     if (app_caller) {
         CFTypeRef spoofed = NULL;
         if (pt_mg_lookup_spoofed_internal(question, &spoofed, YES)) {
+            pt_shield_hit(PT_SHIELD_MOBILEGESTALT_SPOOFED);
             if (spoofed != NULL && CFGetTypeID(spoofed) != CFStringGetTypeID()) {
                 CFRelease(spoofed);
                 return NULL;

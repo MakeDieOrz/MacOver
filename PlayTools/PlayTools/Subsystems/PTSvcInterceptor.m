@@ -1210,6 +1210,7 @@ static void pt_svc_on_dyld_image_added(const struct mach_header *mh, intptr_t vm
             atomic_store_explicit(&s_svc_max_pc, s_registered_pcs[s_registered_pc_count - 1U], memory_order_release);
         }
         atomic_store_explicit(&s_svc_has_registered_sites, true, memory_order_release);
+        pt_telemetry_set_svc_sites_patched((uint32_t)s_registered_pc_count);
     }
     os_unfair_lock_unlock(&s_svc_sites_lock);
 }
@@ -1841,16 +1842,23 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
         PT_TS_CPSR(state) &= ~PT_ARM64_CPSR_C;
         pt_svc_dealloc_req_ports(req_thread, req_task);
         handled_faulting_thread_identity = YES;
+        pt_shield_hit(PT_SHIELD_SVC_TRAMPOLINE);
+        pt_telemetry_record_svc_sysno(20U, false);
     } else {
         pt_svc_dealloc_req_ports(req_thread, req_task);
     }
 
-    BOOL passthrough = atomic_load_explicit(&s_svc_safe_mode_passthrough, memory_order_acquire) ||
-                       !pt_is_bypass_enabled() ||
-                       (x16 < 0);
+    BOOL safe_passthrough = atomic_load_explicit(&s_svc_safe_mode_passthrough, memory_order_acquire);
+    BOOL bypass_active = pt_is_bypass_enabled();
+    BOOL passthrough = safe_passthrough || !bypass_active || (x16 < 0);
     if (handled_faulting_thread_identity) {
         // Already populated x0 (and CPSR.C if applicable) on state.
     } else if (passthrough) {
+        if (!safe_passthrough && bypass_active && !pt_is_effective_system_or_playtools_caller((const void *)pc)) {
+            pt_shield_hit(PT_SHIELD_SVC_EXC_FALLBACK);
+            uint16_t trap_no = (x16 < 0 && -x16 < 65536) ? (uint16_t)(-x16) : 0U;
+            pt_telemetry_record_svc_sysno(trap_no, false);
+        }
         uint64_t sp_args[2] = {0, 0};
         pt_svc_load_sp_args(&state, sp_args);
         BOOL intercept_mach_msg = ((x16 == -31 || x16 == -32 || x16 == -47) &&
@@ -1999,6 +2007,16 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
         BOOL handled = NO;
         errno = 0;
         intptr_t ret = pt_syscall_dispatch_with_caller(sys_num, args, (const void *)pc, &handled);
+        if (!pt_is_effective_system_or_playtools_caller((const void *)pc)) {
+            pt_shield_hit(PT_SHIELD_SVC_EXC_FALLBACK);
+            if (handled) {
+                pt_shield_hit(PT_SHIELD_SVC_TRAMPOLINE);
+            }
+            bool blocked = (handled && ret == -1 &&
+                            (errno == EPERM || errno == EACCES || errno == ENOENT || errno == ESRCH));
+            uint16_t rec_no = (sys_num >= 0 && sys_num < 65536) ? (uint16_t)sys_num : 0U;
+            pt_telemetry_record_svc_sysno(rec_no, blocked);
+        }
         if (handled) {
             if (ret == -1 && errno != 0) {
                 PT_TS_X(state)[0] = (uint64_t)(unsigned int)errno;
@@ -2849,6 +2867,8 @@ __attribute__((visibility("hidden"))) void pt_svc_interceptor_init_early(void) {
     _dyld_register_func_for_add_image(pt_svc_on_dyld_image_added);
     if (pt_svc_install_exception_handler()) {
         atomic_store_explicit(&s_svc_interceptor_active, true, memory_order_release);
+        pt_telemetry_update_flags(PT_TELEMETRY_FLAG_SVC_ACTIVE, 0U);
+        pt_telemetry_set_svc_sites_patched((uint32_t)s_registered_pc_count);
         PT_DEBUG_TRACE("svc", "inline svc interceptor active (sites=%zu safemode=%d)",
                        s_registered_pc_count, safe_mode ? 1 : 0);
     }

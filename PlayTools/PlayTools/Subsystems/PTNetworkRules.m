@@ -982,6 +982,7 @@ __attribute__((visibility("hidden"))) PSNetworkRuleSnapshot *ps_get_network_snap
                     atomic_store_explicit(&s_net_mock200_cached, true, memory_order_relaxed);
                     atomic_store_explicit(&s_tls_custom_ca_active, false, memory_order_release);
                     atomic_store_explicit(&s_net_fast_state, PS_NET_FAST_DISABLED, memory_order_release);
+                    pt_telemetry_update_flags(0U, PT_TELEMETRY_FLAG_NET_RULES);
                     atomic_store_explicit(&s_net_last_check, now, memory_order_relaxed);
                     current = empty;
                     os_unfair_lock_unlock(&s_net_rule_lock);
@@ -1407,6 +1408,8 @@ __attribute__((visibility("hidden"))) PSNetworkRuleSnapshot *ps_get_network_snap
         atomic_store_explicit(&s_net_fast_state,
                               next.enabled ? PS_NET_FAST_ENABLED : PS_NET_FAST_DISABLED,
                               memory_order_release);
+        pt_telemetry_update_flags(next.enabled ? PT_TELEMETRY_FLAG_NET_RULES : 0U,
+                                  next.enabled ? 0U : PT_TELEMETRY_FLAG_NET_RULES);
         atomic_store_explicit(&s_net_last_check, now, memory_order_relaxed);
         os_unfair_lock_unlock(&s_net_rule_lock);
         return next;

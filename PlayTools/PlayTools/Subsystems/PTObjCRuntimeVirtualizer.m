@@ -518,6 +518,7 @@ static const char **pt_objc_copyImageNames(unsigned int *outCount) {
     const void *caller = __builtin_return_address(0);
     if (names != NULL && pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(caller)) {
+        pt_shield_hit(PT_SHIELD_OBJC_INTROSPECTION_CLOAK);
         size_t ht_cap = 64U;
         while (ht_cap < (size_t)count * 2U && ht_cap < (1U << 20)) {
             ht_cap <<= 1U;
@@ -587,16 +588,23 @@ static const char *pt_class_getImageName(Class cls) {
         !pt_is_effective_system_or_playtools_caller(caller)) {
         const char *name = class_getImageName(cls);
         if (name != NULL && pt_is_post13_7_hidden_framework_path(name)) {
+            pt_shield_hit(PT_SHIELD_OBJC_INTROSPECTION_CLOAK);
             return NULL;
         }
         if (pt_should_hide_resolved_objc_class_with_image(class_getName(cls), cls, name)) {
+            pt_shield_hit(PT_SHIELD_OBJC_INTROSPECTION_CLOAK);
             return NULL;
         }
         if (name != NULL) {
             if (pt_is_hidden_dyld_image_name(name)) {
+                pt_shield_hit(PT_SHIELD_OBJC_INTROSPECTION_CLOAK);
                 return pt_fallback_system_image_path();
             }
-            return pt_sanitize_image_path_for_app(name);
+            const char *san = pt_sanitize_image_path_for_app(name);
+            if (san != name) {
+                pt_shield_hit(PT_SHIELD_OBJC_INTROSPECTION_CLOAK);
+            }
+            return san;
         }
         return name;
     }
@@ -610,6 +618,7 @@ static const void *pt_objc_getProtocol(const char *name) {
     BOOL appCaller = (pt_is_bypass_enabled() &&
                       !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
     if (appCaller && pt_is_hidden_objc_protocol_name_extended(name)) {
+        pt_shield_hit(PT_SHIELD_OBJC_INTROSPECTION_CLOAK);
         return NULL;
     }
     Protocol * __unsafe_unretained proto = objc_getProtocol(name);
@@ -2091,9 +2100,15 @@ static IMP pt_resolve_guest_visible_swizzled_imp(Method m, IMP imp) {
             pt_strip_code_ptr((const void *)imp) == pt_strip_code_ptr((const void *)hook_imp)) {
             if (backup_m != NULL) {
                 IMP cur_backup = method_getImplementation(backup_m);
-                if (cur_backup != NULL) {
+                if (cur_backup != NULL &&
+                    (orig_imp == NULL ||
+                     pt_strip_code_ptr((const void *)cur_backup) != pt_strip_code_ptr((const void *)orig_imp))) {
                     return cur_backup;
                 }
+            }
+            const void *raw_orig = pt_lookup_swizzled_raw_orig_imp((const void *)imp);
+            if (raw_orig != NULL) {
+                return (IMP)raw_orig;
             }
             if (orig_imp != NULL) {
                 return orig_imp;
@@ -3084,6 +3099,7 @@ static int32_t pt_NSVersionOfLinkTimeLibrary(const char *libraryName) {
 static uint32_t pt_dyld_image_count(void) {
     if (pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        pt_shield_hit(PT_SHIELD_DYLD_IMAGE_CLOAK);
         return pt_dyld_virtual_count();
     }
     return _dyld_image_count();
@@ -3092,6 +3108,7 @@ static uint32_t pt_dyld_image_count(void) {
 static const char *pt_dyld_get_image_name(uint32_t image_index) {
     const void *caller = __builtin_return_address(0);
     if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
+        pt_shield_hit(PT_SHIELD_DYLD_IMAGE_CLOAK);
         uint32_t real_idx = 0;
         if (!pt_dyld_virtual_to_real_index(image_index, &real_idx)) {
             return NULL;
@@ -3491,8 +3508,16 @@ BOOL pt_is_hidden_vm_region_range(uintptr_t addr, uintptr_t size) {
     if (addr == 0) {
         return NO;
     }
+    uintptr_t end = (size > 0 && addr + size > addr) ? (addr + size) : (addr + 1U);
+    uintptr_t shm_base = 0;
+    uintptr_t shm_size = 0;
+    if (pt_telemetry_get_shm_range(&shm_base, &shm_size) && shm_base != 0 && shm_size > 0) {
+        uintptr_t shm_end = shm_base + shm_size;
+        if (addr < shm_end && end > shm_base) {
+            return YES;
+        }
+    }
     if (atomic_load_explicit(&s_shadow_mh_count_atomic, memory_order_acquire) > 0) {
-        uintptr_t end = (size > 0 && addr + size > addr) ? (addr + size) : (addr + 1U);
         os_unfair_lock_lock(&s_shadow_mh_lock);
         for (uint32_t i = 0; i < s_shadow_mh_count; i++) {
             uintptr_t sbase = (uintptr_t)s_shadow_mh_entries[i].shadow_mh;
