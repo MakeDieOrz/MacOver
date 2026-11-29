@@ -179,13 +179,8 @@ __attribute__((visibility("hidden"))) void pt_ensure_playloader_early_init(void)
         if (pt_has_automation_bootstrap()) {
             telemetry_flags |= PT_TELEMETRY_FLAG_BRIDGE_ACTIVE;
         }
-        pt_telemetry_shm_init(telemetry_bid,
-                              pt_get_host_user_root_cstr(),
-                              export_shm,
-                              telemetry_flags,
-                              pt_get_spoofed_physical_memory(),
-                              pt_get_device_max_fps(),
-                              pt_get_device_model_cstr(),
+        pt_telemetry_shm_init(telemetry_bid, pt_get_host_user_root_cstr(), export_shm, telemetry_flags,
+                              pt_get_spoofed_physical_memory(), pt_get_device_max_fps(), pt_get_device_model_cstr(),
                               pt_get_spoofed_ios_version_cstr());
         if (rootWorkDir) {
             chdir("/");
