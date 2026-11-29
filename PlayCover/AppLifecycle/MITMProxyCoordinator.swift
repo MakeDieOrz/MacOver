@@ -32,6 +32,10 @@ final class MITMProxyCoordinator {
         certificateRevisions[bundleID, default: 0] += 1
     }
 
+    func existingCaptureStore(for bundleID: String) -> TrafficCaptureStore? {
+        captureStores[bundleID]
+    }
+
     func captureStore(for bundleID: String) -> TrafficCaptureStore {
         if let existing = captureStores[bundleID] {
             return existing

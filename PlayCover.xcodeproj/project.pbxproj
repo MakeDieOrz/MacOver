@@ -118,6 +118,7 @@
 		AA72C0072F00006000623C15 /* PlayCoverMCP in Frameworks */ = {isa = PBXBuildFile; productRef = AA72C0222F00006000623C15 /* PlayCoverMCP */; };
 		AA72C0082F00006000623C15 /* PlayCoverCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA72C0232F00006000623C15 /* PlayCoverCore */; };
 		AA72C0092F00006000623C15 /* PlayCoverMachO in Frameworks */ = {isa = PBXBuildFile; productRef = AA72C0242F00006000623C15 /* PlayCoverMachO */; };
+		AA72D0052F00007000623C15 /* PlayCoverTelemetry in Frameworks */ = {isa = PBXBuildFile; productRef = AA72D0212F00007000623C15 /* PlayCoverTelemetry */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -308,6 +309,7 @@
 				AA72A0262F00001000623C15 /* PlayCoverNetwork in Frameworks */,
 				AA72A0272F00001000623C15 /* PlayCoverInstaller in Frameworks */,
 				AA72C0052F00006000623C15 /* PlayCoverMCP in Frameworks */,
+				AA72D0052F00007000623C15 /* PlayCoverTelemetry in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -746,6 +748,7 @@
 				AA72A0162F00001000623C15 /* PlayCoverNetwork */,
 				AA72A0172F00001000623C15 /* PlayCoverInstaller */,
 				AA72C0212F00006000623C15 /* PlayCoverMCP */,
+				AA72D0212F00007000623C15 /* PlayCoverTelemetry */,
 			);
 			productName = PlayCover;
 			productReference = 8783CFF726B8C52D00171041 /* MacOver.app */;
@@ -1028,6 +1031,15 @@
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverMCP/MCPProtocol.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverMCP/MCPToolRegistry.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverMCP/UITreeModels.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverTelemetry/AppStorageAnalyzer.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverTelemetry/IOAcceleratorGPUSampler.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverTelemetry/IPSCrashReportParser.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverTelemetry/PTTelemetryShmReader.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverTelemetry/ProcessRusageSampler.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverTelemetry/ShieldProbeCatalog.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverTelemetry/TelemetryEngineActor.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverTelemetry/TelemetryModels.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverTelemetry/TelemetryStore.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/macover-mcp/main.swift",
 				"$(SRCROOT)/PlayCoverMCPCLI/MacOverMCPMain.swift",
 				"$(SRCROOT)/PlayCover/AppInstaller/Downloader.swift",
@@ -1836,6 +1848,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = AA72A0012F00001000623C15 /* XCLocalSwiftPackageReference "Packages/PlayCoverModules" */;
 			productName = PlayCoverMachO;
+		};
+		AA72D0212F00007000623C15 /* PlayCoverTelemetry */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA72A0012F00001000623C15 /* XCLocalSwiftPackageReference "Packages/PlayCoverModules" */;
+			productName = PlayCoverTelemetry;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

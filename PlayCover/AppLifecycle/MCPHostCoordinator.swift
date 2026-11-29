@@ -8,6 +8,7 @@ import PlayCoverKeymapping
 import PlayCoverMCP
 import PlayCoverMachO
 import PlayCoverNetwork
+import PlayCoverTelemetry
 import Synchronization
 import UniformTypeIdentifiers
 
@@ -1011,32 +1012,184 @@ final class MCPHostCoordinator {
 
         if requested.contains("crash") {
             let execName = app.info.executableName
-            let reports: [MCPJSONValue] = await withCheckedContinuation { continuation in
-                diagnosticsQueue.async {
-                    let crashDir = FileManager.default.homeDirectoryForCurrentUser
-                        .appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
-                    let matchingReports = (try? FileManager.default.contentsOfDirectory(
-                        at: crashDir,
-                        includingPropertiesForKeys: [.contentModificationDateKey],
-                        options: [.skipsHiddenFiles]
-                    ))?.filter {
-                        MCPDiagnosticsFilter.matchesCrashReport(
-                            fileURL: $0,
-                            executableName: execName,
-                            bundleID: bundleID
-                        )
-                    } ?? []
-                    let sorted: [MCPJSONValue] = matchingReports
-                        .sorted { $0.lastPathComponent > $1.lastPathComponent }
-                        .prefix(5)
-                        .map { .string($0.path) }
-                    continuation.resume(returning: sorted)
-                }
-            }
+            let reports = await diagnosticsCrashSection(executableName: execName, bundleID: bundleID)
             payload["crash"] = .array(reports)
         }
 
+        if requested.contains("telemetry") {
+            payload["telemetry"] = await diagnosticsTelemetrySection(for: bundleID)
+        }
+
+        if requested.contains("shield") {
+            payload["shield"] = await diagnosticsShieldSection(for: bundleID)
+        }
+
+        if requested.contains("storage") {
+            payload["storage"] = await diagnosticsStorageSection(for: app, bundleID: bundleID)
+        }
+
         return .json(.object(payload))
+    }
+
+    private func diagnosticsTelemetrySection(for bundleID: String) async -> MCPJSONValue {
+        let store = dependencies?.telemetryStore
+        var snap = store?.snapshot(for: bundleID)
+        if snap == nil, let engine = dependencies?.telemetryEngine {
+            snap = (await engine.pollOnce())[bundleID]
+        }
+        let gpu = store?.hostGPU ?? IOAcceleratorGPUSampler.sample()
+        var obj: [String: MCPJSONValue] = [
+            "hostGPU": .object([
+                "acceleratorName": .string(gpu.acceleratorName),
+                "deviceUtilizationPercent": .int(gpu.deviceUtilizationPercent),
+                "rendererUtilizationPercent": .int(gpu.rendererUtilizationPercent),
+                "tilerUtilizationPercent": .int(gpu.tilerUtilizationPercent),
+                "inUseSystemMemoryBytes": .double(Double(gpu.inUseSystemMemoryBytes)),
+                "hostThermalState": .string(gpu.hostThermalState),
+                "hostMemoryPressure": .string(gpu.hostMemoryPressure)
+            ])
+        ]
+        guard let snap else {
+            obj["running"] = .bool(false)
+            return .object(obj)
+        }
+        obj["running"] = .bool(snap.pid != nil)
+        if let pid = snap.pid {
+            obj["pid"] = .int(Int(pid))
+        }
+        if let t0 = snap.tier0 {
+            obj["cpuPercent"] = .double(t0.cpuPercent)
+            obj["hostCPUPercent"] = .double(t0.hostCPUPercent)
+            obj["threadCount"] = .int(t0.threadCount)
+            obj["physFootprintBytes"] = .double(Double(t0.physFootprintBytes))
+            obj["peakFootprintBytes"] = .double(Double(t0.peakFootprintBytes))
+            obj["jetsamUsageRatio"] = .double(t0.jetsamUsageRatio)
+            obj["jetsamPressure"] = .string(t0.jetsamPressure.rawValue)
+        }
+        if let t1 = snap.tier1 {
+            obj["presentedFps"] = .double(t1.presentedFps)
+            obj["frameTimeP95Us"] = .int(Int(t1.frameTimeP95Us))
+            obj["gpuFrameUs"] = .int(Int(t1.gpuFrameUs))
+            obj["shaderCompileCount"] = .int(Int(t1.shaderCompileCount))
+            obj["inputLatencyP95Us"] = .int(Int(t1.inputLatencyP95Us))
+            obj["svcTrapsPerSec"] = .int(Int(t1.svcTrapsPerSec))
+            obj["isStale"] = .bool(t1.isStale)
+        }
+        if let net = snap.network {
+            obj["rxBytesPerSec"] = .double(Double(net.rxBytesPerSec))
+            obj["txBytesPerSec"] = .double(Double(net.txBytesPerSec))
+        }
+        if let ms = snap.lastLaunchDurationMs {
+            obj["lastLaunchDurationMs"] = .double(ms)
+        }
+        if let fast = snap.usedFastPathLaunch {
+            obj["usedFastPathLaunch"] = .bool(fast)
+        }
+        return .object(obj)
+    }
+
+    private func diagnosticsShieldSection(for bundleID: String) async -> MCPJSONValue {
+        let snap = dependencies?.telemetryStore.snapshot(for: bundleID)
+        let domains = (snap?.shieldDomains ?? []).map { dom -> MCPJSONValue in
+            .object([
+                "code": .string(dom.code),
+                "routineHits": .double(Double(dom.routineHits)),
+                "securityHits": .double(Double(dom.securityHits)),
+                "totalHits": .double(Double(dom.totalHits)),
+                "deltaPerSec": .double(dom.deltaPerSec)
+            ])
+        }
+        let topSvc = (snap?.tier1?.topSvc ?? []).map { entry -> MCPJSONValue in
+            .object([
+                "keyID": .int(Int(entry.keyID)),
+                "name": .string(entry.name),
+                "hits": .double(Double(entry.hits))
+            ])
+        }
+        let topSysctl = (snap?.tier1?.topSysctl ?? []).map { entry -> MCPJSONValue in
+            .object([
+                "keyID": .int(Int(entry.keyID)),
+                "name": .string(entry.name),
+                "hits": .double(Double(entry.hits))
+            ])
+        }
+        return .object([
+            "totalShieldHits": .double(Double(snap?.totalShieldHits ?? 0)),
+            "securityProbesPerSec": .double(snap?.securityProbesPerSec ?? 0),
+            "probeIntensity": .string((snap?.probeIntensity ?? .quiet).rawValue),
+            "svcPatchedSitesCount": .int(Int(snap?.tier1?.svcPatchedSitesCount ?? 0)),
+            "domains": .array(domains),
+            "topSvc": .array(topSvc),
+            "topSysctl": .array(topSysctl),
+            "recentEventsCount": .int(snap?.tier1?.recentEvents.count ?? 0),
+            "droppedEvents": .double(Double(snap?.tier1?.droppedEvents ?? 0))
+        ])
+    }
+
+    private func diagnosticsStorageSection(for app: PlayApp, bundleID: String) async -> MCPJSONValue {
+        let targets = AppStorageAnalyzer.Targets(
+            appBundleURL: app.url,
+            containerURL: app.container.containerUrl,
+            backupsURL: BaseApp.appBackupsRoot.appendingEscapedPathComponent(bundleID),
+            metadataURL: PlayTools.playCoverContainer.appendingPathComponent("App Settings/\(bundleID).plist")
+        )
+        let breakdown: AppStorageBreakdown
+        if let engine = dependencies?.telemetryEngine {
+            breakdown = await engine.refreshStorage(for: bundleID, targets: targets)
+        } else {
+            breakdown = await AppStorageAnalyzer().analyze(bundleID: bundleID, targets: targets)
+        }
+        return .object([
+            "appBundleBytes": .double(Double(breakdown.appBundleBytes)),
+            "guestDataBytes": .double(Double(breakdown.guestDataBytes)),
+            "guestCachesBytes": .double(Double(breakdown.guestCachesBytes)),
+            "metalShaderCacheBytes": .double(Double(breakdown.metalShaderCacheBytes)),
+            "backupsBytes": .double(Double(breakdown.backupsBytes)),
+            "metadataBytes": .double(Double(breakdown.metadataBytes)),
+            "totalBytes": .double(Double(breakdown.totalBytes))
+        ])
+    }
+
+    private func diagnosticsCrashSection(executableName: String, bundleID: String) async -> [MCPJSONValue] {
+        await withCheckedContinuation { continuation in
+            diagnosticsQueue.async {
+                let crashDir = IPSCrashReportParser.defaultReportsDirectory()
+                let matchingReports = (try? FileManager.default.contentsOfDirectory(
+                    at: crashDir,
+                    includingPropertiesForKeys: [.contentModificationDateKey],
+                    options: [.skipsHiddenFiles]
+                ))?.filter {
+                    MCPDiagnosticsFilter.matchesCrashReport(
+                        fileURL: $0,
+                        executableName: executableName,
+                        bundleID: bundleID
+                    )
+                } ?? []
+                let formatted: [MCPJSONValue] = matchingReports
+                    .sorted { $0.lastPathComponent > $1.lastPathComponent }
+                    .prefix(5)
+                    .map { url in
+                        if url.pathExtension.lowercased() == "ips",
+                           let summary = IPSCrashReportParser.parseReport(at: url) {
+                            return .object([
+                                "id": .string(summary.id),
+                                "filePath": .string(summary.filePath),
+                                "bundleID": .string(summary.bundleID),
+                                "processName": .string(summary.processName),
+                                "exceptionType": .string(summary.exceptionType),
+                                "signal": .string(summary.signal),
+                                "terminationNamespace": .string(summary.terminationNamespace),
+                                "terminationReason": .string(summary.terminationReason),
+                                "blamedBinary": .string(summary.blamedBinary),
+                                "category": .string(summary.category.rawValue),
+                                "topFrames": .array(summary.topFrames.map { .string($0) })
+                            ])
+                        }
+                        return .object(["filePath": .string(url.path)])
+                    }
+                continuation.resume(returning: formatted)
+            }
+        }
     }
 
     // MARK: - 10. macover_keymap

@@ -20,6 +20,7 @@ let package = Package(
         .library(name: "PlayCoverInstaller", targets: ["PlayCoverInstaller"]),
         .library(name: "PlayCoverUI", targets: ["PlayCoverUI"]),
         .library(name: "PlayCoverMCP", targets: ["PlayCoverMCP"]),
+        .library(name: "PlayCoverTelemetry", targets: ["PlayCoverTelemetry"]),
         .executable(name: "macover-mcp", targets: ["macover-mcp"])
     ],
     targets: [
@@ -64,6 +65,27 @@ let package = Package(
                 "PlayCoverCore",
                 "PlayCoverMachO",
                 "PlayCoverKeymapping",
+                "PlayCoverNetwork"
+            ],
+            swiftSettings: approachableConcurrencySettings
+        ),
+        .target(
+            name: "CPlayCoverTelemetryShm"
+        ),
+        .target(
+            name: "PlayCoverTelemetry",
+            dependencies: [
+                "CPlayCoverTelemetryShm",
+                "PlayCoverCore",
+                "PlayCoverNetwork"
+            ],
+            swiftSettings: approachableConcurrencySettings
+        ),
+        .testTarget(
+            name: "PlayCoverTelemetrySPMTests",
+            dependencies: [
+                "PlayCoverTelemetry",
+                "PlayCoverCore",
                 "PlayCoverNetwork"
             ],
             swiftSettings: approachableConcurrencySettings

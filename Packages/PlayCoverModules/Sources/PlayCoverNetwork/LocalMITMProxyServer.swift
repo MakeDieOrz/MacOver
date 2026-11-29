@@ -67,6 +67,7 @@ private enum HTTPBodyFraming: Equatable, Sendable {
 private struct StreamCaptureSummary: Sendable {
     let data: Data
     let truncated: Bool
+    let totalBytes: Int
 }
 
 private actor BufferedConnection {
@@ -227,9 +228,10 @@ private actor BufferedConnection {
                 try await destination.writeAll(leadingWirePrefix)
                 onPrefixSent?()
             }
-            return StreamCaptureSummary(data: Data(), truncated: false)
+            return StreamCaptureSummary(data: Data(), truncated: false, totalBytes: 0)
         }
         var remaining = count
+        var totalBytes = 0
         var captured = Data()
         var truncated = false
         var pendingPrefix = leadingWirePrefix
@@ -252,15 +254,17 @@ private actor BufferedConnection {
                 }
             }
             Self.appendCaptured(chunk, into: &captured, truncated: &truncated, limit: captureLimit)
+            totalBytes += chunk.count
             remaining -= chunk.count
         }
-        return StreamCaptureSummary(data: captured, truncated: truncated)
+        return StreamCaptureSummary(data: captured, truncated: truncated, totalBytes: totalBytes)
     }
 
     func streamChunkedBody(
         to destination: BufferedConnection?,
         captureLimit: Int
     ) async throws -> StreamCaptureSummary {
+        var totalBytes = 0
         var captured = Data()
         var truncated = false
         while true {
@@ -285,12 +289,15 @@ private actor BufferedConnection {
                 if let destination {
                     try await destination.writeAll(Data("0\r\n\r\n".utf8))
                 }
+                totalBytes += 5
                 break
             }
 
+            let sizeHeader = "\(String(chunkSize, radix: 16))\r\n"
             if let destination {
-                try await destination.writeAll(Data("\(String(chunkSize, radix: 16))\r\n".utf8))
+                try await destination.writeAll(Data(sizeHeader.utf8))
             }
+            totalBytes += sizeHeader.utf8.count
             var remaining = chunkSize
             while remaining > 0 {
                 let chunk = try await readUpTo(maxCount: min(65_536, remaining))
@@ -303,6 +310,7 @@ private actor BufferedConnection {
                     try await destination.writeAll(chunk)
                 }
                 Self.appendCaptured(chunk, into: &captured, truncated: &truncated, limit: captureLimit)
+                totalBytes += chunk.count
                 remaining -= chunk.count
             }
             let trailingCRLF = try await readExact(count: 2)
@@ -312,14 +320,16 @@ private actor BufferedConnection {
             if let destination {
                 try await destination.writeAll(Data([0x0D, 0x0A]))
             }
+            totalBytes += 2
         }
-        return StreamCaptureSummary(data: captured, truncated: truncated)
+        return StreamCaptureSummary(data: captured, truncated: truncated, totalBytes: totalBytes)
     }
 
     func streamUntilEOF(
         to destination: BufferedConnection?,
         captureLimit: Int
     ) async throws -> StreamCaptureSummary {
+        var totalBytes = 0
         var captured = Data()
         var truncated = false
         while true {
@@ -331,8 +341,9 @@ private actor BufferedConnection {
                 try await destination.writeAll(chunk)
             }
             Self.appendCaptured(chunk, into: &captured, truncated: &truncated, limit: captureLimit)
+            totalBytes += chunk.count
         }
-        return StreamCaptureSummary(data: captured, truncated: truncated)
+        return StreamCaptureSummary(data: captured, truncated: truncated, totalBytes: totalBytes)
     }
 
     func writeAll(_ data: Data) async throws {
@@ -387,6 +398,7 @@ public actor LocalMITMProxyServer {
     private var boundListenPort: UInt16 = 0
     private var isStopped = false
     private var activeConnections: [UUID: NWConnection] = [:]
+    private var countedClientConnections: Set<UUID> = []
     private var terminators: [String: (port: UInt16, listener: NWListener, token: UUID)] = [:]
     private var activeTerminatorHandshakes: [String: Int] = [:]
     private var pendingTerminators: [String: Task<UInt16, Error>] = [:]
@@ -605,6 +617,10 @@ public actor LocalMITMProxyServer {
             unregisterShutdownConnection(token: token)
         }
         activeConnections.removeAll()
+        for _ in countedClientConnections {
+            captureStore.decrementActiveConnections()
+        }
+        countedClientConnections.removeAll()
         for entry in terminators.values {
             entry.listener.cancel()
             unregisterShutdownListener(token: entry.token)
@@ -639,6 +655,8 @@ public actor LocalMITMProxyServer {
         }
         let token = UUID()
         activeConnections[token] = connection
+        countedClientConnections.insert(token)
+        captureStore.incrementActiveConnections()
         registerShutdownConnection(connection, token: token)
         connection.start(queue: queue)
 
@@ -653,6 +671,9 @@ public actor LocalMITMProxyServer {
 
     private func removeConnection(token: UUID) {
         activeConnections.removeValue(forKey: token)
+        if countedClientConnections.remove(token) != nil {
+            captureStore.decrementActiveConnections()
+        }
         unregisterShutdownConnection(token: token)
     }
 
@@ -1053,7 +1074,8 @@ public actor LocalMITMProxyServer {
         await Self.pumpBidirectional(
             client: clientStream.connection,
             upstream: upstream,
-            initialUpstreamBytes: initialClientData
+            initialUpstreamBytes: initialClientData,
+            byteStore: captureStore
         )
     }
 
@@ -1453,6 +1475,9 @@ public actor LocalMITMProxyServer {
                     contentType: contentType,
                     body: bodyText
                 )
+                let reqEstBytes = req.method.utf8.count + fullURL.utf8.count + (capturedReq?.totalBytes ?? 0)
+                captureStore.recordTxBytes(UInt64(reqEstBytes))
+                captureStore.recordRxBytes(UInt64(rawResp.count))
                 try? await clientStream.writeAll(rawResp)
                 captureStore.append(MITMCaptureEntry(
                     bundleID: currentConfig.bundleID,
@@ -1476,7 +1501,7 @@ public actor LocalMITMProxyServer {
         }
 
         let didWriteResponseHead = Mutex(false)
-        var capturedReqSummary = StreamCaptureSummary(data: Data(), truncated: false)
+        var capturedReqSummary = StreamCaptureSummary(data: Data(), truncated: false, totalBytes: 0)
 
         do {
             let connectHost = currentConfig.hostOverrides[host.lowercased()] ?? host
@@ -1508,6 +1533,7 @@ public actor LocalMITMProxyServer {
             )
             switch reqFraming {
             case .none, .closeDelimited:
+                captureStore.recordTxBytes(UInt64(wireHead.count))
                 try await upstreamStream.writeAll(wireHead)
             case let .contentLength(len):
                 capturedReqSummary = try await clientStream.streamFixedLength(
@@ -1516,12 +1542,14 @@ public actor LocalMITMProxyServer {
                     captureLimit: captureLimit,
                     leadingWirePrefix: wireHead
                 )
+                captureStore.recordTxBytes(UInt64(wireHead.count + capturedReqSummary.totalBytes))
             case .chunked:
                 try await upstreamStream.writeAll(wireHead)
                 capturedReqSummary = try await clientStream.streamChunkedBody(
                     to: upstreamStream,
                     captureLimit: captureLimit
                 )
+                captureStore.recordTxBytes(UInt64(wireHead.count + capturedReqSummary.totalBytes))
             }
 
             var respHead: ParsedHTTPResponseHead
@@ -1537,6 +1565,7 @@ public actor LocalMITMProxyServer {
                             method: req.method,
                             framing: .none
                         )
+                        captureStore.recordRxBytes(UInt64(interimWire.count))
                         try await clientStream.writeAll(interimWire)
                     }
                     continue
@@ -1552,6 +1581,7 @@ public actor LocalMITMProxyServer {
                     upgradeWire.append(upstreamExtra)
                 }
                 didWriteResponseHead.withLock { $0 = true }
+                captureStore.recordRxBytes(UInt64(upgradeWire.count))
                 try await clientStream.writeAll(upgradeWire)
                 captureStore.append(MITMCaptureEntry(
                     bundleID: currentConfig.bundleID,
@@ -1573,7 +1603,8 @@ public actor LocalMITMProxyServer {
                 await Self.pumpBidirectional(
                     client: clientStream.connection,
                     upstream: upstreamConn,
-                    initialUpstreamBytes: await clientStream.drainRemainder()
+                    initialUpstreamBytes: await clientStream.drainRemainder(),
+                    byteStore: captureStore
                 )
                 return false
             }
@@ -1593,8 +1624,9 @@ public actor LocalMITMProxyServer {
             switch respFraming {
             case .none:
                 didWriteResponseHead.withLock { $0 = true }
+                captureStore.recordRxBytes(UInt64(wireRespHead.count))
                 try await clientStream.writeAll(wireRespHead)
-                capturedRespSummary = StreamCaptureSummary(data: Data(), truncated: false)
+                capturedRespSummary = StreamCaptureSummary(data: Data(), truncated: false, totalBytes: 0)
             case let .contentLength(len):
                 capturedRespSummary = try await upstreamStream.streamFixedLength(
                     count: len,
@@ -1605,6 +1637,7 @@ public actor LocalMITMProxyServer {
                         didWriteResponseHead.withLock { $0 = true }
                     }
                 )
+                captureStore.recordRxBytes(UInt64(wireRespHead.count + capturedRespSummary.totalBytes))
             case .chunked:
                 didWriteResponseHead.withLock { $0 = true }
                 try await clientStream.writeAll(wireRespHead)
@@ -1612,6 +1645,7 @@ public actor LocalMITMProxyServer {
                     to: clientStream,
                     captureLimit: captureLimit
                 )
+                captureStore.recordRxBytes(UInt64(wireRespHead.count + capturedRespSummary.totalBytes))
             case .closeDelimited:
                 didWriteResponseHead.withLock { $0 = true }
                 try await clientStream.writeAll(wireRespHead)
@@ -1619,6 +1653,7 @@ public actor LocalMITMProxyServer {
                     to: clientStream,
                     captureLimit: captureLimit
                 )
+                captureStore.recordRxBytes(UInt64(wireRespHead.count + capturedRespSummary.totalBytes))
             }
 
             captureStore.append(MITMCaptureEntry(
@@ -2374,17 +2409,23 @@ public actor LocalMITMProxyServer {
     private static func pumpBidirectional(
         client: NWConnection,
         upstream: NWConnection,
-        initialUpstreamBytes: Data
+        initialUpstreamBytes: Data,
+        byteStore: TrafficCaptureStore? = nil
     ) async {
         if !initialUpstreamBytes.isEmpty {
+            byteStore?.recordTxBytes(UInt64(initialUpstreamBytes.count))
             await sendAsync(initialUpstreamBytes, on: upstream)
         }
         await withTaskGroup(of: Void.self) { group in
             group.addTask {
-                await copyLoop(from: client, to: upstream)
+                await copyLoop(from: client, to: upstream) { bytes in
+                    byteStore?.recordTxBytes(bytes)
+                }
             }
             group.addTask {
-                await copyLoop(from: upstream, to: client)
+                await copyLoop(from: upstream, to: client) { bytes in
+                    byteStore?.recordRxBytes(bytes)
+                }
             }
             await group.next()
             group.cancelAll()
@@ -2393,7 +2434,11 @@ public actor LocalMITMProxyServer {
         }
     }
 
-    private static func copyLoop(from src: NWConnection, to dst: NWConnection) async {
+    private static func copyLoop(
+        from src: NWConnection,
+        to dst: NWConnection,
+        onBytesTransferred: (@Sendable (UInt64) -> Void)? = nil
+    ) async {
         while !Task.isCancelled {
             let result: (data: Data?, isComplete: Bool) = await withCheckedContinuation { continuation in
                 src.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
@@ -2410,6 +2455,9 @@ public actor LocalMITMProxyServer {
             }
             if let chunk = result.data, !chunk.isEmpty {
                 let ok = await sendAsync(chunk, on: dst, isComplete: result.isComplete)
+                if ok {
+                    onBytesTransferred?(UInt64(chunk.count))
+                }
                 if !ok || result.isComplete { break }
             } else {
                 if result.isComplete {

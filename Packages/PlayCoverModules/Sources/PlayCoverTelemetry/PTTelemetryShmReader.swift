@@ -1,0 +1,295 @@
+import Foundation
+import Darwin
+import CPlayCoverTelemetryShm
+
+/// Reads PlayTools Tier 1 telemetry from zero-FD Seqlock-protected 16 KB shared memory pages.
+public enum PTTelemetryShmReader {
+    public static let shmSize = 16_384
+    public static let expectedMagic: UInt32 = 0x4D43544D // 'MCTM'
+    public static let expectedVersion: UInt32 = 1
+    private static let ringCapacity = 32
+    private static let staleThresholdNs: UInt64 = 5_000_000_000
+
+    private static let machTimebase: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        if info.denom == 0 {
+            info.numer = 1
+            info.denom = 1
+        }
+        return info
+    }()
+
+    public static func defaultContainerURL(for bundleID: String) -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Containers", isDirectory: true)
+            .appendingPathComponent(bundleID, isDirectory: true)
+            .appendingPathComponent("Data/Library/Caches/MacOverTelemetry.shm", isDirectory: false)
+    }
+
+    /// Resolves the shared memory path in MacOver's host container telemetry directory.
+    public static func telemetryFileURL(for bundleID: String) -> URL {
+        let sanitized = sanitizeBundleIDForFilename(bundleID)
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Containers/app.makedie.MacOver/Telemetry", isDirectory: true)
+            .appendingPathComponent("\(sanitized).shm", isDirectory: false)
+    }
+
+    public static func sanitizeBundleIDForFilename(_ bundleID: String) -> String {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "unknown" }
+        return String(trimmed.map { ch in
+            if ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "_" || ch == "-") {
+                return ch
+            }
+            return "_"
+        })
+    }
+
+    public static func read(
+        for bundleID: String,
+        expectedPID: Int32? = nil,
+        continuousNowNs: UInt64? = nil
+    ) -> Tier1ShmSnapshot? {
+        let primaryURL = telemetryFileURL(for: bundleID)
+        return read(atPath: primaryURL.path, expectedPID: expectedPID, continuousNowNs: continuousNowNs)
+    }
+
+    public static func read(
+        atPath path: String,
+        expectedPID: Int32? = nil,
+        continuousNowNs: UInt64? = nil
+    ) -> Tier1ShmSnapshot? {
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        var closedFD = false
+        defer {
+            if !closedFD {
+                _ = Darwin.close(fd)
+            }
+        }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= off_t(shmSize) else {
+            return nil
+        }
+
+        guard let mapped = mmap(nil, shmSize, PROT_READ, MAP_SHARED, fd, 0),
+              mapped != MAP_FAILED else {
+            return nil
+        }
+        _ = Darwin.close(fd)
+        closedFD = true
+        defer {
+            _ = munmap(mapped, shmSize)
+        }
+
+        var snapshotBytes = [UInt8](repeating: 0, count: shmSize)
+        let ok = snapshotBytes.withUnsafeMutableBytes { outBuf -> Bool in
+            guard let baseAddress = outBuf.baseAddress else { return false }
+            return pc_telemetry_seqlock_snapshot(mapped, shmSize, baseAddress, shmSize, 5)
+        }
+        guard ok else { return nil }
+
+        return decode(snapshotBytes, expectedPID: expectedPID, continuousNowNs: continuousNowNs)
+    }
+
+    public static func decode(
+        _ bytes: [UInt8],
+        expectedPID: Int32? = nil,
+        continuousNowNs: UInt64? = nil
+    ) -> Tier1ShmSnapshot? {
+        guard bytes.count >= shmSize else { return nil }
+        return bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return nil }
+            let magic = loadLE(base, offset: 0, as: UInt32.self)
+            let version = loadLE(base, offset: 4, as: UInt32.self)
+            guard magic == expectedMagic, version == expectedVersion else {
+                return nil
+            }
+
+            let pid = loadLE(base, offset: 8, as: Int32.self)
+            if let expectedPID, pid != expectedPID {
+                return nil
+            }
+
+            let flags = Tier1ShmSnapshot.Flags(rawValue: loadLE(base, offset: 12, as: UInt32.self))
+            let sequence = loadLE(base, offset: 16, as: UInt64.self)
+            let lastUpdateNs = loadLE(base, offset: 24, as: UInt64.self)
+            let startNs = loadLE(base, offset: 32, as: UInt64.self)
+            let spoofedRamBytes = loadLE(base, offset: 40, as: UInt64.self)
+            let targetFps = loadLE(base, offset: 48, as: UInt32.self)
+            let svcPatchedSites = loadLE(base, offset: 52, as: UInt32.self)
+
+            let coercedMachine = readCString(base, offset: 56, maxLength: 32)
+            let coercedIOS = readCString(base, offset: 88, maxLength: 16)
+
+            let presentedFpsBits = loadLE(base, offset: 104, as: UInt32.self)
+            let presentedFps = Double(Float(bitPattern: presentedFpsBits))
+            let frameP95 = loadLE(base, offset: 108, as: UInt32.self)
+            let frameP99 = loadLE(base, offset: 112, as: UInt32.self)
+            let hitchesTotal = loadLE(base, offset: 116, as: UInt32.self)
+            let gpuFrameUs = loadLE(base, offset: 120, as: UInt32.self)
+            let kernelWaitUs = loadLE(base, offset: 124, as: UInt32.self)
+            let shaderCount = loadLE(base, offset: 128, as: UInt32.self)
+            let maxCompileUs = loadLE(base, offset: 132, as: UInt32.self)
+            let shaderTotalUs = loadLE(base, offset: 136, as: UInt64.self)
+
+            let drawableWidth = loadLE(base, offset: 144, as: UInt32.self)
+            let drawableHeight = loadLE(base, offset: 148, as: UInt32.self)
+            let drawableScale = Float(bitPattern: loadLE(base, offset: 152, as: UInt32.self))
+            let logicalWidth = loadLE(base, offset: 156, as: UInt32.self)
+            let logicalHeight = loadLE(base, offset: 160, as: UInt32.self)
+
+            let inputLatencyP95 = loadLE(base, offset: 164, as: UInt32.self)
+            let inputEventsPerSec = loadLE(base, offset: 168, as: UInt32.self)
+            let svcTrapsPerSec = loadLE(base, offset: 172, as: UInt32.self)
+            let svcTrapsTotal = loadLE(base, offset: 176, as: UInt64.self)
+            let svcBlockedCount = loadLE(base, offset: 184, as: UInt64.self)
+            let inprocURLBlocked = loadLE(base, offset: 192, as: UInt64.self)
+            let inprocDNSBlocked = loadLE(base, offset: 200, as: UInt64.self)
+            let inprocMock200 = loadLE(base, offset: 208, as: UInt64.self)
+            let bridgeConnected = loadLE(base, offset: 216, as: UInt32.self) != 0
+            let bridgeRpcCount = loadLE(base, offset: 220, as: UInt32.self)
+
+            var probes = [UInt64]()
+            probes.reserveCapacity(64)
+            for idx in 0..<64 {
+                probes.append(loadLE(base, offset: 256 + idx * 8, as: UInt64.self))
+            }
+
+            let topSvc = readHotEntries(base, offset: 768, count: 8) { ShieldProbeCatalog.syscallName(for: $0) }
+            let topSysctl = readHotEntries(base, offset: 896, count: 8) { id in
+                let idx = Int(id)
+                if idx >= 0 && idx < ShieldProbeCatalog.sysctlNames.count {
+                    return ShieldProbeCatalog.sysctlNames[idx]
+                }
+                return "sysctl#\(id)"
+            }
+
+            let eventHead = loadLE(base, offset: 1024, as: UInt32.self)
+            let eventTail = loadLE(base, offset: 1028, as: UInt32.self)
+            let droppedEvents = loadLE(base, offset: 1032, as: UInt64.self)
+            let recentEvents = readEvents(base, head: eventHead, tail: eventTail)
+
+            let nowNs = continuousNowNs ?? currentContinuousNs()
+            let isStale = lastUpdateNs == 0 || (nowNs > lastUpdateNs && (nowNs - lastUpdateNs) > staleThresholdNs)
+
+            return Tier1ShmSnapshot(
+                pid: pid,
+                flags: flags,
+                sequence: sequence,
+                lastUpdateContinuousNs: lastUpdateNs,
+                startContinuousNs: startNs,
+                spoofedRamBytes: spoofedRamBytes,
+                targetFps: targetFps,
+                svcPatchedSitesCount: svcPatchedSites,
+                coercedMachine: coercedMachine,
+                coercedIOSVersion: coercedIOS,
+                presentedFps: presentedFps,
+                frameTimeP95Us: frameP95,
+                frameTimeP99Us: frameP99,
+                hitchesTotal: hitchesTotal,
+                gpuFrameUs: gpuFrameUs,
+                kernelWaitUs: kernelWaitUs,
+                shaderCompileCount: shaderCount,
+                maxSingleCompileUs: maxCompileUs,
+                shaderCompileTotalUs: shaderTotalUs,
+                drawableWidth: drawableWidth,
+                drawableHeight: drawableHeight,
+                drawableScale: drawableScale,
+                logicalWidth: logicalWidth,
+                logicalHeight: logicalHeight,
+                inputLatencyP95Us: inputLatencyP95,
+                inputEventsPerSec: inputEventsPerSec,
+                svcTrapsPerSec: svcTrapsPerSec,
+                svcTrapsTotal: svcTrapsTotal,
+                svcBlockedSyscallCount: svcBlockedCount,
+                inprocUrlBlocked: inprocURLBlocked,
+                inprocDnsBlocked: inprocDNSBlocked,
+                inprocMock200: inprocMock200,
+                bridgeConnected: bridgeConnected,
+                bridgeRpcCount: bridgeRpcCount,
+                shieldProbes: probes,
+                topSvc: topSvc,
+                topSysctl: topSysctl,
+                recentEvents: recentEvents,
+                droppedEvents: droppedEvents,
+                isStale: isStale
+            )
+        }
+    }
+
+    private static func readHotEntries(
+        _ base: UnsafeRawPointer,
+        offset: Int,
+        count: Int,
+        nameResolver: (UInt32) -> String
+    ) -> [TelemetryHotEntry] {
+        var entries: [TelemetryHotEntry] = []
+        entries.reserveCapacity(count)
+        for idx in 0..<count {
+            let entryOffset = offset + idx * 16
+            let keyID = loadLE(base, offset: entryOffset, as: UInt32.self)
+            let hits = loadLE(base, offset: entryOffset + 8, as: UInt64.self)
+            guard hits > 0 else { continue }
+            entries.append(TelemetryHotEntry(keyID: keyID, name: nameResolver(keyID), hits: hits))
+        }
+        return entries.sorted { $0.hits > $1.hits }
+    }
+
+    private static func readEvents(
+        _ base: UnsafeRawPointer,
+        head: UInt32,
+        tail: UInt32
+    ) -> [TelemetryRingEvent] {
+        guard head > tail else { return [] }
+        let rawCount = head - tail
+        let available = Int(min(UInt32(ringCapacity), rawCount))
+        let startIdx = head - UInt32(available)
+        var events: [TelemetryRingEvent] = []
+        events.reserveCapacity(available)
+        for offset in 0..<available {
+            let slot = Int((startIdx + UInt32(offset)) % UInt32(ringCapacity))
+            let evOffset = 1088 + slot * 32
+            let ts = loadLE(base, offset: evOffset, as: UInt64.self)
+            let kind = loadLE(base, offset: evOffset + 8, as: UInt32.self)
+            let probeOrID = loadLE(base, offset: evOffset + 12, as: UInt32.self)
+            let durationUs = loadLE(base, offset: evOffset + 16, as: UInt32.self)
+            let detailU64 = loadLE(base, offset: evOffset + 24, as: UInt64.self)
+            events.append(TelemetryRingEvent(
+                timestampNs: ts,
+                kind: kind,
+                probeOrID: probeOrID,
+                durationUs: durationUs,
+                detailU64: detailU64
+            ))
+        }
+        return events
+    }
+
+    private static func loadLE<T>(_ base: UnsafeRawPointer, offset: Int, as type: T.Type) -> T {
+        base.loadUnaligned(fromByteOffset: offset, as: type)
+    }
+
+    private static func readCString(_ base: UnsafeRawPointer, offset: Int, maxLength: Int) -> String {
+        let ptr = base.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
+        var length = 0
+        while length < maxLength && ptr[length] != 0 {
+            length += 1
+        }
+        let buffer = UnsafeBufferPointer(start: ptr, count: length)
+        return String(bytes: buffer, encoding: .utf8) ?? ""
+    }
+
+    private static func currentContinuousNs() -> UInt64 {
+        let ticks = mach_continuous_time()
+        if machTimebase.numer == machTimebase.denom {
+            return ticks
+        }
+        return (ticks / UInt64(machTimebase.denom)) * UInt64(machTimebase.numer)
+            + ((ticks % UInt64(machTimebase.denom)) * UInt64(machTimebase.numer)) / UInt64(machTimebase.denom)
+    }
+}

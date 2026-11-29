@@ -1,6 +1,8 @@
 import AppKit
 import Foundation
 import PlayCoverCore
+import PlayCoverMCP
+import PlayCoverTelemetry
 import Synchronization
 import Testing
 @testable import PlayCover
@@ -448,5 +450,68 @@ struct LaunchGuardsTests {
         store.record(stampV2Disabled, for: "/Applications/Dummy.app")
         #expect(store.matches(stampV2Disabled, for: "/Applications/Dummy.app") == true)
         #expect(store.matches(stampV2Enabled, for: "/Applications/Dummy.app") == false)
+    }
+
+    @MainActor
+    @Test func mcpDiagnosticsSupportsTelemetryShieldStorageAndCrashSectionsWithoutSchemaGrowth() async throws {
+        let suiteName = "app.makedie.MacOver.diag.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacOverDiagTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let bundleID = "com.example.diag.\(UUID().uuidString)"
+        let appURL = tmp.appendingPathComponent("DiagGame.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
+        try PropertyListSerialization.data(
+            fromPropertyList: [
+                "CFBundleIdentifier": bundleID,
+                "CFBundleDisplayName": "DiagGame",
+                "CFBundleExecutable": "DiagGame",
+                "CFBundleShortVersionString": "1.0"
+            ],
+            format: .xml,
+            options: 0
+        ).write(to: appURL.appendingPathComponent("Info.plist"))
+
+        let deps = PlayCoverDependencies(loadInitialData: false)
+        let app = PlayApp(appUrl: appURL, dependencies: deps)
+        deps.appsVM.apps = [app]
+        await deps.telemetryEngine.updateTrackedProcesses([
+            TelemetryEngineActor.TrackedProcess(bundleID: bundleID, pid: getpid())
+        ])
+        await deps.telemetryEngine.recordLaunchMetric(bundleID: bundleID, durationMs: 240, usedFastPath: true)
+        _ = await deps.telemetryEngine.pollOnce()
+
+        let prefs = MCPPreferences(userDefaults: defaults)
+        let coordinator = MCPHostCoordinator(preferences: prefs)
+        coordinator.dependencies = deps
+
+        let result = await coordinator.handleToolCall(
+            name: "macover_diagnostics",
+            arguments: [
+                "bundleID": .string(bundleID),
+                "sections": .array([
+                    .string("telemetry"),
+                    .string("shield"),
+                    .string("storage"),
+                    .string("crash")
+                ])
+            ]
+        )
+        #expect(result.isError != true)
+        #expect(MCPToolRegistry.tools.count == 10)
+        guard case .text(let jsonString) = result.content.first else {
+            Issue.record("Expected JSON text block from macover_diagnostics")
+            return
+        }
+        let parsed = try JSONSerialization.jsonObject(with: Data(jsonString.utf8)) as? [String: Any]
+        #expect(parsed?["telemetry"] != nil)
+        #expect(parsed?["shield"] != nil)
+        #expect(parsed?["storage"] != nil)
+        #expect(parsed?["crash"] != nil)
     }
 }

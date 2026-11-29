@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PlayCoverTelemetry
 import SwiftUI
 import Synchronization
 
@@ -31,7 +32,10 @@ nonisolated final class PlayCoverDependencies: Sendable {
     let runningAppsMonitor: RunningAppsMonitor
     let mcpPreferences: MCPPreferences
     let mcpCoordinator: MCPHostCoordinator
+    let telemetryStore: TelemetryStore
+    let telemetryEngine: TelemetryEngineActor
     @ObservationIgnored private let deferredStartupStarted = Mutex<Bool>(false)
+    @ObservationIgnored private let telemetryObservers = Mutex<[NSObjectProtocol]>([])
 
     @MainActor
     init(
@@ -78,6 +82,8 @@ nonisolated final class PlayCoverDependencies: Sendable {
         let runningAppsMonitor = RunningAppsMonitor(observeWorkspace: loadInitialData)
         let mcpPreferences = MCPPreferences(userDefaults: userDefaults)
         let mcpCoordinator = MCPHostCoordinator(preferences: mcpPreferences)
+        let telemetryStore = TelemetryStore()
+        let telemetryEngine = TelemetryEngineActor(store: telemetryStore)
 
         self.alertPresenter = alertPresenter
         self.startupAlerts = startupAlerts
@@ -105,6 +111,8 @@ nonisolated final class PlayCoverDependencies: Sendable {
         self.runningAppsMonitor = runningAppsMonitor
         self.mcpPreferences = mcpPreferences
         self.mcpCoordinator = mcpCoordinator
+        self.telemetryStore = telemetryStore
+        self.telemetryEngine = telemetryEngine
 
         appsVM.dependencies = self
         versionCheck.dependencies = self
@@ -175,5 +183,32 @@ nonisolated final class PlayCoverDependencies: Sendable {
         soundDeviceService.prepareSoundDevice()
         notifyService.allowNotify()
         mcpCoordinator.startIfEnabled()
+
+        if !ProcessInfo.isRunningUnitTests {
+            let engine = telemetryEngine
+            let center = NotificationCenter.default
+            let activeObserver = center.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                Task { await engine.setUIVisible(true) }
+            }
+            let resignObserver = center.addObserver(
+                forName: NSApplication.didResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                Task { await engine.setUIVisible(false) }
+            }
+            telemetryObservers.withLock {
+                $0.append(contentsOf: [activeObserver, resignObserver])
+            }
+            let isActive = NSApplication.shared.isActive
+            Task {
+                await engine.setUIVisible(isActive)
+                _ = await engine.refreshCrashes()
+            }
+        }
     }
 }

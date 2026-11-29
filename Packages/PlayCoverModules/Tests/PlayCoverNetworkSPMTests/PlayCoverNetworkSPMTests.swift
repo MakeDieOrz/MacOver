@@ -1729,4 +1729,77 @@ struct PlayCoverNetworkSPMTests {
         let unredactedHARText = try #require(String(data: unredactedHAR, encoding: .utf8))
         #expect(unredactedHARText.contains(Data([0xDE, 0xAD, 0xBE, 0xEF, 0x00]).base64EncodedString()))
     }
+
+    @Test("TrafficCaptureStore lock-free atomic counters and 250ms observer coalescing debounce")
+    func testTrafficCaptureAtomicCountersAndDebounce() async throws {
+        let store = TrafficCaptureStore(bundleID: "com.example.debounce")
+        store.recordRxBytes(1500)
+        store.recordTxBytes(750)
+        store.incrementActiveConnections()
+        store.incrementActiveConnections()
+        store.decrementActiveConnections()
+
+        let stream = store.updates()
+        let collectedCounts = AtomicCallbackCounter()
+        let readerTask = Task {
+            for await snapshot in stream {
+                collectedCounts.record(count: snapshot.count)
+                if snapshot.count == 5 {
+                    break
+                }
+            }
+        }
+        // Let initial `[]` snapshot arrive before appends
+        try await Task.sleep(for: .milliseconds(30))
+
+        for idx in 0..<5 {
+            store.append(MITMCaptureEntry(
+                bundleID: "com.example.debounce",
+                method: "GET",
+                scheme: "https",
+                host: "api.example.com",
+                port: 443,
+                path: "/v1/\(idx)",
+                urlString: "https://api.example.com/v1/\(idx)",
+                statusCode: idx == 0 ? 403 : 200,
+                durationMs: 2,
+                disposition: idx == 0 ? .blocked : (idx == 1 ? .mocked200 : .decrypted)
+            ))
+        }
+
+        let counters = store.countersSnapshot()
+        #expect(counters.rxBytesTotal == 1500)
+        #expect(counters.txBytesTotal == 750)
+        #expect(counters.activeConnections == 1)
+        #expect(counters.totalRequests == 5)
+        #expect(counters.blockedCount == 1)
+        #expect(counters.mock200Count == 1)
+        #expect(counters.mitmCount == 3)
+
+        // Wait past the 250ms debounce window so appends coalesce (+ initial []).
+        try await Task.sleep(for: .milliseconds(450))
+        readerTask.cancel()
+        let invocations = collectedCounts.snapshot()
+        #expect(invocations.calls == 2)
+        #expect(invocations.lastEntryCount == 5)
+    }
+}
+
+private final class AtomicCallbackCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    private var lastEntryCount = 0
+
+    func record(count: Int) {
+        lock.lock()
+        calls += 1
+        lastEntryCount = count
+        lock.unlock()
+    }
+
+    func snapshot() -> (calls: Int, lastEntryCount: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (calls, lastEntryCount)
+    }
 }

@@ -8,6 +8,7 @@ import Darwin
 import Foundation
 import Observation
 import PlayCoverCore
+import PlayCoverTelemetry
 
 @MainActor
 @Observable
@@ -572,6 +573,7 @@ final class RunningAppsMonitor {
         if adoptedPendingContext {
             linkDiscordIfNeeded(for: app)
         }
+        syncTrackedProcessesToTelemetry()
     }
 
     private func syncDisplaySleepPolicy(for app: PlayApp, runningApplication: NSRunningApplication) {
@@ -615,8 +617,17 @@ final class RunningAppsMonitor {
             app.launchSnapshot = nil
         }
         dependencies?.mcpCoordinator.handleAppTerminated(bundleID: app.info.bundleIdentifier)
+        syncTrackedProcessesToTelemetry()
 
         app.enableTimeOut()
+
+        if !ProcessInfo.isRunningUnitTests, let engine = dependencies?.telemetryEngine {
+            let crashBundleID = app.info.bundleIdentifier
+            Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                _ = await engine.refreshCrashes(for: crashBundleID)
+            }
+        }
 
         if let hostContext = tracked.hostContext {
             app.releaseDiscordIPC()
@@ -648,6 +659,29 @@ final class RunningAppsMonitor {
                     )
                 )
             }
+        }
+    }
+
+    private func syncTrackedProcessesToTelemetry() {
+        guard let engine = dependencies?.telemetryEngine else { return }
+        let mitmCoordinator = dependencies?.mitmCoordinator
+        var trackedProcesses: [TelemetryEngineActor.TrackedProcess] = []
+        trackedProcesses.reserveCapacity(trackedByBundleURL.count)
+        for item in trackedByBundleURL.values {
+            guard let app = item.app else { continue }
+            let bundleID = app.info.bundleIdentifier
+            guard !bundleID.isEmpty else { continue }
+            trackedProcesses.append(
+                TelemetryEngineActor.TrackedProcess(
+                    bundleID: bundleID,
+                    pid: item.pid,
+                    defaultSpoofedRamBytes: 0,
+                    captureStore: mitmCoordinator?.existingCaptureStore(for: bundleID)
+                )
+            )
+        }
+        Task {
+            await engine.updateTrackedProcesses(trackedProcesses)
         }
     }
 }

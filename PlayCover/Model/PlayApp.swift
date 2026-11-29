@@ -277,6 +277,7 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
         extraEnvironment: [String: String] = [:]
     ) async {
         guard await beginLaunchIfIdle() else { return }
+        let launchClockStart = ContinuousClock.now
         let launchSpan = PerformanceSignpost.beginInterval("AppLaunchTotal")
         defer {
             PerformanceSignpost.endInterval("AppLaunchTotal", launchSpan)
@@ -554,6 +555,18 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                             }
                         }
                     )
+                    let dur = launchClockStart.duration(to: .now)
+                    let elapsedMs = Double(dur.components.seconds) * 1000.0
+                        + Double(dur.components.attoseconds) / 1e15
+                    if let engine = dependencies?.telemetryEngine {
+                        Task {
+                            await engine.recordLaunchMetric(
+                                bundleID: svcBundleID,
+                                durationMs: elapsedMs,
+                                usedFastPath: fastPathHit
+                            )
+                        }
+                    }
                 } else {
                     ensureAliasUpToDate()
 
@@ -577,6 +590,18 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                         safeModeOneShot: safeModeOneShot,
                         extraEnvironment: mergedExtraEnv
                     )
+                    let dur = launchClockStart.duration(to: .now)
+                    let elapsedMs = Double(dur.components.seconds) * 1000.0
+                        + Double(dur.components.attoseconds) / 1e15
+                    if let engine = dependencies?.telemetryEngine {
+                        Task {
+                            await engine.recordLaunchMetric(
+                                bundleID: svcBundleID,
+                                durationMs: elapsedMs,
+                                usedFastPath: fastPathHit
+                            )
+                        }
+                    }
                 }
             } catch {
                 self.lockKeyCover()
