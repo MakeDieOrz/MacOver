@@ -29,7 +29,7 @@ struct PlayCoverApp: App {
             if ProcessInfo.isRunningUnitTests {
                 EmptyView()
             } else {
-                RootSplitView()
+                MacOverShellRouter()
                     .environment(deps)
                     .environment(deps.installVM)
                     .environment(deps.downloadVM)
@@ -92,6 +92,7 @@ struct PlayCoverApp: App {
             isInserted: ProcessInfo.isRunningUnitTests ? .constant(false) : $showMenuBarExtra
         ) {
             PlayCoverMenuBarExtraContent()
+                .environment(deps)
                 .environment(deps.appsVM)
         }
 

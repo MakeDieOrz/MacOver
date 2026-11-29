@@ -93,6 +93,9 @@ struct PlayCoverViewMenuView: Commands {
             }
         }
         CommandGroup(after: .sidebar) {
+            V11InterfaceModeMenu(preferences: dependencies.uiPreferences)
+            Divider()
+
             Button("inspector.toggle", systemImage: "sidebar.right") {
                 navState.showInspector.toggle()
             }
@@ -182,6 +185,7 @@ struct PlayCoverViewMenuView: Commands {
 
 struct PlayCoverMenuBarExtraContent: View {
     @Environment(\.openWindow) private var openWindow
+    @Environment(PlayCoverDependencies.self) var dependencies
     @Environment(AppsVM.self) var appsVM
 
     private var runningApps: [PlayApp] {
@@ -240,6 +244,10 @@ struct PlayCoverMenuBarExtraContent: View {
                     .disabled(app.isBusy)
                 }
             }
+        }
+        Divider()
+        Menu("uiMode.picker.title") {
+            V11InterfaceModeMenu(preferences: dependencies.uiPreferences)
         }
         Divider()
         Button("button.Quit") {

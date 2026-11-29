@@ -3,6 +3,58 @@ import Observation
 import PlayCoverCore
 import Synchronization
 
+/// Which top-level interface the host renders. `classic10x` is the shipping 1.0.x UI;
+/// `nextGen11Beta` is the opt-in MacOver 1.1 Beta Preview shell.
+public enum AppUIMode: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
+    case classic10x
+    case nextGen11Beta
+
+    public static let defaultMode: AppUIMode = .classic10x
+
+    public var id: String { rawValue }
+
+    public var isNextGen: Bool { self == .nextGen11Beta }
+
+    public var toggled: AppUIMode {
+        self == .classic10x ? .nextGen11Beta : .classic10x
+    }
+
+    public var titleKey: String { "uiMode.\(rawValue).title" }
+
+    public var subtitleKey: String { "uiMode.\(rawValue).subtitle" }
+}
+
+/// Persisted interface preferences. Changes apply live: every window observing
+/// `uiMode` re-renders instantly without relaunching.
+@MainActor
+@Observable
+public final class UIPreferences {
+    public static let uiModeKey = "MacOverUIMode"
+
+    @ObservationIgnored private let userDefaults: UserDefaults
+
+    public var uiMode: AppUIMode {
+        didSet {
+            guard oldValue != uiMode else { return }
+            userDefaults.set(uiMode.rawValue, forKey: Self.uiModeKey)
+        }
+    }
+
+    public init(userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
+        if let raw = userDefaults.string(forKey: Self.uiModeKey),
+           let stored = AppUIMode(rawValue: raw) {
+            self.uiMode = stored
+        } else {
+            self.uiMode = .defaultMode
+        }
+    }
+
+    public func toggleMode() {
+        uiMode = uiMode.toggled
+    }
+}
+
 public enum KeyCoverStatus: String, Codable, Hashable, Sendable {
     case disabled
     case selfGeneratedPassword

@@ -61,6 +61,8 @@ private struct GeneralSettingsTab: View {
                     .foregroundStyle(.secondary)
                 Toggle("settings.general.menuBarExtra", isOn: $showMenuBarExtra)
             }
+
+            V11GeneralSettingsSections()
         }
         .formStyle(.grouped)
     }

@@ -13,6 +13,7 @@ nonisolated final class PlayCoverDependencies: Sendable {
     let keyCoverPreferences: KeyCoverPreferences
     let installPreferences: InstallPreferences
     let uninstallPreferences: UninstallPreferences
+    let uiPreferences: UIPreferences
     let log: Log
     let keyCoverObservable: KeyCoverObservable
     let keyCoverPassword: KeyCoverPassword
@@ -53,6 +54,7 @@ nonisolated final class PlayCoverDependencies: Sendable {
         let keyCoverPreferences = KeyCoverPreferences(userDefaults: userDefaults)
         let installPreferences = InstallPreferences(userDefaults: userDefaults)
         let uninstallPreferences = UninstallPreferences(userDefaults: userDefaults)
+        let uiPreferences = UIPreferences(userDefaults: userDefaults)
         let log = Log(alertPresenter: alertPresenter)
         let keyCoverObservable = KeyCoverObservable(preferences: keyCoverPreferences)
         let keyCoverPassword = KeyCoverPassword(
@@ -92,6 +94,7 @@ nonisolated final class PlayCoverDependencies: Sendable {
         self.keyCoverPreferences = keyCoverPreferences
         self.installPreferences = installPreferences
         self.uninstallPreferences = uninstallPreferences
+        self.uiPreferences = uiPreferences
         self.log = log
         self.keyCoverObservable = keyCoverObservable
         self.keyCoverPassword = keyCoverPassword

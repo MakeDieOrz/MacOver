@@ -1,0 +1,166 @@
+//
+//  V11LibraryView.swift
+//  PlayCover
+//
+//  1.1 App Library: command/filter bar, pinned running rack, Card Grid or Telemetry Table.
+//
+
+import SwiftUI
+
+struct V11LibraryView: View {
+    @Environment(AppsVM.self) private var appsVM
+    @Environment(AppNavigationState.self) private var navState
+
+    @Bindable var shell: V11ShellState
+
+    @State private var clearPrefsApp: PlayApp?
+    @State private var clearPlayChainApp: PlayApp?
+
+    private let gridColumns = [GridItem(.adaptive(minimum: 208, maximum: 280), spacing: MCSpacing.medium)]
+
+    private var scopedApps: [PlayApp] {
+        appsVM.filteredApps.filter { shell.resolvedScope.includes($0) }
+    }
+
+    private var chips: [MCFilterChip] {
+        V11LibraryScope.allCases.map { scope in
+            MCFilterChip(
+                id: scope.rawValue,
+                titleKey: scope.titleKey,
+                systemImage: scope.systemImage,
+                count: appsVM.filteredApps.filter { scope.includes($0) }.count
+            )
+        }
+    }
+
+    var body: some View {
+        @Bindable var navState = navState
+        VStack(spacing: 0) {
+            MCCommandSearchBar(
+                text: $navState.searchText,
+                promptKey: "v11.library.searchPrompt",
+                chips: chips,
+                selection: $shell.libraryScope
+            ) {
+                Picker("sidebar.layoutPicker", selection: $shell.libraryLayout) {
+                    Label("v11.library.layout.cards", systemImage: "square.grid.2x2")
+                        .tag(V11LibraryLayout.cards)
+                    Label("v11.library.layout.telemetry", systemImage: "tablecells")
+                        .tag(V11LibraryLayout.telemetry)
+                }
+                .pickerStyle(.segmented)
+                .labelStyle(.iconOnly)
+                .labelsHidden()
+                .fixedSize()
+            }
+            .padding(.horizontal, MCSpacing.xLarge)
+            .padding(.vertical, MCSpacing.medium)
+
+            Divider().opacity(0.5)
+
+            content
+        }
+        .background { MCCanvasBackdrop() }
+        .onChange(of: navState.searchText) { _, newQuery in
+            appsVM.searchText = newQuery
+            appsVM.applyFilter()
+        }
+        .onAppear {
+            appsVM.searchText = navState.searchText
+            appsVM.applyFilter()
+        }
+        .alert("alert.app.preferences", isPresented: Binding(
+            get: { clearPrefsApp != nil },
+            set: { if !$0 { clearPrefsApp = nil } }
+        )) {
+            Button("button.Proceed", role: .destructive) {
+                clearPrefsApp?.deletePreferences()
+                clearPrefsApp = nil
+            }
+            Button("button.Cancel", role: .cancel) { clearPrefsApp = nil }
+        }
+        .alert("alert.app.clearPlayChain", isPresented: Binding(
+            get: { clearPlayChainApp != nil },
+            set: { if !$0 { clearPlayChainApp = nil } }
+        )) {
+            Button("button.Proceed", role: .destructive) {
+                clearPlayChainApp?.clearPlayChain()
+                clearPlayChainApp = nil
+            }
+            Button("button.Cancel", role: .cancel) { clearPlayChainApp = nil }
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if appsVM.updatingApps && appsVM.apps.isEmpty {
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if appsVM.apps.isEmpty {
+            MCEmptyState(
+                systemImage: "square.and.arrow.down.on.square",
+                titleKey: "playapp.noSources.title",
+                messageKey: "v11.library.empty.message"
+            ) {
+                Button("playapp.importIPA") {
+                    navState.pendingImportIPATrigger = UUID()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        } else if scopedApps.isEmpty {
+            MCEmptyState(
+                systemImage: "line.3.horizontal.decrease.circle",
+                titleKey: "v11.library.noMatches.title",
+                messageKey: "v11.library.noMatches.message",
+                tone: .neutral
+            )
+        } else if shell.libraryLayout == .telemetry {
+            V11TelemetryTable(
+                apps: scopedApps,
+                shell: shell,
+                onClearPreferences: { clearPrefsApp = $0 },
+                onClearPlayChain: { clearPlayChainApp = $0 }
+            )
+        } else {
+            cardGrid
+        }
+    }
+
+    private var cardGrid: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: MCSpacing.large) {
+                    if shell.resolvedScope == .all, appsVM.apps.contains(where: { $0.isRunning || $0.isBusy }) {
+                        VStack(alignment: .leading, spacing: MCSpacing.small) {
+                            MCSectionHeader(titleKey: "v11.library.pinnedRunning", systemImage: "pin.fill")
+                            V11RunningAppsRack(shell: shell, showsEmptyState: false)
+                        }
+                    }
+                    LazyVGrid(columns: gridColumns, spacing: MCSpacing.medium) {
+                        ForEach(scopedApps) { app in
+                            V11AppCard(
+                                app: app,
+                                isSelected: navState.selectedAppID == app.id,
+                                shell: shell,
+                                onClearPreferences: { clearPrefsApp = $0 },
+                                onClearPlayChain: { clearPlayChainApp = $0 }
+                            )
+                            .id(app.id)
+                        }
+                    }
+                    .animation(.snappy(duration: 0.24), value: scopedApps.map(\.id))
+                }
+                .padding(MCSpacing.xLarge)
+            }
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .contentShape(Rectangle())
+            .onTapGesture { navState.selectedAppID = nil }
+            .onChange(of: navState.selectedAppID) { _, newID in
+                guard let newID else { return }
+                withAnimation(.snappy(duration: 0.2)) {
+                    proxy.scrollTo(newID, anchor: .center)
+                }
+            }
+        }
+    }
+}

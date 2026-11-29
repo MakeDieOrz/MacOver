@@ -187,6 +187,27 @@ struct ConfigAdvancedPane: View {
                 strictViewportDiagnostics(for: data)
             }
         }
+
+        Section("config.telemetry.section") {
+            Toggle(isOn: $settings.settings.enableRuntimeTelemetry) {
+                restartLabel("config.telemetry.enable")
+            }
+            .help("config.telemetry.enable.help")
+            .disabled(!hasPlayTools)
+
+            if isStrictMode {
+                Toggle(isOn: $settings.settings.allowStealthTelemetryInStrictMode) {
+                    restartLabel("config.telemetry.strictAllow")
+                }
+                .help("config.telemetry.strictAllow.help")
+                .disabled(!hasPlayTools || !settings.settings.enableRuntimeTelemetry)
+            }
+
+            Text(isStrictMode ? "config.telemetry.strictDesc" : "config.telemetry.desc")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     @ViewBuilder

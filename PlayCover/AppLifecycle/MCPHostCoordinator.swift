@@ -12,6 +12,15 @@ import PlayCoverTelemetry
 import Synchronization
 import UniformTypeIdentifiers
 
+struct MCPToolCallRecord: Identifiable, Sendable, Equatable {
+    let id = UUID()
+    let tool: String
+    let bundleID: String?
+    let startedAt: Date
+    let durationMs: Double
+    let isError: Bool
+}
+
 @MainActor
 @Observable
 final class MCPHostCoordinator {
@@ -22,6 +31,9 @@ final class MCPHostCoordinator {
     private(set) var connectedBridgeBundleIDs: [String] = []
     private(set) var axTrusted: Bool = AXAccessibilityEngine.isProcessTrusted(prompt: false)
     private(set) var lastError: String?
+    /// Ring buffer (newest last) of recent tool-call summaries, shown read-only in the 1.1 console.
+    private(set) var recentToolCalls: [MCPToolCallRecord] = []
+    static let recentToolCallLimit = 32
 
     @ObservationIgnored weak var dependencies: PlayCoverDependencies?
     @ObservationIgnored private let bridgeHub = MCPBridgeHub(requireAppBundleMatch: true)
@@ -67,7 +79,10 @@ final class MCPHostCoordinator {
                 guard let self else {
                     return .text("MacOver host coordinator deallocated", isError: true)
                 }
-                return await self.handleToolCall(name: toolName, arguments: arguments)
+                let startedAt = Date()
+                let result = await self.handleToolCall(name: toolName, arguments: arguments)
+                await self.recordToolCall(name: toolName, arguments: arguments, startedAt: startedAt, result: result)
+                return result
             }
             let (dPort, token) = try server.start()
             let session = MCPDaemonSession(
@@ -101,6 +116,33 @@ final class MCPHostCoordinator {
 
     func prepareForHostTermination() {
         stop()
+    }
+
+    /// Records a read-only summary of a completed tool call for the 1.1 MCP console.
+    /// Only the tool name, target bundle id, timing and error flag are kept; argument
+    /// contents and results are never stored.
+    func recordToolCall(
+        name: String,
+        arguments: [String: MCPJSONValue],
+        startedAt: Date,
+        result: MCPToolCallResult
+    ) {
+        var bundleID: String?
+        if case .string(let value)? = arguments["bundleID"], !value.isEmpty {
+            bundleID = value
+        }
+        let record = MCPToolCallRecord(
+            tool: name,
+            bundleID: bundleID,
+            startedAt: startedAt,
+            durationMs: max(0, Date().timeIntervalSince(startedAt) * 1000),
+            isError: result.isError ?? false
+        )
+        recentToolCalls.append(record)
+        let overflow = recentToolCalls.count - Self.recentToolCallLimit
+        if overflow > 0 {
+            recentToolCalls.removeFirst(overflow)
+        }
     }
 
     func handleAppTerminated(bundleID: String) {
