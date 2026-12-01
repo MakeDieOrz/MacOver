@@ -142,6 +142,22 @@ nonisolated struct DeviceProfileOption: Identifiable, Hashable {
         }
         return model
     }
+
+    static func estimatedRamBytes(for model: String) -> UInt64 {
+        let normalized = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch normalized {
+        case "iPad17,3", "iPhone18,2":
+            return 12 << 30
+        case "iPad16,6", "iPad14,5", "iPad13,8", "iPhone17,2", "iPhone16,2":
+            return 8 << 30
+        case "iPhone15,3", "iPhone14,3":
+            return 6 << 30
+        case "iPad8,6", "iPhone12,5", "iPad6,7":
+            return 4 << 30
+        default:
+            return 8 << 30
+        }
+    }
 }
 
 nonisolated extension AppSettingsData {

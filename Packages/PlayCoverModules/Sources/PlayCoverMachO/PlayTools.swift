@@ -445,7 +445,6 @@ public class PlayTools {
 
     private static func performStagedSystemInstall() throws {
         _ = try ensureSystemInstall()
-        _ = try? ensureBuiltInCoverUseBridgeInstalled()
         guard try isInstalled() else {
             throw PlayCoverError.playToolsError(
                 "PlayTools.framework verification failed after installation."

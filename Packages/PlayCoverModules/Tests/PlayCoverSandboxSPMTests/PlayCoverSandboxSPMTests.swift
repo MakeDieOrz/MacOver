@@ -504,10 +504,42 @@ struct PlayCoverSandboxSPMTests {
             $0.contains("file-read*") && $0.contains("/PlayChain/com.example.game.key")
         }
         #expect(playChainKeyAllowed)
-        let telemetryShmAllowed = sbpl.contains {
-            $0.contains("file-write*") && $0.contains("/Telemetry/com.example.game.shm")
+        let telemetryDenyIdx = try #require(sbpl.firstIndex {
+            $0.hasPrefix("(deny file*") && $0.contains("/Telemetry\"")
+        })
+        let telemetryShmAllowIdx = try #require(sbpl.firstIndex {
+            $0.contains("file-write*")
+                && $0.contains("file-test-existence")
+                && $0.contains("/Telemetry/com.example.game.shm")
+        })
+        #expect(telemetryShmAllowIdx > telemetryDenyIdx)
+
+        // When strict mode is active without stealth telemetry override, no post-deny Telemetry
+        // allow rule should be emitted.
+        var strictDefault = AppSettingsData()
+        strictDefault.strictEmulationMode = true
+        strictDefault.allowStealthTelemetryInStrictMode = false
+        let strictComposed = EntitlementsComposer.compose(
+            bundleID: "com.example.game",
+            bundleURL: URL(fileURLWithPath: "/Applications/Game.app"),
+            settings: strictDefault,
+            rules: PlayRules(
+                blocklist: ["${HomeDirectory}/Library/Containers/app.makedie.MacOver/Telemetry"],
+                greenlist: nil,
+                allow: nil,
+                bypass: nil
+            ),
+            isPlaySignActive: true,
+            temporaryDirectoryPath: "/tmp"
+        )
+        let strictSBPL = strictComposed["com.apple.security.temporary-exception.sbpl"] as? [String] ?? []
+        let strictTelemetryDenyIdx = try #require(strictSBPL.firstIndex {
+            $0.hasPrefix("(deny file*") && $0.contains("/Telemetry\"")
+        })
+        let strictHasPostDenyTelemetryAllow = strictSBPL.indices.contains {
+            $0 > strictTelemetryDenyIdx && strictSBPL[$0].contains("/Telemetry/")
         }
-        #expect(telemetryShmAllowed)
+        #expect(!strictHasPostDenyTelemetryAllow)
         let allowIdx = try #require(sbpl.firstIndex {
             $0.contains("allow file*") && $0.contains("/Keymapping/com.example.game")
         })
@@ -565,5 +597,131 @@ struct PlayCoverSandboxSPMTests {
         #expect(errText.localizedCaseInsensitiveContains("Operation not permitted"))
         var symStat = Darwin.stat()
         #expect(Darwin.lstat(symlinkTarget, &symStat) != 0)
+    }
+
+    @Test func builtInPluginsDeniedByDefaultAndReAllowedOnlyForOneShotBridge() {
+        let builtInFragment = "/Library/Containers/app.makedie.MacOver/Frameworks/BuiltInPlugins"
+        let rules = PlayRules(
+            blocklist: nil,
+            greenlist: nil,
+            allow: [
+                "(allow file-read* (subpath \"${HomeDirectory}\(builtInFragment)\"))"
+            ],
+            bypass: nil
+        )
+        let settings = AppSettingsData()
+        let appURL = URL(fileURLWithPath: "/Users/tester/Applications/Game.app")
+
+        let defaultComposed = EntitlementsComposer.compose(
+            bundleID: "com.example.game",
+            bundleURL: appURL,
+            settings: settings,
+            rules: rules,
+            isPlaySignActive: true,
+            temporaryDirectoryPath: "/tmp"
+        )
+        let defaultSBPL = defaultComposed["com.apple.security.temporary-exception.sbpl"] as? [String] ?? []
+        #expect(defaultSBPL.contains { $0.hasPrefix("(deny file*") && $0.contains(builtInFragment) })
+        let defaultDenyIdx = defaultSBPL.lastIndex {
+            $0.hasPrefix("(deny file*") && $0.contains(builtInFragment)
+        } ?? -1
+        let defaultAllowAfterDeny = defaultSBPL.indices.contains {
+            $0 > defaultDenyIdx
+                && defaultSBPL[$0].hasPrefix("(allow ")
+                && defaultSBPL[$0].contains(builtInFragment)
+        }
+        #expect(!defaultAllowAfterDeny)
+
+        let bridgeComposed = EntitlementsComposer.compose(
+            bundleID: "com.example.game",
+            bundleURL: appURL,
+            settings: settings,
+            rules: rules,
+            isPlaySignActive: true,
+            temporaryDirectoryPath: "/tmp",
+            allowBuiltInAutomationBridge: true
+        )
+        let bridgeSBPL = bridgeComposed["com.apple.security.temporary-exception.sbpl"] as? [String] ?? []
+        let bridgeDenyIdx = bridgeSBPL.lastIndex {
+            $0.hasPrefix("(deny file*") && $0.contains(builtInFragment)
+        } ?? -1
+        #expect(bridgeDenyIdx >= 0)
+        #expect(bridgeSBPL.indices.contains {
+            $0 > bridgeDenyIdx
+                && bridgeSBPL[$0].hasPrefix("(allow file-read-metadata")
+                && bridgeSBPL[$0].contains(builtInFragment)
+        })
+        let expectedBridgePrefix =
+            "(allow file-read* file-read-metadata file-test-existence file-ioctl file-map-executable"
+        #expect(bridgeSBPL.indices.contains {
+            $0 > bridgeDenyIdx
+                && bridgeSBPL[$0].hasPrefix(expectedBridgePrefix)
+                && bridgeSBPL[$0].contains(builtInFragment)
+        })
+    }
+
+    @Test func telemetryShmLiteralAllowsOpenAndMmapWhileParentDirectoryStaysDenied() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+            .appendingPathComponent("SBPLTelemetryVerify-\(UUID().uuidString)", isDirectory: true)
+        let telemetryDir = tempRoot.appendingPathComponent("Telemetry", isDirectory: true)
+        try fm.createDirectory(at: telemetryDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let shmURL = telemetryDir.appendingPathComponent("com.example.game.shm")
+        let initialData = Data(count: 16_384)
+        try initialData.write(to: shmURL)
+
+        let realDirPath = telemetryDir.resolvingSymlinksInPath().standardizedFileURL.path
+        let realShmPath = shmURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let dirSubpathFilters = EntitlementsComposer.expandSandboxDenyAliases(realDirPath)
+            .compactMap { EntitlementsComposer.escapeSBPLPath($0).map { "(subpath \"\($0)\")" } }
+            .joined(separator: " ")
+        let dirMetaFilters = EntitlementsComposer.expandSandboxDenyAliases(realDirPath)
+            .compactMap { EntitlementsComposer.escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
+            .joined(separator: " ")
+        let shmLiteralFilters = EntitlementsComposer.expandSandboxDenyAliases(realShmPath)
+            .compactMap { EntitlementsComposer.escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
+            .joined(separator: " ")
+
+        let denyOps = "file* file-read* file-test-existence process-exec"
+        let profile = """
+        (version 1)
+        (allow default)
+        (deny \(denyOps) (with errno ENOENT) (with no-report) \(dirSubpathFilters))
+        (allow file-read-metadata \(dirMetaFilters))
+        (allow file-read* file-write* file-write-data file-read-metadata file-test-existence \(shmLiteralFilters))
+        """
+
+        // 1. Opening and writing via mmap(MAP_SHARED) on the literal .shm file must succeed.
+        let writeProc = Process()
+        writeProc.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        writeProc.arguments = [
+            "-p", profile, "/usr/bin/python3", "-c",
+            """
+            import mmap, os, sys
+            fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+            mm = mmap.mmap(fd, 16384, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+            mm[0:4] = b'MTCM'
+            mm.flush()
+            mm.close()
+            os.close(fd)
+            """,
+            shmURL.path
+        ]
+        try writeProc.run()
+        writeProc.waitUntilExit()
+        #expect(writeProc.terminationStatus == 0)
+
+        let written = try Data(contentsOf: shmURL)
+        #expect(written.prefix(4) == Data("MTCM".utf8))
+
+        // 2. Probing parent Telemetry directory existence must still fail with ENOENT.
+        let probeProc = Process()
+        probeProc.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        probeProc.arguments = ["-p", profile, "/bin/test", "-e", telemetryDir.path]
+        try probeProc.run()
+        probeProc.waitUntilExit()
+        #expect(probeProc.terminationStatus != 0)
     }
 }

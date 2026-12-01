@@ -671,11 +671,12 @@ final class RunningAppsMonitor {
             guard let app = item.app else { continue }
             let bundleID = app.info.bundleIdentifier
             guard !bundleID.isEmpty else { continue }
+            let defaultRam = DeviceProfileOption.estimatedRamBytes(for: app.settings.settings.iosDeviceModel)
             trackedProcesses.append(
                 TelemetryEngineActor.TrackedProcess(
                     bundleID: bundleID,
                     pid: item.pid,
-                    defaultSpoofedRamBytes: 0,
+                    defaultSpoofedRamBytes: defaultRam,
                     captureStore: mitmCoordinator?.existingCaptureStore(for: bundleID)
                 )
             )

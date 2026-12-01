@@ -72,9 +72,15 @@ nonisolated class Entitlements {
         return result ?? [:]
     }
 
-    static func areEntitlementsValid(app: PlayApp) throws -> Bool {
+    static func areEntitlementsValid(
+        app: PlayApp,
+        allowBuiltInAutomationBridge: Bool = false
+    ) throws -> Bool {
         guard let old = try dumpEntitlements(exec: app.executable) as? [String: AnyHashable] else { return false }
-        guard let new = try composeEntitlements(app) as? [String: AnyHashable] else { return false }
+        guard let new = try composeEntitlements(
+            app,
+            allowBuiltInAutomationBridge: allowBuiltInAutomationBridge
+        ) as? [String: AnyHashable] else { return false }
         return (new as NSDictionary).isEqual(to: old)
     }
 
@@ -86,7 +92,11 @@ nonisolated class Entitlements {
         return EntitlementsComposer.declaredApplicationGroups(from: dict)
     }
 
-    static func composeEntitlements(_ app: PlayApp, targetBundleURL: URL? = nil) throws -> [String: Any] {
+    static func composeEntitlements(
+        _ app: PlayApp,
+        targetBundleURL: URL? = nil,
+        allowBuiltInAutomationBridge: Bool = false
+    ) throws -> [String: Any] {
         let bundleID = app.info.bundleIdentifier
         var rules = try getDefaultRules()
         if let bundleRules = try getBundleRules(bundleID) {
@@ -112,7 +122,8 @@ nonisolated class Entitlements {
             rules: rules,
             isPlaySignActive: isPlaySignActive,
             specificEntitlements: specificEntitlements,
-            declaredGroups: declaredGroups
+            declaredGroups: declaredGroups,
+            allowBuiltInAutomationBridge: allowBuiltInAutomationBridge
         )
     }
 

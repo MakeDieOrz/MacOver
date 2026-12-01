@@ -33,6 +33,7 @@ public enum EntitlementsComposer {
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Certificates",
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/PlayChain",
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Telemetry",
+        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Frameworks/BuiltInPlugins",
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/PlayTools/UserPlugins",
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Data",
         "${HomeDirectory}/Library/Application Support/PlayCover",
@@ -389,7 +390,8 @@ public enum EntitlementsComposer {
         isPlaySignActive: Bool,
         specificEntitlements: [String: Any]? = nil,
         declaredGroups: [String] = [],
-        temporaryDirectoryPath: String = FileManager.default.temporaryDirectory.path
+        temporaryDirectoryPath: String = FileManager.default.temporaryDirectory.path,
+        allowBuiltInAutomationBridge: Bool = false
     ) -> [String: Any] {
         var base = [String: Any]()
         base["com.apple.security.app-sandbox"] = true
@@ -507,51 +509,79 @@ public enum EntitlementsComposer {
         // SQLite DB exact literals (read-write) after criticalDenyPaths denies the parent directories.
         if isValidGuestBundle {
             let macOverBase = "${HomeDirectory}/Library/Containers/app.makedie.MacOver"
-            let renderedPaths = PlayRules.buildRules(
-                rules: [
-                    "\(macOverBase)/Certificates",
-                    "\(macOverBase)/Certificates/${BundleID}",
-                    "\(macOverBase)/PlayChain",
-                    "\(macOverBase)/Telemetry",
-                    "\(macOverBase)/Certificates/${BundleID}/runtime.certs",
-                    "\(macOverBase)/PlayChain/${BundleID}.key",
-                    "\(macOverBase)/PlayChain/${BundleID}.db",
-                    "\(macOverBase)/PlayChain/${BundleID}.db-wal",
-                    "\(macOverBase)/PlayChain/${BundleID}.db-shm",
-                    "\(macOverBase)/PlayChain/${BundleID}.db-journal",
-                    "\(macOverBase)/Telemetry/${BundleID}.shm"
-                ],
-                bundleID: bundleID
-            )
-            if renderedPaths.count == 11 {
-                let metadataFilters = renderedPaths[0...3]
+            let allowTelemetryShm = settings.effectiveRuntimeTelemetry
+            var scopedRules = [
+                "\(macOverBase)/Certificates",
+                "\(macOverBase)/Certificates/${BundleID}",
+                "\(macOverBase)/PlayChain",
+                "\(macOverBase)/Certificates/${BundleID}/runtime.certs",
+                "\(macOverBase)/PlayChain/${BundleID}.key",
+                "\(macOverBase)/PlayChain/${BundleID}.db",
+                "\(macOverBase)/PlayChain/${BundleID}.db-wal",
+                "\(macOverBase)/PlayChain/${BundleID}.db-shm",
+                "\(macOverBase)/PlayChain/${BundleID}.db-journal"
+            ]
+            if allowTelemetryShm {
+                scopedRules.append("\(macOverBase)/Telemetry")
+                scopedRules.append("\(macOverBase)/Telemetry/${BundleID}.shm")
+            }
+            let renderedPaths = PlayRules.buildRules(rules: scopedRules, bundleID: bundleID)
+            if renderedPaths.count >= 9 {
+                var metadataPaths = Array(renderedPaths[0...2])
+                if allowTelemetryShm && renderedPaths.count == 11 {
+                    metadataPaths.append(renderedPaths[9])
+                }
+                let metadataFilters = metadataPaths
                     .flatMap { expandSandboxDenyAliases($0) }
                     .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
                 if !metadataFilters.isEmpty {
                     sandboxProfile.append("(allow file-read-metadata \(metadataFilters.joined(separator: " ")))")
                 }
 
-                let roFilters = renderedPaths[4...5]
+                let roFilters = renderedPaths[3...4]
                     .flatMap { expandSandboxDenyAliases($0) }
                     .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
                 if !roFilters.isEmpty {
-                    let roOps = "file-read* file-read-metadata file-ioctl"
+                    let roOps = "file-read* file-read-metadata file-test-existence file-ioctl"
                     sandboxProfile.append("(allow \(roOps) \(roFilters.joined(separator: " ")))")
                 }
 
-                let playChainFilters = renderedPaths[6...9]
+                let playChainFilters = renderedPaths[5...8]
                     .flatMap { expandSandboxDenyAliases($0) }
                     .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
                 if !playChainFilters.isEmpty {
-                    let chainOps = "file* file-read* file-write* file-write-data file-read-metadata file-ioctl"
+                    let chainOps = "file* file-read* file-write* file-write-data " +
+                        "file-read-metadata file-test-existence file-ioctl"
                     sandboxProfile.append("(allow \(chainOps) \(playChainFilters.joined(separator: " ")))")
                 }
 
-                let telemetryFilters = expandSandboxDenyAliases(renderedPaths[10])
+                if allowTelemetryShm && renderedPaths.count == 11 {
+                    let telemetryFilters = expandSandboxDenyAliases(renderedPaths[10])
+                        .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
+                    if !telemetryFilters.isEmpty {
+                        let telemetryOps = "file-read* file-write* file-write-data " +
+                            "file-read-metadata file-test-existence"
+                        sandboxProfile.append("(allow \(telemetryOps) \(telemetryFilters.joined(separator: " ")))")
+                    }
+                }
+            }
+
+            if allowBuiltInAutomationBridge,
+               let builtInPath = PlayRules.buildRules(
+                   rules: ["\(macOverBase)/Frameworks/BuiltInPlugins"],
+                   bundleID: bundleID
+               ).first {
+                let expandedBuiltIn = expandSandboxDenyAliases(builtInPath)
+                let builtInMetaFilters = expandedBuiltIn
                     .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
-                if !telemetryFilters.isEmpty {
-                    let telemetryOps = "file-read* file-write* file-write-data file-read-metadata"
-                    sandboxProfile.append("(allow \(telemetryOps) \(telemetryFilters.joined(separator: " ")))")
+                if !builtInMetaFilters.isEmpty {
+                    sandboxProfile.append("(allow file-read-metadata \(builtInMetaFilters.joined(separator: " ")))")
+                }
+                let builtInSubpathFilters = expandedBuiltIn
+                    .compactMap { escapeSBPLPath($0).map { "(subpath \"\($0)\")" } }
+                if !builtInSubpathFilters.isEmpty {
+                    let bridgeOps = "file-read* file-read-metadata file-test-existence file-ioctl file-map-executable"
+                    sandboxProfile.append("(allow \(bridgeOps) \(builtInSubpathFilters.joined(separator: " ")))")
                 }
             }
 

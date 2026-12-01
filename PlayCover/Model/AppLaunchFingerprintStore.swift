@@ -10,7 +10,7 @@ import PlayCoverMachO
 import Synchronization
 
 nonisolated struct LaunchFastPathStamp: Codable, Equatable, Sendable {
-    static let currentSchemaVersion = 3
+    static let currentSchemaVersion = 5
 
     let schemaVersion: Int
     let exec: PlayTools.FileStatStamp
@@ -183,7 +183,8 @@ nonisolated final class AppLaunchFingerprintStore: Sendable {
         target: Target,
         settings: AppSettingsData,
         usesPlayTools: Bool,
-        isCatalyst: Bool
+        isCatalyst: Bool,
+        allowBuiltInAutomationBridge: Bool = false
     ) -> LaunchFastPathStamp? {
         let infoPlistURL = target.appURL.appendingPathComponent("Info.plist")
         guard let execStamp = PlayTools.fileStamp(for: target.executableURL),
@@ -205,7 +206,8 @@ nonisolated final class AppLaunchFingerprintStore: Sendable {
             bundleID: target.bundleID,
             bundlePath: target.appURL.path,
             settings: settings,
-            appEntitlementsURL: target.appEntitlementsURL
+            appEntitlementsURL: target.appEntitlementsURL,
+            allowBuiltInAutomationBridge: allowBuiltInAutomationBridge
         )
         let userPluginsStoreDigest: String? = target.bundleID.isEmpty
             ? nil
@@ -246,7 +248,8 @@ nonisolated final class AppLaunchFingerprintStore: Sendable {
         bundleID: String,
         bundlePath: String,
         settings: AppSettingsData,
-        appEntitlementsURL: URL
+        appEntitlementsURL: URL,
+        allowBuiltInAutomationBridge: Bool = false
     ) -> String {
         var hasher = SHA256()
         func feed(_ text: String) {
@@ -261,10 +264,12 @@ nonisolated final class AppLaunchFingerprintStore: Sendable {
             }
         }
 
-        feed("v3")
+        feed("v5")
         feed(bundleID)
         feed(bundlePath)
         feed("effectiveBypass=\(settings.effectiveBypass)")
+        feed("effectiveTelemetry=\(settings.effectiveRuntimeTelemetry ? 1 : 0)")
+        feed("builtInBridge=\(allowBuiltInAutomationBridge ? 1 : 0)")
         feed("discordEnable=\(settings.discordActivity.enable)")
         if settings.discordActivity.enable {
             feed("tmpDir=\(FileManager.default.temporaryDirectory.path)")

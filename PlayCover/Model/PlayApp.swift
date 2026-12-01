@@ -324,6 +324,7 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
             // PlayTools.framework/Versions/A/Frameworks/BuiltInPlugins/CoverUseBridge directory without
             // mutating or re-signing the target .app bundle on disk.
             let wantsBundleBridge = !safeModeOneShot && currentSettings.enableAutomationBridge
+            let wantsBuiltInBridge = !safeModeOneShot && automationOneShot && !wantsBundleBridge
             let wantsAutomationEnv = !safeModeOneShot
                 && (currentSettings.enableAutomationBridge || automationOneShot)
             let stagedBridgePath = url
@@ -348,7 +349,8 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                    target: stampTarget,
                    settings: currentSettings,
                    usesPlayTools: true,
-                   isCatalyst: true
+                   isCatalyst: true,
+                   allowBuiltInAutomationBridge: wantsBuiltInBridge
                ),
                AppLaunchFingerprintStore.shared.matches(candidateStamp, for: url.path) {
                 fastPathHit = true
@@ -358,7 +360,8 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                           target: stampTarget,
                           settings: currentSettings,
                           usesPlayTools: false,
-                          isCatalyst: true
+                          isCatalyst: true,
+                          allowBuiltInAutomationBridge: wantsBuiltInBridge
                       ),
                       AppLaunchFingerprintStore.shared.matches(nonPTStamp, for: url.path) {
                 fastPathHit = true
@@ -436,11 +439,14 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                     introspectionModified = false
                 }
 
-                let entitlementsInvalid = try !Entitlements.areEntitlementsValid(app: self)
+                let entitlementsInvalid = try !Entitlements.areEntitlementsValid(
+                    app: self,
+                    allowBuiltInAutomationBridge: wantsBuiltInBridge
+                )
 
                 if entitlementsInvalid {
                     Self.invalidateVerifiedBundleStamp(for: url)
-                    try signThrowing()
+                    try signThrowing(allowBuiltInAutomationBridge: wantsBuiltInBridge)
                     try Shell.verifyAppSignature(url)
                     let stamp = Self.currentBundleStamp(bundleURL: url, executableURL: executable)
                     Self.verifiedBundleStamps.withLock {
@@ -456,7 +462,7 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                         try Shell.signApp(executable)
                         try Shell.verifyAppSignature(url)
                     } catch {
-                        try signThrowing()
+                        try signThrowing(allowBuiltInAutomationBridge: wantsBuiltInBridge)
                         try Shell.verifyAppSignature(url)
                     }
                     let stamp = Self.currentBundleStamp(bundleURL: url, executableURL: executable)
@@ -481,7 +487,8 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                        target: stampTarget,
                        settings: settings.settings,
                        usesPlayTools: usesPlayTools,
-                       isCatalyst: validArch
+                       isCatalyst: validArch,
+                       allowBuiltInAutomationBridge: wantsBuiltInBridge
                    ) {
                     AppLaunchFingerprintStore.shared.record(verifiedStamp, for: url.path)
                 }
@@ -1297,7 +1304,10 @@ nonisolated extension PlayApp {
         }
     }
 
-    func signThrowing(targetBundleURL: URL? = nil) throws {
+    func signThrowing(
+        targetBundleURL: URL? = nil,
+        allowBuiltInAutomationBridge: Bool = false
+    ) throws {
         Self.invalidateVerifiedBundleStamp(for: url)
         if let targetBundleURL {
             Self.invalidateVerifiedBundleStamp(for: targetBundleURL)
@@ -1311,7 +1321,11 @@ nonisolated extension PlayApp {
                 try? FileManager.default.removeItem(at: tmpEnts)
             }
         }
-        let conf = try Entitlements.composeEntitlements(self, targetBundleURL: targetBundleURL)
+        let conf = try Entitlements.composeEntitlements(
+            self,
+            targetBundleURL: targetBundleURL,
+            allowBuiltInAutomationBridge: allowBuiltInAutomationBridge
+        )
         try conf.store(tmpEnts)
         try Shell.signAppWith(executable, entitlements: tmpEnts)
     }
