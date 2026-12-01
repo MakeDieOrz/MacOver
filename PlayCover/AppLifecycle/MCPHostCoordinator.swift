@@ -15,10 +15,27 @@ import UniformTypeIdentifiers
 struct MCPToolCallRecord: Identifiable, Sendable, Equatable {
     let id = UUID()
     let tool: String
+    let operation: String?
     let bundleID: String?
     let startedAt: Date
     let durationMs: Double
     let isError: Bool
+
+    init(
+        tool: String,
+        operation: String? = nil,
+        bundleID: String? = nil,
+        startedAt: Date,
+        durationMs: Double,
+        isError: Bool
+    ) {
+        self.tool = tool
+        self.operation = operation
+        self.bundleID = bundleID
+        self.startedAt = startedAt
+        self.durationMs = durationMs
+        self.isError = isError
+    }
 }
 
 @MainActor
@@ -33,7 +50,7 @@ final class MCPHostCoordinator {
     private(set) var lastError: String?
     /// Ring buffer (newest last) of recent tool-call summaries, shown read-only in the 1.1 console.
     private(set) var recentToolCalls: [MCPToolCallRecord] = []
-    static let recentToolCallLimit = 32
+    static let recentToolCallLimit = 100
 
     @ObservationIgnored weak var dependencies: PlayCoverDependencies?
     @ObservationIgnored private let bridgeHub = MCPBridgeHub(requireAppBundleMatch: true)
@@ -47,6 +64,7 @@ final class MCPHostCoordinator {
     )
     @ObservationIgnored private var daemonServer: MCPLoopbackServer?
     @ObservationIgnored private var startedDeferred = false
+    @ObservationIgnored private var appActiveObserver: NSObjectProtocol?
 
     init(preferences: MCPPreferences) {
         self.preferences = preferences
@@ -55,6 +73,17 @@ final class MCPHostCoordinator {
     func startIfEnabled() {
         refreshAXTrustStatus(prompt: false)
         guard !ProcessInfo.isRunningUnitTests else { return }
+        if appActiveObserver == nil {
+            appActiveObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    _ = self?.refreshAXTrustStatus(prompt: false)
+                }
+            }
+        }
         if preferences.isEnabled {
             start()
         } else {
@@ -115,6 +144,10 @@ final class MCPHostCoordinator {
     }
 
     func prepareForHostTermination() {
+        if let appActiveObserver {
+            NotificationCenter.default.removeObserver(appActiveObserver)
+            self.appActiveObserver = nil
+        }
         stop()
     }
 
@@ -131,8 +164,10 @@ final class MCPHostCoordinator {
         if case .string(let value)? = arguments["bundleID"], !value.isEmpty {
             bundleID = value
         }
+        let op = arguments.string("op") ?? arguments.string("action") ?? arguments.string("condition")
         let record = MCPToolCallRecord(
             tool: name,
+            operation: op,
             bundleID: bundleID,
             startedAt: startedAt,
             durationMs: max(0, Date().timeIntervalSince(startedAt) * 1000),
@@ -143,6 +178,10 @@ final class MCPHostCoordinator {
         if overflow > 0 {
             recentToolCalls.removeFirst(overflow)
         }
+    }
+
+    func clearRecentToolCalls() {
+        recentToolCalls.removeAll()
     }
 
     func handleAppTerminated(bundleID: String) {
@@ -199,7 +238,7 @@ final class MCPHostCoordinator {
         case "macover_screenshot":
             return await handleScreenshotTool(arguments)
         case "macover_network":
-            return handleNetworkTool(arguments)
+            return await handleNetworkTool(arguments)
         case "macover_network_rules":
             return await handleNetworkRulesTool(arguments)
         case "macover_diagnostics":
@@ -508,6 +547,28 @@ final class MCPHostCoordinator {
         defaultRevision: Int?
     ) async throws -> String {
         let bundleID = app.info.bundleIdentifier
+        if action == "key" || action == "shortcut" {
+            guard let keyName = step.string("key"), !keyName.isEmpty else {
+                throw AXBridgeError.actionFailed("Missing 'key' parameter")
+            }
+            let modifiers = step.stringArray("modifiers") ?? []
+            resolvedRunningApp(for: app)?.activate(options: [])
+            try await axEngine.sendKeyboardEvent(pid: pid, key: keyName, modifiers: modifiers)
+            let prefix = modifiers.isEmpty ? "" : modifiers.joined(separator: "+") + "+"
+            return "key:\(prefix)\(keyName)"
+        }
+        if action == "clipboard" {
+            let clipOp = step.string("clipboardOp") ?? (step.string("text") != nil ? "set" : "get")
+            let pasteboard = NSPasteboard.general
+            if clipOp == "set" {
+                let text = step.string("text") ?? ""
+                pasteboard.clearContents()
+                pasteboard.setString(text, forType: .string)
+                return "clipboard:set(\(text.count) chars)"
+            }
+            let content = pasteboard.string(forType: .string) ?? ""
+            return "clipboard:\(String(content.prefix(4_096)))"
+        }
         let semanticActions: Set<String> = [
             "press", "set_value", "input", "scroll_to", "menu", "increment", "decrement"
         ]
@@ -628,12 +689,15 @@ final class MCPHostCoordinator {
         }
         let timeoutMs = max(100, min(60_000, args.int("timeoutMs") ?? 5_000))
         let pollMs = max(100, min(2_000, args.int("pollMs") ?? 250))
+        let stableMs = max(200, min(10_000, args.int("stableMs") ?? 500))
         let observe = args.string("observe") ?? "diff"
         let needle = args.string("value") ?? ""
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
         let refTargetKey = condition == "refExists"
             ? revisionStore.semanticKey(forScopeRef: needle, bundleID: bundleID)
             : nil
+        var lastStableText: String?
+        var stableSince: Date?
 
         while true {
             if condition == "networkMatch" {
@@ -694,6 +758,19 @@ final class MCPHostCoordinator {
                         satisfied = !needle.isEmpty && polled.nodes.contains(where: {
                             $0.ref == needle || $0.identifier == needle
                         })
+                    }
+                case "uiStable":
+                    let now = Date()
+                    if lastStableText == bodyText {
+                        if let stableSince, now.timeIntervalSince(stableSince) * 1000.0 >= Double(stableMs) {
+                            satisfied = true
+                        } else {
+                            satisfied = false
+                        }
+                    } else {
+                        lastStableText = bodyText
+                        stableSince = now
+                        satisfied = false
                     }
                 default:
                     satisfied = false
@@ -826,7 +903,7 @@ final class MCPHostCoordinator {
 
     // MARK: - 7. macover_network
 
-    private func handleNetworkTool(_ args: [String: MCPJSONValue]) -> MCPToolCallResult {
+    private func handleNetworkTool(_ args: [String: MCPJSONValue]) async -> MCPToolCallResult {
         guard let bundleID = args.string("bundleID"),
               let op = args.string("op"),
               let mitm = dependencies?.mitmCoordinator else {
@@ -841,6 +918,7 @@ final class MCPHostCoordinator {
 
         case "list":
             let limit = max(1, min(200, args.int("limit") ?? 40))
+            let rewrittenOnly = args.bool("rewrittenOnly") ?? false
             let filtered = mitm.entries(for: bundleID).filter { entry in
                 if let host = args.string("host"), !entry.host.localizedCaseInsensitiveContains(host) {
                     return false
@@ -860,18 +938,33 @@ final class MCPHostCoordinator {
                 if let disp = args.string("disposition"), entry.disposition.rawValue != disp {
                     return false
                 }
+                if rewrittenOnly {
+                    let hasMutation = !entry.appliedMutations.isEmpty
+                        || entry.disposition == .rewritten
+                        || entry.disposition == .mocked
+                        || entry.disposition == .redirected
+                    if !hasMutation {
+                        return false
+                    }
+                }
                 return true
             }
             let recent = filtered.suffix(limit)
             var lines = ["# total=\(filtered.count) shown=\(recent.count)"]
-            lines.append("# id\tmethod\tstatus\tdurationMs\tdisp\turl")
+            lines.append("# id\tmethod\tstatus\tdurationMs\tdisp\tmutations\turl")
             for entry in recent {
                 let code = entry.statusCode.map(String.init) ?? "-"
                 let ms = Int(entry.durationMs.rounded())
                 let disp = entry.disposition.rawValue
                 let safeURL = HeaderRedactor.redactURL(entry.urlString, allowSensitiveHeaders: allowSecrets)
                 let row = [
-                    entry.id.uuidString, entry.method, code, String(ms), disp, safeURL
+                    entry.id.uuidString,
+                    entry.method,
+                    code,
+                    String(ms),
+                    disp,
+                    String(entry.appliedMutations.count),
+                    safeURL
                 ].joined(separator: "\t")
                 lines.append(row)
             }
@@ -905,6 +998,26 @@ final class MCPHostCoordinator {
                 grep: grep,
                 redactSensitive: !allowSecrets
             )
+            let queryParams: [MCPJSONValue] = MITMQueryParser.queryItems(for: safeURL).map { item in
+                .object(["name": .string(item.name), "value": .string(item.value)])
+            }
+            let appliedMutations: [MCPJSONValue] = entry.appliedMutations.map { mut in
+                .object([
+                    "ruleID": .string(mut.ruleID.uuidString),
+                    "ruleName": .string(mut.ruleName),
+                    "phase": .string(mut.phase),
+                    "actionType": .string(mut.actionType),
+                    "summary": .string(mut.summary)
+                ])
+            }
+            let origReqHeaders: MCPJSONValue = entry.originalRequestHeaders.map { raw in
+                .object(HeaderRedactor.redact(headers: raw, allowSensitiveHeaders: allowSecrets)
+                    .mapValues { .string($0) })
+            } ?? .null
+            let origRespHeaders: MCPJSONValue = entry.originalResponseHeaders.map { raw in
+                .object(HeaderRedactor.redact(headers: raw, allowSensitiveHeaders: allowSecrets)
+                    .mapValues { .string($0) })
+            } ?? .null
             return .json(.object([
                 "id": .string(entry.id.uuidString),
                 "method": .string(entry.method),
@@ -913,16 +1026,231 @@ final class MCPHostCoordinator {
                 "disposition": .string(entry.disposition.rawValue),
                 "durationMs": .double(entry.durationMs),
                 "sensitiveRedacted": .bool(!allowSecrets),
+                "matchedRule": entry.matchedRule.map { .string($0) } ?? .null,
+                "matchedRuleIndex": entry.matchedRuleIndex.map { .int($0) } ?? .null,
+                "isReplayed": .bool(entry.isReplayed),
+                "isWebSocket": .bool(entry.isWebSocket),
+                "queryParams": .array(queryParams),
+                "appliedMutations": .array(appliedMutations),
                 "requestHeaders": .object(reqHeaders.mapValues { .string($0) }),
                 "responseHeaders": .object(respHeaders.mapValues { .string($0) }),
+                "originalRequestHeaders": origReqHeaders,
+                "originalResponseHeaders": origRespHeaders,
                 "requestBody": reqBody.map { .string($0.text) } ?? .null,
                 "responseBody": respBody.map { .string($0.text) } ?? .null,
                 "error": entry.errorDescription.map { .string($0) } ?? .null
             ]))
 
+        case "replay":
+            guard let idStr = args.string("id"), let targetID = UUID(uuidString: idStr) else {
+                return .text("Missing or invalid 'id' UUID", isError: true)
+            }
+            let overrides = parseReplayOverrides(args["overrides"]?.objectValue)
+            do {
+                let replayed = try await mitm.replay(entryID: targetID, for: bundleID, overrides: overrides)
+                let safeURL = HeaderRedactor.redactURL(replayed.urlString, allowSensitiveHeaders: allowSecrets)
+                return .json(.object([
+                    "id": .string(replayed.id.uuidString),
+                    "method": .string(replayed.method),
+                    "url": .string(safeURL),
+                    "status": replayed.statusCode.map { .int($0) } ?? .null,
+                    "disposition": .string(replayed.disposition.rawValue),
+                    "durationMs": .double(replayed.durationMs),
+                    "isReplayed": .bool(replayed.isReplayed),
+                    "error": replayed.errorDescription.map { .string($0) } ?? .null
+                ]))
+            } catch {
+                return .text("Replay failed: \(error.localizedDescription)", isError: true)
+            }
+
+        case "curl":
+            guard let idStr = args.string("id"),
+                  let targetID = UUID(uuidString: idStr),
+                  let entry = mitm.entries(for: bundleID).first(where: { $0.id == targetID }) else {
+                return .text("MITM entry not found for id: \(args.string("id") ?? "")", isError: true)
+            }
+            let safeEntry = makeSafeCurlEntry(entry, allowSecrets: allowSecrets)
+            return .text(MITMCurlExporter.cURLCommand(for: safeEntry))
+
+        case "export_har":
+            do {
+                let harData = try mitm.exportHAR(for: bundleID, redactSensitive: !allowSecrets)
+                if let rawPath = args.string("exportPath"), !rawPath.isEmpty {
+                    guard let destURL = validateExportPath(rawPath) else {
+                        return .text(
+                            "Invalid exportPath: must reside inside home or temporary directory without '..'",
+                            isError: true
+                        )
+                    }
+                    try FileManager.default.createDirectory(
+                        at: destURL.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
+                    try harData.write(to: destURL, options: .atomic)
+                    return .json(.object([
+                        "bundleID": .string(bundleID),
+                        "path": .string(destURL.path),
+                        "bytes": .int(harData.count),
+                        "sensitiveRedacted": .bool(!allowSecrets)
+                    ]))
+                }
+                if harData.count <= 262_144, let text = String(data: harData, encoding: .utf8) {
+                    return .text(text)
+                }
+                let fallbackURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("\(bundleID)-\(Int(Date().timeIntervalSince1970)).har")
+                try harData.write(to: fallbackURL, options: .atomic)
+                return .json(.object([
+                    "bundleID": .string(bundleID),
+                    "path": .string(fallbackURL.path),
+                    "bytes": .int(harData.count),
+                    "sensitiveRedacted": .bool(!allowSecrets)
+                ]))
+            } catch {
+                return .text("HAR export failed: \(error.localizedDescription)", isError: true)
+            }
+
+        case "ws_frames":
+            guard let idStr = args.string("id"), let targetID = UUID(uuidString: idStr) else {
+                return .text("Missing or invalid 'id' UUID", isError: true)
+            }
+            let limit = max(1, min(200, args.int("limit") ?? 50))
+            let frames = mitm.webSocketFrames(for: bundleID, entryID: targetID)
+            let slice = Array(frames.suffix(limit))
+            let formatter = ISO8601DateFormatter()
+            let frameItems: [MCPJSONValue] = slice.map { frame in
+                var textPreview = frame.previewText
+                if !allowSecrets, let rawText = textPreview {
+                    textPreview = HeaderRedactor.redactKeyValueDelimitedString(rawText, separator: "&")
+                }
+                return .object([
+                    "id": .string(frame.id.uuidString),
+                    "timestamp": .string(formatter.string(from: frame.timestamp)),
+                    "direction": .string(frame.direction.rawValue),
+                    "opcode": .int(Int(frame.opcode)),
+                    "isText": .bool(frame.isText),
+                    "isFin": .bool(frame.isFin),
+                    "payloadSize": .int(frame.payloadSize),
+                    "previewText": textPreview.map { .string($0) } ?? .null,
+                    "payloadHex": .string(allowSecrets ? frame.payloadHex : "")
+                ])
+            }
+            return .json(.object([
+                "entryID": .string(targetID.uuidString),
+                "total": .int(frames.count),
+                "shown": .int(slice.count),
+                "frames": .array(frameItems)
+            ]))
+
+        case "stats":
+            guard let snap = mitm.statsSnapshot(for: bundleID) else {
+                return .json(.object([
+                    "bundleID": .string(bundleID),
+                    "active": .bool(false)
+                ]))
+            }
+            let activePort = mitm.activePorts[bundleID]
+            let topHosts: [MCPJSONValue] = snap.topHosts.map { stat in
+                MCPJSONValue.object(["host": .string(stat.host), "count": .int(stat.count)])
+            }
+            let statsObj: [String: MCPJSONValue] = [
+                "bundleID": .string(bundleID),
+                "active": .bool(activePort != nil),
+                "port": .int(Int(activePort ?? 0)),
+                "activeConnections": .int(snap.counters.activeConnections),
+                "totalRequests": .double(Double(snap.counters.totalRequests)),
+                "mitmCount": .double(Double(snap.counters.mitmCount)),
+                "passthroughCount": .double(Double(snap.counters.passthroughCount)),
+                "blockedCount": .double(Double(snap.counters.blockedCount)),
+                "mock200Count": .double(Double(snap.counters.mock200Count)),
+                "tlsFailureCount": .double(Double(snap.counters.tlsFailureCount)),
+                "errorCount": .double(Double(snap.counters.errorCount)),
+                "rxBytesTotal": .double(Double(snap.counters.rxBytesTotal)),
+                "txBytesTotal": .double(Double(snap.counters.txBytesTotal)),
+                "rewrittenCount": .double(Double(snap.rewrittenCount)),
+                "customMockCount": .double(Double(snap.customMockCount)),
+                "redirectedCount": .double(Double(snap.redirectedCount)),
+                "replayedCount": .double(Double(snap.replayedCount)),
+                "wsFrameCount": .double(Double(snap.wsFrameCount)),
+                "topHosts": .array(topHosts)
+            ]
+            return .json(.object(statsObj))
+
         default:
             return .text("Unsupported op '\(op)'", isError: true)
         }
+    }
+
+    private func parseReplayOverrides(_ raw: [String: MCPJSONValue]?) -> MITMReplayOverrides {
+        guard let raw else { return MITMReplayOverrides() }
+        var overrides = MITMReplayOverrides()
+        overrides.method = raw.string("method")
+        overrides.urlString = raw.string("urlString") ?? raw.string("url")
+        if let headersObj = raw["setHeaders"]?.objectValue {
+            overrides.setHeaders = headersObj.compactMapValues(\.stringValue)
+        }
+        overrides.removeHeaders = raw.stringArray("removeHeaders") ?? []
+        if let bodyB64 = raw.string("bodyBase64"), let decoded = Data(base64Encoded: bodyB64) {
+            overrides.body = decoded
+        } else if let bodyText = raw.string("body") {
+            overrides.body = Data(bodyText.utf8)
+        }
+        return overrides
+    }
+
+    private func makeSafeCurlEntry(_ entry: MITMCaptureEntry, allowSecrets: Bool) -> MITMCaptureEntry {
+        guard !allowSecrets else { return entry }
+        let safeURL = HeaderRedactor.redactURL(entry.urlString, allowSensitiveHeaders: false)
+        var safeHeaders = HeaderRedactor.redact(headers: entry.requestHeaders, allowSensitiveHeaders: false)
+        let safeBody: Data?
+        if let rawBody = entry.requestBody, !rawBody.isEmpty {
+            let extracted = BodyExtractor.extract(
+                rawData: rawBody,
+                headers: entry.requestHeaders,
+                maxBodyBytes: 65_536,
+                redactSensitive: true
+            )
+            safeHeaders = safeHeaders.filter { $0.key.lowercased() != "content-encoding" }
+            safeBody = extracted.flatMap { $0.text.data(using: .utf8) }
+        } else {
+            safeBody = nil
+        }
+        return MITMCaptureEntry(
+            id: entry.id,
+            timestamp: entry.timestamp,
+            bundleID: entry.bundleID,
+            method: entry.method,
+            scheme: entry.scheme,
+            host: entry.host,
+            port: entry.port,
+            path: visiblePathString(entry.path, allowSensitiveHeaders: false),
+            urlString: safeURL,
+            requestHeaders: safeHeaders,
+            requestBody: safeBody,
+            statusCode: entry.statusCode,
+            responseHeaders: [:],
+            durationMs: entry.durationMs,
+            disposition: entry.disposition
+        )
+    }
+
+    private func validateExportPath(_ rawPath: String) -> URL? {
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        let rawURL = URL(fileURLWithPath: expanded)
+        if rawURL.pathComponents.contains("..") {
+            return nil
+        }
+        let resolved = rawURL.standardizedFileURL.resolvingSymlinksInPath()
+        let allowedRoots = [
+            FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.resolvingSymlinksInPath().path,
+            FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        ]
+        guard allowedRoots.contains(where: { root in
+            resolved.path == root || resolved.path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+        }) else {
+            return nil
+        }
+        return resolved
     }
 
     // MARK: - 8. macover_network_rules
@@ -944,7 +1272,93 @@ final class MCPHostCoordinator {
                 "mitmAllHosts": .bool(s.mitmAllHosts),
                 "mitmHostPatterns": .array(s.mitmHostPatterns.map { .string($0) }),
                 "blockedURLPatterns": .array(s.blockedURLPatterns.map { .string($0) }),
+                "rewriteRulesCount": .int(s.networkRewriteRules.count),
                 "restartRequiredChanges": .array(app.restartRequiredChanges.map { .string($0.rawValue) })
+            ]))
+        }
+
+        if op == "test" {
+            guard let urlStr = args.string("url"), !urlStr.isEmpty else {
+                return .text("Missing 'url' parameter for rule dry-run", isError: true)
+            }
+            let method = args.string("method") ?? "GET"
+            let settings = app.settings.settings
+            let dryRun: NetworkRuleDryRunResult
+            if let mitm = dependencies?.mitmCoordinator {
+                dryRun = mitm.dryRunRules(method: method, urlString: urlStr, settings: settings)
+            } else {
+                let engine = CanonicalNetworkRuleEngine(rawPatterns: settings.blockedURLPatterns)
+                dryRun = engine.dryRun(
+                    method: method,
+                    urlString: urlStr,
+                    enableNetworkRules: settings.enableNetworkRules,
+                    networkBlockMock200: settings.networkBlockMock200,
+                    mitmAllHosts: settings.mitmAllHosts,
+                    mitmHostPatterns: settings.mitmHostPatterns,
+                    rewriteRules: settings.networkRewriteRules
+                )
+            }
+            guard let encoded = encodeJSONValue(dryRun) else {
+                return .text("Failed to encode dry-run result", isError: true)
+            }
+            return .json(encoded)
+        }
+
+        if op == "rewrites_get" {
+            let rules = app.settings.settings.networkRewriteRules
+            return .json(.object([
+                "bundleID": .string(bundleID),
+                "count": .int(rules.count),
+                "rewrites": encodeJSONValue(rules) ?? .array([])
+            ]))
+        }
+
+        if op == "rewrites_add" || op == "rewrites_set" {
+            guard let rawRewrites = args["rewrites"],
+                  let decodedRules = decodeJSONValue([NetworkRewriteRule].self, from: rawRewrites) else {
+                return .text("Invalid or missing 'rewrites' array", isError: true)
+            }
+            app.settings.update { s in
+                if op == "rewrites_set" {
+                    s.networkRewriteRules = decodedRules
+                } else {
+                    for rule in decodedRules {
+                        if let existingIdx = s.networkRewriteRules.firstIndex(where: { $0.id == rule.id }) {
+                            s.networkRewriteRules[existingIdx] = rule
+                        } else {
+                            s.networkRewriteRules.append(rule)
+                        }
+                    }
+                }
+            }
+            _ = app.settings.flush()
+            let snapshot = app.settings.settings
+            if let mitm = dependencies?.mitmCoordinator {
+                await mitm.updateLiveConfiguration(for: bundleID, settings: snapshot)
+            }
+            return .json(.object([
+                "bundleID": .string(bundleID),
+                "count": .int(snapshot.networkRewriteRules.count),
+                "rewrites": encodeJSONValue(snapshot.networkRewriteRules) ?? .array([])
+            ]))
+        }
+
+        if op == "rewrites_remove" {
+            guard let ruleIDStr = args.string("ruleID"), let ruleID = UUID(uuidString: ruleIDStr) else {
+                return .text("Missing or invalid 'ruleID' UUID", isError: true)
+            }
+            app.settings.update { s in
+                s.networkRewriteRules.removeAll { $0.id == ruleID }
+            }
+            _ = app.settings.flush()
+            let snapshot = app.settings.settings
+            if let mitm = dependencies?.mitmCoordinator {
+                await mitm.updateLiveConfiguration(for: bundleID, settings: snapshot)
+            }
+            return .json(.object([
+                "bundleID": .string(bundleID),
+                "count": .int(snapshot.networkRewriteRules.count),
+                "rewrites": encodeJSONValue(snapshot.networkRewriteRules) ?? .array([])
             ]))
         }
 
@@ -984,8 +1398,24 @@ final class MCPHostCoordinator {
             "mitmAllHosts": .bool(snapshot.mitmAllHosts),
             "mitmHostPatterns": .array(snapshot.mitmHostPatterns.map { .string($0) }),
             "blockedURLPatterns": .array(snapshot.blockedURLPatterns.map { .string($0) }),
+            "rewriteRulesCount": .int(snapshot.networkRewriteRules.count),
             "restartRequiredChanges": .array(app.restartRequiredChanges.map { .string($0.rawValue) })
         ]))
+    }
+
+    private func encodeJSONValue<T: Encodable>(_ value: T) -> MCPJSONValue? {
+        guard let data = try? JSONEncoder().encode(value),
+              let val = try? JSONDecoder().decode(MCPJSONValue.self, from: data) else {
+            return nil
+        }
+        return val
+    }
+
+    private func decodeJSONValue<T: Decodable>(_ type: T.Type, from jsonValue: MCPJSONValue) -> T? {
+        guard let data = try? JSONEncoder().encode(jsonValue) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(type, from: data)
     }
 
     // MARK: - 9. macover_diagnostics
@@ -1070,7 +1500,119 @@ final class MCPHostCoordinator {
             payload["storage"] = await diagnosticsStorageSection(for: app, bundleID: bundleID)
         }
 
+        if requested.contains("compat_report") {
+            payload["compat_report"] = await diagnosticsCompatReportSection(for: app, bundleID: bundleID)
+        }
+
         return .json(.object(payload))
+    }
+
+    private func diagnosticsCompatReportSection(for app: PlayApp, bundleID: String) async -> MCPJSONValue {
+        let pid = resolvedPID(for: app) ?? 0
+        let breadcrumb = app.container.containerUrl
+            .appendingPathComponent("Data/Library/Caches/app.makedie.PlayTools/.launching_in_progress")
+        let breadcrumbPresent = FileManager.default.fileExists(atPath: breadcrumb.path)
+
+        let store = dependencies?.telemetryStore
+        var snap = store?.snapshot(for: bundleID)
+        if snap == nil, let engine = dependencies?.telemetryEngine {
+            snap = (await engine.pollOnce())[bundleID]
+        }
+        let gpu = store?.hostGPU ?? IOAcceleratorGPUSampler.sample()
+        let mitm = dependencies?.mitmCoordinator
+        let entries = mitm?.entries(for: bundleID) ?? []
+        let statsSnap = mitm?.statsSnapshot(for: bundleID)
+        let tlsErrors = entries.filter { $0.disposition == .error }
+        let crashes = await diagnosticsCrashSection(executableName: app.info.executableName, bundleID: bundleID)
+
+        var recommendations: [String] = []
+        if breadcrumbPresent {
+            recommendations.append(
+                "Safe mode launch breadcrumb present (.launching_in_progress); "
+                    + "test launching with safeMode:true via macover_apps to isolate crash triggers."
+            )
+        }
+        let probeIntensity = snap?.probeIntensity ?? .quiet
+        let svcTraps = Int(snap?.tier1?.svcTrapsPerSec ?? 0)
+        if probeIntensity != .quiet || svcTraps > 50 {
+            recommendations.append(
+                "Elevated anti-cheat / integrity probe activity (intensity=\(probeIntensity.rawValue), "
+                    + "svcTraps/s=\(svcTraps)); inspect shield domains or toggle "
+                    + "strictEmulationMode / interceptInlineSyscalls."
+            )
+        }
+        if !tlsErrors.isEmpty {
+            let sampleHosts = Array(Set(tlsErrors.map(\.host))).sorted().prefix(3).joined(separator: ", ")
+            recommendations.append(
+                "Observed \(tlsErrors.count) MITM error(s) (\(sampleHosts)); "
+                    + "verify SSL pinning or add 'DOMAIN-SUFFIX,<host>,NO-MITM' to bypass interception."
+            )
+        }
+        if let t0 = snap?.tier0, t0.jetsamPressure != .nominal {
+            recommendations.append(
+                "Elevated Jetsam memory pressure (\(t0.jetsamPressure.rawValue), "
+                    + "ratio=\(String(format: "%.2f", t0.jetsamUsageRatio))); inspect caches or memory usage."
+            )
+        }
+        if !crashes.isEmpty {
+            recommendations.append(
+                "Found \(crashes.count) recent crash report(s); inspect sections:['crash','logs'] for top frames."
+            )
+        }
+        if recommendations.isEmpty {
+            recommendations.append("No active compatibility, TLS, crash, or memory pressure anomalies detected.")
+        }
+
+        let topDomains: [MCPJSONValue] = (snap?.shieldDomains ?? [])
+            .sorted { $0.totalHits > $1.totalHits }
+            .prefix(5)
+            .map { dom in
+                .object([
+                    "code": .string(dom.code),
+                    "totalHits": .double(Double(dom.totalHits)),
+                    "securityHits": .double(Double(dom.securityHits)),
+                    "deltaPerSec": .double(dom.deltaPerSec)
+                ])
+            }
+
+        return .object([
+            "running": .bool(pid > 0),
+            "pid": .int(Int(pid)),
+            "safeModeBreadcrumb": .bool(breadcrumbPresent),
+            "settingsSummary": .object([
+                "strictEmulationMode": .bool(app.settings.settings.strictEmulationMode),
+                "interceptInlineSyscalls": .bool(app.settings.settings.interceptInlineSyscalls),
+                "networkProxyMode": .string(app.settings.settings.networkProxyMode),
+                "enableNetworkRules": .bool(app.settings.settings.enableNetworkRules),
+                "rewriteRulesCount": .int(app.settings.settings.networkRewriteRules.count),
+                "restartRequiredChanges": .array(app.restartRequiredChanges.map { .string($0.rawValue) })
+            ]),
+            "telemetry": .object([
+                "jetsamPressure": .string(snap?.tier0?.jetsamPressure.rawValue ?? "unknown"),
+                "jetsamUsageRatio": snap?.tier0.map { .double($0.jetsamUsageRatio) } ?? .null,
+                "presentedFps": snap?.tier1.map { .double($0.presentedFps) } ?? .null,
+                "svcTrapsPerSec": .int(svcTraps),
+                "hostThermalState": .string(gpu.hostThermalState),
+                "hostMemoryPressure": .string(gpu.hostMemoryPressure)
+            ]),
+            "shield": .object([
+                "totalShieldHits": .double(Double(snap?.totalShieldHits ?? 0)),
+                "securityProbesPerSec": .double(snap?.securityProbesPerSec ?? 0),
+                "probeIntensity": .string(probeIntensity.rawValue),
+                "topDomains": .array(topDomains)
+            ]),
+            "network": .object([
+                "mitmActive": .bool(mitm?.activePorts[bundleID] != nil),
+                "mitmPort": .int(Int(mitm?.activePorts[bundleID] ?? 0)),
+                "capturedCount": .int(entries.count),
+                "errorCount": .double(Double(statsSnap?.counters.errorCount ?? UInt64(tlsErrors.count))),
+                "blockedCount": .double(Double(statsSnap?.counters.blockedCount ?? 0)),
+                "rewrittenCount": .double(Double(statsSnap?.rewrittenCount ?? 0))
+            ]),
+            "recentCrashCount": .int(crashes.count),
+            "latestCrash": crashes.first ?? .null,
+            "recommendations": .array(recommendations.map { .string($0) })
+        ])
     }
 
     private func diagnosticsTelemetrySection(for bundleID: String) async -> MCPJSONValue {

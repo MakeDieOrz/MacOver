@@ -18,7 +18,7 @@ public enum MCPToolRegistry {
     public static let tools: [MCPToolDescriptor] = [
         MCPToolDescriptor(
             name: "macover_apps",
-            description: "Manage iOS apps or inspect IPA/app binaries.",
+            description: "Manage apps or inspect IPA.",
             inputSchema: schema(
                 props: [
                     "op": enumProp(["list", "launch", "stop", "restart", "focus", "inspect_ipa"]),
@@ -34,7 +34,7 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_settings",
-            description: "Read or patch per-app MacOver settings.",
+            description: "Read/patch per-app settings.",
             inputSchema: schema(
                 props: [
                     "op": enumProp(["get", "patch"]),
@@ -48,7 +48,7 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_ui_snapshot",
-            description: "Capture compact AX-DSL tree or incremental diff.",
+            description: "Capture compact AX tree/diff.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
@@ -69,13 +69,14 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_act",
-            description: "Run AX semantic or Bridge touch action(s) and return diff.",
+            description: "AX/Bridge touch, key, clipboard.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
                     "action": enumProp([
                         "press", "set_value", "input", "scroll_to", "menu",
-                        "increment", "decrement", "tap", "long_press", "swipe", "drag", "pinch"
+                        "increment", "decrement", "tap", "long_press", "swipe", "drag", "pinch",
+                        "key", "shortcut", "clipboard"
                     ]),
                     "ref": strProp(),
                     "rev": intProp(),
@@ -88,6 +89,9 @@ public enum MCPToolRegistry {
                     "toNx": numProp(),
                     "toNy": numProp(),
                     "text": strProp(),
+                    "key": strProp(),
+                    "modifiers": strArrayProp(),
+                    "clipboardOp": enumProp(["get", "set"]),
                     "clear": boolProp(),
                     "durationMs": intProp(),
                     "scale": numProp(),
@@ -101,17 +105,18 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_wait",
-            description: "Wait locally in host for UI, app, or MITM traffic condition.",
+            description: "Wait for UI, stable, or MITM.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
                     "condition": enumProp([
-                        "textAppears", "textDisappears", "refExists", "networkMatch", "appReady"
+                        "textAppears", "textDisappears", "refExists", "networkMatch", "appReady", "uiStable"
                     ]),
                     "value": strProp(),
                     "host": strProp(),
                     "path": strProp(),
                     "status": intProp(),
+                    "stableMs": intProp(),
                     "timeoutMs": intProp(),
                     "pollMs": intProp(),
                     "observe": enumProp(["diff", "snapshot", "none"])
@@ -121,7 +126,7 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_screenshot",
-            description: "Visual fallback screenshot with crop and size limits.",
+            description: "Cropped window/bridge screenshot.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
@@ -144,33 +149,43 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_network",
-            description: "Inspect or clear built-in MITM captures.",
+            description: "Inspect, replay, cURL, HAR, WS.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
-                    "op": enumProp(["list", "detail", "clear"]),
+                    "op": enumProp(["list", "detail", "clear", "replay", "curl", "export_har", "ws_frames", "stats"]),
                     "id": strProp(),
                     "host": strProp(),
                     "path": strProp(),
                     "method": strProp(),
                     "status": intProp(),
                     "disposition": strProp(),
+                    "rewrittenOnly": boolProp(),
                     "limit": intProp(),
                     "maxBodyBytes": intProp(),
                     "jsonPath": strProp(),
-                    "grep": strProp()
+                    "grep": strProp(),
+                    "overrides": objProp(),
+                    "exportPath": strProp()
                 ],
                 required: ["bundleID", "op"]
             )
         ),
         MCPToolDescriptor(
             name: "macover_network_rules",
-            description: "Get or live-update MITM proxy and URL block rules.",
+            description: "Manage rules, rewrites, dry-run.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
-                    "op": enumProp(["get", "add", "remove", "set"]),
+                    "op": enumProp([
+                        "get", "add", "remove", "set", "test",
+                        "rewrites_get", "rewrites_add", "rewrites_remove", "rewrites_set"
+                    ]),
                     "patterns": strArrayProp(),
+                    "url": strProp(),
+                    "method": strProp(),
+                    "ruleID": strProp(),
+                    "rewrites": .object(["type": .string("array"), "items": .object(["type": .string("object")])]),
                     "enableNetworkRules": boolProp(),
                     "networkBlockMock200": boolProp(),
                     "mitmAllHosts": boolProp(),
@@ -181,7 +196,7 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_diagnostics",
-            description: "Read filtered runtime, Mach-O, Safe Mode, logs, or crashes.",
+            description: "Runtime/telemetry/shield/crash/compat_report.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
