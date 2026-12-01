@@ -33,6 +33,7 @@ public enum EntitlementsComposer {
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Certificates",
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/PlayChain",
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Telemetry",
+        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/VirtualMedia",
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Frameworks/BuiltInPlugins",
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/PlayTools/UserPlugins",
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Data",
@@ -505,75 +506,77 @@ public enum EntitlementsComposer {
 
         sandboxProfile.append(contentsOf: buildDenySBPLRules(from: deniedPaths))
 
-        // Re-allow strictly scoped per-app runtime certificate bundle (read-only) and PlayChain
-        // SQLite DB exact literals (read-write) after criticalDenyPaths denies the parent directories.
+        // Re-allow strictly scoped per-app runtime certificate bundle (read-only),
+        // staged VirtualMedia files (read-only), and PlayChain SQLite DB exact literals
+        // (read-write) after criticalDenyPaths denies the parent directories.
         if isValidGuestBundle {
             let macOverBase = "${HomeDirectory}/Library/Containers/app.makedie.MacOver"
             let allowTelemetryShm = settings.effectiveRuntimeTelemetry
-            var scopedRules = [
+
+            func expandedLiterals(for templates: [String]) -> String {
+                PlayRules.buildRules(rules: templates, bundleID: bundleID)
+                    .flatMap { expandSandboxDenyAliases($0) }
+                    .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
+                    .joined(separator: " ")
+            }
+
+            var metadataTemplates = [
                 "\(macOverBase)/Certificates",
                 "\(macOverBase)/Certificates/${BundleID}",
+                "\(macOverBase)/VirtualMedia"
+            ]
+            if allowTelemetryShm {
+                metadataTemplates.append("\(macOverBase)/Telemetry")
+            }
+            let metadataFilters = expandedLiterals(for: metadataTemplates)
+            if !metadataFilters.isEmpty {
+                sandboxProfile.append("(allow file-read-metadata \(metadataFilters))")
+            }
+
+            // PlayChain directory and per-app VirtualMedia directory require
+            // `file-test-existence` alongside `file-read-metadata` so existence probes
+            // succeed while directory listing (`file-read-data`) and sibling files stay denied.
+            let dirTestFilters = expandedLiterals(for: [
                 "\(macOverBase)/PlayChain",
+                "\(macOverBase)/VirtualMedia/${BundleID}"
+            ])
+            if !dirTestFilters.isEmpty {
+                sandboxProfile.append(
+                    "(allow file-read-metadata file-test-existence \(dirTestFilters))"
+                )
+            }
+
+            let roFilters = expandedLiterals(for: [
                 "\(macOverBase)/Certificates/${BundleID}/runtime.certs",
                 "\(macOverBase)/PlayChain/${BundleID}.key",
+                "\(macOverBase)/VirtualMedia/${BundleID}/camera.png",
+                "\(macOverBase)/VirtualMedia/${BundleID}/camera.mp4"
+            ])
+            if !roFilters.isEmpty {
+                let roOps = "file-read* file-read-metadata file-test-existence file-ioctl"
+                sandboxProfile.append("(allow \(roOps) \(roFilters))")
+            }
+
+            let playChainFilters = expandedLiterals(for: [
                 "\(macOverBase)/PlayChain/${BundleID}.db",
                 "\(macOverBase)/PlayChain/${BundleID}.db-wal",
                 "\(macOverBase)/PlayChain/${BundleID}.db-shm",
                 "\(macOverBase)/PlayChain/${BundleID}.db-journal"
-            ]
-            if allowTelemetryShm {
-                scopedRules.append("\(macOverBase)/Telemetry")
-                scopedRules.append("\(macOverBase)/Telemetry/${BundleID}.shm")
+            ])
+            if !playChainFilters.isEmpty {
+                let chainOps = "file* file-read* file-write* file-write-data " +
+                    "file-read-metadata file-test-existence file-ioctl"
+                sandboxProfile.append("(allow \(chainOps) \(playChainFilters))")
             }
-            let renderedPaths = PlayRules.buildRules(rules: scopedRules, bundleID: bundleID)
-            if renderedPaths.count >= 9 {
-                var metadataPaths = Array(renderedPaths[0...1])
-                if allowTelemetryShm && renderedPaths.count == 11 {
-                    metadataPaths.append(renderedPaths[9])
-                }
-                let metadataFilters = metadataPaths
-                    .flatMap { expandSandboxDenyAliases($0) }
-                    .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
-                if !metadataFilters.isEmpty {
-                    sandboxProfile.append("(allow file-read-metadata \(metadataFilters.joined(separator: " ")))")
-                }
 
-                // PlayChain directory literal requires `file-test-existence` alongside `file-read-metadata`
-                // so SQLite `unixFullPathname`/`realpath` and PlayedAppleDB `lstat` succeed while directory
-                // listing (`file-read-data`) and sibling DB/key files remain denied.
-                let playChainDirFilters = expandSandboxDenyAliases(renderedPaths[2])
-                    .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
-                if !playChainDirFilters.isEmpty {
-                    sandboxProfile.append(
-                        "(allow file-read-metadata file-test-existence \(playChainDirFilters.joined(separator: " ")))"
-                    )
-                }
-
-                let roFilters = renderedPaths[3...4]
-                    .flatMap { expandSandboxDenyAliases($0) }
-                    .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
-                if !roFilters.isEmpty {
-                    let roOps = "file-read* file-read-metadata file-test-existence file-ioctl"
-                    sandboxProfile.append("(allow \(roOps) \(roFilters.joined(separator: " ")))")
-                }
-
-                let playChainFilters = renderedPaths[5...8]
-                    .flatMap { expandSandboxDenyAliases($0) }
-                    .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
-                if !playChainFilters.isEmpty {
-                    let chainOps = "file* file-read* file-write* file-write-data " +
-                        "file-read-metadata file-test-existence file-ioctl"
-                    sandboxProfile.append("(allow \(chainOps) \(playChainFilters.joined(separator: " ")))")
-                }
-
-                if allowTelemetryShm && renderedPaths.count == 11 {
-                    let telemetryFilters = expandSandboxDenyAliases(renderedPaths[10])
-                        .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
-                    if !telemetryFilters.isEmpty {
-                        let telemetryOps = "file-read* file-write* file-write-data " +
-                            "file-read-metadata file-test-existence"
-                        sandboxProfile.append("(allow \(telemetryOps) \(telemetryFilters.joined(separator: " ")))")
-                    }
+            if allowTelemetryShm {
+                let telemetryFilters = expandedLiterals(for: [
+                    "\(macOverBase)/Telemetry/${BundleID}.shm"
+                ])
+                if !telemetryFilters.isEmpty {
+                    let telemetryOps = "file-read* file-write* file-write-data " +
+                        "file-read-metadata file-test-existence"
+                    sandboxProfile.append("(allow \(telemetryOps) \(telemetryFilters))")
                 }
             }
 

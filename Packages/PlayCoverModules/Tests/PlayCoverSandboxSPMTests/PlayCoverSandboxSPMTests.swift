@@ -856,4 +856,33 @@ struct PlayCoverSandboxSPMTests {
         let errOut = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         #expect(proc.terminationStatus == 0, "sandbox-exec failed: \(errOut)")
     }
+
+    @Test
+    func entitlementsComposerScopesVirtualMediaStrictlyPerBundle() {
+        for telemetryOn in [true, false] {
+            var settings = AppSettingsData()
+            settings.bundleIdentifier = "com.example.sim"
+            settings.enableRuntimeTelemetry = telemetryOn
+
+            let composed = EntitlementsComposer.compose(
+                bundleID: "com.example.sim",
+                bundleURL: URL(fileURLWithPath: "/Applications/Sim.app"),
+                settings: settings,
+                rules: PlayRules(),
+                isPlaySignActive: true
+            )
+            let sbpl = ((composed["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? [])
+                .joined(separator: "\n")
+
+            #expect(sbpl.contains("VirtualMedia"))
+            #expect(sbpl.contains("VirtualMedia/com.example.sim/camera.png"))
+            #expect(sbpl.contains("VirtualMedia/com.example.sim/camera.mp4"))
+            #expect(!sbpl.contains("VirtualMedia/com.other.app"))
+            if telemetryOn {
+                #expect(sbpl.contains("Telemetry/com.example.sim.shm"))
+            } else {
+                #expect(!sbpl.contains("Telemetry/com.example.sim.shm"))
+            }
+        }
+    }
 }

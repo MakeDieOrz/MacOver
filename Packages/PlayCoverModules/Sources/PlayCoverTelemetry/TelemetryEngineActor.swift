@@ -9,19 +9,22 @@ public actor TelemetryEngineActor {
         public let defaultSpoofedRamBytes: UInt64
         public let shmPathOverride: String?
         public let captureStore: TrafficCaptureStore?
+        public let isMITMActive: Bool
 
         public init(
             bundleID: String,
             pid: Int32,
             defaultSpoofedRamBytes: UInt64 = 0,
             shmPathOverride: String? = nil,
-            captureStore: TrafficCaptureStore? = nil
+            captureStore: TrafficCaptureStore? = nil,
+            isMITMActive: Bool = false
         ) {
             self.bundleID = bundleID
             self.pid = pid
             self.defaultSpoofedRamBytes = defaultSpoofedRamBytes
             self.shmPathOverride = shmPathOverride
             self.captureStore = captureStore
+            self.isMITMActive = isMITMActive
         }
     }
 
@@ -41,6 +44,11 @@ public actor TelemetryEngineActor {
         var sampledAt: Date
     }
 
+    private struct NetFlowCursor: Sendable {
+        var pid: Int32
+        var lastSeq: UInt64
+    }
+
     private let store: TelemetryStore
     private let storageAnalyzer: AppStorageAnalyzer
     private let crashReportsDirectory: URL
@@ -50,6 +58,7 @@ public actor TelemetryEngineActor {
     private var rusagePrevByPID: [Int32: PreviousProcessSample] = [:]
     private var probesPrevByBundle: [String: PrevProbesSample] = [:]
     private var netPrevByBundle: [String: PrevNetSample] = [:]
+    private var netFlowCursorByBundle: [String: NetFlowCursor] = [:]
     private var historyBuffers: [String: TelemetryRingBuffer<TelemetryHistoryPoint>] = [:]
     private var latestSnapshots: [String: AppTelemetrySnapshot] = [:]
 
@@ -91,6 +100,7 @@ public actor TelemetryEngineActor {
         let activeBundles = Set(nextMap.keys)
         probesPrevByBundle = probesPrevByBundle.filter { activeBundles.contains($0.key) }
         netPrevByBundle = netPrevByBundle.filter { activeBundles.contains($0.key) }
+        netFlowCursorByBundle = netFlowCursorByBundle.filter { activeBundles.contains($0.key) }
         latestSnapshots = latestSnapshots.filter { activeBundles.contains($0.key) }
 
         ensureLoopState()
@@ -193,6 +203,16 @@ public actor TelemetryEngineActor {
                 securityProbesPerSec = summary.securityPerSec
                 intensity = summary.intensity
                 probesPrevByBundle[bundleID] = PrevProbesSample(probes: tier1.shieldProbes, sampledAt: now)
+            }
+
+            if let tier1, let captureStore = proc.captureStore, !tier1.recentNetFlows.isEmpty {
+                ingestNetFlows(
+                    tier1.recentNetFlows,
+                    bundleID: bundleID,
+                    pid: proc.pid,
+                    isMITMActive: proc.isMITMActive,
+                    into: captureStore
+                )
             }
 
             let netSnap = buildNetworkTelemetry(
@@ -331,6 +351,128 @@ public actor TelemetryEngineActor {
             inprocDnsBlocked: tier1?.inprocDnsBlocked ?? 0,
             inprocMock200: tier1?.inprocMock200 ?? 0
         )
+    }
+
+    private func ingestNetFlows(
+        _ flows: [TelemetryNetFlowRecord],
+        bundleID: String,
+        pid: Int32,
+        isMITMActive: Bool,
+        into captureStore: TrafficCaptureStore
+    ) {
+        var lastSeq: UInt64 = 0
+        if let prev = netFlowCursorByBundle[bundleID], prev.pid == pid {
+            lastSeq = prev.lastSeq
+            if let newestSeq = flows.last?.flowSeq, newestSeq < lastSeq {
+                lastSeq = 0
+            }
+        }
+
+        for flow in flows where flow.flowSeq > lastSeq {
+            lastSeq = flow.flowSeq
+            let disposition = mapDisposition(flow.disposition)
+            if isMITMActive && disposition == .direct &&
+                (flow.sourceLayer == 1 || (flow.sourceLayer == 2 && flow.proto != 6 && flow.proto != 7)) {
+                continue
+            }
+
+            let scheme = mapProtoScheme(flow.proto)
+            let method = mapMethodName(flow.methodID)
+            let transportLayer = mapSourceLayer(flow.sourceLayer)
+            let path = flow.path.isEmpty ? "/" : flow.path
+            let urlString = buildFlowURLString(
+                scheme: scheme,
+                host: flow.host,
+                port: Int(flow.port),
+                rawPath: flow.path,
+                proto: flow.proto
+            )
+            let timestamp = flow.timestampMs > 0
+                ? Date(timeIntervalSince1970: Double(flow.timestampMs) / 1000.0)
+                : Date()
+
+            let entry = MITMCaptureEntry(
+                timestamp: timestamp,
+                bundleID: bundleID,
+                method: method,
+                scheme: scheme,
+                host: flow.host,
+                port: Int(flow.port),
+                path: path,
+                urlString: urlString,
+                disposition: disposition,
+                matchedRule: flow.matchedRule.isEmpty ? nil : flow.matchedRule,
+                isWebSocket: flow.proto == 3 || flow.proto == 4,
+                isMetadataOnly: true,
+                transportLayer: transportLayer
+            )
+            captureStore.append(entry)
+        }
+
+        netFlowCursorByBundle[bundleID] = NetFlowCursor(pid: pid, lastSeq: lastSeq)
+    }
+
+    private func mapDisposition(_ raw: UInt8) -> TrafficDisposition {
+        switch raw {
+        case 1: return .blocked
+        case 2: return .mocked200
+        case 3: return .error
+        default: return .direct
+        }
+    }
+
+    private func mapProtoScheme(_ raw: UInt8) -> String {
+        switch raw {
+        case 1: return "http"
+        case 2: return "https"
+        case 3: return "ws"
+        case 4: return "wss"
+        case 6: return "udp"
+        case 7: return "quic"
+        default: return "tcp"
+        }
+    }
+
+    private func mapMethodName(_ raw: UInt8) -> String {
+        switch raw {
+        case 1: return "GET"
+        case 2: return "POST"
+        case 3: return "PUT"
+        case 4: return "DELETE"
+        case 5: return "HEAD"
+        case 6: return "PATCH"
+        case 7: return "OPTIONS"
+        case 8: return "UDP"
+        default: return "CONNECT"
+        }
+    }
+
+    private func mapSourceLayer(_ raw: UInt8) -> String? {
+        switch raw {
+        case 1: return "URLSession"
+        case 2: return "NWConnection"
+        case 3: return "Socket"
+        case 4: return "DNS"
+        default: return nil
+        }
+    }
+
+    private func buildFlowURLString(
+        scheme: String,
+        host: String,
+        port: Int,
+        rawPath: String,
+        proto: UInt8
+    ) -> String {
+        if proto >= 1 && proto <= 4 {
+            let isDefaultPort = ((proto == 1 || proto == 3) && port == 80)
+                || ((proto == 2 || proto == 4) && port == 443)
+                || port <= 0
+            let hostPort = isDefaultPort ? host : "\(host):\(port)"
+            let suffix = rawPath.isEmpty ? "/" : rawPath
+            return "\(scheme)://\(hostPort)\(suffix)"
+        }
+        return port > 0 ? "\(scheme)://\(host):\(port)" : "\(scheme)://\(host)"
     }
 
     private func evaluateAlerts(

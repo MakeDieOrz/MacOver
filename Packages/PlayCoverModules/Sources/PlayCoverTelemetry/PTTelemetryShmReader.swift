@@ -8,6 +8,8 @@ public enum PTTelemetryShmReader {
     public static let expectedMagic: UInt32 = 0x4D43544D // 'MCTM'
     public static let expectedVersion: UInt32 = 1
     private static let ringCapacity = 32
+    private static let netFlowRingCapacity = 48
+    private static let netFlowEntrySize = 248
     private static let staleThresholdNs: UInt64 = 5_000_000_000
 
     private static let machTimebase: mach_timebase_info_data_t = {
@@ -174,6 +176,11 @@ public enum PTTelemetryShmReader {
             let droppedEvents = loadLE(base, offset: 1032, as: UInt64.self)
             let recentEvents = readEvents(base, head: eventHead, tail: eventTail)
 
+            let netFlowHead = loadLE(base, offset: 2112, as: UInt32.self)
+            let netFlowCount = loadLE(base, offset: 2116, as: UInt32.self)
+            let droppedNetFlows = loadLE(base, offset: 2128, as: UInt64.self)
+            let recentNetFlows = readNetFlows(base, head: netFlowHead, count: netFlowCount)
+
             let nowNs = continuousNowNs ?? currentContinuousNs()
             let isStale = lastUpdateNs == 0 || (nowNs > lastUpdateNs && (nowNs - lastUpdateNs) > staleThresholdNs)
 
@@ -217,6 +224,8 @@ public enum PTTelemetryShmReader {
                 topSysctl: topSysctl,
                 recentEvents: recentEvents,
                 droppedEvents: droppedEvents,
+                recentNetFlows: recentNetFlows,
+                droppedNetFlows: droppedNetFlows,
                 isStale: isStale
             )
         }
@@ -268,6 +277,47 @@ public enum PTTelemetryShmReader {
             ))
         }
         return events
+    }
+
+    private static func readNetFlows(
+        _ base: UnsafeRawPointer,
+        head: UInt32,
+        count: UInt32
+    ) -> [TelemetryNetFlowRecord] {
+        let available = min(Int(count), netFlowRingCapacity)
+        guard available > 0 else { return [] }
+        let normalizedHead = Int(head) % netFlowRingCapacity
+        let oldest = (normalizedHead + netFlowRingCapacity - available) % netFlowRingCapacity
+        var flows: [TelemetryNetFlowRecord] = []
+        flows.reserveCapacity(available)
+        for offset in 0..<available {
+            let slot = (oldest + offset) % netFlowRingCapacity
+            let entryOffset = 2144 + slot * netFlowEntrySize
+            let flowSeq = loadLE(base, offset: entryOffset, as: UInt64.self)
+            let host = readCString(base, offset: entryOffset + 24, maxLength: 96)
+            guard flowSeq > 0, !host.isEmpty else { continue }
+            let timestampMs = loadLE(base, offset: entryOffset + 8, as: UInt64.self)
+            let port = loadLE(base, offset: entryOffset + 16, as: UInt16.self)
+            let proto = loadLE(base, offset: entryOffset + 18, as: UInt8.self)
+            let disposition = loadLE(base, offset: entryOffset + 19, as: UInt8.self)
+            let methodID = loadLE(base, offset: entryOffset + 20, as: UInt8.self)
+            let sourceLayer = loadLE(base, offset: entryOffset + 21, as: UInt8.self)
+            let path = readCString(base, offset: entryOffset + 120, maxLength: 96)
+            let matchedRule = readCString(base, offset: entryOffset + 216, maxLength: 32)
+            flows.append(TelemetryNetFlowRecord(
+                flowSeq: flowSeq,
+                timestampMs: timestampMs,
+                port: port,
+                proto: proto,
+                disposition: disposition,
+                methodID: methodID,
+                sourceLayer: sourceLayer,
+                host: host,
+                path: path,
+                matchedRule: matchedRule
+            ))
+        }
+        return flows.sorted { $0.flowSeq < $1.flowSeq }
     }
 
     private static func loadLE<T>(_ base: UnsafeRawPointer, offset: Int, as type: T.Type) -> T {

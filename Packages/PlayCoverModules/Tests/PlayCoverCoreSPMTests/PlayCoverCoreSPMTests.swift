@@ -988,4 +988,137 @@ struct PlayCoverCoreSPMTests {
         let decoded = try PropertyListDecoder().decode(AppSettingsData.self, from: plistData)
         #expect(decoded.networkRewriteRules == settings.networkRewriteRules)
     }
+
+    @Test
+    func gitHubReleaseUpdateParserAndComparator() throws {
+        #expect(MacOverVersionComparator.normalizeVersion(" v1.0.13-beta.1 ") == "1.0.13")
+        #expect(MacOverVersionComparator.isNewer("v1.0.13", than: "1.0.12"))
+        #expect(MacOverVersionComparator.isNewer("1.1.0", than: "1.0.99"))
+        #expect(!MacOverVersionComparator.isNewer("v1.0.12", than: "1.0.12"))
+        #expect(!MacOverVersionComparator.isNewer("1.0.11", than: "1.0.12"))
+        #expect(!MacOverVersionComparator.isNewer("invalid", than: "1.0.12"))
+
+        let bodyText = [
+            "## MacOver v1.0.13",
+            "",
+            "English summary.",
+            "",
+            "### Installation & Verification",
+            "DMG instructions",
+            "---",
+            "## 简体中文",
+            "",
+            "中文更新摘要。",
+            "",
+            "### 安装与校验",
+            "校验命令",
+            "---",
+            "## 日本語",
+            "",
+            "日本語の要約。"
+        ].joined(separator: "\\n")
+        let dmgURL = "https://github.com/MakeDieOrz/MacOver/releases/download/v1.0.13/MacOver_v1.0.13.dmg"
+        let shaURL = dmgURL + ".sha256"
+        let json = """
+        {
+          "tag_name": "v1.0.13",
+          "name": "MacOver v1.0.13",
+          "draft": false,
+          "prerelease": false,
+          "html_url": "https://github.com/MakeDieOrz/MacOver/releases/tag/v1.0.13",
+          "published_at": "2026-12-01T04:00:44Z",
+          "body": "\(bodyText)",
+          "assets": [
+            {
+              "name": "MacOver_v1.0.13.dmg",
+              "browser_download_url": "\(dmgURL)"
+            },
+            {
+              "name": "MacOver_v1.0.13.dmg.sha256",
+              "browser_download_url": "\(shaURL)"
+            }
+          ]
+        }
+        """
+        let parsed = try GitHubReleaseUpdateParser.parseLatestRelease(from: Data(json.utf8))
+        let release = try #require(parsed)
+        #expect(release.tagName == "v1.0.13")
+        #expect(release.version == "1.0.13")
+        #expect(release.dmgDownloadURL?.lastPathComponent == "MacOver_v1.0.13.dmg")
+        #expect(release.publishedAt != nil)
+
+        let zhSummary = GitHubReleaseUpdateParser.localizedNotesSummary(
+            from: release.body,
+            localeIdentifier: "zh_CN"
+        )
+        #expect(zhSummary.contains("中文更新摘要"))
+        #expect(!zhSummary.contains("校验命令"))
+
+        let enSummary = GitHubReleaseUpdateParser.localizedNotesSummary(
+            from: release.body,
+            localeIdentifier: "en_US"
+        )
+        #expect(enSummary.contains("English summary"))
+        #expect(!enSummary.contains("DMG instructions"))
+
+        let draftJSON = """
+        {
+          "tag_name": "v1.0.99",
+          "draft": true,
+          "prerelease": false,
+          "html_url": "https://github.com/MakeDieOrz/MacOver/releases/tag/v1.0.99",
+          "assets": []
+        }
+        """
+        #expect(try GitHubReleaseUpdateParser.parseLatestRelease(from: Data(draftJSON.utf8)) == nil)
+    }
+
+    @Test
+    func coordinateConverterAndVirtualSimulationSettings() throws {
+        // Out-of-China coordinates pass through unchanged
+        let sfWGS = CoordinateConverter.wgs84ToGcj02(latitude: 37.334606, longitude: -122.009102)
+        #expect(abs(sfWGS.latitude - 37.334606) < 1e-9)
+        #expect(abs(sfWGS.longitude - (-122.009102)) < 1e-9)
+
+        // China coordinates offset measurably in GCJ-02 and invert back accurately
+        let bjLat = 39.907500
+        let bjLon = 116.391200
+        let bjGCJ = CoordinateConverter.wgs84ToGcj02(latitude: bjLat, longitude: bjLon)
+        #expect(abs(bjGCJ.latitude - bjLat) > 0.0005)
+        #expect(abs(bjGCJ.longitude - bjLon) > 0.003)
+        let bjBack = CoordinateConverter.gcj02ToWgs84(latitude: bjGCJ.latitude, longitude: bjGCJ.longitude)
+        #expect(abs(bjBack.latitude - bjLat) < 1e-5)
+        #expect(abs(bjBack.longitude - bjLon) < 1e-5)
+
+        // AppSettingsData round-trip & live hot-switch (no restart required)
+        var base = AppSettingsData()
+        var updated = base
+        updated.virtualLocationEnabled = true
+        updated.virtualLocationLatitude = 31.2397
+        updated.virtualLocationLongitude = 121.4998
+        updated.virtualLocationCoordSystem = VirtualLocationCoordSystem.gcj02.rawValue
+        updated.virtualLocationFavorites = [
+            VirtualLocationPreset(name: "Office", latitude: 31.2397, longitude: 121.4998, coordSystem: .gcj02)
+        ]
+        updated.virtualCameraEnabled = true
+        updated.virtualCameraSourceType = VirtualCameraSourceType.qrText.rawValue
+        updated.virtualCameraQRText = "https://example.test/pay"
+        updated.virtualCameraDetectedQRPayload = "https://example.test/pay"
+        updated.virtualCameraFPS = 24
+        updated.virtualCameraRotation = 90
+        updated.virtualCameraMirror = true
+        updated.virtualCameraPosition = VirtualCameraPositionScope.back.rawValue
+        #expect(updated.restartRequiredChanges(comparedTo: base).isEmpty)
+
+        let data = try PropertyListEncoder().encode(updated)
+        let decoded = try PropertyListDecoder().decode(AppSettingsData.self, from: data)
+        #expect(decoded.virtualLocationEnabled == true)
+        #expect(decoded.virtualLocationFavorites.first?.name == "Office")
+        #expect(decoded.virtualCameraFPS == 24)
+        #expect(decoded.virtualCameraMirror == true)
+        #expect(decoded.virtualCameraDetectedQRPayload == "https://example.test/pay")
+
+        base.virtualLocationEnabled = false
+        #expect(decoded.restartRequiredChanges(comparedTo: base).isEmpty)
+    }
 }

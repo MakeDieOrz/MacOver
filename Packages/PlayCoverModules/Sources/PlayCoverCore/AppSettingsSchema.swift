@@ -80,6 +80,26 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
     public var storedHasIosFrameworks = false
     public var enableRuntimeTelemetry = true
     public var allowStealthTelemetryInStrictMode = false
+    public var virtualLocationEnabled = false
+    public var virtualLocationLatitude = 37.334606
+    public var virtualLocationLongitude = -122.009102
+    public var virtualLocationAltitude = 15.0
+    public var virtualLocationHorizontalAccuracy = 6.5
+    public var virtualLocationSpeed = 0.0
+    public var virtualLocationCourse = -1.0
+    public var virtualLocationJitterMeters = 2.5
+    public var virtualLocationCoordSystem: String = VirtualLocationCoordSystem.wgs84.rawValue
+    public var virtualLocationFavorites: [VirtualLocationPreset] = []
+    public var virtualCameraEnabled = false
+    public var virtualCameraSourceType: String = VirtualCameraSourceType.image.rawValue
+    public var virtualCameraQRText: String = ""
+    public var virtualCameraDetectedQRPayload: String = ""
+    public var virtualCameraDetectedBarcodeType: String = "org.iso.QRCode"
+    public var virtualCameraMediaRevision: Int = 0
+    public var virtualCameraFPS: Int = 15
+    public var virtualCameraMirror = false
+    public var virtualCameraRotation: Int = 0
+    public var virtualCameraPosition: String = VirtualCameraPositionScope.both.rawValue
 
     public init() {}
 
@@ -184,6 +204,60 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         allowStealthTelemetryInStrictMode = (try? container.decodeIfPresent(
             Bool.self, forKey: .allowStealthTelemetryInStrictMode
         )) ?? false
+        virtualLocationEnabled = (try? container.decodeIfPresent(
+            Bool.self, forKey: .virtualLocationEnabled
+        )) ?? false
+        virtualLocationLatitude = Self.decodeDouble(
+            from: container, forKey: .virtualLocationLatitude, default: 37.334606
+        )
+        virtualLocationLongitude = Self.decodeDouble(
+            from: container, forKey: .virtualLocationLongitude, default: -122.009102
+        )
+        virtualLocationAltitude = Self.decodeDouble(
+            from: container, forKey: .virtualLocationAltitude, default: 15.0
+        )
+        virtualLocationHorizontalAccuracy = Self.decodeDouble(
+            from: container, forKey: .virtualLocationHorizontalAccuracy, default: 6.5
+        )
+        virtualLocationSpeed = Self.decodeDouble(
+            from: container, forKey: .virtualLocationSpeed, default: 0.0
+        )
+        virtualLocationCourse = Self.decodeDouble(
+            from: container, forKey: .virtualLocationCourse, default: -1.0
+        )
+        virtualLocationJitterMeters = Self.decodeDouble(
+            from: container, forKey: .virtualLocationJitterMeters, default: 2.5
+        )
+        virtualLocationCoordSystem = VirtualLocationCoordSystem(
+            rawSetting: try? container.decodeIfPresent(String.self, forKey: .virtualLocationCoordSystem)
+        ).rawValue
+        virtualLocationFavorites = (try? container.decodeIfPresent(
+            [VirtualLocationPreset].self, forKey: .virtualLocationFavorites
+        )) ?? []
+        virtualCameraEnabled = (try? container.decodeIfPresent(
+            Bool.self, forKey: .virtualCameraEnabled
+        )) ?? false
+        virtualCameraSourceType = VirtualCameraSourceType(
+            rawSetting: try? container.decodeIfPresent(String.self, forKey: .virtualCameraSourceType)
+        ).rawValue
+        virtualCameraQRText = (try? container.decodeIfPresent(String.self, forKey: .virtualCameraQRText)) ?? ""
+        virtualCameraDetectedQRPayload = (try? container.decodeIfPresent(
+            String.self, forKey: .virtualCameraDetectedQRPayload
+        )) ?? ""
+        virtualCameraDetectedBarcodeType = (try? container.decodeIfPresent(
+            String.self, forKey: .virtualCameraDetectedBarcodeType
+        )) ?? "org.iso.QRCode"
+        virtualCameraMediaRevision = (try? container.decodeIfPresent(
+            Int.self, forKey: .virtualCameraMediaRevision
+        )) ?? 0
+        virtualCameraFPS = min(30, max(5, (try? container.decodeIfPresent(
+            Int.self, forKey: .virtualCameraFPS
+        )) ?? 15))
+        virtualCameraMirror = (try? container.decodeIfPresent(Bool.self, forKey: .virtualCameraMirror)) ?? false
+        virtualCameraRotation = (try? container.decodeIfPresent(Int.self, forKey: .virtualCameraRotation)) ?? 0
+        virtualCameraPosition = VirtualCameraPositionScope(
+            rawSetting: try? container.decodeIfPresent(String.self, forKey: .virtualCameraPosition)
+        ).rawValue
     }
 
     private static func decodeFloat<K: CodingKey>(

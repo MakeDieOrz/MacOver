@@ -156,6 +156,43 @@ public struct TelemetryRingEvent: Codable, Equatable, Sendable {
     }
 }
 
+public struct TelemetryNetFlowRecord: Codable, Equatable, Sendable {
+    public let flowSeq: UInt64
+    public let timestampMs: UInt64
+    public let port: UInt16
+    public let proto: UInt8
+    public let disposition: UInt8
+    public let methodID: UInt8
+    public let sourceLayer: UInt8
+    public let host: String
+    public let path: String
+    public let matchedRule: String
+
+    public init(
+        flowSeq: UInt64,
+        timestampMs: UInt64,
+        port: UInt16,
+        proto: UInt8,
+        disposition: UInt8,
+        methodID: UInt8,
+        sourceLayer: UInt8,
+        host: String,
+        path: String = "",
+        matchedRule: String = ""
+    ) {
+        self.flowSeq = flowSeq
+        self.timestampMs = timestampMs
+        self.port = port
+        self.proto = proto
+        self.disposition = disposition
+        self.methodID = methodID
+        self.sourceLayer = sourceLayer
+        self.host = host
+        self.path = path
+        self.matchedRule = matchedRule
+    }
+}
+
 public struct Tier1ShmSnapshot: Codable, Equatable, Sendable {
     public struct Flags: OptionSet, Codable, Equatable, Sendable {
         public let rawValue: UInt32
@@ -209,6 +246,8 @@ public struct Tier1ShmSnapshot: Codable, Equatable, Sendable {
     public let topSysctl: [TelemetryHotEntry]
     public let recentEvents: [TelemetryRingEvent]
     public let droppedEvents: UInt64
+    public let recentNetFlows: [TelemetryNetFlowRecord]
+    public let droppedNetFlows: UInt64
     public let isStale: Bool
 
     public init(
@@ -251,6 +290,8 @@ public struct Tier1ShmSnapshot: Codable, Equatable, Sendable {
         topSysctl: [TelemetryHotEntry],
         recentEvents: [TelemetryRingEvent],
         droppedEvents: UInt64,
+        recentNetFlows: [TelemetryNetFlowRecord] = [],
+        droppedNetFlows: UInt64 = 0,
         isStale: Bool
     ) {
         self.pid = pid
@@ -292,6 +333,8 @@ public struct Tier1ShmSnapshot: Codable, Equatable, Sendable {
         self.topSysctl = topSysctl
         self.recentEvents = recentEvents
         self.droppedEvents = droppedEvents
+        self.recentNetFlows = recentNetFlows
+        self.droppedNetFlows = droppedNetFlows
         self.isStale = isStale
     }
 }

@@ -76,6 +76,7 @@ public enum TrafficDisposition: String, Codable, CaseIterable, Sendable {
     case forwarded
     case decrypted
     case tunnel
+    case direct
     case blocked
     case mocked200
     case error
@@ -234,6 +235,41 @@ public struct MITMCaptureEntry: Codable, Identifiable, Equatable, Sendable {
     public let originalResponseBody: Data?
     public let isReplayed: Bool
     public let isWebSocket: Bool
+    public let isMetadataOnly: Bool
+    public let transportLayer: String?
+
+    public enum CodingKeys: String, CodingKey {
+        case id
+        case timestamp
+        case bundleID
+        case method
+        case scheme
+        case host
+        case port
+        case path
+        case urlString
+        case requestHeaders
+        case requestBody
+        case requestBodyTruncated
+        case statusCode
+        case responseHeaders
+        case responseBody
+        case responseBodyTruncated
+        case durationMs
+        case disposition
+        case errorDescription
+        case matchedRule
+        case matchedRuleIndex
+        case appliedMutations
+        case originalRequestHeaders
+        case originalRequestBody
+        case originalResponseHeaders
+        case originalResponseBody
+        case isReplayed
+        case isWebSocket
+        case isMetadataOnly
+        case transportLayer
+    }
 
     public init(
         id: UUID = UUID(),
@@ -263,7 +299,9 @@ public struct MITMCaptureEntry: Codable, Identifiable, Equatable, Sendable {
         originalResponseHeaders: [String: String]? = nil,
         originalResponseBody: Data? = nil,
         isReplayed: Bool = false,
-        isWebSocket: Bool = false
+        isWebSocket: Bool = false,
+        isMetadataOnly: Bool = false,
+        transportLayer: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -293,6 +331,45 @@ public struct MITMCaptureEntry: Codable, Identifiable, Equatable, Sendable {
         self.originalResponseBody = originalResponseBody
         self.isReplayed = isReplayed
         self.isWebSocket = isWebSocket
+        self.isMetadataOnly = isMetadataOnly
+        self.transportLayer = transportLayer
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        timestamp = try container.decode(Date.self, forKey: .timestamp)
+        bundleID = try container.decode(String.self, forKey: .bundleID)
+        method = try container.decode(String.self, forKey: .method)
+        scheme = try container.decode(String.self, forKey: .scheme)
+        host = try container.decode(String.self, forKey: .host)
+        port = try container.decode(Int.self, forKey: .port)
+        path = try container.decode(String.self, forKey: .path)
+        urlString = try container.decode(String.self, forKey: .urlString)
+        requestHeaders = try container.decodeIfPresent([String: String].self, forKey: .requestHeaders) ?? [:]
+        requestBody = try container.decodeIfPresent(Data.self, forKey: .requestBody)
+        requestBodyTruncated = try container.decodeIfPresent(Bool.self, forKey: .requestBodyTruncated) ?? false
+        statusCode = try container.decodeIfPresent(Int.self, forKey: .statusCode)
+        responseHeaders = try container.decodeIfPresent([String: String].self, forKey: .responseHeaders) ?? [:]
+        responseBody = try container.decodeIfPresent(Data.self, forKey: .responseBody)
+        responseBodyTruncated = try container.decodeIfPresent(Bool.self, forKey: .responseBodyTruncated) ?? false
+        durationMs = try container.decodeIfPresent(Double.self, forKey: .durationMs) ?? 0
+        disposition = try container.decode(TrafficDisposition.self, forKey: .disposition)
+        errorDescription = try container.decodeIfPresent(String.self, forKey: .errorDescription)
+        matchedRule = try container.decodeIfPresent(String.self, forKey: .matchedRule)
+        matchedRuleIndex = try container.decodeIfPresent(Int.self, forKey: .matchedRuleIndex)
+        appliedMutations = try container.decodeIfPresent([MITMMutationRecord].self, forKey: .appliedMutations) ?? []
+        originalRequestHeaders = try container.decodeIfPresent([String: String].self, forKey: .originalRequestHeaders)
+        originalRequestBody = try container.decodeIfPresent(Data.self, forKey: .originalRequestBody)
+        originalResponseHeaders = try container.decodeIfPresent(
+            [String: String].self,
+            forKey: .originalResponseHeaders
+        )
+        originalResponseBody = try container.decodeIfPresent(Data.self, forKey: .originalResponseBody)
+        isReplayed = try container.decodeIfPresent(Bool.self, forKey: .isReplayed) ?? false
+        isWebSocket = try container.decodeIfPresent(Bool.self, forKey: .isWebSocket) ?? false
+        isMetadataOnly = try container.decodeIfPresent(Bool.self, forKey: .isMetadataOnly) ?? false
+        transportLayer = try container.decodeIfPresent(String.self, forKey: .transportLayer)
     }
 
     public func withClippedBodies(
@@ -329,7 +406,9 @@ public struct MITMCaptureEntry: Codable, Identifiable, Equatable, Sendable {
             originalResponseHeaders: originalResponseHeaders,
             originalResponseBody: originalResponseBody,
             isReplayed: isReplayed,
-            isWebSocket: isWebSocket
+            isWebSocket: isWebSocket,
+            isMetadataOnly: isMetadataOnly,
+            transportLayer: transportLayer
         )
     }
 }

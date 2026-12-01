@@ -287,6 +287,209 @@ struct PlayCoverTelemetrySPMTests {
         #expect(agg.runningCount == 1)
     }
 
+    @Test("Tier 1 Seqlock decodes wrapped net_flows ring at offset 2144 in flowSeq order")
+    func testShmNetFlowRingWrapAndDecode() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TelemetryNetFlowTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let shmURL = tmpDir.appendingPathComponent("com.example.netflow.shm")
+        var bytes = [UInt8](repeating: 0, count: PTTelemetryShmReader.shmSize)
+
+        writeLE(&bytes, offset: 0, value: PTTelemetryShmReader.expectedMagic)
+        writeLE(&bytes, offset: 4, value: PTTelemetryShmReader.expectedVersion)
+        writeLE(&bytes, offset: 8, value: Int32(7777))
+        writeLE(&bytes, offset: 12, value: Tier1ShmSnapshot.Flags([.shmActive]).rawValue)
+        writeLE(&bytes, offset: 16, value: UInt64(4))
+        writeLE(&bytes, offset: 24, value: UInt64(20_000_000_000))
+
+        // Wrap around 48-slot ring: head = 1, count = 3 -> slots 46 (oldest), 47, 0 (newest)
+        writeLE(&bytes, offset: 2112, value: UInt32(1))
+        writeLE(&bytes, offset: 2116, value: UInt32(3))
+        writeLE(&bytes, offset: 2120, value: UInt64(100))
+        writeLE(&bytes, offset: 2128, value: UInt64(5))
+
+        func writeFlow(slot: Int, record: TelemetryNetFlowRecord) {
+            let base = 2144 + slot * 248
+            writeLE(&bytes, offset: base, value: record.flowSeq)
+            writeLE(&bytes, offset: base + 8, value: record.timestampMs)
+            writeLE(&bytes, offset: base + 16, value: record.port)
+            bytes[base + 18] = record.proto
+            bytes[base + 19] = record.disposition
+            bytes[base + 20] = record.methodID
+            bytes[base + 21] = record.sourceLayer
+            writeCString(&bytes, offset: base + 24, maxLen: 96, string: record.host)
+            writeCString(&bytes, offset: base + 120, maxLen: 96, string: record.path)
+            writeCString(&bytes, offset: base + 216, maxLen: 32, string: record.matchedRule)
+        }
+
+        writeFlow(
+            slot: 46,
+            record: TelemetryNetFlowRecord(
+                flowSeq: 98,
+                timestampMs: 1_700_000_001_000,
+                port: 443,
+                proto: 2,
+                disposition: 0,
+                methodID: 1,
+                sourceLayer: 1,
+                host: "api.example.test",
+                path: "/v1/ping",
+                matchedRule: ""
+            )
+        )
+        writeFlow(
+            slot: 47,
+            record: TelemetryNetFlowRecord(
+                flowSeq: 99,
+                timestampMs: 1_700_000_002_000,
+                port: 443,
+                proto: 7,
+                disposition: 1,
+                methodID: 8,
+                sourceLayer: 2,
+                host: "ads.example.test",
+                path: "",
+                matchedRule: "||ads.example.test^"
+            )
+        )
+        writeFlow(
+            slot: 0,
+            record: TelemetryNetFlowRecord(
+                flowSeq: 100,
+                timestampMs: 1_700_000_003_000,
+                port: 5222,
+                proto: 5,
+                disposition: 0,
+                methodID: 0,
+                sourceLayer: 3,
+                host: "chat.example.test",
+                path: "",
+                matchedRule: ""
+            )
+        )
+
+        try Data(bytes).write(to: shmURL)
+
+        let snap = try #require(PTTelemetryShmReader.read(
+            atPath: shmURL.path,
+            expectedPID: 7777,
+            continuousNowNs: 20_500_000_000
+        ))
+        #expect(snap.droppedNetFlows == 5)
+        #expect(snap.recentNetFlows.map(\.flowSeq) == [98, 99, 100])
+        #expect(snap.recentNetFlows[0].host == "api.example.test")
+        #expect(snap.recentNetFlows[0].path == "/v1/ping")
+        #expect(snap.recentNetFlows[1].matchedRule == "||ads.example.test^")
+        #expect(snap.recentNetFlows[2].port == 5222)
+        #expect(snap.recentNetFlows[2].sourceLayer == 3)
+    }
+
+    @Test("TelemetryEngineActor ingests SHM net flows into TrafficCaptureStore with cursor dedup and MITM filtering")
+    func testEnginePollOnceIngestsNetFlows() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TelemetryIngestTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let shmURL = tmpDir.appendingPathComponent("com.example.ingest.shm")
+        var bytes = [UInt8](repeating: 0, count: PTTelemetryShmReader.shmSize)
+        writeLE(&bytes, offset: 0, value: PTTelemetryShmReader.expectedMagic)
+        writeLE(&bytes, offset: 4, value: PTTelemetryShmReader.expectedVersion)
+        writeLE(&bytes, offset: 8, value: getpid())
+        writeLE(&bytes, offset: 12, value: Tier1ShmSnapshot.Flags([.shmActive]).rawValue)
+        writeLE(&bytes, offset: 16, value: UInt64(2))
+        writeLE(&bytes, offset: 24, value: UInt64(10_000_000_000))
+        writeLE(&bytes, offset: 2112, value: UInt32(2))
+        writeLE(&bytes, offset: 2116, value: UInt32(2))
+
+        // Slot 0: URLSession HTTPS GET
+        writeLE(&bytes, offset: 2144, value: UInt64(1))
+        writeLE(&bytes, offset: 2144 + 8, value: UInt64(1_700_000_000_000))
+        writeLE(&bytes, offset: 2144 + 16, value: UInt16(443))
+        bytes[2144 + 18] = 2
+        bytes[2144 + 19] = 0
+        bytes[2144 + 20] = 1
+        bytes[2144 + 21] = 1
+        writeCString(&bytes, offset: 2144 + 24, maxLen: 96, string: "direct.example.test")
+        writeCString(&bytes, offset: 2144 + 120, maxLen: 96, string: "/api/status")
+
+        // Slot 1: Socket TCP CONNECT
+        let slot1 = 2144 + 248
+        writeLE(&bytes, offset: slot1, value: UInt64(2))
+        writeLE(&bytes, offset: slot1 + 8, value: UInt64(1_700_000_001_000))
+        writeLE(&bytes, offset: slot1 + 16, value: UInt16(8080))
+        bytes[slot1 + 18] = 5
+        bytes[slot1 + 19] = 0
+        bytes[slot1 + 20] = 0
+        bytes[slot1 + 21] = 3
+        writeCString(&bytes, offset: slot1 + 24, maxLen: 96, string: "raw.example.test")
+        try Data(bytes).write(to: shmURL)
+
+        let telemetryStore = await MainActor.run { TelemetryStore() }
+        let captureStore = TrafficCaptureStore(bundleID: "com.example.ingest")
+        let engine = TelemetryEngineActor(store: telemetryStore)
+        await engine.updateTrackedProcesses([
+            TelemetryEngineActor.TrackedProcess(
+                bundleID: "com.example.ingest",
+                pid: getpid(),
+                shmPathOverride: shmURL.path,
+                captureStore: captureStore,
+                isMITMActive: false
+            )
+        ])
+
+        _ = await engine.pollOnce()
+        #expect(captureStore.entries().count == 2)
+        #expect(captureStore.entries()[0].isMetadataOnly == true)
+        #expect(captureStore.entries()[0].disposition == .direct)
+        #expect(captureStore.entries()[0].transportLayer == "URLSession")
+        #expect(captureStore.entries()[0].urlString == "https://direct.example.test/api/status")
+        #expect(captureStore.entries()[1].transportLayer == "Socket")
+        #expect(captureStore.entries()[1].urlString == "tcp://raw.example.test:8080")
+
+        // Second poll with unchanged flowSeq must not duplicate
+        _ = await engine.pollOnce()
+        #expect(captureStore.entries().count == 2)
+
+        // When MITM is active, direct URLSession flowSeq 3 is skipped while Socket UDP flowSeq 4 is kept
+        await engine.updateTrackedProcesses([
+            TelemetryEngineActor.TrackedProcess(
+                bundleID: "com.example.ingest",
+                pid: getpid(),
+                shmPathOverride: shmURL.path,
+                captureStore: captureStore,
+                isMITMActive: true
+            )
+        ])
+        writeLE(&bytes, offset: 16, value: UInt64(4))
+        writeLE(&bytes, offset: 2112, value: UInt32(4))
+        writeLE(&bytes, offset: 2116, value: UInt32(4))
+        let slot2 = 2144 + 2 * 248
+        writeLE(&bytes, offset: slot2, value: UInt64(3))
+        writeLE(&bytes, offset: slot2 + 16, value: UInt16(443))
+        bytes[slot2 + 18] = 2
+        bytes[slot2 + 19] = 0
+        bytes[slot2 + 20] = 1
+        bytes[slot2 + 21] = 1
+        writeCString(&bytes, offset: slot2 + 24, maxLen: 96, string: "mitm-covered.example.test")
+
+        let slot3 = 2144 + 3 * 248
+        writeLE(&bytes, offset: slot3, value: UInt64(4))
+        writeLE(&bytes, offset: slot3 + 16, value: UInt16(9000))
+        bytes[slot3 + 18] = 6
+        bytes[slot3 + 19] = 0
+        bytes[slot3 + 20] = 8
+        bytes[slot3 + 21] = 3
+        writeCString(&bytes, offset: slot3 + 24, maxLen: 96, string: "game-udp.example.test")
+        try Data(bytes).write(to: shmURL)
+
+        _ = await engine.pollOnce()
+        #expect(captureStore.entries().count == 3)
+        #expect(captureStore.entries().last?.urlString == "udp://game-udp.example.test:9000")
+    }
+
     private func writeLE<T>(_ bytes: inout [UInt8], offset: Int, value: T) {
         var copy = value
         withUnsafeBytes(of: &copy) { raw in

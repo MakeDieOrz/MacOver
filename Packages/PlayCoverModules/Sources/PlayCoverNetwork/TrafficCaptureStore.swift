@@ -171,7 +171,7 @@ public final class TrafficCaptureStore: Sendable {
             _ = mitmCountAtomic.add(1, ordering: .relaxed)
         case .decrypted:
             _ = mitmCountAtomic.add(1, ordering: .relaxed)
-        case .forwarded, .tunnel:
+        case .forwarded, .tunnel, .direct:
             _ = passthroughCountAtomic.add(1, ordering: .relaxed)
         case .error:
             _ = errorCountAtomic.add(1, ordering: .relaxed)

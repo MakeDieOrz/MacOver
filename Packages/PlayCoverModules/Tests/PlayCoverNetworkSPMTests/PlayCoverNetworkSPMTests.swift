@@ -2043,6 +2043,56 @@ struct PlayCoverNetworkSPMTests {
         #expect(stats.rewrittenCount == 1)
         #expect(stats.wsFrameCount >= 2)
     }
+
+    @Test("Direct disposition increments passthrough counters and MITMCaptureEntry decodes legacy JSON")
+    func testDirectFlowDispositionAndBackwardsCompatibleDecoding() throws {
+        let store = TrafficCaptureStore(bundleID: "com.example.direct")
+        let directEntry = MITMCaptureEntry(
+            bundleID: "com.example.direct",
+            method: "GET",
+            scheme: "https",
+            host: "api.example.test",
+            port: 443,
+            path: "/ping",
+            urlString: "https://api.example.test/ping",
+            disposition: .direct,
+            isMetadataOnly: true,
+            transportLayer: "URLSession"
+        )
+        store.append(directEntry)
+        let counters = store.countersSnapshot()
+        #expect(counters.totalRequests == 1)
+        #expect(counters.passthroughCount == 1)
+        #expect(counters.mitmCount == 0)
+
+        let entryID = UUID()
+        let legacyJSON = """
+        {
+          "id": "\(entryID.uuidString)",
+          "timestamp": 0,
+          "bundleID": "com.example.legacy",
+          "method": "GET",
+          "scheme": "https",
+          "host": "legacy.example.test",
+          "port": 443,
+          "path": "/",
+          "urlString": "https://legacy.example.test/",
+          "requestHeaders": {},
+          "requestBodyTruncated": false,
+          "responseHeaders": {},
+          "responseBodyTruncated": false,
+          "durationMs": 12.0,
+          "disposition": "decrypted",
+          "appliedMutations": [],
+          "isReplayed": false,
+          "isWebSocket": false
+        }
+        """
+        let decoded = try JSONDecoder().decode(MITMCaptureEntry.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.id == entryID)
+        #expect(decoded.isMetadataOnly == false)
+        #expect(decoded.transportLayer == nil)
+    }
 }
 
 private final class AtomicCallbackCounter: @unchecked Sendable {
