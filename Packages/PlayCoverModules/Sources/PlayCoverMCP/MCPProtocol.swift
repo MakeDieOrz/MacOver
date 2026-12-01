@@ -333,7 +333,7 @@ public enum MCPStdioFramer {
 public enum MCPProtocol {
     public static let defaultProtocolVersion = "2025-03-26"
     public static let serverName = "macover-mcp"
-    public static let serverVersion = "1.0.12"
+    public static let serverVersion = "1.0.13"
 
     public static func makeInitializeResult(requestedVersion: String?) -> MCPJSONValue {
         let negotiated: String
