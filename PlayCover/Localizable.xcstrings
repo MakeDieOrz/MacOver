@@ -7206,7 +7206,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Lightweight frame pacing, shader compilation, input latency, and shield hit counters with negligible overhead."
+            "value" : "Records frame rate, shader compilation, input latency, and protection intercepts with minimal overhead."
           }
         },
         "ja" : {
@@ -7218,7 +7218,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "低开销记录帧率与帧耗时、着色器编译、输入延迟及模拟防护命中计数。"
+            "value" : "在应用运行时低开销记录帧率、着色器编译、输入延迟和环境防护拦截次数。"
           }
         }
       }
@@ -7229,7 +7229,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enable Runtime Telemetry"
+            "value" : "Enable In-App Runtime Stats"
           }
         },
         "ja" : {
@@ -7241,7 +7241,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启用运行时遥测"
+            "value" : "启用应用内运行数据采集"
           }
         }
       }
@@ -7252,7 +7252,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Publishes zero-FD Seqlock shared memory telemetry (FPS, GPU, Shield probes) for MacOver live monitoring"
+            "value" : "Streams live FPS, GPU, and protection stats to MacOver for Performance and Shield views."
           }
         },
         "ja" : {
@@ -7264,7 +7264,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "通过无 FD 的 Seqlock 共享内存向 MacOver 实时提供 FPS、GPU 与防护探针遥测"
+            "value" : "实时向 MacOver 上报帧率、GPU 和环境检测统计，供性能与防护页面展示。"
           }
         }
       }
@@ -7275,7 +7275,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Runtime Telemetry & Diagnostics"
+            "value" : "Runtime Stats Collection"
           }
         },
         "ja" : {
@@ -7287,7 +7287,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "运行时遥测与诊断"
+            "value" : "运行数据采集"
           }
         }
       }
@@ -7298,7 +7298,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Allow Stealth Telemetry in Strict Mode"
+            "value" : "Collect Runtime Stats in Strict Mode"
           }
         },
         "ja" : {
@@ -7310,7 +7310,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "严格仿真模式下允许隐蔽遥测"
+            "value" : "严格模式下仍采集运行数据"
           }
         }
       }
@@ -7321,7 +7321,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Uses zero-thread mmap shared memory hidden from VM region inspection while strict mode is active"
+            "value" : "Uses hidden shared memory with no background threads or open file handles while Strict Mode is active."
           }
         },
         "ja" : {
@@ -7333,7 +7333,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "开启严格仿真时仍可使用零线程且对 VM 扫描隐身的共享内存遥测"
+            "value" : "开启严格模式时仍通过隐蔽共享内存采集数据，不创建后台线程，也不保留打开的文件句柄。"
           }
         }
       }
@@ -7344,7 +7344,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "By default, strict mode disables telemetry. Enable stealth telemetry above to inspect shield probes with zero open FDs."
+            "value" : "In-app stats are off by default in Strict Mode. Enable the option above to inspect protection hits."
           }
         },
         "ja" : {
@@ -7356,7 +7356,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "严格仿真默认关闭遥测；可按需开启上方隐蔽遥测（零持有 FD、VM 区域隐身）观察探针命中。"
+            "value" : "严格模式默认关闭应用内数据采集；如需观察防护拦截统计，可开启上方开关。"
           }
         }
       }
@@ -19503,6 +19503,29 @@
         }
       }
     },
+    "mitm.monitor.filter.rewritten" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rewritten"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "書換済み"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已重写"
+          }
+        }
+      }
+    },
     "mitm.monitor.filter.tunnel" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -19528,6 +19551,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "穿透"
+          }
+        }
+      }
+    },
+    "mitm.monitor.filter.websocket" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WebSocket"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WebSocket"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WebSocket"
           }
         }
       }
@@ -31563,13 +31609,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Accessibility (Zero-Injection Tier 0)"
+            "value" : "Accessibility Permission"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "辅助功能（零注入第一梯队）"
+            "value" : "辅助功能权限"
           }
         },
         "ja" : {
@@ -31655,13 +31701,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Allows MCP to read Catalyst UI trees and trigger AX actions without injecting dylibs into the app."
+            "value" : "Allows MCP to read app UI elements and perform actions directly without injecting plugins."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启用后，MCP 可免注入直接读取 Catalyst 界面无障碍树并执行语义交互，大幅减少反作弊暴露与 Token 消耗。"
+            "value" : "授权后，MCP 可直接读取应用界面并执行点击、输入等操作，无需向应用注入插件。"
           }
         },
         "ja" : {
@@ -31691,6 +31737,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "アクセシビリティ権限"
+          }
+        }
+      }
+    },
+    "settings.mcp.axResignHint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "If MacOver is already toggled on in Accessibility Settings (common after rebuilding an ad-hoc signed app), toggle it off and on—or remove it with “-” and re-add /Applications/MacOver.app."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "若系统设置中已打开 MacOver 开关但仍显示未授权（本地重新编译签名后常见），请在“辅助功能”中先关闭再重新打开，或选中 MacOver 点击“-”移除后重新添加 /Applications/MacOver.app。"
           }
         }
       }
@@ -32326,6 +32389,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已停用"
+          }
+        }
+      }
+    },
+    "settings.network.badge.mitm" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MITM"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MITM"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "解密"
+          }
+        }
+      }
+    },
+    "settings.network.badge.noMitm" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NO-MITM"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "直結"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "直连"
           }
         }
       }
@@ -40609,7 +40718,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Reversibly patches inline ARM64 svc #0x80 instructions in app binaries on launch and restores original bytes in memory queries. Requires restarting the app."
+            "value" : "Intercepts direct inline system calls used by stricter environment checks. Restart the app to apply."
           }
         },
         "ja" : {
@@ -40621,7 +40730,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在启动时可逆地将应用二进制中的内联 ARM64 svc #0x80 替换为内部拦截陷阱，并在内存读取检测时还原原始指令。更改需重启应用后生效。"
+            "value" : "拦截应用绕过系统库直接发起的底层系统调用，以兼容更严格的环境检测。更改需重启应用后生效。"
           }
         },
         "zh-Hant" : {
@@ -44639,7 +44748,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Option B proportional fit active: %d×%d pt UIKit viewport scales to %d×%d pt (%d%%) inside %d×%d pt usable area."
+            "value" : "Proportional fit active: %d×%d pt app viewport scales to %d×%d pt (%d%%) inside %d×%d pt usable display area."
           }
         },
         "ja" : {
@@ -44651,7 +44760,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已启用 Option B 等比缩放：%d×%d pt UIKit 视口将缩放为 %d×%d pt（%d%%），以适配 %d×%d pt 可用屏幕。"
+            "value" : "已启用等比缩放：%d×%d pt 应用画面将缩放为 %d×%d pt（%d%%），以适配 %d×%d pt 可用屏幕。"
           }
         },
         "zh-Hant" : {
@@ -45057,7 +45166,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "等比适配屏幕（Option B）"
+            "value" : "等比缩放适配屏幕"
           }
         },
         "zh-Hant" : {
@@ -45351,13 +45460,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Command Center, live telemetry and the extensible app workbench."
+            "value" : "Redesigned overview, live performance monitor, and modular app details."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "指挥中心、实时遥测与可扩展的应用工作台。"
+            "value" : "全新总览、实时性能监控与模块化应用详情页。"
           }
         },
         "ja" : {
@@ -45668,6 +45777,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "遥测图表"
+          }
+        }
+      }
+    },
+    "v11.command.clearCaptures" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear All MITM Captures"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "すべてのMITMキャプチャを消去"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清空全部抓包记录"
+          }
+        }
+      }
+    },
+    "v11.command.clearMCPAudit" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear MCP Audit Log"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MCP監査ログを消去"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清空 MCP 调用审计记录"
           }
         }
       }
@@ -46115,7 +46270,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Telemetry"
+            "value" : "Runtime Stats"
           }
         },
         "ja" : {
@@ -46127,7 +46282,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "遥测"
+            "value" : "运行数据采集"
           }
         }
       }
@@ -46138,7 +46293,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Runtime telemetry collected inside the app"
+            "value" : "Low-overhead in-app FPS, GPU, and protection stats"
           }
         },
         "ja" : {
@@ -46150,7 +46305,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在应用内采集的运行时遥测"
+            "value" : "在应用内低开销采集帧率、GPU 与防护统计"
           }
         }
       }
@@ -47150,7 +47305,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open App Stage"
+            "value" : "Open App Details"
           }
         },
         "ja" : {
@@ -47162,7 +47317,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "打开应用舞台"
+            "value" : "打开应用详情"
           }
         }
       }
@@ -47495,7 +47650,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Emulation Shield"
+            "value" : "Environment Shield"
           }
         },
         "ja" : {
@@ -47507,7 +47662,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仿真防护"
+            "value" : "环境防护"
           }
         }
       }
@@ -47541,7 +47696,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Runtime Telemetry"
+            "value" : "Runtime Stats"
           }
         },
         "ja" : {
@@ -47553,7 +47708,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "运行遥测"
+            "value" : "运行数据"
           }
         }
       }
@@ -47955,7 +48110,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Read-only ring buffer of the latest 32 MCP requests (metadata only)"
+            "value" : "Recent MCP tool calls (tool name and duration only, no payload data)"
           }
         },
         "ja" : {
@@ -47967,7 +48122,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "最近 32 次 MCP 请求的只读环形记录（仅元数据）"
+            "value" : "最近 MCP 工具调用记录（仅记录工具名与耗时，不含敏感内容）"
           }
         }
       }
@@ -48162,7 +48317,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Frame Pacing"
+            "value" : "Frame Rate"
           }
         },
         "ja" : {
@@ -48174,7 +48329,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "帧率节拍"
+            "value" : "实时帧率"
           }
         }
       }
@@ -48599,13 +48754,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keymap Studio"
+            "value" : "Keymap Editor"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "键位工作室"
+            "value" : "键位编辑器"
           }
         },
         "ja" : {
@@ -48622,13 +48777,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Let AI agents drive and inspect apps"
+            "value" : "Allow external AI clients (such as Claude or Cursor) to inspect and control apps"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "让 AI 智能体操控与检查应用"
+            "value" : "允许外部 AI 工具（如 Claude、Cursor）连接并操作应用"
           }
         },
         "ja" : {
@@ -48668,7 +48823,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Cross-app FPS, host GPU, memory, network and shield telemetry"
+            "value" : "Live FPS, CPU, memory, network, and protection stats across running apps"
           }
         },
         "ja" : {
@@ -48680,7 +48835,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "全局应用帧率、宿主 GPU、内存、网络与防护遥测"
+            "value" : "查看运行中应用的帧率、CPU、内存、网络与防护状态"
           }
         }
       }
@@ -48691,7 +48846,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Telemetry Monitor"
+            "value" : "Performance Monitor"
           }
         },
         "ja" : {
@@ -48703,7 +48858,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "实时遥测监控"
+            "value" : "性能监控"
           }
         }
       }
@@ -48737,13 +48892,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Network Workbench"
+            "value" : "Network & Proxy"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "网络工作台"
+            "value" : "网络与抓包"
           }
         },
         "ja" : {
@@ -48944,7 +49099,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Select any running app to open its full Performance stage"
+            "value" : "Select a running app to view detailed performance metrics"
           }
         },
         "ja" : {
@@ -48956,7 +49111,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "点击任意运行中的应用打开其性能舞台"
+            "value" : "点击运行中的应用查看详细性能数据"
           }
         }
       }
@@ -49059,13 +49214,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Network Posture"
+            "value" : "App Network Status"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "网络状态矩阵"
+            "value" : "各应用网络状态"
           }
         },
         "ja" : {
@@ -49164,6 +49319,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "プロキシ経由"
+          }
+        }
+      }
+    },
+    "v11.network.metric.rewritten" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rewritten"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "書換数"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已改写"
           }
         }
       }
@@ -49306,6 +49484,29 @@
         }
       }
     },
+    "v11.network.pane.rewrites" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rewrites"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "リライト"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重写与 Mock"
+          }
+        }
+      }
+    },
     "v11.network.pane.rules" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -49348,6 +49549,742 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "实时流量"
+          }
+        }
+      }
+    },
+    "v11.network.replay.send" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Send Replay"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "リプレイ送信"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "发送重放"
+          }
+        }
+      }
+    },
+    "v11.network.replay.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edit & Replay Request"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "リクエスト編集・リプレイ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "编辑并重放请求"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.action" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Action"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アクション"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "动作类型"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.add" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add Rewrite"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ルール追加"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新建重写规则"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.addPatchOp" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add Patch Op"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "パッチ操作を追加"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "添加字段修改"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.clearConfirm" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear all rewrite rules?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "すべてのリライトルールを削除しますか？"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "确认清空所有重写规则？"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.delayMs" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delay (ms)"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "遅延 (ms)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "延迟 (毫秒)"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.dropConnection" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drop Connection Immediately"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "接続を即時切断"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "直接断开连接"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.duplicate" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Duplicate Rule"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ルールを複製"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "复制规则"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.edit" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edit Rewrite Rule"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "リライトルールを編集"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "编辑重写规则"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.empty" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No structured rewrite, mock, redirect, or fault rules configured yet."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "リライト・モック・リダイレクト・障害注入ルールはまだありません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂无结构化重写、Mock、重定向或故障注入规则。"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.enabled" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enabled"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有効"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.find" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Find"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "検索文字列"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "查找内容"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.kind.delay" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delay Injection"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "遅延注入"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "网络延迟注入"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.kind.fault" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fault Injection"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "障害注入"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "故障与断连注入"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.kind.jsonPatchBody" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSON Path Patch"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSONパスパッチ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSON 路径补丁"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.kind.mapRemote" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Map Remote"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "リモートマップ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "远程映射 (Map Remote)"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.kind.mockResponse" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Custom Mock Response"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "カスタムモック応答"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自定义 Mock 响应"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.kind.modifyHeaders" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modify Headers"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ヘッダー変更"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "修改请求/响应头"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.kind.redirect" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "HTTP Redirect"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "HTTPリダイレクト"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "HTTP 重定向"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.kind.replaceBody" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Body Find & Replace"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ボディ置換"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Body 文本/正则替换"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.name" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rule Name"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ルール名"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "规则名称"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.pathPrefix" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Target Path Prefix"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "転送先パス接頭辞"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目标路径前缀"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.phase" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Phase"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "フェーズ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "生效阶段"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.removeHeaders" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove Headers (comma-separated)"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "削除ヘッダー (カンマ区切り)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除 Header (逗号分隔)"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.replaceWith" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Replace With"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "置換後文字列"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "替换为"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.setHeaders" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Set Headers (Name: Value per line)"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "設定ヘッダー (1行につき Name: Value)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设置 Header (每行 Name: Value)"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.subtitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modify requests, responses, or mock API replies; changes apply immediately to the built-in proxy."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内蔵MITMとリアルタイム同期する非ブロッキング書換パイプライン。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "修改请求、响应或模拟接口返回，保存后立即对内置代理生效。"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.targetURL" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Target URL"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "転送先 URL"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目标 URL"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rewrite & Fault Studio"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "リライト・モックスタジオ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重写与故障注入"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.urlPattern" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "URL Pattern (Unified Rule Syntax or substring)"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "URLパターン（統一ルール構文または部分一致）"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "URL 匹配模式（支持统一规则语法或子串）"
+          }
+        }
+      }
+    },
+    "v11.network.rules.dryRun" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dry-Run Rule Tester"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ルール判定テスト (Dry-Run)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "规则模拟测试 (Dry-Run)"
           }
         }
       }
@@ -49496,13 +50433,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Extensions that plug into the 1.1 workspace"
+            "value" : "Built-in tools and workspace extensions"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "接入 1.1 工作区的扩展模块"
+            "value" : "内置工具与扩展功能"
           }
         },
         "ja" : {
@@ -49542,13 +50479,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Live sessions launched from MacOver"
+            "value" : "Apps currently launched via MacOver"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "从 MacOver 启动的实时会话"
+            "value" : "当前通过 MacOver 启动的应用"
           }
         },
         "ja" : {
@@ -49588,13 +50525,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Telemetry"
+            "value" : "Live Summary"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "遥测"
+            "value" : "运行概览"
           }
         },
         "ja" : {
@@ -49611,13 +50548,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Command Center"
+            "value" : "Overview"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "指挥中心"
+            "value" : "总览"
           }
         },
         "ja" : {
@@ -49956,7 +50893,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Drawable Surface"
+            "value" : "Render Resolution"
           }
         },
         "ja" : {
@@ -49968,7 +50905,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "绘制表面"
+            "value" : "渲染分辨率"
           }
         }
       }
@@ -50071,7 +51008,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Frame Pacing"
+            "value" : "Frame Rate & Timing"
           }
         },
         "ja" : {
@@ -50083,7 +51020,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "帧率节奏"
+            "value" : "帧率与帧时间"
           }
         }
       }
@@ -50186,7 +51123,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Launch the app to stream frame pacing, GPU, memory and input telemetry."
+            "value" : "Launch the app to view live frame rate, GPU, memory, and input latency."
           }
         },
         "ja" : {
@@ -50198,7 +51135,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启动应用即可实时查看帧率节奏、GPU、内存与输入遥测。"
+            "value" : "启动应用后即可查看实时帧率、GPU、内存与输入延迟。"
           }
         }
       }
@@ -50439,7 +51376,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "PlayTools live shared-memory telemetry is unavailable for this process."
+            "value" : "In-app stats are unavailable for this process (ensure Runtime Telemetry is enabled and restart the app after updating MacOver)."
           }
         },
         "ja" : {
@@ -50451,7 +51388,24 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "当前进程未连接到 PlayTools 实时共享内存遥测。"
+            "value" : "当前应用未上报进程内数据（请确认已开启“运行数据采集”，并在更新 MacOver 后重启该应用）。"
+          }
+        }
+      }
+    },
+    "v11.perf.nonMetalNote" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This app does not present directly via Metal, so FPS shows “—”. CPU, memory, and protection stats continue updating."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前应用未使用 Metal 直接渲染画面，帧率显示为“—”属正常现象，CPU、内存与防护数据仍会正常采集。"
           }
         }
       }
@@ -50497,7 +51451,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "渲染器"
+            "value" : "GPU 渲染负载"
           }
         }
       }
@@ -50658,7 +51612,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "分块器"
+            "value" : "GPU 几何负载"
           }
         }
       }
@@ -51612,13 +52566,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Show planned modules in Command Center"
+            "value" : "Show planned modules in Overview"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在指挥中心显示规划中的模块"
+            "value" : "在总览页显示规划中的功能"
           }
         },
         "ja" : {
@@ -51957,7 +52911,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "In-Process Event Ring"
+            "value" : "Recent Events"
           }
         },
         "ja" : {
@@ -51969,7 +52923,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "进程内事件环"
+            "value" : "最近拦截事件"
           }
         }
       }
@@ -51980,7 +52934,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Elevated security and integrity probes detected; emulation shield is actively responding."
+            "value" : "Frequent environment and integrity checks detected; protection is actively handling them."
           }
         },
         "ja" : {
@@ -51992,7 +52946,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "检测到高频安全与完整性探测，仿真防护正在主动响应。"
+            "value" : "检测到高频环境与完整性检查，防护层正在自动处理。"
           }
         }
       }
@@ -52026,7 +52980,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Routine framework and SDK environment probes are being answered cleanly."
+            "value" : "Routine framework and SDK environment checks are being handled normally."
           }
         },
         "ja" : {
@@ -52038,7 +52992,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "常规框架与 SDK 环境探针均已正常响应。"
+            "value" : "常规框架与 SDK 的环境检查均已正常处理。"
           }
         }
       }
@@ -52049,7 +53003,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Launch the app to inspect emulation shield probes, SVC traps and sysctl lookups."
+            "value" : "Launch the app to view environment check counts, syscall interceptions, and sysctl lookups."
           }
         },
         "ja" : {
@@ -52061,7 +53015,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启动应用即可查看仿真防护探针、SVC 拦截与 sysctl 查询统计。"
+            "value" : "启动应用后可查看各类环境检测、系统调用拦截与 sysctl 查询统计。"
           }
         }
       }
@@ -52164,7 +53118,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "11-Domain Shield Matrix"
+            "value" : "Protection Categories"
           }
         },
         "ja" : {
@@ -52176,7 +53130,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "11 域仿真防护矩阵"
+            "value" : "环境防护分类"
           }
         }
       }
@@ -52187,7 +53141,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Select any domain to inspect its individual probes"
+            "value" : "Select a category to view individual check counts"
           }
         },
         "ja" : {
@@ -52199,7 +53153,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "点击任意域展开查看其具体探针计数"
+            "value" : "点击分类可展开查看各项检测的拦截次数"
           }
         }
       }
@@ -52279,7 +53233,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%.1f/s security probes"
+            "value" : "%.1f/s security checks"
           }
         },
         "ja" : {
@@ -52291,7 +53245,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%.1f/秒 安全探针"
+            "value" : "%.1f 次/秒 安全检测"
           }
         }
       }
@@ -52429,7 +53383,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "总命中拦截"
+            "value" : "累计拦截"
           }
         }
       }
@@ -52440,13 +53394,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Command Center"
+            "value" : "Overview"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "指挥中心"
+            "value" : "总览"
           }
         },
         "ja" : {
@@ -52808,7 +53762,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "5-Bucket Disk Breakdown"
+            "value" : "Disk Usage Breakdown"
           }
         },
         "ja" : {
@@ -52820,7 +53774,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "5 桶磁盘占用分解"
+            "value" : "磁盘空间分布"
           }
         }
       }
@@ -53475,7 +54429,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Launch app to view live FPS, CPU, memory, and shield probes."
+            "value" : "Launch the app to view live FPS, CPU, memory, and protection stats."
           }
         },
         "ja" : {
@@ -53487,7 +54441,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启动应用后查看实时帧率、CPU、内存与防护探针数据。"
+            "value" : "启动应用后可查看实时帧率、CPU、内存与环境防护数据。"
           }
         }
       }
@@ -53613,7 +54567,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Footprint"
+            "value" : "Memory"
           }
         },
         "ja" : {
@@ -53625,7 +54579,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "内存足迹"
+            "value" : "内存占用"
           }
         }
       }
@@ -53676,6 +54630,29 @@
         }
       }
     },
+    "v11.traffic.appliedMutations" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Applied Mutations"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "適用された変更"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已生效修改"
+          }
+        }
+      }
+    },
     "v11.traffic.blockHost" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -53695,6 +54672,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "拦截该主机"
+          }
+        }
+      }
+    },
+    "v11.traffic.copyCurl" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy as cURL"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "cURL としてコピー"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "复制为 cURL"
           }
         }
       }
@@ -53745,6 +54745,29 @@
         }
       }
     },
+    "v11.traffic.editReplay" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edit & Replay…"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "編集してリプレイ…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "编辑并重放…"
+          }
+        }
+      }
+    },
     "v11.traffic.host" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -53764,6 +54787,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "主机"
+          }
+        }
+      }
+    },
+    "v11.traffic.imagePreview" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Image Preview"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "画像プレビュー"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "图片预览"
           }
         }
       }
@@ -53814,6 +54860,121 @@
         }
       }
     },
+    "v11.traffic.mitmHost" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MITM Decrypt Host"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MITM 復号対象に追加"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加入 MITM 解密名单"
+          }
+        }
+      }
+    },
+    "v11.traffic.mockFromResponse" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mock from Response"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "応答からモックルールを作成"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从响应创建 Mock 规则"
+          }
+        }
+      }
+    },
+    "v11.traffic.noMitmHost" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bypass MITM (NO-MITM)"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MITM バイパス (NO-MITM)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "绕过 MITM（直连透传）"
+          }
+        }
+      }
+    },
+    "v11.traffic.originalRequestHeaders" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Original Request Headers"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "元のリクエストヘッダー"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原始请求头"
+          }
+        }
+      }
+    },
+    "v11.traffic.originalResponseHeaders" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Original Response Headers"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "元のレスポンスヘッダー"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原始响应头"
+          }
+        }
+      }
+    },
     "v11.traffic.path" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -53833,6 +54994,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "路径"
+          }
+        }
+      }
+    },
+    "v11.traffic.replay" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Replay"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "リプレイ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重放请求"
           }
         }
       }
@@ -53883,6 +55067,75 @@
         }
       }
     },
+    "v11.traffic.tab.diff" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diff"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "差分"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "改写对比"
+          }
+        }
+      }
+    },
+    "v11.traffic.tab.query" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Query"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "クエリ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Query 参数"
+          }
+        }
+      }
+    },
+    "v11.traffic.tab.ws" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WS"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WS フレーム"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WS 帧"
+          }
+        }
+      }
+    },
     "v11.traffic.time" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -53902,6 +55155,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "时间"
+          }
+        }
+      }
+    },
+    "v11.traffic.ws.empty" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No WebSocket frames captured yet for this connection."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この接続の WebSocket フレームはまだありません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "该连接暂未捕获到 WebSocket 数据帧。"
           }
         }
       }

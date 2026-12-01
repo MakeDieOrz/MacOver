@@ -11,6 +11,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct V11RuleStudio: View {
+    @Environment(MITMProxyCoordinator.self) private var mitm
     @Environment(\.locale) private var locale
 
     @Bindable var settings: AppSettings
@@ -20,7 +21,11 @@ struct V11RuleStudio: View {
     @State private var editingIndex: Int?
     @State private var editingText = ""
     @State private var showClearConfirm = false
+    @State private var showDryRun = false
+    @State private var dryRunMethod = "GET"
+    @State private var dryRunURL = "https://api.example.com/v1/config"
 
+    private var bundleID: String { settings.info.bundleIdentifier }
     private var rules: [String] { settings.settings.blockedURLPatterns }
 
     var body: some View {
@@ -39,19 +44,25 @@ struct V11RuleStudio: View {
             )
             MCRowDivider()
             MCSettingRow("config.pane.network") {
-                Text(verbatim: MCLocalizer.format(
-                    "settings.network.stats",
-                    locale: locale,
-                    stats.block,
-                    stats.allow,
-                    stats.disabled
-                ))
+                HStack(spacing: MCSpacing.xSmall) {
+                    Text(verbatim: MCLocalizer.format(
+                        "settings.network.stats",
+                        locale: locale,
+                        stats.block,
+                        stats.allow,
+                        stats.disabled
+                    ))
                     .font(MCTypography.captionMono)
                     .foregroundStyle(.secondary)
+                    if stats.mitm + stats.noMitm > 0 {
+                        MCStatusPill(verbatim: "MITM \(stats.mitm)/\(stats.noMitm)", tone: .info, compact: true)
+                    }
+                }
             }
             MCRowDivider()
             addBar
             searchBar
+            dryRunSection
             ForEach(V11RuleListController.filtered(rules, query: query), id: \.offset) { item in
                 MCRowDivider()
                 ruleRow(index: item.offset, rule: item.element)
@@ -61,7 +72,7 @@ struct V11RuleStudio: View {
             Button("button.Cancel", role: .cancel) {}
             Button("settings.network.clear", role: .destructive) {
                 editingIndex = nil
-                settings.update { $0.blockedURLPatterns.removeAll() }
+                updateRules { $0.blockedURLPatterns.removeAll() }
             }
         }
     }
@@ -81,6 +92,15 @@ struct V11RuleStudio: View {
                     .disabled(!canAdd)
                 Button("settings.network.addAllow") { add(forceAllow: true) }
                     .disabled(!canAdd)
+                Menu {
+                    Button("settings.network.badge.mitm") { addWithDirective(.mitm) }
+                    Button("settings.network.badge.noMitm") { addWithDirective(.noMitm) }
+                } label: {
+                    Text(verbatim: "MITM ▾")
+                }
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(!canAdd)
             }
             .controlSize(.small)
             if invalid {
@@ -88,6 +108,70 @@ struct V11RuleStudio: View {
             }
         }
         .padding(.vertical, MCSpacing.small)
+    }
+
+    private var dryRunSection: some View {
+        DisclosureGroup(isExpanded: $showDryRun) {
+            VStack(alignment: .leading, spacing: MCSpacing.small) {
+                HStack(spacing: MCSpacing.xSmall) {
+                    Picker("", selection: $dryRunMethod) {
+                        ForEach(["GET", "POST", "PUT", "DELETE"], id: \.self) { m in
+                            Text(verbatim: m).tag(m)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 78)
+                    TextField("", text: $dryRunURL, prompt: Text(verbatim: "https://api.example.com/v1/test"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .font(MCTypography.captionMono)
+                }
+                .controlSize(.small)
+
+                let trimmedURL = dryRunURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedURL.isEmpty {
+                    let result = mitm.dryRunRules(
+                        method: dryRunMethod,
+                        urlString: trimmedURL,
+                        settings: settings.settings
+                    )
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: MCSpacing.xSmall) {
+                            MCStatusPill(
+                                verbatim: result.mitmDecrypt ? "MITM" : "BYPASS",
+                                tone: result.mitmDecrypt ? .info : .neutral,
+                                compact: true
+                            )
+                            MCStatusPill(
+                                verbatim: result.action ?? result.decision.uppercased(),
+                                tone: result.decision == "block"
+                                    ? .critical
+                                    : (result.decision == "allow" ? .positive : .neutral),
+                                compact: true
+                            )
+                            if let matched = result.matchedRule ?? result.mitmMatchedRule {
+                                Text(verbatim: matched)
+                                    .font(MCTypography.captionMono)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                        if !result.matchedRewriteRuleNames.isEmpty {
+                            Text(verbatim: "Rewrites: \(result.matchedRewriteRuleNames.joined(separator: ", "))")
+                                .font(MCTypography.captionMono)
+                                .foregroundStyle(MCTone.info.color)
+                        }
+                    }
+                }
+            }
+            .padding(.top, MCSpacing.xSmall)
+        } label: {
+            Label("v11.network.rules.dryRun", systemImage: "play.circle")
+                .font(MCTypography.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.bottom, MCSpacing.small)
     }
 
     private var searchBar: some View {
@@ -150,7 +234,7 @@ struct V11RuleStudio: View {
                 Toggle("", isOn: Binding(
                     get: { meta.isEnabled },
                     set: { enabled in
-                        settings.update { data in
+                        updateRules { data in
                             data.blockedURLPatterns = V11RuleListController.settingEnabled(
                                 enabled,
                                 at: index,
@@ -164,7 +248,7 @@ struct V11RuleStudio: View {
                 .accessibilityLabel(Text(verbatim: meta.body))
                 MCStatusPill(
                     V11RuleListController.badgeKey(for: meta),
-                    tone: !meta.isEnabled ? .neutral : (meta.isAllow ? .positive : .critical),
+                    tone: V11RuleListController.badgeTone(for: meta),
                     compact: true
                 )
                 Text(LocalizedStringKey(meta.kindKey))
@@ -184,7 +268,7 @@ struct V11RuleStudio: View {
                     .accessibilityLabel(Text(verbatim: meta.body))
                 Button(role: .destructive) {
                     if editingIndex == index { editingIndex = nil }
-                    settings.update { data in
+                    updateRules { data in
                         if data.blockedURLPatterns.indices.contains(index) { data.blockedURLPatterns.remove(at: index) }
                     }
                 } label: {
@@ -204,7 +288,7 @@ struct V11RuleStudio: View {
     }
 
     private func add(forceAllow: Bool) {
-        settings.update { data in
+        updateRules { data in
             data.blockedURLPatterns = V11RuleListController.adding(
                 newRule,
                 forceAllow: forceAllow,
@@ -214,14 +298,25 @@ struct V11RuleStudio: View {
         newRule = ""
     }
 
+    private func addWithDirective(_ directive: NetworkRuleParser.Directive) {
+        updateRules { data in
+            data.blockedURLPatterns = V11RuleListController.addingWithDirective(
+                newRule,
+                directive: directive,
+                to: data.blockedURLPatterns
+            )
+        }
+        newRule = ""
+    }
+
     private func addRaw(_ text: String) {
-        settings.update { data in
+        updateRules { data in
             data.blockedURLPatterns = V11RuleListController.adding(text, to: data.blockedURLPatterns)
         }
     }
 
     private func move(_ index: Int, by offset: Int) {
-        settings.update { data in
+        updateRules { data in
             data.blockedURLPatterns = V11RuleListController.moving(from: index, by: offset, in: data.blockedURLPatterns)
         }
     }
@@ -233,9 +328,18 @@ struct V11RuleStudio: View {
 
     private func commitEdit(_ index: Int) {
         guard let updated = V11RuleListController.replacing(at: index, with: editingText, in: rules) else { return }
-        settings.update { $0.blockedURLPatterns = updated }
+        updateRules { $0.blockedURLPatterns = updated }
         editingIndex = nil
         editingText = ""
+    }
+
+    private func updateRules(_ mutate: (inout AppSettingsData) -> Void) {
+        settings.update(mutate)
+        _ = settings.flush()
+        let snapshot = settings.settings
+        Task { @MainActor in
+            await mitm.updateLiveConfiguration(for: bundleID, settings: snapshot)
+        }
     }
 
     private func importFile() {
@@ -296,6 +400,7 @@ struct V11StageNetworkTab: View {
                     V11ProxySettingsCard(app: context.app, settings: context.settings)
                     V11CertificateShelf(app: context.app, settings: context.settings)
                     V11RuleStudio(settings: context.settings)
+                    V11RewriteStudio(app: context.app, settings: context.settings)
                 }
                 .disabled(!context.hasPlayTools.wrappedValue)
             }

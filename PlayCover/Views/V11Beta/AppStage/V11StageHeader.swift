@@ -66,10 +66,19 @@ struct V11StageHeader: View {
     private var liveMetrics: some View {
         if let snapshot = dependencies.telemetryStore.snapshot(for: app.info.bundleIdentifier), snapshot.pid != nil {
             HStack(spacing: MCSpacing.large) {
-                metric("v11.telemetry.fps", value: snapshot.tier1.map { String(format: "%.0f", $0.presentedFps) })
+                metric(
+                    "v11.telemetry.fps",
+                    value: snapshot.tier1.flatMap {
+                        $0.presentedFps > 0 ? String(format: "%.0f", $0.presentedFps) : nil
+                    }
+                )
                 metric(
                     "v11.telemetry.frameP95",
-                    value: snapshot.tier1.map { MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.frameTimeP95Us) }
+                    value: snapshot.tier1.flatMap {
+                        $0.frameTimeP95Us > 0
+                            ? MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.frameTimeP95Us)
+                            : nil
+                    }
                 )
                 metric("v11.telemetry.cpu", value: snapshot.tier0.map { String(format: "%.0f%%", $0.cpuPercent) })
                 metric(
@@ -142,20 +151,7 @@ private struct V11StageTabButton: View {
 
     var body: some View {
         let button = Button(action: action) {
-            HStack(spacing: MCSpacing.xSmall) {
-                Image(systemName: tab.systemImage)
-                if !isCompact {
-                    Text(LocalizedStringKey(tab.titleKey))
-                }
-            }
-            .font(.callout.weight(isSelected ? .semibold : .regular))
-            .lineLimit(1)
-            .fixedSize()
-            .padding(.horizontal, isCompact ? MCSpacing.small : MCSpacing.medium)
-            .padding(.vertical, MCSpacing.xSmall)
-            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
-            .background(Capsule().fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear))
-            .contentShape(Capsule())
+            tabLabel
         }
         .buttonStyle(.plain)
         .accessibilityLabel(Text(LocalizedStringKey(tab.titleKey)))
@@ -167,6 +163,36 @@ private struct V11StageTabButton: View {
                 .help(Text("\(Text(LocalizedStringKey(tab.titleKey)))  ⌘\(shortcutIndex)"))
         } else {
             button.help(Text(LocalizedStringKey(tab.titleKey)))
+        }
+    }
+
+    @ViewBuilder
+    private var tabLabel: some View {
+        let content = HStack(spacing: MCSpacing.xSmall) {
+            Image(systemName: tab.systemImage)
+                .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+            if !isCompact {
+                Text(LocalizedStringKey(tab.titleKey))
+                    .foregroundStyle(.primary)
+            }
+        }
+        .font(.callout.weight(isSelected ? .semibold : .regular))
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, isCompact ? MCSpacing.small : MCSpacing.medium)
+        .padding(.vertical, MCSpacing.xSmall)
+
+        if isSelected {
+            content
+                .mcInteractiveGlass(
+                    in: Capsule(),
+                    tint: Color.accentColor.opacity(0.16),
+                    fallbackFill: Color.accentColor.opacity(0.20)
+                )
+                .contentShape(Capsule())
+        } else {
+            content
+                .contentShape(Capsule())
         }
     }
 }

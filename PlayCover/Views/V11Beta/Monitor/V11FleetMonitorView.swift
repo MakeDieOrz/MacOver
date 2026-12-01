@@ -194,7 +194,9 @@ private struct V11SessionMultiple: View {
             HStack(spacing: MCSpacing.medium) {
                 V11MetricCell(
                     titleKey: "v11.telemetry.fps",
-                    value: snapshot?.tier1.map { String(format: "%.0f", $0.presentedFps) }
+                    value: snapshot?.tier1.flatMap {
+                        $0.presentedFps > 0 ? String(format: "%.0f", $0.presentedFps) : nil
+                    }
                 )
                 V11MetricCell(
                     titleKey: "v11.telemetry.cpu",

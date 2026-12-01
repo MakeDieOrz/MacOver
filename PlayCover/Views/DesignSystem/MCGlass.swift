@@ -36,6 +36,9 @@ struct MCGlassModifier<GlassShape: InsettableShape>: ViewModifier {
                             shape.fill(Color(nsColor: .windowBackgroundColor).opacity(backing))
                         }
                         Color.clear.glassEffect(glass, in: shape)
+                        if let tint {
+                            shape.fill(tint)
+                        }
                     }
                 }
                 .overlay {
@@ -47,11 +50,61 @@ struct MCGlassModifier<GlassShape: InsettableShape>: ViewModifier {
     }
 
     private var glass: Glass {
-        var glass = Glass.regular
-        if let tint {
-            glass = glass.tint(tint)
+        MCGlassStyle.resolvedGlass(interactive: interactive)
+    }
+}
+
+/// Applies Liquid Glass behind interactive controls such as buttons, chips, and pills,
+/// while preserving crisp contrast and falling back to an opaque fill when needed.
+struct MCInteractiveGlassModifier<GlassShape: InsettableShape>: ViewModifier {
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.mcForceHighContrast) private var forceHighContrast
+
+    let shape: GlassShape
+    var tint: Color?
+    var fallbackFill: Color?
+
+    private var usesSolidFallback: Bool {
+        reduceTransparency || contrast == .increased || forceHighContrast
+    }
+
+    func body(content: Content) -> some View {
+        if usesSolidFallback {
+            content
+                .background(shape.fill(fallbackFill ?? tint ?? Color.primary.opacity(0.12)))
+                .overlay(shape.strokeBorder(Color.primary.opacity(0.45), lineWidth: 1))
+        } else {
+            content
+                .background {
+                    ZStack {
+                        Color.clear.glassEffect(MCGlassStyle.resolvedGlass(interactive: true), in: shape)
+                        if let tint {
+                            shape.fill(tint)
+                        }
+                    }
+                }
+                .overlay {
+                    if tint != nil {
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.36), Color.white.opacity(0.10)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.75
+                        )
+                    } else {
+                        shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                    }
+                }
         }
-        return interactive ? glass.interactive() : glass
+    }
+}
+
+private enum MCGlassStyle {
+    static func resolvedGlass(interactive: Bool) -> Glass {
+        interactive ? Glass.regular.interactive() : Glass.regular
     }
 }
 
@@ -63,6 +116,14 @@ extension View {
         backing: Double = 0
     ) -> some View {
         modifier(MCGlassModifier(shape: shape, tint: tint, interactive: interactive, backing: backing))
+    }
+
+    func mcInteractiveGlass<GlassShape: InsettableShape>(
+        in shape: GlassShape,
+        tint: Color? = nil,
+        fallbackFill: Color? = nil
+    ) -> some View {
+        modifier(MCInteractiveGlassModifier(shape: shape, tint: tint, fallbackFill: fallbackFill))
     }
 }
 

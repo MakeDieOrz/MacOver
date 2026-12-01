@@ -134,10 +134,10 @@ struct V11RunningAppChip: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(tint)
                 .frame(width: 24, height: 24)
+                .mcInteractiveGlass(in: Circle(), fallbackFill: Color.primary.opacity(0.10))
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: .circle)
         .help(LocalizedStringKey(help))
         .accessibilityLabel(Text(LocalizedStringKey(help)))
     }

@@ -10,8 +10,13 @@ import SwiftUI
 struct V11DropTargetOverlay: View {
     var body: some View {
         ZStack {
-            Color.accentColor.opacity(0.06)
-                .ignoresSafeArea()
+            RadialGradient(
+                colors: [Color.accentColor.opacity(0.18), Color.accentColor.opacity(0.03)],
+                center: .center,
+                startRadius: 24,
+                endRadius: 360
+            )
+            .ignoresSafeArea()
             VStack(spacing: MCSpacing.medium) {
                 ZStack {
                     Circle()

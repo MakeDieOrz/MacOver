@@ -12,6 +12,8 @@
 		BB11D637DCEE2349B4845917 /* V11SourceManagerPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB118092C7079BEC15EA69C9 /* V11SourceManagerPopover.swift */; };
 		BB11DAE9CDEA7B2342A700FD /* V11AppContextMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11481C44082EF55C2F626C /* V11AppContextMenu.swift */; };
 		BB113816DD8E54900367AD31 /* V11TrafficViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11BDBDEB7C51C3379D8668 /* V11TrafficViews.swift */; };
+		BB11AA010000000000000001 /* V11RewriteStudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11AA020000000000000001 /* V11RewriteStudio.swift */; };
+		BB11AA010000000000000002 /* V11ReplaySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11AA020000000000000002 /* V11ReplaySheet.swift */; };
 		BB11FAA92304E1A2AD9313C5 /* V11NetworkStudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1154AD70FABBFF6B04C911 /* V11NetworkStudioView.swift */; };
 		BB1146F5D94B548AFCF1CE9D /* V11StorageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB116AABD5D61E4BA8F4F0E0 /* V11StorageView.swift */; };
 		BB11F2C2CCA12BE034B9A0D0 /* V11ShieldMatrixView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11167771C76A6D27B47809 /* V11ShieldMatrixView.swift */; };
@@ -246,6 +248,8 @@
 		BB118092C7079BEC15EA69C9 /* V11SourceManagerPopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11SourceManagerPopover.swift; sourceTree = "<group>"; };
 		BB11481C44082EF55C2F626C /* V11AppContextMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11AppContextMenu.swift; sourceTree = "<group>"; };
 		BB11BDBDEB7C51C3379D8668 /* V11TrafficViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11TrafficViews.swift; sourceTree = "<group>"; };
+		BB11AA020000000000000001 /* V11RewriteStudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11RewriteStudio.swift; sourceTree = "<group>"; };
+		BB11AA020000000000000002 /* V11ReplaySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11ReplaySheet.swift; sourceTree = "<group>"; };
 		BB1154AD70FABBFF6B04C911 /* V11NetworkStudioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11NetworkStudioView.swift; sourceTree = "<group>"; };
 		BB116AABD5D61E4BA8F4F0E0 /* V11StorageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11StorageView.swift; sourceTree = "<group>"; };
 		BB11167771C76A6D27B47809 /* V11ShieldMatrixView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11ShieldMatrixView.swift; sourceTree = "<group>"; };
@@ -507,6 +511,8 @@
 			isa = PBXGroup;
 			children = (
 				BB11BDBDEB7C51C3379D8668 /* V11TrafficViews.swift */,
+				BB11AA020000000000000001 /* V11RewriteStudio.swift */,
+				BB11AA020000000000000002 /* V11ReplaySheet.swift */,
 				BB1154AD70FABBFF6B04C911 /* V11NetworkStudioView.swift */,
 				BB1100C40064A1AD6E0F8E8C /* V11RuleStudio.swift */,
 				BB11CB751ABE4B0E6191B090 /* V11NetworkSettingsCards.swift */,
@@ -1312,6 +1318,7 @@
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/ITunesResponse.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/KeyCoverVault.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/LSApplicationCategoryType.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/NetworkRewriteRule.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/NetworkRuleParser.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/NetworkVM.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/PerformanceSignpost.swift",
@@ -1332,6 +1339,8 @@
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverNetwork/HTTPBodyDecoder.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverNetwork/LocalMITMProxyServer.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverNetwork/NetworkMITMModels.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverNetwork/NetworkReplayClient.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverNetwork/NetworkRewriteEngine.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverNetwork/PerAppCertificateStore.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverNetwork/TrafficCaptureStore.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverNetwork/X509CertificateTools.swift",
@@ -1404,6 +1413,8 @@
 				"$(SRCROOT)/PlayCover/Views/V11Beta/Monitor/V11StorageView.swift",
 				"$(SRCROOT)/PlayCover/Views/V11Beta/Network/V11NetworkSettingsCards.swift",
 				"$(SRCROOT)/PlayCover/Views/V11Beta/Network/V11NetworkStudioView.swift",
+				"$(SRCROOT)/PlayCover/Views/V11Beta/Network/V11ReplaySheet.swift",
+				"$(SRCROOT)/PlayCover/Views/V11Beta/Network/V11RewriteStudio.swift",
 				"$(SRCROOT)/PlayCover/Views/V11Beta/Network/V11RuleStudio.swift",
 				"$(SRCROOT)/PlayCover/Views/V11Beta/Network/V11TrafficViews.swift",
 				"$(SRCROOT)/PlayCover/Views/V11Beta/Shell/V11CommandBar.swift",
@@ -1707,6 +1718,8 @@
 				BB11D637DCEE2349B4845917 /* V11SourceManagerPopover.swift in Sources */,
 				BB11DAE9CDEA7B2342A700FD /* V11AppContextMenu.swift in Sources */,
 				BB113816DD8E54900367AD31 /* V11TrafficViews.swift in Sources */,
+				BB11AA010000000000000001 /* V11RewriteStudio.swift in Sources */,
+				BB11AA010000000000000002 /* V11ReplaySheet.swift in Sources */,
 				BB11FAA92304E1A2AD9313C5 /* V11NetworkStudioView.swift in Sources */,
 				BB1146F5D94B548AFCF1CE9D /* V11StorageView.swift in Sources */,
 				BB11F2C2CCA12BE034B9A0D0 /* V11ShieldMatrixView.swift in Sources */,

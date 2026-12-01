@@ -20,6 +20,7 @@ struct V11MCPConsoleView: View {
 
     @State private var copied = false
     @State private var exportMessage: String?
+    @State private var activityToolFilter = "all"
 
     var body: some View {
         ScrollView {
@@ -112,20 +113,47 @@ struct V11MCPConsoleView: View {
     }
 
     private var activityCard: some View {
-        MCSettingCard(
+        let toolNames = Array(Set(coordinator.recentToolCalls.map(\.tool))).sorted()
+        let filteredCalls = coordinator.recentToolCalls.filter {
+            activityToolFilter == "all" || $0.tool == activityToolFilter
+        }
+        return MCSettingCard(
             titleKey: "v11.mcp.activity",
             subtitleKey: "v11.mcp.activity.subtitle",
             systemImage: "list.bullet.clipboard"
         ) {
-            if coordinator.recentToolCalls.isEmpty {
+            HStack(spacing: MCSpacing.small) {
+                Picker("", selection: $activityToolFilter) {
+                    Text("mitm.monitor.filter.all").tag("all")
+                    ForEach(toolNames, id: \.self) { name in
+                        Text(verbatim: name).tag(name)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+                Spacer(minLength: 0)
+                Button("mitm.monitor.clear", role: .destructive) {
+                    coordinator.clearRecentToolCalls()
+                    activityToolFilter = "all"
+                }
+                .buttonStyle(.mcSecondary)
+                .disabled(coordinator.recentToolCalls.isEmpty)
+            }
+            .controlSize(.small)
+            .padding(.bottom, MCSpacing.small)
+
+            if filteredCalls.isEmpty {
                 MCNoteRow("v11.mcp.noActivity")
             } else {
-                ForEach(coordinator.recentToolCalls.reversed()) { call in
+                ForEach(filteredCalls.reversed()) { call in
                     HStack(spacing: MCSpacing.small) {
                         Image(systemName: call.isError ? "xmark.octagon.fill" : "checkmark.circle.fill")
                             .foregroundStyle(call.isError ? MCTone.critical.color : MCTone.positive.color)
                             .accessibilityHidden(true)
                         Text(verbatim: call.tool).font(MCTypography.tabularStrong)
+                        if let operation = call.operation, !operation.isEmpty {
+                            MCStatusPill(verbatim: operation, tone: .info, compact: true)
+                        }
                         if let bundleID = call.bundleID {
                             Text(verbatim: bundleID)
                                 .font(MCTypography.captionMono)
@@ -176,6 +204,10 @@ struct V11MCPConsoleView: View {
                 .buttonStyle(.mcSecondary)
             }
             .padding(.top, MCSpacing.small)
+            if !coordinator.axTrusted {
+                MCRowDivider()
+                MCNoteRow("settings.mcp.axResignHint")
+            }
         }
     }
 

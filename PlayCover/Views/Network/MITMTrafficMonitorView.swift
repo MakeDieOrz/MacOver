@@ -60,9 +60,14 @@ struct MITMTrafficMonitorView: View {
             case .all:
                 break
             case .decrypted:
-                guard entry.disposition == .decrypted || entry.disposition == .forwarded else { return false }
+                guard entry.disposition == .decrypted
+                    || entry.disposition == .forwarded
+                    || entry.disposition == .rewritten
+                    || entry.disposition == .redirected else { return false }
             case .blocked:
-                guard entry.disposition == .blocked || entry.disposition == .mocked200 else { return false }
+                guard entry.disposition == .blocked
+                    || entry.disposition == .mocked200
+                    || entry.disposition == .mocked else { return false }
             case .tunnel:
                 guard entry.disposition == .tunnel else { return false }
             case .error:
@@ -259,6 +264,21 @@ struct MITMTrafficMonitorView: View {
                             Text(String(format: "%.1f ms", entry.durationMs))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                            if let matchedRule = entry.matchedRule, !matchedRule.isEmpty {
+                                Text(matchedRule)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer(minLength: 4)
+                            Button {
+                                MITMCurlExporter.cURLCommand(for: entry).copyToClipBoard()
+                            } label: {
+                                Label("v11.traffic.copyCurl", systemImage: "terminal")
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
                         }
                     }
                     .padding(10)
@@ -483,9 +503,11 @@ private struct TrafficEntryRow: View {
         let tint: Color = {
             switch entry.disposition {
             case .blocked: return .red
-            case .mocked200: return .orange
+            case .mocked200, .mocked: return .orange
             case .tunnel: return .purple
             case .error: return .red
+            case .rewritten: return .blue
+            case .redirected: return .teal
             case .decrypted, .forwarded:
                 guard let code = entry.statusCode else { return .secondary }
                 if (200..<300).contains(code) { return .green }

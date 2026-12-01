@@ -15,7 +15,9 @@ import UniformTypeIdentifiers
 enum V11TrafficFilter: String, CaseIterable, Hashable {
     case all
     case decrypted
+    case rewritten
     case blocked
+    case websocket
     case tunnel
     case error
 
@@ -23,11 +25,26 @@ enum V11TrafficFilter: String, CaseIterable, Hashable {
 
     func matches(_ entry: MITMCaptureEntry) -> Bool {
         switch self {
-        case .all: return true
-        case .decrypted: return entry.disposition == .decrypted || entry.disposition == .forwarded
-        case .blocked: return entry.disposition == .blocked || entry.disposition == .mocked200
-        case .tunnel: return entry.disposition == .tunnel
-        case .error: return entry.disposition == .error
+        case .all:
+            return true
+        case .decrypted:
+            return entry.disposition == .decrypted
+                || entry.disposition == .forwarded
+                || entry.disposition == .rewritten
+                || entry.disposition == .redirected
+        case .rewritten:
+            return !entry.appliedMutations.isEmpty
+                || entry.disposition == .rewritten
+                || entry.disposition == .mocked
+                || entry.disposition == .redirected
+        case .blocked:
+            return entry.disposition == .blocked || entry.disposition == .mocked200
+        case .websocket:
+            return entry.isWebSocket
+        case .tunnel:
+            return entry.disposition == .tunnel
+        case .error:
+            return entry.disposition == .error
         }
     }
 }
@@ -40,6 +57,7 @@ enum V11TrafficModel {
             guard !trimmed.isEmpty else { return true }
             return entry.urlString.localizedCaseInsensitiveContains(trimmed)
                 || entry.method.localizedCaseInsensitiveContains(trimmed)
+                || (entry.matchedRule?.localizedCaseInsensitiveContains(trimmed) ?? false)
                 || entry.statusCode.map { String($0).contains(trimmed) } == true
         }
     }
@@ -47,8 +65,9 @@ enum V11TrafficModel {
     static func tone(for entry: MITMCaptureEntry) -> MCTone {
         switch entry.disposition {
         case .blocked, .error: return .critical
-        case .mocked200: return .caution
-        case .tunnel: return .accent
+        case .mocked200, .mocked: return .caution
+        case .rewritten: return .info
+        case .redirected, .tunnel: return .accent
         case .decrypted, .forwarded:
             guard let code = entry.statusCode else { return .neutral }
             if (200..<300).contains(code) { return .positive }
@@ -63,6 +82,8 @@ enum V11TrafficModel {
 
     static func blockRule(for host: String) -> String { "||\(host)^" }
     static func allowRule(for host: String) -> String { "@@||\(host)^" }
+    static func mitmRule(for host: String) -> String { "DOMAIN-SUFFIX,\(host),MITM" }
+    static func noMitmRule(for host: String) -> String { "DOMAIN-SUFFIX,\(host),NO-MITM" }
 }
 
 /// Table + detail for a list of captured entries.
@@ -80,6 +101,7 @@ struct V11TrafficBrowser: View {
     @State private var filter = V11TrafficFilter.all.rawValue
     @State private var selectedID: MITMCaptureEntry.ID?
     @State private var showClearConfirm = false
+    @State private var replayTarget: MITMCaptureEntry?
 
     var body: some View {
         let visible = V11TrafficModel.filtered(
@@ -87,6 +109,7 @@ struct V11TrafficBrowser: View {
             filter: V11TrafficFilter(rawValue: filter) ?? .all,
             query: query
         )
+        let selectedEntry = visible.first { $0.id == selectedID }
         VStack(spacing: 0) {
             MCCommandSearchBar(
                 text: $query,
@@ -124,14 +147,22 @@ struct V11TrafficBrowser: View {
                 VStack(spacing: 0) {
                     table(visible).frame(minHeight: 180)
                     Divider()
-                    V11TrafficDetail(entry: visible.first { $0.id == selectedID })
-                        .frame(minHeight: 200)
+                    V11TrafficDetail(
+                        entry: selectedEntry,
+                        onEditReplay: { replayTarget = $0 },
+                        onQuickReplay: { quickReplay($0) }
+                    )
+                    .frame(minHeight: 200)
                 }
             } else {
                 HSplitView {
                     table(visible).frame(minWidth: 380)
-                    V11TrafficDetail(entry: visible.first { $0.id == selectedID })
-                        .frame(minWidth: 300)
+                    V11TrafficDetail(
+                        entry: selectedEntry,
+                        onEditReplay: { replayTarget = $0 },
+                        onQuickReplay: { quickReplay($0) }
+                    )
+                    .frame(minWidth: 320)
                 }
             }
         }
@@ -140,6 +171,14 @@ struct V11TrafficBrowser: View {
             Button("mitm.monitor.clear", role: .destructive) {
                 selectedID = nil
                 if let bundleID { mitm.clearCaptures(for: bundleID) }
+            }
+        }
+        .sheet(item: $replayTarget) { target in
+            V11ReplaySheet(entry: target) { result in
+                if let result {
+                    selectedID = result.id
+                }
+                replayTarget = nil
             }
         }
     }
@@ -153,19 +192,38 @@ struct V11TrafficBrowser: View {
             }
             .width(min: 60, ideal: 70, max: 80)
             TableColumn("v11.traffic.method") { entry in
-                Text(verbatim: entry.method).font(MCTypography.tabularStrong)
+                HStack(spacing: 4) {
+                    Text(verbatim: entry.method).font(MCTypography.tabularStrong)
+                    if entry.isReplayed {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption2)
+                            .foregroundStyle(MCTone.info.color)
+                    }
+                    if entry.isWebSocket {
+                        Image(systemName: "bolt.horizontal.fill")
+                            .font(.caption2)
+                            .foregroundStyle(MCTone.accent.color)
+                    }
+                }
             }
-            .width(min: 44, ideal: 52, max: 64)
+            .width(min: 52, ideal: 68, max: 84)
             TableColumn("v11.traffic.host") { entry in
                 Text(verbatim: entry.host).font(MCTypography.captionMono).lineLimit(1)
             }
             .width(min: 100, ideal: 170)
             TableColumn("v11.traffic.path") { entry in
-                Text(verbatim: entry.path)
-                    .font(MCTypography.captionMono)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                HStack(spacing: 4) {
+                    if !entry.appliedMutations.isEmpty {
+                        Image(systemName: "wand.and.stars")
+                            .font(.caption2)
+                            .foregroundStyle(MCTone.info.color)
+                    }
+                    Text(verbatim: entry.path)
+                        .font(MCTypography.captionMono)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
             }
             .width(min: 100, ideal: 220)
             TableColumn("v11.traffic.status") { entry in
@@ -200,8 +258,45 @@ struct V11TrafficBrowser: View {
     @ViewBuilder
     private func ruleMenu(for entry: MITMCaptureEntry) -> some View {
         let app = appsVM.apps.first { $0.info.bundleIdentifier == entry.bundleID }
+        Button("v11.traffic.replay", systemImage: "arrow.clockwise") {
+            quickReplay(entry)
+        }
+        Button("v11.traffic.editReplay", systemImage: "paperplane") {
+            replayTarget = entry
+        }
+        Button("v11.traffic.copyCurl", systemImage: "terminal") {
+            MITMCurlExporter.cURLCommand(for: entry).copyToClipBoard()
+        }
+        Button("v11.traffic.mockFromResponse", systemImage: "wand.and.stars") {
+            guard let app else { return }
+            let rule = V11RewriteStudio.makeQuickMockRule(from: entry)
+            updateAppSettings(app) { data in
+                data.networkRewriteRules.append(rule)
+            }
+        }
+        .disabled(app == nil)
+        Divider()
+        Button("v11.traffic.mitmHost", systemImage: "lock.open") {
+            guard let app else { return }
+            updateAppSettings(app) { data in
+                data.blockedURLPatterns = V11RuleListController.adding(
+                    V11TrafficModel.mitmRule(for: entry.host), to: data.blockedURLPatterns
+                )
+            }
+        }
+        .disabled(app == nil)
+        Button("v11.traffic.noMitmHost", systemImage: "shield.slash") {
+            guard let app else { return }
+            updateAppSettings(app) { data in
+                data.blockedURLPatterns = V11RuleListController.adding(
+                    V11TrafficModel.noMitmRule(for: entry.host), to: data.blockedURLPatterns
+                )
+            }
+        }
+        .disabled(app == nil)
         Button("v11.traffic.blockHost", systemImage: "hand.raised") {
-            app?.settings.update { data in
+            guard let app else { return }
+            updateAppSettings(app) { data in
                 data.blockedURLPatterns = V11RuleListController.adding(
                     V11TrafficModel.blockRule(for: entry.host), to: data.blockedURLPatterns
                 )
@@ -209,21 +304,37 @@ struct V11TrafficBrowser: View {
         }
         .disabled(app == nil)
         Button("v11.traffic.allowHost", systemImage: "checkmark.shield") {
-            app?.settings.update { data in
+            guard let app else { return }
+            updateAppSettings(app) { data in
                 data.blockedURLPatterns = V11RuleListController.adding(
                     V11TrafficModel.allowRule(for: entry.host), to: data.blockedURLPatterns
                 )
             }
         }
         .disabled(app == nil)
-        Button("v11.traffic.interceptHost", systemImage: "lock.open") {
-            app?.settings.update { data in
-                if !data.mitmHostPatterns.contains(entry.host) { data.mitmHostPatterns.append(entry.host) }
-            }
-        }
-        .disabled(app == nil)
         Divider()
         Button("v11.traffic.copyURL", systemImage: "link") { entry.urlString.copyToClipBoard() }
+    }
+
+    private func updateAppSettings(_ app: PlayApp, _ mutate: (inout AppSettingsData) -> Void) {
+        app.settings.update(mutate)
+        _ = app.settings.flush()
+        let snapshot = app.settings.settings
+        let targetBundle = app.info.bundleIdentifier
+        Task { @MainActor in
+            await mitm.updateLiveConfiguration(for: targetBundle, settings: snapshot)
+        }
+    }
+
+    private func quickReplay(_ entry: MITMCaptureEntry) {
+        Task { @MainActor in
+            do {
+                let replayed = try await mitm.replay(entryID: entry.id, for: entry.bundleID)
+                selectedID = replayed.id
+            } catch {
+                PlayCoverDiagnostics.reportError(error)
+            }
+        }
     }
 
     private func exportHAR(_ bundleID: String) {
@@ -243,60 +354,158 @@ struct V11TrafficBrowser: View {
     }
 }
 
-/// Request / response inspector for one entry.
-struct V11TrafficDetail: View {
-    let entry: MITMCaptureEntry?
+private enum V11TrafficDetailTab: String, CaseIterable, Identifiable {
+    case request
+    case response
+    case query
+    case diff
+    case ws
 
-    @State private var showResponse = false
+    var id: String { rawValue }
+}
+
+/// Request / response / query / diff / WebSocket inspector for one entry.
+struct V11TrafficDetail: View {
+    @Environment(MITMProxyCoordinator.self) private var mitm
+
+    let entry: MITMCaptureEntry?
+    var onEditReplay: ((MITMCaptureEntry) -> Void)?
+    var onQuickReplay: ((MITMCaptureEntry) -> Void)?
+
+    @State private var tab: V11TrafficDetailTab = .request
     @State private var showHex = false
+
+    init(
+        entry: MITMCaptureEntry?,
+        onEditReplay: ((MITMCaptureEntry) -> Void)? = nil,
+        onQuickReplay: ((MITMCaptureEntry) -> Void)? = nil
+    ) {
+        self.entry = entry
+        self.onEditReplay = onEditReplay
+        self.onQuickReplay = onQuickReplay
+    }
 
     var body: some View {
         if let entry {
+            let queryItems = MITMQueryParser.queryItems(for: entry.urlString)
+            let visibleTabs = availableTabs(for: entry, queryCount: queryItems.count)
             VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: MCSpacing.xxSmall) {
-                    Text(verbatim: entry.urlString)
-                        .font(.system(.callout, design: .monospaced))
-                        .lineLimit(2)
-                        .textSelection(.enabled)
-                    HStack(spacing: MCSpacing.small) {
-                        Text(verbatim: entry.method).font(MCTypography.tabularStrong)
-                        MCStatusPill(
-                            verbatim: V11TrafficModel.statusLabel(entry),
-                            tone: V11TrafficModel.tone(for: entry),
-                            compact: true
-                        )
-                        Text(verbatim: String(format: "%.1f ms", entry.durationMs))
-                            .font(MCTypography.captionMono)
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 0)
-                        Picker("", selection: $showResponse) {
-                            Text("mitm.monitor.tab.request").tag(false)
-                            Text("mitm.monitor.tab.response").tag(true)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .fixedSize()
-                    }
-                }
-                .padding(MCSpacing.medium)
+                detailHeader(entry: entry, visibleTabs: visibleTabs)
                 Divider().opacity(0.5)
                 ScrollView {
                     VStack(alignment: .leading, spacing: MCSpacing.medium) {
-                        if showResponse, let error = entry.errorDescription, !error.isEmpty {
-                            MCNoteRow(verbatim: error, tone: .critical)
-                        }
-                        headers(showResponse ? entry.responseHeaders : entry.requestHeaders)
-                        bodySection(
-                            data: showResponse ? entry.responseBody : entry.requestBody,
-                            headers: showResponse ? entry.responseHeaders : entry.requestHeaders,
-                            truncated: showResponse ? entry.responseBodyTruncated : entry.requestBodyTruncated
-                        )
+                        detailBody(entry: entry, queryItems: queryItems)
                     }
                     .padding(MCSpacing.medium)
                 }
             }
+            .onChange(of: entry.id) { _, _ in
+                if !visibleTabs.contains(tab) {
+                    tab = .request
+                }
+            }
         } else {
             MCEmptyState(systemImage: "doc.text.magnifyingglass", titleKey: "mitm.monitor.selectTitle", tone: .neutral)
+        }
+    }
+
+    private func availableTabs(for entry: MITMCaptureEntry, queryCount: Int) -> [V11TrafficDetailTab] {
+        var tabs: [V11TrafficDetailTab] = [.request, .response]
+        if queryCount > 0 { tabs.append(.query) }
+        if !entry.appliedMutations.isEmpty { tabs.append(.diff) }
+        if entry.isWebSocket { tabs.append(.ws) }
+        return tabs
+    }
+
+    private func detailHeader(entry: MITMCaptureEntry, visibleTabs: [V11TrafficDetailTab]) -> some View {
+        VStack(alignment: .leading, spacing: MCSpacing.xSmall) {
+            Text(verbatim: entry.urlString)
+                .font(.system(.callout, design: .monospaced))
+                .lineLimit(2)
+                .textSelection(.enabled)
+            HStack(spacing: MCSpacing.small) {
+                Text(verbatim: entry.method).font(MCTypography.tabularStrong)
+                MCStatusPill(
+                    verbatim: V11TrafficModel.statusLabel(entry),
+                    tone: V11TrafficModel.tone(for: entry),
+                    compact: true
+                )
+                Text(verbatim: String(format: "%.1f ms", entry.durationMs))
+                    .font(MCTypography.captionMono)
+                    .foregroundStyle(.secondary)
+                if entry.isReplayed {
+                    MCStatusPill(verbatim: "REPLAY", tone: .info, compact: true)
+                }
+                if entry.isWebSocket {
+                    MCStatusPill(verbatim: "WS", tone: .accent, compact: true)
+                }
+                if let matched = entry.matchedRule, !matched.isEmpty {
+                    MCStatusPill(verbatim: matched, tone: .neutral, compact: true)
+                }
+                Spacer(minLength: 0)
+                if let onQuickReplay {
+                    Button { onQuickReplay(entry) } label: { Image(systemName: "arrow.clockwise") }
+                        .buttonStyle(.borderless)
+                        .help("v11.traffic.replay")
+                }
+                if let onEditReplay {
+                    Button { onEditReplay(entry) } label: { Image(systemName: "paperplane") }
+                        .buttonStyle(.borderless)
+                        .help("v11.traffic.editReplay")
+                }
+                Button {
+                    MITMCurlExporter.cURLCommand(for: entry).copyToClipBoard()
+                } label: {
+                    Image(systemName: "terminal")
+                }
+                .buttonStyle(.borderless)
+                .help("v11.traffic.copyCurl")
+            }
+            Picker("", selection: $tab) {
+                ForEach(visibleTabs) { item in
+                    switch item {
+                    case .request: Text("mitm.monitor.tab.request").tag(item)
+                    case .response: Text("mitm.monitor.tab.response").tag(item)
+                    case .query: Text("v11.traffic.tab.query").tag(item)
+                    case .diff: Text("v11.traffic.tab.diff").tag(item)
+                    case .ws: Text("v11.traffic.tab.ws").tag(item)
+                    }
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+        }
+        .padding(MCSpacing.medium)
+    }
+
+    @ViewBuilder
+    private func detailBody(entry: MITMCaptureEntry, queryItems: [NetworkQueryParam]) -> some View {
+        switch tab {
+        case .request:
+            headers(entry.requestHeaders)
+            bodySection(
+                data: entry.requestBody,
+                headers: entry.requestHeaders,
+                truncated: entry.requestBodyTruncated
+            )
+        case .response:
+            if let error = entry.errorDescription, !error.isEmpty {
+                MCNoteRow(verbatim: error, tone: .critical)
+            }
+            headers(entry.responseHeaders)
+            imagePreviewIfApplicable(data: entry.responseBody, headers: entry.responseHeaders)
+            bodySection(
+                data: entry.responseBody,
+                headers: entry.responseHeaders,
+                truncated: entry.responseBodyTruncated
+            )
+        case .query:
+            querySection(queryItems)
+        case .diff:
+            diffSection(entry)
+        case .ws:
+            webSocketSection(entry)
         }
     }
 
@@ -317,6 +526,113 @@ struct V11TrafficDetail: View {
                                 .textSelection(.enabled)
                         }
                     }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func imagePreviewIfApplicable(data: Data?, headers: [String: String]) -> some View {
+        let contentType = HTTPBodyDecoder.headerValue(named: "content-type", in: headers)?.lowercased() ?? ""
+        if contentType.contains("image/"), let data, let image = NSImage(data: data) {
+            VStack(alignment: .leading, spacing: MCSpacing.xxSmall) {
+                Text("v11.traffic.imagePreview")
+                    .font(MCTypography.eyebrow)
+                    .textCase(.uppercase)
+                    .foregroundStyle(.secondary)
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 320, maxHeight: 200)
+                    .mcSurface(.sunken, cornerRadius: MCRadius.control)
+            }
+        }
+    }
+
+    private func querySection(_ items: [NetworkQueryParam]) -> some View {
+        VStack(alignment: .leading, spacing: MCSpacing.xxSmall) {
+            Text("v11.traffic.tab.query").font(MCTypography.eyebrow).textCase(.uppercase).foregroundStyle(.secondary)
+            Grid(alignment: .topLeading, horizontalSpacing: MCSpacing.small, verticalSpacing: 4) {
+                ForEach(items) { item in
+                    GridRow {
+                        Text(verbatim: item.name).font(MCTypography.tabularStrong).foregroundStyle(.secondary)
+                        Text(verbatim: item.value).font(MCTypography.captionMono).textSelection(.enabled)
+                    }
+                }
+            }
+        }
+    }
+
+    private func diffSection(_ entry: MITMCaptureEntry) -> some View {
+        VStack(alignment: .leading, spacing: MCSpacing.small) {
+            Text("v11.traffic.appliedMutations")
+                .font(MCTypography.eyebrow)
+                .textCase(.uppercase)
+                .foregroundStyle(.secondary)
+            ForEach(Array(entry.appliedMutations.enumerated()), id: \.offset) { _, mut in
+                HStack(spacing: MCSpacing.small) {
+                    MCStatusPill(verbatim: mut.actionType, tone: .info, compact: true)
+                    Text(verbatim: mut.ruleName).font(MCTypography.tabularStrong)
+                    Text(verbatim: mut.summary).font(MCTypography.captionMono).foregroundStyle(.secondary)
+                }
+            }
+            if let origReq = entry.originalRequestHeaders, origReq != entry.requestHeaders {
+                Divider()
+                Text("v11.traffic.originalRequestHeaders")
+                    .font(MCTypography.eyebrow)
+                    .textCase(.uppercase)
+                    .foregroundStyle(.secondary)
+                headers(origReq)
+            }
+            if let origResp = entry.originalResponseHeaders, origResp != entry.responseHeaders {
+                Divider()
+                Text("v11.traffic.originalResponseHeaders")
+                    .font(MCTypography.eyebrow)
+                    .textCase(.uppercase)
+                    .foregroundStyle(.secondary)
+                headers(origResp)
+            }
+        }
+    }
+
+    private func webSocketSection(_ entry: MITMCaptureEntry) -> some View {
+        let frames = mitm.webSocketFrames(for: entry.bundleID, entryID: entry.id)
+        return VStack(alignment: .leading, spacing: MCSpacing.small) {
+            Text("v11.traffic.tab.ws").font(MCTypography.eyebrow).textCase(.uppercase).foregroundStyle(.secondary)
+            if frames.isEmpty {
+                MCNoteRow("v11.traffic.ws.empty")
+            } else {
+                ForEach(frames) { frame in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: MCSpacing.xSmall) {
+                            Image(
+                                systemName: frame.direction == .outbound
+                                    ? "arrow.up.circle.fill"
+                                    : "arrow.down.circle.fill"
+                            )
+                            .foregroundStyle(frame.direction == .outbound ? MCTone.info.color : MCTone.positive.color)
+                            MCStatusPill(
+                                verbatim: "op:\(frame.opcode) · \(frame.payloadSize) B",
+                                tone: .neutral,
+                                compact: true
+                            )
+                            Spacer(minLength: 0)
+                            Text(verbatim: frame.timestamp.formatted(date: .omitted, time: .standard))
+                                .font(MCTypography.captionMono)
+                                .foregroundStyle(.tertiary)
+                        }
+                        if let text = frame.previewText, !text.isEmpty {
+                            Text(verbatim: text)
+                                .font(MCTypography.captionMono)
+                                .textSelection(.enabled)
+                        } else if !frame.payloadHex.isEmpty {
+                            Text(verbatim: frame.payloadHex)
+                                .font(MCTypography.captionMono)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(MCSpacing.xSmall)
+                    .mcSurface(.sunken, cornerRadius: MCRadius.control)
                 }
             }
         }

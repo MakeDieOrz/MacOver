@@ -71,8 +71,7 @@ struct V11LaunchControl: View {
                 Image(systemName: "ellipsis")
                     .font(.callout.weight(.semibold))
                     .frame(width: 34, height: 32)
-                    .background(Capsule().fill(Color.primary.opacity(0.07)))
-                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75))
+                    .mcInteractiveGlass(in: Capsule(), fallbackFill: Color.primary.opacity(0.10))
                     .contentShape(Capsule())
             }
             .menuStyle(.button)
@@ -169,11 +168,19 @@ struct V11LiveStrip: View {
         let history = dependencies.telemetryStore.history(for: bundleID)
         return VStack(alignment: .leading, spacing: MCSpacing.small) {
             HStack(alignment: .top, spacing: MCSpacing.medium) {
-                cell("v11.telemetry.fps", value: snapshot.tier1.map { String(format: "%.0f", $0.presentedFps) } ?? "—")
+                cell(
+                    "v11.telemetry.fps",
+                    value: snapshot.tier1.flatMap {
+                        $0.presentedFps > 0 ? String(format: "%.0f", $0.presentedFps) : nil
+                    } ?? "—"
+                )
                 cell(
                     "v11.telemetry.frameP95",
-                    value: snapshot.tier1.map { MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.frameTimeP95Us) }
-                        ?? "—"
+                    value: snapshot.tier1.flatMap {
+                        $0.frameTimeP95Us > 0
+                            ? MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.frameTimeP95Us)
+                            : nil
+                    } ?? "—"
                 )
                 cell("v11.telemetry.cpu", value: snapshot.tier0.map { String(format: "%.0f%%", $0.cpuPercent) } ?? "—")
             }

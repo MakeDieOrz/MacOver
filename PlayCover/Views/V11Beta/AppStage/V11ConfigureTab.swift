@@ -7,8 +7,34 @@
 
 import SwiftUI
 
+enum V11ConfigureScrollSpy {
+    static func resolvedSection(
+        minYs: [V11ConfigureSection: CGFloat],
+        scrolledToBottom: Bool,
+        threshold: CGFloat = 72
+    ) -> V11ConfigureSection {
+        if scrolledToBottom, let last = V11ConfigureSection.allCases.last {
+            return last
+        }
+        var resolved = V11ConfigureSection.allCases.first ?? .display
+        for section in V11ConfigureSection.allCases {
+            if let minY = minYs[section], minY <= threshold {
+                resolved = section
+            }
+        }
+        return resolved
+    }
+}
+
 struct V11ConfigureTab: View {
     let context: MCStageContext
+
+    @State private var highlightedSection: V11ConfigureSection?
+    @State private var sectionMinYs: [V11ConfigureSection: CGFloat] = [:]
+    @State private var scrolledToBottom = false
+    @State private var suppressScrollSpyUntil: Date = .distantPast
+    @State private var scrollTargetSection: V11ConfigureSection?
+    @State private var scrollNonce = 0
 
     var body: some View {
         GeometryReader { proxy in
@@ -28,14 +54,43 @@ struct V11ConfigureTab: View {
                             ForEach(V11ConfigureSection.allCases, id: \.self) { section in
                                 sectionBlock(section)
                                     .id(section.rawValue)
+                                    .onGeometryChange(for: CGFloat.self) { geo in
+                                        geo.frame(in: .named("v11.configure.scroll")).minY
+                                    } action: { newMinY in
+                                        sectionMinYs[section] = newMinY
+                                        syncHighlightedSectionFromScroll()
+                                    }
                             }
                         }
                         .padding(MCSpacing.xLarge)
                     }
+                    .coordinateSpace(name: "v11.configure.scroll")
+                    .onScrollGeometryChange(for: Bool.self) { geo in
+                        geo.contentSize.height > geo.containerSize.height + 8 &&
+                            (geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 24)
+                    } action: { _, atBottom in
+                        scrolledToBottom = atBottom
+                        syncHighlightedSectionFromScroll()
+                    }
                     .scrollEdgeEffectStyle(.soft, for: .top)
-                    .onAppear { reader.scrollTo(currentSection.rawValue, anchor: .top) }
+                    .onAppear {
+                        let initial = currentSection
+                        highlightedSection = initial
+                        suppressScrollSpyUntil = Date().addingTimeInterval(0.35)
+                        reader.scrollTo(initial.rawValue, anchor: .top)
+                    }
                     .onChange(of: currentSection) { _, newValue in
-                        withAnimation(.snappy(duration: 0.25)) { reader.scrollTo(newValue.rawValue, anchor: .top) }
+                        suppressScrollSpyUntil = Date().addingTimeInterval(0.45)
+                        highlightedSection = newValue
+                        withAnimation(.snappy(duration: 0.25)) {
+                            reader.scrollTo(newValue.rawValue, anchor: .top)
+                        }
+                    }
+                    .onChange(of: scrollNonce) { _, _ in
+                        guard let target = scrollTargetSection else { return }
+                        withAnimation(.snappy(duration: 0.25)) {
+                            reader.scrollTo(target.rawValue, anchor: .top)
+                        }
                     }
                 }
             }
@@ -46,6 +101,23 @@ struct V11ConfigureTab: View {
         V11ConfigureSection(rawValue: context.currentSection) ?? .display
     }
 
+    private var activeSection: V11ConfigureSection {
+        highlightedSection ?? currentSection
+    }
+
+    private func syncHighlightedSectionFromScroll() {
+        guard Date() >= suppressScrollSpyUntil else { return }
+        let next = V11ConfigureScrollSpy.resolvedSection(
+            minYs: sectionMinYs,
+            scrolledToBottom: scrolledToBottom
+        )
+        if highlightedSection != next {
+            withAnimation(.easeInOut(duration: 0.14)) {
+                highlightedSection = next
+            }
+        }
+    }
+
     private var sectionIndex: some View {
         VStack(alignment: .leading, spacing: MCSpacing.xxSmall) {
             ForEach(V11ConfigureSection.allCases, id: \.self) { section in
@@ -53,19 +125,19 @@ struct V11ConfigureTab: View {
                     select(section)
                 } label: {
                     Label(LocalizedStringKey(section.titleKey), systemImage: section.systemImage)
-                        .font(.callout.weight(section == currentSection ? .semibold : .regular))
-                        .foregroundStyle(section == currentSection ? Color.accentColor : Color.primary)
+                        .font(.callout.weight(section == activeSection ? .semibold : .regular))
+                        .foregroundStyle(section == activeSection ? Color.accentColor : Color.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, MCSpacing.small)
                         .padding(.vertical, MCSpacing.xSmall)
                         .background(
                             RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                                .fill(section == currentSection ? Color.accentColor.opacity(0.12) : Color.clear)
+                                .fill(section == activeSection ? Color.accentColor.opacity(0.14) : Color.clear)
                         )
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityAddTraits(section == currentSection ? [.isButton, .isSelected] : .isButton)
+                .accessibilityAddTraits(section == activeSection ? [.isButton, .isSelected] : .isButton)
             }
             Spacer(minLength: 0)
         }
@@ -93,10 +165,14 @@ struct V11ConfigureTab: View {
     }
 
     private func chipFill(_ section: V11ConfigureSection) -> Color {
-        section == currentSection ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05)
+        section == activeSection ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05)
     }
 
     private func select(_ section: V11ConfigureSection) {
+        suppressScrollSpyUntil = Date().addingTimeInterval(0.45)
+        highlightedSection = section
+        scrollTargetSection = section
+        scrollNonce += 1
         context.selectTab(V11StageTabID.configure, section.rawValue)
     }
 

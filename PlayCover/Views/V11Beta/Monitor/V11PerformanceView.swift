@@ -90,16 +90,34 @@ struct V11PerformanceView: View {
         ) {
             MCLineChart(values: history.map(\.fps), tone: .positive, references: references)
             HStack(spacing: MCSpacing.large) {
-                V11MetricCell(titleKey: "v11.telemetry.fps", value: String(format: "%.1f", fps))
-                V11MetricCell(titleKey: "v11.telemetry.frameP95", value: tier1.map {
-                    MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.frameTimeP95Us)
-                })
-                V11MetricCell(titleKey: "v11.perf.frameP99", value: tier1.map {
-                    MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.frameTimeP99Us)
-                })
+                V11MetricCell(
+                    titleKey: "v11.telemetry.fps",
+                    value: fps > 0 ? String(format: "%.1f", fps) : nil
+                )
+                V11MetricCell(
+                    titleKey: "v11.telemetry.frameP95",
+                    value: tier1.flatMap {
+                        $0.frameTimeP95Us > 0
+                            ? MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.frameTimeP95Us)
+                            : nil
+                    }
+                )
+                V11MetricCell(
+                    titleKey: "v11.perf.frameP99",
+                    value: tier1.flatMap {
+                        $0.frameTimeP99Us > 0
+                            ? MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.frameTimeP99Us)
+                            : nil
+                    }
+                )
                 V11MetricCell(titleKey: "v11.perf.hitches", value: tier1.map { "\($0.hitchesTotal)" })
             }
             .padding(.top, MCSpacing.small)
+            if tier1 != nil && fps <= 0 {
+                MCRowDivider()
+                    .padding(.top, MCSpacing.small)
+                MCNoteRow("v11.perf.nonMetalNote")
+            }
         }
     }
 
@@ -230,17 +248,21 @@ struct V11PerformanceView: View {
             }
             MCRowDivider()
             if let tier1 {
-                MCSettingRow("v11.perf.drawable") {
-                    let scaleText = String(format: "%.1f", tier1.drawableScale)
-                    Text(verbatim: "\(tier1.drawableWidth)×\(tier1.drawableHeight) @\(scaleText)×")
-                        .font(MCTypography.captionMono)
+                if tier1.drawableWidth > 0 || tier1.drawableHeight > 0 {
+                    MCSettingRow("v11.perf.drawable") {
+                        let scaleText = String(format: "%.1f", tier1.drawableScale)
+                        Text(verbatim: "\(tier1.drawableWidth)×\(tier1.drawableHeight) @\(scaleText)×")
+                            .font(MCTypography.captionMono)
+                    }
+                    MCRowDivider()
                 }
-                MCRowDivider()
-                MCSettingRow("v11.perf.logical") {
-                    Text(verbatim: "\(tier1.logicalWidth)×\(tier1.logicalHeight) pt")
-                        .font(MCTypography.captionMono)
+                if tier1.logicalWidth > 0 || tier1.logicalHeight > 0 {
+                    MCSettingRow("v11.perf.logical") {
+                        Text(verbatim: "\(tier1.logicalWidth)×\(tier1.logicalHeight) pt")
+                            .font(MCTypography.captionMono)
+                    }
+                    MCRowDivider()
                 }
-                MCRowDivider()
                 MCSettingRow("v11.perf.coercedDevice") {
                     Text(verbatim: "\(tier1.coercedMachine) · iOS \(tier1.coercedIOSVersion)")
                         .font(MCTypography.captionMono)

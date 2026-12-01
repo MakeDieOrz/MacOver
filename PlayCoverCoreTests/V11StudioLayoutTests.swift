@@ -379,6 +379,79 @@ struct V11StudioLayoutTests {
         #expect(violations.isEmpty, "Classic UI leakage detected: \(violations.joined(separator: ", "))")
     }
 
+    @Test
+    func configureScrollSpyTracksTopmostAndBottomSections() {
+        #expect(V11ConfigureScrollSpy.resolvedSection(minYs: [:], scrolledToBottom: false) == .display)
+        #expect(V11ConfigureScrollSpy.resolvedSection(
+            minYs: [.display: -320, .device: 18, .input: 360, .plugins: 720, .advanced: 1120, .telemetry: 1580],
+            scrolledToBottom: false
+        ) == .device)
+        #expect(V11ConfigureScrollSpy.resolvedSection(
+            minYs: [.display: -980, .device: -640, .input: -260, .plugins: 40, .advanced: 420, .telemetry: 860],
+            scrolledToBottom: false
+        ) == .plugins)
+        // Bottom short sections (e.g. Telemetry) still activate when scrolled to bottom.
+        #expect(V11ConfigureScrollSpy.resolvedSection(
+            minYs: [.display: -1500, .device: -1100, .input: -760, .plugins: -390, .advanced: -10, .telemetry: 260],
+            scrolledToBottom: true
+        ) == .telemetry)
+    }
+
+    @Test
+    func glassRailSelectedRowRendersCrisplyInDarkAndLight() {
+        let groups = [
+            MCRailGroup(id: "workspace", titleKey: "v11.sidebar.section.workspace", items: [
+                MCRailItem(
+                    id: "overview",
+                    titleKey: "v11.rail.overview",
+                    systemImage: "gauge.with.dots.needle.67percent"
+                ),
+                MCRailItem(
+                    id: "library",
+                    titleKey: "v11.rail.library",
+                    systemImage: "square.grid.2x2",
+                    badge: 1,
+                    badgeTone: .positive
+                ),
+                MCRailItem(id: "store", titleKey: "v11.rail.store", systemImage: "arrow.down.circle")
+            ]),
+            MCRailGroup(id: "modules", titleKey: "v11.sidebar.section.modules", items: [
+                MCRailItem(
+                    id: "module:telemetry.monitor",
+                    titleKey: "v11.rail.telemetry_monitor",
+                    systemImage: "waveform.path.ecg.rectangle"
+                ),
+                MCRailItem(
+                    id: "module:network.workbench",
+                    titleKey: "v11.rail.network_workbench",
+                    systemImage: "network.badge.shield.half.filled"
+                ),
+                MCRailItem(
+                    id: "module:mcp.server",
+                    titleKey: "v11.rail.mcp_server",
+                    systemImage: "server.rack",
+                    badge: 1,
+                    badgeTone: .accent
+                )
+            ])
+        ]
+        for (name, appearance) in [("glass_rail_dark", NSAppearance.Name.darkAqua),
+                                   ("glass_rail_light", NSAppearance.Name.aqua)] {
+            let rail = MCGlassRail(groups: groups, selection: .constant("library")) {
+                EmptyView()
+            }
+            .environment(\.locale, Locale(identifier: "zh-Hans"))
+            .frame(width: 220, height: 420)
+            .background(Color(nsColor: .windowBackgroundColor))
+
+            let metrics = assertRendered(
+                rail,
+                V11StudioSpec(name: name, size: NSSize(width: 220, height: 420), appearance: appearance, delay: 0.25)
+            )
+            #expect(metrics.uniqueColors > 20, "Rail snapshot \(name) lacks contrast")
+        }
+    }
+
     @discardableResult
     private func assertRendered<Content: View>(_ view: Content, _ spec: V11StudioSpec) -> V11StudioMetrics {
         let metrics = V11StudioRenderer.render(view, spec: spec)

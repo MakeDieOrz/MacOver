@@ -128,17 +128,21 @@ private struct V11RailFooter: View {
 
     var body: some View {
         let layout = isExpanded
-            ? AnyLayout(HStackLayout(spacing: MCSpacing.xxSmall))
-            : AnyLayout(VStackLayout(spacing: MCSpacing.xxSmall))
+            ? AnyLayout(HStackLayout(spacing: MCSpacing.xSmall))
+            : AnyLayout(VStackLayout(spacing: MCSpacing.xSmall))
         layout {
             footerButton("checkmark.shield.fill", titleKey: signingKey, tint: signingTone.color) {
                 navState.isSigningSetupShown = true
             }
-            footerButton("rectangle.2.swap", titleKey: "uiMode.switchToClassic", tint: .secondary) {
+            footerButton(
+                "rectangle.2.swap",
+                titleKey: "uiMode.switchToClassic",
+                tint: Color.primary.opacity(0.78)
+            ) {
                 dependencies.uiPreferences.toggleMode()
             }
             SettingsLink {
-                footerLabel("gearshape", tint: .secondary)
+                V11RailFooterIcon(systemImage: "gearshape", tint: Color.primary.opacity(0.78))
             }
             .buttonStyle(.plain)
             .help("v11.rail.settings")
@@ -158,18 +162,28 @@ private struct V11RailFooter: View {
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            footerLabel(systemImage, tint: tint)
+            V11RailFooterIcon(systemImage: systemImage, tint: tint)
         }
         .buttonStyle(.plain)
         .help(Text(LocalizedStringKey(titleKey)))
         .accessibilityLabel(Text(LocalizedStringKey(titleKey)))
     }
+}
 
-    private func footerLabel(_ systemImage: String, tint: Color) -> some View {
+private struct V11RailFooterIcon: View {
+    let systemImage: String
+    let tint: Color
+
+    @State private var isHovered = false
+
+    var body: some View {
         Image(systemName: systemImage)
             .font(.system(size: 14, weight: .medium))
             .foregroundStyle(tint)
-            .frame(width: 32, height: 28)
-            .contentShape(Rectangle())
+            .frame(width: 34, height: 28)
+            .background(Capsule().fill(Color.primary.opacity(isHovered ? 0.13 : 0.06)))
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+            .contentShape(Capsule())
+            .onHover { isHovered = $0 }
     }
 }

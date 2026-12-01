@@ -129,6 +129,20 @@ enum V11CoreCommands: MCWorkspaceModuleProvider {
                 systemImage: "server.rack", keywords: ["mcp", "agent", "ai"]
             ) { deps.mcpCoordinator.setEnabled(!deps.mcpCoordinator.isRunning) },
             MCCommand(
+                id: "action.clearAllMITM",
+                title: localized("v11.command.clearCaptures", locale: locale),
+                systemImage: "trash.slash", keywords: ["mitm", "network", "traffic", "clear"]
+            ) {
+                for bundleID in Array(deps.mitmCoordinator.capturedEntries.keys) {
+                    deps.mitmCoordinator.clearCaptures(for: bundleID)
+                }
+            },
+            MCCommand(
+                id: "action.clearMCPAudit",
+                title: localized("v11.command.clearMCPAudit", locale: locale),
+                systemImage: "eraser", keywords: ["mcp", "audit", "clear"]
+            ) { deps.mcpCoordinator.clearRecentToolCalls() },
+            MCCommand(
                 id: "action.telemetry",
                 title: localized(
                     paused ? "v11.command.telemetryResume" : "v11.command.telemetryPause",

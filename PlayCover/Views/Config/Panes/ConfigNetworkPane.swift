@@ -825,23 +825,25 @@ private struct NetworkRuleRowView: View {
             .labelsHidden()
             .accessibilityLabel(meta.body)
 
-        Text(ConfigLabelFormatter.localized(
-            !meta.isEnabled
-                ? "settings.network.badge.disabled"
-                : (meta.isAllow ? "settings.network.badge.allow" : "settings.network.badge.block"),
-            locale: locale
-        ))
-        .font(.caption2.weight(.semibold))
-        .foregroundStyle(!meta.isEnabled ? Color.secondary : (meta.isAllow ? Color.green : Color.red))
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(
-            Capsule().fill(
-                !meta.isEnabled
-                    ? Color.gray.opacity(0.16)
-                    : (meta.isAllow ? Color.green.opacity(0.16) : Color.red.opacity(0.16))
+        let (badgeKey, badgeColor): (String, Color) = {
+            guard meta.isEnabled else {
+                return ("settings.network.badge.disabled", .secondary)
+            }
+            switch meta.directive {
+            case .allow: return ("settings.network.badge.allow", .green)
+            case .mitm: return ("settings.network.badge.mitm", .blue)
+            case .noMitm: return ("settings.network.badge.noMitm", .purple)
+            case .block, .mock200, .fail: return ("settings.network.badge.block", .red)
+            }
+        }()
+        Text(ConfigLabelFormatter.localized(badgeKey, locale: locale))
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(badgeColor)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                Capsule().fill(!meta.isEnabled ? Color.gray.opacity(0.16) : badgeColor.opacity(0.16))
             )
-        )
 
         Text(ConfigLabelFormatter.localized(meta.kindKey, locale: locale))
             .font(.caption2.monospaced())

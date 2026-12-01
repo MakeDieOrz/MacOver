@@ -33,30 +33,28 @@ struct MCGlassRail<Footer: View>: View {
         GeometryReader { proxy in
             let expanded = proxy.size.width >= MCStudioMetrics.railExpandedThreshold
             ScrollView {
-                GlassEffectContainer(spacing: MCSpacing.xSmall) {
-                    VStack(alignment: .leading, spacing: MCSpacing.xxSmall) {
-                        ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                            if index > 0 {
-                                Divider()
-                                    .padding(.vertical, MCSpacing.xSmall)
-                                    .padding(.horizontal, MCSpacing.small)
-                            }
-                            if expanded, let titleKey = group.titleKey {
-                                Text(LocalizedStringKey(titleKey))
-                                    .font(MCTypography.eyebrow)
-                                    .textCase(.uppercase)
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, MCSpacing.small)
-                                    .padding(.top, MCSpacing.xxSmall)
-                            }
-                            ForEach(group.items) { item in
-                                railButton(item, expanded: expanded)
-                            }
+                VStack(alignment: .leading, spacing: MCSpacing.xxSmall) {
+                    ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                        if index > 0 {
+                            Divider()
+                                .padding(.vertical, MCSpacing.xSmall)
+                                .padding(.horizontal, MCSpacing.small)
+                        }
+                        if expanded, let titleKey = group.titleKey {
+                            Text(LocalizedStringKey(titleKey))
+                                .font(MCTypography.eyebrow)
+                                .textCase(.uppercase)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, MCSpacing.small)
+                                .padding(.top, MCSpacing.xxSmall)
+                        }
+                        ForEach(group.items) { item in
+                            railButton(item, expanded: expanded)
                         }
                     }
-                    .padding(.horizontal, MCSpacing.small)
-                    .padding(.vertical, MCSpacing.small)
                 }
+                .padding(.horizontal, MCSpacing.small)
+                .padding(.vertical, MCSpacing.small)
             }
             .scrollIndicators(.never)
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -87,31 +85,39 @@ struct MCRailButton: View {
     let namespace: Namespace.ID
     let action: () -> Void
 
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.mcForceHighContrast) private var forceHighContrast
+
     @State private var isHovered = false
 
+    private var usesHighContrast: Bool {
+        reduceTransparency || contrast == .increased || forceHighContrast
+    }
+
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: MCRadius.tile, style: .continuous)
         Button(action: action) {
             label
-                .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.82))
                 .frame(maxWidth: .infinity, alignment: isExpanded ? .leading : .center)
                 .padding(.horizontal, isExpanded ? MCSpacing.small : MCSpacing.xxSmall)
-                .padding(.vertical, isExpanded ? MCSpacing.xSmall : MCSpacing.xSmall)
+                .padding(.vertical, MCSpacing.xSmall)
                 .background {
                     if isSelected {
-                        RoundedRectangle(cornerRadius: MCRadius.tile, style: .continuous)
-                            .fill(Color.clear)
-                            .mcGlass(
-                                in: RoundedRectangle(cornerRadius: MCRadius.tile, style: .continuous),
-                                tint: Color.accentColor.opacity(0.22),
-                                interactive: true
-                            )
-                            .glassEffectID("rail.selection", in: namespace)
+                        shape
+                            .fill(Color.accentColor.opacity(usesHighContrast ? 0.28 : 0.18))
+                            .overlay {
+                                shape.strokeBorder(
+                                    Color.accentColor.opacity(usesHighContrast ? 0.90 : 0.34),
+                                    lineWidth: usesHighContrast ? 1.25 : 0.75
+                                )
+                            }
+                            .matchedGeometryEffect(id: "rail.selection", in: namespace)
                     } else if isHovered {
-                        RoundedRectangle(cornerRadius: MCRadius.tile, style: .continuous)
-                            .fill(Color.primary.opacity(0.06))
+                        shape.fill(Color.primary.opacity(0.06))
                     }
                 }
-                .contentShape(RoundedRectangle(cornerRadius: MCRadius.tile, style: .continuous))
+                .contentShape(shape)
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
@@ -127,9 +133,11 @@ struct MCRailButton: View {
             HStack(spacing: MCSpacing.small) {
                 Image(systemName: item.systemImage)
                     .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.75))
                     .frame(width: 22)
                 Text(LocalizedStringKey(item.titleKey))
-                    .font(.callout.weight(isSelected ? .semibold : .regular))
+                    .font(.callout.weight(isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.85))
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 badge
@@ -138,12 +146,14 @@ struct MCRailButton: View {
             VStack(spacing: 3) {
                 Image(systemName: item.systemImage)
                     .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.78))
                     .frame(height: 20)
                     .overlay(alignment: .topTrailing) {
                         badge.offset(x: 12, y: -7)
                     }
                 Text(LocalizedStringKey(item.titleKey))
                     .font(.system(size: 9.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.80))
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
             }

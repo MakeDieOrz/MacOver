@@ -198,9 +198,9 @@ struct MCPaletteReader<Content: View>: View {
 
 /// Studio chrome metrics shared by the rail, drawer and dock.
 enum MCStudioMetrics {
-    static let railMinWidth: CGFloat = 72
-    static let railIdealWidth: CGFloat = 84
-    static let railMaxWidth: CGFloat = 220
+    static let railMinWidth: CGFloat = 200
+    static let railIdealWidth: CGFloat = 216
+    static let railMaxWidth: CGFloat = 280
     static let railExpandedThreshold: CGFloat = 150
     static let drawerWidth: CGFloat = 320
     static let drawerCompactWidth: CGFloat = 300

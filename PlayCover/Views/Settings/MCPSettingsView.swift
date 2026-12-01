@@ -84,6 +84,12 @@ struct MCPSettingsView: View {
                 Text("settings.mcp.axNote")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                if !mcpCoordinator.axTrusted {
+                    Text("settings.mcp.axResignHint")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("settings.mcp.securitySection") {

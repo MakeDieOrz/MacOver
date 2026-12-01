@@ -14,16 +14,26 @@ struct MCProminentButtonStyle: ButtonStyle {
     var tint: Color = .accentColor
     var height: CGFloat = 32
 
+    private var resolvedFill: Color {
+        if tint == .accentColor {
+            return Color(red: 0.07, green: 0.44, blue: 0.84)
+        }
+        if tint == .orange {
+            return Color(red: 0.82, green: 0.42, blue: 0.02)
+        }
+        return tint.mix(with: .black, by: 0.08)
+    }
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.callout.weight(.semibold))
             .foregroundStyle(.white)
             .padding(.horizontal, MCSpacing.medium)
+            .padding(.vertical, MCSpacing.xxSmall)
             .frame(minHeight: height)
-            .background(Capsule().fill(tint.gradient))
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5))
+            .mcInteractiveGlass(in: Capsule(), tint: resolvedFill, fallbackFill: resolvedFill)
             .contentShape(Capsule())
-            .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1) : 0.5)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.85 : 1) : 0.5)
             .scaleEffect(configuration.isPressed ? 0.98 : 1)
             .animation(.snappy(duration: 0.12), value: configuration.isPressed)
     }
@@ -39,11 +49,13 @@ struct MCSecondaryButtonStyle: ButtonStyle {
             .font(.callout.weight(.medium))
             .foregroundStyle(.primary)
             .padding(.horizontal, MCSpacing.medium)
+            .padding(.vertical, MCSpacing.xxSmall)
             .frame(minHeight: height)
-            .background(Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.12 : 0.07)))
-            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75))
+            .mcInteractiveGlass(in: Capsule(), fallbackFill: Color.primary.opacity(0.10))
             .contentShape(Capsule())
-            .opacity(isEnabled ? 1 : 0.5)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.85 : 1) : 0.5)
+            .scaleEffect(configuration.isPressed ? 0.98 : 1)
+            .animation(.snappy(duration: 0.12), value: configuration.isPressed)
     }
 }
 

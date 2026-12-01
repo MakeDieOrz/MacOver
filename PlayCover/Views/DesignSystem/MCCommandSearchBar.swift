@@ -101,10 +101,11 @@ struct MCCommandSearchBar<Trailing: View>: View {
                 if let systemImage = chip.systemImage {
                     Image(systemName: systemImage)
                         .font(.caption2.weight(.semibold))
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
                         .accessibilityHidden(true)
                 }
                 Text(LocalizedStringKey(chip.titleKey))
-                    .font(.caption.weight(.medium))
+                    .font(.caption.weight(isSelected ? .semibold : .medium))
                 if let count = chip.count {
                     Text(verbatim: "\(count)")
                         .font(MCTypography.tabular)
@@ -113,11 +114,10 @@ struct MCCommandSearchBar<Trailing: View>: View {
             }
             .padding(.horizontal, MCSpacing.small)
             .padding(.vertical, MCSpacing.xxSmall)
-            .background(
-                Capsule().fill(isSelected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05))
-            )
-            .overlay(
-                Capsule().strokeBorder(isSelected ? Color.accentColor.opacity(0.6) : Color.clear, lineWidth: 1)
+            .mcInteractiveGlass(
+                in: Capsule(),
+                tint: isSelected ? Color.accentColor.opacity(0.16) : nil,
+                fallbackFill: isSelected ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.08)
             )
             .contentShape(Capsule())
         }

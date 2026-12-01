@@ -121,6 +121,8 @@ enum V11RuleListController {
         var block = 0
         var allow = 0
         var disabled = 0
+        var mitm = 0
+        var noMitm = 0
     }
 
     static func stats(_ rules: [String]) -> Stats {
@@ -129,10 +131,13 @@ enum V11RuleListController {
             let meta = NetworkRuleParser.classifyRule(rule)
             if !meta.isEnabled {
                 stats.disabled += 1
-            } else if meta.isAllow {
-                stats.allow += 1
             } else {
-                stats.block += 1
+                switch meta.directive {
+                case .allow: stats.allow += 1
+                case .mitm: stats.mitm += 1
+                case .noMitm: stats.noMitm += 1
+                case .block, .mock200, .fail: stats.block += 1
+                }
             }
         }
         return stats
@@ -163,6 +168,43 @@ enum V11RuleListController {
             }
         }
         return updated
+    }
+
+    static func addingWithDirective(
+        _ rawText: String,
+        directive: NetworkRuleParser.Directive,
+        to rules: [String]
+    ) -> [String] {
+        if directive == .allow {
+            return adding(rawText, forceAllow: true, to: rules)
+        }
+        let suffix: String
+        switch directive {
+        case .mitm: suffix = "MITM"
+        case .noMitm: suffix = "NO-MITM"
+        case .mock200: suffix = "MOCK-200"
+        case .fail: suffix = "FAIL"
+        case .block: suffix = "BLOCK"
+        case .allow: suffix = "ALLOW"
+        }
+        let lines = rawText.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { NetworkRuleParser.isImportableRuleLine($0) }
+        let formatted = lines.map { line -> String in
+            let meta = NetworkRuleParser.classifyRule(line)
+            if meta.directive == directive {
+                return line
+            }
+            if directive == .mitm || directive == .noMitm {
+                let hostCandidate = meta.body
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "|^"))
+                if !hostCandidate.isEmpty, !hostCandidate.contains(","), !hostCandidate.contains("/") {
+                    return "DOMAIN-SUFFIX,\(hostCandidate),\(suffix)"
+                }
+            }
+            return line
+        }
+        return adding(formatted.joined(separator: "\n"), to: rules)
     }
 
     static func settingEnabled(_ enabled: Bool, at index: Int, in rules: [String]) -> [String] {
@@ -205,7 +247,22 @@ enum V11RuleListController {
 
     static func badgeKey(for meta: NetworkRuleParser.RuleMeta) -> String {
         if !meta.isEnabled { return "settings.network.badge.disabled" }
-        return meta.isAllow ? "settings.network.badge.allow" : "settings.network.badge.block"
+        switch meta.directive {
+        case .allow: return "settings.network.badge.allow"
+        case .mitm: return "settings.network.badge.mitm"
+        case .noMitm: return "settings.network.badge.noMitm"
+        case .block, .mock200, .fail: return "settings.network.badge.block"
+        }
+    }
+
+    static func badgeTone(for meta: NetworkRuleParser.RuleMeta) -> MCTone {
+        guard meta.isEnabled else { return .neutral }
+        switch meta.directive {
+        case .allow: return .positive
+        case .mitm: return .info
+        case .noMitm: return .accent
+        case .block, .mock200, .fail: return .critical
+        }
     }
 }
 

@@ -13,6 +13,7 @@ import SwiftUI
 enum V11NetworkStudioPane: String, CaseIterable, Hashable {
     case traffic
     case rules
+    case rewrites
     case certificates
     case proxy
 
@@ -22,6 +23,7 @@ enum V11NetworkStudioPane: String, CaseIterable, Hashable {
         switch self {
         case .traffic: return "list.bullet.rectangle"
         case .rules: return "line.3.horizontal.decrease.circle"
+        case .rewrites: return "wand.and.stars"
         case .certificates: return "checkmark.seal"
         case .proxy: return "arrow.triangle.branch"
         }
@@ -90,12 +92,16 @@ struct V11NetworkStudioView: View {
             $0 + $1.counters.blockedCount + $1.counters.mock200Count + $1.inprocUrlBlocked + $1.inprocDnsBlocked
         }
         let captured = mitm.capturedEntries.values.reduce(0) { $0 + $1.count }
+        let mutated = mitm.capturedEntries.values.reduce(0) { total, rows in
+            total + rows.filter { !$0.appliedMutations.isEmpty || $0.disposition == .mocked }.count
+        }
         return HStack(spacing: MCSpacing.large) {
             V11MetricCell(titleKey: "v11.network.metric.sessions", value: "\(mitm.activePorts.count)")
             V11MetricCell(titleKey: "v11.network.metric.connections", value: "\(connections)")
             V11MetricCell(titleKey: "v11.network.metric.throughput", value: MCTelemetryFormatter.rate(rate))
             V11MetricCell(titleKey: "v11.network.metric.captured", value: "\(captured)")
             V11MetricCell(titleKey: "v11.network.metric.blocked", value: MCTelemetryFormatter.compactCount(blocked))
+            V11MetricCell(titleKey: "v11.network.metric.rewritten", value: "\(mutated)")
         }
     }
 
@@ -197,6 +203,7 @@ struct V11NetworkStudioView: View {
                 Group {
                     switch pane {
                     case .rules: V11RuleStudio(settings: app.settings)
+                    case .rewrites: V11RewriteStudio(app: app, settings: app.settings)
                     case .certificates: V11CertificateShelf(app: app, settings: app.settings)
                     case .proxy: V11ProxySettingsCard(app: app, settings: app.settings)
                     case .traffic: EmptyView()
