@@ -52,6 +52,10 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
             className: className,
             delegateClassName: delegateClassName,
             isPanel: window is NSPanel,
+            isSheet: window.sheetParent != nil || window.isSheet,
+            isChildWindow: window.parent != nil,
+            isVisible: window.isVisible,
+            canBecomeMain: window.canBecomeMain,
             hasTitleOrFullScreenStyle: hasTitleOrFullScreen,
             frameSize: window.frame.size
         )
@@ -577,18 +581,22 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
     func setupMouseMoved(_ mouseMoved: @escaping (CGFloat, CGFloat) -> Bool) {
         let mask: NSEvent.EventTypeMask = [.leftMouseDragged, .otherMouseDragged, .rightMouseDragged]
         NSEvent.addLocalMonitorForEvents(matching: mask, handler: { event in
-            if event.type == .leftMouseDragged {
-                let eventBox = AKUncheckedSendableBox(value: event)
-                let bypass = MainActor.assumeIsolated {
-                    let ev = eventBox.value
-                    if let eventWin = ev.window, !Self.isPrimaryHostWindow(eventWin) {
-                        return true
-                    }
+            let eventBox = AKUncheckedSendableBox(value: event)
+            let bypass = MainActor.assumeIsolated {
+                let ev = eventBox.value
+                if let eventWin = ev.window, !Self.isPrimaryHostWindow(eventWin) {
+                    return true
+                }
+                if let targetWin = self.activeWindow, let eventWin = ev.window, eventWin != targetWin {
+                    return true
+                }
+                if ev.type == .leftMouseDragged {
                     return self.isTrackingWindowChromeClick || self.isInWindowChromeOrTrafficLights(ev)
                 }
-                if bypass {
-                    return event
-                }
+                return false
+            }
+            if bypass {
+                return event
             }
             let consumed = mouseMoved(event.deltaX, event.deltaY)
             if consumed {
@@ -680,6 +688,9 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
                 if let eventWin = event.window, !Self.isPrimaryHostWindow(eventWin) {
                     return false
                 }
+                if let targetWin = self.activeWindow, let eventWin = event.window, eventWin != targetWin {
+                    return false
+                }
                 // Always allow releases on the traffic-light buttons or title bar to pass through
                 if wasTrackingChrome || self.isInWindowChromeOrTrafficLights(event) {
                     _ = consumedBox.value(event.buttonNumber, false)
@@ -693,6 +704,20 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
 
     func setupScrollWheel(_ onMoved: @escaping (CGFloat, CGFloat) -> Bool) {
         NSEvent.addLocalMonitorForEvents(matching: NSEvent.EventTypeMask.scrollWheel, handler: { event in
+            let eventBox = AKUncheckedSendableBox(value: event)
+            let bypass = MainActor.assumeIsolated {
+                let ev = eventBox.value
+                if let eventWin = ev.window, !Self.isPrimaryHostWindow(eventWin) {
+                    return true
+                }
+                if let targetWin = self.activeWindow, let eventWin = ev.window, eventWin != targetWin {
+                    return true
+                }
+                return false
+            }
+            if bypass {
+                return event
+            }
             var deltaX = event.scrollingDeltaX, deltaY = event.scrollingDeltaY
             if !event.hasPreciseScrollingDeltas {
                 deltaX *= 16

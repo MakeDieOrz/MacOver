@@ -233,19 +233,26 @@ public final class PlayScreen: NSObject, @unchecked Sendable {
            bounds.height > 1 {
             return bounds
         }
-        var fallbackSceneBounds: CGRect?
+        var fallbackAppSceneBounds: CGRect?
+        var fallbackOtherSceneBounds: CGRect?
         for scene in UIApplication.shared.connectedScenes {
-            guard let windowScene = scene as? UIWindowScene else { continue }
+            guard let windowScene = scene as? UIWindowScene,
+                  !isNonApplicationScene(windowScene) else { continue }
             let bounds = windowScene.screen.bounds
             guard bounds.width > 1, bounds.height > 1 else { continue }
-            if windowScene.activationState == .foregroundActive {
+            let isAppRole = (windowScene.session.role == .windowApplication)
+            if windowScene.activationState == .foregroundActive && isAppRole {
                 return bounds
             }
-            if fallbackSceneBounds == nil {
-                fallbackSceneBounds = bounds
+            if isAppRole {
+                if fallbackAppSceneBounds == nil {
+                    fallbackAppSceneBounds = bounds
+                }
+            } else if fallbackOtherSceneBounds == nil {
+                fallbackOtherSceneBounds = bounds
             }
         }
-        if let fallbackSceneBounds {
+        if let fallbackSceneBounds = fallbackAppSceneBounds ?? fallbackOtherSceneBounds {
             return fallbackSceneBounds
         }
         let cached = boundsState.withLock { $0.cachedMainScreenRect }
@@ -303,11 +310,17 @@ public final class PlayScreen: NSObject, @unchecked Sendable {
     private func handleWindowDidBecomeKey(_ notification: Notification) {
         UIScreen.invalidateCachedAspectRatio()
         let notificationWindow = notification.object as? UIWindow
-        defer { Self.updateCachedScreenRect(Self.resolveActiveScreenBounds(preferredWindow: notificationWindow)) }
-        guard let window = notificationWindow,
-              !window.isHidden,
-              !Self.isAuxiliaryOrInternalWindow(window),
-              Self.isValidWindowBounds(window) else {
+        let preferredWindow: UIWindow?
+        if let win = notificationWindow,
+           !win.isHidden,
+           !Self.isAuxiliaryOrInternalWindow(win),
+           Self.isValidWindowBounds(win) {
+            preferredWindow = win
+        } else {
+            preferredWindow = nil
+        }
+        defer { Self.updateCachedScreenRect(Self.resolveActiveScreenBounds(preferredWindow: preferredWindow)) }
+        guard let window = preferredWindow else {
             return
         }
         Self.boundsState.withLock {
@@ -550,8 +563,16 @@ public final class PlayScreen: NSObject, @unchecked Sendable {
     }
 
     @MainActor
+    private static func isNonApplicationScene(_ scene: UIWindowScene?) -> Bool {
+        guard let scene else { return false }
+        return scene.session.role != .windowApplication
+    }
+
+    @MainActor
     private static func isAuxiliaryOrInternalWindow(_ window: UIWindow) -> Bool {
-        isAuxiliaryKeyboardWindow(window) || isInternalOverlayWindow(window)
+        isAuxiliaryKeyboardWindow(window)
+            || isInternalOverlayWindow(window)
+            || isNonApplicationScene(window.windowScene)
     }
 
     @MainActor

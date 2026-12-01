@@ -296,6 +296,9 @@ __attribute__((visibility("hidden"))) BOOL ps_class_defines_instance_method(Clas
     pt_install_frame_rate_hooks_if_loaded();
     ps_install_custom_input_view_host();
     ps_install_game_controller_hooks_if_loaded();
+    if (![PTSafeMode isActive]) {
+        ps_install_bridged_scene_hooks();
+    }
     if (pt_is_bypass_enabled() &&
         ![[NSProcessInfo processInfo].environment[@"DISABLE_PLAYSHADOW_BYPASS"] isEqualToString:@"1"]) {
         [self loadJailbreakBypass];

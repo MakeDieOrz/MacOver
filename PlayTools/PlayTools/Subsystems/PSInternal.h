@@ -279,6 +279,7 @@ __attribute__((visibility("hidden"))) NSString *ps_app_settings_plist_path(void)
 __attribute__((visibility("hidden"))) BOOL ps_get_cached_ios_sysver(NSOperatingSystemVersion *outVer, NSString * __autoreleasing *outVerString);
 __attribute__((visibility("hidden"))) void ps_install_system_jailbreak_bypass_hooks(void);
 __attribute__((visibility("hidden"))) void ps_install_notification_center_hooks(void);
+__attribute__((visibility("hidden"))) void ps_install_bridged_scene_hooks(void);
 __attribute__((visibility("hidden"))) void ps_load_environment_bypass_hooks(void);
 __attribute__((visibility("hidden"))) void ps_install_dynamic_system_bundle_hooks(void);
 __attribute__((visibility("hidden"))) void ps_install_uifont_hooks_if_loaded(void);

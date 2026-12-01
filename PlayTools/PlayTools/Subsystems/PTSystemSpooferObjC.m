@@ -2027,9 +2027,61 @@ static BOOL ps_should_disable_builtin_mouse_events(void) {
     return (![PTSafeMode isActive] && [[PlaySettings shared] disableBuiltinMouse]);
 }
 
+static BOOL ps_is_bridged_scene_notification_name(NSNotificationName name) {
+    if (![name isKindOfClass:[NSString class]] || name.length == 0) {
+        return NO;
+    }
+    return ([name isEqualToString:UISceneWillConnectNotification] ||
+            [name isEqualToString:UISceneDidDisconnectNotification] ||
+            [name isEqualToString:UISceneDidActivateNotification] ||
+            [name isEqualToString:UISceneWillDeactivateNotification] ||
+            [name isEqualToString:UISceneWillEnterForegroundNotification] ||
+            [name isEqualToString:UISceneDidEnterBackgroundNotification]);
+}
+
+static BOOL ps_is_non_application_bridged_scene_session(id session) {
+    if (session == nil) {
+        return NO;
+    }
+    SEL roleSel = @selector(role);
+    if (![session respondsToSelector:roleSel]) {
+        return NO;
+    }
+    id role = ((id (*)(id, SEL))objc_msgSend)(session, roleSel);
+    if (![role isKindOfClass:[NSString class]] || [(NSString *)role length] == 0) {
+        return NO;
+    }
+    NSString *roleStr = (NSString *)role;
+    if ([roleStr isEqualToString:UIWindowSceneSessionRoleApplication]) {
+        return NO;
+    }
+    if ([roleStr isEqualToString:UIWindowSceneSessionRoleExternalDisplayNonInteractive]) {
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL ps_is_non_application_bridged_scene(id obj) {
+    if (obj == nil) {
+        return NO;
+    }
+    Class sceneCls = objc_getClass("UIScene");
+    if (sceneCls != Nil && [obj isKindOfClass:sceneCls]) {
+        SEL sessionSel = @selector(session);
+        if ([obj respondsToSelector:sessionSel]) {
+            id session = ((id (*)(id, SEL))objc_msgSend)(obj, sessionSel);
+            return ps_is_non_application_bridged_scene_session(session);
+        }
+    }
+    return NO;
+}
+
 static BOOL ps_is_filtered_notification_name(NSNotificationName name) {
     if (name == nil) {
         return YES;
+    }
+    if (ps_is_bridged_scene_notification_name(name)) {
+        return ![PTSafeMode isActive];
     }
     if (ps_is_hidden_gc_mouse_notification_name(name)) {
         return (pt_is_bypass_enabled() || ps_should_disable_builtin_mouse_events());
@@ -2048,6 +2100,11 @@ static BOOL ps_should_suppress_notification_for_app(NSNotification *note) {
         return NO;
     }
     NSNotificationName name = note.name;
+    if (![PTSafeMode isActive] &&
+        ps_is_bridged_scene_notification_name(name) &&
+        ps_is_non_application_bridged_scene(note.object)) {
+        return YES;
+    }
     BOOL bypass = pt_is_bypass_enabled();
     if ((bypass || ps_should_disable_builtin_mouse_events()) &&
         (ps_is_hidden_gc_mouse_notification_name(name) || ps_is_hidden_gc_mouse_object(note.object))) {
@@ -2218,10 +2275,15 @@ static NSArray<UIWindow *> *ps_filter_windows_array(NSArray<UIWindow *> *orig, c
                                        queue:(NSOperationQueue *)queue
                                   usingBlock:(void (^)(NSNotification * _Nonnull))block {
     BOOL bypass = pt_is_bypass_enabled();
+    BOOL filterBridgedScene = (![PTSafeMode isActive] &&
+                               (name == nil ||
+                                ps_is_bridged_scene_notification_name(name) ||
+                                ps_is_non_application_bridged_scene(obj)));
     if (block != nil &&
-        (bypass || ps_should_disable_builtin_mouse_events()) &&
+        (bypass || ps_should_disable_builtin_mouse_events() || filterBridgedScene) &&
         !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        (ps_is_filtered_notification_name(name) ||
+        (filterBridgedScene ||
+         ps_is_filtered_notification_name(name) ||
          (bypass ? ps_is_hidden_gc_input_object(obj) : ps_is_hidden_gc_mouse_object(obj)))) {
         void (^origBlock)(NSNotification * _Nonnull) = [block copy];
         void (^wrappedBlock)(NSNotification * _Nonnull) = ^(NSNotification * _Nonnull note) {
@@ -2240,12 +2302,17 @@ static NSArray<UIWindow *> *ps_filter_windows_array(NSArray<UIWindow *> *orig, c
                          name:(NSNotificationName)aName
                        object:(id)anObject {
     BOOL bypass = pt_is_bypass_enabled();
+    BOOL filterBridgedScene = (![PTSafeMode isActive] &&
+                               (aName == nil ||
+                                ps_is_bridged_scene_notification_name(aName) ||
+                                ps_is_non_application_bridged_scene(anObject)));
     if (observer != nil &&
         aSelector != NULL &&
         ![observer isKindOfClass:[PSNotifFilterProxy class]] &&
-        (bypass || ps_should_disable_builtin_mouse_events()) &&
+        (bypass || ps_should_disable_builtin_mouse_events() || filterBridgedScene) &&
         !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        (ps_is_filtered_notification_name(aName) ||
+        (filterBridgedScene ||
+         ps_is_filtered_notification_name(aName) ||
          (bypass ? ps_is_hidden_gc_input_object(anObject) : ps_is_hidden_gc_mouse_object(anObject)))) {
         PSNotifFilterProxy *proxy = [[PSNotifFilterProxy alloc] init];
         proxy.target = observer;
@@ -2362,6 +2429,19 @@ static NSArray<UIWindow *> *ps_filter_windows_array(NSArray<UIWindow *> *orig, c
         return NO;
     }
     return [self pm_ps_app_supportsMultipleScenes];
+}
+
+- (void) pm_ps_app_requestSceneSessionDestruction:(id)sceneSession
+                                          options:(id)options
+                                     errorHandler:(void (^)(NSError * _Nonnull))errorHandler {
+    if (![PTSafeMode isActive] &&
+        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
+        ps_is_non_application_bridged_scene_session(sceneSession)) {
+        return;
+    }
+    [self pm_ps_app_requestSceneSessionDestruction:sceneSession
+                                           options:options
+                                      errorHandler:errorHandler];
 }
 
 - (id) pm_ps_menuBuilder_menuForIdentifier:(NSString *)identifier {
@@ -2841,7 +2921,7 @@ void ps_load_environment_bypass_hooks(void) {
     if (winCls != Nil && class_getInstanceMethod(winCls, @selector(isKeyWindow)) != NULL) {
         ps_swizzle_instance_method(winCls, @selector(isKeyWindow), @selector(pm_ps_window_isKeyWindow));
     }
-    ps_install_notification_center_hooks();
+    ps_install_bridged_scene_hooks();
     Class menuBuilderCls = objc_getClass("_UIMenuBuilder");
     if (menuBuilderCls != Nil) {
         SEL menuForIdSel = sel_registerName("menuForIdentifier:");
@@ -2889,6 +2969,22 @@ void ps_install_notification_center_hooks(void) {
                                            @selector(pm_ps_nc_removeObserver:name:object:));
             }
         }
+    });
+}
+
+__attribute__((visibility("hidden")))
+void ps_install_bridged_scene_hooks(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class appCls = objc_getClass("UIApplication");
+        if (appCls != Nil) {
+            SEL destroySceneSel = sel_registerName("requestSceneSessionDestruction:options:errorHandler:");
+            if (class_getInstanceMethod(appCls, destroySceneSel) != NULL) {
+                ps_swizzle_instance_method(appCls, destroySceneSel,
+                                           @selector(pm_ps_app_requestSceneSessionDestruction:options:errorHandler:));
+            }
+        }
+        ps_install_notification_center_hooks();
     });
 }
 

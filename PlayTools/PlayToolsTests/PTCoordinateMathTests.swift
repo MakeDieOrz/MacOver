@@ -452,6 +452,54 @@ struct PTCoordinateMathTests {
             frameSize: CGSize(width: 1024, height: 796)
         ))
 
+        // Structural modal sheets, child windows, and visible non-main windows must be rejected
+        // regardless of UINSWindow class name
+        #expect(PTWindowGeometryMath.isAuxiliaryHostWindow(
+            className: "UINSWindow",
+            delegateClassName: "UINSSceneWindowController",
+            isPanel: false,
+            isSheet: true,
+            isChildWindow: false,
+            isVisible: true,
+            canBecomeMain: false,
+            hasTitleOrFullScreenStyle: true,
+            frameSize: CGSize(width: 447, height: 493)
+        ))
+        #expect(PTWindowGeometryMath.isAuxiliaryHostWindow(
+            className: "UINSWindow",
+            delegateClassName: "UINSSceneWindowController",
+            isPanel: false,
+            isSheet: false,
+            isChildWindow: true,
+            isVisible: true,
+            canBecomeMain: true,
+            hasTitleOrFullScreenStyle: false,
+            frameSize: CGSize(width: 447, height: 493)
+        ))
+        #expect(PTWindowGeometryMath.isAuxiliaryHostWindow(
+            className: "UINSWindow",
+            delegateClassName: "UINSSceneWindowController",
+            isPanel: false,
+            isSheet: false,
+            isChildWindow: false,
+            isVisible: true,
+            canBecomeMain: false,
+            hasTitleOrFullScreenStyle: false,
+            frameSize: CGSize(width: 447, height: 493)
+        ))
+        // Hidden/unshown primary UINSWindow often reports canBecomeMain == false before display
+        #expect(!PTWindowGeometryMath.isAuxiliaryHostWindow(
+            className: "UINSWindow",
+            delegateClassName: "UINSSceneWindowController",
+            isPanel: false,
+            isSheet: false,
+            isChildWindow: false,
+            isVisible: false,
+            canBecomeMain: false,
+            hasTitleOrFullScreenStyle: true,
+            frameSize: CGSize(width: 1024, height: 796)
+        ))
+
         // UIKit keyboard/effects overlay windows vs normal content windows
         #expect(PTWindowGeometryMath.isAuxiliaryUIWindow(className: "UITextEffectsWindow"))
         #expect(PTWindowGeometryMath.isAuxiliaryUIWindow(className: "UIRemoteKeyboardWindow"))

@@ -620,10 +620,14 @@ public enum PTWindowGeometryMath {
         className: String,
         delegateClassName: String?,
         isPanel: Bool,
+        isSheet: Bool = false,
+        isChildWindow: Bool = false,
+        isVisible: Bool = true,
+        canBecomeMain: Bool = true,
         hasTitleOrFullScreenStyle: Bool,
         frameSize: CGSize
     ) -> Bool {
-        if isPanel {
+        if isPanel || isSheet || isChildWindow || (isVisible && !canBecomeMain) {
             return true
         }
         if className.hasPrefix("TUINS")
