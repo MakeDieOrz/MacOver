@@ -334,8 +334,10 @@ __attribute__((visibility("hidden"))) PSNetworkRuleSnapshot *ps_get_network_snap
             NSString *certsPath = ps_app_runtime_certs_path(plistPath);
             struct stat st;
             struct stat certsSt;
+            pt_enter_internal_scope();
             BOOL plistExists = (stat([plistPath fileSystemRepresentation], &st) == 0);
             BOOL certsExists = (certsPath.length > 0 && stat([certsPath fileSystemRepresentation], &certsSt) == 0);
+            pt_leave_internal_scope();
 
             if (!plistExists) {
                 if (current == nil) {
@@ -384,7 +386,9 @@ __attribute__((visibility("hidden"))) PSNetworkRuleSnapshot *ps_get_network_snap
                 return current;
             }
 
+            pt_enter_internal_scope();
             NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+            pt_leave_internal_scope();
             PSNetworkRuleSnapshot *next = [[PSNetworkRuleSnapshot alloc] init];
             next.enabled = [dict[@"enableNetworkRules"] boolValue];
             NSNumber *mockNum = dict[@"networkBlockMock200"];
@@ -459,7 +463,9 @@ __attribute__((visibility("hidden"))) PSNetworkRuleSnapshot *ps_get_network_snap
 
             NSMutableArray *parsedCerts = [NSMutableArray array];
             if (next.enableCustomCertificates && certsExists) {
+                pt_enter_internal_scope();
                 NSDictionary *certsDict = [NSDictionary dictionaryWithContentsOfFile:certsPath];
+                pt_leave_internal_scope();
                 NSArray *certDatas = certsDict[@"certificates"];
                 if ([certDatas isKindOfClass:[NSArray class]]) {
                     for (id item in certDatas) {
@@ -799,7 +805,11 @@ int ps_should_block_host_cstr(const char *hostname) {
     }
 }
 
-__attribute__((visibility("hidden"))) BOOL ps_should_block_url(NSURL *url, BOOL *outMock200) {
+__attribute__((visibility("hidden"))) BOOL ps_should_block_url_with_rule(NSURL *url, BOOL *outMock200,
+                                                                         char *outRule, size_t outRuleCap) {
+    if (outRule != NULL && outRuleCap > 0) {
+        outRule[0] = '\0';
+    }
     if (url == nil || !ps_is_network_blocking_possibly_active()) return NO;
     @autoreleasepool {
         PSNetworkRuleSnapshot *snap = ps_get_network_rules();
@@ -816,24 +826,27 @@ __attribute__((visibility("hidden"))) BOOL ps_should_block_url(NSURL *url, BOOL 
         if (!pt_net_rule_set_eval_url(snap.ruleSet, hostCStr, urlCStr, &res)) {
             return NO;
         }
-        if (res.action == PT_NET_ACTION_BLOCK_MOCK200) {
-            if (outMock200 != NULL) {
-                *outMock200 = YES;
+        if (res.action == PT_NET_ACTION_BLOCK_MOCK200 ||
+            res.action == PT_NET_ACTION_BLOCK_FAIL ||
+            res.action == PT_NET_ACTION_BLOCK_DEFAULT) {
+            if (outRule != NULL && outRuleCap > 0 && res.matched_rule != NULL) {
+                strlcpy(outRule, res.matched_rule, outRuleCap);
             }
-            return YES;
-        }
-        if (res.action == PT_NET_ACTION_BLOCK_FAIL) {
             if (outMock200 != NULL) {
-                *outMock200 = NO;
-            }
-            return YES;
-        }
-        if (res.action == PT_NET_ACTION_BLOCK_DEFAULT) {
-            if (outMock200 != NULL) {
-                *outMock200 = snap.mock200;
+                if (res.action == PT_NET_ACTION_BLOCK_MOCK200) {
+                    *outMock200 = YES;
+                } else if (res.action == PT_NET_ACTION_BLOCK_FAIL) {
+                    *outMock200 = NO;
+                } else {
+                    *outMock200 = snap.mock200;
+                }
             }
             return YES;
         }
         return NO;
     }
+}
+
+__attribute__((visibility("hidden"))) BOOL ps_should_block_url(NSURL *url, BOOL *outMock200) {
+    return ps_should_block_url_with_rule(url, outMock200, NULL, 0);
 }

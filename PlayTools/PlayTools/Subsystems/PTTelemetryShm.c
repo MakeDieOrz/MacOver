@@ -13,11 +13,13 @@
 #include <limits.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <os/lock.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 extern void pt_enter_internal_scope(void) __attribute__((visibility("hidden")));
@@ -85,6 +87,14 @@ static _Atomic uint64_t s_inproc_mock200 = 0ULL;
 
 static _Atomic uint32_t s_bridge_connected = 0U;
 static _Atomic uint32_t s_bridge_rpc_count = 0U;
+
+static os_unfair_lock s_net_flow_lock = OS_UNFAIR_LOCK_INIT;
+static pt_telemetry_net_flow_t s_net_flow_ring[PT_TELEMETRY_NET_FLOW_SLOTS];
+static uint32_t s_net_flow_head = 0U;
+static uint32_t s_net_flow_count = 0U;
+static uint64_t s_net_flow_seq = 0ULL;
+static uint64_t s_net_flow_dropped = 0ULL;
+static _Atomic bool s_net_flow_dirty = false;
 
 static _Atomic uint32_t s_tb_numer = 0U;
 static _Atomic uint32_t s_tb_denom = 0U;
@@ -333,6 +343,16 @@ static void pt_telemetry_flush_internal(uint64_t now_ns, bool force) {
 
     pt_collect_top_k(s_svc_sysno_hits, PT_TELEMETRY_SVC_TABLE_CAP, shm->top_svc);
     pt_collect_top_k(s_sysctl_mib_hits, PT_TELEMETRY_SYSCTL_TABLE_CAP, shm->top_sysctl);
+
+    if (atomic_exchange_explicit(&s_net_flow_dirty, false, memory_order_acq_rel)) {
+        os_unfair_lock_lock(&s_net_flow_lock);
+        shm->net_flow_head = s_net_flow_head;
+        shm->net_flow_count = s_net_flow_count;
+        shm->net_flow_seq_counter = s_net_flow_seq;
+        shm->net_flow_dropped = s_net_flow_dropped;
+        memcpy(shm->net_flows, s_net_flow_ring, sizeof(s_net_flow_ring));
+        os_unfair_lock_unlock(&s_net_flow_lock);
+    }
 
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&shm->seq, seq + 2ULL, memory_order_release);
@@ -613,6 +633,56 @@ __attribute__((visibility("hidden"))) void pt_telemetry_record_inproc_net(bool u
     }
     if (changed) {
         pt_telemetry_maybe_flush_on_hit();
+    }
+}
+
+__attribute__((visibility("hidden"))) void
+pt_telemetry_record_net_flow(const char *host, uint16_t port, const char *path, uint8_t proto, uint8_t disposition,
+                             uint8_t method_id, uint8_t source_layer, const char *matched_rule) {
+    if (host == NULL || host[0] == '\0') {
+        return;
+    }
+    if (!atomic_load_explicit(&s_shm_inited, memory_order_acquire) ||
+        atomic_load_explicit(&s_shm_base, memory_order_acquire) == NULL ||
+        (atomic_load_explicit(&s_flags, memory_order_relaxed) & PT_TELEMETRY_FLAG_SAFE_MODE) != 0U) {
+        return;
+    }
+
+    struct timespec ts = {0, 0};
+    (void)clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t ts_ms = (ts.tv_sec > 0) ? ((uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L)) : 0ULL;
+
+    os_unfair_lock_lock(&s_net_flow_lock);
+    uint32_t slot = s_net_flow_head % PT_TELEMETRY_NET_FLOW_SLOTS;
+    pt_telemetry_net_flow_t *entry = &s_net_flow_ring[slot];
+    memset(entry, 0, sizeof(*entry));
+    entry->flow_seq = ++s_net_flow_seq;
+    entry->timestamp_ms = ts_ms;
+    entry->port = port;
+    entry->proto = proto;
+    entry->disposition = disposition;
+    entry->method_id = method_id;
+    entry->source_layer = source_layer;
+    strlcpy(entry->host, host, sizeof(entry->host));
+    if (path != NULL && path[0] != '\0') {
+        strlcpy(entry->path, path, sizeof(entry->path));
+    }
+    if (matched_rule != NULL && matched_rule[0] != '\0') {
+        strlcpy(entry->matched_rule, matched_rule, sizeof(entry->matched_rule));
+    }
+    s_net_flow_head = (slot + 1U) % PT_TELEMETRY_NET_FLOW_SLOTS;
+    if (s_net_flow_count < PT_TELEMETRY_NET_FLOW_SLOTS) {
+        s_net_flow_count++;
+    } else {
+        s_net_flow_dropped++;
+    }
+    atomic_store_explicit(&s_net_flow_dirty, true, memory_order_release);
+    os_unfair_lock_unlock(&s_net_flow_lock);
+
+    uint64_t now_ns = pt_continuous_ns_now();
+    uint64_t prev_flush = atomic_load_explicit(&s_last_flush_ns, memory_order_relaxed);
+    if (prev_flush == 0ULL || (now_ns > prev_flush && (now_ns - prev_flush) >= 150000000ULL)) {
+        pt_telemetry_flush_internal(now_ns, true);
     }
 }
 

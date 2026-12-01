@@ -7,6 +7,7 @@
 
 __attribute__((visibility("hidden"))) NSString * const kPSWKEnvScriptMarker = @"/*__pt_wk_env_v1__*/";
 __attribute__((visibility("hidden"))) NSString * const kPSWKVFileScriptMarker = @"/*__pt_wk_vfile_v1__*/";
+__attribute__((visibility("hidden"))) NSString * const kPSWKGeoScriptMarker = @"/*__pt_wk_geo_v1__*/";
 
 static NSString *ps_js_quote_nsstring(NSString *str) {
     NSString *safe = (str != nil) ? str : @"";
@@ -2650,4 +2651,129 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_vfile_user_script_so
         kPSWKVFileScriptMarker,
         ps_js_quote_nsstring(ps_wk_env_guard_nonce()),
         ps_js_quote_nsstring(ps_wk_vfile_guard_nonce())];
+}
+
+__attribute__((visibility("hidden")))
+NSString *ps_build_wk_geolocation_override_js(double lat,
+                                              double lon,
+                                              double alt,
+                                              double acc,
+                                              double vAcc,
+                                              double speed,
+                                              double course) {
+    NSString *headingExpr = (course >= 0.0 && isfinite(course))
+        ? [NSString stringWithFormat:@"%.4f", course]
+        : @"null";
+    NSString *speedExpr = (speed >= 0.0 && isfinite(speed))
+        ? [NSString stringWithFormat:@"%.4f", speed]
+        : @"null";
+    double effHAcc = fmax(1.0, isfinite(acc) ? acc : 6.5);
+    double effVAcc = isfinite(vAcc) ? fmax(effHAcc + 0.8, vAcc) : (effHAcc * 1.48);
+    NSString *nonceKey = [NSString stringWithFormat:@"%@g", ps_wk_env_guard_nonce()];
+    return [NSString stringWithFormat:
+        @"%@\n"
+        "(function(){\n"
+        "  const stateKey = %@;\n"
+        "  const coordsData = {\n"
+        "    latitude: %.8f,\n"
+        "    longitude: %.8f,\n"
+        "    altitude: %.3f,\n"
+        "    accuracy: %.3f,\n"
+        "    altitudeAccuracy: %.3f,\n"
+        "    heading: %@,\n"
+        "    speed: %@\n"
+        "  };\n"
+        "  function makePos(c) {\n"
+        "    const cObj = {};\n"
+        "    for (const k of ['latitude','longitude','altitude','accuracy','altitudeAccuracy','heading','speed']) {\n"
+        "      const val = c[k];\n"
+        "      Object.defineProperty(cObj, k, { get: () => val, enumerable: true, configurable: true });\n"
+        "    }\n"
+        "    if (typeof Symbol === 'function' && Symbol.toStringTag) {\n"
+        "      Object.defineProperty(cObj, Symbol.toStringTag, { value: 'GeolocationCoordinates', configurable: true });\n"
+        "    }\n"
+        "    const ts = Date.now();\n"
+        "    const pObj = {};\n"
+        "    Object.defineProperty(pObj, 'coords', { get: () => cObj, enumerable: true, configurable: true });\n"
+        "    Object.defineProperty(pObj, 'timestamp', { get: () => ts, enumerable: true, configurable: true });\n"
+        "    if (typeof Symbol === 'function' && Symbol.toStringTag) {\n"
+        "      Object.defineProperty(pObj, Symbol.toStringTag, { value: 'GeolocationPosition', configurable: true });\n"
+        "    }\n"
+        "    return pObj;\n"
+        "  }\n"
+        "  let st = globalThis[stateKey];\n"
+        "  if (!st) {\n"
+        "    st = { coords: coordsData, watches: new Map(), nextWatchId: 1 };\n"
+        "    try {\n"
+        "      Object.defineProperty(globalThis, stateKey, {\n"
+        "        value: st, enumerable: false, configurable: true, writable: true\n"
+        "      });\n"
+        "    } catch (_) { globalThis[stateKey] = st; }\n"
+        "  } else {\n"
+        "    st.coords = coordsData;\n"
+        "    st.watches.forEach((cb) => {\n"
+        "      try { cb(makePos(st.coords)); } catch (_) {}\n"
+        "    });\n"
+        "    return;\n"
+        "  }\n"
+        "  const nav = (typeof navigator !== 'undefined') ? navigator : null;\n"
+        "  const geo = nav && nav.geolocation;\n"
+        "  if (!geo) return;\n"
+        "  const fnToStrMap = new WeakMap();\n"
+        "  const rawToString = Function.prototype.toString;\n"
+        "  function tagNative(fn, name) {\n"
+        "    const s = 'function ' + name + '() {\\n    [native code]\\n}';\n"
+        "    fnToStrMap.set(fn, s);\n"
+        "    try { Object.defineProperty(fn, 'name', { value: name, configurable: true }); } catch (_) {}\n"
+        "    try {\n"
+        "      Object.defineProperty(fn, 'toString', {\n"
+        "        value: function() { return s; }, configurable: true, writable: true\n"
+        "      });\n"
+        "    } catch (_) {}\n"
+        "    return fn;\n"
+        "  }\n"
+        "  if (!Function.prototype.__ptGeoToStrPatched) {\n"
+        "    try {\n"
+        "      const patchedToString = function() {\n"
+        "        if (fnToStrMap.has(this)) return fnToStrMap.get(this);\n"
+        "        return rawToString.call(this);\n"
+        "      };\n"
+        "      Object.defineProperty(Function.prototype, 'toString', {\n"
+        "        value: patchedToString, configurable: true, writable: true\n"
+        "      });\n"
+        "      Object.defineProperty(Function.prototype, '__ptGeoToStrPatched', { value: true, enumerable: false });\n"
+        "    } catch (_) {}\n"
+        "  }\n"
+        "  function natDelay() { return 45 + Math.floor(Math.random() * 115); }\n"
+        "  const patchedGet = tagNative(({ getCurrentPosition(ok, err) {\n"
+        "    if (typeof ok === 'function') setTimeout(() => ok(makePos(st.coords)), natDelay());\n"
+        "  } }).getCurrentPosition, 'getCurrentPosition');\n"
+        "  const patchedWatch = tagNative(({ watchPosition(ok, err) {\n"
+        "    const id = st.nextWatchId++;\n"
+        "    if (typeof ok === 'function') {\n"
+        "      st.watches.set(id, ok);\n"
+        "      setTimeout(() => ok(makePos(st.coords)), natDelay());\n"
+        "    }\n"
+        "    return id;\n"
+        "  } }).watchPosition, 'watchPosition');\n"
+        "  const patchedClear = tagNative(({ clearWatch(id) { st.watches.delete(id); } }).clearWatch, 'clearWatch');\n"
+        "  try {\n"
+        "    Object.defineProperty(geo, 'getCurrentPosition', { value: patchedGet, configurable: true, writable: true });\n"
+        "    Object.defineProperty(geo, 'watchPosition', { value: patchedWatch, configurable: true, writable: true });\n"
+        "    Object.defineProperty(geo, 'clearWatch', { value: patchedClear, configurable: true, writable: true });\n"
+        "  } catch (_) {\n"
+        "    try { geo.getCurrentPosition = patchedGet; } catch (_) {}\n"
+        "    try { geo.watchPosition = patchedWatch; } catch (_) {}\n"
+        "    try { geo.clearWatch = patchedClear; } catch (_) {}\n"
+        "  }\n"
+        "})();",
+        kPSWKGeoScriptMarker,
+        ps_js_quote_nsstring(nonceKey),
+        lat,
+        lon,
+        isfinite(alt) ? alt : 15.0,
+        effHAcc,
+        effVAcc,
+        headingExpr,
+        speedExpr];
 }

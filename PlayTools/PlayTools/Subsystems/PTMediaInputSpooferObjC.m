@@ -1489,8 +1489,19 @@ static id ps_vcam_nil_getter(id self, SEL _cmd) {
     return nil;
 }
 
+static BOOL ps_vcam_supports_preset(id self, SEL _cmd, id preset) {
+    (void)_cmd; (void)preset;
+    return pt_vcam_feed_is_enabled_for_position(ps_vcam_position(self, NULL));
+}
+
 static BOOL ps_vcam_lockForConfiguration(id self, SEL _cmd, NSError **outError) {
-    (void)self; (void)_cmd;
+    (void)_cmd;
+    if (pt_vcam_feed_is_enabled_for_position(ps_vcam_position(self, NULL))) {
+        if (outError != NULL) {
+            *outError = nil;
+        }
+        return YES;
+    }
     if (outError != NULL) {
         *outError = [NSError errorWithDomain:@"AVFoundationErrorDomain"
                                         code:-11814
@@ -1581,7 +1592,7 @@ static Class ps_virtual_capture_device_class(void) {
         ps_vcam_add_registered_method(cls, avCls, sel_registerName("isFocusModeSupported:"), (IMP)ps_vcam_return_no_arg1, "B@:q");
         ps_vcam_add_registered_method(cls, avCls, sel_registerName("isExposureModeSupported:"), (IMP)ps_vcam_return_no_arg1, "B@:q");
         ps_vcam_add_registered_method(cls, avCls, sel_registerName("isWhiteBalanceModeSupported:"), (IMP)ps_vcam_return_no_arg1, "B@:q");
-        ps_vcam_add_registered_method(cls, avCls, sel_registerName("supportsAVCaptureSessionPreset:"), (IMP)ps_vcam_return_no_obj, "B@:@");
+        ps_vcam_add_registered_method(cls, avCls, sel_registerName("supportsAVCaptureSessionPreset:"), (IMP)ps_vcam_supports_preset, "B@:@");
         ps_vcam_add_registered_method(cls, avCls, @selector(description), (IMP)ps_vcam_description, "@@:");
         objc_registerClassPair(cls);
         pt_register_hidden_class("PSVirtualCaptureDevice");
@@ -2205,6 +2216,15 @@ static NSArray *ps_filter_capture_devices(NSArray *devices, BOOL isAppCaller) {
 
 + (id) pm_ps_av_deviceInputWithDevice:(id)device error:(NSError **)outError {
     if (ps_is_virtual_capture_device(device)) {
+        if (pt_vcam_feed_is_enabled_for_position(ps_vcam_position(device, NULL))) {
+            id virtInput = pt_vcam_create_virtual_device_input(device);
+            if (virtInput != nil) {
+                if (outError != NULL) {
+                    *outError = nil;
+                }
+                return virtInput;
+            }
+        }
         if (outError != NULL) {
             *outError = [NSError errorWithDomain:@"AVFoundationErrorDomain"
                                             code:-11814
@@ -2217,6 +2237,15 @@ static NSArray *ps_filter_capture_devices(NSArray *devices, BOOL isAppCaller) {
 
 - (id) pm_ps_av_initWithDevice:(id)device error:(NSError **)outError {
     if (ps_is_virtual_capture_device(device)) {
+        if (pt_vcam_feed_is_enabled_for_position(ps_vcam_position(device, NULL))) {
+            id virtInput = pt_vcam_create_virtual_device_input(device);
+            if (virtInput != nil) {
+                if (outError != NULL) {
+                    *outError = nil;
+                }
+                return virtInput;
+            }
+        }
         if (outError != NULL) {
             *outError = [NSError errorWithDomain:@"AVFoundationErrorDomain"
                                             code:-11814
@@ -2943,6 +2972,7 @@ __attribute__((visibility("hidden"))) void ps_install_avcapture_hooks_if_loaded(
     if (avAllDone) {
         atomic_store_explicit(&s_av_all_hooks_done, true, memory_order_release);
     }
+    ps_install_vcam_feed_hooks_if_loaded();
 }
 
 

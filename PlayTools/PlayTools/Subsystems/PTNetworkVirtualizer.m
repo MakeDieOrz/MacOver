@@ -778,6 +778,188 @@ static NSInteger s_ptSharedSessionProxyPort = 0;
 static BOOL s_ptSharedSessionProxyIsSOCKS5 = NO;
 static BOOL s_ptSharedSessionHasCustomCerts = NO;
 static _Thread_local BOOL t_ptCreatingSharedSession = NO;
+static _Thread_local BOOL t_ptLoggingURLSessionFlow = NO;
+
+#define PT_NET_FLOW_DEDUP_SLOTS 16U
+#define PT_NET_FLOW_DEDUP_WINDOW_NS 1500000000ULL
+
+typedef struct {
+    char host[96];
+    uint16_t port;
+    uint8_t source_layer;
+    uint64_t timestamp_ns;
+} pt_net_flow_dedup_entry_t;
+
+static os_unfair_lock s_ptNetFlowDedupLock = OS_UNFAIR_LOCK_INIT;
+static pt_net_flow_dedup_entry_t s_ptNetFlowDedup[PT_NET_FLOW_DEDUP_SLOTS];
+static uint32_t s_ptNetFlowDedupCursor = 0U;
+
+static BOOL ps_is_loopback_host_cstr(const char *host) {
+    if (host == NULL || host[0] == '\0') {
+        return YES;
+    }
+    if (strcasecmp(host, "localhost") == 0 ||
+        strncmp(host, "127.", 4) == 0 ||
+        strcmp(host, "::1") == 0 ||
+        strcmp(host, "0.0.0.0") == 0 ||
+        strcmp(host, "::") == 0) {
+        return YES;
+    }
+    return NO;
+}
+
+__attribute__((visibility("hidden"))) BOOL pt_net_flow_was_recently_recorded(const char *host, uint16_t port,
+                                                                             uint8_t new_source_layer) {
+    if (ps_is_loopback_host_cstr(host)) {
+        return YES;
+    }
+    if (new_source_layer == PT_NET_FLOW_SRC_URLSESSION) {
+        return NO;
+    }
+    uint64_t now_ns = pt_telemetry_continuous_ns_now();
+    BOOL suppressed = NO;
+    os_unfair_lock_lock(&s_ptNetFlowDedupLock);
+    for (uint32_t i = 0; i < PT_NET_FLOW_DEDUP_SLOTS; i++) {
+        const pt_net_flow_dedup_entry_t *e = &s_ptNetFlowDedup[i];
+        if (e->host[0] == '\0' || e->timestamp_ns == 0ULL) {
+            continue;
+        }
+        if (now_ns > e->timestamp_ns && (now_ns - e->timestamp_ns) > PT_NET_FLOW_DEDUP_WINDOW_NS) {
+            continue;
+        }
+        if (e->port == port &&
+            e->source_layer < new_source_layer &&
+            strcasecmp(e->host, host) == 0) {
+            suppressed = YES;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&s_ptNetFlowDedupLock);
+    return suppressed;
+}
+
+__attribute__((visibility("hidden"))) void pt_net_flow_emit_deduped(const char *host, uint16_t port,
+                                                                    const char *path, uint8_t proto,
+                                                                    uint8_t disposition, uint8_t method_id,
+                                                                    uint8_t source_layer, const char *matched_rule) {
+    if (ps_is_loopback_host_cstr(host)) {
+        return;
+    }
+    if (disposition == PT_NET_FLOW_DISP_DIRECT &&
+        pt_net_flow_was_recently_recorded(host, port, source_layer)) {
+        return;
+    }
+    uint64_t now_ns = pt_telemetry_continuous_ns_now();
+    os_unfair_lock_lock(&s_ptNetFlowDedupLock);
+    pt_net_flow_dedup_entry_t *slot = &s_ptNetFlowDedup[s_ptNetFlowDedupCursor % PT_NET_FLOW_DEDUP_SLOTS];
+    strlcpy(slot->host, host, sizeof(slot->host));
+    slot->port = port;
+    slot->source_layer = source_layer;
+    slot->timestamp_ns = now_ns;
+    s_ptNetFlowDedupCursor = (s_ptNetFlowDedupCursor + 1U) % PT_NET_FLOW_DEDUP_SLOTS;
+    os_unfair_lock_unlock(&s_ptNetFlowDedupLock);
+
+    pt_telemetry_record_net_flow(host, port, path, proto, disposition, method_id, source_layer, matched_rule);
+}
+
+static uint8_t ps_net_flow_method_id(NSString *method) {
+    if (method.length == 0) {
+        return PT_NET_FLOW_METHOD_GET;
+    }
+    if ([method caseInsensitiveCompare:@"GET"] == NSOrderedSame) return PT_NET_FLOW_METHOD_GET;
+    if ([method caseInsensitiveCompare:@"POST"] == NSOrderedSame) return PT_NET_FLOW_METHOD_POST;
+    if ([method caseInsensitiveCompare:@"PUT"] == NSOrderedSame) return PT_NET_FLOW_METHOD_PUT;
+    if ([method caseInsensitiveCompare:@"DELETE"] == NSOrderedSame) return PT_NET_FLOW_METHOD_DELETE;
+    if ([method caseInsensitiveCompare:@"HEAD"] == NSOrderedSame) return PT_NET_FLOW_METHOD_HEAD;
+    if ([method caseInsensitiveCompare:@"PATCH"] == NSOrderedSame) return PT_NET_FLOW_METHOD_PATCH;
+    if ([method caseInsensitiveCompare:@"OPTIONS"] == NSOrderedSame) return PT_NET_FLOW_METHOD_OPTIONS;
+    if ([method caseInsensitiveCompare:@"CONNECT"] == NSOrderedSame) return PT_NET_FLOW_METHOD_CONNECT;
+    return PT_NET_FLOW_METHOD_GET;
+}
+
+static BOOL ps_net_flow_url_parts(NSURL *url, uint8_t *outProto, uint16_t *outPort,
+                                  NSString **outHost, NSString **outPath) {
+    if (url == nil) {
+        return NO;
+    }
+    NSString *scheme = url.scheme.lowercaseString;
+    if (scheme.length == 0) {
+        return NO;
+    }
+    uint8_t proto = 0;
+    uint16_t defaultPort = 0;
+    if ([scheme isEqualToString:@"http"]) {
+        proto = PT_NET_FLOW_PROTO_HTTP;
+        defaultPort = 80;
+    } else if ([scheme isEqualToString:@"https"]) {
+        proto = PT_NET_FLOW_PROTO_HTTPS;
+        defaultPort = 443;
+    } else if ([scheme isEqualToString:@"ws"]) {
+        proto = PT_NET_FLOW_PROTO_WS;
+        defaultPort = 80;
+    } else if ([scheme isEqualToString:@"wss"]) {
+        proto = PT_NET_FLOW_PROTO_WSS;
+        defaultPort = 443;
+    } else {
+        return NO;
+    }
+    NSString *host = url.host;
+    if (host.length == 0) {
+        return NO;
+    }
+    uint16_t port = (url.port != nil && url.port.unsignedShortValue > 0)
+        ? url.port.unsignedShortValue
+        : defaultPort;
+    NSString *path = url.path;
+    if (path.length == 0) {
+        path = @"/";
+    }
+    if (url.query.length > 0) {
+        path = [NSString stringWithFormat:@"%@?%@", path, url.query];
+    }
+    if (outProto != NULL) *outProto = proto;
+    if (outPort != NULL) *outPort = port;
+    if (outHost != NULL) *outHost = host;
+    if (outPath != NULL) *outPath = path;
+    return YES;
+}
+
+static void ps_record_urlsession_flow(NSURL *url, NSString *httpMethod, BOOL isWebSocket, const void *caller) {
+    if (t_ptLoggingURLSessionFlow || url == nil || [PTSafeMode isActive] ||
+        ps_is_effective_system_or_playtools_caller(caller)) {
+        return;
+    }
+    uint8_t proto = 0;
+    uint16_t port = 0;
+    NSString *host = nil;
+    NSString *path = nil;
+    if (!ps_net_flow_url_parts(url, &proto, &port, &host, &path)) {
+        return;
+    }
+    if (isWebSocket) {
+        if (proto == PT_NET_FLOW_PROTO_HTTP) proto = PT_NET_FLOW_PROTO_WS;
+        else if (proto == PT_NET_FLOW_PROTO_HTTPS) proto = PT_NET_FLOW_PROTO_WSS;
+    }
+    const char *hostCStr = [host UTF8String];
+    if (ps_is_loopback_host_cstr(hostCStr)) {
+        return;
+    }
+    PSNetworkRuleSnapshot *snap = ps_get_network_snapshot();
+    if (snap != nil && snap.proxyHost.length > 0 &&
+        strcasecmp(hostCStr, snap.proxyHost.UTF8String) == 0 &&
+        (NSInteger)port == snap.proxyPort) {
+        return;
+    }
+    // Defer requests handled by LocalMITMProxyServer so entries aren't duplicated.
+    if (snap != nil && snap.isBuiltInMITM && snap.proxyPort > 0 && snap.proxyHost.length > 0) {
+        return;
+    }
+    if (snap != nil && snap.enabled && ps_should_block_url(url, NULL)) {
+        return;
+    }
+    pt_net_flow_emit_deduped(hostCStr, port, [path UTF8String], proto, PT_NET_FLOW_DISP_DIRECT,
+                             ps_net_flow_method_id(httpMethod), PT_NET_FLOW_SRC_URLSESSION, NULL);
+}
 
 __attribute__((visibility("hidden")))
 @interface PSSwizzleHooks (PlayShadowNetwork)
@@ -1015,6 +1197,140 @@ __attribute__((visibility("hidden")))
     return del;
 }
 
+- (NSURLSessionDataTask *) pm_ps_dataTaskWithRequest:(NSURLRequest *)request {
+    ps_record_urlsession_flow(request.URL, request.HTTPMethod, NO, __builtin_return_address(0));
+    BOOL prev = t_ptLoggingURLSessionFlow;
+    t_ptLoggingURLSessionFlow = YES;
+    NSURLSessionDataTask *task = [self pm_ps_dataTaskWithRequest:request];
+    t_ptLoggingURLSessionFlow = prev;
+    return task;
+}
+
+- (NSURLSessionDataTask *) pm_ps_dataTaskWithRequest:(NSURLRequest *)request
+                                   completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
+    ps_record_urlsession_flow(request.URL, request.HTTPMethod, NO, __builtin_return_address(0));
+    BOOL prev = t_ptLoggingURLSessionFlow;
+    t_ptLoggingURLSessionFlow = YES;
+    NSURLSessionDataTask *task = [self pm_ps_dataTaskWithRequest:request completionHandler:completionHandler];
+    t_ptLoggingURLSessionFlow = prev;
+    return task;
+}
+
+- (NSURLSessionDataTask *) pm_ps_dataTaskWithURL:(NSURL *)url {
+    ps_record_urlsession_flow(url, @"GET", NO, __builtin_return_address(0));
+    BOOL prev = t_ptLoggingURLSessionFlow;
+    t_ptLoggingURLSessionFlow = YES;
+    NSURLSessionDataTask *task = [self pm_ps_dataTaskWithURL:url];
+    t_ptLoggingURLSessionFlow = prev;
+    return task;
+}
+
+- (NSURLSessionDataTask *) pm_ps_dataTaskWithURL:(NSURL *)url
+                               completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
+    ps_record_urlsession_flow(url, @"GET", NO, __builtin_return_address(0));
+    BOOL prev = t_ptLoggingURLSessionFlow;
+    t_ptLoggingURLSessionFlow = YES;
+    NSURLSessionDataTask *task = [self pm_ps_dataTaskWithURL:url completionHandler:completionHandler];
+    t_ptLoggingURLSessionFlow = prev;
+    return task;
+}
+
+- (NSURLSessionUploadTask *) pm_ps_uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData {
+    ps_record_urlsession_flow(request.URL, request.HTTPMethod ?: @"POST", NO, __builtin_return_address(0));
+    BOOL prev = t_ptLoggingURLSessionFlow;
+    t_ptLoggingURLSessionFlow = YES;
+    NSURLSessionUploadTask *task = [self pm_ps_uploadTaskWithRequest:request fromData:bodyData];
+    t_ptLoggingURLSessionFlow = prev;
+    return task;
+}
+
+- (NSURLSessionUploadTask *) pm_ps_uploadTaskWithRequest:(NSURLRequest *)request
+                                                fromData:(NSData *)bodyData
+                                       completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
+    ps_record_urlsession_flow(request.URL, request.HTTPMethod ?: @"POST", NO, __builtin_return_address(0));
+    BOOL prev = t_ptLoggingURLSessionFlow;
+    t_ptLoggingURLSessionFlow = YES;
+    NSURLSessionUploadTask *task = [self pm_ps_uploadTaskWithRequest:request fromData:bodyData completionHandler:completionHandler];
+    t_ptLoggingURLSessionFlow = prev;
+    return task;
+}
+
+- (NSURLSessionUploadTask *) pm_ps_uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL {
+    ps_record_urlsession_flow(request.URL, request.HTTPMethod ?: @"POST", NO, __builtin_return_address(0));
+    BOOL prev = t_ptLoggingURLSessionFlow;
+    t_ptLoggingURLSessionFlow = YES;
+    NSURLSessionUploadTask *task = [self pm_ps_uploadTaskWithRequest:request fromFile:fileURL];
+    t_ptLoggingURLSessionFlow = prev;
+    return task;
+}
+
+- (NSURLSessionUploadTask *) pm_ps_uploadTaskWithRequest:(NSURLRequest *)request
+                                                fromFile:(NSURL *)fileURL
+                                       completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
+    ps_record_urlsession_flow(request.URL, request.HTTPMethod ?: @"POST", NO, __builtin_return_address(0));
+    BOOL prev = t_ptLoggingURLSessionFlow;
+    t_ptLoggingURLSessionFlow = YES;
+    NSURLSessionUploadTask *task = [self pm_ps_uploadTaskWithRequest:request fromFile:fileURL completionHandler:completionHandler];
+    t_ptLoggingURLSessionFlow = prev;
+    return task;
+}
+
+- (NSURLSessionDownloadTask *) pm_ps_downloadTaskWithRequest:(NSURLRequest *)request {
+    ps_record_urlsession_flow(request.URL, request.HTTPMethod, NO, __builtin_return_address(0));
+    BOOL prev = t_ptLoggingURLSessionFlow;
+    t_ptLoggingURLSessionFlow = YES;
+    NSURLSessionDownloadTask *task = [self pm_ps_downloadTaskWithRequest:request];
+    t_ptLoggingURLSessionFlow = prev;
+    return task;
+}
+
+- (NSURLSessionDownloadTask *) pm_ps_downloadTaskWithRequest:(NSURLRequest *)request
+                                           completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))completionHandler {
+    ps_record_urlsession_flow(request.URL, request.HTTPMethod, NO, __builtin_return_address(0));
+    BOOL prev = t_ptLoggingURLSessionFlow;
+    t_ptLoggingURLSessionFlow = YES;
+    NSURLSessionDownloadTask *task = [self pm_ps_downloadTaskWithRequest:request completionHandler:completionHandler];
+    t_ptLoggingURLSessionFlow = prev;
+    return task;
+}
+
+- (NSURLSessionDownloadTask *) pm_ps_downloadTaskWithURL:(NSURL *)url {
+    ps_record_urlsession_flow(url, @"GET", NO, __builtin_return_address(0));
+    BOOL prev = t_ptLoggingURLSessionFlow;
+    t_ptLoggingURLSessionFlow = YES;
+    NSURLSessionDownloadTask *task = [self pm_ps_downloadTaskWithURL:url];
+    t_ptLoggingURLSessionFlow = prev;
+    return task;
+}
+
+- (NSURLSessionDownloadTask *) pm_ps_downloadTaskWithURL:(NSURL *)url
+                                       completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))completionHandler {
+    ps_record_urlsession_flow(url, @"GET", NO, __builtin_return_address(0));
+    BOOL prev = t_ptLoggingURLSessionFlow;
+    t_ptLoggingURLSessionFlow = YES;
+    NSURLSessionDownloadTask *task = [self pm_ps_downloadTaskWithURL:url completionHandler:completionHandler];
+    t_ptLoggingURLSessionFlow = prev;
+    return task;
+}
+
+- (NSURLSessionWebSocketTask *) pm_ps_webSocketTaskWithRequest:(NSURLRequest *)request {
+    ps_record_urlsession_flow(request.URL, request.HTTPMethod ?: @"GET", YES, __builtin_return_address(0));
+    BOOL prev = t_ptLoggingURLSessionFlow;
+    t_ptLoggingURLSessionFlow = YES;
+    NSURLSessionWebSocketTask *task = [self pm_ps_webSocketTaskWithRequest:request];
+    t_ptLoggingURLSessionFlow = prev;
+    return task;
+}
+
+- (NSURLSessionWebSocketTask *) pm_ps_webSocketTaskWithURL:(NSURL *)url {
+    ps_record_urlsession_flow(url, @"GET", YES, __builtin_return_address(0));
+    BOOL prev = t_ptLoggingURLSessionFlow;
+    t_ptLoggingURLSessionFlow = YES;
+    NSURLSessionWebSocketTask *task = [self pm_ps_webSocketTaskWithURL:url];
+    t_ptLoggingURLSessionFlow = prev;
+    return task;
+}
+
 @end
 
 
@@ -1075,8 +1391,9 @@ __attribute__((visibility("hidden")))
     atomic_store_explicit(&_cancelled, false, memory_order_relaxed);
     BOOL mock200 = atomic_load_explicit(&s_net_mock200_cached, memory_order_relaxed);
     NSURL *reqURL = self.request.URL;
+    char ruleBuf[32] = {0};
     if (reqURL != nil) {
-        (void)ps_should_block_url(reqURL, &mock200);
+        (void)ps_should_block_url_with_rule(reqURL, &mock200, ruleBuf, sizeof(ruleBuf));
     }
     NSString *scheme = reqURL.scheme;
     NSString *upgradeHdr = [self.request valueForHTTPHeaderField:@"Upgrade"];
@@ -1091,6 +1408,27 @@ __attribute__((visibility("hidden")))
     }
     pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
     pt_telemetry_record_inproc_net(true, false, mock200 ? true : false);
+    if (reqURL != nil) {
+        uint8_t proto = 0;
+        uint16_t port = 0;
+        NSString *host = nil;
+        NSString *path = nil;
+        if (ps_net_flow_url_parts(reqURL, &proto, &port, &host, &path)) {
+            if (upgradeHdr != nil && [upgradeHdr caseInsensitiveCompare:@"websocket"] == NSOrderedSame) {
+                proto = (proto == PT_NET_FLOW_PROTO_HTTPS) ? PT_NET_FLOW_PROTO_WSS : PT_NET_FLOW_PROTO_WS;
+            }
+            pt_net_flow_emit_deduped(
+                [host UTF8String],
+                port,
+                [path UTF8String],
+                proto,
+                mock200 ? PT_NET_FLOW_DISP_MOCK200 : PT_NET_FLOW_DISP_BLOCKED,
+                ps_net_flow_method_id(self.request.HTTPMethod),
+                PT_NET_FLOW_SRC_URLSESSION,
+                ruleBuf[0] != '\0' ? ruleBuf : NULL
+            );
+        }
+    }
     if (mock200) {
         static NSData *s_mockBody = nil;
         static dispatch_once_t onceToken;
@@ -1189,6 +1527,24 @@ __attribute__((visibility("hidden"))) void ps_install_network_blocker_hooks(void
     ps_swizzle_class_method(sessionCls, @selector(sessionWithConfiguration:), @selector(pm_sessionWithConfiguration:));
     ps_swizzle_class_method(sessionCls, @selector(sessionWithConfiguration:delegate:delegateQueue:), @selector(pm_sessionWithConfiguration:delegate:delegateQueue:));
     ps_swizzle_instance_method(sessionCls, @selector(delegate), @selector(pm_ps_sessionDelegate));
+    ps_swizzle_instance_method(sessionCls, @selector(dataTaskWithRequest:), @selector(pm_ps_dataTaskWithRequest:));
+    ps_swizzle_instance_method(sessionCls, @selector(dataTaskWithRequest:completionHandler:), @selector(pm_ps_dataTaskWithRequest:completionHandler:));
+    ps_swizzle_instance_method(sessionCls, @selector(dataTaskWithURL:), @selector(pm_ps_dataTaskWithURL:));
+    ps_swizzle_instance_method(sessionCls, @selector(dataTaskWithURL:completionHandler:), @selector(pm_ps_dataTaskWithURL:completionHandler:));
+    ps_swizzle_instance_method(sessionCls, @selector(uploadTaskWithRequest:fromData:), @selector(pm_ps_uploadTaskWithRequest:fromData:));
+    ps_swizzle_instance_method(sessionCls, @selector(uploadTaskWithRequest:fromData:completionHandler:), @selector(pm_ps_uploadTaskWithRequest:fromData:completionHandler:));
+    ps_swizzle_instance_method(sessionCls, @selector(uploadTaskWithRequest:fromFile:), @selector(pm_ps_uploadTaskWithRequest:fromFile:));
+    ps_swizzle_instance_method(sessionCls, @selector(uploadTaskWithRequest:fromFile:completionHandler:), @selector(pm_ps_uploadTaskWithRequest:fromFile:completionHandler:));
+    ps_swizzle_instance_method(sessionCls, @selector(downloadTaskWithRequest:), @selector(pm_ps_downloadTaskWithRequest:));
+    ps_swizzle_instance_method(sessionCls, @selector(downloadTaskWithRequest:completionHandler:), @selector(pm_ps_downloadTaskWithRequest:completionHandler:));
+    ps_swizzle_instance_method(sessionCls, @selector(downloadTaskWithURL:), @selector(pm_ps_downloadTaskWithURL:));
+    ps_swizzle_instance_method(sessionCls, @selector(downloadTaskWithURL:completionHandler:), @selector(pm_ps_downloadTaskWithURL:completionHandler:));
+    if ([sessionCls instancesRespondToSelector:@selector(webSocketTaskWithRequest:)]) {
+        ps_swizzle_instance_method(sessionCls, @selector(webSocketTaskWithRequest:), @selector(pm_ps_webSocketTaskWithRequest:));
+    }
+    if ([sessionCls instancesRespondToSelector:@selector(webSocketTaskWithURL:)]) {
+        ps_swizzle_instance_method(sessionCls, @selector(webSocketTaskWithURL:), @selector(pm_ps_webSocketTaskWithURL:));
+    }
     Class taskCls = objc_getClass("NSURLSessionTask");
     if (taskCls != Nil) {
         if ([taskCls instancesRespondToSelector:@selector(setDelegate:)]) {
@@ -1707,6 +2063,8 @@ static NW_RETURNS_RETAINED nw_parameters_t pt_nw_parameters_create_secure_tcp(
     return params;
 }
 
+static BOOL ps_nw_is_app_caller(const void *caller);
+
 static NW_RETURNS_RETAINED nw_connection_t pt_nw_connection_create(
     nw_endpoint_t endpoint,
     nw_parameters_t parameters
@@ -1714,13 +2072,16 @@ static NW_RETURNS_RETAINED nw_connection_t pt_nw_connection_create(
     if (endpoint == nil || parameters == nil) {
         return nil;
     }
+    const void *caller = __builtin_return_address(0);
     nw_endpoint_t effectiveEndpoint = endpoint;
     nw_parameters_t effectiveParams = parameters;
-    PSNetworkRuleSnapshot *snap = [PTSafeMode isActive] ? nil : ps_get_network_snapshot();
+    BOOL isSafeMode = [PTSafeMode isActive];
+    PSNetworkRuleSnapshot *snap = isSafeMode ? nil : ps_get_network_snapshot();
     BOOL hasProxy = (snap != nil && snap.proxyHost.length > 0 && snap.proxyPort > 0);
     BOOL hasRules = (snap != nil && snap.enabled &&
                      (snap.hostRuleCount > 0 || snap.urlRuleCount > 0 || snap.regexRuleCount > 0));
-    if (hasProxy || hasRules) {
+    BOOL isAppCaller = (!isSafeMode && ps_nw_is_app_caller(caller));
+    if (hasProxy || hasRules || isAppCaller) {
         nw_endpoint_type_t endpointType = nw_endpoint_get_type(endpoint);
         const char *host = NULL;
         uint16_t port = 0;
@@ -1738,16 +2099,18 @@ static NW_RETURNS_RETAINED nw_connection_t pt_nw_connection_create(
                     host = parsedURL.host.UTF8String;
                     if (parsedURL.port != nil) {
                         port = (uint16_t)parsedURL.port.unsignedShortValue;
-                    } else if ([parsedURL.scheme caseInsensitiveCompare:@"https"] == NSOrderedSame) {
+                    } else if ([parsedURL.scheme caseInsensitiveCompare:@"https"] == NSOrderedSame ||
+                               [parsedURL.scheme caseInsensitiveCompare:@"wss"] == NSOrderedSame) {
                         port = 443;
-                    } else if ([parsedURL.scheme caseInsensitiveCompare:@"http"] == NSOrderedSame) {
+                    } else if ([parsedURL.scheme caseInsensitiveCompare:@"http"] == NSOrderedSame ||
+                               [parsedURL.scheme caseInsensitiveCompare:@"ws"] == NSOrderedSame) {
                         port = 80;
                     }
                     eligibleTarget = !ps_is_loopback_proxy_url((__bridge CFURLRef)parsedURL, snap);
                 }
             }
         }
-        if (eligibleTarget) {
+        if (eligibleTarget && host != NULL && host[0] != '\0') {
             BOOL isUDP = NO;
             nw_protocol_stack_t stack = nw_parameters_copy_default_protocol_stack(parameters);
             if (stack != nil) {
@@ -1760,12 +2123,13 @@ static NW_RETURNS_RETAINED nw_connection_t pt_nw_connection_create(
                     }
                 }
             }
+            BOOL blockedFlow = NO;
             if (isUDP) {
                 BOOL shouldBlockUDP = NO;
                 if (hasRules) {
                     if (parsedURL != nil && ps_should_block_url(parsedURL, NULL)) {
                         shouldBlockUDP = YES;
-                    } else if (host != NULL && ps_should_block_host_cstr(host) != 0) {
+                    } else if (ps_should_block_host_cstr(host) != 0) {
                         shouldBlockUDP = YES;
                     }
                 }
@@ -1773,16 +2137,17 @@ static NW_RETURNS_RETAINED nw_connection_t pt_nw_connection_create(
                     // Force QUIC/HTTP3 over UDP/443 to fail over to TCP/HTTPS so traffic
                     // traverses LocalMITMProxyServer when MITM or network rules are active.
                     if (hasRules ||
-                        (host != NULL && ps_host_matches_mitm_scope([NSString stringWithUTF8String:host], snap)) ||
-                        (host == NULL && snap.mitmAllHosts)) {
+                        ps_host_matches_mitm_scope([NSString stringWithUTF8String:host], snap) ||
+                        snap.mitmAllHosts) {
                         shouldBlockUDP = YES;
                     }
                 }
                 if (shouldBlockUDP) {
+                    blockedFlow = YES;
                     pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
                     pt_telemetry_record_inproc_net(false, true, false);
                     PT_DEBUG_TRACE("network", "blocked UDP/QUIC nw_connection host=%s port=%u",
-                                   host != NULL ? host : "<null>", (unsigned)port);
+                                   host, (unsigned)port);
                     effectiveEndpoint = nw_endpoint_create_host("0.0.0.0", "1");
                 }
             } else if (hasProxy) {
@@ -1792,6 +2157,25 @@ static NW_RETURNS_RETAINED nw_connection_t pt_nw_connection_create(
                     effectiveParams = copied;
                 } else {
                     ps_apply_nw_proxy_if_needed(effectiveParams, snap);
+                }
+            }
+
+            if (isAppCaller && !ps_is_loopback_host_cstr(host)) {
+                BOOL handledByMITM = (snap != nil && snap.isBuiltInMITM && hasProxy && !isUDP);
+                if (blockedFlow || !handledByMITM) {
+                    uint8_t proto = isUDP ? ((port == 443) ? PT_NET_FLOW_PROTO_QUIC : PT_NET_FLOW_PROTO_UDP)
+                                          : PT_NET_FLOW_PROTO_TCP;
+                    NSString *urlPath = parsedURL.path;
+                    pt_net_flow_emit_deduped(
+                        host,
+                        port,
+                        (urlPath.length > 0) ? [urlPath UTF8String] : NULL,
+                        proto,
+                        blockedFlow ? PT_NET_FLOW_DISP_BLOCKED : PT_NET_FLOW_DISP_DIRECT,
+                        isUDP ? PT_NET_FLOW_METHOD_UDP : PT_NET_FLOW_METHOD_CONNECT,
+                        PT_NET_FLOW_SRC_NWCONN,
+                        NULL
+                    );
                 }
             }
         }

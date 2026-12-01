@@ -54,7 +54,16 @@ __attribute__((visibility("hidden"))) BOOL ps_is_network_blocking_possibly_activ
 __attribute__((visibility("hidden"))) PSNetworkRuleSnapshot *ps_get_network_snapshot(void);
 __attribute__((visibility("hidden"))) PSNetworkRuleSnapshot *ps_get_network_rules(void);
 __attribute__((visibility("hidden"))) BOOL ps_should_block_url(NSURL *url, BOOL *outMock200);
+__attribute__((visibility("hidden"))) BOOL ps_should_block_url_with_rule(NSURL *url, BOOL *outMock200,
+                                                                         char *outRule, size_t outRuleCap);
 __attribute__((visibility("hidden"))) int ps_should_block_host_cstr(const char *hostname);
+__attribute__((visibility("hidden"))) void
+pt_net_flow_emit_deduped(const char *host, uint16_t port, const char *path, uint8_t proto, uint8_t disposition,
+                         uint8_t method_id, uint8_t source_layer, const char *matched_rule);
+__attribute__((visibility("hidden"))) BOOL pt_net_flow_was_recently_recorded(const char *host, uint16_t port,
+                                                                             uint8_t new_source_layer);
+__attribute__((visibility("hidden"))) BOOL pt_net_lookup_cached_hostname(const struct sockaddr *sa, socklen_t sa_len,
+                                                                         char *out_host, size_t out_cap);
 __attribute__((visibility("hidden"))) BOOL ps_dict_has_active_proxy(NSDictionary *dict);
 __attribute__((visibility("hidden"))) BOOL ps_host_matches_mitm_scope(NSString *host, PSNetworkRuleSnapshot *snap);
 __attribute__((visibility("hidden"))) BOOL ps_should_apply_custom_ca_for_trust(SecTrustRef trust, PSNetworkRuleSnapshot *snap);

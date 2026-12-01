@@ -3025,6 +3025,7 @@ static void ps_install_dynamic_system_bundle_hooks_internal(BOOL force) {
         ps_install_avfoundation_audio_unit_hooks_if_loaded();
         ps_install_corehaptics_hooks_if_loaded();
         ps_install_avcapture_hooks_if_loaded();
+        ps_install_corelocation_hooks_if_loaded();
         ps_install_coretelephony_hooks_if_loaded();
         ps_install_app_attest_hooks_if_loaded();
         ps_install_coremotion_hooks_if_loaded();

@@ -7,6 +7,8 @@
 #import "PTDetectionRules.h"
 #import "PTRegistration.h"
 #import "PTSystemSpooferInternal.h"
+#import "PTTelemetryShm.h"
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -26,18 +28,23 @@ static BOOL pt_should_block_cfstring_host(CFStringRef hostRef) {
 }
 
 static void pt_mitm_record_recent_dns_from_addrinfo(const struct addrinfo *res);
+static void pt_net_cache_dns_addrinfo(const char *hostname, const struct addrinfo *res);
 
 static int pt_getaddrinfo(const char *hostname, const char *servname,
                           const struct addrinfo *hints, struct addrinfo **res) {
     if (hostname != NULL && ps_should_block_host_cstr(hostname)) {
         pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
         pt_telemetry_record_inproc_net(false, true, false);
+        pt_net_flow_emit_deduped(hostname, 0, NULL, PT_NET_FLOW_PROTO_UDP,
+                                 PT_NET_FLOW_DISP_BLOCKED, PT_NET_FLOW_METHOD_CONNECT,
+                                 PT_NET_FLOW_SRC_DNS, NULL);
         PT_DEBUG_TRACE("network", "blocked getaddrinfo host=%s", hostname);
         return EAI_NONAME;
     }
     int rc = getaddrinfo(hostname, servname, hints, res);
     if (rc == 0 && res != NULL && *res != NULL) {
         pt_mitm_record_recent_dns_from_addrinfo(*res);
+        pt_net_cache_dns_addrinfo(hostname, *res);
     }
     return rc;
 }
@@ -278,6 +285,201 @@ static void pt_mitm_record_recent_dns_from_addrinfo(const struct addrinfo *res) 
         s_recent_dns_has_v6 = YES;
     }
     os_unfair_lock_unlock(&s_mitm_peer_lock);
+}
+
+#define PT_NET_DNS_HOST_CACHE_SLOTS 64U
+#define PT_NET_DNS_HOST_CACHE_TTL_NS (120ULL * 1000000000ULL)
+
+typedef struct {
+    sa_family_t family;
+    uint8_t addr[16];
+    char host[96];
+    uint64_t timestamp_ns;
+} pt_net_dns_host_entry_t;
+
+static os_unfair_lock s_dns_host_cache_lock = OS_UNFAIR_LOCK_INIT;
+static pt_net_dns_host_entry_t s_dns_host_cache[PT_NET_DNS_HOST_CACHE_SLOTS];
+static uint32_t s_dns_host_cache_cursor = 0U;
+
+static void pt_net_cache_dns_addrinfo(const char *hostname, const struct addrinfo *res) {
+    if (hostname == NULL || hostname[0] == '\0' || res == NULL) {
+        return;
+    }
+    struct in_addr dummy4;
+    struct in6_addr dummy6;
+    if (inet_pton(AF_INET, hostname, &dummy4) == 1 || inet_pton(AF_INET6, hostname, &dummy6) == 1) {
+        return;
+    }
+
+    uint64_t now_ns = pt_net_monotonic_ns();
+    os_unfair_lock_lock(&s_dns_host_cache_lock);
+    size_t cached_count = 0U;
+    for (const struct addrinfo *cur = res; cur != NULL && cached_count < 8U; cur = cur->ai_next) {
+        if (cur->ai_addr == NULL || ps_is_hidden_proxy_sockaddr(cur->ai_addr, cur->ai_addrlen)) {
+            continue;
+        }
+        sa_family_t fam = cur->ai_family;
+        uint8_t addr_bytes[16] = {0};
+        size_t addr_len = 0U;
+        if (fam == AF_INET && cur->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
+            struct sockaddr_in sin;
+            memcpy(&sin, cur->ai_addr, sizeof(sin));
+            uint32_t ip = ntohl(sin.sin_addr.s_addr);
+            if (ip == 0U || (ip & 0xFF000000U) == 0x7F000000U) {
+                continue;
+            }
+            memcpy(addr_bytes, &sin.sin_addr, 4U);
+            addr_len = 4U;
+        } else if (fam == AF_INET6 && cur->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+            struct sockaddr_in6 sin6;
+            memcpy(&sin6, cur->ai_addr, sizeof(sin6));
+            if (IN6_IS_ADDR_UNSPECIFIED(&sin6.sin6_addr) || IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr)) {
+                continue;
+            }
+            memcpy(addr_bytes, &sin6.sin6_addr, 16U);
+            addr_len = 16U;
+        } else {
+            continue;
+        }
+
+        pt_net_dns_host_entry_t *dst = NULL;
+        for (uint32_t i = 0U; i < PT_NET_DNS_HOST_CACHE_SLOTS; i++) {
+            if (s_dns_host_cache[i].family == fam &&
+                memcmp(s_dns_host_cache[i].addr, addr_bytes, addr_len) == 0) {
+                dst = &s_dns_host_cache[i];
+                break;
+            }
+        }
+        if (dst == NULL) {
+            dst = &s_dns_host_cache[s_dns_host_cache_cursor % PT_NET_DNS_HOST_CACHE_SLOTS];
+            s_dns_host_cache_cursor = (s_dns_host_cache_cursor + 1U) % PT_NET_DNS_HOST_CACHE_SLOTS;
+        }
+        memset(dst, 0, sizeof(*dst));
+        dst->family = fam;
+        memcpy(dst->addr, addr_bytes, addr_len);
+        strlcpy(dst->host, hostname, sizeof(dst->host));
+        dst->timestamp_ns = now_ns;
+        cached_count++;
+    }
+    os_unfair_lock_unlock(&s_dns_host_cache_lock);
+}
+
+__attribute__((visibility("hidden")))
+BOOL pt_net_lookup_cached_hostname(const struct sockaddr *sa, socklen_t sa_len, char *out_host, size_t out_cap) {
+    if (sa == NULL || out_host == NULL || out_cap == 0U) {
+        return NO;
+    }
+    sa_family_t fam = sa->sa_family;
+    uint8_t addr_bytes[16] = {0};
+    size_t addr_len = 0U;
+    if (fam == AF_INET && sa_len >= (socklen_t)sizeof(struct sockaddr_in)) {
+        struct sockaddr_in sin;
+        memcpy(&sin, sa, sizeof(sin));
+        memcpy(addr_bytes, &sin.sin_addr, 4U);
+        addr_len = 4U;
+    } else if (fam == AF_INET6 && sa_len >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        struct sockaddr_in6 sin6;
+        memcpy(&sin6, sa, sizeof(sin6));
+        if (IN6_IS_ADDR_V4MAPPED(&sin6.sin6_addr)) {
+            fam = AF_INET;
+            memcpy(addr_bytes, &sin6.sin6_addr.s6_addr[12], 4U);
+            addr_len = 4U;
+        } else {
+            memcpy(addr_bytes, &sin6.sin6_addr, 16U);
+            addr_len = 16U;
+        }
+    } else {
+        return NO;
+    }
+
+    uint64_t now_ns = pt_net_monotonic_ns();
+    BOOL found = NO;
+    os_unfair_lock_lock(&s_dns_host_cache_lock);
+    for (uint32_t i = 0U; i < PT_NET_DNS_HOST_CACHE_SLOTS; i++) {
+        const pt_net_dns_host_entry_t *e = &s_dns_host_cache[i];
+        if (e->family != fam || e->host[0] == '\0' || e->timestamp_ns == 0ULL) {
+            continue;
+        }
+        if (now_ns > e->timestamp_ns && (now_ns - e->timestamp_ns) > PT_NET_DNS_HOST_CACHE_TTL_NS) {
+            continue;
+        }
+        if (memcmp(e->addr, addr_bytes, addr_len) == 0) {
+            strlcpy(out_host, e->host, out_cap);
+            found = YES;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&s_dns_host_cache_lock);
+    return found;
+}
+
+static void pt_net_emit_direct_socket_flow(int sockfd, const struct sockaddr *sa, socklen_t sa_len, const void *caller) {
+    if (sa == NULL || caller == NULL ||
+        ps_is_effective_system_or_playtools_caller(caller) ||
+        pt_is_hidden_fd(sockfd) ||
+        ps_is_hidden_proxy_sockaddr(sa, sa_len)) {
+        return;
+    }
+
+    uint16_t port = 0U;
+    char host_buf[96] = {0};
+    if (sa->sa_family == AF_INET) {
+        if (sa_len < (socklen_t)sizeof(struct sockaddr_in)) {
+            return;
+        }
+        struct sockaddr_in sin;
+        memcpy(&sin, sa, sizeof(sin));
+        uint32_t ip = ntohl(sin.sin_addr.s_addr);
+        if (ip == 0U || (ip & 0xFF000000U) == 0x7F000000U) {
+            return;
+        }
+        port = ntohs(sin.sin_port);
+        if (!pt_net_lookup_cached_hostname(sa, sa_len, host_buf, sizeof(host_buf))) {
+            if (inet_ntop(AF_INET, &sin.sin_addr, host_buf, (socklen_t)sizeof(host_buf)) == NULL) {
+                return;
+            }
+        }
+    } else if (sa->sa_family == AF_INET6) {
+        if (sa_len < (socklen_t)sizeof(struct sockaddr_in6)) {
+            return;
+        }
+        struct sockaddr_in6 sin6;
+        memcpy(&sin6, sa, sizeof(sin6));
+        if (IN6_IS_ADDR_UNSPECIFIED(&sin6.sin6_addr) || IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr)) {
+            return;
+        }
+        if (IN6_IS_ADDR_V4MAPPED(&sin6.sin6_addr)) {
+            uint32_t mapped_be = 0U;
+            memcpy(&mapped_be, &sin6.sin6_addr.s6_addr[12], 4U);
+            uint32_t mapped_ip = ntohl(mapped_be);
+            if (mapped_ip == 0U || (mapped_ip & 0xFF000000U) == 0x7F000000U) {
+                return;
+            }
+        }
+        port = ntohs(sin6.sin6_port);
+        if (!pt_net_lookup_cached_hostname(sa, sa_len, host_buf, sizeof(host_buf))) {
+            if (inet_ntop(AF_INET6, &sin6.sin6_addr, host_buf, (socklen_t)sizeof(host_buf)) == NULL) {
+                return;
+            }
+        }
+    } else {
+        return;
+    }
+
+    if (host_buf[0] == '\0' || port == 0U) {
+        return;
+    }
+
+    int sock_type = 0;
+    socklen_t opt_len = (socklen_t)sizeof(sock_type);
+    if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &sock_type, &opt_len) != 0) {
+        sock_type = SOCK_STREAM;
+    }
+    BOOL is_udp = (sock_type == SOCK_DGRAM);
+    uint8_t proto = is_udp ? ((port == 443U) ? PT_NET_FLOW_PROTO_QUIC : PT_NET_FLOW_PROTO_UDP) : PT_NET_FLOW_PROTO_TCP;
+    uint8_t method_id = is_udp ? PT_NET_FLOW_METHOD_UDP : PT_NET_FLOW_METHOD_CONNECT;
+    pt_net_flow_emit_deduped(host_buf, port, NULL, proto, PT_NET_FLOW_DISP_DIRECT,
+                             method_id, PT_NET_FLOW_SRC_SOCKET, NULL);
 }
 
 __attribute__((visibility("hidden")))
@@ -1365,6 +1567,7 @@ int pt_network_connect_with_caller(int socket,
             pt_unix_record_sock_path(socket, YES, leaf_buf, virt_buf);
         } else {
             pt_maybe_track_proxied_connect(socket, use_addr, use_len);
+            pt_net_emit_direct_socket_flow(socket, use_addr, use_len, caller);
         }
     }
     errno = saved_err;
@@ -1467,6 +1670,7 @@ int pt_network_connectx_with_caller(int socket,
             pt_unix_record_sock_path(socket, YES, dst_leaf, dst_virt);
         } else if (endpoints != NULL && endpoints->sae_dstaddr != NULL) {
             pt_maybe_track_proxied_connect(socket, endpoints->sae_dstaddr, endpoints->sae_dstaddrlen);
+            pt_net_emit_direct_socket_flow(socket, endpoints->sae_dstaddr, endpoints->sae_dstaddrlen, caller);
         }
         if (src_virt[0] != '\0') {
             pt_unix_record_sock_path(socket, NO, src_leaf, src_virt);

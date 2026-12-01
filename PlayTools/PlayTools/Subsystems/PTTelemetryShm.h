@@ -25,8 +25,37 @@ extern "C" {
 #define PT_SHIELD_SHARD_WAYS 4U
 #define PT_TELEMETRY_TOP_HOT_SLOTS 8U
 #define PT_TELEMETRY_EVENT_RING_SLOTS 32U
+#define PT_TELEMETRY_NET_FLOW_SLOTS 48U
 #define PT_TELEMETRY_SVC_TABLE_CAP 560U
 #define PT_TELEMETRY_SYSCTL_TABLE_CAP 96U
+
+#define PT_NET_FLOW_PROTO_HTTP 1U
+#define PT_NET_FLOW_PROTO_HTTPS 2U
+#define PT_NET_FLOW_PROTO_WS 3U
+#define PT_NET_FLOW_PROTO_WSS 4U
+#define PT_NET_FLOW_PROTO_TCP 5U
+#define PT_NET_FLOW_PROTO_UDP 6U
+#define PT_NET_FLOW_PROTO_QUIC 7U
+
+#define PT_NET_FLOW_DISP_DIRECT 0U
+#define PT_NET_FLOW_DISP_BLOCKED 1U
+#define PT_NET_FLOW_DISP_MOCK200 2U
+#define PT_NET_FLOW_DISP_ERROR 3U
+
+#define PT_NET_FLOW_METHOD_CONNECT 0U
+#define PT_NET_FLOW_METHOD_GET 1U
+#define PT_NET_FLOW_METHOD_POST 2U
+#define PT_NET_FLOW_METHOD_PUT 3U
+#define PT_NET_FLOW_METHOD_DELETE 4U
+#define PT_NET_FLOW_METHOD_HEAD 5U
+#define PT_NET_FLOW_METHOD_PATCH 6U
+#define PT_NET_FLOW_METHOD_OPTIONS 7U
+#define PT_NET_FLOW_METHOD_UDP 8U
+
+#define PT_NET_FLOW_SRC_URLSESSION 1U
+#define PT_NET_FLOW_SRC_NWCONN 2U
+#define PT_NET_FLOW_SRC_SOCKET 3U
+#define PT_NET_FLOW_SRC_DNS 4U
 
 #define PT_TELEMETRY_FLAG_SHM_ACTIVE (1U << 0)
 #define PT_TELEMETRY_FLAG_BYPASS_ENABLED (1U << 1)
@@ -112,6 +141,22 @@ typedef struct {
 } pt_telemetry_event_t;
 
 typedef struct {
+    uint64_t flow_seq;
+    uint64_t timestamp_ms;
+    uint16_t port;
+    uint8_t proto;
+    uint8_t disposition;
+    uint8_t method_id;
+    uint8_t source_layer;
+    uint16_t _pad;
+    char host[96];
+    char path[96];
+    char matched_rule[32];
+} pt_telemetry_net_flow_t;
+
+_Static_assert(sizeof(pt_telemetry_net_flow_t) == 248U, "pt_telemetry_net_flow_t size mismatch");
+
+typedef struct {
     uint32_t magic;
     uint32_t version;
     int32_t pid;
@@ -159,13 +204,22 @@ typedef struct {
     uint64_t event_dropped;
     uint64_t _event_reserved[6];
     pt_telemetry_event_t events[PT_TELEMETRY_EVENT_RING_SLOTS];
-    uint8_t _tail_reserved[14272];
+
+    uint32_t net_flow_head;
+    uint32_t net_flow_count;
+    uint64_t net_flow_seq_counter;
+    uint64_t net_flow_dropped;
+    uint64_t _net_flow_reserved;
+    pt_telemetry_net_flow_t net_flows[PT_TELEMETRY_NET_FLOW_SLOTS];
+    uint8_t _tail_reserved[2336];
 } pt_telemetry_shm_v1_t;
 
 _Static_assert(offsetof(pt_telemetry_shm_v1_t, shield_probes) == 256U, "shield_probes offset mismatch");
 _Static_assert(offsetof(pt_telemetry_shm_v1_t, top_svc) == 768U, "top_svc offset mismatch");
 _Static_assert(offsetof(pt_telemetry_shm_v1_t, top_sysctl) == 896U, "top_sysctl offset mismatch");
 _Static_assert(offsetof(pt_telemetry_shm_v1_t, event_head) == 1024U, "event_head offset mismatch");
+_Static_assert(offsetof(pt_telemetry_shm_v1_t, net_flow_head) == 2112U, "net_flow_head offset mismatch");
+_Static_assert(offsetof(pt_telemetry_shm_v1_t, net_flows) == 2144U, "net_flows offset mismatch");
 _Static_assert(sizeof(pt_telemetry_shm_v1_t) == PT_TELEMETRY_SHM_SIZE, "pt_telemetry_shm_v1_t size mismatch");
 
 typedef struct {
@@ -226,6 +280,11 @@ __attribute__((visibility("hidden"))) void pt_telemetry_record_input_latency_us(
 
 __attribute__((visibility("hidden"))) void pt_telemetry_record_inproc_net(bool url_blocked, bool dns_blocked,
                                                                           bool mock200);
+
+__attribute__((visibility("hidden"))) void pt_telemetry_record_net_flow(const char *host, uint16_t port,
+                                                                        const char *path, uint8_t proto,
+                                                                        uint8_t disposition, uint8_t method_id,
+                                                                        uint8_t source_layer, const char *matched_rule);
 
 __attribute__((visibility("hidden"))) void pt_telemetry_record_bridge_state(bool connected, bool increment_rpc);
 

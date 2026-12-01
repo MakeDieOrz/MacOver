@@ -249,6 +249,7 @@ __attribute__((visibility("hidden"))) void ps_install_quicklook_hooks_if_loaded(
 // PTWebKitVirtualizer & PTWebKitScripts exports
 extern __attribute__((visibility("hidden"))) NSString * const kPSWKEnvScriptMarker;
 extern __attribute__((visibility("hidden"))) NSString * const kPSWKVFileScriptMarker;
+extern __attribute__((visibility("hidden"))) NSString * const kPSWKGeoScriptMarker;
 __attribute__((visibility("hidden"))) void ps_install_webkit_hooks_if_loaded(void);
 __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_source_uncached(
     NSString *plat,
@@ -260,6 +261,37 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_sour
     BOOL compat13,
     int32_t maxAppleFam);
 __attribute__((visibility("hidden"))) NSString *ps_build_wk_vfile_user_script_source(void);
+__attribute__((visibility("hidden"))) NSString *ps_build_wk_geolocation_override_js(
+    double lat,
+    double lon,
+    double alt,
+    double acc,
+    double vAcc,
+    double speed,
+    double course);
+
+// PTLocationVirtualizer exports
+__attribute__((visibility("hidden"))) void ps_install_corelocation_hooks_if_loaded(void);
+__attribute__((visibility("hidden"))) BOOL pt_virtual_location_get_current(
+    double *outLat,
+    double *outLon,
+    double *outAlt,
+    double *outAcc,
+    double *outSpeed,
+    double *outCourse);
+__attribute__((visibility("hidden"))) BOOL pt_virtual_location_get_current_with_vacc(
+    double *outLat,
+    double *outLon,
+    double *outAlt,
+    double *outHAcc,
+    double *outVAcc,
+    double *outSpeed,
+    double *outCourse);
+
+// PTVirtualCameraFeed exports
+__attribute__((visibility("hidden"))) BOOL pt_vcam_feed_is_enabled_for_position(NSInteger position);
+__attribute__((visibility("hidden"))) id pt_vcam_create_virtual_device_input(id device);
+__attribute__((visibility("hidden"))) void ps_install_vcam_feed_hooks_if_loaded(void);
 
 // PTCoreMotionVirtualizer exports
 __attribute__((visibility("hidden"))) void ps_install_coremotion_hooks_if_loaded(void);

@@ -1577,7 +1577,9 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
         if ([script respondsToSelector:srcSel]) {
             NSString *src = ((NSString *(*)(id, SEL))objc_msgSend)(script, srcSel);
             if ([src isKindOfClass:[NSString class]] &&
-                ([src hasPrefix:kPSWKEnvScriptMarker] || [src hasPrefix:kPSWKVFileScriptMarker])) {
+                ([src hasPrefix:kPSWKEnvScriptMarker] ||
+                 [src hasPrefix:kPSWKVFileScriptMarker] ||
+                 [src hasPrefix:kPSWKGeoScriptMarker])) {
                 isInternal = YES;
             }
         }
@@ -1632,6 +1634,11 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
         ps_should_inject_bootstrap_for_world(self, nil, nil, YES)) {
         [self pm_wk_evaluateJavaScript:ps_build_wk_env_user_script_source()
                      completionHandler:nil];
+        double lat = 0, lon = 0, alt = 0, acc = 6.5, vAcc = 9.8, speed = -1, course = -1;
+        if (pt_virtual_location_get_current_with_vacc(&lat, &lon, &alt, &acc, &vAcc, &speed, &course)) {
+            [self pm_wk_evaluateJavaScript:ps_build_wk_geolocation_override_js(lat, lon, alt, acc, vAcc, speed, course)
+                         completionHandler:nil];
+        }
     }
     [self pm_wk_evaluateJavaScript:javaScriptString
                  completionHandler:completionHandler];
@@ -2052,6 +2059,24 @@ static PSVirtualFileReadScope *ps_make_read_scope_for_base_url_or_nil(NSURL *bas
         return [self pm_wk_loadRequest:request];
     }
     ps_sync_wkwebview_for_scope(self, nil);
+    double lat = 0, lon = 0, alt = 0, acc = 6.5, vAcc = 9.8, speed = -1, course = -1;
+    if (pt_virtual_location_get_current_with_vacc(&lat, &lon, &alt, &acc, &vAcc, &speed, &course)) {
+        id geoScript = ps_create_wk_user_script(
+            ps_build_wk_geolocation_override_js(lat, lon, alt, acc, vAcc, speed, course)
+        );
+        if (geoScript != nil && [self respondsToSelector:@selector(configuration)]) {
+            id cfg = ((id (*)(id, SEL))objc_msgSend)(self, @selector(configuration));
+            SEL uccSel = NSSelectorFromString(@"userContentController");
+            if (cfg != nil && [cfg respondsToSelector:uccSel]) {
+                id ucc = ((id (*)(id, SEL))objc_msgSend)(cfg, uccSel);
+                SEL addSel = NSSelectorFromString(@"addUserScript:");
+                if (ucc != nil && [ucc respondsToSelector:addSel] &&
+                    !ps_ucc_has_script_with_marker(ucc, kPSWKGeoScriptMarker)) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(ucc, addSel, geoScript);
+                }
+            }
+        }
+    }
     return [self pm_wk_loadRequest:request];
 }
 

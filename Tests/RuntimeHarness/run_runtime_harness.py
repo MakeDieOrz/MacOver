@@ -4243,7 +4243,7 @@ def build_mock_app(work_dir: Path, playtools_fw: Path) -> Path:
     return target_bin
 
 
-def parse_scenarios_spec(spec: Optional[str], max_scenario: int = 17) -> set[int]:
+def parse_scenarios_spec(spec: Optional[str], max_scenario: int = 18) -> set[int]:
     if not spec:
         return set(range(1, max_scenario + 1))
     selected: set[int] = set()
@@ -4396,7 +4396,7 @@ def run_scenarios(
     jobs: int = 1,
     cover_use_bridge: Optional[Path] = None,
 ) -> list[ScenarioResult]:
-    selected = selected_scenarios if selected_scenarios is not None else set(range(1, 18))
+    selected = selected_scenarios if selected_scenarios is not None else set(range(1, 19))
     results: list[ScenarioResult] = []
     isolated_home = work_dir / "IsolatedHome"
     isolated_home.mkdir(parents=True, exist_ok=True)
@@ -8360,6 +8360,324 @@ int main(int argc, char *argv[]) {
         )
         return [(17, res17, [f"  Scenario 17 payload: {payload17}"])]
 
+    def run_s18() -> list[tuple[int, ScenarioResult, list[str]]]:
+        t18 = time.monotonic()
+        tool_env18, sdk_path18, fw_parent18 = resolve_sdk_and_tool_env(playtools_fw)
+        ios_sup_fw18 = f"{sdk_path18}/System/iOSSupport/System/Library/Frameworks"
+        b18_dir = work_dir / "Scenario18Simulation"
+        b18_app_dir = b18_dir / "MockSimulation.app"
+        b18_app_dir.mkdir(parents=True, exist_ok=True)
+        with open(b18_app_dir / "Info.plist", "wb") as fp:
+            plistlib.dump({
+                "CFBundleIdentifier": "app.makedie.harness.sim",
+                "CFBundleName": "MockSimulation",
+                "CFBundleExecutable": "MockSimulation",
+                "CFBundlePackageType": "APPL",
+                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": "1",
+            }, fp)
+
+        b18_m = b18_dir / "mock_simulation.m"
+        b18_m.write_text(r'''
+#import <Foundation/Foundation.h>
+#import <CoreLocation/CoreLocation.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#include <math.h>
+#include <objc/message.h>
+#include <stdio.h>
+
+@interface PTTestSimDelegate : NSObject <CLLocationManagerDelegate, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureMetadataOutputObjectsDelegate>
+@property (nonatomic, weak) CLLocationManager *filteredManager;
+@property (nonatomic, assign) double delegateLat;
+@property (nonatomic, assign) double delegateLon;
+@property (nonatomic, assign) NSInteger locationCallbacks;
+@property (nonatomic, assign) NSInteger filteredCallbacks;
+@property (nonatomic, assign) NSInteger videoFrames;
+@property (nonatomic, assign) NSInteger qrHits;
+@property (nonatomic, copy) NSString *lastQR;
+@end
+
+@implementation PTTestSimDelegate
+- (void)locationManager:(CLLocationManager *)manager didUpdateLocations:(NSArray<CLLocation *> *)locations {
+    if (manager != nil && manager == self.filteredManager) {
+        self.filteredCallbacks++;
+        return;
+    }
+    CLLocation *loc = locations.lastObject;
+    if (loc != nil) {
+        self.delegateLat = loc.coordinate.latitude;
+        self.delegateLon = loc.coordinate.longitude;
+        self.locationCallbacks++;
+    }
+}
+- (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection {
+    (void)output; (void)connection;
+    if (sampleBuffer != NULL && CMSampleBufferGetImageBuffer(sampleBuffer) != NULL) {
+        self.videoFrames++;
+    }
+}
+- (void)captureOutput:(AVCaptureOutput *)output didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)metadataObjects fromConnection:(AVCaptureConnection *)connection {
+    (void)output; (void)connection;
+    for (AVMetadataObject *obj in metadataObjects) {
+        if ([obj respondsToSelector:@selector(stringValue)]) {
+            NSString *val = [(id)obj stringValue];
+            if (val.length > 0) {
+                self.lastQR = val;
+                self.qrHits++;
+            }
+        }
+    }
+}
+@end
+
+int main(void) {
+    @autoreleasepool {
+        PTTestSimDelegate *del = [[PTTestSimDelegate alloc] init];
+
+        // 1. CoreLocation virtual position + physics + CLLocationUpdater verification
+        BOOL svcEnabled = [CLLocationManager locationServicesEnabled];
+        CLLocationManager *mgr = [[CLLocationManager alloc] init];
+        mgr.delegate = del;
+        CLAuthorizationStatus auth = mgr.authorizationStatus;
+        CLLocation *curLoc = mgr.location;
+        CLLocation *curLoc2 = mgr.location;
+        double curLat = curLoc ? curLoc.coordinate.latitude : 0.0;
+        double curLon = curLoc ? curLoc.coordinate.longitude : 0.0;
+        BOOL cacheConsistent = (curLoc != nil && curLoc2 != nil &&
+                                curLoc2.coordinate.latitude == curLoc.coordinate.latitude &&
+                                curLoc2.coordinate.longitude == curLoc.coordinate.longitude &&
+                                [curLoc2.timestamp isEqualToDate:curLoc.timestamp]);
+        BOOL vAccDecoupled = (curLoc != nil && curLoc.verticalAccuracy > curLoc.horizontalAccuracy);
+        BOOL stationaryOK = (curLoc != nil && curLoc.speed == -1.0 && curLoc.course == -1.0);
+        BOOL isSim = curLoc.sourceInformation ? curLoc.sourceInformation.isSimulatedBySoftware : YES;
+        [mgr startUpdatingLocation];
+
+        CLLocationManager *filteredMgr = [[CLLocationManager alloc] init];
+        del.filteredManager = filteredMgr;
+        filteredMgr.distanceFilter = 50.0;
+        filteredMgr.delegate = del;
+        [filteredMgr startUpdatingLocation];
+
+        __block NSInteger updaterHits = 0;
+        __block double updaterLat = 0.0;
+        __block double updaterLon = 0.0;
+        __block BOOL updaterAuthDenied = NO;
+        __block BOOL updaterUnavailable = NO;
+        id liveUpdater = nil;
+        Class updaterCls = NSClassFromString(@"CLLocationUpdater");
+        SEL liveSel = NSSelectorFromString(@"liveUpdaterWithQueue:handler:");
+        if (updaterCls != Nil && [updaterCls respondsToSelector:liveSel]) {
+            void (^updBlock)(id) = ^(id upd) {
+                if (upd == nil) return;
+                updaterHits++;
+                SEL locSel = NSSelectorFromString(@"location");
+                if ([upd respondsToSelector:locSel]) {
+                    CLLocation *uLoc = ((CLLocation *(*)(id, SEL))objc_msgSend)(upd, locSel);
+                    if (uLoc != nil) {
+                        updaterLat = uLoc.coordinate.latitude;
+                        updaterLon = uLoc.coordinate.longitude;
+                    }
+                }
+                SEL deniedSel = NSSelectorFromString(@"authorizationDenied");
+                if ([upd respondsToSelector:deniedSel]) {
+                    if (((BOOL (*)(id, SEL))objc_msgSend)(upd, deniedSel)) updaterAuthDenied = YES;
+                }
+                SEL unavailSel = NSSelectorFromString(@"locationUnavailable");
+                if ([upd respondsToSelector:unavailSel]) {
+                    if (((BOOL (*)(id, SEL))objc_msgSend)(upd, unavailSel)) updaterUnavailable = YES;
+                }
+            };
+            liveUpdater = ((id (*)(Class, SEL, dispatch_queue_t, void (^)(id)))objc_msgSend)(
+                updaterCls, liveSel, dispatch_get_main_queue(), updBlock
+            );
+            if (liveUpdater != nil && [liveUpdater respondsToSelector:NSSelectorFromString(@"resume")]) {
+                ((void (*)(id, SEL))objc_msgSend)(liveUpdater, NSSelectorFromString(@"resume"));
+            }
+        }
+
+        // 2. AVFoundation virtual camera feed + QR metadata verification
+        AVCaptureDevice *backCam = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                                                      mediaType:AVMediaTypeVideo
+                                                                       position:AVCaptureDevicePositionBack];
+        NSError *inputErr = nil;
+        AVCaptureDeviceInput *input = backCam ? [AVCaptureDeviceInput deviceInputWithDevice:backCam error:&inputErr] : nil;
+        AVCaptureSession *session = [[AVCaptureSession alloc] init];
+        BOOL canAddIn = input ? [session canAddInput:input] : NO;
+        if (canAddIn) {
+            [session addInput:input];
+        }
+        AVCaptureVideoDataOutput *vdo = [[AVCaptureVideoDataOutput alloc] init];
+        vdo.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
+        dispatch_queue_t q = dispatch_queue_create("app.makedie.harness.sim.vcam", DISPATCH_QUEUE_SERIAL);
+        [vdo setSampleBufferDelegate:del queue:q];
+        BOOL canAddOut = [session canAddOutput:vdo];
+        if (canAddOut) {
+            [session addOutput:vdo];
+        }
+        AVCaptureMetadataOutput *metaOut = [[AVCaptureMetadataOutput alloc] init];
+        [metaOut setMetadataObjectsDelegate:del queue:q];
+        if ([session canAddOutput:metaOut]) {
+            [session addOutput:metaOut];
+        }
+        if (canAddIn) {
+            [session startRunning];
+        }
+        BOOL running = [session isRunning];
+
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.4, false);
+        [mgr stopUpdatingLocation];
+        [filteredMgr stopUpdatingLocation];
+        if (liveUpdater != nil && [liveUpdater respondsToSelector:NSSelectorFromString(@"invalidate")]) {
+            ((void (*)(id, SEL))objc_msgSend)(liveUpdater, NSSelectorFromString(@"invalidate"));
+        }
+        [session stopRunning];
+
+        NSDictionary *out = @{
+            @"locServicesEnabled": @(svcEnabled),
+            @"authStatus": @((int)auth),
+            @"curLat": @(curLat),
+            @"curLon": @(curLon),
+            @"cacheConsistent": @(cacheConsistent),
+            @"vAccDecoupled": @(vAccDecoupled),
+            @"stationaryOK": @(stationaryOK),
+            @"isSimulatedBySoftware": @(isSim),
+            @"locationCallbacks": @(del.locationCallbacks),
+            @"filteredCallbacks": @(del.filteredCallbacks),
+            @"delegateLat": @(del.delegateLat),
+            @"delegateLon": @(del.delegateLon),
+            @"updaterHits": @(updaterHits),
+            @"updaterLat": @(updaterLat),
+            @"updaterLon": @(updaterLon),
+            @"updaterAuthDenied": @(updaterAuthDenied),
+            @"updaterUnavailable": @(updaterUnavailable),
+            @"hasBackCam": @((BOOL)(backCam != nil)),
+            @"hasVirtualInput": @((BOOL)(input != nil)),
+            @"canAddIn": @(canAddIn),
+            @"canAddOut": @(canAddOut),
+            @"sessionRunning": @(running),
+            @"videoFrames": @(del.videoFrames),
+            @"qrHits": @(del.qrHits),
+            @"lastQR": del.lastQR ?: @""
+        };
+        NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
+        printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+    }
+    return 0;
+}
+''', encoding="utf-8")
+
+        b18_bin = b18_app_dir / "MockSimulation"
+        run_cmd([
+            "xcrun", "clang", "-fobjc-arc", "-arch", "arm64",
+            "-target", "arm64-apple-ios18.0-macabi",
+            "-isysroot", sdk_path18,
+            "-iframework", ios_sup_fw18,
+            "-F", fw_parent18,
+            "-framework", "Foundation",
+            "-framework", "CoreLocation",
+            "-framework", "AVFoundation",
+            "-framework", "CoreMedia",
+            "-framework", "CoreVideo",
+            "-Wl,-needed_framework,PlayTools",
+            "-Wl,-rpath,@executable_path/Frameworks",
+            f"-Wl,-rpath,{fw_parent18}",
+            str(b18_m),
+            "-o", str(b18_bin),
+        ], env=tool_env18)
+        run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b18_app_dir)], env=tool_env18)
+
+        # Minimal valid 2x2 white PNG
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x02"
+            b"\x08\x02\x00\x00\x00\xfd\xd4\x9as\x00\x00\x00\x14IDATx\x9cc\xfc\xff"
+            b"\xff?\x03\x25\x00\x13\x03\x05\xfe\xff\x01\x17\xfa\x04\xfa\xf1\x06"
+            b"\xbd\xe0\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        cam_img_path = b18_dir / "test_cam.png"
+        cam_img_path.write_bytes(tiny_png)
+
+        iso_root_18 = work_dir / "IsolatedHome18"
+        data_home_18 = iso_root_18 / "Library/Containers/app.makedie.harness.sim/Data"
+        data_home_18.mkdir(parents=True, exist_ok=True)
+        plist18_dir = iso_root_18 / "Library/Containers/app.makedie.MacOver/App Settings"
+        plist18_dir.mkdir(parents=True, exist_ok=True)
+        plist18 = plist18_dir / "app.makedie.harness.sim.plist"
+        with open(plist18, "wb") as fp:
+            plistlib.dump({
+                "bypass": True,
+                "virtualLocationEnabled": True,
+                "virtualLocationLatitude": 39.9075,
+                "virtualLocationLongitude": 116.3912,
+                "virtualLocationAltitude": 44.0,
+                "virtualLocationHorizontalAccuracy": 5.0,
+                "virtualLocationJitterMeters": 1.0,
+                "virtualCameraEnabled": True,
+                "virtualCameraSourceType": "qrText",
+                "virtualCameraDetectedQRPayload": "https://example.test/qr",
+                "virtualCameraDetectedBarcodeType": "org.iso.QRCode",
+                "virtualCameraFPS": 15,
+                "virtualCameraPosition": "both",
+            }, fp)
+
+        env18_live = make_env(
+            data_home_18, plist18, work_dir / "tmp_s18_live", work_dir / "marker_18_live.txt",
+            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.sim",
+            PLAYTOOLS_SAFE_MODE="0",
+            PLAYTOOLS_VIRTUAL_CAMERA_IMAGE=str(cam_img_path),
+        )
+        proc18_live = run_cmd([str(b18_bin)], env=env18_live, check=False)
+        info18_live = parse_harness_json(proc18_live.stdout) if proc18_live.returncode == 0 else {"stderr": proc18_live.stderr}
+
+        env18_safe = make_env(
+            data_home_18, plist18, work_dir / "tmp_s18_safe", work_dir / "marker_18_safe.txt",
+            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.sim",
+            PLAYTOOLS_SAFE_MODE="1",
+            PLAYTOOLS_VIRTUAL_CAMERA_IMAGE=str(cam_img_path),
+        )
+        proc18_safe = run_cmd([str(b18_bin)], env=env18_safe, check=False)
+        info18_safe = parse_harness_json(proc18_safe.stdout) if proc18_safe.returncode == 0 else {"stderr": proc18_safe.stderr}
+
+        checks18 = [
+            proc18_live.returncode == 0,
+            info18_live.get("locServicesEnabled") is True,
+            info18_live.get("authStatus") in (3, 4),
+            abs(float(info18_live.get("curLat", 0.0)) - 39.9075) < 0.01,
+            abs(float(info18_live.get("curLon", 0.0)) - 116.3912) < 0.01,
+            info18_live.get("cacheConsistent") is True,
+            info18_live.get("vAccDecoupled") is True,
+            info18_live.get("stationaryOK") is True,
+            info18_live.get("isSimulatedBySoftware") is False,
+            info18_live.get("locationCallbacks", 0) >= 1,
+            info18_live.get("filteredCallbacks", 0) == 1,
+            abs(float(info18_live.get("delegateLat", 0.0)) - 39.9075) < 0.01,
+            info18_live.get("updaterHits", 0) >= 1,
+            abs(float(info18_live.get("updaterLat", 0.0)) - 39.9075) < 0.01,
+            abs(float(info18_live.get("updaterLon", 0.0)) - 116.3912) < 0.01,
+            info18_live.get("updaterAuthDenied") is False,
+            info18_live.get("updaterUnavailable") is False,
+            info18_live.get("hasBackCam") is True,
+            info18_live.get("hasVirtualInput") is True,
+            info18_live.get("canAddIn") is True,
+            info18_live.get("canAddOut") is True,
+            info18_live.get("sessionRunning") is True,
+            info18_live.get("videoFrames", 0) >= 1,
+            info18_live.get("qrHits", 0) >= 1,
+            info18_live.get("lastQR") == "https://example.test/qr",
+            proc18_safe.returncode == 0,
+            info18_safe.get("videoFrames", 0) == 0,
+            info18_safe.get("qrHits", 0) == 0,
+        ]
+        payload18 = {"live": info18_live, "safe": info18_safe}
+        res18 = ScenarioResult(
+            name="18. Live Virtual Location (CoreLocation) & Virtual Camera Feed (Video/QR) + Safe Mode",
+            passed=all(checks18),
+            duration_sec=time.monotonic() - t18,
+            details=json.dumps(payload18, sort_keys=True),
+        )
+        return [(18, res18, [f"  Scenario 18 payload: {payload18}"])]
+
     tasks = []
     if selected & {1, 2, 3}:
         tasks.append(run_chain_1_to_3)
@@ -8378,6 +8696,7 @@ int main(int argc, char *argv[]) {
         15: run_s15,
         16: run_s16,
         17: run_s17,
+        18: run_s18,
     }
     for sid in sorted(selected):
         if sid in runners:
