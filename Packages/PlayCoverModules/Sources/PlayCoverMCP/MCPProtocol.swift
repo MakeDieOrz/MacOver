@@ -345,7 +345,9 @@ public enum MCPProtocol {
         return .object([
             "protocolVersion": .string(negotiated),
             "capabilities": .object([
-                "tools": .object(["listChanged": .bool(false)])
+                "tools": .object(["listChanged": .bool(false)]),
+                "prompts": .object(["listChanged": .bool(false)]),
+                "resources": .object(["subscribe": .bool(false), "listChanged": .bool(false)])
             ]),
             "serverInfo": .object([
                 "name": .string(serverName),

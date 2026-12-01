@@ -8,7 +8,7 @@ import Testing
 struct PlayCoverMCPSPMTests {
     @Test
     func toolRegistryCountAndTokenBudget() {
-        #expect(MCPToolRegistry.tools.count == 10)
+        #expect(MCPToolRegistry.tools.count == 11)
         let names = Set(MCPToolRegistry.tools.map(\.name))
         #expect(names == [
             "macover_apps",
@@ -20,16 +20,33 @@ struct PlayCoverMCPSPMTests {
             "macover_network",
             "macover_network_rules",
             "macover_diagnostics",
-            "macover_keymap"
+            "macover_keymap",
+            "macover_ext"
         ])
         let estimatedTokens = MCPToolRegistry.estimatedSchemaTokenCount()
         #expect(estimatedTokens <= MCPToolRegistry.maxToolsSchemaTokenBudget)
 
-        // MCP2-20: macover_screenshot exposes optional rev parameter alongside clipRef.
+        // Engine-agnostic external schemas must not expose internal source/bridge selection.
+        let appsProps = MCPToolRegistry.tools.first(where: { $0.name == "macover_apps" })?
+            .inputSchema["properties"]?.objectValue
+        #expect(appsProps?["bridge"] == nil)
+
+        let uiProps = MCPToolRegistry.tools.first(where: { $0.name == "macover_ui_snapshot" })?
+            .inputSchema["properties"]?.objectValue
+        #expect(uiProps?["source"] == nil)
+
+        let actProps = MCPToolRegistry.tools.first(where: { $0.name == "macover_act" })?
+            .inputSchema["properties"]?.objectValue
+        #expect(actProps?["source"] == nil)
+        #expect(actProps?["target"] != nil)
+
+        // MCP2-20: macover_screenshot exposes optional rev & clipRef, and hides internal source.
         let screenshotTool = MCPToolRegistry.tools.first(where: { $0.name == "macover_screenshot" })
         let screenshotProps = screenshotTool?.inputSchema["properties"]?.objectValue
         #expect(screenshotProps?["rev"] != nil)
         #expect(screenshotProps?["clipRef"] != nil)
+        #expect(screenshotProps?["grid"] != nil)
+        #expect(screenshotProps?["source"] == nil)
     }
 
     @Test
@@ -155,7 +172,70 @@ struct PlayCoverMCPSPMTests {
         #expect(initResp?.result?["serverInfo"]?["name"]?.stringValue == "macover-mcp")
 
         let listResp = await runner.handleFramePayload(Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.utf8))
-        #expect(listResp?.result?["tools"]?.arrayValue?.count == 10)
+        #expect(listResp?.result?["tools"]?.arrayValue?.count == 11)
+
+        let promptsListResp = await runner.handleFramePayload(
+            Data(#"{"jsonrpc":"2.0","id":21,"method":"prompts/list"}"#.utf8)
+        )
+        #expect(promptsListResp?.error == nil)
+        let firstPromptName = promptsListResp?.result?["prompts"]?.arrayValue?.first?["name"]?.stringValue
+        #expect(firstPromptName == "author_app_extension")
+
+        let promptsGetPayload = #"{"jsonrpc":"2.0","id":22,"method":"prompts/get","#
+            + #""params":{"name":"author_app_extension","arguments":{"bundleID":"com.example.app"}}}"#
+        let promptsGetResp = await runner.handleFramePayload(Data(promptsGetPayload.utf8))
+        #expect(promptsGetResp?.error == nil)
+        let promptMsg = promptsGetResp?.result?["messages"]?.arrayValue?.first?["content"]?["text"]?.stringValue
+        #expect(promptMsg?.contains("com.example.app") == true)
+
+        let resListResp = await runner.handleFramePayload(
+            Data(#"{"jsonrpc":"2.0","id":23,"method":"resources/list"}"#.utf8)
+        )
+        #expect(resListResp?.error == nil)
+        let firstResURI = resListResp?.result?["resources"]?.arrayValue?.first?["uri"]?.stringValue
+        #expect(firstResURI == MCPExtensionGuide.resourceURI)
+
+        let resReadPayload = #"{"jsonrpc":"2.0","id":24,"method":"resources/read","#
+            + #""params":{"uri":"macover://guide/app-extensions"}}"#
+        let resReadResp = await runner.handleFramePayload(Data(resReadPayload.utf8))
+        #expect(resReadResp?.error == nil)
+        let resText = resReadResp?.result?["contents"]?.arrayValue?.first?["text"]?.stringValue
+        #expect(resText?.contains("macover_ext") == true)
+
+        let offlineGuide = await runner.dispatchToolCall(name: "macover_ext", arguments: ["op": .string("guide")])
+        #expect(offlineGuide.isError != true)
+        if case .text(let guideBody) = offlineGuide.content.first {
+            #expect(guideBody.contains("macover_ext"))
+        } else {
+            Issue.record("Expected guide text output")
+        }
+
+        let offlineValidate = await runner.dispatchToolCall(
+            name: "macover_ext",
+            arguments: [
+                "op": .string("validate"),
+                "manifest": .object([
+                    "schemaVersion": .int(1),
+                    "bundleID": .string("com.example.app"),
+                    "commands": .array([
+                        .object([
+                            "name": .string("quick_check"),
+                            "title": .string("Quick Check"),
+                            "description": .string("Reads status."),
+                            "enabled": .bool(true),
+                            "requiresConfirmation": .bool(false),
+                            "steps": .array([
+                                .object([
+                                    "do": .string("tap"),
+                                    "target": .object(["text": .string("Status")])
+                                ])
+                            ])
+                        ])
+                    ])
+                ])
+            ]
+        )
+        #expect(offlineValidate.isError != true)
 
         let pingResp = await runner.handleFramePayload(Data(#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#.utf8))
         #expect(pingResp?.error == nil)
@@ -1214,6 +1294,148 @@ struct PlayCoverMCPSPMTests {
         let ackData = try MCPFramedSocketIO.readFrame(from: realFD)
         let ack = ackData.flatMap { try? JSONDecoder().decode(MCPJSONValue.self, from: $0) }
         #expect(ack?.objectValue?.bool("ok") == true)
+    }
+
+    @Test
+    func appExtensionValidationInterpolationAndBundleIORoundTrip() throws {
+        let validManifest = MCPAppExtensionManifest(
+            bundleID: "com.example.demo",
+            displayName: "Demo App",
+            commands: [
+                MCPAppExtensionCommand(
+                    name: "daily_reward",
+                    title: "Daily Reward",
+                    description: "Claims reward and checks balance.",
+                    params: [MCPExtensionParam(name: "tab", type: .string, defaultValue: .string("Events"))],
+                    steps: [
+                        MCPExtensionStep(
+                            action: .tap,
+                            target: MCPExtensionTarget(text: "{{tab}}", area: .bottom)
+                        ),
+                        MCPExtensionStep(
+                            action: .tap,
+                            target: MCPExtensionTarget(area: .center, asset: "claim_btn.png"),
+                            optional: true
+                        )
+                    ]
+                )
+            ]
+        )
+        #expect(MCPExtensionValidator.validate(validManifest).isEmpty)
+
+        let interpolated = MCPExtensionValidator.interpolate(
+            "Open {{tab}} #{{count}}",
+            args: ["tab": .string("Quests"), "count": .int(3)]
+        )
+        #expect(interpolated == "Open Quests #3")
+
+        // Reject invalid slug, asset traversal, and out-of-range regions.
+        let badManifest = MCPAppExtensionManifest(
+            schemaVersion: 2,
+            bundleID: "../escape",
+            commands: [
+                MCPAppExtensionCommand(
+                    name: "Bad Slug!",
+                    title: "",
+                    description: "",
+                    steps: [
+                        MCPExtensionStep(
+                            action: .tap,
+                            target: MCPExtensionTarget(
+                                asset: "../../evil.png",
+                                point: MCPExtensionNormPoint(x: 1.5, y: 0.2)
+                            )
+                        )
+                    ]
+                )
+            ]
+        )
+        let badIssues = MCPExtensionValidator.validate(badManifest)
+        #expect(badIssues.count >= 5)
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macover-ext-io-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        try MCPExtensionBundleIO.saveManifest(validManifest, rootDir: tmpRoot)
+        if let assetURL = MCPExtensionBundleIO.assetURL(
+            bundleID: "com.example.demo",
+            assetName: "claim_btn.png",
+            rootDir: tmpRoot
+        ) {
+            try FileManager.default.createDirectory(
+                at: assetURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data([0x89, 0x50, 0x4E, 0x47]).write(to: assetURL)
+        }
+        // Write a private resolver cache file and verify export excludes it.
+        let appDir = try MCPExtensionBundleIO.bundleDirectory(bundleID: "com.example.demo", rootDir: tmpRoot)
+        try Data(#"{"secret":true}"#.utf8).write(
+            to: appDir.appendingPathComponent(MCPExtensionBundleIO.resolverCacheFilename)
+        )
+
+        let exportURL = tmpRoot.appendingPathComponent("exported.macoverext.json")
+        try MCPExtensionBundleIO.exportPortablePackage(bundleID: "com.example.demo", rootDir: tmpRoot, to: exportURL)
+        let exportedText = try String(contentsOf: exportURL, encoding: .utf8)
+        #expect(!exportedText.contains(".resolver_cache"))
+        #expect(exportedText.contains("claim_btn.png"))
+
+        let importRoot = tmpRoot.appendingPathComponent("imported_root", isDirectory: true)
+        let imported = try MCPExtensionBundleIO.importPortablePackage(from: exportURL, rootDir: importRoot)
+        #expect(imported.bundleID == "com.example.demo")
+        #expect(imported.commands.first?.name == "daily_reward")
+        let importedAsset = MCPExtensionBundleIO.assetURL(
+            bundleID: "com.example.demo",
+            assetName: "claim_btn.png",
+            rootDir: importRoot
+        )
+        #expect(importedAsset.map { FileManager.default.fileExists(atPath: $0.path) } == true)
+    }
+
+    @Test
+    func compactorHidesInternalSourceAndFoldsCustomInteractiveViewLabels() {
+        let innerLabel = UITreeNode(
+            id: "sub-lbl",
+            role: "text",
+            label: "Start Match",
+            frame: UITreeRect(x: 110, y: 210, width: 100, height: 20),
+            isInteractive: false
+        )
+        let customGestureBox = UITreeNode(
+            id: "custom-card",
+            role: "CustomCardView",
+            frame: UITreeRect(x: 100, y: 200, width: 180, height: 60),
+            actions: ["tap"],
+            isInteractive: true,
+            children: [innerLabel]
+        )
+        let canvas = UITreeNode(
+            id: "canvas-node",
+            role: "canvas",
+            frame: UITreeRect(x: 0, y: 0, width: 800, height: 600),
+            isInteractive: false,
+            isCanvas: true
+        )
+        let raw = RawUITreeSnapshot(
+            bundleID: "com.example.game",
+            pid: 42,
+            width: 800,
+            height: 600,
+            source: .ocr,
+            isCanvasOnlyHint: true,
+            root: UITreeNode(
+                id: "win",
+                role: "win",
+                frame: UITreeRect(x: 0, y: 0, width: 800, height: 600),
+                children: [canvas, customGestureBox]
+            )
+        )
+        let compacted = AXTreeCompactor.compact(snapshot: raw, query: UISnapshotQuery(interactiveOnly: true))
+        #expect(!compacted.text.contains("src="))
+        #expect(!compacted.text.contains("canvas=1"))
+        #expect(compacted.text.contains("Start Match"))
+        #expect(AXTreeCompactor.meaningfulInteractiveCount(in: raw.root) == 2)
     }
 
     private func makeCraftedZIP64(z64Offset: UInt64) -> Data {

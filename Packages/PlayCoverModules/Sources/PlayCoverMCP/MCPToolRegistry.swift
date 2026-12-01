@@ -18,13 +18,12 @@ public enum MCPToolRegistry {
     public static let tools: [MCPToolDescriptor] = [
         MCPToolDescriptor(
             name: "macover_apps",
-            description: "Manage apps or inspect IPA.",
+            description: "Manage apps/IPA.",
             inputSchema: schema(
                 props: [
                     "op": enumProp(["list", "launch", "stop", "restart", "focus", "inspect_ipa"]),
                     "bundleID": strProp(),
                     "path": strProp(),
-                    "bridge": boolProp(),
                     "safeMode": boolProp(),
                     "debugTrace": boolProp(),
                     "enableMITM": boolProp()
@@ -34,7 +33,7 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_settings",
-            description: "Read/patch per-app settings.",
+            description: "Read/patch app settings.",
             inputSchema: schema(
                 props: [
                     "op": enumProp(["get", "patch"]),
@@ -48,11 +47,10 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_ui_snapshot",
-            description: "Capture compact AX tree/diff.",
+            description: "Read screen elements/diff.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
-                    "source": enumProp(["auto", "ax", "bridge"]),
                     "interactiveOnly": boolProp(),
                     "viewportOnly": boolProp(),
                     "query": strProp(),
@@ -69,17 +67,18 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_act",
-            description: "AX/Bridge touch, key, clipboard.",
+            description: "Tap, input, gesture, key, clipboard.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
                     "action": enumProp([
-                        "press", "set_value", "input", "scroll_to", "menu",
-                        "increment", "decrement", "tap", "long_press", "swipe", "drag", "pinch",
+                        "tap", "long_press", "input", "swipe", "drag", "pinch",
+                        "scroll_to", "menu", "increment", "decrement",
                         "key", "shortcut", "clipboard"
                     ]),
                     "ref": strProp(),
                     "rev": intProp(),
+                    "target": objProp(),
                     "x": numProp(),
                     "y": numProp(),
                     "nx": numProp(),
@@ -96,7 +95,6 @@ public enum MCPToolRegistry {
                     "durationMs": intProp(),
                     "scale": numProp(),
                     "steps": .object(["type": .string("array"), "items": .object(["type": .string("object")])]),
-                    "source": enumProp(["auto", "ax", "bridge"]),
                     "settleMs": intProp(),
                     "observe": enumProp(["diff", "snapshot", "none"])
                 ],
@@ -126,23 +124,18 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_screenshot",
-            description: "Cropped window/bridge screenshot.",
+            description: "Capture screen/region.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
-                    "source": enumProp(["auto", "bridge", "window"]),
                     "clipRef": strProp(),
                     "rev": intProp(),
-                    "clipNorm": .object([
-                        "type": .string("object"),
-                        "properties": .object([
-                            "x": numProp(), "y": numProp(), "w": numProp(), "h": numProp()
-                        ])
-                    ]),
+                    "clipNorm": objProp(),
                     "maxDim": intProp(),
                     "format": enumProp(["jpeg", "png"]),
                     "quality": numProp(),
-                    "overlayRefs": boolProp()
+                    "overlayRefs": boolProp(),
+                    "grid": boolProp()
                 ],
                 required: ["bundleID"]
             )
@@ -209,7 +202,7 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_keymap",
-            description: "List, read, write, or validate .playmap keymaps.",
+            description: "Manage .playmap keymaps.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
@@ -218,6 +211,23 @@ public enum MCPToolRegistry {
                     "keymap": objProp()
                 ],
                 required: ["bundleID", "op"]
+            )
+        ),
+        MCPToolDescriptor(
+            name: "macover_ext",
+            description: "Custom per-app commands.",
+            inputSchema: schema(
+                props: [
+                    "op": enumProp(["list", "get", "put", "delete", "validate", "run", "capture_asset", "guide"]),
+                    "bundleID": strProp(),
+                    "command": strProp(),
+                    "args": objProp(),
+                    "confirmed": boolProp(),
+                    "manifest": objProp(),
+                    "assetName": strProp(),
+                    "region": objProp()
+                ],
+                required: ["op"]
             )
         )
     ]

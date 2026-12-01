@@ -45,6 +45,23 @@ nonisolated struct ScreenshotCaptureOptions: Sendable {
     let format: String
     let quality: Double
     let overlayNodes: [CompactedUINode]
+    let drawGrid: Bool
+
+    init(
+        clipRect: UITreeRect?,
+        maxDim: Int,
+        format: String,
+        quality: Double,
+        overlayNodes: [CompactedUINode],
+        drawGrid: Bool = false
+    ) {
+        self.clipRect = clipRect
+        self.maxDim = maxDim
+        self.format = format
+        self.quality = quality
+        self.overlayNodes = overlayNodes
+        self.drawGrid = drawGrid
+    }
 }
 
 actor AXAccessibilityEngine {
@@ -264,15 +281,7 @@ actor AXAccessibilityEngine {
         }
     }
 
-    func captureWindowScreenshot(
-        pid: pid_t,
-        options: ScreenshotCaptureOptions
-    ) async throws -> EncodedScreenshotPayload {
-        let clipRect = options.clipRect
-        let maxDim = options.maxDim
-        let format = options.format
-        let quality = options.quality
-        let overlayNodes = options.overlayNodes
+    func captureWindowCGImage(pid: pid_t) async throws -> (image: CGImage, logicalSize: CGSize) {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         let matchingWindows = content.windows.filter {
             $0.owningApplication?.processID == pid && $0.frame.width > 20 && $0.frame.height > 20
@@ -298,11 +307,29 @@ actor AXAccessibilityEngine {
         config.height = max(1, Int(winSize.height.rounded()))
         config.showsCursor = false
 
-        var image = try await SCScreenshotManager.captureImage(
+        let image = try await SCScreenshotManager.captureImage(
             contentFilter: filter,
             configuration: config
         )
+        return (image, winSize)
+    }
 
+    func captureWindowScreenshot(
+        pid: pid_t,
+        options: ScreenshotCaptureOptions
+    ) async throws -> EncodedScreenshotPayload {
+        let clipRect = options.clipRect
+        let maxDim = options.maxDim
+        let format = options.format
+        let quality = options.quality
+        let overlayNodes = options.overlayNodes
+        let captured = try await captureWindowCGImage(pid: pid)
+        var image = captured.image
+        let winSize = captured.logicalSize
+
+        if options.drawGrid {
+            image = Self.drawNormalizedGrid(on: image, logicalSize: winSize) ?? image
+        }
         if !overlayNodes.isEmpty {
             image = Self.drawOverlay(on: image, nodes: overlayNodes, logicalSize: winSize) ?? image
         }
@@ -508,6 +535,62 @@ actor AXAccessibilityEngine {
             if let attrStr {
                 let line = CTLineCreateWithAttributedString(attrStr)
                 ctx.textPosition = CGPoint(x: badgeRect.minX + 4, y: badgeRect.minY + 4)
+                CTLineDraw(line, ctx)
+            }
+        }
+        return ctx.makeImage()
+    }
+
+    private static func drawNormalizedGrid(
+        on image: CGImage,
+        logicalSize _: CGSize
+    ) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.setLineWidth(1.0)
+        ctx.setLineDash(phase: 0, lengths: [4, 4])
+        ctx.setStrokeColor(red: 0.2, green: 0.75, blue: 1.0, alpha: 0.45)
+
+        let font = CTFontCreateWithName("Menlo-Bold" as CFString, 10, nil)
+        let attrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(
+                red: 0.15, green: 0.85, blue: 1.0, alpha: 0.9
+            )
+        ]
+
+        for step in 1...9 {
+            let frac = Double(step) / 10.0
+            let px = CGFloat(frac * Double(width))
+            let py = CGFloat((1.0 - frac) * Double(height))
+
+            ctx.move(to: CGPoint(x: px, y: 0))
+            ctx.addLine(to: CGPoint(x: px, y: CGFloat(height)))
+            ctx.strokePath()
+
+            ctx.move(to: CGPoint(x: 0, y: py))
+            ctx.addLine(to: CGPoint(x: CGFloat(width), y: py))
+            ctx.strokePath()
+
+            let label = String(format: "%.1f", frac)
+            if let attr = CFAttributedStringCreate(nil, label as CFString, attrs as CFDictionary) {
+                let line = CTLineCreateWithAttributedString(attr)
+                ctx.textPosition = CGPoint(x: px + 2, y: CGFloat(height) - 14)
+                CTLineDraw(line, ctx)
+                ctx.textPosition = CGPoint(x: 4, y: py + 2)
                 CTLineDraw(line, ctx)
             }
         }

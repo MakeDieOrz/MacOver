@@ -66,7 +66,7 @@ public enum AXTreeCompactor {
                 let widthInt = Int(snapshot.width.rounded())
                 let heightInt = Int(snapshot.height.rounded())
                 let header = "# app=\(snapshot.bundleID) pid=\(snapshot.pid) \(widthInt)x\(heightInt)"
-                    + " src=\(snapshot.source.rawValue) rev=\(revision) scopeNotFound=1"
+                    + " rev=\(revision) scopeNotFound=1"
                 return CompactedUISnapshot(
                     revision: revision,
                     bundleID: snapshot.bundleID,
@@ -98,11 +98,7 @@ public enum AXTreeCompactor {
         var usedSemanticKeys: [String: Int] = [:]
         let widthInt = Int(snapshot.width.rounded())
         let heightInt = Int(snapshot.height.rounded())
-        var header = "# app=\(snapshot.bundleID) pid=\(snapshot.pid) \(widthInt)x\(heightInt)"
-        header += " src=\(snapshot.source.rawValue) rev=\(revision)"
-        if snapshot.isCanvasOnlyHint {
-            header += " canvas=1"
-        }
+        let header = "# app=\(snapshot.bundleID) pid=\(snapshot.pid) \(widthInt)x\(heightInt) rev=\(revision)"
         lines.append(header)
 
         func emit(
@@ -340,11 +336,12 @@ public enum AXTreeCompactor {
         var mergedValue = cleanString(node.value)
         var keptChildren: [UITreeNode] = []
 
-        if compositeRoles.contains(shortRole) && !transformedChildren.isEmpty {
+        if (compositeRoles.contains(shortRole) || node.isInteractive) && !transformedChildren.isEmpty {
             for child in transformedChildren {
                 let childRole = normalizeRole(child.role)
+                let harvested = harvestDisplayText(from: child, maxDepth: 2)
                 if leafDisplayRoles.contains(childRole) && !child.isInteractive && child.children.isEmpty {
-                    if let childText = cleanString(child.label) ?? cleanString(child.value) {
+                    if let childText = harvested.primary {
                         if mergedLabel == nil {
                             mergedLabel = childText
                         } else if mergedValue == nil && mergedLabel != childText {
@@ -352,6 +349,15 @@ public enum AXTreeCompactor {
                         }
                     }
                     continue
+                }
+                if node.isInteractive && mergedLabel == nil,
+                   !child.isInteractive,
+                   child.actions.isEmpty,
+                   let childText = harvested.primary {
+                    mergedLabel = childText
+                    if mergedValue == nil, let secondary = harvested.secondary, secondary != childText {
+                        mergedValue = secondary
+                    }
                 }
                 keptChildren.append(child)
             }
@@ -513,19 +519,56 @@ public enum AXTreeCompactor {
         return clipped.replacingOccurrences(of: "\"", with: "\\\"")
     }
 
+    public static func meaningfulInteractiveCount(in node: UITreeNode) -> Int {
+        guard !node.hidden, node.alpha.isFinite, node.alpha >= 0.01 else { return 0 }
+        let shortRole = normalizeRole(node.role)
+        let isOwnMeaningful: Bool
+        if shortRole == "win" || shortRole == "app" {
+            isOwnMeaningful = false
+        } else if node.isInteractive {
+            isOwnMeaningful = true
+        } else {
+            isOwnMeaningful = cleanString(node.label) != nil || cleanString(node.value) != nil
+        }
+        return (isOwnMeaningful ? 1 : 0) + node.children.reduce(0) { $0 + meaningfulInteractiveCount(in: $1) }
+    }
+
+    private static func harvestDisplayText(
+        from node: UITreeNode,
+        maxDepth: Int
+    ) -> (primary: String?, secondary: String?) {
+        var collected: [String] = []
+        func walk(_ cur: UITreeNode, depth: Int) {
+            if cur.hidden || !cur.alpha.isFinite || cur.alpha < 0.01 { return }
+            if let lbl = cleanString(cur.label), !collected.contains(lbl) {
+                collected.append(lbl)
+            }
+            if let val = cleanString(cur.value), !collected.contains(val) {
+                collected.append(val)
+            }
+            guard depth < maxDepth else { return }
+            for child in cur.children where !child.isInteractive {
+                walk(child, depth: depth + 1)
+                if collected.count >= 2 { break }
+            }
+        }
+        walk(node, depth: 0)
+        return (collected.first, collected.count > 1 ? collected[1] : nil)
+    }
+
     public static func normalizeRole(_ raw: String) -> String {
         switch raw.lowercased() {
         case "axapplication", "uiapplication", "app":
             return "app"
         case "axwindow", "uiwindow", "win":
             return "win"
-        case "axbutton", "uibutton", "btn":
+        case "axbutton", "uibutton", "web_btn", "btn":
             return "btn"
-        case "axtextfield", "uitextfield", "uitextview", "axtextarea", "input":
+        case "axtextfield", "uitextfield", "uitextview", "axtextarea", "web_input", "input":
             return "input"
         case "axsearchfield", "uisearchbar", "search":
             return "search"
-        case "axstatictext", "uilabel", "text":
+        case "axstatictext", "uilabel", "ocr", "web_text", "text":
             return "text"
         case "aximage", "uiimageview", "img", "image":
             return "img"
@@ -545,7 +588,7 @@ public enum AXTreeCompactor {
             return "scroll"
         case "axwebarea", "wkwebview", "web":
             return "web"
-        case "axlink", "link":
+        case "axlink", "web_link", "link":
             return "link"
         case "axsheet", "axdialog", "uialertcontroller", "alert":
             return "alert"

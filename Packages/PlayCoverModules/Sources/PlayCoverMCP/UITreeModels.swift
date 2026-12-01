@@ -3,6 +3,8 @@ import Foundation
 public enum UITreeSource: String, Codable, Equatable, Sendable {
     case ax
     case bridge
+    case ocr
+    case hybrid
 }
 
 public enum UITreeBoundsMode: String, Codable, Equatable, Sendable {

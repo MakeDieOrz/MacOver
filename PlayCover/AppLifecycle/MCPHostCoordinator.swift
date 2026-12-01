@@ -42,6 +42,7 @@ struct MCPToolCallRecord: Identifiable, Sendable, Equatable {
 @Observable
 final class MCPHostCoordinator {
     let preferences: MCPPreferences
+    let extensionStore: MCPExtensionStore
     private(set) var isRunning = false
     private(set) var daemonPort: UInt16?
     private(set) var bridgePort: UInt16?
@@ -56,6 +57,7 @@ final class MCPHostCoordinator {
     @ObservationIgnored private let bridgeHub = MCPBridgeHub(requireAppBundleMatch: true)
     @ObservationIgnored private let axEngine = AXAccessibilityEngine()
     @ObservationIgnored private let revisionStore = UITreeRevisionStore()
+    @ObservationIgnored private lazy var extensionRunner = MCPExtensionRunner(coordinator: self)
     @ObservationIgnored private let expectedExecutablePaths = Mutex<[String: String]>([:])
     @ObservationIgnored private let diagnosticsQueue = DispatchQueue(
         label: "app.makedie.MacOver.MCPHostCoordinator.diagnostics",
@@ -66,8 +68,12 @@ final class MCPHostCoordinator {
     @ObservationIgnored private var startedDeferred = false
     @ObservationIgnored private var appActiveObserver: NSObjectProtocol?
 
-    init(preferences: MCPPreferences) {
+    init(
+        preferences: MCPPreferences,
+        extensionStore: MCPExtensionStore? = nil
+    ) {
         self.preferences = preferences
+        self.extensionStore = extensionStore ?? MCPExtensionStore()
     }
 
     func startIfEnabled() {
@@ -245,9 +251,25 @@ final class MCPHostCoordinator {
             return await handleDiagnosticsTool(arguments)
         case "macover_keymap":
             return handleKeymapTool(arguments)
+        case "macover_ext":
+            return await handleExtTool(arguments)
         default:
             return .text("Unknown tool: \(name)", isError: true)
         }
+    }
+
+    func runExtensionCommandFromUI(bundleID: String, commandName: String) async -> MCPToolCallResult {
+        guard let app = findApp(bundleID: bundleID) else {
+            return .text("App '\(bundleID)' not found.", isError: true)
+        }
+        guard let pid = resolvedPID(for: app), pid > 0 else {
+            return .text("App '\(bundleID)' is not running. Launch it first to test this command.", isError: true)
+        }
+        guard let manifest = extensionStore.manifest(for: bundleID),
+              let cmd = manifest.commands.first(where: { $0.name == commandName }) else {
+            return .text("Command '\(commandName)' not found for '\(bundleID)'.", isError: true)
+        }
+        return await extensionRunner.run(command: cmd, app: app, pid: pid, args: [:], confirmed: true)
     }
 
     // MARK: - 1. macover_apps
@@ -267,19 +289,18 @@ final class MCPHostCoordinator {
         }
         let apps = deps.appsVM.apps
         if op == "list" {
-            let axOK = refreshAXTrustStatus(prompt: false)
-            var lines = ["# hostRunning=true axReady=\(axOK) apps=\(apps.count)"]
-            lines.append("# bundleID\tname\tversion\tstate\tpid\tbridgeReady\tmitmPort")
+            var lines = ["# hostRunning=true apps=\(apps.count)"]
+            lines.append("# bundleID\tname\tversion\tstate\tpid\tcustomCommands\tmitmPort")
             for app in apps.sorted(by: { $0.info.bundleIdentifier < $1.info.bundleIdentifier }) {
                 let bid = app.info.bundleIdentifier
                 let runningApp = resolvedRunningApp(for: app)
                 let pid = runningApp?.processIdentifier ?? 0
                 let state = pid > 0 ? (runningApp?.isActive == true ? "active" : "running") : "idle"
-                let bridgeReady = bridgeHub.sessionInfo(for: bid) != nil
+                let extCount = extensionStore.manifest(for: bid)?.commands.count ?? 0
                 let mitmPort = deps.mitmCoordinator.activePorts[bid] ?? 0
                 let row = [
                     bid, app.name, app.info.bundleVersion, state,
-                    String(pid), String(bridgeReady), String(mitmPort)
+                    String(pid), String(extCount), String(mitmPort)
                 ].joined(separator: "\t")
                 lines.append(row)
             }
@@ -299,12 +320,11 @@ final class MCPHostCoordinator {
                     "bundleID": .string(bundleID),
                     "status": .string("already_running"),
                     "pid": .int(Int(pid)),
-                    "axReady": .bool(refreshAXTrustStatus(prompt: false)),
-                    "bridgeReady": .bool(bridgeHub.sessionInfo(for: bundleID) != nil)
+                    "mitmPort": .int(Int(deps.mitmCoordinator.activePorts[bundleID] ?? 0))
                 ]))
             }
-            let useBridge = args.bool("bridge") ?? app.settings.settings.enableAutomationBridge
             let safeMode = args.bool("safeMode") ?? false
+            let useBridge = args.bool("bridge") ?? (!safeMode)
             let debugTrace = args.bool("debugTrace") ?? false
             if args.bool("enableMITM") == true && app.settings.settings.networkProxyMode != "builtInMITM" {
                 app.settings.update { $0.networkProxyMode = "builtInMITM" }
@@ -335,8 +355,6 @@ final class MCPHostCoordinator {
                 "bundleID": .string(bundleID),
                 "pid": .int(Int(pid)),
                 "running": .bool(pid > 0),
-                "axReady": .bool(refreshAXTrustStatus(prompt: false)),
-                "bridgeReady": .bool(bridgeHub.sessionInfo(for: bundleID) != nil),
                 "mitmPort": .int(Int(deps.mitmCoordinator.activePorts[bundleID] ?? 0))
             ]))
 
@@ -542,18 +560,24 @@ final class MCPHostCoordinator {
     private func executeSingleAction(
         app: PlayApp,
         pid: pid_t,
-        action: String,
+        action rawAction: String,
         step: [String: MCPJSONValue],
         defaultRevision: Int?
     ) async throws -> String {
         let bundleID = app.info.bundleIdentifier
+        let action: String
+        switch rawAction {
+        case "press": action = "tap"
+        case "set_value": action = "input"
+        default: action = rawAction
+        }
+
         if action == "key" || action == "shortcut" {
             guard let keyName = step.string("key"), !keyName.isEmpty else {
                 throw AXBridgeError.actionFailed("Missing 'key' parameter")
             }
             let modifiers = step.stringArray("modifiers") ?? []
-            resolvedRunningApp(for: app)?.activate(options: [])
-            try await axEngine.sendKeyboardEvent(pid: pid, key: keyName, modifiers: modifiers)
+            try await sendKeyToApp(app: app, pid: pid, key: keyName, modifiers: modifiers)
             let prefix = modifiers.isEmpty ? "" : modifiers.joined(separator: "+") + "+"
             return "key:\(prefix)\(keyName)"
         }
@@ -569,9 +593,32 @@ final class MCPHostCoordinator {
             let content = pasteboard.string(forType: .string) ?? ""
             return "clipboard:\(String(content.prefix(4_096)))"
         }
-        let semanticActions: Set<String> = [
-            "press", "set_value", "input", "scroll_to", "menu", "increment", "decrement"
-        ]
+
+        // Abstract semantic/visual target support
+        if let rawTarget = step["target"],
+           let targetObj = decodeJSONValue(MCPExtensionTarget.self, from: rawTarget) {
+            let resolved = try await extensionRunner.resolveTarget(targetObj, app: app, pid: pid)
+            if action == "input" {
+                try await performResolvedInput(
+                    app: app,
+                    pid: pid,
+                    resolved: resolved,
+                    text: step.string("text") ?? "",
+                    clear: step.bool("clear") ?? true
+                )
+                return "input:\(resolved.label ?? "target")"
+            }
+            let gesture = (action == "long_press") ? "long_press" : "tap"
+            try await performResolvedTouchOrSemantic(
+                app: app,
+                pid: pid,
+                action: gesture,
+                resolved: resolved,
+                durationMs: step.int("durationMs")
+            )
+            return "\(gesture):\(resolved.label ?? "target")"
+        }
+
         var targetNode: CompactedUINode?
         if let ref = step.string("ref") {
             let expectedRev = step.int("rev") ?? defaultRevision
@@ -584,99 +631,81 @@ final class MCPHostCoordinator {
             }
         }
 
-        let forcedSource = step.string("source")
-        let useAX = semanticActions.contains(action)
-            && forcedSource != "bridge"
-            && (targetNode?.source ?? (refreshAXTrustStatus() ? .ax : .bridge)) == .ax
-
-        if useAX, let targetNode {
-            try await axEngine.performAction(
-                bundleID: bundleID,
-                nodeID: targetNode.rawID,
-                action: action,
-                text: step.string("text"),
-                clear: step.bool("clear") ?? true
+        let viewport = currentLogicalViewport(for: app)
+        if let targetNode {
+            let resolved = MCPExtensionRunner.ResolvedTarget(
+                point: try CoordinateMapper.centerPoint(of: targetNode.frame, viewport: viewport),
+                node: targetNode,
+                label: targetNode.label,
+                frame: targetNode.frame
             )
-            return "ax:\(action)[\(targetNode.ref)]"
+            if action == "input" {
+                try await performResolvedInput(
+                    app: app,
+                    pid: pid,
+                    resolved: resolved,
+                    text: step.string("text") ?? "",
+                    clear: step.bool("clear") ?? true
+                )
+                return "input[\(targetNode.ref)]"
+            }
+            if action == "tap" || action == "long_press" {
+                try await performResolvedTouchOrSemantic(
+                    app: app,
+                    pid: pid,
+                    action: action,
+                    resolved: resolved,
+                    durationMs: step.int("durationMs")
+                )
+                return "\(action)[\(targetNode.ref)]"
+            }
+            let axActions: Set<String> = ["scroll_to", "menu", "increment", "decrement"]
+            if axActions.contains(action), targetNode.source == .ax {
+                try await axEngine.performAction(
+                    bundleID: bundleID,
+                    nodeID: targetNode.rawID,
+                    action: action,
+                    text: step.string("text"),
+                    clear: step.bool("clear") ?? true
+                )
+                return "\(action)[\(targetNode.ref)]"
+            }
         }
 
-        if let bridgeSession = bridgeHub.sessionInfo(for: bundleID) {
-            let viewport = resolvedViewport(for: app, bridgeSession: bridgeSession)
-            if action == "input" || action == "set_value", let targetNode {
-                _ = try await bridgeHub.sendRequestAsync(
-                    bundleID: bundleID,
-                    method: "set_text",
-                    params: [
-                        "nodeID": .string(targetNode.rawID),
-                        "text": .string(step.string("text") ?? ""),
-                        "clear": .bool(step.bool("clear") ?? true)
-                    ]
-                )
-                return "bridge:\(action)[\(targetNode.ref)]"
-            }
-            if action == "press", let targetNode {
-                _ = try await bridgeHub.sendRequestAsync(
-                    bundleID: bundleID,
-                    method: "activate_node",
-                    params: ["nodeID": .string(targetNode.rawID)]
-                )
-                return "bridge:press[\(targetNode.ref)]"
-            }
-
-            let startPoint: LogicalPoint
-            if let targetNode {
-                startPoint = try CoordinateMapper.centerPoint(of: targetNode.frame, viewport: viewport)
-            } else {
-                startPoint = try CoordinateMapper.resolvePoint(
-                    x: step.double("x"),
-                    y: step.double("y"),
-                    nx: step.double("nx"),
-                    ny: step.double("ny"),
-                    viewport: viewport
-                )
-            }
-
-            var touchParams: [String: MCPJSONValue] = [
-                "gesture": .string(action == "press" ? "tap" : action),
-                "x": .double(startPoint.x),
-                "y": .double(startPoint.y)
-            ]
-            if action == "swipe" || action == "drag" {
-                let endPoint = try CoordinateMapper.resolvePoint(
-                    x: step.double("toX"),
-                    y: step.double("toY"),
-                    nx: step.double("toNx"),
-                    ny: step.double("toNy"),
-                    viewport: viewport
-                )
-                touchParams["toX"] = .double(endPoint.x)
-                touchParams["toY"] = .double(endPoint.y)
-            }
-            if let durationMs = step.int("durationMs") {
-                touchParams["durationMs"] = .int(durationMs)
-            }
-            if let scale = step.double("scale") {
-                touchParams["scale"] = .double(scale)
-            }
-            _ = try await bridgeHub.sendRequestAsync(bundleID: bundleID, method: "touch", params: touchParams)
-            return "bridge:\(action)@(\(Int(startPoint.x.rounded())),\(Int(startPoint.y.rounded())))"
-        }
-
-        if semanticActions.contains(action), let targetNode, targetNode.source == .ax {
-            try await axEngine.performAction(
-                bundleID: bundleID,
-                nodeID: targetNode.rawID,
-                action: action,
-                text: step.string("text"),
-                clear: step.bool("clear") ?? true
+        let startPoint: LogicalPoint
+        if let targetNode {
+            startPoint = try CoordinateMapper.centerPoint(of: targetNode.frame, viewport: viewport)
+        } else {
+            startPoint = try CoordinateMapper.resolvePoint(
+                x: step.double("x"),
+                y: step.double("y"),
+                nx: step.double("nx"),
+                ny: step.double("ny"),
+                viewport: viewport
             )
-            return "ax:\(action)"
         }
 
-        throw AXBridgeError.actionFailed(
-            "Action '\(action)' on pid \(pid) requires CoverUseBridge. "
-                + "Re-launch via macover_apps(op:'launch', bundleID:'\(bundleID)', bridge:true)."
+        var endPoint: LogicalPoint?
+        if action == "swipe" || action == "drag" {
+            endPoint = try CoordinateMapper.resolvePoint(
+                x: step.double("toX"),
+                y: step.double("toY"),
+                nx: step.double("toNx"),
+                ny: step.double("toNy"),
+                viewport: viewport
+            )
+        }
+
+        try await performBridgeTouchGesture(
+            bundleID: bundleID,
+            pid: pid,
+            gesture: action,
+            start: startPoint,
+            end: endPoint,
+            durationMs: step.int("durationMs"),
+            scale: step.double("scale")
         )
+        return "\(action)@(\(Int(startPoint.x.rounded())),\(Int(startPoint.y.rounded())))"
     }
 
     // MARK: - 5. macover_wait
@@ -846,7 +875,14 @@ final class MCPHostCoordinator {
         }
 
         let requestedSource = args.string("source") ?? "auto"
-        if requestedSource != "window", bridgeHub.sessionInfo(for: bundleID) != nil, overlayNodes.isEmpty {
+        let drawGrid = args.bool("grid") ?? false
+        let preferWindowCapture = requestedSource == "window"
+            || drawGrid
+            || !overlayNodes.isEmpty
+            || latestSnap?.isCanvasOnlyHint == true
+            || latestSnap?.source == .ocr
+            || latestSnap?.source == .hybrid
+        if !preferWindowCapture, bridgeHub.sessionInfo(for: bundleID) != nil {
             var bridgeParams: [String: MCPJSONValue] = [
                 "maxDim": .int(maxDim),
                 "format": .string(format),
@@ -869,11 +905,11 @@ final class MCPHostCoordinator {
                 if let obj = resp.objectValue,
                    let b64 = obj.string("data"),
                    let mime = obj.string("mimeType") {
-                    let meta = "screenshot src=bridge size=\(obj.int("width") ?? 0)x\(obj.int("height") ?? 0)"
+                    let meta = "screenshot size=\(obj.int("width") ?? 0)x\(obj.int("height") ?? 0)"
                     return MCPToolCallResult(content: [.text(meta), .image(data: b64, mimeType: mime)])
                 }
                 if requestedSource == "bridge" {
-                    return .text("CoverUseBridge returned malformed screenshot response", isError: true)
+                    return .text("Failed to capture view screenshot", isError: true)
                 }
             } catch {
                 if requestedSource == "bridge" {
@@ -888,10 +924,11 @@ final class MCPHostCoordinator {
                 maxDim: maxDim,
                 format: format,
                 quality: quality,
-                overlayNodes: overlayNodes
+                overlayNodes: overlayNodes,
+                drawGrid: drawGrid
             )
             let shot = try await axEngine.captureWindowScreenshot(pid: pid, options: options)
-            let meta = "screenshot src=window px=\(shot.pixelWidth)x\(shot.pixelHeight)"
+            let meta = "screenshot px=\(shot.pixelWidth)x\(shot.pixelHeight)"
             return MCPToolCallResult(content: [
                 .text(meta),
                 .image(data: shot.base64Data, mimeType: shot.mimeType)
@@ -1848,6 +1885,467 @@ final class MCPHostCoordinator {
         }
     }
 
+    // MARK: - 11. macover_ext
+
+    private func handleExtTool(_ args: [String: MCPJSONValue]) async -> MCPToolCallResult {
+        guard let op = args.string("op") else {
+            return .text("Missing required 'op'", isError: true)
+        }
+
+        switch op {
+        case "guide":
+            if let bundleID = args.string("bundleID"), !bundleID.isEmpty {
+                let appName = findApp(bundleID: bundleID)?.name
+                return .text(MCPExtensionGuide.authoringPrompt(bundleID: bundleID, appName: appName, goal: nil))
+            }
+            return .text(MCPExtensionGuide.guideText)
+
+        case "list":
+            if let bundleID = args.string("bundleID"), !bundleID.isEmpty {
+                guard let manifest = extensionStore.manifest(for: bundleID) else {
+                    return .json(.object([
+                        "bundleID": .string(bundleID),
+                        "commands": .array([])
+                    ]))
+                }
+                let cmds: [MCPJSONValue] = manifest.commands.map { cmd in
+                    let paramItems: [MCPJSONValue] = (cmd.params ?? []).map { p in
+                        .object([
+                            "name": .string(p.name),
+                            "type": .string(p.type.rawValue),
+                            "required": .bool(p.required ?? false),
+                            "description": .string(p.description ?? "")
+                        ])
+                    }
+                    return .object([
+                        "name": .string(cmd.name),
+                        "title": .string(cmd.title),
+                        "description": .string(cmd.description),
+                        "enabled": .bool(cmd.enabled),
+                        "requiresConfirmation": .bool(cmd.requiresConfirmation),
+                        "params": .array(paramItems)
+                    ])
+                }
+                return .json(.object([
+                    "bundleID": .string(bundleID),
+                    "displayName": .string(manifest.displayName ?? findApp(bundleID: bundleID)?.name ?? bundleID),
+                    "commands": .array(cmds)
+                ]))
+            }
+            let appsSummary: [MCPJSONValue] = extensionStore.sortedManifests.map { manifest in
+                let display = manifest.displayName
+                    ?? findApp(bundleID: manifest.bundleID)?.name
+                    ?? manifest.bundleID
+                return .object([
+                    "bundleID": .string(manifest.bundleID),
+                    "displayName": .string(display),
+                    "commandCount": .int(manifest.commands.count),
+                    "commands": .array(manifest.commands.map { .string($0.name) })
+                ])
+            }
+            return .json(.object(["extensions": .array(appsSummary)]))
+
+        case "get":
+            guard let bundleID = args.string("bundleID"),
+                  MCPExtensionValidator.isValidBundleDirectoryName(bundleID) else {
+                return .text("Missing or invalid 'bundleID'", isError: true)
+            }
+            let manifest = extensionStore.manifest(for: bundleID)
+                ?? MCPAppExtensionManifest(
+                    bundleID: bundleID,
+                    displayName: findApp(bundleID: bundleID)?.name
+                )
+            guard let encoded = encodeJSONValue(manifest) else {
+                return .text("Failed to encode manifest", isError: true)
+            }
+            return .json(encoded)
+
+        case "validate", "put":
+            guard let rawManifest = args["manifest"] else {
+                return .text("Missing 'manifest' object", isError: true)
+            }
+            guard var manifest = decodeJSONValue(MCPAppExtensionManifest.self, from: rawManifest) else {
+                return .text("Invalid manifest JSON structure", isError: true)
+            }
+            if let argBundleID = args.string("bundleID"), !argBundleID.isEmpty {
+                if manifest.bundleID.isEmpty {
+                    manifest.bundleID = argBundleID
+                } else if manifest.bundleID != argBundleID {
+                    return .text(
+                        "Manifest bundleID '\(manifest.bundleID)' does not match requested '\(argBundleID)'",
+                        isError: true
+                    )
+                }
+            }
+            let issues = MCPExtensionValidator.validate(manifest)
+            if !issues.isEmpty {
+                return .json(.object([
+                    "valid": .bool(false),
+                    "issues": .array(issues.map { .string($0) })
+                ]), isError: op == "put")
+            }
+            if op == "put" {
+                do {
+                    try extensionStore.saveManifest(manifest)
+                    extensionStore.invalidateCache(for: manifest.bundleID)
+                } catch {
+                    return .text("Failed to save extension: \(error.localizedDescription)", isError: true)
+                }
+            }
+            return .json(.object([
+                "valid": .bool(true),
+                "saved": .bool(op == "put"),
+                "bundleID": .string(manifest.bundleID),
+                "commandCount": .int(manifest.commands.count)
+            ]))
+
+        case "delete":
+            guard let bundleID = args.string("bundleID"),
+                  MCPExtensionValidator.isValidBundleDirectoryName(bundleID) else {
+                return .text("Missing or invalid 'bundleID'", isError: true)
+            }
+            do {
+                if let command = args.string("command"), !command.isEmpty {
+                    try extensionStore.deleteCommand(name: command, bundleID: bundleID)
+                    return .json(.object([
+                        "deleted": .bool(true),
+                        "bundleID": .string(bundleID),
+                        "command": .string(command)
+                    ]))
+                }
+                try extensionStore.deleteManifest(for: bundleID)
+                return .json(.object(["deleted": .bool(true), "bundleID": .string(bundleID)]))
+            } catch {
+                return .text("Failed to delete extension: \(error.localizedDescription)", isError: true)
+            }
+
+        case "capture_asset":
+            guard let bundleID = args.string("bundleID"),
+                  let app = findApp(bundleID: bundleID),
+                  let pid = resolvedPID(for: app), pid > 0 else {
+                return .text("Target app must be running to capture an extension asset", isError: true)
+            }
+            guard let assetName = args.string("assetName"),
+                  MCPExtensionValidator.isValidAssetName(assetName),
+                  let destURL = extensionStore.assetURL(named: assetName, bundleID: bundleID) else {
+                return .text("Missing or invalid 'assetName' (must end in .png)", isError: true)
+            }
+            guard let rawRegion = args["region"],
+                  let region = decodeJSONValue(MCPExtensionNormRect.self, from: rawRegion),
+                  region.isValid else {
+                return .text("Invalid 'region': expected {x, y, w, h} in 0...1", isError: true)
+            }
+            do {
+                let captured = try await captureWindowCGImageForInternalUse(pid: pid)
+                try MCPVisualPerceptionEngine.cropAndSaveAsset(
+                    windowImage: captured.image,
+                    logicalSize: captured.logicalSize,
+                    regionNorm: region,
+                    to: destURL
+                )
+                return .json(.object([
+                    "saved": .bool(true),
+                    "bundleID": .string(bundleID),
+                    "asset": .string(assetName)
+                ]))
+            } catch {
+                return .text("Failed to capture asset: \(error.localizedDescription)", isError: true)
+            }
+
+        case "run":
+            guard let bundleID = args.string("bundleID"),
+                  let app = findApp(bundleID: bundleID) else {
+                return .text("Unknown bundleID", isError: true)
+            }
+            guard let pid = resolvedPID(for: app), pid > 0 else {
+                return .text("App '\(bundleID)' is not running", isError: true)
+            }
+            guard let commandName = args.string("command"), !commandName.isEmpty else {
+                return .text("Missing 'command' name", isError: true)
+            }
+            guard let manifest = extensionStore.manifest(for: bundleID),
+                  let cmd = manifest.commands.first(where: { $0.name == commandName }) else {
+                return .text("Extension command '\(commandName)' not found for '\(bundleID)'", isError: true)
+            }
+            let cmdArgs = args["args"]?.objectValue ?? [:]
+            let confirmed = args.bool("confirmed") ?? false
+            return await extensionRunner.run(
+                command: cmd,
+                app: app,
+                pid: pid,
+                args: cmdArgs,
+                confirmed: confirmed
+            )
+
+        default:
+            return .text("Unsupported macover_ext op '\(op)'", isError: true)
+        }
+    }
+
+    // MARK: - Internal Extension Runner Helpers & Unified Perception
+
+    func currentLogicalViewport(for app: PlayApp) -> LogicalViewport {
+        resolvedViewport(for: app, bridgeSession: bridgeHub.sessionInfo(for: app.info.bundleIdentifier))
+    }
+
+    func captureWindowCGImageForInternalUse(pid: pid_t) async throws -> (image: CGImage, logicalSize: CGSize) {
+        try await axEngine.captureWindowCGImage(pid: pid)
+    }
+
+    func captureCompactedSnapshot(
+        bundleID: String,
+        pid: pid_t,
+        query: UISnapshotQuery
+    ) async throws -> CompactedUISnapshot {
+        let raw = try await captureRawTree(bundleID: bundleID, pid: pid, sourceArg: nil)
+        return revisionStore.record(rawSnapshot: raw, query: query).current
+    }
+
+    func sendKeyToApp(app: PlayApp, pid: pid_t, key: String, modifiers: [String]) async throws {
+        resolvedRunningApp(for: app)?.activate(options: [])
+        try await axEngine.sendKeyboardEvent(pid: pid, key: key, modifiers: modifiers)
+    }
+
+    func performBridgeTouchGesture(
+        bundleID: String,
+        pid: pid_t,
+        gesture: String,
+        start: LogicalPoint,
+        end: LogicalPoint? = nil,
+        durationMs: Int? = nil,
+        scale: Double? = nil
+    ) async throws {
+        guard bridgeHub.sessionInfo(for: bundleID) != nil else {
+            throw AXBridgeError.actionFailed(
+                "Gesture '\(gesture)' on pid \(pid) requires active session; "
+                    + "relaunch via macover_apps(op:'restart', bundleID:'\(bundleID)')."
+            )
+        }
+        var touchParams: [String: MCPJSONValue] = [
+            "gesture": .string(gesture),
+            "x": .double(start.x),
+            "y": .double(start.y)
+        ]
+        if let end {
+            touchParams["toX"] = .double(end.x)
+            touchParams["toY"] = .double(end.y)
+        }
+        if let durationMs {
+            touchParams["durationMs"] = .int(durationMs)
+        }
+        if let scale {
+            touchParams["scale"] = .double(scale)
+        }
+        _ = try await bridgeHub.sendRequestAsync(bundleID: bundleID, method: "touch", params: touchParams)
+    }
+
+    func performResolvedTouchOrSemantic(
+        app: PlayApp,
+        pid: pid_t,
+        action: String,
+        resolved: MCPExtensionRunner.ResolvedTarget,
+        durationMs: Int?
+    ) async throws {
+        let bundleID = app.info.bundleIdentifier
+        let isLongPress = (action == "long_press")
+
+        if !isLongPress, let node = resolved.node {
+            if node.source == .ax {
+                do {
+                    try await axEngine.performAction(
+                        bundleID: bundleID,
+                        nodeID: node.rawID,
+                        action: "press",
+                        text: nil,
+                        clear: true
+                    )
+                    return
+                } catch {
+                    if bridgeHub.sessionInfo(for: bundleID) == nil {
+                        throw error
+                    }
+                }
+            } else if node.source == .bridge {
+                do {
+                    _ = try await bridgeHub.sendRequestAsync(
+                        bundleID: bundleID,
+                        method: "activate_node",
+                        params: ["nodeID": .string(node.rawID)]
+                    )
+                    return
+                } catch {
+                    // Fall through to coordinate touch
+                }
+            }
+        }
+
+        try await performBridgeTouchGesture(
+            bundleID: bundleID,
+            pid: pid,
+            gesture: isLongPress ? "long_press" : "tap",
+            start: resolved.point,
+            durationMs: durationMs
+        )
+    }
+
+    func performResolvedInput(
+        app: PlayApp,
+        pid: pid_t,
+        resolved: MCPExtensionRunner.ResolvedTarget,
+        text: String,
+        clear: Bool
+    ) async throws {
+        let bundleID = app.info.bundleIdentifier
+        if let node = resolved.node {
+            if node.source == .ax {
+                do {
+                    try await axEngine.performAction(
+                        bundleID: bundleID,
+                        nodeID: node.rawID,
+                        action: "input",
+                        text: text,
+                        clear: clear
+                    )
+                    return
+                } catch {
+                    if bridgeHub.sessionInfo(for: bundleID) == nil {
+                        throw error
+                    }
+                }
+            } else if node.source == .bridge {
+                do {
+                    _ = try await bridgeHub.sendRequestAsync(
+                        bundleID: bundleID,
+                        method: "set_text",
+                        params: [
+                            "nodeID": .string(node.rawID),
+                            "text": .string(text),
+                            "clear": .bool(clear)
+                        ]
+                    )
+                    return
+                } catch {
+                    // Fall through to tap + clipboard paste / keyboard input
+                }
+            }
+        }
+
+        try await performBridgeTouchGesture(bundleID: bundleID, pid: pid, gesture: "tap", start: resolved.point)
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        try await performFocusedTextEntry(app: app, pid: pid, text: text)
+    }
+
+    func performFocusedTextEntry(app: PlayApp, pid: pid_t, text: String) async throws {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        resolvedRunningApp(for: app)?.activate(options: [])
+        try await axEngine.sendKeyboardEvent(pid: pid, key: "a", modifiers: ["cmd"])
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        try await axEngine.sendKeyboardEvent(pid: pid, key: "v", modifiers: ["cmd"])
+    }
+
+    func hasMatchingNetworkEntry(
+        bundleID: String,
+        filter: MCPExtensionNetworkFilter,
+        args: [String: MCPJSONValue]
+    ) -> Bool {
+        latestMatchingNetworkEntry(bundleID: bundleID, filter: filter, args: args) != nil
+    }
+
+    func extractLatestNetworkEntry(
+        bundleID: String,
+        filter: MCPExtensionNetworkFilter,
+        args: [String: MCPJSONValue]
+    ) throws -> MCPJSONValue {
+        guard let entry = latestMatchingNetworkEntry(bundleID: bundleID, filter: filter, args: args) else {
+            throw AXBridgeError.actionFailed("No captured network request matched filter for '\(bundleID)'")
+        }
+        return formatNetworkExtract(entry, filter: filter, args: args)
+    }
+
+    func replayMatchingNetworkEntry(
+        bundleID: String,
+        filter: MCPExtensionNetworkFilter,
+        args: [String: MCPJSONValue]
+    ) async throws -> MCPJSONValue {
+        guard let mitm = dependencies?.mitmCoordinator else {
+            throw AXBridgeError.actionFailed("Network engine unavailable")
+        }
+        guard let entry = latestMatchingNetworkEntry(bundleID: bundleID, filter: filter, args: args) else {
+            throw AXBridgeError.actionFailed("No captured network request matched replay filter for '\(bundleID)'")
+        }
+        var overrideRaw: [String: MCPJSONValue]?
+        if let rawOverrides = filter.overrides {
+            overrideRaw = rawOverrides.mapValues { val -> MCPJSONValue in
+                if case .string(let s) = val {
+                    return .string(MCPExtensionValidator.interpolate(s, args: args))
+                }
+                return val
+            }
+        }
+        let overrides = parseReplayOverrides(overrideRaw)
+        let replayed = try await mitm.replay(entryID: entry.id, for: bundleID, overrides: overrides)
+        return formatNetworkExtract(replayed, filter: filter, args: args)
+    }
+
+    private func latestMatchingNetworkEntry(
+        bundleID: String,
+        filter: MCPExtensionNetworkFilter,
+        args: [String: MCPJSONValue]
+    ) -> MITMCaptureEntry? {
+        guard let mitm = dependencies?.mitmCoordinator else { return nil }
+        let allowSecrets = preferences.allowSensitiveHeaders
+        let hostNeedle = filter.host.map { MCPExtensionValidator.interpolate($0, args: args) }
+        let pathNeedle = filter.path.map { MCPExtensionValidator.interpolate($0, args: args) }
+        let methodNeedle = filter.method.map { MCPExtensionValidator.interpolate($0, args: args) }
+        return mitm.entries(for: bundleID).last { entry in
+            if let hostNeedle, !hostNeedle.isEmpty,
+               !entry.host.localizedCaseInsensitiveContains(hostNeedle) {
+                return false
+            }
+            if let pathNeedle, !pathNeedle.isEmpty {
+                let visiblePath = visiblePathString(entry.path, allowSensitiveHeaders: allowSecrets)
+                if !visiblePath.localizedCaseInsensitiveContains(pathNeedle) {
+                    return false
+                }
+            }
+            if let methodNeedle, !methodNeedle.isEmpty,
+               entry.method.caseInsensitiveCompare(methodNeedle) != .orderedSame {
+                return false
+            }
+            if let status = filter.status, entry.statusCode != status {
+                return false
+            }
+            return true
+        }
+    }
+
+    private func formatNetworkExtract(
+        _ entry: MITMCaptureEntry,
+        filter: MCPExtensionNetworkFilter,
+        args: [String: MCPJSONValue]
+    ) -> MCPJSONValue {
+        let allowSecrets = preferences.allowSensitiveHeaders
+        let safeURL = HeaderRedactor.redactURL(entry.urlString, allowSensitiveHeaders: allowSecrets)
+        let jsonPath = filter.jsonPath.map { MCPExtensionValidator.interpolate($0, args: args) }
+        let grep = filter.grep.map { MCPExtensionValidator.interpolate($0, args: args) }
+        let extracted = BodyExtractor.extract(
+            rawData: entry.responseBody,
+            headers: entry.responseHeaders,
+            maxBodyBytes: 8_192,
+            jsonPath: jsonPath,
+            grep: grep,
+            redactSensitive: !allowSecrets
+        )
+        return .object([
+            "status": entry.statusCode.map { .int($0) } ?? .null,
+            "method": .string(entry.method),
+            "url": .string(safeURL),
+            "body": extracted.map { .string($0.text) } ?? .null
+        ])
+    }
+
     // MARK: - Helpers
 
     private func captureRawTree(
@@ -1859,30 +2357,187 @@ final class MCPHostCoordinator {
         let hasBridge = bridgeHub.sessionInfo(for: bundleID) != nil
         let axReady = refreshAXTrustStatus(prompt: false)
 
-        if preferred == "bridge" || (preferred == "auto" && !axReady && hasBridge) {
-            let result = try await bridgeHub.sendRequestAsync(bundleID: bundleID, method: "get_ui_tree")
-            let data = try JSONEncoder().encode(result)
-            let snap = try JSONDecoder().decode(RawUITreeSnapshot.self, from: data)
-            bridgeHub.updateViewport(for: bundleID, width: snap.width, height: snap.height, isLive: true)
-            return snap
+        if preferred == "bridge" {
+            return try await fetchBridgeTreeWithWebDOM(bundleID: bundleID)
+        }
+        if preferred == "ax" {
+            return try await axEngine.captureTree(pid: pid, bundleID: bundleID)
         }
 
-        if preferred == "ax" || axReady {
-            do {
-                return try await axEngine.captureTree(pid: pid, bundleID: bundleID)
-            } catch {
-                if preferred == "auto" && hasBridge {
-                    let result = try await bridgeHub.sendRequestAsync(bundleID: bundleID, method: "get_ui_tree")
-                    let data = try JSONEncoder().encode(result)
-                    let snap = try JSONDecoder().decode(RawUITreeSnapshot.self, from: data)
-                    bridgeHub.updateViewport(for: bundleID, width: snap.width, height: snap.height, isLive: true)
-                    return snap
-                }
-                throw error
+        // Transparent multi-engine cascade for preferred == "auto":
+        // 1. Host AX if granted and rich enough
+        var bestNativeSnap: RawUITreeSnapshot?
+        if axReady, let axSnap = try? await axEngine.captureTree(pid: pid, bundleID: bundleID) {
+            bestNativeSnap = axSnap
+            if AXTreeCompactor.meaningfulInteractiveCount(in: axSnap.root) >= 2 && !axSnap.isCanvasOnlyHint {
+                return axSnap
             }
         }
 
+        // 2. Guest CoverUseBridge UIKit + optional WKWebView DOM if bridge is connected
+        if hasBridge, let bridgeSnap = try? await fetchBridgeTreeWithWebDOM(bundleID: bundleID) {
+            let bridgeCount = AXTreeCompactor.meaningfulInteractiveCount(in: bridgeSnap.root)
+            if bridgeCount >= 2 && !bridgeSnap.isCanvasOnlyHint {
+                return bridgeSnap
+            }
+            let currentBestCount = bestNativeSnap.map {
+                AXTreeCompactor.meaningfulInteractiveCount(in: $0.root)
+            } ?? -1
+            if bestNativeSnap == nil || bridgeCount > currentBestCount {
+                bestNativeSnap = bridgeSnap
+            }
+        }
+
+        // 3. Zero-vision-token local Vision OCR fallback for Metal / game / Flutter / sparse screens
+        if let captured = try? await axEngine.captureWindowCGImage(pid: pid),
+           let ocrNodes = try? await MCPVisualPerceptionEngine.recognizeTextNodes(
+               image: captured.image,
+               logicalSize: captured.logicalSize
+           ),
+           !ocrNodes.isEmpty {
+            let vpW = bestNativeSnap?.width ?? Double(captured.logicalSize.width)
+            let vpH = bestNativeSnap?.height ?? Double(captured.logicalSize.height)
+            if let native = bestNativeSnap,
+               AXTreeCompactor.meaningfulInteractiveCount(in: native.root) > 0 {
+                let mergedChildren = native.root.children + ocrNodes
+                let mergedRoot = UITreeNode(
+                    id: native.root.id,
+                    role: native.root.role,
+                    subrole: native.root.subrole,
+                    label: native.root.label,
+                    value: native.root.value,
+                    hint: native.root.hint,
+                    identifier: native.root.identifier,
+                    enabled: native.root.enabled,
+                    selected: native.root.selected,
+                    focused: native.root.focused,
+                    hidden: native.root.hidden,
+                    alpha: native.root.alpha,
+                    frame: native.root.frame,
+                    actions: native.root.actions,
+                    isInteractive: native.root.isInteractive,
+                    isListContainer: native.root.isListContainer,
+                    isCanvas: native.root.isCanvas,
+                    children: mergedChildren
+                )
+                return RawUITreeSnapshot(
+                    bundleID: bundleID,
+                    pid: pid,
+                    width: vpW,
+                    height: vpH,
+                    source: .hybrid,
+                    isCanvasOnlyHint: native.isCanvasOnlyHint,
+                    root: mergedRoot
+                )
+            }
+            let ocrRoot = UITreeNode(
+                id: "ocr-root",
+                role: "win",
+                label: bundleID,
+                frame: UITreeRect(x: 0, y: 0, width: vpW, height: vpH),
+                children: ocrNodes
+            )
+            return RawUITreeSnapshot(
+                bundleID: bundleID,
+                pid: pid,
+                width: vpW,
+                height: vpH,
+                source: .ocr,
+                isCanvasOnlyHint: false,
+                root: ocrRoot
+            )
+        }
+
+        if let bestNativeSnap {
+            return bestNativeSnap
+        }
+        if hasBridge {
+            return try await fetchBridgeTreeWithWebDOM(bundleID: bundleID)
+        }
+        if axReady {
+            return try await axEngine.captureTree(pid: pid, bundleID: bundleID)
+        }
         throw AXBridgeError.permissionDenied
+    }
+
+    private func fetchBridgeTreeWithWebDOM(bundleID: String) async throws -> RawUITreeSnapshot {
+        let result = try await bridgeHub.sendRequestAsync(bundleID: bundleID, method: "get_ui_tree")
+        let data = try JSONEncoder().encode(result)
+        var snap = try JSONDecoder().decode(RawUITreeSnapshot.self, from: data)
+        bridgeHub.updateViewport(for: bundleID, width: snap.width, height: snap.height, isLive: true)
+
+        if Self.containsEmptyWebNode(snap.root),
+           let webResp = try? await bridgeHub.sendRequestAsync(bundleID: bundleID, method: "get_web_dom"),
+           let webNodesVal = webResp.objectValue?["nodes"],
+           let webData = try? JSONEncoder().encode(webNodesVal),
+           let webNodes = try? JSONDecoder().decode([UITreeNode].self, from: webData),
+           !webNodes.isEmpty {
+            let splicedRoot = Self.splicingWebNodes(webNodes, into: snap.root)
+            snap = RawUITreeSnapshot(
+                bundleID: snap.bundleID,
+                pid: snap.pid,
+                width: snap.width,
+                height: snap.height,
+                source: snap.source,
+                isCanvasOnlyHint: snap.isCanvasOnlyHint && !webNodes.contains(where: \.isInteractive),
+                root: splicedRoot
+            )
+        }
+        return snap
+    }
+
+    private static func containsEmptyWebNode(_ node: UITreeNode) -> Bool {
+        if AXTreeCompactor.normalizeRole(node.role) == "web"
+            && AXTreeCompactor.meaningfulInteractiveCount(in: node) <= 1 {
+            return true
+        }
+        return node.children.contains(where: containsEmptyWebNode)
+    }
+
+    private static func splicingWebNodes(_ webNodes: [UITreeNode], into node: UITreeNode) -> UITreeNode {
+        if AXTreeCompactor.normalizeRole(node.role) == "web"
+            && AXTreeCompactor.meaningfulInteractiveCount(in: node) <= 1 {
+            return UITreeNode(
+                id: node.id,
+                role: node.role,
+                subrole: node.subrole,
+                label: node.label,
+                value: node.value,
+                hint: node.hint,
+                identifier: node.identifier,
+                enabled: node.enabled,
+                selected: node.selected,
+                focused: node.focused,
+                hidden: node.hidden,
+                alpha: node.alpha,
+                frame: node.frame,
+                actions: node.actions,
+                isInteractive: node.isInteractive,
+                isListContainer: node.isListContainer,
+                isCanvas: node.isCanvas,
+                children: node.children + webNodes
+            )
+        }
+        return UITreeNode(
+            id: node.id,
+            role: node.role,
+            subrole: node.subrole,
+            label: node.label,
+            value: node.value,
+            hint: node.hint,
+            identifier: node.identifier,
+            enabled: node.enabled,
+            selected: node.selected,
+            focused: node.focused,
+            hidden: node.hidden,
+            alpha: node.alpha,
+            frame: node.frame,
+            actions: node.actions,
+            isInteractive: node.isInteractive,
+            isListContainer: node.isListContainer,
+            isCanvas: node.isCanvas,
+            children: node.children.map { splicingWebNodes(webNodes, into: $0) }
+        )
     }
 
     private func resolvedViewport(

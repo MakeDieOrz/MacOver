@@ -573,12 +573,19 @@ static NSString *cub_role_for_element(id element, BOOL *outIsList, BOOL *outIsCa
     if ([element isKindOfClass:[UIScrollView class]]) {
         return @"scroll";
     }
-    Class mtkViewCls = NSClassFromString(@"MTKView");
-    if (mtkViewCls != Nil && [element isKindOfClass:mtkViewCls]) {
-        if (outIsCanvas != NULL) {
-            *outIsCanvas = YES;
+    if ([element isKindOfClass:[UIView class]]) {
+        CALayer *layer = [(UIView *)element layer];
+        Class mtkViewCls = NSClassFromString(@"MTKView");
+        Class metalLayerCls = NSClassFromString(@"CAMetalLayer");
+        Class eaglLayerCls = NSClassFromString(@"CAEAGLLayer");
+        if ((mtkViewCls != Nil && [element isKindOfClass:mtkViewCls]) ||
+            (metalLayerCls != Nil && [layer isKindOfClass:metalLayerCls]) ||
+            (eaglLayerCls != Nil && [layer isKindOfClass:eaglLayerCls])) {
+            if (outIsCanvas != NULL) {
+                *outIsCanvas = YES;
+            }
+            return @"canvas";
         }
-        return @"canvas";
     }
     Class wkWebCls = NSClassFromString(@"WKWebView");
     if (wkWebCls != Nil && [element isKindOfClass:wkWebCls]) {
@@ -712,11 +719,42 @@ static NSDictionary *cub_snapshot_node(id element, UIWindow *window, NSUInteger 
         label = cub_string_from_obj([element accessibilityLabel]);
     }
     if (label.length == 0 && [element isKindOfClass:[UIButton class]]) {
-        label = cub_string_from_obj([(UIButton *)element currentTitle]);
+        UIButton *btn = (UIButton *)element;
+        label = cub_string_from_obj([btn currentTitle]) ?: cub_string_from_obj([btn currentAttributedTitle]);
     } else if (label.length == 0 && [element isKindOfClass:[UILabel class]]) {
         label = cub_string_from_obj([(UILabel *)element text]);
     } else if (label.length == 0 && [element isKindOfClass:[UITextField class]]) {
         label = cub_string_from_obj([(UITextField *)element placeholder]);
+    } else if (label.length == 0 && [element isKindOfClass:[UISearchBar class]]) {
+        UISearchBar *sb = (UISearchBar *)element;
+        label = cub_string_from_obj(sb.text);
+        if (label.length == 0) {
+            label = cub_string_from_obj(sb.placeholder);
+        }
+    } else if (label.length == 0 && [element isKindOfClass:[UITextView class]]) {
+        NSString *tvText = cub_string_from_obj([(UITextView *)element text]);
+        if (tvText.length > 256) {
+            tvText = [tvText substringToIndex:256];
+        }
+        label = tvText;
+    }
+    if (label.length == 0 && [element isKindOfClass:[UIView class]]) {
+        Class textLayerCls = NSClassFromString(@"CATextLayer");
+        if (textLayerCls != Nil) {
+            CALayer *rootLayer = [(UIView *)element layer];
+            if ([rootLayer isKindOfClass:textLayerCls]) {
+                label = cub_string_from_obj([(CATextLayer *)rootLayer string]);
+            } else {
+                for (CALayer *sublayer in rootLayer.sublayers) {
+                    if ([sublayer isKindOfClass:textLayerCls] && !sublayer.hidden && sublayer.opacity >= 0.01f) {
+                        label = cub_string_from_obj([(CATextLayer *)sublayer string]);
+                        if (label.length > 0) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     NSString *valueStr = nil;
@@ -765,7 +803,7 @@ static NSDictionary *cub_snapshot_node(id element, UIWindow *window, NSUInteger 
             }
         }
     }
-    if (rawChildren.count == 0 && [element isKindOfClass:[UIView class]]) {
+    if ([element isKindOfClass:[UIView class]]) {
         [rawChildren addObjectsFromArray:[(UIView *)element subviews]];
     }
 
@@ -867,6 +905,9 @@ static NSDictionary *cub_handle_get_ui_tree(NSString *bundleID) {
     return @{@"ok" : @(YES), @"result" : snapshot};
 }
 
+static NSInteger cub_dispatch_fake_touch(Class fakeTouchCls, SEL sel, NSInteger touchID, CGPoint point,
+                                         UITouchPhase phase, UIWindow *window);
+
 static NSDictionary *cub_handle_activate_node(NSDictionary *params) {
     NSString *nodeID = params[@"nodeID"];
     if (![nodeID isKindOfClass:[NSString class]] || nodeID.length == 0) {
@@ -951,6 +992,48 @@ static NSDictionary *cub_handle_activate_node(NSDictionary *params) {
                 @"ok" : @(YES),
                 @"result" : @{@"activated" : @(YES), @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}
             };
+        }
+    }
+
+    if ([targetObj isKindOfClass:[UIView class]]) {
+        Class fakeTouchCls = NSClassFromString(@"PTFakeMetaTouch");
+        SEL touchSel = sel_registerName("fakeTouchId:AtPoint:withTouchPhase:inWindow:onView:");
+        if (fakeTouchCls != Nil && [fakeTouchCls respondsToSelector:touchSel]) {
+            __block UIWindow *tapWindow = nil;
+            __block CGPoint tapPoint = CGPointZero;
+            __block BOOL canTap = NO;
+            UIView *targetView = (UIView *)targetObj;
+            BOOL geomOK = cub_run_on_main_with_timeout(2.0, ^{
+                UIWindow *primary = cub_primary_window_on_main();
+                cub_viewport_from_window_on_main(primary, &vpW, &vpH);
+                if (primary != nil && targetView.window != nil && !targetView.hidden && targetView.alpha >= 0.01) {
+                    CGRect rect = [targetView convertRect:targetView.bounds toView:primary];
+                    if (!CGRectIsEmpty(rect) && !CGRectIsInfinite(rect)) {
+                        tapWindow = primary;
+                        tapPoint = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+                        canTap = YES;
+                    }
+                }
+            });
+            if (geomOK && canTap && tapWindow != nil) {
+                __block NSInteger tid = -1;
+                BOOL beganOK = cub_run_on_main_with_timeout(2.0, ^{
+                    tid = cub_dispatch_fake_touch(fakeTouchCls, touchSel, -1, tapPoint, UITouchPhaseBegan, tapWindow);
+                });
+                if (beganOK && tid >= 0) {
+                    usleep(35000);
+                    BOOL endedOK = cub_run_on_main_with_timeout(2.0, ^{
+                        (void)cub_dispatch_fake_touch(fakeTouchCls, touchSel, tid, tapPoint, UITouchPhaseEnded,
+                                                      tapWindow);
+                    });
+                    if (endedOK) {
+                        return @{
+                            @"ok" : @(YES),
+                            @"result" : @{@"activated" : @(YES), @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}
+                        };
+                    }
+                }
+            }
         }
     }
 
@@ -1327,6 +1410,156 @@ static NSDictionary *cub_handle_screenshot(NSDictionary *params) {
     };
 }
 
+static void cub_collect_visible_webviews(UIView *root, Class wkWebCls, UIWindow *window,
+                                         NSMutableArray<NSDictionary *> *outList, NSInteger depth) {
+    if (root == nil || wkWebCls == Nil || outList.count >= 3 || depth > 24 || root.hidden || root.alpha < 0.01 ||
+        cub_is_internal_overlay_view(root)) {
+        return;
+    }
+    if ([root isKindOfClass:wkWebCls]) {
+        CGRect rect = (window != nil) ? [root convertRect:root.bounds toView:window] : root.frame;
+        if (!CGRectIsEmpty(rect) && !CGRectIsInfinite(rect)) {
+            [outList addObject:@{
+                @"view" : root,
+                @"x" : @(rect.origin.x),
+                @"y" : @(rect.origin.y),
+                @"w" : @(rect.size.width),
+                @"h" : @(rect.size.height)
+            }];
+        }
+        return;
+    }
+    for (UIView *sub in root.subviews) {
+        cub_collect_visible_webviews(sub, wkWebCls, window, outList, depth + 1);
+        if (outList.count >= 3) {
+            break;
+        }
+    }
+}
+
+static NSDictionary *cub_handle_get_web_dom(void) {
+    Class wkWebCls = NSClassFromString(@"WKWebView");
+    SEL evalSel = sel_registerName("evaluateJavaScript:completionHandler:");
+    if (wkWebCls == Nil || ![wkWebCls instancesRespondToSelector:evalSel]) {
+        return @{@"ok" : @(YES), @"result" : @{@"nodes" : @[]}};
+    }
+
+    __block NSMutableArray<NSDictionary *> *webViews = [NSMutableArray array];
+    __block double vpW = 1280.0;
+    __block double vpH = 800.0;
+    BOOL collected = cub_run_on_main_with_timeout(2.0, ^{
+        UIWindow *primary = cub_primary_window_on_main();
+        cub_viewport_from_window_on_main(primary, &vpW, &vpH);
+        if (primary != nil) {
+            cub_collect_visible_webviews(primary, wkWebCls, primary, webViews, 0);
+        }
+    });
+    if (!collected || webViews.count == 0) {
+        return @{@"ok" : @(YES), @"result" : @{@"nodes" : @[], @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}};
+    }
+
+    NSString *js =
+        @"(function(){try{"
+        @"var out=[],seen=new Set();"
+        @"var vw=window.innerWidth||0,vh=window.innerHeight||0;"
+        @"var q='a,button,input,textarea,select,[role=button],[role=link],[role=tab],[onclick],span,div,p,h1,h2,h3';"
+        @"var els=document.querySelectorAll(q);"
+        @"for(var i=0;i<els.length&&out.length<100;i++){"
+        @"var el=els[i],r=el.getBoundingClientRect();"
+        @"if(!r||r.width<4||r.height<4||r.bottom<0||r.right<0||r.top>vh||r.left>vw)continue;"
+        @"var st=getComputedStyle(el);"
+        @"if(st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity)<0.05)continue;"
+        @"var tag=el.tagName.toLowerCase();"
+        @"var "
+        @"inter=tag==='a'||tag==='button'||tag==='input'||tag==='textarea'||tag==='select'||el.hasAttribute('onclick')|"
+        @"|el.getAttribute('role')==='button'||el.getAttribute('role')==='link'||el.getAttribute('role')==='tab';"
+        @"var txt=(el.innerText||el.getAttribute('aria-label')||el.getAttribute('placeholder')||'').replace(/\\s+/g,' "
+        @"').trim();"
+        @"if(!inter&&(txt.length===0||txt.length>60||el.children.length>2))continue;"
+        @"var val=(tag==='input'||tag==='textarea'||tag==='select')?(el.value||''):'';"
+        @"var key=Math.round(r.left)+','+Math.round(r.top)+','+txt.slice(0,20);"
+        @"if(seen.has(key))continue;seen.add(key);"
+        @"var role='web_text';if(tag==='input'||tag==='textarea'||tag==='select')role='web_input';else "
+        @"if(tag==='a'||el.getAttribute('role')==='link')role='web_link';else if(inter)role='web_btn';"
+        @"out.push({role:role,label:txt.slice(0,80),value:val.slice(0,48),x:r.left,y:r.top,w:r.width,h:r.height,"
+        @"interactive:inter});"
+        @"}return JSON.stringify(out);}catch(e){return '[]';}})();";
+
+    NSMutableArray<NSDictionary *> *allNodes = [NSMutableArray array];
+    NSUInteger counter = 0;
+
+    for (NSDictionary *entry in webViews) {
+        id webView = entry[@"view"];
+        double originX = [entry[@"x"] doubleValue];
+        double originY = [entry[@"y"] doubleValue];
+        if (webView == nil) {
+            continue;
+        }
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSString *rawJSON = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(
+                webView, evalSel, js, ^(id result, NSError *err) {
+                    (void)err;
+                    if ([result isKindOfClass:[NSString class]]) {
+                        rawJSON = (NSString *)result;
+                    }
+                    dispatch_semaphore_signal(sem);
+                });
+        });
+        long waitRc = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500LL * NSEC_PER_MSEC)));
+        if (waitRc != 0 || rawJSON.length < 2) {
+            continue;
+        }
+        NSData *data = [rawJSON dataUsingEncoding:NSUTF8StringEncoding];
+        id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if (![parsed isKindOfClass:[NSArray class]]) {
+            continue;
+        }
+        for (id item in (NSArray *)parsed) {
+            if (![item isKindOfClass:[NSDictionary class]]) {
+                continue;
+            }
+            NSDictionary *d = (NSDictionary *)item;
+            double x = originX + cub_double_from_obj(d[@"x"], 0.0, NULL);
+            double y = originY + cub_double_from_obj(d[@"y"], 0.0, NULL);
+            double w = cub_double_from_obj(d[@"w"], 0.0, NULL);
+            double h = cub_double_from_obj(d[@"h"], 0.0, NULL);
+            if (w <= 1.0 || h <= 1.0) {
+                continue;
+            }
+            counter += 1U;
+            NSString *role = [d[@"role"] isKindOfClass:[NSString class]] ? d[@"role"] : @"web_text";
+            NSString *label = [d[@"label"] isKindOfClass:[NSString class]] ? d[@"label"] : @"";
+            NSString *value = [d[@"value"] isKindOfClass:[NSString class]] ? d[@"value"] : @"";
+            BOOL interactive = cub_bool_from_obj(d[@"interactive"], NO);
+            NSMutableDictionary *node = [NSMutableDictionary dictionary];
+            node[@"id"] = [NSString stringWithFormat:@"web-%lu", (unsigned long)counter];
+            node[@"role"] = role;
+            if (label.length > 0) {
+                node[@"label"] = label;
+            }
+            if (value.length > 0) {
+                node[@"value"] = value;
+            }
+            node[@"enabled"] = @(YES);
+            node[@"selected"] = @(NO);
+            node[@"focused"] = @(NO);
+            node[@"hidden"] = @(NO);
+            node[@"alpha"] = @(1.0);
+            node[@"frame"] = cub_rect_dict(CGRectMake((CGFloat)x, (CGFloat)y, (CGFloat)w, (CGFloat)h));
+            node[@"actions"] = interactive ? @[ @"tap" ] : @[];
+            node[@"isInteractive"] = @(interactive);
+            node[@"isListContainer"] = @(NO);
+            node[@"isCanvas"] = @(NO);
+            node[@"children"] = @[];
+            [allNodes addObject:node];
+        }
+    }
+
+    return @{@"ok" : @(YES), @"result" : @{@"nodes" : allNodes, @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}};
+}
+
 static void cub_run_connection_loop(uint16_t port, NSString *token, NSString *bundleID) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -1399,6 +1632,8 @@ static void cub_run_connection_loop(uint16_t port, NSString *token, NSString *bu
             resp = cub_handle_touch(params);
         } else if ([method isEqualToString:@"screenshot"]) {
             resp = cub_handle_screenshot(params);
+        } else if ([method isEqualToString:@"get_web_dom"]) {
+            resp = cub_handle_get_web_dom();
         } else {
             resp = @{@"ok" : @(NO), @"error" : @"Unknown bridge method"};
         }

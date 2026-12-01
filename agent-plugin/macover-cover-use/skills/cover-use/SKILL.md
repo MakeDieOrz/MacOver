@@ -1,35 +1,40 @@
 ---
 name: cover-use
-description: Control and troubleshoot iOS apps running inside MacOver via MCP. Use when inspecting MacOver app state, automating Catalyst iOS UI with low token cost, debugging compatibility or MITM traffic, or authoring .playmap keymaps.
+description: Control iOS apps running inside MacOver via MCP, distill low-token per-app custom extension commands, debug compatibility or MITM traffic, and author .playmap keymaps.
 ---
 
 # cover-use Operational Guide
 
-Follow a **three-tier perception and control hierarchy** to minimize token usage and anti-cheat exposure:
+Follow a **token-minimal, engine-agnostic workflow** for interacting with apps inside MacOver:
 
-## 1. Three-Tier Routing Strategy
+## 1. Unified Perception & Control
 
-1. **Tier 0 — Host `AXUIElement` (`source: "auto"` / `"ax"`, Zero Injection — Always First)**:
-   - Call `macover_apps(op: "list")` first to check `axReady`, running `pid`, and `bridgeReady`.
-   - Prefer `macover_ui_snapshot(bundleID: ...)` with default pruning (`interactiveOnly: true`, `viewportOnly: true`, `bounds: "none"`, `maxNodes: 80`).
-   - Execute semantic UI actions (`press`, `set_value`, `input`, `scroll_to`, `menu`, `increment`, `decrement`) as well as host keyboard shortcuts & clipboard ops (`key`, `shortcut`, `clipboard`) via `macover_act`.
-2. **Tier 1 — Opt-In `CoverUseBridge.dylib` (`bridge: true`)**:
-   - Only launch/restart with `bridge: true` when:
-     - Accessibility permission is not granted (`axReady: false`),
-     - You need physical touch gestures (`tap`, `long_press`, `swipe`, `drag`, `pinch`), or
-     - You need an occluded/background UIKit window capture.
-3. **Tier 2 — Visual Fallback (`macover_screenshot`)**:
-   - Only capture screenshots when `canvas=1` (`MTKView` / Metal game surface with zero AX nodes), icons lack labels, or visual verification is required.
-   - Prefer `clipRef` or `clipNorm` with default `maxDim: 768` and `format: "jpeg"` to save context tokens.
+1. **Discover & Launch (`macover_apps`)**:
+   - Call `macover_apps(op: "list")` to inspect installed apps, running `pid`, and active `customCommands` count.
+   - Launch or focus an app with `macover_apps(op: "launch", bundleID: ...)`. MacOver automatically prepares the right perception and input channels even for apps without system Accessibility support (custom views, embedded web content, or custom-drawn game canvases).
+2. **Inspect Existing Custom Commands First (`macover_ext`)**:
+   - Before exploring an app manually with snapshots, check `macover_ext(op: "list", bundleID: ...)` to see if a reusable command already handles the task in one call.
+3. **Screen Elements & Interaction (`macover_ui_snapshot`, `macover_act`, `macover_wait`)**:
+   - Use `macover_ui_snapshot(bundleID: ...)` with default pruning (`interactiveOnly: true`, `viewportOnly: true`, `bounds: "none"`, `maxNodes: 80`).
+   - Use `macover_act` with `ref`, abstract `target` (`{ text, near, side, area, region, asset, point }`), or normalized `nx`/`ny` coordinates (`tap`, `long_press`, `input`, `swipe`, `drag`, `pinch`, `key`, `shortcut`, `clipboard`).
+4. **Visual Grid Fallback (`macover_screenshot`)**:
+   - Only capture screenshots when unlabelled icons need inspection or visual verification is required.
+   - Pass `clipRef` or `clipNorm` with default `maxDim: 768` and `format: "jpeg"`, or `grid: true` when locating a normalized region for `capture_asset`.
 
 ## 2. Token-Minimal Interaction Loop
 
-- Batch deterministic sequences (clear + type + submit, or shortcuts) into a single `macover_act(steps: [...], settleMs: 250, observe: "diff")` call.
-- Wait for UI or API milestones inside the MacOver host with `macover_wait` (`textAppears`, `textDisappears`, `refExists`, `uiStable`, `networkMatch`, `appReady`) instead of polling with repeated snapshots.
+- Batch deterministic sequences into a single `macover_act(steps: [...], settleMs: 250, observe: "diff")` call.
+- Wait for UI or API milestones inside MacOver with `macover_wait` (`textAppears`, `textDisappears`, `refExists`, `uiStable`, `networkMatch`, `appReady`) instead of polling with repeated snapshots.
 - Narrow large trees with `scopeRef`, `query`, `roles`, or request `bounds: "center"` only when coordinate math is needed.
 - On `STALE_REF`, match against the returned candidate lines instead of re-fetching full unfiltered trees.
 
-## 3. Network Studio 2.0 & Unified Diagnostics
+## 3. Custom Per-App Extensions (`macover_ext`)
+
+- When a user performs repeatable tasks (check-ins, reward claims, status checks, multi-step forms) or works with non-Accessibility apps, distill the flow into a custom command using `macover_ext` (`guide`, `get`, `validate`, `capture_asset`, `put`, `run`).
+- Express targets abstractly (`text`, `near`/`side`, `area`/`region`, or `asset`) — never store transient refs or raw pixel coordinates.
+- See [app-extension-authoring.md](references/app-extension-authoring.md) for the complete schema, workflow, and examples.
+
+## 4. Network Studio 2.0 & Unified Diagnostics
 
 - Pair UI actions with `macover_network(op: "list", rewrittenOnly: ...)` and `macover_network(op: "detail", id: ..., jsonPath: ...)`.
 - Replay requests with overrides (`replay`), export cURL (`curl`) or HAR (`export_har`), inspect WebSocket frames (`ws_frames`), and read host/counter summaries (`stats`).
@@ -38,7 +43,8 @@ Follow a **three-tier perception and control hierarchy** to minimize token usage
 - Use `macover_diagnostics(sections: ["compat_report"])` for synthesized one-shot triage (Shield probes, telemetry/Jetsam pressure, MITM TLS errors, crashes, Safe Mode breadcrumb, and actionable recommendations), alongside granular sections (`runtime`, `macho`, `safemode`, `logs`, `crash`, `telemetry`, `shield`, `storage`).
 - See [network-studio-debugging.md](references/network-studio-debugging.md), [compatibility-debugging.md](references/compatibility-debugging.md), and [keymap-authoring.md](references/keymap-authoring.md).
 
-## 4. Human-in-the-Loop Safety Boundaries
+## 5. Human-in-the-Loop Safety Boundaries
 
 - **Pause and ask the user to take over manually** for payments/IAP purchases, password/credential entry, 2FA/OTP codes, CAPTCHAs, or destructive account actions.
+- Set `"requiresConfirmation": true` on any custom extension command that modifies sensitive state or triggers financial/destructive operations.
 - Never attempt to extract KeyCover / PlayChain secrets or escalate privileges.

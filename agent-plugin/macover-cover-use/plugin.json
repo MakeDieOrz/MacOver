@@ -1,7 +1,7 @@
 {
   "name": "macover-cover-use",
-  "version": "1.0.10",
-  "description": "Control and debug iOS apps running under MacOver with Accessibility-first inspection, low-token AX-DSL diffs, opt-in touch automation, MITM traffic inspection, and keymap authoring.",
+  "version": "1.0.12",
+  "description": "Control iOS apps running under MacOver via low-token MCP inspection, non-AX UI automation, custom per-app extension commands, MITM traffic debugging, and keymap authoring.",
   "skills": [
     "skills/cover-use/SKILL.md"
   ],

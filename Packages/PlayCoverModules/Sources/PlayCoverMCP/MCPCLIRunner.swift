@@ -413,6 +413,8 @@ public final class MCPCLIRunner: Sendable {
         if toolName == "macover_wait", let waitMs = arguments.int("timeoutMs") {
             let boundedMs = max(100, min(60_000, waitMs))
             timeout = max(timeout, Double(boundedMs) / 1000.0 + 10.0)
+        } else if toolName == "macover_ext", arguments.string("op") == "run" {
+            timeout = max(timeout, 120.0)
         }
         return timeout
     }
@@ -469,6 +471,109 @@ public final class MCPCLIRunner: Sendable {
 
         case "tools/list":
             return MCPRPCResponse(id: request.id, result: MCPToolRegistry.toolsListPayload())
+
+        case "prompts/list":
+            return MCPRPCResponse(
+                id: request.id,
+                result: .object([
+                    "prompts": .array([
+                        .object([
+                            "name": .string(MCPExtensionGuide.promptName),
+                            "description": .string(
+                                "Explore an app and create a custom MacOver MCP extension command."
+                            ),
+                            "arguments": .array([
+                                .object([
+                                    "name": .string("bundleID"),
+                                    "description": .string("Target iOS app bundle identifier"),
+                                    "required": .bool(true)
+                                ]),
+                                .object([
+                                    "name": .string("appName"),
+                                    "description": .string("Optional app display name"),
+                                    "required": .bool(false)
+                                ]),
+                                .object([
+                                    "name": .string("goal"),
+                                    "description": .string("Optional workflow goal to automate"),
+                                    "required": .bool(false)
+                                ])
+                            ])
+                        ])
+                    ])
+                ])
+            )
+
+        case "prompts/get":
+            guard let params = request.params?.objectValue,
+                  let promptName = params.string("name") else {
+                return MCPRPCResponse(id: request.id, error: .invalidParams("Missing prompt name"))
+            }
+            guard promptName == MCPExtensionGuide.promptName else {
+                return MCPRPCResponse(id: request.id, error: .invalidParams("Unknown prompt '\(promptName)'"))
+            }
+            let promptArgs = params["arguments"]?.objectValue ?? [:]
+            guard let bundleID = promptArgs.string("bundleID"), !bundleID.isEmpty else {
+                return MCPRPCResponse(id: request.id, error: .invalidParams("Missing required 'bundleID' argument"))
+            }
+            let promptText = MCPExtensionGuide.authoringPrompt(
+                bundleID: bundleID,
+                appName: promptArgs.string("appName"),
+                goal: promptArgs.string("goal")
+            )
+            return MCPRPCResponse(
+                id: request.id,
+                result: .object([
+                    "description": .string("Author a custom MacOver app extension for \(bundleID)"),
+                    "messages": .array([
+                        .object([
+                            "role": .string("user"),
+                            "content": .object([
+                                "type": .string("text"),
+                                "text": .string(promptText)
+                            ])
+                        ])
+                    ])
+                ])
+            )
+
+        case "resources/list":
+            return MCPRPCResponse(
+                id: request.id,
+                result: .object([
+                    "resources": .array([
+                        .object([
+                            "uri": .string(MCPExtensionGuide.resourceURI),
+                            "name": .string("MacOver App Extension Authoring Guide"),
+                            "description": .string(
+                                "Specification and examples for authoring custom per-app MacOver MCP commands."
+                            ),
+                            "mimeType": .string("text/markdown")
+                        ])
+                    ])
+                ])
+            )
+
+        case "resources/read":
+            guard let params = request.params?.objectValue,
+                  let uri = params.string("uri") else {
+                return MCPRPCResponse(id: request.id, error: .invalidParams("Missing resource uri"))
+            }
+            guard uri == MCPExtensionGuide.resourceURI else {
+                return MCPRPCResponse(id: request.id, error: .invalidParams("Unknown resource uri '\(uri)'"))
+            }
+            return MCPRPCResponse(
+                id: request.id,
+                result: .object([
+                    "contents": .array([
+                        .object([
+                            "uri": .string(MCPExtensionGuide.resourceURI),
+                            "mimeType": .string("text/markdown"),
+                            "text": .string(MCPExtensionGuide.guideText)
+                        ])
+                    ])
+                ])
+            )
 
         case "tools/call":
             guard let params = request.params?.objectValue,
@@ -527,6 +632,34 @@ public final class MCPCLIRunner: Sendable {
         arguments: [String: MCPJSONValue],
         hostFailureReason: String?
     ) -> MCPToolCallResult {
+        if name == "macover_ext" {
+            let op = arguments.string("op") ?? ""
+            if op == "guide" {
+                if let bundleID = arguments.string("bundleID"), !bundleID.isEmpty {
+                    return .text(MCPExtensionGuide.authoringPrompt(bundleID: bundleID, appName: nil, goal: nil))
+                }
+                return .text(MCPExtensionGuide.guideText)
+            }
+            if op == "validate" {
+                guard let manifestValue = arguments["manifest"] else {
+                    return .text("Missing 'manifest' object", isError: true)
+                }
+                do {
+                    let data = try encoder.encode(manifestValue)
+                    let manifest = try decoder.decode(MCPAppExtensionManifest.self, from: data)
+                    let issues = MCPExtensionValidator.validate(manifest)
+                    return .json(.object([
+                        "valid": .bool(issues.isEmpty),
+                        "issues": .array(issues.map { .string($0) })
+                    ]), isError: !issues.isEmpty)
+                } catch {
+                    return .json(.object([
+                        "valid": .bool(false),
+                        "issues": .array([.string("Invalid manifest JSON: \(error.localizedDescription)")])
+                    ]), isError: true)
+                }
+            }
+        }
         if name == "macover_apps" {
             let op = arguments.string("op") ?? ""
             if op == "inspect_ipa", let rawPath = arguments.string("path") {
