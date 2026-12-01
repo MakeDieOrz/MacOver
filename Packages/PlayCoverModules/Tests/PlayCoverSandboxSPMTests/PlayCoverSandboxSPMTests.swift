@@ -724,4 +724,136 @@ struct PlayCoverSandboxSPMTests {
         probeProc.waitUntilExit()
         #expect(probeProc.terminationStatus != 0)
     }
+
+    @Test func playChainDirectoryAllowsSQLiteWALWhileKeepingListingAndSiblingFilesDenied() throws {
+        var settings = AppSettingsData()
+        settings.bundleIdentifier = "com.example.playchain"
+        settings.enableRuntimeTelemetry = true
+        let composed = EntitlementsComposer.compose(
+            bundleID: "com.example.playchain",
+            bundleURL: URL(fileURLWithPath: "/Applications/PlayChainTest.app"),
+            settings: settings,
+            rules: PlayRules(),
+            isPlaySignActive: true
+        )
+        let sbpl = (composed["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? []
+        let playChainDenyIdx = try #require(sbpl.firstIndex {
+            $0.hasPrefix("(deny file*") && $0.contains("/PlayChain\"")
+        })
+        let playChainDirAllowRule = try #require(sbpl.dropFirst(playChainDenyIdx + 1).first {
+            $0.hasPrefix("(allow file-read-metadata file-test-existence ") && $0.contains("/PlayChain\"")
+        })
+        #expect(!playChainDirAllowRule.contains("/Telemetry\""))
+
+        let telemetryDirRule = try #require(sbpl.dropFirst(playChainDenyIdx + 1).first {
+            $0.hasPrefix("(allow file-read-metadata ") && $0.contains("/Telemetry\"")
+        })
+        #expect(!telemetryDirRule.contains("file-test-existence"))
+
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+            .appendingPathComponent("SBPLPlayChainVerify-\(UUID().uuidString)", isDirectory: true)
+        let playChainDir = tempRoot.appendingPathComponent("PlayChain", isDirectory: true)
+        try fm.createDirectory(at: playChainDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let keyURL = playChainDir.appendingPathComponent("com.example.playchain.key")
+        let dbURL = playChainDir.appendingPathComponent("com.example.playchain.db")
+        let siblingKeyURL = playChainDir.appendingPathComponent("other.app.key")
+        let siblingDBURL = playChainDir.appendingPathComponent("other.app.db")
+        let keyBytes = Data(repeating: 0xAB, count: 32)
+        try keyBytes.write(to: keyURL)
+        try Data("secret".utf8).write(to: siblingKeyURL)
+        try Data("SQLite".utf8).write(to: siblingDBURL)
+
+        let realDirPath = playChainDir.resolvingSymlinksInPath().standardizedFileURL.path
+        let realKeyPath = keyURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let realDBPath = dbURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let realWalPath = "\(realDBPath)-wal"
+        let realShmPath = "\(realDBPath)-shm"
+        let realJournalPath = "\(realDBPath)-journal"
+
+        func sbplLiterals(_ paths: [String]) -> String {
+            paths.flatMap { EntitlementsComposer.expandSandboxDenyAliases($0) }
+                .compactMap { EntitlementsComposer.escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
+                .joined(separator: " ")
+        }
+
+        let dirSubpaths = EntitlementsComposer.expandSandboxDenyAliases(realDirPath)
+            .compactMap { EntitlementsComposer.escapeSBPLPath($0).map { "(subpath \"\($0)\")" } }
+            .joined(separator: " ")
+        let dirLiterals = sbplLiterals([realDirPath])
+        let roLiterals = sbplLiterals([realKeyPath])
+        let chainLiterals = sbplLiterals([realDBPath, realWalPath, realShmPath, realJournalPath])
+        let denyOps = "file* file-read* file-test-existence process-exec"
+        let roOps = "file-read* file-read-metadata file-test-existence file-ioctl"
+        let chainOps = "file* file-read* file-write* file-write-data " +
+            "file-read-metadata file-test-existence file-ioctl"
+
+        let profile = """
+        (version 1)
+        (allow default)
+        (deny \(denyOps) (with errno ENOENT) (with no-report) \(dirSubpaths))
+        (allow file-read-metadata file-test-existence \(dirLiterals))
+        (allow \(roOps) \(roLiterals))
+        (allow \(chainOps) \(chainLiterals))
+        """
+
+        let pyScript = """
+        import ctypes, errno, os, sys
+        dir_path, key_path, db_path, sib_key, sib_db = sys.argv[1:6]
+        real_dir = os.path.realpath(dir_path)
+        real_db = os.path.join(real_dir, os.path.basename(db_path))
+        with open(key_path, "rb") as f:
+            assert len(f.read()) == 32
+        lib = ctypes.CDLL("/usr/lib/libsqlite3.dylib")
+        lib.sqlite3_open_v2.argtypes = [
+            ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.c_char_p
+        ]
+        lib.sqlite3_open_v2.restype = ctypes.c_int
+        lib.sqlite3_exec.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p)
+        ]
+        lib.sqlite3_exec.restype = ctypes.c_int
+        lib.sqlite3_close_v2.argtypes = [ctypes.c_void_p]
+        flags = 0x00000002 | 0x00000004 | 0x00010000 | 0x01000000
+        db = ctypes.c_void_p()
+        rc1 = lib.sqlite3_open_v2(real_db.encode(), ctypes.byref(db), flags, None)
+        assert rc1 == 0, f"sqlite3_open_v2(new) failed: rc={rc1}"
+        sql1 = b"PRAGMA journal_mode=WAL; BEGIN IMMEDIATE; CREATE TABLE t(v TEXT); INSERT INTO t VALUES('ok'); COMMIT;"
+        assert lib.sqlite3_exec(db, sql1, None, None, None) == 0
+        assert lib.sqlite3_close_v2(db) == 0
+        db2 = ctypes.c_void_p()
+        rc2 = lib.sqlite3_open_v2(real_db.encode(), ctypes.byref(db2), flags, None)
+        assert rc2 == 0, f"sqlite3_open_v2(reopen) failed: rc={rc2}"
+        sql2 = b"BEGIN IMMEDIATE; UPDATE t SET v='ok2'; COMMIT;"
+        assert lib.sqlite3_exec(db2, sql2, None, None, None) == 0
+        assert lib.sqlite3_close_v2(db2) == 0
+        try:
+            os.listdir(dir_path)
+            raise AssertionError("listdir unexpectedly succeeded")
+        except OSError as e:
+            assert e.errno in (errno.ENOENT, errno.EPERM, errno.EACCES), e.errno
+        for sib in (sib_key, sib_db):
+            assert not os.path.exists(sib), sib
+            try:
+                open(sib, "rb").close()
+                raise AssertionError(f"opened sibling {sib}")
+            except OSError as e:
+                assert e.errno == errno.ENOENT, e.errno
+        """
+
+        let proc = Process()
+        let errPipe = Pipe()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        proc.arguments = [
+            "-p", profile, "/usr/bin/python3", "-c", pyScript,
+            playChainDir.path, keyURL.path, dbURL.path, siblingKeyURL.path, siblingDBURL.path
+        ]
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+        let errOut = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        #expect(proc.terminationStatus == 0, "sandbox-exec failed: \(errOut)")
+    }
 }

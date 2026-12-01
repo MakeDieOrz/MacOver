@@ -7,6 +7,9 @@
 #import "PTSystemSpooferInternal.h"
 #import "PTFSInternal.h"
 #include <libkern/OSCacheControl.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #define PT_RUNTIME_CS_OPS_STATUS 0U
@@ -1105,6 +1108,22 @@ static struct objc_method_description *pt_protocol_copyMethodDescriptionList(__u
     return descs;
 }
 
+// When libobjc calls _dyld_for_each_objc_class/_protocol internally (e.g. look_up_class ->
+// getPreoptimizedClass), it holds libobjc's non-recursive runtimeLock. Bypass filtering for
+// direct libobjc callers (outer libobjc entry points already filter hidden symbols) and mark
+// synchronous enumeration block params __unsafe_unretained so ARC never retains stack blocks.
+static BOOL pt_is_direct_libobjc_caller(const void *ret_addr) {
+    if (ret_addr == NULL) {
+        return NO;
+    }
+    const void *addr = ret_addr;
+#if __has_feature(ptrauth_calls)
+    addr = ptrauth_strip((void *)addr, ptrauth_key_return_address);
+#endif
+    const char *callerImg = dyld_image_path_containing_address(addr);
+    return (callerImg != NULL && strstr(callerImg, "/libobjc.") != NULL);
+}
+
 extern void pt_orig_sym_dyld_for_each_objc_class(
     const char *className,
     void (^__unsafe_unretained callback)(void *classPtr, bool isLoaded, bool *stop)) __asm__("__dyld_for_each_objc_class") __attribute__((weak_import));
@@ -1112,11 +1131,12 @@ extern void pt_orig_sym_dyld_for_each_objc_class(
 __attribute__((noinline))
 static void pt_dyld_for_each_objc_class_filtered(
     const char *className,
-    void (^callback)(void *classPtr, bool isLoaded, bool *stop)) {
+    void (^__unsafe_unretained callback)(void *classPtr, bool isLoaded, bool *stop)) {
     if (className != NULL && pt_is_hidden_objc_class(className) &&
         !(className[0] == 'N' && className[1] == 'S')) {
         return;
     }
+    void (^__unsafe_unretained rawCallback)(void *classPtr, bool isLoaded, bool *stop) = callback;
     pt_orig_sym_dyld_for_each_objc_class(className, ^(void *classPtr, bool isLoaded, bool *stop) {
         const char *img = (classPtr != NULL) ? dyld_image_path_containing_address(classPtr) : NULL;
         if (img != NULL && pt_should_hide_dyld_image(img)) {
@@ -1135,7 +1155,7 @@ static void pt_dyld_for_each_objc_class_filtered(
                 return;
             }
         }
-        callback(classPtr, isLoaded, stop);
+        rawCallback(classPtr, isLoaded, stop);
     });
 }
 
@@ -1145,8 +1165,10 @@ static void pt_dyld_for_each_objc_class(
     if (&pt_orig_sym_dyld_for_each_objc_class == NULL || callback == NULL) {
         return;
     }
+    const void *caller = __builtin_return_address(0);
     if (!pt_is_bypass_enabled() ||
-        pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        pt_is_direct_libobjc_caller(caller) ||
+        pt_is_effective_system_or_playtools_caller(caller)) {
         pt_orig_sym_dyld_for_each_objc_class(className, callback);
         return;
     }
@@ -1160,10 +1182,11 @@ extern void pt_orig_sym_dyld_for_each_objc_protocol(
 __attribute__((noinline))
 static void pt_dyld_for_each_objc_protocol_filtered(
     const char *protocolName,
-    void (^callback)(void *protocolPtr, bool isLoaded, bool *stop)) {
+    void (^__unsafe_unretained callback)(void *protocolPtr, bool isLoaded, bool *stop)) {
     if (protocolName != NULL && pt_is_hidden_objc_protocol_name_extended(protocolName)) {
         return;
     }
+    void (^__unsafe_unretained rawCallback)(void *protocolPtr, bool isLoaded, bool *stop) = callback;
     pt_orig_sym_dyld_for_each_objc_protocol(protocolName, ^(void *protocolPtr, bool isLoaded, bool *stop) {
         const char *img = (protocolPtr != NULL) ? dyld_image_path_containing_address(protocolPtr) : NULL;
         if (img != NULL && pt_should_hide_dyld_image(img)) {
@@ -1173,7 +1196,7 @@ static void pt_dyld_for_each_objc_protocol_filtered(
             pt_should_hide_objc_protocol((__bridge Protocol *)protocolPtr, protocolName)) {
             return;
         }
-        callback(protocolPtr, isLoaded, stop);
+        rawCallback(protocolPtr, isLoaded, stop);
     });
 }
 
@@ -1183,8 +1206,10 @@ static void pt_dyld_for_each_objc_protocol(
     if (&pt_orig_sym_dyld_for_each_objc_protocol == NULL || callback == NULL) {
         return;
     }
+    const void *caller = __builtin_return_address(0);
     if (!pt_is_bypass_enabled() ||
-        pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        pt_is_direct_libobjc_caller(caller) ||
+        pt_is_effective_system_or_playtools_caller(caller)) {
         pt_orig_sym_dyld_for_each_objc_protocol(protocolName, callback);
         return;
     }
@@ -1203,9 +1228,9 @@ __attribute__((noinline))
 static void pt_objc_enumerateClasses_filtered(
     const void *resolvedImage,
     const char *namePrefix,
-    Protocol *conformingTo,
-    Class subclassing,
-    void (^block)(Class aClass, BOOL *stop)) {
+    Protocol *__unsafe_unretained conformingTo,
+    Class __unsafe_unretained subclassing,
+    void (^__unsafe_unretained block)(Class __unsafe_unretained aClass, BOOL *stop)) {
     if (pt_is_compat13_7_active()) {
         return;
     }
@@ -1223,11 +1248,12 @@ static void pt_objc_enumerateClasses_filtered(
     if (subclassing != Nil && pt_should_hide_resolved_objc_class(class_getName(subclassing), subclassing)) {
         return;
     }
-    pt_orig_objc_enumerateClasses(resolvedImage, namePrefix, conformingTo, subclassing, ^(Class aClass, BOOL *stop) {
+    void (^__unsafe_unretained rawBlock)(Class __unsafe_unretained aClass, BOOL *stop) = block;
+    pt_orig_objc_enumerateClasses(resolvedImage, namePrefix, conformingTo, subclassing, ^(Class __unsafe_unretained aClass, BOOL *stop) {
         if (aClass != Nil && pt_should_hide_resolved_objc_class(class_getName(aClass), aClass)) {
             return;
         }
-        block(aClass, stop);
+        rawBlock(aClass, stop);
     });
 }
 

@@ -527,7 +527,7 @@ public enum EntitlementsComposer {
             }
             let renderedPaths = PlayRules.buildRules(rules: scopedRules, bundleID: bundleID)
             if renderedPaths.count >= 9 {
-                var metadataPaths = Array(renderedPaths[0...2])
+                var metadataPaths = Array(renderedPaths[0...1])
                 if allowTelemetryShm && renderedPaths.count == 11 {
                     metadataPaths.append(renderedPaths[9])
                 }
@@ -536,6 +536,17 @@ public enum EntitlementsComposer {
                     .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
                 if !metadataFilters.isEmpty {
                     sandboxProfile.append("(allow file-read-metadata \(metadataFilters.joined(separator: " ")))")
+                }
+
+                // PlayChain directory literal requires `file-test-existence` alongside `file-read-metadata`
+                // so SQLite `unixFullPathname`/`realpath` and PlayedAppleDB `lstat` succeed while directory
+                // listing (`file-read-data`) and sibling DB/key files remain denied.
+                let playChainDirFilters = expandSandboxDenyAliases(renderedPaths[2])
+                    .compactMap { escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
+                if !playChainDirFilters.isEmpty {
+                    sandboxProfile.append(
+                        "(allow file-read-metadata file-test-existence \(playChainDirFilters.joined(separator: " ")))"
+                    )
                 }
 
                 let roFilters = renderedPaths[3...4]
