@@ -887,4 +887,105 @@ struct PlayCoverCoreSPMTests {
         ])
         #expect(canary.evaluateHostForTunnel(host: "any.example.com") == .pass)
     }
+
+    @Test
+    func unifiedRulesMITMDirectivesAttributionDryRunAndRewritePlistRoundTrip() throws {
+        let rules = [
+            "DOMAIN,blocked.example.com,REJECT",
+            "DOMAIN-SUFFIX,pinning.example.com,NO-MITM",
+            "DOMAIN,custom.example.com,MITM",
+            "||safe.blocked.example.com^,ALLOW"
+        ]
+        let engine = CanonicalNetworkRuleEngine(rawPatterns: rules)
+
+        // MITM / NO-MITM directives never accidentally block traffic
+        #expect(
+            engine.evaluate(host: "sub.pinning.example.com", urlString: "https://sub.pinning.example.com/a") == .pass
+        )
+        #expect(engine.evaluate(host: "custom.example.com", urlString: "https://custom.example.com/b") == .pass)
+
+        let blockAttr = engine.evaluateWithAttribution(
+            host: "blocked.example.com",
+            urlString: "https://blocked.example.com/track"
+        )
+        #expect(blockAttr.decision == .block(.defaultBlock))
+        #expect(blockAttr.matchedRuleIndex == 0)
+        #expect(blockAttr.matchedRule == "DOMAIN,blocked.example.com,REJECT")
+
+        // NO-MITM overrides mitmAllHosts = true
+        let bypassScope = engine.evaluateMITMScope(
+            host: "auth.pinning.example.com",
+            mitmAllHosts: true,
+            legacyPatterns: []
+        )
+        #expect(!bypassScope.decrypt)
+        #expect(bypassScope.matchedRuleIndex == 1)
+
+        // MITM matches when mitmAllHosts = false
+        let decryptScope = engine.evaluateMITMScope(
+            host: "custom.example.com",
+            mitmAllHosts: false,
+            legacyPatterns: []
+        )
+        #expect(decryptScope.decrypt)
+        #expect(decryptScope.matchedRuleIndex == 2)
+
+        // Rule parser directive classification
+        let mitmMeta = NetworkRuleParser.classifyRule("DOMAIN,custom.example.com,MITM")
+        #expect(mitmMeta.directive == .mitm)
+        #expect(!mitmMeta.isAllow)
+        let noMitmMeta = NetworkRuleParser.classifyRule("DOMAIN-SUFFIX,pinning.example.com,NO-MITM")
+        #expect(noMitmMeta.directive == .noMitm)
+
+        // Dry run combines MITM scope, filtering attribution, and rewrite rules
+        let rewrite = NetworkRewriteRule(
+            name: "VIP Patch",
+            matcher: NetworkRewriteMatcher(urlPattern: "||custom.example.com^", methods: ["POST"]),
+            action: .jsonPatchBody(phase: .response, operations: [
+                JSONBodyPatchOp(op: .set, path: "data.vip", valueJSON: "true")
+            ])
+        )
+        let dry = engine.dryRun(
+            method: "POST",
+            urlString: "https://custom.example.com/v1/profile",
+            enableNetworkRules: true,
+            networkBlockMock200: true,
+            mitmAllHosts: false,
+            mitmHostPatterns: [],
+            rewriteRules: [rewrite]
+        )
+        #expect(dry.mitmDecrypt)
+        #expect(dry.decision == "pass")
+        #expect(dry.matchedRewriteRuleIDs == [rewrite.id])
+
+        // AppSettingsData plist round-trip preserves all NetworkRewriteAction variants
+        var settings = AppSettingsData()
+        settings.networkRewriteRules = [
+            rewrite,
+            NetworkRewriteRule(
+                name: "Mock 201",
+                matcher: NetworkRewriteMatcher(urlPattern: "||mock.example.com^", methods: ["GET"]),
+                action: .mockResponse(
+                    statusCode: 201,
+                    headers: ["X-Mock": "yes"],
+                    body: "{\"ok\":true}",
+                    bodyIsBase64: false,
+                    delayMs: 10
+                )
+            ),
+            NetworkRewriteRule(
+                name: "Redirect",
+                matcher: NetworkRewriteMatcher(urlPattern: "old.example.com"),
+                action: .redirect(targetURL: "https://new.example.com/v2", statusCode: 302)
+            ),
+            NetworkRewriteRule(
+                name: "Header + Fault",
+                matcher: NetworkRewriteMatcher(urlPattern: "fault.example.com"),
+                action: .fault(kind: .httpStatus(503))
+            )
+        ]
+        let plistData = try PropertyListEncoder().encode(settings)
+        let decoded = try PropertyListDecoder().decode(AppSettingsData.self, from: plistData)
+        #expect(decoded.networkRewriteRules == settings.networkRewriteRules)
+    }
 }

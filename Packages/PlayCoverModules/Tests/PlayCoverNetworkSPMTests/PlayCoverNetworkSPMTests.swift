@@ -1783,6 +1783,266 @@ struct PlayCoverNetworkSPMTests {
         #expect(invocations.calls == 2)
         #expect(invocations.lastEntryCount == 5)
     }
+
+    @Test
+    func networkRewriteEngineHeadersBodyJSONPatchCurlAndQueryParser() throws {
+        let jsonData = Data("{\"data\":{\"user\":{\"vip\":false},\"items\":[{\"price\":100}],\"debug\":1}}".utf8)
+        let rules = [
+            NetworkRewriteRule(
+                name: "Add Header",
+                matcher: NetworkRewriteMatcher(urlPattern: "||api.example.test^", methods: ["POST"]),
+                action: .modifyHeaders(
+                    phase: .response,
+                    set: ["X-Patched": "1", "Content-Type": "application/json"],
+                    remove: ["X-Secret"]
+                )
+            ),
+            NetworkRewriteRule(
+                name: "Unlock VIP",
+                matcher: NetworkRewriteMatcher(
+                    urlPattern: "||api.example.test^",
+                    methods: ["POST"],
+                    statusCodes: [200]
+                ),
+                action: .jsonPatchBody(phase: .response, operations: [
+                    JSONBodyPatchOp(op: .set, path: "data.user.vip", valueJSON: "true"),
+                    JSONBodyPatchOp(op: .set, path: "data.items[0].price", valueJSON: "0"),
+                    JSONBodyPatchOp(op: .remove, path: "data.debug")
+                ])
+            ),
+            NetworkRewriteRule(
+                name: "Regex Replace",
+                matcher: NetworkRewriteMatcher(urlPattern: "||api.example.test^"),
+                action: .replaceBody(phase: .response, find: "\"price\":0", replace: "\"price\":42", isRegex: false)
+            )
+        ]
+
+        let engine = NetworkRewriteEngine(rules: rules)
+        let out = engine.applyResponseMutations(
+            method: "POST",
+            host: "api.example.test",
+            urlString: "https://api.example.test/v1/checkout?currency=USD&promo=test",
+            statusCode: 200,
+            headers: [("content-type", "text/plain"), ("X-Secret", "dropme")],
+            rawBody: jsonData
+        )
+        #expect(out.headersModified)
+        #expect(out.bodyModified)
+        #expect(out.mutations.count == 3)
+        let outMap = NetworkRewriteEngine.headerMap(from: out.headers)
+        #expect(outMap["X-Patched"] == "1")
+        #expect(outMap["X-Secret"] == nil)
+        let outText = try #require(out.body.flatMap { String(data: $0, encoding: .utf8) })
+        #expect(outText.contains("\"vip\":true"))
+        #expect(outText.contains("\"price\":42"))
+        #expect(!outText.contains("\"debug\""))
+
+        let query = MITMQueryParser.queryItems(for: "https://api.example.test/v1/checkout?currency=USD&promo=test")
+        #expect(query.count == 2)
+        #expect(query[0].name == "currency" && query[0].value == "USD")
+
+        let entry = MITMCaptureEntry(
+            bundleID: "com.example.curl",
+            method: "POST",
+            scheme: "https",
+            host: "api.example.test",
+            port: 443,
+            path: "/v1/checkout",
+            urlString: "https://api.example.test/v1/checkout",
+            requestHeaders: ["Authorization": "Bearer 'tok'", "Host": "api.example.test"],
+            requestBody: Data("{\"a\":1}".utf8),
+            statusCode: 200,
+            disposition: .rewritten
+        )
+        let curl = MITMCurlExporter.cURLCommand(for: entry)
+        #expect(curl.contains("curl -i -X 'POST'"))
+        #expect(curl.contains("'\"'\"'tok'\"'\"'"))
+        #expect(curl.contains("--data-raw"))
+        #expect(!curl.contains("'Host: api.example.test'"))
+    }
+
+    @Test
+    func mitmProxyLiveMockRedirectAndWebSocketFrameTap() async throws {
+        let mitmCA = try X509CertificateGenerator.generateRootCA(commonName: "MITM Studio2 Test CA")
+        let captureStore = TrafficCaptureStore(bundleID: "com.example.studio2")
+
+        // Local plaintext HTTP + WebSocket test upstream
+        let upstreamListener = try NWListener(using: .tcp, on: .any)
+        upstreamListener.newConnectionHandler = { conn in
+            conn.start(queue: .global())
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
+                let raw = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                if raw.contains("Upgrade: websocket") {
+                    let handshake = "HTTP/1.1 101 Switching Protocols\r\n" +
+                        "Upgrade: websocket\r\n" +
+                        "Connection: Upgrade\r\n" +
+                        "Sec-WebSocket-Accept: dummy\r\n\r\n"
+                    // Unmasked server->client RFC 6455 text frame: "hi" (0x81 0x02 "hi")
+                    var respData = Data(handshake.utf8)
+                    respData.append(contentsOf: [0x81, 0x02, 0x68, 0x69])
+                    conn.send(content: respData, completion: .contentProcessed { _ in
+                        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, _, _ in
+                            conn.cancel()
+                        }
+                    })
+                } else {
+                    let body = "{\"server\":true}"
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" +
+                        "Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+                    conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in
+                        conn.cancel()
+                    })
+                }
+            }
+        }
+        let upstreamPort: UInt16 = try await withCheckedThrowingContinuation { cont in
+            let resumed = Mutex(false)
+            upstreamListener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if let port = upstreamListener.port?.rawValue,
+                       resumed.withLock({ let was = $0; $0 = true; return !was }) {
+                        cont.resume(returning: port)
+                    }
+                case let .failed(err):
+                    if resumed.withLock({ let was = $0; $0 = true; return !was }) {
+                        cont.resume(throwing: err)
+                    }
+                default:
+                    break
+                }
+            }
+            upstreamListener.start(queue: .global())
+        }
+        defer { upstreamListener.cancel() }
+
+        let rewriteRules = [
+            NetworkRewriteRule(
+                name: "Mock Ping",
+                matcher: NetworkRewriteMatcher(urlPattern: "mock.example.test/ping", methods: ["GET"]),
+                action: .mockResponse(
+                    statusCode: 201,
+                    headers: ["X-Mocked": "true"],
+                    body: "{\"mock\":1}",
+                    bodyIsBase64: false,
+                    delayMs: 0
+                )
+            ),
+            NetworkRewriteRule(
+                name: "Redirect Old",
+                matcher: NetworkRewriteMatcher(urlPattern: "redir.example.test/old"),
+                action: .redirect(targetURL: "https://new.example.test/fresh", statusCode: 302)
+            ),
+            NetworkRewriteRule(
+                name: "Patch JSON",
+                matcher: NetworkRewriteMatcher(urlPattern: "||patch.example.test/data"),
+                action: .jsonPatchBody(phase: .response, operations: [
+                    JSONBodyPatchOp(op: .set, path: "patched", valueJSON: "true")
+                ])
+            )
+        ]
+
+        let serverConfig = MITMServerConfiguration(
+            bundleID: "com.example.studio2",
+            listenPort: 0,
+            mitmAllHosts: true,
+            enableNetworkRules: true,
+            blockedURLPatterns: ["DOMAIN,bypass.example.test,NO-MITM"],
+            rewriteRules: rewriteRules,
+            captureBodies: true,
+            hostOverrides: [
+                "patch.example.test": "127.0.0.1",
+                "ws.example.test": "127.0.0.1"
+            ]
+        )
+        let proxyServer = try LocalMITMProxyServer(
+            rootCertificateDER: mitmCA.certificateDER,
+            rootPrivateKeyDER: mitmCA.privateKeyDER,
+            configuration: serverConfig,
+            captureStore: captureStore
+        )
+        let proxyPort = try await proxyServer.start()
+        defer { Task { await proxyServer.stop() } }
+
+        // 1. Mock response & Redirect via URLSession proxying plain HTTP
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.connectionProxyDictionary = [
+            "HTTPEnable": true,
+            "HTTPProxy": "127.0.0.1",
+            "HTTPPort": Int(proxyPort)
+        ]
+        final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+            func urlSession(
+                _ session: URLSession,
+                task: URLSessionTask,
+                willPerformHTTPRedirection response: HTTPURLResponse,
+                newRequest request: URLRequest,
+                completionHandler: @escaping (URLRequest?) -> Void
+            ) {
+                completionHandler(nil)
+            }
+        }
+        let session = URLSession(configuration: sessionCfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        let (mockData, mockResp) = try await session.data(from: URL(string: "http://mock.example.test/ping")!)
+        let mockHTTP = try #require(mockResp as? HTTPURLResponse)
+        #expect(mockHTTP.statusCode == 201)
+        #expect(mockHTTP.value(forHTTPHeaderField: "X-Mocked") == "true")
+        #expect(String(data: mockData, encoding: .utf8) == "{\"mock\":1}")
+
+        let (_, redirResp) = try await session.data(from: URL(string: "http://redir.example.test/old")!)
+        let redirHTTP = try #require(redirResp as? HTTPURLResponse)
+        #expect(redirHTTP.statusCode == 302)
+        #expect(redirHTTP.value(forHTTPHeaderField: "Location") == "https://new.example.test/fresh")
+
+        let patchURL = try #require(URL(string: "http://patch.example.test:\(upstreamPort)/data"))
+        let (patchData, patchResp) = try await session.data(from: patchURL)
+        let patchHTTP = try #require(patchResp as? HTTPURLResponse)
+        #expect(patchHTTP.statusCode == 200)
+        let patchText = try #require(String(data: patchData, encoding: .utf8))
+        #expect(patchText.contains("\"patched\":true"))
+
+        // 2. WebSocket 101 frame tap over proxy
+        let wsPort = try #require(NWEndpoint.Port(rawValue: proxyPort))
+        let wsConn = NWConnection(host: "127.0.0.1", port: wsPort, using: .tcp)
+        wsConn.start(queue: .global())
+        let wsReq = "GET http://ws.example.test:\(upstreamPort)/ws HTTP/1.1\r\n" +
+            "Host: ws.example.test:\(upstreamPort)\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            wsConn.send(content: Data(wsReq.utf8), completion: .contentProcessed { err in
+                if let err { cont.resume(throwing: err) } else { cont.resume() }
+            })
+        }
+        // Masked client->server text frame "yo" (mask 0x01 0x02 0x03 0x04)
+        let maskedFrame: [UInt8] = [0x81, 0x82, 0x01, 0x02, 0x03, 0x04, 0x79 ^ 0x01, 0x6F ^ 0x02]
+        try await Task.sleep(for: .milliseconds(80))
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            wsConn.send(content: Data(maskedFrame), completion: .contentProcessed { err in
+                if let err { cont.resume(throwing: err) } else { cont.resume() }
+            })
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        wsConn.cancel()
+
+        let entries = captureStore.entries()
+        #expect(entries.contains { $0.disposition == .mocked && $0.statusCode == 201 })
+        #expect(entries.contains { $0.disposition == .redirected && $0.statusCode == 302 })
+        #expect(entries.contains { $0.disposition == .rewritten && !$0.appliedMutations.isEmpty })
+        let wsEntry = try #require(entries.first { $0.isWebSocket && $0.statusCode == 101 })
+        let frames = captureStore.webSocketFrames(for: wsEntry.id)
+        #expect(frames.contains { $0.direction == .inbound && $0.previewText == "hi" })
+        #expect(frames.contains { $0.direction == .outbound && $0.previewText == "yo" })
+        let stats = captureStore.statsSnapshot()
+        #expect(stats.customMockCount == 1)
+        #expect(stats.redirectedCount == 1)
+        #expect(stats.rewrittenCount == 1)
+        #expect(stats.wsFrameCount >= 2)
+    }
 }
 
 private final class AtomicCallbackCounter: @unchecked Sendable {

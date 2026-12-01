@@ -79,6 +79,130 @@ public enum TrafficDisposition: String, Codable, CaseIterable, Sendable {
     case blocked
     case mocked200
     case error
+    case rewritten
+    case redirected
+    case mocked
+}
+
+public struct MITMMutationRecord: Codable, Equatable, Sendable {
+    public let ruleID: UUID
+    public let ruleName: String
+    public let phase: String
+    public let actionType: String
+    public let summary: String
+
+    public init(
+        ruleID: UUID,
+        ruleName: String,
+        phase: String,
+        actionType: String,
+        summary: String
+    ) {
+        self.ruleID = ruleID
+        self.ruleName = ruleName
+        self.phase = phase
+        self.actionType = actionType
+        self.summary = summary
+    }
+}
+
+public struct MITMWebSocketFrame: Codable, Identifiable, Equatable, Sendable {
+    public enum Direction: String, Codable, Sendable {
+        case outbound
+        case inbound
+    }
+
+    public let id: UUID
+    public let timestamp: Date
+    public let direction: Direction
+    public let opcode: UInt8
+    public let isText: Bool
+    public let isFin: Bool
+    public let payloadSize: Int
+    public let previewText: String?
+    public let payloadHex: String
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        direction: Direction,
+        opcode: UInt8,
+        isText: Bool,
+        isFin: Bool,
+        payloadSize: Int,
+        previewText: String?,
+        payloadHex: String
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.direction = direction
+        self.opcode = opcode
+        self.isText = isText
+        self.isFin = isFin
+        self.payloadSize = payloadSize
+        self.previewText = previewText
+        self.payloadHex = payloadHex
+    }
+}
+
+public struct MITMReplayOverrides: Codable, Equatable, Sendable {
+    public var method: String?
+    public var urlString: String?
+    public var setHeaders: [String: String]
+    public var removeHeaders: [String]
+    public var body: Data?
+
+    public init(
+        method: String? = nil,
+        urlString: String? = nil,
+        setHeaders: [String: String] = [:],
+        removeHeaders: [String] = [],
+        body: Data? = nil
+    ) {
+        self.method = method
+        self.urlString = urlString
+        self.setHeaders = setHeaders
+        self.removeHeaders = removeHeaders
+        self.body = body
+    }
+}
+
+public struct MITMHostStat: Codable, Equatable, Sendable {
+    public let host: String
+    public let count: Int
+
+    public init(host: String, count: Int) {
+        self.host = host
+        self.count = count
+    }
+}
+
+public struct MITMNetworkStatsSnapshot: Codable, Equatable, Sendable {
+    public let counters: NetworkTrafficCountersSnapshot
+    public let rewrittenCount: UInt64
+    public let customMockCount: UInt64
+    public let redirectedCount: UInt64
+    public let replayedCount: UInt64
+    public let wsFrameCount: UInt64
+    public let topHosts: [MITMHostStat]
+
+    public init(
+        counters: NetworkTrafficCountersSnapshot,
+        rewrittenCount: UInt64 = 0,
+        customMockCount: UInt64 = 0,
+        redirectedCount: UInt64 = 0,
+        replayedCount: UInt64 = 0,
+        wsFrameCount: UInt64 = 0,
+        topHosts: [MITMHostStat] = []
+    ) {
+        self.counters = counters
+        self.rewrittenCount = rewrittenCount
+        self.customMockCount = customMockCount
+        self.redirectedCount = redirectedCount
+        self.replayedCount = replayedCount
+        self.wsFrameCount = wsFrameCount
+        self.topHosts = topHosts
+    }
 }
 
 public struct MITMCaptureEntry: Codable, Identifiable, Equatable, Sendable {
@@ -101,6 +225,15 @@ public struct MITMCaptureEntry: Codable, Identifiable, Equatable, Sendable {
     public let durationMs: Double
     public let disposition: TrafficDisposition
     public let errorDescription: String?
+    public let matchedRule: String?
+    public let matchedRuleIndex: Int?
+    public let appliedMutations: [MITMMutationRecord]
+    public let originalRequestHeaders: [String: String]?
+    public let originalRequestBody: Data?
+    public let originalResponseHeaders: [String: String]?
+    public let originalResponseBody: Data?
+    public let isReplayed: Bool
+    public let isWebSocket: Bool
 
     public init(
         id: UUID = UUID(),
@@ -121,7 +254,16 @@ public struct MITMCaptureEntry: Codable, Identifiable, Equatable, Sendable {
         responseBodyTruncated: Bool = false,
         durationMs: Double = 0,
         disposition: TrafficDisposition,
-        errorDescription: String? = nil
+        errorDescription: String? = nil,
+        matchedRule: String? = nil,
+        matchedRuleIndex: Int? = nil,
+        appliedMutations: [MITMMutationRecord] = [],
+        originalRequestHeaders: [String: String]? = nil,
+        originalRequestBody: Data? = nil,
+        originalResponseHeaders: [String: String]? = nil,
+        originalResponseBody: Data? = nil,
+        isReplayed: Bool = false,
+        isWebSocket: Bool = false
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -142,6 +284,53 @@ public struct MITMCaptureEntry: Codable, Identifiable, Equatable, Sendable {
         self.durationMs = durationMs
         self.disposition = disposition
         self.errorDescription = errorDescription
+        self.matchedRule = matchedRule
+        self.matchedRuleIndex = matchedRuleIndex
+        self.appliedMutations = appliedMutations
+        self.originalRequestHeaders = originalRequestHeaders
+        self.originalRequestBody = originalRequestBody
+        self.originalResponseHeaders = originalResponseHeaders
+        self.originalResponseBody = originalResponseBody
+        self.isReplayed = isReplayed
+        self.isWebSocket = isWebSocket
+    }
+
+    public func withClippedBodies(
+        requestBody: Data?,
+        requestBodyTruncated: Bool,
+        responseBody: Data?,
+        responseBodyTruncated: Bool
+    ) -> MITMCaptureEntry {
+        MITMCaptureEntry(
+            id: id,
+            timestamp: timestamp,
+            bundleID: bundleID,
+            method: method,
+            scheme: scheme,
+            host: host,
+            port: port,
+            path: path,
+            urlString: urlString,
+            requestHeaders: requestHeaders,
+            requestBody: requestBody,
+            requestBodyTruncated: requestBodyTruncated,
+            statusCode: statusCode,
+            responseHeaders: responseHeaders,
+            responseBody: responseBody,
+            responseBodyTruncated: responseBodyTruncated,
+            durationMs: durationMs,
+            disposition: disposition,
+            errorDescription: errorDescription,
+            matchedRule: matchedRule,
+            matchedRuleIndex: matchedRuleIndex,
+            appliedMutations: appliedMutations,
+            originalRequestHeaders: originalRequestHeaders,
+            originalRequestBody: originalRequestBody,
+            originalResponseHeaders: originalResponseHeaders,
+            originalResponseBody: originalResponseBody,
+            isReplayed: isReplayed,
+            isWebSocket: isWebSocket
+        )
     }
 }
 
@@ -153,6 +342,7 @@ public struct MITMServerConfiguration: Equatable, Sendable {
     public var enableNetworkRules: Bool
     public var networkBlockMock200: Bool
     public var blockedURLPatterns: [String]
+    public var rewriteRules: [NetworkRewriteRule]
     public var captureBodies: Bool
     public var hostOverrides: [String: String]
     public var blockLoopbackTargets: Bool
@@ -166,6 +356,7 @@ public struct MITMServerConfiguration: Equatable, Sendable {
         enableNetworkRules: Bool = false,
         networkBlockMock200: Bool = true,
         blockedURLPatterns: [String] = [],
+        rewriteRules: [NetworkRewriteRule] = [],
         captureBodies: Bool = true,
         hostOverrides: [String: String] = [:],
         blockLoopbackTargets: Bool = false,
@@ -178,6 +369,7 @@ public struct MITMServerConfiguration: Equatable, Sendable {
         self.enableNetworkRules = enableNetworkRules
         self.networkBlockMock200 = networkBlockMock200
         self.blockedURLPatterns = blockedURLPatterns
+        self.rewriteRules = rewriteRules
         self.captureBodies = captureBodies
         self.hostOverrides = hostOverrides
         self.blockLoopbackTargets = blockLoopbackTargets

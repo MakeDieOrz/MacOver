@@ -54,8 +54,52 @@ final class MITMProxyCoordinator {
         capturedEntries[bundleID] = []
     }
 
-    func exportHAR(for bundleID: String) throws -> Data {
-        try captureStore(for: bundleID).exportHAR()
+    func exportHAR(for bundleID: String, redactSensitive: Bool = true) throws -> Data {
+        try captureStore(for: bundleID).exportHAR(redactSensitive: redactSensitive)
+    }
+
+    func webSocketFrames(for bundleID: String, entryID: UUID) -> [MITMWebSocketFrame] {
+        existingCaptureStore(for: bundleID)?.webSocketFrames(for: entryID) ?? []
+    }
+
+    func statsSnapshot(for bundleID: String) -> MITMNetworkStatsSnapshot? {
+        existingCaptureStore(for: bundleID)?.statsSnapshot()
+    }
+
+    func dryRunRules(method: String, urlString: String, settings: AppSettingsData) -> NetworkRuleDryRunResult {
+        let engine = CanonicalNetworkRuleEngine(rawPatterns: settings.blockedURLPatterns)
+        return engine.dryRun(
+            method: method,
+            urlString: urlString,
+            enableNetworkRules: settings.enableNetworkRules,
+            networkBlockMock200: settings.networkBlockMock200,
+            mitmAllHosts: settings.mitmAllHosts,
+            mitmHostPatterns: settings.mitmHostPatterns,
+            rewriteRules: settings.networkRewriteRules
+        )
+    }
+
+    func replay(
+        entryID: UUID,
+        for bundleID: String,
+        overrides: MITMReplayOverrides = MITMReplayOverrides()
+    ) async throws -> MITMCaptureEntry {
+        let store = captureStore(for: bundleID)
+        let cachedEntry = capturedEntries[bundleID]?.first(where: { $0.id == entryID })
+        guard let targetEntry = store.entry(id: entryID) ?? cachedEntry else {
+            throw NetworkReplayError.invalidURL("Entry not found: \(entryID.uuidString)")
+        }
+        let customAnchors = certificateStore.enabledCustomAnchorDERs(for: bundleID)
+        let replayed = try await NetworkReplayClient.replay(
+            entry: targetEntry,
+            overrides: overrides,
+            upstreamCustomAnchorDERs: customAnchors,
+            captureStore: store
+        )
+        if observerTasks[bundleID] == nil {
+            capturedEntries[bundleID] = store.entries()
+        }
+        return replayed
     }
 
     func syncCertificates(for bundleID: String, settings: AppSettingsData) {
@@ -242,6 +286,7 @@ final class MITMProxyCoordinator {
             enableNetworkRules: settings.enableNetworkRules,
             networkBlockMock200: settings.networkBlockMock200,
             blockedURLPatterns: settings.blockedURLPatterns,
+            rewriteRules: settings.networkRewriteRules,
             captureBodies: settings.mitmCaptureBodies,
             blockLoopbackTargets: true
         )

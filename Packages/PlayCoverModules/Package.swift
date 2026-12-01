@@ -25,8 +25,11 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CPlayCoverNetRules"
+        ),
+        .target(
             name: "PlayCoverCore",
-            dependencies: [],
+            dependencies: ["CPlayCoverNetRules"],
             swiftSettings: approachableConcurrencySettings
         ),
         .target(

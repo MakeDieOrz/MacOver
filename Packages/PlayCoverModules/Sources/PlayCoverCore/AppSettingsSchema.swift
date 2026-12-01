@@ -57,6 +57,7 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
     public var enableNetworkRules = false
     public var networkBlockMock200 = true
     public var blockedURLPatterns: [String] = []
+    public var networkRewriteRules: [NetworkRewriteRule] = []
     public var networkProxyMode: String = "direct"
     public var externalProxyProtocol: String = "http"
     public var externalProxyHost: String = "127.0.0.1"
@@ -144,6 +145,9 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         enableNetworkRules = (try? container.decodeIfPresent(Bool.self, forKey: .enableNetworkRules)) ?? false
         networkBlockMock200 = (try? container.decodeIfPresent(Bool.self, forKey: .networkBlockMock200)) ?? true
         blockedURLPatterns = (try? container.decodeIfPresent([String].self, forKey: .blockedURLPatterns)) ?? []
+        networkRewriteRules = (try? container.decodeIfPresent(
+            [NetworkRewriteRule].self, forKey: .networkRewriteRules
+        )) ?? []
         networkProxyMode = (try? container.decodeIfPresent(String.self, forKey: .networkProxyMode)) ?? "direct"
         externalProxyProtocol = (try? container.decodeIfPresent(String.self, forKey: .externalProxyProtocol)) ?? "http"
         externalProxyHost = (try? container.decodeIfPresent(String.self, forKey: .externalProxyHost)) ?? "127.0.0.1"

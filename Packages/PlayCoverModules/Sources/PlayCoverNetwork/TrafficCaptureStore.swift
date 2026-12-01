@@ -48,12 +48,14 @@ public final class TrafficCaptureStore: Sendable {
 
     private struct Storage {
         var entries: [MITMCaptureEntry] = []
+        var webSocketFrames: [UUID: [MITMWebSocketFrame]] = [:]
         var observers: [UUID: @Sendable ([MITMCaptureEntry]) -> Void] = [:]
         var observerOrder: [UUID] = []
         var pendingDebounceItem: DispatchWorkItem?
     }
 
     private static let maxObservers = 64
+    private static let maxFramesPerSocket = 200
     private static let debounceIntervalSeconds: TimeInterval = 0.25
     private let storage = Mutex<Storage>(Storage())
     private let debounceQueue = DispatchQueue(label: "app.makedie.MacOver.TrafficCaptureDebounce")
@@ -68,6 +70,11 @@ public final class TrafficCaptureStore: Sendable {
     private let passthroughCountAtomic = Atomic<UInt64>(0)
     private let tlsFailureCountAtomic = Atomic<UInt64>(0)
     private let errorCountAtomic = Atomic<UInt64>(0)
+    private let rewrittenCountAtomic = Atomic<UInt64>(0)
+    private let customMockCountAtomic = Atomic<UInt64>(0)
+    private let redirectedCountAtomic = Atomic<UInt64>(0)
+    private let replayedCountAtomic = Atomic<UInt64>(0)
+    private let wsFrameCountAtomic = Atomic<UInt64>(0)
 
     public init(bundleID: String, maxEntries: Int = 2000, maxBodyBytes: Int = 512 * 1024) {
         self.bundleID = bundleID
@@ -118,13 +125,50 @@ public final class TrafficCaptureStore: Sendable {
         )
     }
 
+    public func statsSnapshot() -> MITMNetworkStatsSnapshot {
+        let hostCounts = storage.withLock { state -> [String: Int] in
+            var counts: [String: Int] = [:]
+            for entry in state.entries where !entry.host.isEmpty {
+                counts[entry.host, default: 0] += 1
+            }
+            return counts
+        }
+        let topHosts = hostCounts
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key < rhs.key
+            }
+            .prefix(8)
+            .map { MITMHostStat(host: $0.key, count: $0.value) }
+
+        return MITMNetworkStatsSnapshot(
+            counters: countersSnapshot(),
+            rewrittenCount: rewrittenCountAtomic.load(ordering: .relaxed),
+            customMockCount: customMockCountAtomic.load(ordering: .relaxed),
+            redirectedCount: redirectedCountAtomic.load(ordering: .relaxed),
+            replayedCount: replayedCountAtomic.load(ordering: .relaxed),
+            wsFrameCount: wsFrameCountAtomic.load(ordering: .relaxed),
+            topHosts: topHosts
+        )
+    }
+
     public func append(_ entry: MITMCaptureEntry) {
         _ = totalRequestsAtomic.add(1, ordering: .relaxed)
+        if entry.isReplayed {
+            _ = replayedCountAtomic.add(1, ordering: .relaxed)
+        }
         switch entry.disposition {
         case .blocked:
             _ = blockedCountAtomic.add(1, ordering: .relaxed)
         case .mocked200:
             _ = mock200CountAtomic.add(1, ordering: .relaxed)
+        case .mocked:
+            _ = customMockCountAtomic.add(1, ordering: .relaxed)
+        case .redirected:
+            _ = redirectedCountAtomic.add(1, ordering: .relaxed)
+        case .rewritten:
+            _ = rewrittenCountAtomic.add(1, ordering: .relaxed)
+            _ = mitmCountAtomic.add(1, ordering: .relaxed)
         case .decrypted:
             _ = mitmCountAtomic.add(1, ordering: .relaxed)
         case .forwarded, .tunnel:
@@ -136,67 +180,57 @@ public final class TrafficCaptureStore: Sendable {
             }
         }
 
-        var clipped = entry
-        if let reqBody = clipped.requestBody, reqBody.count > maxBodyBytes {
-            clipped = MITMCaptureEntry(
-                id: clipped.id,
-                timestamp: clipped.timestamp,
-                bundleID: clipped.bundleID,
-                method: clipped.method,
-                scheme: clipped.scheme,
-                host: clipped.host,
-                port: clipped.port,
-                path: clipped.path,
-                urlString: clipped.urlString,
-                requestHeaders: clipped.requestHeaders,
-                requestBody: reqBody.prefix(maxBodyBytes),
-                requestBodyTruncated: true,
-                statusCode: clipped.statusCode,
-                responseHeaders: clipped.responseHeaders,
-                responseBody: clipped.responseBody,
-                responseBodyTruncated: clipped.responseBodyTruncated,
-                durationMs: clipped.durationMs,
-                disposition: clipped.disposition,
-                errorDescription: clipped.errorDescription
+        let reqTooLarge = (entry.requestBody?.count ?? 0) > maxBodyBytes
+        let respTooLarge = (entry.responseBody?.count ?? 0) > maxBodyBytes
+        let clipped: MITMCaptureEntry
+        if reqTooLarge || respTooLarge {
+            clipped = entry.withClippedBodies(
+                requestBody: reqTooLarge ? entry.requestBody?.prefix(maxBodyBytes) : entry.requestBody,
+                requestBodyTruncated: reqTooLarge || entry.requestBodyTruncated,
+                responseBody: respTooLarge ? entry.responseBody?.prefix(maxBodyBytes) : entry.responseBody,
+                responseBodyTruncated: respTooLarge || entry.responseBodyTruncated
             )
-        }
-        if let respBody = clipped.responseBody, respBody.count > maxBodyBytes {
-            clipped = MITMCaptureEntry(
-                id: clipped.id,
-                timestamp: clipped.timestamp,
-                bundleID: clipped.bundleID,
-                method: clipped.method,
-                scheme: clipped.scheme,
-                host: clipped.host,
-                port: clipped.port,
-                path: clipped.path,
-                urlString: clipped.urlString,
-                requestHeaders: clipped.requestHeaders,
-                requestBody: clipped.requestBody,
-                requestBodyTruncated: clipped.requestBodyTruncated,
-                statusCode: clipped.statusCode,
-                responseHeaders: clipped.responseHeaders,
-                responseBody: respBody.prefix(maxBodyBytes),
-                responseBodyTruncated: true,
-                durationMs: clipped.durationMs,
-                disposition: clipped.disposition,
-                errorDescription: clipped.errorDescription
-            )
+        } else {
+            clipped = entry
         }
 
         storage.withLock { state in
             state.entries.append(clipped)
             if state.entries.count > maxEntries {
-                state.entries.removeFirst(state.entries.count - maxEntries)
-            }
-            guard !state.observers.isEmpty else { return }
-            if state.pendingDebounceItem == nil {
-                let item = DispatchWorkItem { [weak self] in
-                    self?.flushDebouncedObservers()
+                let overflow = state.entries.count - maxEntries
+                for evicted in state.entries.prefix(overflow) {
+                    state.webSocketFrames.removeValue(forKey: evicted.id)
                 }
-                state.pendingDebounceItem = item
-                debounceQueue.asyncAfter(deadline: .now() + Self.debounceIntervalSeconds, execute: item)
+                state.entries.removeFirst(overflow)
             }
+            scheduleFlushLocked(&state)
+        }
+    }
+
+    public func appendWebSocketFrame(_ frame: MITMWebSocketFrame, for entryID: UUID) {
+        _ = wsFrameCountAtomic.add(1, ordering: .relaxed)
+        storage.withLock { state in
+            var frames = state.webSocketFrames[entryID] ?? []
+            frames.append(frame)
+            if frames.count > Self.maxFramesPerSocket {
+                frames.removeFirst(frames.count - Self.maxFramesPerSocket)
+            }
+            state.webSocketFrames[entryID] = frames
+        }
+    }
+
+    public func webSocketFrames(for entryID: UUID) -> [MITMWebSocketFrame] {
+        storage.withLock { $0.webSocketFrames[entryID] ?? [] }
+    }
+
+    private func scheduleFlushLocked(_ state: inout Storage) {
+        guard !state.observers.isEmpty else { return }
+        if state.pendingDebounceItem == nil {
+            let item = DispatchWorkItem { [weak self] in
+                self?.flushDebouncedObservers()
+            }
+            state.pendingDebounceItem = item
+            debounceQueue.asyncAfter(deadline: .now() + Self.debounceIntervalSeconds, execute: item)
         }
     }
 
@@ -216,11 +250,18 @@ public final class TrafficCaptureStore: Sendable {
         storage.withLock { $0.entries }
     }
 
+    public func entry(id: UUID) -> MITMCaptureEntry? {
+        storage.withLock { state in
+            state.entries.first { $0.id == id }
+        }
+    }
+
     public func clear() {
         let observers = storage.withLock { state -> [@Sendable ([MITMCaptureEntry]) -> Void] in
             state.pendingDebounceItem?.cancel()
             state.pendingDebounceItem = nil
             state.entries.removeAll(keepingCapacity: true)
+            state.webSocketFrames.removeAll(keepingCapacity: true)
             return Array(state.observers.values)
         }
         for observer in observers {
@@ -228,7 +269,7 @@ public final class TrafficCaptureStore: Sendable {
         }
     }
 
-    public func exportHAR(appVersion: String = "1.0.8", redactSensitive: Bool = true) throws -> Data {
+    public func exportHAR(appVersion: String = "1.0.12", redactSensitive: Bool = true) throws -> Data {
         try HARExporter.export(entries: entries(), appVersion: appVersion, redactSensitive: redactSensitive)
     }
 
