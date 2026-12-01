@@ -3490,12 +3490,24 @@ BOOL pt_build_sanitized_mach_header_copy(const struct mach_header_64 *src_mh,
     memcpy(dst_buf, &new_hdr, sizeof(new_hdr));
     if (write_off + sizeof(struct load_command) <= total) {
         size_t remaining = total - write_off;
-        uint32_t tail_span = (remaining > 0x100000U) ? (uint32_t)remaining : 0x100000U;
-        struct load_command tail_sentinel = {
-            .cmd = 0U,
-            .cmdsize = tail_span,
-        };
-        memcpy(dst_buf + write_off, &tail_sentinel, sizeof(tail_sentinel));
+        size_t max_steps = remaining / sizeof(struct load_command);
+        uint32_t dropped = (src_mh->ncmds > new_ncmds) ? (src_mh->ncmds - new_ncmds) : 1U;
+        size_t steps = (size_t)dropped;
+        if (steps > max_steps) {
+            steps = max_steps;
+        }
+        size_t tail_off = write_off;
+        for (size_t s = 0; s < steps; s++) {
+            size_t step_size = (s + 1U < steps)
+                ? sizeof(struct load_command)
+                : (total - tail_off);
+            struct load_command tail_sentinel = {
+                .cmd = 0U,
+                .cmdsize = (uint32_t)step_size,
+            };
+            memcpy(dst_buf + tail_off, &tail_sentinel, sizeof(tail_sentinel));
+            tail_off += step_size;
+        }
     }
     if (out_sanitized_len != NULL) {
         *out_sanitized_len = write_off;

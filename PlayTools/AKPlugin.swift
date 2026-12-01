@@ -32,6 +32,7 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
 
     private var isApplyingProgrammaticGeometry = false
     @MainActor private var isTrackingWindowChromeClick = false
+    @MainActor private var pressedMouseButtons: Set<Int> = []
     private var geometryObservers: [NSObjectProtocol] = []
 
     private static func onMainSync<T: Sendable>(_ body: @MainActor () -> T) -> T {
@@ -673,7 +674,11 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
                 if let targetWin = self.activeWindow, let eventWin = event.window, eventWin != targetWin {
                     return false
                 }
-                return consumedBox.value(event.buttonNumber, true)
+                let consumed = consumedBox.value(event.buttonNumber, true)
+                if consumed {
+                    self.pressedMouseButtons.insert(event.buttonNumber)
+                }
+                return consumed
             }
             return dropEvent ? nil : event
         })
@@ -686,11 +691,18 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
                     self.isTrackingWindowChromeClick = false
                 }
                 if let eventWin = event.window, !Self.isPrimaryHostWindow(eventWin) {
+                    if self.pressedMouseButtons.remove(event.buttonNumber) != nil {
+                        _ = consumedBox.value(event.buttonNumber, false)
+                    }
                     return false
                 }
                 if let targetWin = self.activeWindow, let eventWin = event.window, eventWin != targetWin {
+                    if self.pressedMouseButtons.remove(event.buttonNumber) != nil {
+                        _ = consumedBox.value(event.buttonNumber, false)
+                    }
                     return false
                 }
+                self.pressedMouseButtons.remove(event.buttonNumber)
                 // Always allow releases on the traffic-light buttons or title bar to pass through
                 if wasTrackingChrome || self.isInWindowChromeOrTrafficLights(event) {
                     _ = consumedBox.value(event.buttonNumber, false)

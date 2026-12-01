@@ -234,25 +234,19 @@ public final class PlayScreen: NSObject, @unchecked Sendable {
             return bounds
         }
         var fallbackAppSceneBounds: CGRect?
-        var fallbackOtherSceneBounds: CGRect?
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene,
                   !isNonApplicationScene(windowScene) else { continue }
             let bounds = windowScene.screen.bounds
             guard bounds.width > 1, bounds.height > 1 else { continue }
-            let isAppRole = (windowScene.session.role == .windowApplication)
-            if windowScene.activationState == .foregroundActive && isAppRole {
+            if windowScene.activationState == .foregroundActive {
                 return bounds
             }
-            if isAppRole {
-                if fallbackAppSceneBounds == nil {
-                    fallbackAppSceneBounds = bounds
-                }
-            } else if fallbackOtherSceneBounds == nil {
-                fallbackOtherSceneBounds = bounds
+            if fallbackAppSceneBounds == nil {
+                fallbackAppSceneBounds = bounds
             }
         }
-        if let fallbackSceneBounds = fallbackAppSceneBounds ?? fallbackOtherSceneBounds {
+        if let fallbackSceneBounds = fallbackAppSceneBounds {
             return fallbackSceneBounds
         }
         let cached = boundsState.withLock { $0.cachedMainScreenRect }
