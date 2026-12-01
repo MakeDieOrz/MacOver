@@ -47,8 +47,14 @@ struct V11NetworkStudioView: View {
 
     private var sortedApps: [PlayApp] {
         appsVM.apps.sorted { lhs, rhs in
-            let lhsLive = mitm.activePorts[lhs.info.bundleIdentifier] != nil
-            let rhsLive = mitm.activePorts[rhs.info.bundleIdentifier] != nil
+            let lhsID = lhs.info.bundleIdentifier
+            let rhsID = rhs.info.bundleIdentifier
+            let lhsLive = mitm.activePorts[lhsID] != nil
+                || dependencies.telemetryStore.snapshots[lhsID] != nil
+                || !mitm.entries(for: lhsID).isEmpty
+            let rhsLive = mitm.activePorts[rhsID] != nil
+                || dependencies.telemetryStore.snapshots[rhsID] != nil
+                || !mitm.entries(for: rhsID).isEmpty
             if lhsLive != rhsLive { return lhsLive }
             return lhs.sortName < rhs.sortName
         }
@@ -95,8 +101,11 @@ struct V11NetworkStudioView: View {
         let mutated = mitm.capturedEntries.values.reduce(0) { total, rows in
             total + rows.filter { !$0.appliedMutations.isEmpty || $0.disposition == .mocked }.count
         }
+        let activeSessions = Set(mitm.activePorts.keys)
+            .union(dependencies.telemetryStore.snapshots.keys)
+            .count
         return HStack(spacing: MCSpacing.large) {
-            V11MetricCell(titleKey: "v11.network.metric.sessions", value: "\(mitm.activePorts.count)")
+            V11MetricCell(titleKey: "v11.network.metric.sessions", value: "\(activeSessions)")
             V11MetricCell(titleKey: "v11.network.metric.connections", value: "\(connections)")
             V11MetricCell(titleKey: "v11.network.metric.throughput", value: MCTelemetryFormatter.rate(rate))
             V11MetricCell(titleKey: "v11.network.metric.captured", value: "\(captured)")
@@ -116,11 +125,17 @@ struct V11NetworkStudioView: View {
                 Divider().padding(.vertical, MCSpacing.xxSmall)
                 ForEach(sortedApps) { app in
                     let bundleID = app.info.bundleIdentifier
+                    let mitmPort = mitm.activePorts[bundleID]
+                    let isDirectLive = dependencies.telemetryStore.snapshots[bundleID] != nil
+                        || !mitm.entries(for: bundleID).isEmpty
+                    let badge = mitmPort.map { ":\($0)" } ?? (isDirectLive ? "DIRECT" : nil)
+                    let badgeTone: MCTone = mitmPort != nil ? .positive : .info
                     sourceRow(
                         title: Text(app.name),
                         icon: AnyView(AppIconView(app: app, size: 18, cornerRadius: 4)),
                         isSelected: sourceBundleID == bundleID,
-                        badge: mitm.activePorts[bundleID].map { ":\($0)" }
+                        badge: badge,
+                        badgeTone: badgeTone
                     ) {
                         sourceBundleID = bundleID
                     }
@@ -135,6 +150,7 @@ struct V11NetworkStudioView: View {
         icon: AnyView,
         isSelected: Bool,
         badge: String?,
+        badgeTone: MCTone = .positive,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
@@ -145,7 +161,7 @@ struct V11NetworkStudioView: View {
                 if let badge {
                     Text(verbatim: badge)
                         .font(MCTypography.captionMono)
-                        .foregroundStyle(MCTone.positive.color)
+                        .foregroundStyle(badgeTone.color)
                 }
             }
             .padding(.horizontal, MCSpacing.small)

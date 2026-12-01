@@ -18,6 +18,7 @@ struct MITMTrafficMonitorView: View {
     enum DispositionFilter: String, CaseIterable, Identifiable {
         case all
         case decrypted
+        case direct
         case blocked
         case tunnel
         case error
@@ -28,6 +29,7 @@ struct MITMTrafficMonitorView: View {
             switch self {
             case .all: return "mitm.monitor.filter.all"
             case .decrypted: return "mitm.monitor.filter.decrypted"
+            case .direct: return "mitm.monitor.filter.direct"
             case .blocked: return "mitm.monitor.filter.blocked"
             case .tunnel: return "mitm.monitor.filter.tunnel"
             case .error: return "mitm.monitor.filter.error"
@@ -64,6 +66,8 @@ struct MITMTrafficMonitorView: View {
                     || entry.disposition == .forwarded
                     || entry.disposition == .rewritten
                     || entry.disposition == .redirected else { return false }
+            case .direct:
+                guard entry.disposition == .direct || entry.isMetadataOnly else { return false }
             case .blocked:
                 guard entry.disposition == .blocked
                     || entry.disposition == .mocked200
@@ -146,6 +150,13 @@ struct MITMTrafficMonitorView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(Capsule().fill(Color.green.opacity(0.14)))
+        } else if !entries.isEmpty {
+            Label("mitm.monitor.directMode", systemImage: "wave.3.right")
+                .font(.caption)
+                .foregroundStyle(.blue)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(Color.blue.opacity(0.14)))
         } else {
             Label("mitm.monitor.inactive", systemImage: "pause.circle")
                 .font(.caption)
@@ -297,6 +308,11 @@ struct MITMTrafficMonitorView: View {
 
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
+                            if entry.isMetadataOnly {
+                                Label("v11.traffic.metadataOnlyBanner", systemImage: "info.circle")
+                                    .font(.caption)
+                                    .foregroundStyle(.blue)
+                            }
                             if inspectorTab == .request {
                                 headersSection(entry.requestHeaders)
                                 bodySection(
@@ -507,6 +523,7 @@ private struct TrafficEntryRow: View {
             case .tunnel: return .purple
             case .error: return .red
             case .rewritten: return .blue
+            case .direct: return .blue
             case .redirected: return .teal
             case .decrypted, .forwarded:
                 guard let code = entry.statusCode else { return .secondary }

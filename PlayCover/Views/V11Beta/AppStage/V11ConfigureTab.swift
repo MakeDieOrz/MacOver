@@ -198,11 +198,19 @@ struct V11ConfigureTab: View {
         case .device:
             V11DeviceCards(settings: context.settings, onOpenStrictMode: openAdvanced)
                 .disabled(!context.hasPlayTools.wrappedValue)
+        case .location:
+            V11VirtualLocationCards(settings: context.settings)
+                .disabled(!context.hasPlayTools.wrappedValue)
+        case .camera:
+            V11VirtualCameraCards(app: context.app, settings: context.settings)
+                .disabled(!context.hasPlayTools.wrappedValue)
         case .input:
             V11InputCards(app: context.app, settings: context.settings)
                 .disabled(!context.hasPlayTools.wrappedValue)
         case .plugins:
             V11PluginCards(app: context.app, hasPlayTools: context.hasPlayTools, blockingTask: context.blockingTask)
+        case .mcpExtensions:
+            V11MCPExtensionsCards(app: context.app)
         case .advanced:
             V11AdvancedCards(
                 app: context.app,

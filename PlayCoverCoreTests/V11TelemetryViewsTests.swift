@@ -80,7 +80,9 @@ private final class V11TelemetryFixture {
             .environment(deps.keyCoverPreferences).environment(deps.installPreferences)
             .environment(deps.uninstallPreferences).environment(deps.urlObservable)
             .environment(deps.modifierKeyObserver).environment(deps.mitmCoordinator)
-            .environment(deps.mcpCoordinator).environment(deps.mcpPreferences)
+            .environment(deps.mcpCoordinator)
+            .environment(deps.mcpPreferences)
+            .environment(deps.mcpExtensionStore)
             .environment(navState)
             .environment(\.locale, Locale(identifier: "en"))
     }

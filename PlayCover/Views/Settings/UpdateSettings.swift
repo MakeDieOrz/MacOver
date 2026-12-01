@@ -3,6 +3,7 @@
 //  PlayCover
 //
 
+import PlayCoverCore
 import Sparkle
 import SwiftUI
 
@@ -13,19 +14,69 @@ struct UpdateSettings: View {
         @Bindable var updaterViewModel = updaterViewModel
         Form {
             Section {
-                Toggle(
-                    "preferences.toggle.automaticUpdates",
-                    isOn: $updaterViewModel.automaticallyCheckForUpdates
-                )
-                .disabled(!updaterViewModel.isUpdateVerificationConfigured)
-
-                Button("preferences.button.checkForUpdates") {
-                    updaterViewModel.checkForUpdates()
+                if updaterViewModel.isUpdateVerificationConfigured {
+                    Toggle(
+                        "preferences.toggle.automaticUpdates",
+                        isOn: $updaterViewModel.automaticallyCheckForUpdates
+                    )
+                } else {
+                    Toggle(
+                        "preferences.toggle.automaticUpdates",
+                        isOn: $updaterViewModel.automaticallyCheckGitHubReleases
+                    )
                 }
-                .disabled(!updaterViewModel.canCheckForUpdates)
+
+                HStack(spacing: MCSpacing.medium) {
+                    Button("preferences.button.checkForUpdates") {
+                        updaterViewModel.checkForUpdates()
+                    }
+                    .disabled(!updaterViewModel.effectiveCanCheckForUpdates)
+
+                    if updaterViewModel.isCheckingGitHubUpdates {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    Text(verbatim: "v\(updaterViewModel.currentAppVersion)")
+                        .font(MCTypography.captionMono)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let release = updaterViewModel.availableGitHubRelease,
+                   !updaterViewModel.isUpdateVerificationConfigured {
+                    HStack(spacing: MCSpacing.small) {
+                        Label(
+                            String(
+                                format: NSLocalizedString("updates.github.statusAvailable", comment: ""),
+                                release.tagName
+                            ),
+                            systemImage: "arrow.down.circle.fill"
+                        )
+                        .foregroundStyle(Color.accentColor)
+                        .font(.callout.weight(.medium))
+                        Spacer(minLength: 0)
+                        Button("updates.github.viewUpdate") {
+                            updaterViewModel.presentGitHubUpdatePrompt()
+                        }
+                        .buttonStyle(.mcProminent)
+                    }
+                } else if let status = updaterViewModel.githubUpdateStatusMessage,
+                          !updaterViewModel.isUpdateVerificationConfigured {
+                    Label(
+                        status,
+                        systemImage: updaterViewModel.githubUpdateStatusIsError
+                            ? "exclamationmark.triangle"
+                            : "checkmark.circle"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(updaterViewModel.githubUpdateStatusIsError ? Color.orange : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
 
                 if !updaterViewModel.isUpdateVerificationConfigured {
-                    Label("preferences.updates.unsignedDisabledNote", systemImage: "lock.shield")
+                    Label("updates.github.adHocNote", systemImage: "arrow.triangle.2.circlepath.circle")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

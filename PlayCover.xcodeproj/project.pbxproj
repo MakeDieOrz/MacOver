@@ -37,6 +37,8 @@
 		BB11AE4371222609494F631A /* V11DisplayCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11EA02619F369F4D6905D5 /* V11DisplayCards.swift */; };
 		BB1120B6F21E05735CE17AAD /* V11DeviceCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB119B2CCDC2CE876A9C7DED /* V11DeviceCards.swift */; };
 		BB112FE06F6073F7F3675420 /* V11AdvancedCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB119FC1E7EA6E1868F42574 /* V11AdvancedCards.swift */; };
+		AA72F1122F00021100623C15 /* V11SimulationCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F1112F00021100623C15 /* V11SimulationCards.swift */; };
+		AA72F1142F00021200623C15 /* VirtualCameraMediaStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F1132F00021200623C15 /* VirtualCameraMediaStore.swift */; };
 		BB116F19E18A5B089D77EAF2 /* MCButtonStyles.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1174CD1DDD23F662708643 /* MCButtonStyles.swift */; };
 		BB11CAA0072306F2D3AA9845 /* V11StudioRail.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11DB946EEF4A1A32F7AD22 /* V11StudioRail.swift */; };
 		BB11573513E0A6CC1A611175 /* V11LiveDockContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1166AB81F93AD599B292C0 /* V11LiveDockContent.swift */; };
@@ -84,6 +86,7 @@
 		365AFB0828847B75008B3542 /* Sparkle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 365AFB0728847B75008B3542 /* Sparkle.swift */; };
 		3665EF8928832400007CF915 /* PlayCoverSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3665EF8828832400007CF915 /* PlayCoverSettingsView.swift */; };
 		36B26B97288C724600859EFD /* UpdateSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 36B26B96288C724600859EFD /* UpdateSettings.swift */; };
+		AA72F0022F00010100623C15 /* GitHubUpdateSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F0012F00010100623C15 /* GitHubUpdateSheet.swift */; };
 		532644DE26E79E56002EA34D /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = 532644E026E79E56002EA34D /* Localizable.xcstrings */; };
 		53F4D2A026C43C690020167C /* Log.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53F4D29F26C43C690020167C /* Log.swift */; };
 		68E48B97295704A600C39879 /* Downloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68E48B96295704A600C39879 /* Downloader.swift */; };
@@ -151,6 +154,8 @@
 		AA5100162F00003000623C15 /* AppConfigurationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110162F00003000623C15 /* AppConfigurationView.swift */; };
 		AA5100172F00003000623C15 /* ConfigAdvancedPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110172F00003000623C15 /* ConfigAdvancedPane.swift */; };
 		AA5100182F00003000623C15 /* ConfigDevicePane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110182F00003000623C15 /* ConfigDevicePane.swift */; };
+		AA5100202F00003000623C15 /* ConfigLocationPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110202F00003000623C15 /* ConfigLocationPane.swift */; };
+		AA5100212F00003000623C15 /* ConfigCameraPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110212F00003000623C15 /* ConfigCameraPane.swift */; };
 		AA5100192F00003000623C15 /* ConfigDisplayPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110192F00003000623C15 /* ConfigDisplayPane.swift */; };
 		AA51001A2F00003000623C15 /* ConfigInfoPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51101A2F00003000623C15 /* ConfigInfoPane.swift */; };
 		AA51001B2F00003000623C15 /* ConfigInputPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51101B2F00003000623C15 /* ConfigInputPane.swift */; };
@@ -181,6 +186,12 @@
 		AA72C0012F00006000623C15 /* MCPPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72C0112F00006000623C15 /* MCPPreferences.swift */; };
 		AA72C0022F00006000623C15 /* AXAccessibilityEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72C0122F00006000623C15 /* AXAccessibilityEngine.swift */; };
 		AA72C0032F00006000623C15 /* MCPHostCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72C0132F00006000623C15 /* MCPHostCoordinator.swift */; };
+		AA72E0012F00030100623C15 /* MCPVisualPerceptionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72E0112F00030100623C15 /* MCPVisualPerceptionEngine.swift */; };
+		AA72E0022F00030200623C15 /* MCPExtensionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72E0122F00030200623C15 /* MCPExtensionStore.swift */; };
+		AA72E0032F00030300623C15 /* MCPExtensionRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72E0132F00030300623C15 /* MCPExtensionRunner.swift */; };
+		AA72E0042F00030400623C15 /* MCPExtensionEditorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72E0142F00030400623C15 /* MCPExtensionEditorSheet.swift */; };
+		AA72E0052F00030500623C15 /* V11MCPExtensionsCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72E0152F00030500623C15 /* V11MCPExtensionsCards.swift */; };
+		AA72E0062F00030600623C15 /* ConfigMCPExtensionsPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72E0162F00030600623C15 /* ConfigMCPExtensionsPane.swift */; };
 		AA72C0042F00006000623C15 /* MCPSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72C0142F00006000623C15 /* MCPSettingsView.swift */; };
 		AA72C0052F00006000623C15 /* PlayCoverMCP in Frameworks */ = {isa = PBXBuildFile; productRef = AA72C0212F00006000623C15 /* PlayCoverMCP */; };
 		AA72C0062F00006000623C15 /* MacOverMCPMain.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72C0152F00006000623C15 /* MacOverMCPMain.swift */; };
@@ -273,6 +284,7 @@
 		BB11EA02619F369F4D6905D5 /* V11DisplayCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11DisplayCards.swift; sourceTree = "<group>"; };
 		BB119B2CCDC2CE876A9C7DED /* V11DeviceCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11DeviceCards.swift; sourceTree = "<group>"; };
 		BB119FC1E7EA6E1868F42574 /* V11AdvancedCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11AdvancedCards.swift; sourceTree = "<group>"; };
+		AA72F1112F00021100623C15 /* V11SimulationCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11SimulationCards.swift; sourceTree = "<group>"; };
 		BB1174CD1DDD23F662708643 /* MCButtonStyles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCButtonStyles.swift; sourceTree = "<group>"; };
 		BB11DB946EEF4A1A32F7AD22 /* V11StudioRail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11StudioRail.swift; sourceTree = "<group>"; };
 		BB1166AB81F93AD599B292C0 /* V11LiveDockContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11LiveDockContent.swift; sourceTree = "<group>"; };
@@ -319,6 +331,7 @@
 		365AFB0728847B75008B3542 /* Sparkle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sparkle.swift; sourceTree = "<group>"; };
 		3665EF8828832400007CF915 /* PlayCoverSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayCoverSettingsView.swift; sourceTree = "<group>"; usesTabs = 0; };
 		36B26B96288C724600859EFD /* UpdateSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateSettings.swift; sourceTree = "<group>"; };
+		AA72F0012F00010100623C15 /* GitHubUpdateSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitHubUpdateSheet.swift; sourceTree = "<group>"; };
 		532644E026E79E56002EA34D /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		53468A3E271236A800887A08 /* BaseBoard.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = BaseBoard.tbd; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/Library/PrivateFrameworks/BaseBoard.framework/Versions/A/BaseBoard.tbd; sourceTree = DEVELOPER_DIR; };
 		53468A452712632800887A08 /* Security.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = Security.tbd; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/Library/Frameworks/Security.framework/Versions/A/Security.tbd; sourceTree = DEVELOPER_DIR; };
@@ -348,6 +361,7 @@
 		92EE06CF274EA433002C907B /* BaseApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BaseApp.swift; sourceTree = "<group>"; };
 		92EE06D9274EB009002C907B /* PlayApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayApp.swift; sourceTree = "<group>"; };
 		92EE06DD274EC09F002C907B /* Entitlements.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Entitlements.swift; sourceTree = "<group>"; };
+		AA72F1132F00021200623C15 /* VirtualCameraMediaStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VirtualCameraMediaStore.swift; sourceTree = "<group>"; };
 		AA719647287A0E2500623C15 /* default.yaml */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.yaml; path = default.yaml; sourceTree = "<group>"; };
 		AA71A0202F00000200623C15 /* PlayTools.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; name = PlayTools.xcodeproj; path = PlayTools/PlayTools.xcodeproj; sourceTree = "<group>"; };
 		AA71A0412F00000400623C15 /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Base.xcconfig; sourceTree = "<group>"; };
@@ -402,6 +416,8 @@
 		AA5110162F00003000623C15 /* AppConfigurationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppConfigurationView.swift; sourceTree = "<group>"; };
 		AA5110172F00003000623C15 /* ConfigAdvancedPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigAdvancedPane.swift; sourceTree = "<group>"; };
 		AA5110182F00003000623C15 /* ConfigDevicePane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigDevicePane.swift; sourceTree = "<group>"; };
+		AA5110202F00003000623C15 /* ConfigLocationPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigLocationPane.swift; sourceTree = "<group>"; };
+		AA5110212F00003000623C15 /* ConfigCameraPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigCameraPane.swift; sourceTree = "<group>"; };
 		AA5110192F00003000623C15 /* ConfigDisplayPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigDisplayPane.swift; sourceTree = "<group>"; };
 		AA51101A2F00003000623C15 /* ConfigInfoPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigInfoPane.swift; sourceTree = "<group>"; };
 		AA51101B2F00003000623C15 /* ConfigInputPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigInputPane.swift; sourceTree = "<group>"; };
@@ -426,6 +442,12 @@
 		AA72C0112F00006000623C15 /* MCPPreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPPreferences.swift; sourceTree = "<group>"; };
 		AA72C0122F00006000623C15 /* AXAccessibilityEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AXAccessibilityEngine.swift; sourceTree = "<group>"; };
 		AA72C0132F00006000623C15 /* MCPHostCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPHostCoordinator.swift; sourceTree = "<group>"; };
+		AA72E0112F00030100623C15 /* MCPVisualPerceptionEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPVisualPerceptionEngine.swift; sourceTree = "<group>"; };
+		AA72E0122F00030200623C15 /* MCPExtensionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPExtensionStore.swift; sourceTree = "<group>"; };
+		AA72E0132F00030300623C15 /* MCPExtensionRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPExtensionRunner.swift; sourceTree = "<group>"; };
+		AA72E0142F00030400623C15 /* MCPExtensionEditorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPExtensionEditorSheet.swift; sourceTree = "<group>"; };
+		AA72E0152F00030500623C15 /* V11MCPExtensionsCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11MCPExtensionsCards.swift; sourceTree = "<group>"; };
+		AA72E0162F00030600623C15 /* ConfigMCPExtensionsPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigMCPExtensionsPane.swift; sourceTree = "<group>"; };
 		AA72C0142F00006000623C15 /* MCPSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPSettingsView.swift; sourceTree = "<group>"; };
 		AA72C0152F00006000623C15 /* MacOverMCPMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacOverMCPMain.swift; sourceTree = "<group>"; };
 		AA72C0162F00006000623C15 /* macover-mcp */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "macover-mcp"; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -536,6 +558,8 @@
 				BB11EA02619F369F4D6905D5 /* V11DisplayCards.swift */,
 				BB119B2CCDC2CE876A9C7DED /* V11DeviceCards.swift */,
 				BB119FC1E7EA6E1868F42574 /* V11AdvancedCards.swift */,
+				AA72F1112F00021100623C15 /* V11SimulationCards.swift */,
+				AA72E0152F00030500623C15 /* V11MCPExtensionsCards.swift */,
 			);
 			path = Configure;
 			sourceTree = "<group>";
@@ -683,6 +707,7 @@
 			children = (
 				3665EF8828832400007CF915 /* PlayCoverSettingsView.swift */,
 				36B26B96288C724600859EFD /* UpdateSettings.swift */,
+				AA72F0012F00010100623C15 /* GitHubUpdateSheet.swift */,
 				B6603E1028E206A300DEFA3F /* UninstallSettings.swift */,
 				6ED6379C28DAAAC100B506FA /* IPASourceSettings.swift */,
 				B6825C3428F3D23600E3015A /* InstallSettings.swift */,
@@ -781,6 +806,7 @@
 				B429B2632DC204F1001FF7D9 /* VersionCheck.swift */,
 				92ECD8A4274E763700DB7AC6 /* IPA.swift */,
 				92EE06DD274EC09F002C907B /* Entitlements.swift */,
+				AA72F1132F00021200623C15 /* VirtualCameraMediaStore.swift */,
 				68E48B9B295709BF00C39879 /* Cacher.swift */,
 				B17FD04628C7B0D900B1D4CA /* AssetsExtractor.swift */,
 				6EB4B57328C93E0600630890 /* LegacySettings.swift */,
@@ -816,6 +842,7 @@
 				AA5110052F00003000623C15 /* GlassToastStack.swift */,
 				AA5110062F00003000623C15 /* PixelBudgetMeter.swift */,
 				AA5110072F00003000623C15 /* PresetCard.swift */,
+				AA72E0142F00030400623C15 /* MCPExtensionEditorSheet.swift */,
 			);
 			path = Components;
 			sourceTree = "<group>";
@@ -883,6 +910,9 @@
 			children = (
 				AA5110172F00003000623C15 /* ConfigAdvancedPane.swift */,
 				AA5110182F00003000623C15 /* ConfigDevicePane.swift */,
+				AA5110202F00003000623C15 /* ConfigLocationPane.swift */,
+				AA5110212F00003000623C15 /* ConfigCameraPane.swift */,
+				AA72E0162F00030600623C15 /* ConfigMCPExtensionsPane.swift */,
 				AA5110192F00003000623C15 /* ConfigDisplayPane.swift */,
 				AA51101A2F00003000623C15 /* ConfigInfoPane.swift */,
 				AA51101B2F00003000623C15 /* ConfigInputPane.swift */,
@@ -1025,6 +1055,9 @@
 				AA72C0112F00006000623C15 /* MCPPreferences.swift */,
 				AA72C0122F00006000623C15 /* AXAccessibilityEngine.swift */,
 				AA72C0132F00006000623C15 /* MCPHostCoordinator.swift */,
+				AA72E0112F00030100623C15 /* MCPVisualPerceptionEngine.swift */,
+				AA72E0122F00030200623C15 /* MCPExtensionStore.swift */,
+				AA72E0132F00030300623C15 /* MCPExtensionRunner.swift */,
 			);
 			path = AppLifecycle;
 			sourceTree = "<group>";
@@ -1392,6 +1425,8 @@
 				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/Configure/V11DeviceCards.swift",
 				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/Configure/V11DisplayCards.swift",
 				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/Configure/V11InputCards.swift",
+				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/Configure/V11SimulationCards.swift",
+				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/Configure/V11MCPExtensionsCards.swift",
 				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/Configure/V11PluginCards.swift",
 				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/Controllers/V11ConfigControllers.swift",
 				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/V11AppStageView.swift",
@@ -1429,6 +1464,9 @@
 				"$(SRCROOT)/PlayCover/AppLifecycle/AXAccessibilityEngine.swift",
 				"$(SRCROOT)/PlayCover/AppLifecycle/AppDelegate.swift",
 				"$(SRCROOT)/PlayCover/AppLifecycle/MCPHostCoordinator.swift",
+				"$(SRCROOT)/PlayCover/AppLifecycle/MCPVisualPerceptionEngine.swift",
+				"$(SRCROOT)/PlayCover/AppLifecycle/MCPExtensionStore.swift",
+				"$(SRCROOT)/PlayCover/AppLifecycle/MCPExtensionRunner.swift",
 				"$(SRCROOT)/PlayCover/AppLifecycle/MCPPreferences.swift",
 				"$(SRCROOT)/PlayCover/AppLifecycle/MITMProxyCoordinator.swift",
 				"$(SRCROOT)/PlayCover/AppLifecycle/PlayCoverDependencies.swift",
@@ -1444,6 +1482,7 @@
 				"$(SRCROOT)/PlayCover/Utils/AssetsExtractor.swift",
 				"$(SRCROOT)/PlayCover/Utils/Cacher.swift",
 				"$(SRCROOT)/PlayCover/Utils/Entitlements.swift",
+				"$(SRCROOT)/PlayCover/Utils/VirtualCameraMediaStore.swift",
 				"$(SRCROOT)/PlayCover/Utils/Extensions/PlayAppExtensions.swift",
 				"$(SRCROOT)/PlayCover/Utils/GoogleDrive.swift",
 				"$(SRCROOT)/PlayCover/Utils/IPA.swift",
@@ -1463,9 +1502,13 @@
 				"$(SRCROOT)/PlayCover/Views/Components/GlassToastStack.swift",
 				"$(SRCROOT)/PlayCover/Views/Components/PixelBudgetMeter.swift",
 				"$(SRCROOT)/PlayCover/Views/Components/PresetCard.swift",
+				"$(SRCROOT)/PlayCover/Views/Components/MCPExtensionEditorSheet.swift",
 				"$(SRCROOT)/PlayCover/Views/Config/AppConfigurationView.swift",
 				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigAdvancedPane.swift",
 				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigDevicePane.swift",
+				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigLocationPane.swift",
+				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigCameraPane.swift",
+				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigMCPExtensionsPane.swift",
 				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigDisplayPane.swift",
 				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigInfoPane.swift",
 				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigInputPane.swift",
@@ -1503,6 +1546,7 @@
 				"$(SRCROOT)/PlayCover/Views/Settings/PlayCoverSettingsView.swift",
 				"$(SRCROOT)/PlayCover/Views/Settings/UninstallSettings.swift",
 				"$(SRCROOT)/PlayCover/Views/Settings/UpdateSettings.swift",
+				"$(SRCROOT)/PlayCover/Views/Settings/GitHubUpdateSheet.swift",
 				"$(SRCROOT)/PlayCover/Views/Sidebar/ActivityCapsule.swift",
 				"$(SRCROOT)/PlayCover/Views/Sidebar/ConfigSidebar.swift",
 				"$(SRCROOT)/PlayCover/Views/Sidebar/LibrarySidebar.swift",
@@ -1551,8 +1595,10 @@
 				"$(SRCROOT)/agent-plugin/macover-cover-use/plugin.json",
 				"$(SRCROOT)/agent-plugin/macover-cover-use/mcp_config.json",
 				"$(SRCROOT)/agent-plugin/macover-cover-use/skills/cover-use/SKILL.md",
+				"$(SRCROOT)/agent-plugin/macover-cover-use/skills/cover-use/references/app-extension-authoring.md",
 				"$(SRCROOT)/agent-plugin/macover-cover-use/skills/cover-use/references/compatibility-debugging.md",
 				"$(SRCROOT)/agent-plugin/macover-cover-use/skills/cover-use/references/keymap-authoring.md",
+				"$(SRCROOT)/agent-plugin/macover-cover-use/skills/cover-use/references/network-studio-debugging.md",
 			);
 			name = "Embed PlayTools";
 			outputFileListPaths = (
@@ -1565,13 +1611,15 @@
 				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/AgentPlugin/macover-cover-use/plugin.json",
 				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/AgentPlugin/macover-cover-use/mcp_config.json",
 				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/AgentPlugin/macover-cover-use/skills/cover-use/SKILL.md",
+				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/AgentPlugin/macover-cover-use/skills/cover-use/references/app-extension-authoring.md",
 				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/AgentPlugin/macover-cover-use/skills/cover-use/references/compatibility-debugging.md",
 				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/AgentPlugin/macover-cover-use/skills/cover-use/references/keymap-authoring.md",
+				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/AgentPlugin/macover-cover-use/skills/cover-use/references/network-studio-debugging.md",
 				"$(DERIVED_FILE_DIR)/embed_playtools.stamp",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/zsh;
-			shellScript = "set -euo pipefail\n\nSRC_FW=\"${BUILT_PRODUCTS_DIR}/PlayTools.xcframework/ios-arm64-maccatalyst/PlayTools.framework\"\nDST_FW=\"${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}/PlayTools.framework\"\nSRC_BRIDGE=\"${BUILT_PRODUCTS_DIR}/BuiltInPlugins/CoverUseBridge\"\nDST_BRIDGE=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/Resources/BuiltInPlugins/CoverUseBridge\"\nSRC_PLUGIN=\"${SRCROOT}/agent-plugin/macover-cover-use\"\nDST_PLUGIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/Resources/AgentPlugin/macover-cover-use\"\n\nif [ ! -d \"${SRC_FW}\" ]; then\n  echo \"error: PlayTools.framework missing in XCFramework at ${SRC_FW}\" >&2\n  exit 1\nfi\nif [ ! -f \"${SRC_BRIDGE}/CoverUseBridge.dylib\" ]; then\n  echo \"error: CoverUseBridge.dylib missing at ${SRC_BRIDGE}/CoverUseBridge.dylib\" >&2\n  exit 1\nfi\n\nmkdir -p \"$(dirname \"${DST_FW}\")\" \"$(dirname \"${DST_BRIDGE}\")\" \"$(dirname \"${DST_PLUGIN}\")\" \"${DERIVED_FILE_DIR}\"\nrm -rf \"${DST_FW}\" \"${DST_BRIDGE}\" \"${DST_PLUGIN}\"\nditto \"${SRC_FW}\" \"${DST_FW}\"\nditto \"${SRC_BRIDGE}\" \"${DST_BRIDGE}\"\nditto \"${SRC_PLUGIN}\" \"${DST_PLUGIN}\"\n\ntouch \"${DST_FW}/Versions/A/PlayTools\" \\\n      \"${DST_FW}/Versions/A/PlugIns/AKInterface.bundle/Contents/MacOS/AKInterface\" \\\n      \"${DST_BRIDGE}/CoverUseBridge.dylib\" \\\n      \"${DST_BRIDGE}/PluginManifest.json\" \\\n      \"${DST_PLUGIN}/plugin.json\" \\\n      \"${DST_PLUGIN}/mcp_config.json\" \\\n      \"${DST_PLUGIN}/skills/cover-use/SKILL.md\" \\\n      \"${DST_PLUGIN}/skills/cover-use/references/compatibility-debugging.md\" \\\n      \"${DST_PLUGIN}/skills/cover-use/references/keymap-authoring.md\" \\\n      \"${DERIVED_FILE_DIR}/embed_playtools.stamp\"\n";
+			shellScript = "set -euo pipefail\n\nSRC_FW=\"${BUILT_PRODUCTS_DIR}/PlayTools.xcframework/ios-arm64-maccatalyst/PlayTools.framework\"\nDST_FW=\"${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}/PlayTools.framework\"\nSRC_BRIDGE=\"${BUILT_PRODUCTS_DIR}/BuiltInPlugins/CoverUseBridge\"\nDST_BRIDGE=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/Resources/BuiltInPlugins/CoverUseBridge\"\nSRC_PLUGIN=\"${SRCROOT}/agent-plugin/macover-cover-use\"\nDST_PLUGIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/Resources/AgentPlugin/macover-cover-use\"\n\nif [ ! -d \"${SRC_FW}\" ]; then\n  echo \"error: PlayTools.framework missing in XCFramework at ${SRC_FW}\" >&2\n  exit 1\nfi\nif [ ! -f \"${SRC_BRIDGE}/CoverUseBridge.dylib\" ]; then\n  echo \"error: CoverUseBridge.dylib missing at ${SRC_BRIDGE}/CoverUseBridge.dylib\" >&2\n  exit 1\nfi\n\nmkdir -p \"$(dirname \"${DST_FW}\")\" \"$(dirname \"${DST_BRIDGE}\")\" \"$(dirname \"${DST_PLUGIN}\")\" \"${DERIVED_FILE_DIR}\"\nrm -rf \"${DST_FW}\" \"${DST_BRIDGE}\" \"${DST_PLUGIN}\"\nditto \"${SRC_FW}\" \"${DST_FW}\"\nditto \"${SRC_BRIDGE}\" \"${DST_BRIDGE}\"\nditto \"${SRC_PLUGIN}\" \"${DST_PLUGIN}\"\n\ntouch \"${DST_FW}/Versions/A/PlayTools\" \\\n      \"${DST_FW}/Versions/A/PlugIns/AKInterface.bundle/Contents/MacOS/AKInterface\" \\\n      \"${DST_BRIDGE}/CoverUseBridge.dylib\" \\\n      \"${DST_BRIDGE}/PluginManifest.json\" \\\n      \"${DST_PLUGIN}/plugin.json\" \\\n      \"${DST_PLUGIN}/mcp_config.json\" \\\n      \"${DST_PLUGIN}/skills/cover-use/SKILL.md\" \\\n      \"${DST_PLUGIN}/skills/cover-use/references/app-extension-authoring.md\" \\\n      \"${DST_PLUGIN}/skills/cover-use/references/compatibility-debugging.md\" \\\n      \"${DST_PLUGIN}/skills/cover-use/references/keymap-authoring.md\" \\\n      \"${DST_PLUGIN}/skills/cover-use/references/network-studio-debugging.md\" \\\n      \"${DERIVED_FILE_DIR}/embed_playtools.stamp\"\n";
 		};
 		AA72B0602F00002000623C15 /* Embed Privileged Helper */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -1655,6 +1703,7 @@
 				92ECD8A3274E75CD00DB7AC6 /* Installer.swift in Sources */,
 				B6825C3528F3D23600E3015A /* InstallSettings.swift in Sources */,
 				92EE06DE274EC09F002C907B /* Entitlements.swift in Sources */,
+				AA72F1142F00021200623C15 /* VirtualCameraMediaStore.swift in Sources */,
 				92ECD8A5274E763700DB7AC6 /* IPA.swift in Sources */,
 				365AFB0828847B75008B3542 /* Sparkle.swift in Sources */,
 				3665EF8928832400007CF915 /* PlayCoverSettingsView.swift in Sources */,
@@ -1672,6 +1721,7 @@
 				B44B40372C1E315600CE2A3E /* GoogleDrive.swift in Sources */,
 				68E48B97295704A600C39879 /* Downloader.swift in Sources */,
 				36B26B97288C724600859EFD /* UpdateSettings.swift in Sources */,
+				AA72F0022F00010100623C15 /* GitHubUpdateSheet.swift in Sources */,
 				ABDAD80A29893EA300DC164F /* KeyCoverSettings.swift in Sources */,
 				8783CFFB26B8C52D00171041 /* PlayCoverApp.swift in Sources */,
 				AA72A0322F00001000623C15 /* AppDelegate.swift in Sources */,
@@ -1742,6 +1792,7 @@
 				BB11AE4371222609494F631A /* V11DisplayCards.swift in Sources */,
 				BB1120B6F21E05735CE17AAD /* V11DeviceCards.swift in Sources */,
 				BB112FE06F6073F7F3675420 /* V11AdvancedCards.swift in Sources */,
+				AA72F1122F00021100623C15 /* V11SimulationCards.swift in Sources */,
 				BB116F19E18A5B089D77EAF2 /* MCButtonStyles.swift in Sources */,
 				BB11CAA0072306F2D3AA9845 /* V11StudioRail.swift in Sources */,
 				BB11573513E0A6CC1A611175 /* V11LiveDockContent.swift in Sources */,
@@ -1784,6 +1835,8 @@
 				AA5100162F00003000623C15 /* AppConfigurationView.swift in Sources */,
 				AA5100172F00003000623C15 /* ConfigAdvancedPane.swift in Sources */,
 				AA5100182F00003000623C15 /* ConfigDevicePane.swift in Sources */,
+				AA5100202F00003000623C15 /* ConfigLocationPane.swift in Sources */,
+				AA5100212F00003000623C15 /* ConfigCameraPane.swift in Sources */,
 				AA5100192F00003000623C15 /* ConfigDisplayPane.swift in Sources */,
 				AA51001A2F00003000623C15 /* ConfigInfoPane.swift in Sources */,
 				AA51001B2F00003000623C15 /* ConfigInputPane.swift in Sources */,
@@ -1794,6 +1847,12 @@
 				AA72C0012F00006000623C15 /* MCPPreferences.swift in Sources */,
 				AA72C0022F00006000623C15 /* AXAccessibilityEngine.swift in Sources */,
 				AA72C0032F00006000623C15 /* MCPHostCoordinator.swift in Sources */,
+				AA72E0012F00030100623C15 /* MCPVisualPerceptionEngine.swift in Sources */,
+				AA72E0022F00030200623C15 /* MCPExtensionStore.swift in Sources */,
+				AA72E0032F00030300623C15 /* MCPExtensionRunner.swift in Sources */,
+				AA72E0042F00030400623C15 /* MCPExtensionEditorSheet.swift in Sources */,
+				AA72E0052F00030500623C15 /* V11MCPExtensionsCards.swift in Sources */,
+				AA72E0062F00030600623C15 /* ConfigMCPExtensionsPane.swift in Sources */,
 				AA72C0042F00006000623C15 /* MCPSettingsView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

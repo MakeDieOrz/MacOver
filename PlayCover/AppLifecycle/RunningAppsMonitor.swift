@@ -672,12 +672,15 @@ final class RunningAppsMonitor {
             let bundleID = app.info.bundleIdentifier
             guard !bundleID.isEmpty else { continue }
             let defaultRam = DeviceProfileOption.estimatedRamBytes(for: app.settings.settings.iosDeviceModel)
+            let store = mitmCoordinator?.ensureFlowObserver(for: bundleID)
+            let isMITMActive = mitmCoordinator?.activePorts[bundleID] != nil
             trackedProcesses.append(
                 TelemetryEngineActor.TrackedProcess(
                     bundleID: bundleID,
                     pid: item.pid,
                     defaultSpoofedRamBytes: defaultRam,
-                    captureStore: mitmCoordinator?.existingCaptureStore(for: bundleID)
+                    captureStore: store,
+                    isMITMActive: isMITMActive
                 )
             )
         }

@@ -13,6 +13,7 @@ import SwiftUI
 struct V11MCPConsoleView: View {
     @Environment(MCPHostCoordinator.self) private var coordinator
     @Environment(MCPPreferences.self) private var preferences
+    @Environment(MCPExtensionStore.self) private var extensionStore
     @Environment(AppsVM.self) private var appsVM
     @Environment(\.locale) private var locale
 
@@ -20,6 +21,7 @@ struct V11MCPConsoleView: View {
 
     @State private var copied = false
     @State private var exportMessage: String?
+    @State private var extStatusMessage: String?
     @State private var activityToolFilter = "all"
 
     var body: some View {
@@ -27,6 +29,7 @@ struct V11MCPConsoleView: View {
             MCMasonryLayout(minColumnWidth: 360) {
                 serverCard
                 sessionsCard
+                extensionsCard
                 activityCard
                 permissionCard
                 securityCard
@@ -224,7 +227,13 @@ struct V11MCPConsoleView: View {
     }
 
     private var integrationCard: some View {
-        MCSettingCard(titleKey: "settings.mcp.integrationSection", systemImage: "puzzlepiece.extension") {
+        MCSettingCard(
+            titleKey: "settings.mcp.integrationSection",
+            subtitleKey: "mcp.ext.console.quickStepsSubtitle",
+            systemImage: "puzzlepiece.extension"
+        ) {
+            MCNoteRow("mcp.ext.console.quickStepsBody")
+            MCRowDivider()
             HStack(spacing: MCSpacing.small) {
                 Button(action: copyConfig) {
                     Label(
@@ -239,6 +248,72 @@ struct V11MCPConsoleView: View {
             .buttonStyle(.mcSecondary)
             if let exportMessage {
                 MCNoteRow(verbatim: exportMessage)
+            }
+        }
+    }
+
+    private var extensionsCard: some View {
+        let manifests = extensionStore.sortedManifests
+        return MCSettingCard(
+            titleKey: "mcp.ext.console.title",
+            subtitleKey: "mcp.ext.console.subtitle",
+            systemImage: "sparkles.rectangle.stack"
+        ) {
+            if manifests.isEmpty {
+                MCNoteRow("mcp.ext.console.empty")
+            } else {
+                ForEach(manifests, id: \.bundleID) { manifest in
+                    let app = appsVM.apps.first { $0.info.bundleIdentifier == manifest.bundleID }
+                    HStack(spacing: MCSpacing.small) {
+                        if let app {
+                            AppIconView(app: app, size: 22, cornerRadius: 5)
+                        }
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(verbatim: app?.name ?? manifest.displayName ?? manifest.bundleID)
+                                .font(.callout.weight(.medium))
+                            Text(verbatim: manifest.bundleID)
+                                .font(MCTypography.captionMono)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        MCStatusPill(
+                            verbatim: "\(manifest.commands.count)",
+                            tone: .info,
+                            compact: true
+                        )
+                        if let app {
+                            Button("mcp.ext.console.manage") {
+                                context.openWorkbench(app, V11ConfigureSection.mcpExtensions.rawValue)
+                            }
+                            .buttonStyle(.mcSecondary)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.vertical, MCSpacing.xSmall)
+                }
+            }
+            MCRowDivider()
+            HStack(spacing: MCSpacing.small) {
+                Button {
+                    MCPExtensionUIHelper.importExtension(for: nil, store: extensionStore) { result in
+                        switch result {
+                        case .success(let imported):
+                            extStatusMessage = String(
+                                format: MCLocalizer.localized("mcp.ext.importedFormat", locale: locale),
+                                imported.commands.count
+                            )
+                        case .failure(let error):
+                            extStatusMessage = error.localizedDescription
+                        }
+                    }
+                } label: {
+                    Label("mcp.ext.import", systemImage: "square.and.arrow.down")
+                }
+                .buttonStyle(.mcSecondary)
+                Spacer(minLength: 0)
+            }
+            if let extStatusMessage {
+                MCNoteRow(verbatim: extStatusMessage)
             }
         }
     }

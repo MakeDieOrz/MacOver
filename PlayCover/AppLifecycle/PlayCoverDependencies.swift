@@ -32,6 +32,7 @@ nonisolated final class PlayCoverDependencies: Sendable {
     let mitmCoordinator: MITMProxyCoordinator
     let runningAppsMonitor: RunningAppsMonitor
     let mcpPreferences: MCPPreferences
+    let mcpExtensionStore: MCPExtensionStore
     let mcpCoordinator: MCPHostCoordinator
     let telemetryStore: TelemetryStore
     let telemetryEngine: TelemetryEngineActor
@@ -83,7 +84,8 @@ nonisolated final class PlayCoverDependencies: Sendable {
         let mitmCoordinator = MITMProxyCoordinator()
         let runningAppsMonitor = RunningAppsMonitor(observeWorkspace: loadInitialData)
         let mcpPreferences = MCPPreferences(userDefaults: userDefaults)
-        let mcpCoordinator = MCPHostCoordinator(preferences: mcpPreferences)
+        let mcpExtensionStore = MCPExtensionStore()
+        let mcpCoordinator = MCPHostCoordinator(preferences: mcpPreferences, extensionStore: mcpExtensionStore)
         let telemetryStore = TelemetryStore()
         let telemetryEngine = TelemetryEngineActor(store: telemetryStore)
 
@@ -113,6 +115,7 @@ nonisolated final class PlayCoverDependencies: Sendable {
         self.mitmCoordinator = mitmCoordinator
         self.runningAppsMonitor = runningAppsMonitor
         self.mcpPreferences = mcpPreferences
+        self.mcpExtensionStore = mcpExtensionStore
         self.mcpCoordinator = mcpCoordinator
         self.telemetryStore = telemetryStore
         self.telemetryEngine = telemetryEngine

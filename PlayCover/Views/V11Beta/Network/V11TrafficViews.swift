@@ -15,6 +15,7 @@ import UniformTypeIdentifiers
 enum V11TrafficFilter: String, CaseIterable, Hashable {
     case all
     case decrypted
+    case direct
     case rewritten
     case blocked
     case websocket
@@ -32,6 +33,8 @@ enum V11TrafficFilter: String, CaseIterable, Hashable {
                 || entry.disposition == .forwarded
                 || entry.disposition == .rewritten
                 || entry.disposition == .redirected
+        case .direct:
+            return entry.disposition == .direct || entry.isMetadataOnly
         case .rewritten:
             return !entry.appliedMutations.isEmpty
                 || entry.disposition == .rewritten
@@ -66,7 +69,7 @@ enum V11TrafficModel {
         switch entry.disposition {
         case .blocked, .error: return .critical
         case .mocked200, .mocked: return .caution
-        case .rewritten: return .info
+        case .rewritten, .direct: return .info
         case .redirected, .tunnel: return .accent
         case .decrypted, .forwarded:
             guard let code = entry.statusCode else { return .neutral }
@@ -235,13 +238,19 @@ struct V11TrafficBrowser: View {
             }
             .width(min: 56, ideal: 72, max: 96)
             TableColumn("v11.traffic.duration") { entry in
-                Text(verbatim: String(format: "%.0f ms", entry.durationMs))
+                let label = (entry.isMetadataOnly && entry.durationMs == 0)
+                    ? "—"
+                    : String(format: "%.0f ms", entry.durationMs)
+                Text(verbatim: label)
                     .font(MCTypography.captionMono)
                     .foregroundStyle(.secondary)
             }
             .width(min: 50, ideal: 64, max: 80)
             TableColumn("v11.traffic.size") { entry in
-                Text(verbatim: MCTelemetryFormatter.fileBytes(UInt64(entry.responseBody?.count ?? 0)))
+                let label = (entry.isMetadataOnly && entry.responseBody == nil)
+                    ? "—"
+                    : MCTelemetryFormatter.fileBytes(UInt64(entry.responseBody?.count ?? 0))
+                Text(verbatim: label)
                     .font(MCTypography.captionMono)
                     .foregroundStyle(.secondary)
             }
@@ -261,9 +270,11 @@ struct V11TrafficBrowser: View {
         Button("v11.traffic.replay", systemImage: "arrow.clockwise") {
             quickReplay(entry)
         }
+        .disabled(entry.isMetadataOnly)
         Button("v11.traffic.editReplay", systemImage: "paperplane") {
             replayTarget = entry
         }
+        .disabled(entry.isMetadataOnly)
         Button("v11.traffic.copyCurl", systemImage: "terminal") {
             MITMCurlExporter.cURLCommand(for: entry).copyToClipBoard()
         }
@@ -274,7 +285,7 @@ struct V11TrafficBrowser: View {
                 data.networkRewriteRules.append(rule)
             }
         }
-        .disabled(app == nil)
+        .disabled(app == nil || entry.isMetadataOnly)
         Divider()
         Button("v11.traffic.mitmHost", systemImage: "lock.open") {
             guard let app else { return }
@@ -439,16 +450,19 @@ struct V11TrafficDetail: View {
                 if entry.isWebSocket {
                     MCStatusPill(verbatim: "WS", tone: .accent, compact: true)
                 }
+                if let layer = entry.transportLayer, !layer.isEmpty {
+                    MCStatusPill(verbatim: layer, tone: .neutral, compact: true)
+                }
                 if let matched = entry.matchedRule, !matched.isEmpty {
                     MCStatusPill(verbatim: matched, tone: .neutral, compact: true)
                 }
                 Spacer(minLength: 0)
-                if let onQuickReplay {
+                if !entry.isMetadataOnly, let onQuickReplay {
                     Button { onQuickReplay(entry) } label: { Image(systemName: "arrow.clockwise") }
                         .buttonStyle(.borderless)
                         .help("v11.traffic.replay")
                 }
-                if let onEditReplay {
+                if !entry.isMetadataOnly, let onEditReplay {
                     Button { onEditReplay(entry) } label: { Image(systemName: "paperplane") }
                         .buttonStyle(.borderless)
                         .help("v11.traffic.editReplay")
@@ -481,6 +495,9 @@ struct V11TrafficDetail: View {
 
     @ViewBuilder
     private func detailBody(entry: MITMCaptureEntry, queryItems: [NetworkQueryParam]) -> some View {
+        if entry.isMetadataOnly {
+            MCNoteRow("v11.traffic.metadataOnlyBanner", tone: .info)
+        }
         switch tab {
         case .request:
             headers(entry.requestHeaders)

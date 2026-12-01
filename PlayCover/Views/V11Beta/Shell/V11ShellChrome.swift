@@ -67,6 +67,7 @@ struct V11ShellChrome: ViewModifier {
     @Environment(StartupAlertCenter.self) private var startupAlerts
     @Environment(URLObservable.self) private var urlObserved
     @Environment(AppNavigationState.self) private var navState
+    @Environment(UpdaterViewModel.self) private var updaterViewModel: UpdaterViewModel?
 
     let shell: V11ShellState
     let autoFetchOnAppear: Bool
@@ -115,6 +116,16 @@ struct V11ShellChrome: ViewModifier {
                 KeyCoverUnlockingPrompt()
                     .environment(dependencies)
                     .environment(keyCoverObserved)
+            }
+            .sheet(
+                isPresented: Binding(
+                    get: { updaterViewModel?.showGitHubUpdatePrompt ?? false },
+                    set: { newValue in updaterViewModel?.showGitHubUpdatePrompt = newValue }
+                )
+            ) {
+                if let updaterViewModel {
+                    GitHubUpdateSheet(updaterViewModel: updaterViewModel)
+                }
             }
             .background(alertSheetHost)
             .alert("alert.moveAppToApplications.title", isPresented: $integrity.integrityOff) {

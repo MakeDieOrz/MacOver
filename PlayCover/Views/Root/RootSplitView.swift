@@ -18,6 +18,7 @@ struct RootSplitView: View {
     @Environment(InstallVM.self) var installVM
     @Environment(DownloadVM.self) var downloadVM
     @Environment(AppNavigationState.self) var navState
+    @Environment(UpdaterViewModel.self) var updaterViewModel: UpdaterViewModel?
 
     var autoFetchOnAppear: Bool = true
 
@@ -104,6 +105,16 @@ struct RootSplitView: View {
             KeyCoverUnlockingPrompt()
                 .environment(dependencies)
                 .environment(keyCoverObserved)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { updaterViewModel?.showGitHubUpdatePrompt ?? false },
+                set: { newValue in updaterViewModel?.showGitHubUpdatePrompt = newValue }
+            )
+        ) {
+            if let updaterViewModel {
+                GitHubUpdateSheet(updaterViewModel: updaterViewModel)
+            }
         }
         .background(alertSheetHost)
         .alert("alert.moveAppToApplications.title", isPresented: $integrity.integrityOff) {

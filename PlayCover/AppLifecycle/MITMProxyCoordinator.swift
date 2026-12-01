@@ -137,6 +137,7 @@ final class MITMProxyCoordinator {
         let currentSettings = app.settings.settings
         if currentSettings.networkProxyMode != "builtInMITM" {
             await stopServer(for: bundleID)
+            _ = ensureFlowObserver(for: bundleID)
             try? certificateStore.syncRuntimeCertificates(
                 for: bundleID,
                 enabled: currentSettings.enableCustomCertificates
@@ -263,6 +264,15 @@ final class MITMProxyCoordinator {
             await server.stop()
         }
         activePorts.removeValue(forKey: bundleID)
+    }
+
+    @discardableResult
+    func ensureFlowObserver(for bundleID: String) -> TrafficCaptureStore {
+        let store = captureStore(for: bundleID)
+        if observerTasks[bundleID] == nil {
+            attachCaptureObserver(for: bundleID, store: store)
+        }
+        return store
     }
 
     private func attachCaptureObserver(for bundleID: String, store: TrafficCaptureStore) {

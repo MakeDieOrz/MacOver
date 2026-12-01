@@ -48,6 +48,8 @@ struct PlayCoverApp: App {
                     .environment(deps.mitmCoordinator)
                     .environment(deps.mcpCoordinator)
                     .environment(deps.mcpPreferences)
+                    .environment(deps.mcpExtensionStore)
+                    .environment(updaterViewModel)
                     .environment(navState)
                     .onAppear {
                         NSWindow.allowsAutomaticWindowTabbing = false
@@ -82,6 +84,8 @@ struct PlayCoverApp: App {
                     .environment(deps.mitmCoordinator)
                     .environment(deps.mcpCoordinator)
                     .environment(deps.mcpPreferences)
+                    .environment(deps.mcpExtensionStore)
+                    .environment(updaterViewModel)
                     .environment(navState)
             }
         }

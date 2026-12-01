@@ -6,26 +6,43 @@
 //  Copied from https://sparkle-project.org/documentation/programmatic-setup/
 //
 
+import AppKit
 import Observation
+import PlayCoverCore
 import Sparkle
 import SwiftUI
 
-// This view model class manages Sparkle's updater and publishes when new updates are allowed to be checked
+// Manages Sparkle updates (when EdDSA-configured) or GitHub Releases update checks for ad-hoc builds.
 @MainActor
 @Observable
 final class UpdaterViewModel {
+    private static let autoCheckGitHubKey = "autoCheckGitHubUpdates"
+    private static let skippedGitHubTagKey = "skippedGitHubReleaseTag"
+
     @ObservationIgnored private let updaterController: SPUStandardUpdaterController
+    @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private var canCheckForUpdatesObservation: NSKeyValueObservation?
     @ObservationIgnored private var automaticallyChecksObservation: NSKeyValueObservation?
     @ObservationIgnored private var automaticallyCheckStorage = false
+    @ObservationIgnored private var currentCheckTask: Task<Void, Never>?
 
     let isUpdateVerificationConfigured: Bool
+    let currentAppVersion: String
     var canCheckForUpdates = false
+
+    // GitHub Releases fallback state for ad-hoc builds without SUPublicEDKey
+    var availableGitHubRelease: GitHubReleaseInfo?
+    var showGitHubUpdatePrompt = false
+    var isCheckingGitHubUpdates = false
+    var githubUpdateStatusMessage: String?
+    var githubUpdateStatusIsError = false
+    var githubLastCheckedAt: Date?
 
     var automaticallyCheckForUpdates: Bool {
         get {
             access(keyPath: \.automaticallyCheckForUpdates)
-            return isUpdateVerificationConfigured ? automaticallyCheckStorage : false
+            guard isUpdateVerificationConfigured else { return false }
+            return automaticallyCheckStorage
         }
         set(newValue) {
             guard isUpdateVerificationConfigured else { return }
@@ -38,6 +55,29 @@ final class UpdaterViewModel {
         }
     }
 
+    var automaticallyCheckGitHubReleases: Bool {
+        get {
+            access(keyPath: \.automaticallyCheckGitHubReleases)
+            if userDefaults.object(forKey: Self.autoCheckGitHubKey) == nil {
+                return true
+            }
+            return userDefaults.bool(forKey: Self.autoCheckGitHubKey)
+        }
+        set(newValue) {
+            withMutation(keyPath: \.automaticallyCheckGitHubReleases) {
+                userDefaults.set(newValue, forKey: Self.autoCheckGitHubKey)
+            }
+        }
+    }
+
+    var canCheckGitHubReleases: Bool {
+        !isCheckingGitHubUpdates && !ProcessInfo.isRunningUnitTests
+    }
+
+    var effectiveCanCheckForUpdates: Bool {
+        isUpdateVerificationConfigured ? canCheckForUpdates : canCheckGitHubReleases
+    }
+
     static func hasConfiguredPublicEDKey(in infoDictionary: [String: Any]?) -> Bool {
         guard let rawKey = infoDictionary?["SUPublicEDKey"] as? String else {
             return false
@@ -47,14 +87,24 @@ final class UpdaterViewModel {
 
     init(
         startUpdater: Bool = !ProcessInfo.isRunningUnitTests,
-        bundle: Bundle = .main
+        bundle: Bundle = .main,
+        userDefaults: UserDefaults = .standard
     ) {
+        self.userDefaults = userDefaults
+        let versionString = (bundle.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let versionString, !versionString.isEmpty {
+            self.currentAppVersion = versionString
+        } else {
+            self.currentAppVersion = "1.0.12"
+        }
+
         let hasPublicEDKey = Self.hasConfiguredPublicEDKey(in: bundle.infoDictionary)
         self.isUpdateVerificationConfigured = hasPublicEDKey
         let effectiveStartUpdater = startUpdater && hasPublicEDKey && !ProcessInfo.isRunningUnitTests
 
         // Keep Sparkle inactive on ad-hoc builds without SUPublicEDKey so remote feeds
-        // cannot be checked or applied without EdDSA signature verification.
+        // cannot be applied silently without EdDSA verification.
         updaterController = SPUStandardUpdaterController(
             startingUpdater: effectiveStartUpdater,
             updaterDelegate: nil,
@@ -94,17 +144,142 @@ final class UpdaterViewModel {
                 }
             }
         } else {
-            canCheckForUpdates = false
-            automaticallyCheckStorage = false
             if !ProcessInfo.isRunningUnitTests && updaterController.updater.automaticallyChecksForUpdates {
                 updaterController.updater.automaticallyChecksForUpdates = false
+            }
+            canCheckForUpdates = false
+            let shouldAutoCheck = userDefaults.object(forKey: Self.autoCheckGitHubKey) == nil
+                ? true
+                : userDefaults.bool(forKey: Self.autoCheckGitHubKey)
+            if startUpdater && !ProcessInfo.isRunningUnitTests && shouldAutoCheck {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(2.5))
+                    guard let self else { return }
+                    self.checkForGitHubUpdates(userInitiated: false)
+                }
             }
         }
     }
 
     func checkForUpdates() {
-        guard !ProcessInfo.isRunningUnitTests, isUpdateVerificationConfigured, canCheckForUpdates else { return }
-        updaterController.checkForUpdates(nil)
+        guard !ProcessInfo.isRunningUnitTests else { return }
+        if isUpdateVerificationConfigured {
+            guard canCheckForUpdates else { return }
+            updaterController.checkForUpdates(nil)
+        } else {
+            checkForGitHubUpdates(userInitiated: true)
+        }
+    }
+
+    func checkForGitHubUpdates(userInitiated: Bool) {
+        guard !ProcessInfo.isRunningUnitTests else { return }
+        guard currentCheckTask == nil else {
+            if userInitiated, availableGitHubRelease != nil {
+                showGitHubUpdatePrompt = true
+            }
+            return
+        }
+
+        isCheckingGitHubUpdates = true
+        if userInitiated {
+            githubUpdateStatusMessage = nil
+            githubUpdateStatusIsError = false
+        }
+
+        currentCheckTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isCheckingGitHubUpdates = false
+                self.currentCheckTask = nil
+            }
+
+            guard let releaseURL = GitHubReleaseUpdateParser.latestReleaseAPIURL else { return }
+            var request = URLRequest(
+                url: releaseURL,
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                timeoutInterval: 10
+            )
+            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+            request.setValue("MacOver/\(self.currentAppVersion)", forHTTPHeaderField: "User-Agent")
+
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let http = response as? HTTPURLResponse else {
+                    throw URLError(.badServerResponse)
+                }
+                guard (200..<300).contains(http.statusCode) else {
+                    throw NSError(
+                        domain: "GitHubReleaseUpdate",
+                        code: http.statusCode,
+                        userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
+                    )
+                }
+                self.githubLastCheckedAt = Date()
+
+                if let release = try GitHubReleaseUpdateParser.parseLatestRelease(from: data),
+                   MacOverVersionComparator.isNewer(release.version, than: self.currentAppVersion) {
+                    self.availableGitHubRelease = release
+                    self.githubUpdateStatusIsError = false
+                    self.githubUpdateStatusMessage = String(
+                        format: NSLocalizedString("updates.github.statusAvailable", comment: ""),
+                        release.tagName
+                    )
+                    let skippedTag = self.userDefaults.string(forKey: Self.skippedGitHubTagKey)
+                    if userInitiated || skippedTag != release.tagName {
+                        self.showGitHubUpdatePrompt = true
+                    }
+                } else {
+                    self.availableGitHubRelease = nil
+                    self.githubUpdateStatusIsError = false
+                    let upToDateText = String(
+                        format: NSLocalizedString("updates.github.statusUpToDate", comment: ""),
+                        self.currentAppVersion
+                    )
+                    self.githubUpdateStatusMessage = upToDateText
+                    if userInitiated {
+                        PlayCoverDiagnostics.showToast(toastType: .notice, toastDetails: upToDateText)
+                    }
+                }
+            } catch {
+                guard userInitiated else { return }
+                let failText = String(
+                    format: NSLocalizedString("updates.github.statusFailed", comment: ""),
+                    error.localizedDescription
+                )
+                self.githubUpdateStatusIsError = true
+                self.githubUpdateStatusMessage = failText
+                PlayCoverDiagnostics.showToast(toastType: .error, toastDetails: failText)
+            }
+        }
+    }
+
+    func presentGitHubUpdatePrompt() {
+        guard availableGitHubRelease != nil else { return }
+        showGitHubUpdatePrompt = true
+    }
+
+    func dismissGitHubUpdatePrompt() {
+        showGitHubUpdatePrompt = false
+    }
+
+    func skipCurrentGitHubRelease() {
+        if let tag = availableGitHubRelease?.tagName {
+            userDefaults.set(tag, forKey: Self.skippedGitHubTagKey)
+        }
+        showGitHubUpdatePrompt = false
+    }
+
+    func openGitHubDMGDownload() {
+        guard let release = availableGitHubRelease else { return }
+        NSWorkspace.shared.open(release.dmgDownloadURL ?? release.htmlURL)
+        showGitHubUpdatePrompt = false
+    }
+
+    func openGitHubReleasePage() {
+        guard let release = availableGitHubRelease else { return }
+        NSWorkspace.shared.open(release.htmlURL)
+        showGitHubUpdatePrompt = false
     }
 }
 
@@ -117,6 +292,6 @@ struct CheckForUpdatesView: View {
         Button(NSLocalizedString("menubar.checkForUpdates", comment: ""),
                systemImage: "arrow.trianglehead.2.clockwise.rotate.90",
                action: updaterViewModel.checkForUpdates)
-            .disabled(!updaterViewModel.canCheckForUpdates)
+            .disabled(!updaterViewModel.effectiveCanCheckForUpdates)
     }
 }

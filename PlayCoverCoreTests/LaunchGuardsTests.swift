@@ -503,7 +503,7 @@ struct LaunchGuardsTests {
             ]
         )
         #expect(result.isError != true)
-        #expect(MCPToolRegistry.tools.count == 10)
+        #expect(MCPToolRegistry.tools.count == 11)
         guard case .text(let jsonString) = result.content.first else {
             Issue.record("Expected JSON text block from macover_diagnostics")
             return
@@ -513,5 +513,88 @@ struct LaunchGuardsTests {
         #expect(parsed?["shield"] != nil)
         #expect(parsed?["storage"] != nil)
         #expect(parsed?["crash"] != nil)
+    }
+
+    @MainActor
+    @Test func mcpExtensionStoreRoundTripAndToggles() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacOverExtStore-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let store = MCPExtensionStore(rootURL: tmpRoot)
+        let manifest = MCPAppExtensionManifest(
+            bundleID: "com.example.storeapp",
+            displayName: "Store App",
+            commands: [
+                MCPAppExtensionCommand(
+                    name: "check_status",
+                    title: "Check Status",
+                    description: "Reads visible status.",
+                    steps: [
+                        MCPExtensionStep(
+                            action: .read,
+                            target: MCPExtensionTarget(text: "Balance", side: .right),
+                            saveAs: "balance"
+                        )
+                    ]
+                )
+            ]
+        )
+        try store.saveManifest(manifest)
+        #expect(store.totalCommandCount == 1)
+        #expect(store.manifest(for: "com.example.storeapp")?.commands.first?.enabled == true)
+
+        try store.setCommandEnabled(false, name: "check_status", bundleID: "com.example.storeapp")
+        try store.setCommandRequiresConfirmation(true, name: "check_status", bundleID: "com.example.storeapp")
+        let updated = try #require(store.manifest(for: "com.example.storeapp")?.commands.first)
+        #expect(updated.enabled == false)
+        #expect(updated.requiresConfirmation == true)
+
+        let exportedURL = tmpRoot.appendingPathComponent("exported.json")
+        try store.exportPackage(for: "com.example.storeapp", to: exportedURL)
+        try store.deleteCommand(name: "check_status", bundleID: "com.example.storeapp")
+        #expect(store.totalCommandCount == 0)
+
+        _ = try store.importPackage(from: exportedURL, targetBundleID: "com.example.rebound")
+        #expect(store.manifest(for: "com.example.rebound")?.commands.count == 1)
+    }
+
+    @Test func mcpVisualPerceptionTemplateMatchLocatesDistinctFeature() throws {
+        let width = 160
+        let height = 120
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            Issue.record("Failed to create CGContext")
+            return
+        }
+        ctx.setFillColor(red: 0.12, green: 0.12, blue: 0.14, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        // Draw a distinct bright L-shaped badge around CGContext bottom-left y=20..44 -> top-left y=76..100, x=96..120
+        ctx.setFillColor(red: 0.95, green: 0.85, blue: 0.2, alpha: 1.0)
+        ctx.fill(CGRect(x: 96, y: 20, width: 24, height: 24))
+        ctx.setFillColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1.0)
+        ctx.fill(CGRect(x: 102, y: 26, width: 12, height: 12))
+
+        let windowImage = try #require(ctx.makeImage())
+        let templateImage = try #require(windowImage.cropping(to: CGRect(x: 96, y: 76, width: 24, height: 24)))
+
+        let hit = MCPVisualPerceptionEngine.matchTemplateAsset(
+            assetImage: templateImage,
+            in: windowImage,
+            logicalSize: CGSize(width: 160, height: 120),
+            minScore: 0.75
+        )
+        let match = try #require(hit)
+        #expect(abs(match.rect.centerX - 108.0) <= 6.0)
+        #expect(abs(match.rect.centerY - 88.0) <= 6.0)
     }
 }

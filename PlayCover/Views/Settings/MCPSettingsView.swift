@@ -5,9 +5,12 @@ import SwiftUI
 struct MCPSettingsView: View {
     @Environment(MCPHostCoordinator.self) private var mcpCoordinator
     @Environment(MCPPreferences.self) private var mcpPreferences
+    @Environment(MCPExtensionStore.self) private var extensionStore
+    @Environment(\.locale) private var locale
 
     @State private var copiedConfig = false
     @State private var exportMessage: String?
+    @State private var extImportMessage: String?
     @State private var copyFeedbackResetTask: Task<Void, Never>?
 
     var body: some View {
@@ -119,6 +122,49 @@ struct MCPSettingsView: View {
 
                 if let exportMessage {
                     Text(exportMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Text("mcp.ext.console.quickStepsBody")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("mcp.ext.console.title") {
+                LabeledContent("mcp.ext.settings.installedCount") {
+                    Text(verbatim: "\(extensionStore.sortedManifests.count) / \(extensionStore.totalCommandCount)")
+                        .font(.callout.monospacedDigit())
+                }
+                HStack(spacing: 12) {
+                    Button {
+                        MCPExtensionUIHelper.importExtension(for: nil, store: extensionStore) { result in
+                            switch result {
+                            case .success(let imported):
+                                extImportMessage = String(
+                                    format: MCLocalizer.localized("mcp.ext.importedFormat", locale: locale),
+                                    imported.commands.count
+                                )
+                            case .failure(let error):
+                                extImportMessage = error.localizedDescription
+                            }
+                        }
+                    } label: {
+                        Label("mcp.ext.import", systemImage: "square.and.arrow.down")
+                    }
+
+                    Button {
+                        try? FileManager.default.createDirectory(
+                            at: extensionStore.rootURL,
+                            withIntermediateDirectories: true
+                        )
+                        NSWorkspace.shared.open(extensionStore.rootURL)
+                    } label: {
+                        Label("mcp.ext.settings.openFolder", systemImage: "folder")
+                    }
+                }
+                if let extImportMessage {
+                    Text(verbatim: extImportMessage)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

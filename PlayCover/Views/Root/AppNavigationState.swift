@@ -17,9 +17,12 @@ enum ConfigPane: String, CaseIterable, Identifiable, Hashable {
     case overview
     case display
     case device
+    case location
+    case camera
     case input
     case network
     case plugins
+    case mcpExtensions
     case advanced
     case info
 
@@ -32,9 +35,12 @@ enum ConfigPane: String, CaseIterable, Identifiable, Hashable {
         case .overview: return "slider.horizontal.3"
         case .display: return "display"
         case .device: return "ipad.landscape"
+        case .location: return "location.fill.viewfinder"
+        case .camera: return "camera.viewfinder"
         case .input: return "keyboard"
         case .network: return "network.badge.shield.half.filled"
         case .plugins: return "puzzlepiece.extension"
+        case .mcpExtensions: return "sparkles.rectangle.stack"
         case .advanced: return "wrench.and.screwdriver"
         case .info: return "info.circle"
         }

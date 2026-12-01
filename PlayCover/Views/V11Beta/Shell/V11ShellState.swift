@@ -22,12 +22,15 @@ enum V11StageTabID {
     static let info = "info"
 }
 
-/// The six Configure sections of the App Stage.
+/// The Configure sections of the App Stage.
 enum V11ConfigureSection: String, CaseIterable, Hashable {
     case display
     case device
+    case location
+    case camera
     case input
     case plugins
+    case mcpExtensions
     case advanced
     case telemetry
 
@@ -37,8 +40,11 @@ enum V11ConfigureSection: String, CaseIterable, Hashable {
         switch self {
         case .display: return "display"
         case .device: return "ipad.landscape"
+        case .location: return "location.fill.viewfinder"
+        case .camera: return "camera.viewfinder"
         case .input: return "keyboard"
         case .plugins: return "puzzlepiece.extension"
+        case .mcpExtensions: return "sparkles.rectangle.stack"
         case .advanced: return "wrench.and.screwdriver"
         case .telemetry: return "waveform.path.ecg"
         }
@@ -48,8 +54,11 @@ enum V11ConfigureSection: String, CaseIterable, Hashable {
         switch self {
         case .display: return .display
         case .device: return .device
+        case .location: return .location
+        case .camera: return .camera
         case .input: return .input
         case .plugins: return .plugins
+        case .mcpExtensions: return .mcpExtensions
         case .advanced, .telemetry: return .advanced
         }
     }

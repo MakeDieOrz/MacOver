@@ -107,7 +107,9 @@ private final class V11StudioFixture {
             .environment(deps.keyCoverPreferences).environment(deps.installPreferences)
             .environment(deps.uninstallPreferences).environment(deps.urlObservable)
             .environment(deps.modifierKeyObserver).environment(deps.mitmCoordinator)
-            .environment(deps.mcpCoordinator).environment(deps.mcpPreferences)
+            .environment(deps.mcpCoordinator)
+            .environment(deps.mcpPreferences)
+            .environment(deps.mcpExtensionStore)
             .environment(navState)
             .environment(\.locale, Locale(identifier: "en"))
             .environment(\.mcForceHighContrast, highContrast)
@@ -344,6 +346,8 @@ struct V11StudioLayoutTests {
             "ConfigOverviewPane",
             "ConfigDisplayPane",
             "ConfigDevicePane",
+            "ConfigLocationPane",
+            "ConfigCameraPane",
             "ConfigInputPane",
             "ConfigNetworkPane",
             "ConfigPluginsPane",

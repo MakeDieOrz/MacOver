@@ -26,8 +26,22 @@ struct V11CommandBar: ToolbarContent {
 
 private struct V11ToolbarActions: View {
     @Environment(AppNavigationState.self) private var navState
+    @Environment(UpdaterViewModel.self) private var updaterViewModel: UpdaterViewModel?
 
     var body: some View {
+        if let updaterViewModel,
+           let release = updaterViewModel.availableGitHubRelease {
+            Button {
+                updaterViewModel.presentGitHubUpdatePrompt()
+            } label: {
+                Label(release.tagName, systemImage: "arrow.down.circle.fill")
+                    .foregroundStyle(Color.accentColor)
+            }
+            .help(String(
+                format: NSLocalizedString("updates.github.statusAvailable", comment: ""),
+                release.tagName
+            ))
+        }
         Button {
             navState.pendingImportIPATrigger = UUID()
         } label: {

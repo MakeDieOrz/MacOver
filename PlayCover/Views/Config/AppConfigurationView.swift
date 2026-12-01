@@ -116,6 +116,12 @@ struct AppConfigurationView: View {
                         onOpenStrictMode: { navState.activeConfigPane = .advanced }
                     )
                         .disabled(!hasPlayTools)
+                case .location:
+                    ConfigLocationPane(settings: settings)
+                        .disabled(!hasPlayTools)
+                case .camera:
+                    ConfigCameraPane(app: app, settings: settings)
+                        .disabled(!hasPlayTools)
                 case .input:
                     ConfigInputPane(app: app, settings: settings)
                         .disabled(!hasPlayTools)
@@ -128,6 +134,8 @@ struct AppConfigurationView: View {
                         hasPlayTools: $hasPlayTools,
                         blockingTask: $blockingTask
                     )
+                case .mcpExtensions:
+                    ConfigMCPExtensionsPane(app: app)
                 case .advanced:
                     ConfigAdvancedPane(
                         app: app,
