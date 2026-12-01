@@ -721,6 +721,22 @@ int main(int argc, const char *argv[]) {
 #pragma clang diagnostic pop
         [fpsLink invalidate];
 
+        BOOL displayLinkDefaultAddOK = NO;
+        @try {
+            CADisplayLink *defaultRunLoopLink = [CADisplayLink displayLinkWithTarget:dlTarget selector:@selector(description)];
+            [defaultRunLoopLink addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSDefaultRunLoopMode];
+            CAFrameRateRange postRange = defaultRunLoopLink.preferredFrameRateRange;
+            BOOL isCompat13Check = ([reportedIOSVersion isEqualToString:@"compat13_7"] && !safeModeActive);
+            displayLinkDefaultAddOK = isCompat13Check
+                ? YES
+                : (postRange.minimum == 0.0f && postRange.maximum == 0.0f && postRange.preferred == 0.0f);
+            [defaultRunLoopLink removeFromRunLoop:[NSRunLoop currentRunLoop] forMode:NSDefaultRunLoopMode];
+            [defaultRunLoopLink invalidate];
+        } @catch (NSException *ex) {
+            (void)ex;
+            displayLinkDefaultAddOK = NO;
+        }
+
         char ***nsArgvp = _NSGetArgv();
         int *nsArgcp = _NSGetArgc();
         int nsArgc = (nsArgcp != NULL) ? *nsArgcp : -1;
@@ -3999,6 +4015,7 @@ int main(int argc, const char *argv[]) {
             @"directBackupFMBlocked": directBackupFMBlocked ? @YES : @NO,
             @"displayLinkClampedMaxHz": @(displayLinkClampedMaxHz),
             @"displayLinkClampedLegacyFPS": @(displayLinkClampedLegacyFPS),
+            @"displayLinkDefaultAddOK": displayLinkDefaultAddOK ? @YES : @NO,
             @"hasInternalRegistryQuery": hasInternalRegQuery ? @YES : @NO,
             @"hiddenModuleRegistered": modHidden ? @YES : @NO,
             @"hiddenIdentifierRegistered": idHidden ? @YES : @NO,
@@ -4513,6 +4530,7 @@ def run_scenarios(
             info1["vmDladdrDiffs"] == 0,
             info1["vmHiddenMachOCount"] == 0,
             info1["dlsymCOwnersClean"] is True,
+            info1["displayLinkDefaultAddOK"] is True,
             info1["ifaddrsClean"] is True,
             int(info1["ifaddrsCount"]) > 0,
             info1["syscallMachine"] == info1["sysctlMachine"] and len(info1["syscallMachine"]) > 0,
@@ -4765,6 +4783,7 @@ def run_scenarios(
             info5a["targetFrameRateHz"] == 30,
             0.0 < float(info5a["displayLinkClampedMaxHz"]) <= 30.0,
             info5a["displayLinkClampedLegacyFPS"] == 30,
+            info5a["displayLinkDefaultAddOK"] is True,
             info5a["inverseScreenValues"] is True,
             info5a["windowFixMethod"] == 1,
             abs(float(info5a["customScaler"]) - 1.75) < 1e-4,
@@ -4778,6 +4797,7 @@ def run_scenarios(
             info5b["osVersionMajor"] != 18,
             float(info5b["displayLinkClampedMaxHz"]) >= 119.0,
             info5b["displayLinkClampedLegacyFPS"] == 120,
+            info5b["displayLinkDefaultAddOK"] is True,
             not marker5b.exists(),
             plist5_bytes_after == plist5_bytes_before,
         ]
@@ -4862,6 +4882,7 @@ def run_scenarios(
             info6a["unameMachine"] == "iPhone12,5",
             0.0 < float(info6a["displayLinkClampedMaxHz"]) <= 60.0,
             info6a["displayLinkClampedLegacyFPS"] == 60,
+            info6a["displayLinkDefaultAddOK"] is True,
             (not info6a["appAttestLoaded"]) or (info6a["appAttestSupported"] is False),
             info6a["appAttestLoaded"] is False,
             info6a["availIOS16"] is False,

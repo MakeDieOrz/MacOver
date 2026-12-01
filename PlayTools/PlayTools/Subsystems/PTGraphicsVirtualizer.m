@@ -5520,7 +5520,7 @@ static CAFrameRateRange ps_clamped_frame_rate_range(CAFrameRateRange range, NSIn
     float cap = (float)capHz;
     float clippedMax = (!isfinite(range.maximum) || range.maximum <= 0.0f) ? cap : fminf(range.maximum, cap);
     float clippedMin = (!isfinite(range.minimum) || range.minimum <= 0.0f)
-        ? 0.0f
+        ? fminf(1.0f, clippedMax)
         : fminf(range.minimum, clippedMax);
     float clippedPref = (!isfinite(range.preferred) || range.preferred <= 0.0f)
         ? clippedMax
