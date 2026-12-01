@@ -41,6 +41,8 @@ typedef struct {
     size_t duplicate_count;
     uint16_t *slots;
     size_t slot_capacity;
+    uint16_t *target_slots;
+    size_t target_slot_capacity;
 } pt_dlsym_index_t;
 
 #define PT_DLSYM_HIDDEN_SENTINEL ((void *)(uintptr_t)-1)
@@ -100,8 +102,12 @@ __attribute__((visibility("hidden"))) size_t pt_interpose_registry_duplicate_cou
 __attribute__((visibility("hidden"))) size_t pt_dlsym_index_build(pt_dlsym_index_t *index,
                                                                   const pt_dlsym_entry_t *entries, size_t count,
                                                                   uint16_t *slot_storage, size_t slot_capacity);
+__attribute__((visibility("hidden"))) void
+pt_dlsym_index_build_target_slots(pt_dlsym_index_t *index, uint16_t *target_slot_storage, size_t target_slot_capacity);
 __attribute__((visibility("hidden"))) void *pt_dlsym_index_lookup(const pt_dlsym_index_t *index, const char *symbol,
                                                                   bool compat13_7_active);
+__attribute__((visibility("hidden"))) const char *pt_dlsym_index_symbol_for_target(const pt_dlsym_index_t *index,
+                                                                                   const void *stripped_target);
 
 #ifdef __cplusplus
 }

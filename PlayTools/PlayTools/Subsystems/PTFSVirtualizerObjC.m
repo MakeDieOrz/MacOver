@@ -3419,37 +3419,49 @@ static BOOL ps_is_unallowed_other_user_tilde(NSString *path, const void *caller)
 
 
 __attribute__((visibility("hidden"))) void ps_install_quicklook_hooks_if_loaded(void) {
-    Class qlCls = objc_getClass("QLPreviewController");
-    if (qlCls != nil) {
-        static dispatch_once_t qlOnce;
-        dispatch_once(&qlOnce, ^{
-            ps_swizzle_instance_method(qlCls, @selector(setDataSource:),
-                                       @selector(pm_ql_setDataSource:));
-            ps_swizzle_instance_method(qlCls, @selector(dataSource),
-                                       @selector(pm_ql_dataSource));
-        });
+    static _Atomic bool s_ql_done = false;
+    static _Atomic bool s_dic_done = false;
+    static _Atomic bool s_act_done = false;
+    if (!atomic_load_explicit(&s_ql_done, memory_order_acquire)) {
+        Class qlCls = objc_getClass("QLPreviewController");
+        if (qlCls != nil) {
+            static dispatch_once_t qlOnce;
+            dispatch_once(&qlOnce, ^{
+                ps_swizzle_instance_method(qlCls, @selector(setDataSource:),
+                                           @selector(pm_ql_setDataSource:));
+                ps_swizzle_instance_method(qlCls, @selector(dataSource),
+                                           @selector(pm_ql_dataSource));
+                atomic_store_explicit(&s_ql_done, true, memory_order_release);
+            });
+        }
     }
-    Class dicCls = objc_getClass("UIDocumentInteractionController");
-    if (dicCls != nil) {
-        static dispatch_once_t dicOnce;
-        dispatch_once(&dicOnce, ^{
-            ps_swizzle_instance_method(dicCls, @selector(initWithURL:),
-                                       @selector(pm_dic_initWithURL:));
-            ps_swizzle_instance_method(dicCls, @selector(setURL:),
-                                       @selector(pm_dic_setURL:));
-            if (class_getInstanceMethod(dicCls, @selector(URL)) != NULL) {
-                ps_swizzle_instance_method(dicCls, @selector(URL),
-                                           @selector(pm_dic_URL));
-            }
-        });
+    if (!atomic_load_explicit(&s_dic_done, memory_order_acquire)) {
+        Class dicCls = objc_getClass("UIDocumentInteractionController");
+        if (dicCls != nil) {
+            static dispatch_once_t dicOnce;
+            dispatch_once(&dicOnce, ^{
+                ps_swizzle_instance_method(dicCls, @selector(initWithURL:),
+                                           @selector(pm_dic_initWithURL:));
+                ps_swizzle_instance_method(dicCls, @selector(setURL:),
+                                           @selector(pm_dic_setURL:));
+                if (class_getInstanceMethod(dicCls, @selector(URL)) != NULL) {
+                    ps_swizzle_instance_method(dicCls, @selector(URL),
+                                               @selector(pm_dic_URL));
+                }
+                atomic_store_explicit(&s_dic_done, true, memory_order_release);
+            });
+        }
     }
-    Class actCls = objc_getClass("UIActivityViewController");
-    if (actCls != nil) {
-        static dispatch_once_t actOnce;
-        dispatch_once(&actOnce, ^{
-            ps_swizzle_instance_method(actCls, @selector(initWithActivityItems:applicationActivities:),
-                                       @selector(pm_initWithActivityItems:applicationActivities:));
-        });
+    if (!atomic_load_explicit(&s_act_done, memory_order_acquire)) {
+        Class actCls = objc_getClass("UIActivityViewController");
+        if (actCls != nil) {
+            static dispatch_once_t actOnce;
+            dispatch_once(&actOnce, ^{
+                ps_swizzle_instance_method(actCls, @selector(initWithActivityItems:applicationActivities:),
+                                           @selector(pm_initWithActivityItems:applicationActivities:));
+                atomic_store_explicit(&s_act_done, true, memory_order_release);
+            });
+        }
     }
 }
 

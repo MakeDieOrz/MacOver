@@ -8,6 +8,22 @@
 import Darwin
 import Foundation
 
+#if targetEnvironment(macCatalyst)
+@_silgen_name("pt_enter_internal_scope")
+private func pt_safemode_enter_internal_scope()
+
+@_silgen_name("pt_leave_internal_scope")
+private func pt_safemode_leave_internal_scope()
+#endif
+
+private func ptSafeModeWithInternalScope<T>(_ body: () -> T) -> T {
+    #if targetEnvironment(macCatalyst)
+    pt_safemode_enter_internal_scope()
+    defer { pt_safemode_leave_internal_scope() }
+    #endif
+    return body()
+}
+
 public enum PTDiagnosticLogger {
     private static let lock = PTUnfairLock()
     nonisolated(unsafe) private static let formatter: ISO8601DateFormatter = {
@@ -33,8 +49,10 @@ public enum PTDiagnosticLogger {
     }
 
     public static func defaultLogURL(bundleIdentifier: String? = nil) -> URL {
-        FileManager.default.temporaryDirectory
-            .appendingPathComponent("PlayTools-\(sanitizedBundleID(bundleIdentifier)).log")
+        ptSafeModeWithInternalScope {
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("PlayTools-\(sanitizedBundleID(bundleIdentifier)).log")
+        }
     }
 
     public static func log(
@@ -49,19 +67,21 @@ public enum PTDiagnosticLogger {
         guard force || debugEnabled else { return }
 
         lock.withLock {
-            let timestamp = formatter.string(from: Date())
-            let line = "[\(timestamp)] [PlayTools] \(message)\n"
-            guard let data = line.data(using: .utf8) else { return }
+            ptSafeModeWithInternalScope {
+                let timestamp = formatter.string(from: Date())
+                let line = "[\(timestamp)] [PlayTools] \(message)\n"
+                guard let data = line.data(using: .utf8) else { return }
 
-            let primary = explicitLogURL ?? defaultLogURL(bundleIdentifier: bundleIdentifier)
-            if append(data, to: primary) {
-                return
-            }
-            let effectiveFallbackDir = fallbackDirectory
-                ?? (explicitLogURL == nil ? PTSafeMode.defaultStateDirectory() : nil)
-            if let fallbackDir = effectiveFallbackDir {
-                let fallbackURL = fallbackDir.appendingPathComponent("PlayTools.log")
-                _ = append(data, to: fallbackURL)
+                let primary = explicitLogURL ?? defaultLogURL(bundleIdentifier: bundleIdentifier)
+                if append(data, to: primary) {
+                    return
+                }
+                let effectiveFallbackDir = fallbackDirectory
+                    ?? (explicitLogURL == nil ? PTSafeMode.defaultStateDirectory() : nil)
+                if let fallbackDir = effectiveFallbackDir {
+                    let fallbackURL = fallbackDir.appendingPathComponent("PlayTools.log")
+                    _ = append(data, to: fallbackURL)
+                }
             }
         }
     }
@@ -121,9 +141,11 @@ public enum PTDiagnosticLogger {
     }
 
     public static func defaultStateDirectory() -> URL {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        return base.appendingPathComponent("app.makedie.PlayTools", isDirectory: true)
+        ptSafeModeWithInternalScope {
+            let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            return base.appendingPathComponent("app.makedie.PlayTools", isDirectory: true)
+        }
     }
 
     public var stateDirectoryURL: URL {
@@ -165,112 +187,115 @@ public enum PTDiagnosticLogger {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         stabilityWindow: TimeInterval = PTSafeMode.defaultStabilityWindow
     ) -> Bool {
-        let resolvedBundleID = bundleIdentifier
-            ?? bundleIdentifierOverride
-            ?? (Bundle.main.bundleIdentifier ?? "")
-        let fm = FileManager.default
-        let stateDir = stateDirectoryURL
-        let crumbURL = breadcrumbURL
-        let triggeredURL = lastTriggeredURL
+        ptSafeModeWithInternalScope {
+            let resolvedBundleID = bundleIdentifier
+                ?? bundleIdentifierOverride
+                ?? (Bundle.main.bundleIdentifier ?? "")
+            let fm = FileManager.default
+            let stateDir = stateDirectoryURL
+            let crumbURL = breadcrumbURL
+            let triggeredURL = lastTriggeredURL
 
-        if let rawOverride = environment["PLAYTOOLS_SAFE_MODE"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-           !rawOverride.isEmpty {
-            if rawOverride == "1" || rawOverride == "true" || rawOverride == "yes" {
-                lock.withLock {
-                    launchGeneration &+= 1
-                    stabilityWorkItem?.cancel()
-                    stabilityWorkItem = nil
-                    _isSafeModeActive = true
+            if let rawOverride = environment["PLAYTOOLS_SAFE_MODE"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(),
+               !rawOverride.isEmpty {
+                if rawOverride == "1" || rawOverride == "true" || rawOverride == "yes" {
+                    lock.withLock {
+                        launchGeneration &+= 1
+                        stabilityWorkItem?.cancel()
+                        stabilityWorkItem = nil
+                        _isSafeModeActive = true
+                    }
+                    ensureDirectory(stateDir)
+                    try? fm.removeItem(at: crumbURL)
+                    let marker = "reason=env\nbundleIdentifier=\(resolvedBundleID)\npid=\(getpid())\n"
+                    try? marker.data(using: .utf8)?.write(to: triggeredURL, options: .atomic)
+                    PTDiagnosticLogger.log(
+                        "Safe Mode activated via PLAYTOOLS_SAFE_MODE override for \(resolvedBundleID)",
+                        bundleIdentifier: resolvedBundleID,
+                        fallbackDirectory: stateDir,
+                        force: true,
+                        environment: environment
+                    )
+                    return true
+                } else if rawOverride == "0" || rawOverride == "false" || rawOverride == "no" {
+                    ensureDirectory(stateDir)
+                    try? fm.removeItem(at: crumbURL)
+                    let generation: UInt64 = lock.withLock {
+                        launchGeneration &+= 1
+                        stabilityWorkItem?.cancel()
+                        stabilityWorkItem = nil
+                        _isSafeModeActive = false
+                        return launchGeneration
+                    }
+                    writeBreadcrumb(to: crumbURL, bundleIdentifier: resolvedBundleID)
+                    scheduleStabilityTimer(generation: generation, window: stabilityWindow)
+                    return false
                 }
-                ensureDirectory(stateDir)
-                try? fm.removeItem(at: crumbURL)
-                let marker = "reason=env\nbundleIdentifier=\(resolvedBundleID)\npid=\(getpid())\n"
-                try? marker.data(using: .utf8)?.write(to: triggeredURL, options: .atomic)
-                PTDiagnosticLogger.log(
-                    "Safe Mode activated via PLAYTOOLS_SAFE_MODE override for \(resolvedBundleID)",
-                    bundleIdentifier: resolvedBundleID,
-                    fallbackDirectory: stateDir,
-                    force: true,
-                    environment: environment
-                )
-                return true
-            } else if rawOverride == "0" || rawOverride == "false" || rawOverride == "no" {
-                ensureDirectory(stateDir)
-                try? fm.removeItem(at: crumbURL)
-                let generation: UInt64 = lock.withLock {
-                    launchGeneration &+= 1
-                    stabilityWorkItem?.cancel()
-                    stabilityWorkItem = nil
-                    _isSafeModeActive = false
-                    return launchGeneration
-                }
-                writeBreadcrumb(to: crumbURL, bundleIdentifier: resolvedBundleID)
-                scheduleStabilityTimer(generation: generation, window: stabilityWindow)
-                return false
             }
-        }
 
-        ensureDirectory(stateDir)
+            ensureDirectory(stateDir)
 
-        if fm.fileExists(atPath: crumbURL.path) {
-            let assessment = assessExistingBreadcrumb(
-                at: crumbURL,
-                currentBundleIdentifier: resolvedBundleID
-            )
-            switch assessment {
-            case .liveOtherProcess:
-                // Another process is actively launching; do not trigger Safe Mode or remove its breadcrumb.
-                lock.withLock {
-                    launchGeneration &+= 1
-                    stabilityWorkItem?.cancel()
-                    stabilityWorkItem = nil
-                    _isSafeModeActive = false
-                }
-                return false
-            case .differentBundle:
-                // Shared state dir breadcrumb belongs to a different bundle; do not falsely trip Safe Mode.
-                lock.withLock {
-                    launchGeneration &+= 1
-                    stabilityWorkItem?.cancel()
-                    stabilityWorkItem = nil
-                    _isSafeModeActive = false
-                }
-                return false
-            case .stale:
-                // Breadcrumb is older than the crash-loop window; discard cleanly and proceed normally.
-                try? fm.removeItem(at: crumbURL)
-            case .crashedLaunch:
-                try? fm.removeItem(at: crumbURL)
-                lock.withLock {
-                    launchGeneration &+= 1
-                    stabilityWorkItem?.cancel()
-                    stabilityWorkItem = nil
-                    _isSafeModeActive = true
-                }
-                let marker = "reason=post_mortem_breadcrumb\nbundleIdentifier=\(resolvedBundleID)\npid=\(getpid())\n"
-                try? marker.data(using: .utf8)?.write(to: triggeredURL, options: .atomic)
-                PTDiagnosticLogger.log(
-                    "Safe Mode triggered post-mortem due to stale launch breadcrumb at \(crumbURL.path)",
-                    bundleIdentifier: resolvedBundleID,
-                    fallbackDirectory: stateDir,
-                    force: true,
-                    environment: environment
+            if fm.fileExists(atPath: crumbURL.path) {
+                let assessment = assessExistingBreadcrumb(
+                    at: crumbURL,
+                    currentBundleIdentifier: resolvedBundleID
                 )
-                return true
+                switch assessment {
+                case .liveOtherProcess:
+                    // Another process is actively launching; do not trigger Safe Mode or remove its breadcrumb.
+                    lock.withLock {
+                        launchGeneration &+= 1
+                        stabilityWorkItem?.cancel()
+                        stabilityWorkItem = nil
+                        _isSafeModeActive = false
+                    }
+                    return false
+                case .differentBundle:
+                    // Shared state dir breadcrumb belongs to a different bundle; do not falsely trip Safe Mode.
+                    lock.withLock {
+                        launchGeneration &+= 1
+                        stabilityWorkItem?.cancel()
+                        stabilityWorkItem = nil
+                        _isSafeModeActive = false
+                    }
+                    return false
+                case .stale:
+                    // Breadcrumb is older than the crash-loop window; discard cleanly and proceed normally.
+                    try? fm.removeItem(at: crumbURL)
+                case .crashedLaunch:
+                    try? fm.removeItem(at: crumbURL)
+                    lock.withLock {
+                        launchGeneration &+= 1
+                        stabilityWorkItem?.cancel()
+                        stabilityWorkItem = nil
+                        _isSafeModeActive = true
+                    }
+                    let marker = "reason=post_mortem_breadcrumb\n"
+                        + "bundleIdentifier=\(resolvedBundleID)\npid=\(getpid())\n"
+                    try? marker.data(using: .utf8)?.write(to: triggeredURL, options: .atomic)
+                    PTDiagnosticLogger.log(
+                        "Safe Mode triggered post-mortem due to stale launch breadcrumb at \(crumbURL.path)",
+                        bundleIdentifier: resolvedBundleID,
+                        fallbackDirectory: stateDir,
+                        force: true,
+                        environment: environment
+                    )
+                    return true
+                }
             }
-        }
 
-        let generation: UInt64 = lock.withLock {
-            launchGeneration &+= 1
-            stabilityWorkItem?.cancel()
-            stabilityWorkItem = nil
-            _isSafeModeActive = false
-            return launchGeneration
+            let generation: UInt64 = lock.withLock {
+                launchGeneration &+= 1
+                stabilityWorkItem?.cancel()
+                stabilityWorkItem = nil
+                _isSafeModeActive = false
+                return launchGeneration
+            }
+            writeBreadcrumb(to: crumbURL, bundleIdentifier: resolvedBundleID)
+            scheduleStabilityTimer(generation: generation, window: stabilityWindow)
+            return false
         }
-        writeBreadcrumb(to: crumbURL, bundleIdentifier: resolvedBundleID)
-        scheduleStabilityTimer(generation: generation, window: stabilityWindow)
-        return false
     }
 
     @objc public func markLaunchStable() {
@@ -278,7 +303,9 @@ public enum PTDiagnosticLogger {
             stabilityWorkItem?.cancel()
             stabilityWorkItem = nil
         }
-        try? FileManager.default.removeItem(at: breadcrumbURL)
+        ptSafeModeWithInternalScope {
+            try? FileManager.default.removeItem(at: breadcrumbURL)
+        }
     }
 
     @objc public func markGracefulTermination() {

@@ -1,5 +1,7 @@
 #include <assert.h>
+#include <ctype.h>
 #include <mach-o/loader.h>
+#include <regex.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,7 +12,10 @@
 #include "PTCodeSignParser.h"
 #include "PTDetectionRules.h"
 #include "PTInterposeRegistry.h"
+#include "PTMetalLibRewriter.h"
+#include "PTNetRuleCore.h"
 #include "PTRegistration.h"
+#include <CommonCrypto/CommonDigest.h>
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 static uint32_t to_be32(uint32_t v) {
@@ -370,9 +375,13 @@ static void test_sf_symbols_multisuffix(void) {
 }
 
 static void test_coderesources_case_insensitive_and_attr_fallback(void) {
-    const char *dirty[] = {"Frameworks/playtools.framework/PlayTools", "Playtools.strings",
-                           "Frameworks/akinterface.framework/AKInterface", "SVCPatches/patch.bin",
-                           "UserPlugins/foo.dylib", "MacOverHelper.plist", "com.apple.PlayCover.extra"};
+    const char *dirty[] = {"Frameworks/playtools.framework/PlayTools",
+                           "Playtools.strings",
+                           "Frameworks/akinterface.framework/AKInterface",
+                           "SVCPatches/patch.bin",
+                           "UserPlugins/foo.dylib",
+                           "MacOverHelper.plist",
+                           "com.apple.PlayCover.extra"};
     for (size_t i = 0; i < sizeof(dirty) / sizeof(dirty[0]); i++) {
         assert(pt_is_dirty_code_resources_key_cstr(dirty[i]));
     }
@@ -547,8 +556,8 @@ static void test_round2_xattr_osvariant_and_afunix(void) {
     assert(pt_is_sensitive_unix_socket_token_cstr("/tmp/MacOver.sock"));
     assert(pt_is_sensitive_unix_socket_token_cstr("/tmp/app.makedie.sock"));
     assert(!pt_is_sensitive_unix_socket_token_cstr("/var/run/syslog"));
-    assert(!pt_is_sensitive_unix_socket_token_cstr(
-        "/private/var/mobile/Containers/Data/Application/UUID/tmp/app.sock"));
+    assert(
+        !pt_is_sensitive_unix_socket_token_cstr("/private/var/mobile/Containers/Data/Application/UUID/tmp/app.sock"));
 }
 
 static void put_be32(uint8_t *p, uint32_t v) {
@@ -939,7 +948,8 @@ static void test_round4_audit_regressions(void) {
     assert(kSysOpenatDprotectedNp != kSysOther478);
     assert(kSysOpenatDprotectedNp == 218);
 
-    /* 9. Path-component boundary, app-embedded bundle exemption & post-13.7 framework filter via production PTDetectionRules */
+    /* 9. Path-component boundary, app-embedded bundle exemption & post-13.7 framework filter via production
+     * PTDetectionRules */
     assert(pt_path_has_component("/System/Library/Frameworks/Cocoa.framework/Cocoa", "Cocoa.framework"));
     assert(pt_path_has_component("/System/Library/Frameworks/Cocoa.framework", "Cocoa.framework"));
     assert(!pt_path_has_component(
@@ -955,10 +965,12 @@ static void test_round4_audit_regressions(void) {
     assert(pt_is_post13_7_framework_path_cstr("/System/Library/Frameworks/TipKit.framework/TipKit"));
     assert(!pt_is_post13_7_framework_path_cstr("/System/Library/Frameworks/UIKit.framework/UIKit"));
 
-    /* 10. Nested .framework/Versions/ and .bundle/Contents/MacOS/ image path collapsing via production PTDetectionRules */
+    /* 10. Nested .framework/Versions/ and .bundle/Contents/MacOS/ image path collapsing via production PTDetectionRules
+     */
     char stripped_img[512];
-    snprintf(stripped_img, sizeof(stripped_img), "%s",
-             "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vImage.framework/Versions/A/vImage");
+    snprintf(
+        stripped_img, sizeof(stripped_img), "%s",
+        "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vImage.framework/Versions/A/vImage");
     assert(pt_collapse_macos_framework_versions_in_place_cstr(stripped_img, sizeof(stripped_img)));
     assert(strcmp(stripped_img, "/System/Library/Frameworks/Accelerate.framework/Frameworks/vImage.framework/vImage") ==
            0);
@@ -1426,6 +1438,683 @@ static void test_v108_regression_edge_cases(void) {
     assert(!pt_is_hidden_env_key_cstr(""));
 }
 
+static void *test_posix_re_compile(const char *pattern, void *ctx) {
+    (void)ctx;
+    if (pattern == NULL) {
+        return NULL;
+    }
+    regex_t *re = (regex_t *)calloc(1U, sizeof(regex_t));
+    if (re == NULL) {
+        return NULL;
+    }
+    if (regcomp(re, pattern, REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0) {
+        free(re);
+        return NULL;
+    }
+    return re;
+}
+
+static bool test_posix_re_matches(void *compiled, const char *text, void *ctx) {
+    (void)ctx;
+    if (compiled == NULL || text == NULL) {
+        return false;
+    }
+    return regexec((const regex_t *)compiled, text, 0, NULL, 0) == 0;
+}
+
+static void test_posix_re_release(void *compiled, void *ctx) {
+    (void)ctx;
+    if (compiled != NULL) {
+        regfree((regex_t *)compiled);
+        free(compiled);
+    }
+}
+
+static void test_v1012_net_rule_core(void) {
+    assert(pt_net_rule_is_enabled("ads.example.com"));
+    assert(!pt_net_rule_is_enabled("  #!OFF ads.example.com"));
+    assert(pt_net_rule_is_enabled("#!OFFicial.example.com"));
+    assert(!pt_net_rule_is_importable("  # comment"));
+    assert(!pt_net_rule_is_importable("  #!OFF // comment"));
+    assert(pt_net_rule_is_importable("  #!OFF ads.example.com"));
+
+    char buf[256];
+    pt_net_rule_strip_inline_comment("  #!OFF ads.example.com # c", buf, sizeof(buf));
+    assert(strcmp(buf, "#!OFF ads.example.com") == 0);
+
+    pt_net_rule_meta_t meta;
+    assert(pt_net_rule_classify_line("DOMAIN,api.example.com,MITM", &meta));
+    assert(meta.kind == PT_NET_KIND_DOMAIN);
+    assert(meta.action == PT_NET_ACTION_MITM_DECRYPT);
+    assert(!meta.is_allow);
+
+    assert(pt_net_rule_classify_line("DOMAIN-SUFFIX,pinning.example.com,NO-MITM", &meta));
+    assert(meta.kind == PT_NET_KIND_SUFFIX);
+    assert(meta.action == PT_NET_ACTION_MITM_BYPASS);
+
+    const char *rules[] = {"DOMAIN,exact.example.com",
+                           "DOMAIN-SUFFIX,suffix.example.com",
+                           "DOMAIN-KEYWORD,telemetry",
+                           "URL-REGEX,^https://api\\.example\\.com/v[0-9]{1,3}/events$,MOCK-200",
+                           "DOMAIN,drop.example.com,REJECT-DROP",
+                           "||ads.example.com^$third-party",
+                           "@@||safe.ads.example.com",
+                           "#!OFF DOMAIN,disabled.example.com",
+                           "DOMAIN-SUFFIX,auth.example.com,NO-MITM",
+                           "DOMAIN,custom-mitm.example.com,MITM",
+                           "api.example.com/v2/health,MOCK-200"};
+    pt_net_regex_ops_t ops = {.compile = test_posix_re_compile,
+                              .matches = test_posix_re_matches,
+                              .release = test_posix_re_release,
+                              .ctx = NULL};
+    pt_net_rule_set_t *set = pt_net_rule_set_compile(rules, sizeof(rules) / sizeof(rules[0]), &ops);
+    assert(set != NULL);
+
+    pt_net_eval_result_t res;
+    assert(pt_net_rule_set_eval_url(set, "exact.example.com", "https://exact.example.com/", &res));
+    assert(res.action == PT_NET_ACTION_BLOCK_DEFAULT);
+    assert(res.matched_index == 0);
+    assert(res.matched_rule != NULL && strcmp(res.matched_rule, "DOMAIN,exact.example.com") == 0);
+
+    assert(!pt_net_rule_set_eval_url(set, "sub.exact.example.com", "https://sub.exact.example.com/", &res));
+    assert(res.action == PT_NET_ACTION_PASS && res.matched_index == -1);
+
+    assert(pt_net_rule_set_eval_url(set, "api.example.com", "https://api.example.com/v12/events", &res));
+    assert(res.action == PT_NET_ACTION_BLOCK_MOCK200);
+    assert(res.matched_index == 3);
+
+    assert(pt_net_rule_set_eval_url(set, "safe.ads.example.com", "https://safe.ads.example.com/ok", &res));
+    assert(res.action == PT_NET_ACTION_ALLOW);
+    assert(res.matched_index == 6);
+
+    assert(!pt_net_rule_set_eval_url(set, "disabled.example.com", "https://disabled.example.com/", &res));
+
+    /* MITM / NO-MITM rules must NOT block requests */
+    assert(!pt_net_rule_set_eval_url(set, "sub.auth.example.com", "https://sub.auth.example.com/login", &res));
+    assert(!pt_net_rule_set_eval_url(set, "custom-mitm.example.com", "https://custom-mitm.example.com/api", &res));
+
+    /* Unified MITM scope evaluation */
+    const char *legacy_patterns[] = {"legacy.example.com"};
+    assert(!pt_net_rule_set_eval_mitm_scope(set, "sub.auth.example.com", "https://sub.auth.example.com/login", true,
+                                            legacy_patterns, 1, &res));
+    assert(res.action == PT_NET_ACTION_MITM_BYPASS && res.matched_index == 8);
+
+    assert(pt_net_rule_set_eval_mitm_scope(set, "custom-mitm.example.com", NULL, false, legacy_patterns, 1, &res));
+    assert(res.action == PT_NET_ACTION_MITM_DECRYPT && res.matched_index == 9);
+
+    assert(pt_net_rule_set_eval_mitm_scope(set, "sub.legacy.example.com", NULL, false, legacy_patterns, 1, &res));
+    assert(res.action == PT_NET_ACTION_MITM_DECRYPT && res.matched_index == -1);
+
+    assert(pt_net_rule_set_eval_url(set, "api.example.com", "https://api.example.com/v2/health", &res));
+    assert(res.action == PT_NET_ACTION_BLOCK_MOCK200 && res.matched_index == 10);
+
+    /* Tunnel check */
+    assert(pt_net_rule_set_eval_host_tunnel(set, "drop.example.com", &res));
+    assert(res.action == PT_NET_ACTION_BLOCK_FAIL && res.matched_index == 4);
+    assert(pt_net_rule_set_eval_host_tunnel(set, "safe.ads.example.com", &res));
+    assert(res.action == PT_NET_ACTION_ALLOW);
+
+    pt_net_rule_set_destroy(set);
+}
+
+typedef struct {
+    uint8_t buf[1024];
+    size_t bitpos;
+} pt_test_bitwriter_t;
+
+static void pt_test_bw_write_bits(pt_test_bitwriter_t *w, uint64_t val, uint32_t width) {
+    for (uint32_t i = 0; i < width; i++) {
+        size_t pos = w->bitpos++;
+        assert((pos >> 3U) < sizeof(w->buf));
+        if (((val >> i) & 1ULL) != 0ULL) {
+            w->buf[pos >> 3U] |= (uint8_t)(1U << (pos & 7U));
+        }
+    }
+}
+
+static void pt_test_bw_write_vbr(pt_test_bitwriter_t *w, uint64_t val, uint32_t width) {
+    uint64_t mask = (UINT64_C(1) << (width - 1U)) - 1ULL;
+    uint64_t cont = UINT64_C(1) << (width - 1U);
+    do {
+        uint64_t piece = val & mask;
+        val >>= (width - 1U);
+        if (val != 0ULL) {
+            piece |= cont;
+        }
+        pt_test_bw_write_bits(w, piece, width);
+    } while (val != 0ULL);
+}
+
+static void pt_test_bw_align32(pt_test_bitwriter_t *w) {
+    while ((w->bitpos & 31U) != 0U) {
+        pt_test_bw_write_bits(w, 0U, 1U);
+    }
+}
+
+static uint64_t pt_test_zigzag_u64(uint64_t val) {
+    bool neg = (val & (UINT64_C(1) << 63U)) != 0ULL;
+    uint64_t mag = neg ? (0ULL - val) : val;
+    return (mag << 1U) | (neg ? 1ULL : 0ULL);
+}
+
+static size_t pt_test_build_synthetic_metallib(uint8_t *out, size_t cap, uint64_t sampler1_u64, uint64_t sampler2_u64,
+                                               size_t *out_bc_off, size_t *out_bc_len, size_t *out_hash_off) {
+    pt_test_bitwriter_t bw;
+    memset(&bw, 0, sizeof(bw));
+    /* Stream magic 0xDEC04342 */
+    pt_test_bw_write_bits(&bw, 0xDEC04342U, 32U);
+
+    /* MODULE_BLOCK (id=8, new_w=3) */
+    pt_test_bw_write_bits(&bw, 1U, 2U); /* ENTER_SUBBLOCK */
+    pt_test_bw_write_vbr(&bw, 8U, 8U);
+    pt_test_bw_write_vbr(&bw, 3U, 4U);
+    pt_test_bw_align32(&bw);
+    size_t mod_len_bit = bw.bitpos;
+    pt_test_bw_write_bits(&bw, 0U, 32U);
+    size_t mod_body_start = bw.bitpos;
+
+    /* DEFINE_ABBREV (id=4): CST_CODE_INTEGER = [lit 4, vbr(8)] for CONSTANTS_BLOCK via BLOCKINFO */
+    /* BLOCKINFO_BLOCK (id=0, new_w=2) */
+    pt_test_bw_write_bits(&bw, 1U, 3U);
+    pt_test_bw_write_vbr(&bw, 0U, 8U);
+    pt_test_bw_write_vbr(&bw, 2U, 4U);
+    pt_test_bw_align32(&bw);
+    size_t bi_len_bit = bw.bitpos;
+    pt_test_bw_write_bits(&bw, 0U, 32U);
+    size_t bi_start = bw.bitpos;
+    /* SETBID(11) */
+    pt_test_bw_write_bits(&bw, 3U, 2U);
+    pt_test_bw_write_vbr(&bw, 1U, 6U);
+    pt_test_bw_write_vbr(&bw, 1U, 6U);
+    pt_test_bw_write_vbr(&bw, 11U, 6U);
+    /* DEFINE_ABBREV: 2 ops -> lit(4), vbr(8) */
+    pt_test_bw_write_bits(&bw, 2U, 2U);
+    pt_test_bw_write_vbr(&bw, 2U, 5U);
+    pt_test_bw_write_bits(&bw, 1U, 1U);
+    pt_test_bw_write_vbr(&bw, 4U, 8U);
+    pt_test_bw_write_bits(&bw, 0U, 1U);
+    pt_test_bw_write_bits(&bw, 2U, 3U);
+    pt_test_bw_write_vbr(&bw, 8U, 5U);
+    pt_test_bw_write_bits(&bw, 0U, 2U); /* END_BLOCK */
+    pt_test_bw_align32(&bw);
+    uint32_t bi_words = (uint32_t)((bw.bitpos - bi_start) / 32U);
+    for (uint32_t i = 0; i < 32U; i++) {
+        if (((bi_words >> i) & 1U) != 0U) {
+            bw.buf[(bi_len_bit + i) >> 3U] |= (uint8_t)(1U << ((bi_len_bit + i) & 7U));
+        }
+    }
+
+    /* MODULE_CODE_GLOBALVAR(7) for "__air_sampler_state" (strtab off=0, len=19), init_id=3 (val_idx=2) */
+    pt_test_bw_write_bits(&bw, 3U, 3U);
+    pt_test_bw_write_vbr(&bw, 7U, 6U);
+    pt_test_bw_write_vbr(&bw, 5U, 6U);
+    pt_test_bw_write_vbr(&bw, 0U, 6U);
+    pt_test_bw_write_vbr(&bw, 19U, 6U);
+    pt_test_bw_write_vbr(&bw, 0U, 6U);
+    pt_test_bw_write_vbr(&bw, 11U, 6U);
+    pt_test_bw_write_vbr(&bw, 3U, 6U);
+
+    /* MODULE_CODE_GLOBALVAR(7) for "__air_sampler_state.1" (strtab off=19, len=21), init_id=4 (val_idx=3) */
+    pt_test_bw_write_bits(&bw, 3U, 3U);
+    pt_test_bw_write_vbr(&bw, 7U, 6U);
+    pt_test_bw_write_vbr(&bw, 5U, 6U);
+    pt_test_bw_write_vbr(&bw, 19U, 6U);
+    pt_test_bw_write_vbr(&bw, 21U, 6U);
+    pt_test_bw_write_vbr(&bw, 0U, 6U);
+    pt_test_bw_write_vbr(&bw, 11U, 6U);
+    pt_test_bw_write_vbr(&bw, 4U, 6U);
+
+    /* CONSTANTS_BLOCK(11, new_w=4) */
+    pt_test_bw_write_bits(&bw, 1U, 3U);
+    pt_test_bw_write_vbr(&bw, 11U, 8U);
+    pt_test_bw_write_vbr(&bw, 4U, 4U);
+    pt_test_bw_align32(&bw);
+    size_t cst_len_bit = bw.bitpos;
+    pt_test_bw_write_bits(&bw, 0U, 32U);
+    size_t cst_start = bw.bitpos;
+    /* CST_CODE_INTEGER via abbrev 4 (val_idx=2) */
+    pt_test_bw_write_bits(&bw, 4U, 4U);
+    pt_test_bw_write_vbr(&bw, pt_test_zigzag_u64(sampler1_u64), 8U);
+    /* CST_CODE_INTEGER via abbrev 4 (val_idx=3) */
+    pt_test_bw_write_bits(&bw, 4U, 4U);
+    pt_test_bw_write_vbr(&bw, pt_test_zigzag_u64(sampler2_u64), 8U);
+    pt_test_bw_write_bits(&bw, 0U, 4U); /* END_BLOCK */
+    pt_test_bw_align32(&bw);
+    uint32_t cst_words = (uint32_t)((bw.bitpos - cst_start) / 32U);
+    for (uint32_t i = 0; i < 32U; i++) {
+        if (((cst_words >> i) & 1U) != 0U) {
+            bw.buf[(cst_len_bit + i) >> 3U] |= (uint8_t)(1U << ((cst_len_bit + i) & 7U));
+        }
+    }
+
+    pt_test_bw_write_bits(&bw, 0U, 3U); /* END_BLOCK (MODULE_BLOCK) */
+    pt_test_bw_align32(&bw);
+    uint32_t mod_words = (uint32_t)((bw.bitpos - mod_body_start) / 32U);
+    for (uint32_t i = 0; i < 32U; i++) {
+        if (((mod_words >> i) & 1U) != 0U) {
+            bw.buf[(mod_len_bit + i) >> 3U] |= (uint8_t)(1U << ((mod_len_bit + i) & 7U));
+        }
+    }
+
+    /* STRTAB_BLOCK (id=23, new_w=3) */
+    const char strtab_bytes[] = "__air_sampler_state__air_sampler_state.1";
+    size_t strtab_len = sizeof(strtab_bytes) - 1U;
+    pt_test_bw_write_bits(&bw, 1U, 2U);
+    pt_test_bw_write_vbr(&bw, 23U, 8U);
+    pt_test_bw_write_vbr(&bw, 3U, 4U);
+    pt_test_bw_align32(&bw);
+    size_t st_len_bit = bw.bitpos;
+    pt_test_bw_write_bits(&bw, 0U, 32U);
+    size_t st_start = bw.bitpos;
+    /* DEFINE_ABBREV: [lit(1), BLOB] */
+    pt_test_bw_write_bits(&bw, 2U, 3U);
+    pt_test_bw_write_vbr(&bw, 2U, 5U);
+    pt_test_bw_write_bits(&bw, 1U, 1U);
+    pt_test_bw_write_vbr(&bw, 1U, 8U);
+    pt_test_bw_write_bits(&bw, 0U, 1U);
+    pt_test_bw_write_bits(&bw, 5U, 3U);
+    /* Emit STRTAB_BLOB using abbrev 4 */
+    pt_test_bw_write_bits(&bw, 4U, 3U);
+    pt_test_bw_write_vbr(&bw, strtab_len, 6U);
+    pt_test_bw_align32(&bw);
+    for (size_t i = 0; i < strtab_len; i++) {
+        pt_test_bw_write_bits(&bw, (uint8_t)strtab_bytes[i], 8U);
+    }
+    pt_test_bw_align32(&bw);
+    pt_test_bw_write_bits(&bw, 0U, 3U);
+    pt_test_bw_align32(&bw);
+    uint32_t st_words = (uint32_t)((bw.bitpos - st_start) / 32U);
+    for (uint32_t i = 0; i < 32U; i++) {
+        if (((st_words >> i) & 1U) != 0U) {
+            bw.buf[(st_len_bit + i) >> 3U] |= (uint8_t)(1U << ((st_len_bit + i) & 7U));
+        }
+    }
+
+    size_t stream_len = bw.bitpos >> 3U;
+    size_t bc_total_len = 20U + stream_len;
+    /* Wrap inside minimal MTLB container */
+    memset(out, 0, cap);
+    memcpy(out, "MTLB", 4);
+    out[4] = 1;
+    out[6] = 2;
+    size_t fl_off = 88U;
+    size_t hash_off = fl_off + 4U + 4U + 6U; /* entry_count(4) + entry_size(4) + "HASH"(4) + tag_len(2) */
+    size_t offt_off = hash_off + 32U;
+    size_t mdsz_off = offt_off + 6U + 24U;
+    size_t endt_off = mdsz_off + 6U + 8U;
+    size_t fl_end = endt_off + 4U;
+    uint32_t entry_size = (uint32_t)(fl_end - (fl_off + 4U));
+    uint64_t fl_size = (uint64_t)(fl_end - (fl_off + 4U));
+    size_t bc_off = fl_end;
+    assert(bc_off + bc_total_len <= cap);
+
+    memcpy(out + 24U, &fl_off, 8U);
+    memcpy(out + 32U, &fl_size, 8U);
+    memcpy(out + 72U, &bc_off, 8U);
+    memcpy(out + 80U, &bc_total_len, 8U);
+
+    uint32_t one = 1U;
+    memcpy(out + fl_off, &one, 4U);
+    memcpy(out + fl_off + 4U, &entry_size, 4U);
+    memcpy(out + fl_off + 8U, "HASH", 4U);
+    uint16_t hlen = 32U;
+    memcpy(out + fl_off + 12U, &hlen, 2U);
+    memcpy(out + offt_off, "OFFT", 4U);
+    uint16_t olen = 24U;
+    memcpy(out + offt_off + 4U, &olen, 2U);
+    memcpy(out + mdsz_off, "MDSZ", 4U);
+    uint16_t mlen = 8U;
+    memcpy(out + mdsz_off + 4U, &mlen, 2U);
+    uint64_t bc64 = (uint64_t)bc_total_len;
+    memcpy(out + mdsz_off + 6U, &bc64, 8U);
+    memcpy(out + endt_off, "ENDT", 4U);
+
+    uint32_t wrapper[5] = {0x0B17C0DEU, 0U, 20U, (uint32_t)stream_len, 0xFFFFFFFFU};
+    memcpy(out + bc_off, wrapper, sizeof(wrapper));
+    memcpy(out + bc_off + 20U, bw.buf, stream_len);
+    CC_SHA256(out + bc_off, (CC_LONG)bc_total_len, out + hash_off);
+
+    *out_bc_off = bc_off;
+    *out_bc_len = bc_total_len;
+    *out_hash_off = hash_off;
+    return bc_off + bc_total_len;
+}
+
+static void test_v41_metallib_rewriter(void) {
+    uint8_t *out = NULL;
+    size_t out_len = 0U;
+
+    /* Invalid / truncated inputs fail closed cleanly */
+    uint8_t bogus[32] = {0};
+    assert(!pt_metallib_rewrite_constexpr_samplers_nearest(NULL, 0U, &out, &out_len));
+    assert(!pt_metallib_rewrite_constexpr_samplers_nearest(bogus, sizeof(bogus), &out, &out_len));
+
+    /* Build synthetic MTLB with filter::linear (0x807bff0000080a49) & mip_filter::linear (0x807bff0000084049) */
+    uint8_t mtlb[2048];
+    size_t bc_off = 0U, bc_len = 0U, hash_off = 0U;
+    size_t total = pt_test_build_synthetic_metallib(mtlb, sizeof(mtlb), UINT64_C(0x807bff0000080a49),
+                                                    UINT64_C(0x807bff0000084049), &bc_off, &bc_len, &hash_off);
+    assert(pt_metallib_rewrite_constexpr_samplers_nearest(mtlb, total, &out, &out_len));
+    assert(out != NULL && out_len == total);
+
+    /* Rewritten HASH must match SHA256 of modified bitcode slice */
+    uint8_t expected_sha[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(out + bc_off, (CC_LONG)bc_len, expected_sha);
+    assert(memcmp(out + hash_off, expected_sha, CC_SHA256_DIGEST_LENGTH) == 0);
+
+    /* Re-running on already-nearest output is a no-op (idempotent) */
+    uint8_t *out2 = NULL;
+    size_t out2_len = 0U;
+    assert(!pt_metallib_rewrite_constexpr_samplers_nearest(out, out_len, &out2, &out2_len));
+    assert(out2 == NULL);
+    free(out);
+
+    /* Nearest-only synthetic MTLB returns false */
+    total = pt_test_build_synthetic_metallib(mtlb, sizeof(mtlb), UINT64_C(0x807bff0000080049),
+                                             UINT64_C(0x807bff0000082049), &bc_off, &bc_len, &hash_off);
+    assert(!pt_metallib_rewrite_constexpr_samplers_nearest(mtlb, total, &out, &out_len));
+}
+
+static void test_perf_sorted_rules_and_reverse_dlsym_parity(void) {
+    /* Verify every single entry in kMacOSOnlyFrameworks (125 entries) matches across path shapes */
+    static const char *const kAllMacOSFrameworks[] = {
+        "AppKit.framework",
+        "_AppIntents_AppKit.framework",
+        "_FoundationModels_AppKit.framework",
+        "_GroupActivities_AppKit.framework",
+        "_PermissionKit_AppKit.framework",
+        "JITAppKit.framework",
+        "UIKitMacHelper.framework",
+        "PreviewsUIKitMacHelper.framework",
+        "ViewBridge.framework",
+        "FaceTimeNotificationViewBridge.framework",
+        "SkyLight.framework",
+        "HIToolbox.framework",
+        "Carbon.framework",
+        "Cocoa.framework",
+        "CombineCocoa.framework",
+        "ApplicationServices.framework",
+        "IOBluetooth.framework",
+        "ServiceManagement.framework",
+        "WatchdogServiceManagement.framework",
+        "ScriptingBridge.framework",
+        "DiskArbitration.framework",
+        "EndpointSecurity.framework",
+        "Hypervisor.framework",
+        "Virtualization.framework",
+        "CoreWLAN.framework",
+        "CoreDisplay.framework",
+        "OpenDirectory.framework",
+        "DirectoryService.framework",
+        "FinderSync.framework",
+        "SystemAdministration.framework",
+        "Automator.framework",
+        "AppleScriptObjC.framework",
+        "InputMethodKit.framework",
+        "PreferencePanes.framework",
+        "ScreenSaver.framework",
+        "SecurityInterface.framework",
+        "OSAKit.framework",
+        "NetFS.framework",
+        "ParavirtualizedGraphics.framework",
+        "DriverKit.framework",
+        "DFRFoundation.framework",
+        "LoginUIKit.framework",
+        "BezelServices.framework",
+        "DisplayServices.framework",
+        "AmbientDisplay.framework",
+        "AppleSystemInfo.framework",
+        "FinderKit.framework",
+        "DesktopServicesPriv.framework",
+        "PackageKit.framework",
+        "Uninstall.framework",
+        "MonitorPanel.framework",
+        "UniversalAccess.framework",
+        "SpeechObjects.framework",
+        "FSEvents.framework",
+        "AE.framework",
+        "CarbonCore.framework",
+        "OSServices.framework",
+        "Metadata.framework",
+        "SearchKit.framework",
+        "LaunchServices.framework",
+        "DictionaryServices.framework",
+        "SharedFileList.framework",
+        "CoreMediaIO.framework",
+        "IOUSBHost.framework",
+        "Quartz.framework",
+        "DiscRecording.framework",
+        "Collaboration.framework",
+        "ForceFeedback.framework",
+        "PCSC.framework",
+        "ExceptionHandling.framework",
+        "ICADevices.framework",
+        "IOBluetoothUI.framework",
+        "InstallerPlugins.framework",
+        "AGL.framework",
+        "TWAIN.framework",
+        "DVDPlayback.framework",
+        "SyncServices.framework",
+        "Catalyst.framework",
+        "AVKitMacHelper.framework",
+        "AuthKitUIMacHelper.framework",
+        "ContactsUIMacHelper.framework",
+        "MessageUIMacHelper.framework",
+        "ReplayKitMacHelper.framework",
+        "TextInputUIMacHelper.framework",
+        "QuickLookIosmac.framework",
+        "QuickLookUIIosmac.framework",
+        "MobileActivationMacOS.framework",
+        "MenuBarClientCore.framework",
+        "WindowManagement.framework",
+        "UniversalControl.framework",
+        "VideoToolboxParavirtualizationSupport.framework",
+        "ScreenCaptureKit.framework",
+        "DiskImages.framework",
+        "DiskManagement.framework",
+        "EFILogin.framework",
+        "SystemPolicy.framework",
+        "XprotectFramework.framework",
+        "login.framework",
+        "loginsupport.framework",
+        "DSExternalDisplay.framework",
+        "ProDisplayLibrary.framework",
+        "HIDDisplay.framework",
+        "MachineSettings.framework",
+        "DebugSymbols.framework",
+        "CommerceKit.framework",
+        "CommerceCore.framework",
+        "OpenGL.framework",
+        "OpenCL.framework",
+        "GLUT.framework",
+        "Kerberos.framework",
+        "LDAP.framework",
+        "AppleLDAP.framework",
+        "QuickLookUI.framework",
+        "QuickLookNonBaseSystem.framework",
+        "PreferencePanesSupport.framework",
+        "SecurityFoundation.framework",
+        "NetAuth.framework",
+        "IO80211.framework",
+        "AppleVA.framework",
+        "libUniversalAccess.dylib",
+        "libRosetta.dylib",
+        "liboah.dylib",
+        "libSMC.dylib",
+        "libEndpointSecuritySystem.dylib",
+        "libCoreStorage.dylib",
+    };
+    char pbuf[512];
+    for (size_t i = 0; i < sizeof(kAllMacOSFrameworks) / sizeof(kAllMacOSFrameworks[0]); i++) {
+        const char *entry = kAllMacOSFrameworks[i];
+        assert(pt_is_macos_only_framework_path_cstr(entry));
+        snprintf(pbuf, sizeof(pbuf), "/System/Library/Frameworks/%s/Versions/A/Bin", entry);
+        assert(pt_is_macos_only_framework_path_cstr(pbuf));
+        snprintf(pbuf, sizeof(pbuf), "//%s/", entry);
+        assert(pt_is_macos_only_framework_path_cstr(pbuf));
+    }
+    assert(!pt_is_macos_only_framework_path_cstr(NULL));
+    assert(!pt_is_macos_only_framework_path_cstr(""));
+    assert(!pt_is_macos_only_framework_path_cstr("/System/Library/Frameworks/UIKit.framework/UIKit"));
+    assert(!pt_is_macos_only_framework_path_cstr("/System/Library/Frameworks/Foundation.framework/Foundation"));
+    assert(!pt_is_macos_only_framework_path_cstr("/System/Library/Frameworks/AppKit.framework.bak/AppKit"));
+    assert(!pt_is_macos_only_framework_path_cstr("/System/Library/Frameworks/MyAppKit.framework/MyAppKit"));
+    assert(!pt_is_macos_only_framework_path_cstr("/usr/lib/NotlibSMC.dylib"));
+
+    /* Post-13.7 frameworks & dylibs parity */
+    static const char *const kPost137[] = {
+        "ExtensionKit.framework",
+        "WidgetKit.framework",
+        "TipKit.framework",
+        "AppIntents.framework",
+        "Observation.framework",
+        "SwiftData.framework",
+        "libswift_Concurrency.dylib",
+        "libswift_StringProcessing.dylib",
+        "UniformTypeIdentifiers.framework",
+        "SensitiveContentAnalysis.framework",
+    };
+    for (size_t i = 0; i < sizeof(kPost137) / sizeof(kPost137[0]); i++) {
+        assert(pt_is_post13_7_framework_path_cstr(kPost137[i]));
+        snprintf(pbuf, sizeof(pbuf), "/System/Library/Frameworks/%s/Bin", kPost137[i]);
+        assert(pt_is_post13_7_framework_path_cstr(pbuf));
+    }
+    assert(
+        !pt_is_post13_7_framework_path_cstr("/var/containers/Bundle/App.app/Frameworks/WidgetKit.framework/WidgetKit"));
+    assert(!pt_is_post13_7_framework_path_cstr("/System/Library/Frameworks/WidgetKit.framework.extra/Bin"));
+
+    /* Env keys & bundle IDs sorted binary search parity */
+    assert(pt_is_hidden_env_key_cstr("APP_SANDBOX_CONTAINER_ID"));
+    assert(pt_is_hidden_env_key_cstr("MallocStackLogging"));
+    assert(pt_is_hidden_env_key_cstr("_"));
+    assert(pt_is_hidden_env_key_cstr("__CF_USER_TEXT_ENCODING"));
+    assert(!pt_is_hidden_env_key_cstr("HOME"));
+
+    assert(pt_is_hidden_bundle_id_rule_cstr("com.apple.AE", false));
+    assert(pt_is_hidden_bundle_id_rule_cstr("com.apple.securityfoundation", false));
+    assert(pt_is_hidden_bundle_id_rule_cstr("com.apple.WidgetKit", true));
+    assert(!pt_is_hidden_bundle_id_rule_cstr("com.apple.WidgetKit", false));
+    assert(!pt_is_hidden_bundle_id_rule_cstr("com.apple.UIKit", true));
+
+    /* All 80 desktop font prefixes (bucketed by first char) */
+    static const char *const kAllFontPrefixes[] = {
+        "monaco",
+        "geneva",
+        "herculanum",
+        "lucida grande",
+        "lucidagrande",
+        "skia",
+        "osaka",
+        "applegothic",
+        "applemyungjo",
+        "apple chancery",
+        "applechancery",
+        "apple braille",
+        "applebraille",
+        "andale mono",
+        "andalemono",
+        "ayuthaya",
+        "baghdad",
+        "big caslon",
+        "bigcaslon",
+        "brush script mt",
+        "brushscriptmt",
+        "comic sans ms",
+        "comicsansms",
+        "corsiva hebrew",
+        "corsivahebrew",
+        "decotype naskh",
+        "decotypenaskh",
+        "gurmukhi mt",
+        "gurmukhimt",
+        "impact",
+        "inaimathi",
+        "krungthep",
+        "kufistandardgk",
+        "luminari",
+        "microsoft sans serif",
+        "microsoftsansserif",
+        "mshtakan",
+        "muna",
+        "new peninim mt",
+        "newpeninimmt",
+        "plantagenet cherokee",
+        "plantagenetcherokee",
+        "pt mono",
+        "ptmono",
+        "pt sans",
+        "ptsans",
+        "pt serif",
+        "ptserif",
+        "raanana",
+        "sathu",
+        "silom",
+        "tahoma",
+        "trattatello",
+        "webdings",
+        "wingdings",
+        "gb18030 bitmap",
+        "pcmyungjo",
+        "pilgi",
+        "gungseo",
+        "headlinea",
+        "lihei pro",
+        "lisong pro",
+        "biaukai",
+        "wawati",
+        "xingkai",
+        "yuanti",
+        "hannotate",
+        "hanzipen",
+        "lantinghei",
+        "baoli",
+        "libian",
+        "weibei",
+        "yuppy",
+        "klee",
+        "tsukushi",
+        "toppan bunkyu",
+        "yugothic",
+        "yumincho",
+        "sf mono",
+        "sfmono",
+    };
+    for (size_t i = 0; i < sizeof(kAllFontPrefixes) / sizeof(kAllFontPrefixes[0]); i++) {
+        assert(pt_is_hidden_desktop_font_name_cstr(kAllFontPrefixes[i]));
+        snprintf(pbuf, sizeof(pbuf), "  %c%s-Regular", (char)toupper((unsigned char)kAllFontPrefixes[i][0]),
+                 kAllFontPrefixes[i] + 1);
+        assert(pt_is_hidden_desktop_font_name_cstr(pbuf));
+    }
+    assert(!pt_is_hidden_desktop_font_name_cstr("Zapfino"));
+    assert(!pt_is_hidden_desktop_font_name_cstr("Helvetica Neue"));
+    assert(!pt_is_hidden_desktop_font_name_cstr("   "));
+
+    /* Reverse target lookup hash index parity (pt_dlsym_index_symbol_for_target) */
+    const void *t1 = (const void *)(uintptr_t)0x100001000ULL;
+    const void *t2 = (const void *)(uintptr_t)0x100002000ULL;
+    const void *t_dyn = (const void *)(uintptr_t)0x100003000ULL;
+    const pt_dlsym_entry_t entries[] = {
+        {"first_sym", t1, NULL, PT_DLSYM_FLAG_NONE},
+        {"dup_target_sym", t1, NULL, PT_DLSYM_FLAG_NONE},
+        {"dyn_sym", t_dyn, NULL, PT_DLSYM_FLAG_DYNAMIC_RESOLVER},
+        {"second_sym", t2, NULL, PT_DLSYM_FLAG_NONE},
+    };
+    uint16_t sym_slots[32];
+    uint16_t target_slots[32];
+    pt_dlsym_index_t idx = {0};
+    (void)pt_dlsym_index_build(&idx, entries, 4U, sym_slots, 32U);
+    pt_dlsym_index_build_target_slots(&idx, target_slots, 32U);
+    assert(strcmp(pt_dlsym_index_symbol_for_target(&idx, t1), "first_sym") == 0);
+    assert(strcmp(pt_dlsym_index_symbol_for_target(&idx, t2), "second_sym") == 0);
+#if defined(__arm64__) || defined(__aarch64__)
+    const void *t2_pac = (const void *)(uintptr_t)0x0012000100002000ULL;
+    assert(strcmp(pt_dlsym_index_symbol_for_target(&idx, t2_pac), "second_sym") == 0);
+#endif
+    assert(pt_dlsym_index_symbol_for_target(&idx, t_dyn) == NULL);
+    assert(pt_dlsym_index_symbol_for_target(&idx, (const void *)(uintptr_t)0x100009999ULL) == NULL);
+    assert(pt_dlsym_index_symbol_for_target(&idx, NULL) == NULL);
+}
+
 int main(void) {
     test_der_entitlements_encoding_and_superblob_rewrite();
     test_attr_ref_zero_fill();
@@ -1456,6 +2145,9 @@ int main(void) {
     test_swift_hidden_type_boundary_rules();
     test_cf_internal_carboncore_bridge_rules();
     test_v108_regression_edge_cases();
+    test_v1012_net_rule_core();
+    test_v41_metallib_rewriter();
+    test_perf_sorted_rules_and_reverse_dlsym_parity();
     printf("All compat104 unit tests passed.\n");
     return 0;
 }

@@ -10,6 +10,7 @@
 #define PTNetworkInternal_h
 
 #import "PTCommon.h"
+#import "PTNetRuleCore.h"
 #include <netinet/in.h>
 #include <sys/socket.h>
 @import CFNetwork;
@@ -26,49 +27,22 @@ __attribute__((visibility("hidden")))
 @interface PSNetworkRuleSnapshot : NSObject
 @property (nonatomic, assign) BOOL enabled;
 @property (nonatomic, assign) BOOL mock200;
+@property (nonatomic, assign) pt_net_rule_set_t *ruleSet;
+@property (nonatomic, assign) NSUInteger hostRuleCount;
+@property (nonatomic, assign) NSUInteger urlRuleCount;
+@property (nonatomic, assign) NSUInteger regexRuleCount;
 @property (nonatomic, assign) BOOL hasHostlessAllowRule;
-@property (nonatomic, strong) NSArray<NSString *> *hostRules;
-@property (nonatomic, strong) NSArray<NSNumber *> *hostRuleActions;
-@property (nonatomic, strong) NSArray<NSString *> *urlRules;
-@property (nonatomic, strong) NSArray<NSNumber *> *urlRuleActions;
-@property (nonatomic, strong) NSArray<NSRegularExpression *> *regexRules;
-@property (nonatomic, strong) NSArray<NSNumber *> *regexRuleActions;
-@property (nonatomic, strong) NSArray<NSString *> *allowHostRules;
-@property (nonatomic, strong) NSArray<NSString *> *allowUrlRules;
-@property (nonatomic, strong) NSArray<NSRegularExpression *> *allowRegexRules;
-@property (nonatomic, strong) NSArray<NSString *> *dnsExemptHostPatterns;
-@property (nonatomic, strong) NSArray<NSRegularExpression *> *dnsExemptHostRegexes;
 @property (nonatomic, assign) BOOL enableCustomCertificates;
 @property (nonatomic, assign) BOOL isBuiltInMITM;
 @property (nonatomic, assign) BOOL mitmAllHosts;
 @property (nonatomic, assign) BOOL mitmAllowPinningBypass;
 @property (nonatomic, assign) BOOL hideProxyFromApp;
-@property (nonatomic, strong) NSArray<NSString *> *mitmHostRules;
+@property (nonatomic, strong) NSArray<NSString *> *rawMitmHostPatterns;
 @property (nonatomic, strong) NSArray *customCertificates;
 @property (nonatomic, strong) NSDictionary<NSString *, id> *activeProxyDictionary;
 @property (nonatomic, copy) NSString *proxyHost;
 @property (nonatomic, assign) NSInteger proxyPort;
 @property (nonatomic, assign) BOOL proxyIsSOCKS5;
-// Pre-indexed host & URL lookup structures built at rule-load time
-@property (nonatomic, strong) NSDictionary<NSString *, NSNumber *> *exactHostRuleIndex;
-@property (nonatomic, strong) NSDictionary<NSString *, NSNumber *> *suffixHostRuleIndex;
-@property (nonatomic, strong) NSArray<NSString *> *wildcardHostRules;
-@property (nonatomic, strong) NSArray<NSNumber *> *wildcardHostRulePacked;
-@property (nonatomic, strong) NSSet<NSString *> *allowExactHosts;
-@property (nonatomic, strong) NSSet<NSString *> *allowSuffixHosts;
-@property (nonatomic, strong) NSArray<NSString *> *allowWildcardHosts;
-@property (nonatomic, strong) NSSet<NSString *> *dnsExemptExactHosts;
-@property (nonatomic, strong) NSSet<NSString *> *dnsExemptSuffixHosts;
-@property (nonatomic, strong) NSArray<NSString *> *dnsExemptWildcardHosts;
-@property (nonatomic, strong) NSSet<NSString *> *mitmExactHosts;
-@property (nonatomic, strong) NSSet<NSString *> *mitmSuffixHosts;
-@property (nonatomic, strong) NSArray<NSString *> *mitmWildcardHosts;
-@property (nonatomic, strong) NSArray<NSString *> *allowLiteralUrlRules;
-@property (nonatomic, strong) NSArray<NSString *> *allowWildcardUrlRules;
-@property (nonatomic, strong) NSArray<NSString *> *literalUrlRules;
-@property (nonatomic, strong) NSArray<NSNumber *> *literalUrlRulePacked;
-@property (nonatomic, strong) NSArray<NSString *> *wildcardUrlRules;
-@property (nonatomic, strong) NSArray<NSNumber *> *wildcardUrlRulePacked;
 @end
 
 #ifdef __cplusplus

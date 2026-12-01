@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,11 +27,9 @@ extern int pt_orig_open_nocancel(const char *, int, ...) __asm("_open$NOCANCEL")
 #define PT_FRAME_RING_SLOTS 128U
 #define PT_INPUT_RING_SLOTS 64U
 
-__attribute__((visibility("hidden")))
-pt_shield_shard_t s_pt_shield_shards[PT_SHIELD_SHARD_WAYS];
+__attribute__((visibility("hidden"))) pt_shield_shard_t s_pt_shield_shards[PT_SHIELD_SHARD_WAYS];
 
-__attribute__((visibility("hidden")))
-_Atomic uint64_t s_pt_shield_flush_tick = 0ULL;
+__attribute__((visibility("hidden"))) _Atomic uint64_t s_pt_shield_flush_tick = 0ULL;
 
 static _Atomic uint32_t s_svc_sysno_hits[PT_TELEMETRY_SVC_TABLE_CAP];
 static _Atomic uint32_t s_sysctl_mib_hits[PT_TELEMETRY_SYSCTL_TABLE_CAP];
@@ -58,6 +57,7 @@ static _Atomic uint32_t s_drawable_height = 0U;
 static _Atomic uint32_t s_drawable_scale_bits = 0x3F800000U; // 1.0f
 static _Atomic uint32_t s_logical_width = 0U;
 static _Atomic uint32_t s_logical_height = 0U;
+static _Atomic bool s_has_metal_drawable = false;
 
 static _Atomic uint64_t s_gpu_sum_us = 0ULL;
 static _Atomic uint64_t s_kernel_sum_us = 0ULL;
@@ -89,8 +89,7 @@ static _Atomic uint32_t s_bridge_rpc_count = 0U;
 static _Atomic uint32_t s_tb_numer = 0U;
 static _Atomic uint32_t s_tb_denom = 0U;
 
-__attribute__((visibility("hidden")))
-uint64_t pt_telemetry_continuous_ns_now(void) {
+__attribute__((visibility("hidden"))) uint64_t pt_telemetry_continuous_ns_now(void) {
     uint32_t denom = atomic_load_explicit(&s_tb_denom, memory_order_acquire);
     uint32_t numer = atomic_load_explicit(&s_tb_numer, memory_order_relaxed);
     if (denom == 0U) {
@@ -123,15 +122,15 @@ static int pt_cmp_u32_asc(const void *a, const void *b) {
     return (va > vb) - (va < vb);
 }
 
-static void pt_compute_percentiles_u32(const uint32_t *vals,
-                                       size_t count,
-                                       uint32_t *out_p95,
-                                       uint32_t *out_p99,
+static void pt_compute_percentiles_u32(const uint32_t *vals, size_t count, uint32_t *out_p95, uint32_t *out_p99,
                                        uint32_t *out_avg) {
     if (vals == NULL || count == 0U) {
-        if (out_p95 != NULL) *out_p95 = 0U;
-        if (out_p99 != NULL) *out_p99 = 0U;
-        if (out_avg != NULL) *out_avg = 0U;
+        if (out_p95 != NULL)
+            *out_p95 = 0U;
+        if (out_p99 != NULL)
+            *out_p99 = 0U;
+        if (out_avg != NULL)
+            *out_avg = 0U;
         return;
     }
     uint32_t sorted[PT_FRAME_RING_SLOTS];
@@ -146,24 +145,30 @@ static void pt_compute_percentiles_u32(const uint32_t *vals,
         }
     }
     if (valid == 0U) {
-        if (out_p95 != NULL) *out_p95 = 0U;
-        if (out_p99 != NULL) *out_p99 = 0U;
-        if (out_avg != NULL) *out_avg = 0U;
+        if (out_p95 != NULL)
+            *out_p95 = 0U;
+        if (out_p99 != NULL)
+            *out_p99 = 0U;
+        if (out_avg != NULL)
+            *out_avg = 0U;
         return;
     }
     qsort(sorted, valid, sizeof(uint32_t), pt_cmp_u32_asc);
     size_t idx95 = (valid * 95U) / 100U;
     size_t idx99 = (valid * 99U) / 100U;
-    if (idx95 >= valid) idx95 = valid - 1U;
-    if (idx99 >= valid) idx99 = valid - 1U;
-    if (out_p95 != NULL) *out_p95 = sorted[idx95];
-    if (out_p99 != NULL) *out_p99 = sorted[idx99];
-    if (out_avg != NULL) *out_avg = (uint32_t)(sum / (uint64_t)valid);
+    if (idx95 >= valid)
+        idx95 = valid - 1U;
+    if (idx99 >= valid)
+        idx99 = valid - 1U;
+    if (out_p95 != NULL)
+        *out_p95 = sorted[idx95];
+    if (out_p99 != NULL)
+        *out_p99 = sorted[idx99];
+    if (out_avg != NULL)
+        *out_avg = (uint32_t)(sum / (uint64_t)valid);
 }
 
-static void pt_collect_top_k(const _Atomic uint32_t *table,
-                             size_t table_len,
-                             pt_telemetry_hot_entry_t *out_top) {
+static void pt_collect_top_k(const _Atomic uint32_t *table, size_t table_len, pt_telemetry_hot_entry_t *out_top) {
     for (size_t k = 0; k < PT_TELEMETRY_TOP_HOT_SLOTS; k++) {
         out_top[k].key_id = 0U;
         out_top[k]._pad = 0U;
@@ -192,12 +197,8 @@ static void pt_collect_top_k(const _Atomic uint32_t *table,
     }
 }
 
-static void pt_append_ring_event_locked(pt_telemetry_shm_v1_t *shm,
-                                        uint32_t kind,
-                                        uint32_t probe_or_id,
-                                        uint32_t duration_us,
-                                        uint64_t detail_u64,
-                                        uint64_t now_ns) {
+static void pt_append_ring_event_locked(pt_telemetry_shm_v1_t *shm, uint32_t kind, uint32_t probe_or_id,
+                                        uint32_t duration_us, uint64_t detail_u64, uint64_t now_ns) {
     uint32_t head = shm->event_head;
     uint32_t next_head = (head + 1U) % PT_TELEMETRY_EVENT_RING_SLOTS;
     if (next_head == shm->event_tail) {
@@ -348,25 +349,19 @@ static bool pt_is_valid_telemetry_bundle_id(const char *bid) {
     }
     for (const char *p = bid; *p != '\0'; p++) {
         unsigned char c = (unsigned char)*p;
-        if (!((c >= '0' && c <= '9') ||
-              (c >= 'A' && c <= 'Z') ||
-              (c >= 'a' && c <= 'z') ||
-              c == '.' || c == '-' || c == '_')) {
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' || c == '-' ||
+              c == '_')) {
             return false;
         }
     }
     return true;
 }
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_shm_init(const char *bundle_id,
-                           const char *user_root,
-                           bool export_shm,
-                           uint32_t flags,
-                           uint64_t spoofed_ram_bytes,
-                           uint32_t target_fps,
-                           const char *coerced_machine,
-                           const char *coerced_ios_version) {
+__attribute__((visibility("hidden"))) void pt_telemetry_shm_init(const char *bundle_id, const char *user_root,
+                                                                 bool export_shm, uint32_t flags,
+                                                                 uint64_t spoofed_ram_bytes, uint32_t target_fps,
+                                                                 const char *coerced_machine,
+                                                                 const char *coerced_ios_version) {
     if (atomic_exchange_explicit(&s_shm_inited, true, memory_order_acq_rel)) {
         return;
     }
@@ -388,9 +383,7 @@ void pt_telemetry_shm_init(const char *bundle_id,
     }
 
     char dir_path[PATH_MAX];
-    int dn = snprintf(dir_path, sizeof(dir_path),
-                      "%s/Library/Containers/app.makedie.MacOver/Telemetry",
-                      user_root);
+    int dn = snprintf(dir_path, sizeof(dir_path), "%s/Library/Containers/app.makedie.MacOver/Telemetry", user_root);
     if (dn <= 0 || (size_t)dn >= sizeof(dir_path)) {
         return;
     }
@@ -433,42 +426,39 @@ void pt_telemetry_shm_init(const char *bundle_id,
     }
 }
 
-__attribute__((visibility("hidden")))
-bool pt_telemetry_get_shm_range(uintptr_t *out_base, uintptr_t *out_size) {
+__attribute__((visibility("hidden"))) bool pt_telemetry_get_shm_range(uintptr_t *out_base, uintptr_t *out_size) {
     pt_telemetry_shm_v1_t *base = atomic_load_explicit(&s_shm_base, memory_order_acquire);
     if (base == NULL) {
         return false;
     }
-    if (out_base != NULL) *out_base = (uintptr_t)base;
-    if (out_size != NULL) *out_size = (uintptr_t)PT_TELEMETRY_SHM_SIZE;
+    if (out_base != NULL)
+        *out_base = (uintptr_t)base;
+    if (out_size != NULL)
+        *out_size = (uintptr_t)PT_TELEMETRY_SHM_SIZE;
     return true;
 }
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_update_flags(uint32_t set_mask, uint32_t clear_mask) {
+__attribute__((visibility("hidden"))) void pt_telemetry_update_flags(uint32_t set_mask, uint32_t clear_mask) {
     uint32_t old_v = atomic_load_explicit(&s_flags, memory_order_relaxed);
     uint32_t new_v = (old_v | set_mask) & ~clear_mask;
-    while (!atomic_compare_exchange_weak_explicit(&s_flags, &old_v, new_v,
-                                                memory_order_relaxed, memory_order_relaxed)) {
+    while (
+        !atomic_compare_exchange_weak_explicit(&s_flags, &old_v, new_v, memory_order_relaxed, memory_order_relaxed)) {
         new_v = (old_v | set_mask) & ~clear_mask;
     }
 }
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_set_svc_sites_patched(uint32_t count) {
+__attribute__((visibility("hidden"))) void pt_telemetry_set_svc_sites_patched(uint32_t count) {
     atomic_store_explicit(&s_svc_patched_sites, count, memory_order_relaxed);
     uintptr_t tp = 0;
 #if defined(__arm64__) || defined(__aarch64__)
     __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tp));
 #endif
     (void)tp;
-    atomic_store_explicit(&s_pt_shield_shards[0].c[PT_SHIELD_SVC_SITES_PATCHED_GAUGE],
-                          (uint64_t)count,
+    atomic_store_explicit(&s_pt_shield_shards[0].c[PT_SHIELD_SVC_SITES_PATCHED_GAUGE], (uint64_t)count,
                           memory_order_relaxed);
 }
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_svc_sysno(uint16_t sysno, bool blocked) {
+__attribute__((visibility("hidden"))) void pt_telemetry_record_svc_sysno(uint16_t sysno, bool blocked) {
     atomic_fetch_add_explicit(&s_svc_traps_total, 1ULL, memory_order_relaxed);
     if (blocked) {
         atomic_fetch_add_explicit(&s_svc_blocked_count, 1ULL, memory_order_relaxed);
@@ -478,25 +468,21 @@ void pt_telemetry_record_svc_sysno(uint16_t sysno, bool blocked) {
     }
 }
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_sysctl_mib(uint32_t mib_slot) {
+__attribute__((visibility("hidden"))) void pt_telemetry_record_sysctl_mib(uint32_t mib_slot) {
     if (mib_slot < PT_TELEMETRY_SYSCTL_TABLE_CAP) {
         atomic_fetch_add_explicit(&s_sysctl_mib_hits[mib_slot], 1U, memory_order_relaxed);
     }
 }
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_frame_present(uint64_t now_continuous_ns,
-                                       uint32_t drawable_width,
-                                       uint32_t drawable_height,
-                                       float drawable_scale,
-                                       uint32_t logical_width,
-                                       uint32_t logical_height) {
+__attribute__((visibility("hidden"))) void
+pt_telemetry_record_frame_present(uint64_t now_continuous_ns, uint32_t drawable_width, uint32_t drawable_height,
+                                  float drawable_scale, uint32_t logical_width, uint32_t logical_height) {
     uint64_t now_ns = (now_continuous_ns != 0ULL) ? now_continuous_ns : pt_continuous_ns_now();
     uint64_t prev_ns = atomic_exchange_explicit(&s_last_present_ns, now_ns, memory_order_relaxed);
     if (drawable_width > 0U && drawable_height > 0U) {
         atomic_store_explicit(&s_drawable_width, drawable_width, memory_order_relaxed);
         atomic_store_explicit(&s_drawable_height, drawable_height, memory_order_relaxed);
+        atomic_store_explicit(&s_has_metal_drawable, true, memory_order_relaxed);
     }
     if (drawable_scale > 0.0f) {
         uint32_t bits = 0U;
@@ -526,7 +512,8 @@ void pt_telemetry_record_frame_present(uint64_t now_continuous_ns,
                 pt_telemetry_shm_v1_t *shm = atomic_load_explicit(&s_shm_base, memory_order_acquire);
                 if (shm != NULL && !atomic_exchange_explicit(&s_flush_busy, true, memory_order_acq_rel)) {
                     uint64_t seq = atomic_load_explicit(&shm->seq, memory_order_relaxed);
-                    if ((seq & 1ULL) != 0ULL) seq++;
+                    if ((seq & 1ULL) != 0ULL)
+                        seq++;
                     atomic_store_explicit(&shm->seq, seq + 1ULL, memory_order_release);
                     pt_append_ring_event_locked(shm, 1U, 0U, dt_us, 0ULL, now_ns);
                     atomic_thread_fence(memory_order_release);
@@ -543,27 +530,26 @@ void pt_telemetry_record_frame_present(uint64_t now_continuous_ns,
     }
 }
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_gpu_pass_us(uint32_t gpu_us, uint32_t kernel_us) {
+__attribute__((visibility("hidden"))) void pt_telemetry_record_gpu_pass_us(uint32_t gpu_us, uint32_t kernel_us) {
     atomic_fetch_add_explicit(&s_gpu_sum_us, (uint64_t)gpu_us, memory_order_relaxed);
     atomic_fetch_add_explicit(&s_kernel_sum_us, (uint64_t)kernel_us, memory_order_relaxed);
     atomic_fetch_add_explicit(&s_gpu_samples, 1U, memory_order_relaxed);
 }
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_shader_compile_us(uint32_t duration_us) {
+__attribute__((visibility("hidden"))) void pt_telemetry_record_shader_compile_us(uint32_t duration_us) {
     atomic_fetch_add_explicit(&s_shader_compile_count, 1U, memory_order_relaxed);
     atomic_fetch_add_explicit(&s_shader_compile_total_us, (uint64_t)duration_us, memory_order_relaxed);
     uint32_t cur_max = atomic_load_explicit(&s_max_single_compile_us, memory_order_relaxed);
     while (duration_us > cur_max &&
-           !atomic_compare_exchange_weak_explicit(&s_max_single_compile_us, &cur_max, duration_us,
-                                                  memory_order_relaxed, memory_order_relaxed)) {
+           !atomic_compare_exchange_weak_explicit(&s_max_single_compile_us, &cur_max, duration_us, memory_order_relaxed,
+                                                  memory_order_relaxed)) {
     }
     if (duration_us >= 16000U) {
         pt_telemetry_shm_v1_t *shm = atomic_load_explicit(&s_shm_base, memory_order_acquire);
         if (shm != NULL && !atomic_exchange_explicit(&s_flush_busy, true, memory_order_acq_rel)) {
             uint64_t seq = atomic_load_explicit(&shm->seq, memory_order_relaxed);
-            if ((seq & 1ULL) != 0ULL) seq++;
+            if ((seq & 1ULL) != 0ULL)
+                seq++;
             atomic_store_explicit(&shm->seq, seq + 1ULL, memory_order_release);
             pt_append_ring_event_locked(shm, 2U, 0U, duration_us, 0ULL, pt_continuous_ns_now());
             atomic_thread_fence(memory_order_release);
@@ -573,30 +559,71 @@ void pt_telemetry_record_shader_compile_us(uint32_t duration_us) {
     }
 }
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_input_latency_us(uint32_t latency_us) {
+__attribute__((visibility("hidden"))) void
+pt_telemetry_record_surface_geometry(uint32_t logical_width, uint32_t logical_height, float drawable_scale) {
+    if (logical_width == 0U || logical_height == 0U) {
+        return;
+    }
+    float safe_scale = (drawable_scale > 0.0f) ? drawable_scale : 1.0f;
+    uint32_t scale_bits = 0U;
+    memcpy(&scale_bits, &safe_scale, sizeof(float));
+
+    uint32_t prev_lw = atomic_load_explicit(&s_logical_width, memory_order_relaxed);
+    uint32_t prev_lh = atomic_load_explicit(&s_logical_height, memory_order_relaxed);
+    uint32_t prev_sb = atomic_load_explicit(&s_drawable_scale_bits, memory_order_relaxed);
+    if (prev_lw == logical_width && prev_lh == logical_height && prev_sb == scale_bits) {
+        return;
+    }
+
+    atomic_store_explicit(&s_logical_width, logical_width, memory_order_relaxed);
+    atomic_store_explicit(&s_logical_height, logical_height, memory_order_relaxed);
+    atomic_store_explicit(&s_drawable_scale_bits, scale_bits, memory_order_relaxed);
+    if (!atomic_load_explicit(&s_has_metal_drawable, memory_order_relaxed)) {
+        long dw = lroundf((float)logical_width * safe_scale);
+        long dh = lroundf((float)logical_height * safe_scale);
+        if (dw > 0L && dh > 0L) {
+            atomic_store_explicit(&s_drawable_width, (uint32_t)dw, memory_order_relaxed);
+            atomic_store_explicit(&s_drawable_height, (uint32_t)dh, memory_order_relaxed);
+        }
+    }
+    pt_telemetry_maybe_flush_on_hit();
+}
+
+__attribute__((visibility("hidden"))) void pt_telemetry_record_input_latency_us(uint32_t latency_us) {
     uint32_t idx = atomic_fetch_add_explicit(&s_input_ring_idx, 1U, memory_order_relaxed) % PT_INPUT_RING_SLOTS;
     atomic_store_explicit(&s_input_ring[idx], latency_us, memory_order_relaxed);
     atomic_fetch_add_explicit(&s_input_events_window, 1U, memory_order_relaxed);
+    pt_telemetry_maybe_flush_on_hit();
 }
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_inproc_net(bool url_blocked, bool dns_blocked, bool mock200) {
-    if (url_blocked) atomic_fetch_add_explicit(&s_inproc_url_blocked, 1ULL, memory_order_relaxed);
-    if (dns_blocked) atomic_fetch_add_explicit(&s_inproc_dns_blocked, 1ULL, memory_order_relaxed);
-    if (mock200) atomic_fetch_add_explicit(&s_inproc_mock200, 1ULL, memory_order_relaxed);
+__attribute__((visibility("hidden"))) void pt_telemetry_record_inproc_net(bool url_blocked, bool dns_blocked,
+                                                                          bool mock200) {
+    bool changed = false;
+    if (url_blocked) {
+        atomic_fetch_add_explicit(&s_inproc_url_blocked, 1ULL, memory_order_relaxed);
+        changed = true;
+    }
+    if (dns_blocked) {
+        atomic_fetch_add_explicit(&s_inproc_dns_blocked, 1ULL, memory_order_relaxed);
+        changed = true;
+    }
+    if (mock200) {
+        atomic_fetch_add_explicit(&s_inproc_mock200, 1ULL, memory_order_relaxed);
+        changed = true;
+    }
+    if (changed) {
+        pt_telemetry_maybe_flush_on_hit();
+    }
 }
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_bridge_state(bool connected, bool increment_rpc) {
+__attribute__((visibility("hidden"))) void pt_telemetry_record_bridge_state(bool connected, bool increment_rpc) {
     atomic_store_explicit(&s_bridge_connected, connected ? 1U : 0U, memory_order_relaxed);
     if (increment_rpc) {
         atomic_fetch_add_explicit(&s_bridge_rpc_count, 1U, memory_order_relaxed);
     }
 }
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_maybe_flush_on_hit(void) {
+__attribute__((visibility("hidden"))) void pt_telemetry_maybe_flush_on_hit(void) {
     if (atomic_load_explicit(&s_shm_base, memory_order_relaxed) == NULL) {
         return;
     }
@@ -604,15 +631,13 @@ void pt_telemetry_maybe_flush_on_hit(void) {
     pt_telemetry_flush_internal(now_ns, false);
 }
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_flush_now(void) {
+__attribute__((visibility("hidden"))) void pt_telemetry_flush_now(void) {
     if (atomic_load_explicit(&s_shm_base, memory_order_relaxed) == NULL) {
         return;
     }
     pt_telemetry_flush_internal(pt_continuous_ns_now(), true);
 }
 
-__attribute__((destructor))
-static void pt_telemetry_shm_destructor(void) {
+__attribute__((destructor)) static void pt_telemetry_shm_destructor(void) {
     pt_telemetry_flush_now();
 }

@@ -504,9 +504,18 @@ typedef struct {
     const void *replacee;
 } pt_interpose_tuple_t;
 
+#define PT_INTERPOSE_HASH_SLOTS 2048U
+
 static const pt_interpose_tuple_t *s_interpose_tuples = NULL;
 static size_t s_interpose_count = 0;
+static uint16_t s_interpose_hash_slots[PT_INTERPOSE_HASH_SLOTS];
+static BOOL s_interpose_hash_ready = NO;
 static pthread_once_t s_interpose_once = PTHREAD_ONCE_INIT;
+
+static inline size_t pt_interpose_hash_idx(uintptr_t key) {
+    uint64_t h = ((uint64_t)(key >> 2) * 11400714819323198485ULL);
+    return (size_t)((h >> 53) & (PT_INTERPOSE_HASH_SLOTS - 1U));
+}
 
 static void pt_init_interpose_tuples(void) {
     const struct mach_header_64 *mh = (const struct mach_header_64 *)dyld_image_header_containing_address((const void *)&pt_init_interpose_tuples);
@@ -519,8 +528,53 @@ static void pt_init_interpose_tuples(void) {
         if (sec != NULL && size >= sizeof(pt_interpose_tuple_t)) {
             s_interpose_tuples = (const pt_interpose_tuple_t *)sec;
             s_interpose_count = size / sizeof(pt_interpose_tuple_t);
+            if (s_interpose_count > 0 && s_interpose_count * 2U <= PT_INTERPOSE_HASH_SLOTS &&
+                s_interpose_count < (size_t)UINT16_MAX) {
+                memset(s_interpose_hash_slots, 0, sizeof(s_interpose_hash_slots));
+                for (size_t i = 0; i < s_interpose_count; i++) {
+                    const void *rep = pt_strip_code_ptr(s_interpose_tuples[i].replacement);
+                    if (rep == NULL) {
+                        continue;
+                    }
+                    size_t slot = pt_interpose_hash_idx((uintptr_t)rep);
+                    while (s_interpose_hash_slots[slot] != 0U) {
+                        slot = (slot + 1U) & (PT_INTERPOSE_HASH_SLOTS - 1U);
+                    }
+                    s_interpose_hash_slots[slot] = (uint16_t)(i + 1U);
+                }
+                s_interpose_hash_ready = YES;
+            }
         }
     }
+}
+
+static const pt_interpose_tuple_t *pt_lookup_interpose_tuple(const void *stripped_rep, BOOL require_replacee) {
+    if (stripped_rep == NULL || s_interpose_tuples == NULL || s_interpose_count == 0) {
+        return NULL;
+    }
+    if (s_interpose_hash_ready) {
+        size_t slot = pt_interpose_hash_idx((uintptr_t)stripped_rep);
+        for (size_t probe = 0; probe < PT_INTERPOSE_HASH_SLOTS; probe++) {
+            uint16_t idx_plus_one = s_interpose_hash_slots[slot];
+            if (idx_plus_one == 0U) {
+                return NULL;
+            }
+            const pt_interpose_tuple_t *tup = &s_interpose_tuples[(size_t)idx_plus_one - 1U];
+            if (pt_strip_code_ptr(tup->replacement) == stripped_rep &&
+                (!require_replacee || tup->replacee != NULL)) {
+                return tup;
+            }
+            slot = (slot + 1U) & (PT_INTERPOSE_HASH_SLOTS - 1U);
+        }
+        return NULL;
+    }
+    for (size_t i = 0; i < s_interpose_count; i++) {
+        if (pt_strip_code_ptr(s_interpose_tuples[i].replacement) == stripped_rep &&
+            (!require_replacee || s_interpose_tuples[i].replacee != NULL)) {
+            return &s_interpose_tuples[i];
+        }
+    }
+    return NULL;
 }
 
 __attribute__((visibility("hidden"))) const void *pt_strip_code_ptr(const void *p) {
@@ -735,11 +789,18 @@ void pt_register_swizzled_imp(const void *hook_imp, const void *orig_imp) {
     }
 }
 
+static _Atomic bool s_pt_hidden_bounds_ready = false;
+static _Atomic bool s_pt_hidden_spans_overflow = false;
+
 __attribute__((visibility("hidden")))
 BOOL pt_is_address_in_playtools(const void *addr) {
     const void *stripped = pt_strip_code_ptr(addr);
     if (stripped == NULL) {
         return NO;
+    }
+    if (atomic_load_explicit(&s_pt_hidden_bounds_ready, memory_order_acquire) &&
+        !atomic_load_explicit(&s_pt_hidden_spans_overflow, memory_order_acquire)) {
+        return pt_range_overlaps_hidden_playtools_image((uintptr_t)stripped, 1U);
     }
     const char *path = dyld_image_path_containing_address(stripped);
     if (path == NULL) {
@@ -766,11 +827,9 @@ __attribute__((visibility("hidden"))) const void *pt_resolve_interposed_target(c
     }
     const void *stripped = pt_strip_code_ptr(addr);
     pthread_once(&s_interpose_once, pt_init_interpose_tuples);
-    for (size_t i = 0; i < s_interpose_count; i++) {
-        if (pt_strip_code_ptr(s_interpose_tuples[i].replacement) == stripped &&
-            s_interpose_tuples[i].replacee != NULL) {
-            return s_interpose_tuples[i].replacee;
-        }
+    const pt_interpose_tuple_t *tup = pt_lookup_interpose_tuple(stripped, YES);
+    if (tup != NULL) {
+        return tup->replacee;
     }
     const void *swizzled_orig = pt_lookup_swizzled_orig_imp(stripped);
     if (swizzled_orig != NULL) {
@@ -812,6 +871,25 @@ __attribute__((visibility("hidden"))) const void *pt_resolve_interposed_target(c
     return addr;
 }
 
+__attribute__((visibility("hidden"))) BOOL pt_is_swizzled_hook_imp(const void *addr) {
+    if (addr == NULL) {
+        return NO;
+    }
+    return pt_lookup_swizzled_orig_imp(pt_strip_code_ptr(addr)) != NULL;
+}
+
+__attribute__((visibility("hidden"))) BOOL pt_is_c_interposed_replacement(const void *addr) {
+    if (addr == NULL) {
+        return NO;
+    }
+    const void *stripped = pt_strip_code_ptr(addr);
+    pthread_once(&s_interpose_once, pt_init_interpose_tuples);
+    if (pt_lookup_interpose_tuple(stripped, NO) != NULL) {
+        return YES;
+    }
+    return pt_interpose_registry_symbol_for_target(stripped) != NULL;
+}
+
 static const void *pt_resolve_dyld_interposed_only(const void *addr) {
     if (addr == NULL) {
         return NULL;
@@ -821,12 +899,9 @@ static const void *pt_resolve_dyld_interposed_only(const void *addr) {
         return NULL;
     }
     pthread_once(&s_interpose_once, pt_init_interpose_tuples);
-    for (size_t i = 0; i < s_interpose_count; i++) {
-        if (pt_strip_code_ptr(s_interpose_tuples[i].replacement) == addr &&
-            s_interpose_tuples[i].replacee != NULL &&
-            pt_strip_code_ptr(s_interpose_tuples[i].replacee) == s_interpose_tuples[i].replacee) {
-            return s_interpose_tuples[i].replacee;
-        }
+    const pt_interpose_tuple_t *tup = pt_lookup_interpose_tuple(addr, YES);
+    if (tup != NULL && pt_strip_code_ptr(tup->replacee) == tup->replacee) {
+        return tup->replacee;
     }
     return NULL;
 }
@@ -907,48 +982,60 @@ static void pt_restore_one_nonlazy_got_section(const char *img_path,
     }
 
     void **got_slots = (void **)got_start;
+    typedef struct {
+        size_t idx;
+        const void *orig_ptr;
+    } pt_got_patch_t;
+    pt_got_patch_t stack_patches[256];
+    pt_got_patch_t *patches = stack_patches;
+    size_t patch_cap = sizeof(stack_patches) / sizeof(stack_patches[0]);
+    pt_got_patch_t *heap_patches = NULL;
     size_t pending = 0;
     for (size_t k = 0; k < got_count; k++) {
         if ((stubbed_bits[k >> 6] & (1ULL << (k & 63U))) != 0ULL) {
             continue;
         }
-        if (pt_resolve_dyld_interposed_only(got_slots[k]) != NULL) {
-            pending++;
+        const void *orig_ptr = pt_resolve_dyld_interposed_only(got_slots[k]);
+        if (orig_ptr != NULL) {
+            if (pending == patch_cap) {
+                size_t new_cap = patch_cap * 2U;
+                pt_got_patch_t *grown = (pt_got_patch_t *)malloc(new_cap * sizeof(pt_got_patch_t));
+                if (grown == NULL) {
+                    free(heap_patches);
+                    free(heap_bits);
+                    return;
+                }
+                memcpy(grown, patches, pending * sizeof(pt_got_patch_t));
+                free(heap_patches);
+                heap_patches = grown;
+                patches = grown;
+                patch_cap = new_cap;
+            }
+            patches[pending++] = (pt_got_patch_t){ .idx = k, .orig_ptr = orig_ptr };
         }
     }
+    free(heap_bits);
+    heap_bits = NULL;
     if (pending == 0) {
-        free(heap_bits);
+        free(heap_patches);
         return;
     }
 
     uintptr_t page_sz = (vm_page_size > 0) ? (uintptr_t)vm_page_size : 16384U;
     if (got_end > UINTPTR_MAX - (page_sz - 1U)) {
-        free(heap_bits);
+        free(heap_patches);
         return;
     }
-    uintptr_t page_start = got_start & ~(page_sz - 1U);
-    uintptr_t page_end = (got_end + page_sz - 1U) & ~(page_sz - 1U);
     size_t restored_count = 0;
-
-    for (uintptr_t page_addr = page_start; page_addr < page_end; page_addr += page_sz) {
-        uintptr_t ov_start = (page_addr > got_start) ? page_addr : got_start;
+    size_t p_idx = 0;
+    while (p_idx < pending) {
+        uintptr_t slot_addr = got_start + patches[p_idx].idx * sizeof(void *);
+        uintptr_t page_addr = slot_addr & ~(page_sz - 1U);
         uintptr_t page_limit = page_addr + page_sz;
-        uintptr_t ov_end = (page_limit < got_end) ? page_limit : got_end;
-        if (ov_start >= ov_end) {
-            continue;
-        }
-        size_t idx_begin = (size_t)((ov_start - got_start) / sizeof(void *));
-        size_t idx_end = (size_t)((ov_end - got_start) / sizeof(void *));
-        BOOL page_has_target = NO;
-        for (size_t k = idx_begin; k < idx_end; k++) {
-            if ((stubbed_bits[k >> 6] & (1ULL << (k & 63U))) == 0ULL &&
-                pt_resolve_dyld_interposed_only(got_slots[k]) != NULL) {
-                page_has_target = YES;
-                break;
-            }
-        }
-        if (!page_has_target) {
-            continue;
+        size_t p_end = p_idx + 1U;
+        while (p_end < pending &&
+               (got_start + patches[p_end].idx * sizeof(void *)) < page_limit) {
+            p_end++;
         }
 
         vm_address_t raddr = (vm_address_t)page_addr;
@@ -969,6 +1056,7 @@ static void pt_restore_one_nonlazy_got_section(const char *img_path,
         if (rkr != KERN_SUCCESS ||
             raddr > (vm_address_t)page_addr ||
             (vm_address_t)page_addr + page_sz > raddr + rsize) {
+            p_idx = p_end;
             continue;
         }
 
@@ -988,20 +1076,15 @@ static void pt_restore_one_nonlazy_got_section(const char *img_path,
                                  orig_prot | VM_PROT_WRITE | VM_PROT_COPY);
             }
             if (pkr != KERN_SUCCESS) {
+                p_idx = p_end;
                 continue;
             }
             changed_prot = YES;
         }
 
-        for (size_t k = idx_begin; k < idx_end; k++) {
-            if ((stubbed_bits[k >> 6] & (1ULL << (k & 63U))) != 0ULL) {
-                continue;
-            }
-            const void *orig_ptr = pt_resolve_dyld_interposed_only(got_slots[k]);
-            if (orig_ptr != NULL) {
-                __atomic_store_n(&got_slots[k], (void *)orig_ptr, __ATOMIC_RELEASE);
-                restored_count++;
-            }
+        for (size_t j = p_idx; j < p_end; j++) {
+            __atomic_store_n(&got_slots[patches[j].idx], (void *)patches[j].orig_ptr, __ATOMIC_RELEASE);
+            restored_count++;
         }
 
         if (changed_prot) {
@@ -1011,6 +1094,7 @@ static void pt_restore_one_nonlazy_got_section(const char *img_path,
                              FALSE,
                              orig_prot);
         }
+        p_idx = p_end;
     }
 
     if (restored_count > 0) {
@@ -1019,7 +1103,7 @@ static void pt_restore_one_nonlazy_got_section(const char *img_path,
                        restored_count,
                        img_path);
     }
-    free(heap_bits);
+    free(heap_patches);
 }
 
 static void pt_restore_unstubbed_nonlazy_got_for_image(const struct mach_header *mh,
@@ -1107,10 +1191,52 @@ typedef struct {
 static os_unfair_lock s_pt_hidden_span_lock = OS_UNFAIR_LOCK_INIT;
 static pt_hidden_span_t s_pt_hidden_spans[PT_HIDDEN_SPAN_CAP];
 static size_t s_pt_hidden_span_count = 0;
+static _Atomic uint64_t s_pt_hidden_span_seq = 0;
 static _Atomic uintptr_t s_pt_hidden_img_lo = 0;
 static _Atomic uintptr_t s_pt_hidden_img_hi = 0;
 static _Atomic uint64_t s_pt_hidden_img_dyld_gen = UINT64_MAX;
 static _Atomic uint64_t s_pt_hidden_img_reg_gen = UINT64_MAX;
+
+static int pt_hidden_span_cmp(const void *a, const void *b) {
+    const pt_hidden_span_t *sa = (const pt_hidden_span_t *)a;
+    const pt_hidden_span_t *sb = (const pt_hidden_span_t *)b;
+    if (sa->lo < sb->lo) {
+        return -1;
+    }
+    if (sa->lo > sb->lo) {
+        return 1;
+    }
+    if (sa->hi < sb->hi) {
+        return -1;
+    }
+    if (sa->hi > sb->hi) {
+        return 1;
+    }
+    return 0;
+}
+
+static size_t pt_sort_and_merge_hidden_spans(pt_hidden_span_t *spans, size_t count) {
+    if (spans == NULL || count <= 1U) {
+        return count;
+    }
+    qsort(spans, count, sizeof(pt_hidden_span_t), pt_hidden_span_cmp);
+    size_t write = 0;
+    for (size_t i = 1U; i < count; i++) {
+        if (spans[write].hi >= spans[i].lo) {
+            if (spans[i].hi > spans[write].hi) {
+                spans[write].hi = spans[i].hi;
+            }
+        } else {
+            spans[++write] = spans[i];
+        }
+    }
+    return write + 1U;
+}
+
+__attribute__((visibility("hidden")))
+void pt_mark_hidden_bounds_ready(void) {
+    atomic_store_explicit(&s_pt_hidden_bounds_ready, true, memory_order_release);
+}
 
 static BOOL pt_is_hidden_playtools_family_image(const struct mach_header *mh, const char *path) {
     if (mh != NULL && pt_is_hidden_dyld_image_header(mh)) {
@@ -1134,9 +1260,10 @@ void pt_refresh_hidden_image_bounds(void) {
     size_t span_count = 0;
     uintptr_t env_lo = UINTPTR_MAX;
     uintptr_t env_hi = 0;
+    bool overflow = false;
 
     uint32_t count = _dyld_image_count();
-    for (uint32_t idx = 0; idx < count && span_count < PT_HIDDEN_SPAN_CAP; idx++) {
+    for (uint32_t idx = 0; idx < count; idx++) {
         const struct mach_header *mh = _dyld_get_image_header(idx);
         const char *path = _dyld_get_image_name(idx);
         if (mh == NULL || !pt_is_hidden_playtools_family_image(mh, path) || mh->magic != MH_MAGIC_64) {
@@ -1189,15 +1316,24 @@ void pt_refresh_hidden_image_bounds(void) {
                 continue;
             }
             uintptr_t seg_end = seg_start + seg_len;
+            if (span_count == PT_HIDDEN_SPAN_CAP) {
+                span_count = pt_sort_and_merge_hidden_spans(spans, span_count);
+            }
             if (span_count < PT_HIDDEN_SPAN_CAP) {
                 spans[span_count++] = (pt_hidden_span_t){ .lo = seg_start, .hi = seg_end };
+            } else {
+                overflow = true;
             }
             if (seg_start < env_lo) env_lo = seg_start;
             if (seg_end > env_hi) env_hi = seg_end;
         }
     }
+    span_count = pt_sort_and_merge_hidden_spans(spans, span_count);
 
     os_unfair_lock_lock(&s_pt_hidden_span_lock);
+    uint64_t seq = atomic_load_explicit(&s_pt_hidden_span_seq, memory_order_relaxed);
+    atomic_store_explicit(&s_pt_hidden_span_seq, seq + 1U, memory_order_release);
+    atomic_thread_fence(memory_order_release);
     s_pt_hidden_span_count = span_count;
     if (span_count > 0) {
         memcpy(s_pt_hidden_spans, spans, span_count * sizeof(pt_hidden_span_t));
@@ -1207,9 +1343,26 @@ void pt_refresh_hidden_image_bounds(void) {
         atomic_store_explicit(&s_pt_hidden_img_lo, 0, memory_order_release);
         atomic_store_explicit(&s_pt_hidden_img_hi, 0, memory_order_release);
     }
+    atomic_store_explicit(&s_pt_hidden_spans_overflow, overflow, memory_order_release);
     atomic_store_explicit(&s_pt_hidden_img_dyld_gen, dyld_gen, memory_order_release);
     atomic_store_explicit(&s_pt_hidden_img_reg_gen, reg_gen, memory_order_release);
+    atomic_store_explicit(&s_pt_hidden_span_seq, seq + 2U, memory_order_release);
     os_unfair_lock_unlock(&s_pt_hidden_span_lock);
+}
+
+static BOOL pt_hidden_spans_overlap_locked_array(const pt_hidden_span_t *spans,
+                                                  size_t count,
+                                                  uintptr_t addr,
+                                                  uintptr_t end) {
+    for (size_t i = 0; i < count; i++) {
+        if (spans[i].lo >= end) {
+            break;
+        }
+        if (addr < spans[i].hi && end > spans[i].lo) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 __attribute__((visibility("hidden")))
@@ -1232,14 +1385,20 @@ BOOL pt_range_overlaps_hidden_playtools_image(uintptr_t addr, size_t len) {
     if (end <= env_lo || addr >= env_hi) {
         return NO;
     }
-    BOOL hit = NO;
-    os_unfair_lock_lock(&s_pt_hidden_span_lock);
-    for (size_t i = 0; i < s_pt_hidden_span_count; i++) {
-        if (addr < s_pt_hidden_spans[i].hi && end > s_pt_hidden_spans[i].lo) {
-            hit = YES;
-            break;
+    for (int retry = 0; retry < 4; retry++) {
+        uint64_t seq1 = atomic_load_explicit(&s_pt_hidden_span_seq, memory_order_acquire);
+        if ((seq1 & 1ULL) != 0ULL) {
+            continue;
+        }
+        BOOL hit = pt_hidden_spans_overlap_locked_array(s_pt_hidden_spans, s_pt_hidden_span_count, addr, end);
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t seq2 = atomic_load_explicit(&s_pt_hidden_span_seq, memory_order_acquire);
+        if (seq1 == seq2) {
+            return hit;
         }
     }
+    os_unfair_lock_lock(&s_pt_hidden_span_lock);
+    BOOL hit = pt_hidden_spans_overlap_locked_array(s_pt_hidden_spans, s_pt_hidden_span_count, addr, end);
     os_unfair_lock_unlock(&s_pt_hidden_span_lock);
     return hit;
 }
@@ -1967,13 +2126,69 @@ __attribute__((visibility("hidden"))) BOOL pt_is_post13_7_hidden_framework_path(
 }
 
 #ifndef PT_POST13_MAX_RANGES
-#define PT_POST13_MAX_RANGES 128U
+#define PT_POST13_MAX_RANGES 2048U
 #endif
 
 typedef struct {
     uintptr_t start;
     uintptr_t end;
 } PTPost13AddrRange;
+
+static int pt_addr_range_cmp(const void *a, const void *b) {
+    const PTPost13AddrRange *ra = (const PTPost13AddrRange *)a;
+    const PTPost13AddrRange *rb = (const PTPost13AddrRange *)b;
+    if (ra->start < rb->start) {
+        return -1;
+    }
+    if (ra->start > rb->start) {
+        return 1;
+    }
+    if (ra->end < rb->end) {
+        return -1;
+    }
+    if (ra->end > rb->end) {
+        return 1;
+    }
+    return 0;
+}
+
+static uint32_t pt_sort_and_merge_addr_ranges(PTPost13AddrRange *ranges, uint32_t count) {
+    if (ranges == NULL || count <= 1U) {
+        return count;
+    }
+    qsort(ranges, count, sizeof(PTPost13AddrRange), pt_addr_range_cmp);
+    uint32_t write = 0U;
+    for (uint32_t i = 1U; i < count; i++) {
+        if (ranges[write].end >= ranges[i].start) {
+            if (ranges[i].end > ranges[write].end) {
+                ranges[write].end = ranges[i].end;
+            }
+        } else {
+            ranges[++write] = ranges[i];
+        }
+    }
+    return write + 1U;
+}
+
+static BOOL pt_addr_ranges_contains(const PTPost13AddrRange *ranges, uint32_t count, uintptr_t addr) {
+    if (ranges == NULL || count == 0U) {
+        return NO;
+    }
+    uint32_t lo = 0U;
+    uint32_t hi = count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2U;
+        const PTPost13AddrRange *r = &ranges[mid];
+        if (addr < r->start) {
+            hi = mid;
+        } else if (addr >= r->end) {
+            lo = mid + 1U;
+        } else {
+            return YES;
+        }
+    }
+    return NO;
+}
 
 static os_unfair_lock s_post13_range_lock = OS_UNFAIR_LOCK_INIT;
 static PTPost13AddrRange s_post13_ranges[PT_POST13_MAX_RANGES];
@@ -1983,12 +2198,14 @@ static uintptr_t s_post13_dsc_start = 0;
 static uintptr_t s_post13_dsc_end = 0;
 static _Atomic uint32_t s_post13_cached_image_count = 0;
 static _Atomic uint64_t s_post13_cached_dyld_gen = UINT64_MAX;
+static _Atomic uint64_t s_post13_seq = 0;
 
 static void pt_rebuild_post13_range_cache(uint32_t cur_ic, uint64_t cur_gen) {
     // Collect ranges outside s_post13_range_lock to avoid ABBA lock inversion with dyld.
-    PTPost13AddrRange local_ranges[PT_POST13_MAX_RANGES];
+    PTPost13AddrRange *local_ranges =
+        (PTPost13AddrRange *)malloc(PT_POST13_MAX_RANGES * sizeof(PTPost13AddrRange));
     uint32_t local_count = 0;
-    BOOL local_overflow = NO;
+    BOOL local_overflow = (local_ranges == NULL);
     uintptr_t local_dsc_start = 0;
     uintptr_t local_dsc_end = 0;
     if (_dyld_get_shared_cache_range != NULL) {
@@ -1999,47 +2216,56 @@ static void pt_rebuild_post13_range_cache(uint32_t cur_ic, uint64_t cur_gen) {
             local_dsc_end = local_dsc_start + (uintptr_t)dsc_len;
         }
     }
-    for (uint32_t i = 0; i < cur_ic; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (!pt_path_is_post13_7_framework(name)) {
-            continue;
-        }
-        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
-        if (mh == NULL || mh->magic != MH_MAGIC_64) {
-            continue;
-        }
-        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-        const uint8_t *p = (const uint8_t *)(mh + 1);
-        const uint8_t *cmds_end = p + mh->sizeofcmds;
-        for (uint32_t c = 0; c < mh->ncmds; c++) {
-            if ((size_t)(cmds_end - p) < sizeof(struct load_command)) {
-                break;
+    if (local_ranges != NULL) {
+        for (uint32_t i = 0; i < cur_ic; i++) {
+            const char *name = _dyld_get_image_name(i);
+            if (!pt_path_is_post13_7_framework(name)) {
+                continue;
             }
-            const struct load_command *lc = (const struct load_command *)p;
-            if (lc->cmdsize < sizeof(struct load_command) || (size_t)(cmds_end - p) < lc->cmdsize) {
-                break;
+            const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+            if (mh == NULL || mh->magic != MH_MAGIC_64) {
+                continue;
             }
-            if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
-                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-                if (seg->vmsize > 0 && strcmp(seg->segname, "__LINKEDIT") != 0) {
-                    uintptr_t start = (uintptr_t)((int64_t)seg->vmaddr + (int64_t)slide);
-                    if (seg->vmsize <= UINTPTR_MAX - start) {
-                        if (local_count < PT_POST13_MAX_RANGES) {
-                            local_ranges[local_count++] = (PTPost13AddrRange){
-                                .start = start,
-                                .end = start + (uintptr_t)seg->vmsize
-                            };
-                        } else {
-                            local_overflow = YES;
+            intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+            const uint8_t *p = (const uint8_t *)(mh + 1);
+            const uint8_t *cmds_end = p + mh->sizeofcmds;
+            for (uint32_t c = 0; c < mh->ncmds; c++) {
+                if ((size_t)(cmds_end - p) < sizeof(struct load_command)) {
+                    break;
+                }
+                const struct load_command *lc = (const struct load_command *)p;
+                if (lc->cmdsize < sizeof(struct load_command) || (size_t)(cmds_end - p) < lc->cmdsize) {
+                    break;
+                }
+                if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                    const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                    if (seg->vmsize > 0 && strcmp(seg->segname, "__LINKEDIT") != 0) {
+                        uintptr_t start = (uintptr_t)((int64_t)seg->vmaddr + (int64_t)slide);
+                        if (seg->vmsize <= UINTPTR_MAX - start) {
+                            if (local_count == PT_POST13_MAX_RANGES) {
+                                local_count = pt_sort_and_merge_addr_ranges(local_ranges, local_count);
+                            }
+                            if (local_count < PT_POST13_MAX_RANGES) {
+                                local_ranges[local_count++] = (PTPost13AddrRange){
+                                    .start = start,
+                                    .end = start + (uintptr_t)seg->vmsize
+                                };
+                            } else {
+                                local_overflow = YES;
+                            }
                         }
                     }
                 }
+                p += lc->cmdsize;
             }
-            p += lc->cmdsize;
         }
+        local_count = pt_sort_and_merge_addr_ranges(local_ranges, local_count);
     }
     os_unfair_lock_lock(&s_post13_range_lock);
-    if (local_count > 0) {
+    uint64_t seq = atomic_load_explicit(&s_post13_seq, memory_order_relaxed);
+    atomic_store_explicit(&s_post13_seq, seq + 1U, memory_order_release);
+    atomic_thread_fence(memory_order_release);
+    if (local_ranges != NULL && local_count > 0) {
         memcpy(s_post13_ranges, local_ranges, (size_t)local_count * sizeof(PTPost13AddrRange));
     }
     s_post13_range_count = local_count;
@@ -2048,7 +2274,9 @@ static void pt_rebuild_post13_range_cache(uint32_t cur_ic, uint64_t cur_gen) {
     s_post13_dsc_end = local_dsc_end;
     atomic_store_explicit(&s_post13_cached_image_count, cur_ic, memory_order_release);
     atomic_store_explicit(&s_post13_cached_dyld_gen, cur_gen, memory_order_release);
+    atomic_store_explicit(&s_post13_seq, seq + 2U, memory_order_release);
     os_unfair_lock_unlock(&s_post13_range_lock);
+    free(local_ranges);
 }
 
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_post13_7_class(Class cls) {
@@ -2063,27 +2291,53 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_post13_7_class(Class cls
     }
 
     uintptr_t addr = (uintptr_t)cls;
-    os_unfair_lock_lock(&s_post13_range_lock);
-    for (uint32_t r = 0; r < s_post13_range_count; r++) {
-        if (addr >= s_post13_ranges[r].start && addr < s_post13_ranges[r].end) {
-            os_unfair_lock_unlock(&s_post13_range_lock);
-            return YES;
+    BOOL hit = NO;
+    BOOL in_dsc = NO;
+    BOOL resolved = NO;
+    for (int retry = 0; retry < 4; retry++) {
+        uint64_t seq1 = atomic_load_explicit(&s_post13_seq, memory_order_acquire);
+        if ((seq1 & 1ULL) != 0ULL) {
+            continue;
+        }
+        uint32_t cnt = s_post13_range_count;
+        hit = pt_addr_ranges_contains(s_post13_ranges, cnt, addr);
+        in_dsc = (!hit &&
+                  !s_post13_range_overflow &&
+                  s_post13_dsc_end > s_post13_dsc_start &&
+                  addr >= s_post13_dsc_start &&
+                  addr < s_post13_dsc_end);
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t seq2 = atomic_load_explicit(&s_post13_seq, memory_order_acquire);
+        if (seq1 == seq2) {
+            resolved = YES;
+            break;
         }
     }
-    BOOL in_dsc = (!s_post13_range_overflow &&
-                   s_post13_dsc_end > s_post13_dsc_start &&
-                   addr >= s_post13_dsc_start &&
-                   addr < s_post13_dsc_end);
-    os_unfair_lock_unlock(&s_post13_range_lock);
+    if (!resolved) {
+        os_unfair_lock_lock(&s_post13_range_lock);
+        hit = pt_addr_ranges_contains(s_post13_ranges, s_post13_range_count, addr);
+        in_dsc = (!hit &&
+                  !s_post13_range_overflow &&
+                  s_post13_dsc_end > s_post13_dsc_start &&
+                  addr >= s_post13_dsc_start &&
+                  addr < s_post13_dsc_end);
+        os_unfair_lock_unlock(&s_post13_range_lock);
+    }
+    if (hit) {
+        return YES;
+    }
     if (in_dsc) {
         return NO;
     }
+    pt_enter_internal_scope();
     const char *img = class_getImageName(cls);
-    return pt_path_is_post13_7_framework(img);
+    BOOL is_post13 = pt_path_is_post13_7_framework(img);
+    pt_leave_internal_scope();
+    return is_post13;
 }
 
 #ifndef PT_HIDDEN_IMG_MAX_RANGES
-#define PT_HIDDEN_IMG_MAX_RANGES 512U
+#define PT_HIDDEN_IMG_MAX_RANGES 4096U
 #endif
 
 static os_unfair_lock s_hidden_img_range_lock = OS_UNFAIR_LOCK_INIT;
@@ -2095,6 +2349,7 @@ static uintptr_t s_hidden_img_dsc_end = 0;
 static _Atomic uint32_t s_hidden_img_cached_image_count = 0;
 static _Atomic uint64_t s_hidden_img_cached_reg_gen = UINT64_MAX;
 static _Atomic uint64_t s_hidden_img_cached_dyld_gen = UINT64_MAX;
+static _Atomic uint64_t s_hidden_img_seq = 0;
 
 static void pt_rebuild_hidden_img_range_cache(uint32_t cur_ic, uint64_t cur_reg_gen, uint64_t cur_dyld_gen) {
     // Collect ranges outside s_hidden_img_range_lock to avoid ABBA lock inversion with dyld/PTRegistration.
@@ -2140,6 +2395,9 @@ static void pt_rebuild_hidden_img_range_cache(uint32_t cur_ic, uint64_t cur_reg_
                     if (seg->vmsize > 0 && strcmp(seg->segname, "__LINKEDIT") != 0) {
                         uintptr_t start = (uintptr_t)((int64_t)seg->vmaddr + (int64_t)slide);
                         if (seg->vmsize <= UINTPTR_MAX - start) {
+                            if (local_count == PT_HIDDEN_IMG_MAX_RANGES) {
+                                local_count = pt_sort_and_merge_addr_ranges(local_ranges, local_count);
+                            }
                             if (local_count < PT_HIDDEN_IMG_MAX_RANGES) {
                                 local_ranges[local_count++] = (PTPost13AddrRange){
                                     .start = start,
@@ -2154,8 +2412,12 @@ static void pt_rebuild_hidden_img_range_cache(uint32_t cur_ic, uint64_t cur_reg_
                 p += lc->cmdsize;
             }
         }
+        local_count = pt_sort_and_merge_addr_ranges(local_ranges, local_count);
     }
     os_unfair_lock_lock(&s_hidden_img_range_lock);
+    uint64_t seq = atomic_load_explicit(&s_hidden_img_seq, memory_order_relaxed);
+    atomic_store_explicit(&s_hidden_img_seq, seq + 1U, memory_order_release);
+    atomic_thread_fence(memory_order_release);
     if (local_ranges != NULL && local_count > 0) {
         memcpy(s_hidden_img_ranges, local_ranges, (size_t)local_count * sizeof(PTPost13AddrRange));
     }
@@ -2166,6 +2428,7 @@ static void pt_rebuild_hidden_img_range_cache(uint32_t cur_ic, uint64_t cur_reg_
     atomic_store_explicit(&s_hidden_img_cached_image_count, cur_ic, memory_order_release);
     atomic_store_explicit(&s_hidden_img_cached_reg_gen, cur_reg_gen, memory_order_release);
     atomic_store_explicit(&s_hidden_img_cached_dyld_gen, cur_dyld_gen, memory_order_release);
+    atomic_store_explicit(&s_hidden_img_seq, seq + 2U, memory_order_release);
     os_unfair_lock_unlock(&s_hidden_img_range_lock);
     free(local_ranges);
 }
@@ -2183,22 +2446,47 @@ __attribute__((visibility("hidden"))) BOOL pt_is_class_in_hidden_image(Class cls
         pt_rebuild_hidden_img_range_cache(cur_ic, cur_reg_gen, cur_dyld_gen);
     }
     uintptr_t addr = (uintptr_t)cls;
-    os_unfair_lock_lock(&s_hidden_img_range_lock);
-    for (uint32_t r = 0; r < s_hidden_img_range_count; r++) {
-        if (addr >= s_hidden_img_ranges[r].start && addr < s_hidden_img_ranges[r].end) {
-            os_unfair_lock_unlock(&s_hidden_img_range_lock);
-            return YES;
+    BOOL hit = NO;
+    BOOL in_dsc = NO;
+    BOOL resolved = NO;
+    for (int retry = 0; retry < 4; retry++) {
+        uint64_t seq1 = atomic_load_explicit(&s_hidden_img_seq, memory_order_acquire);
+        if ((seq1 & 1ULL) != 0ULL) {
+            continue;
+        }
+        uint32_t cnt = s_hidden_img_range_count;
+        hit = pt_addr_ranges_contains(s_hidden_img_ranges, cnt, addr);
+        in_dsc = (!hit &&
+                  !s_hidden_img_range_overflow &&
+                  s_hidden_img_dsc_end > s_hidden_img_dsc_start &&
+                  addr >= s_hidden_img_dsc_start &&
+                  addr < s_hidden_img_dsc_end);
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t seq2 = atomic_load_explicit(&s_hidden_img_seq, memory_order_acquire);
+        if (seq1 == seq2) {
+            resolved = YES;
+            break;
         }
     }
-    BOOL in_dsc = (!s_hidden_img_range_overflow &&
-                   s_hidden_img_dsc_end > s_hidden_img_dsc_start &&
-                   addr >= s_hidden_img_dsc_start &&
-                   addr < s_hidden_img_dsc_end);
-    os_unfair_lock_unlock(&s_hidden_img_range_lock);
+    if (!resolved) {
+        os_unfair_lock_lock(&s_hidden_img_range_lock);
+        hit = pt_addr_ranges_contains(s_hidden_img_ranges, s_hidden_img_range_count, addr);
+        in_dsc = (!hit &&
+                  !s_hidden_img_range_overflow &&
+                  s_hidden_img_dsc_end > s_hidden_img_dsc_start &&
+                  addr >= s_hidden_img_dsc_start &&
+                  addr < s_hidden_img_dsc_end);
+        os_unfair_lock_unlock(&s_hidden_img_range_lock);
+    }
+    if (hit) {
+        return YES;
+    }
     if (in_dsc) {
         return NO;
     }
+    pt_enter_internal_scope();
     const char *img = class_getImageName(cls);
+    pt_leave_internal_scope();
     if (img == NULL) {
         return NO;
     }

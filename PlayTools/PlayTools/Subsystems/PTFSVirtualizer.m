@@ -599,95 +599,152 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_normalized_path_cached_c
 
     if (stripped[0] == '/') {
         char c1 = (char)tolower((unsigned char)stripped[1]);
-        if (c1 == 'a' || c1 == 'l' || c1 == 'p' || c1 == 'v' || c1 == 'u' || c1 == 'e' || c1 == 'c' || c1 == '.') {
-            typedef struct {
-                const char *prefix;
-                size_t len;
-            } pt_prefix_entry_t;
-            static const pt_prefix_entry_t always_blocked[] = {
-                PT_STR_ENTRY("/Applications/MacOver.app"),
-                PT_STR_ENTRY("/Applications/PlayCover.app"),
-                PT_STR_ENTRY("/Applications/Cydia.app"),
-                PT_STR_ENTRY("/Applications/Sileo.app"),
-                PT_STR_ENTRY("/Applications/Zebra.app"),
-                PT_STR_ENTRY("/Applications/TrollStore.app"),
-                PT_STR_ENTRY("/Applications/Dopamine.app"),
-                PT_STR_ENTRY("/Applications/palera1n.app"),
-                PT_STR_ENTRY("/Applications/Filza.app"),
-                PT_STR_ENTRY("/Library/MobileSubstrate"),
-                PT_STR_ENTRY("/Library/TweakInject"),
-                PT_STR_ENTRY("/Library/dpkg"),
-                PT_STR_ENTRY("/Library/Frameworks/CydiaSubstrate.framework"),
-                PT_STR_ENTRY("/Library/Frameworks/ElleKit.framework"),
-                PT_STR_ENTRY("/Library/Frameworks/libhooker.dylib"),
-                PT_STR_ENTRY("/Library/PreferenceBundles/LaunchInSafeMode.bundle"),
-                PT_STR_ENTRY("/private/preboot"),
-                PT_STR_ENTRY("/private/var/jb"),
-                PT_STR_ENTRY("/private/var/binpack"),
-                PT_STR_ENTRY("/private/var/checkra1n.dmg"),
-                PT_STR_ENTRY("/private/var/lib/apt"),
-                PT_STR_ENTRY("/private/var/lib/cydia"),
-                PT_STR_ENTRY("/private/var/lib/dpkg"),
-                PT_STR_ENTRY("/private/var/lib/undecimus"),
-                PT_STR_ENTRY("/private/var/containers/Bundle/tweaksupport"),
-                PT_STR_ENTRY("/private/var/containers/Bundle/iosbinpack64"),
-                PT_STR_ENTRY("/private/var/mobile/Library/palera1n"),
-                PT_STR_ENTRY("/private/var/mobile/Library/Caches/com.opa334.TrollStore"),
-                PT_STR_ENTRY("/private/var/log/apt"),
-                PT_STR_ENTRY("/private/var/log/syslog"),
-                PT_STR_ENTRY("/private/var/stash"),
-                PT_STR_ENTRY("/private/etc/apt"),
-                PT_STR_ENTRY("/private/etc/ssh"),
-                PT_STR_ENTRY("/var/jb"),
-                PT_STR_ENTRY("/var/binpack"),
-                PT_STR_ENTRY("/var/checkra1n.dmg"),
-                PT_STR_ENTRY("/var/cache/apt"),
-                PT_STR_ENTRY("/var/lib/apt"),
-                PT_STR_ENTRY("/var/lib/cydia"),
-                PT_STR_ENTRY("/var/lib/dpkg"),
-                PT_STR_ENTRY("/var/lib/undecimus"),
-                PT_STR_ENTRY("/var/containers/Bundle/tweaksupport"),
-                PT_STR_ENTRY("/var/containers/Bundle/iosbinpack64"),
-                PT_STR_ENTRY("/var/mobile/Library/palera1n"),
-                PT_STR_ENTRY("/var/mobile/Library/Caches/com.opa334.TrollStore"),
-                PT_STR_ENTRY("/var/log/apt"),
-                PT_STR_ENTRY("/var/log/syslog"),
-                PT_STR_ENTRY("/usr/lib/TweakInject"),
-                PT_STR_ENTRY("/var/jb/usr/lib/TweakInject"),
-                PT_STR_ENTRY("/private/var/jb/usr/lib/TweakInject"),
-                PT_STR_ENTRY("/usr/lib/ellekit.dylib"),
-                PT_STR_ENTRY("/usr/lib/libhooker.dylib"),
-                PT_STR_ENTRY("/usr/lib/libsubstitute.dylib"),
-                PT_STR_ENTRY("/usr/lib/SSLKillSwitch2.dylib"),
-                PT_STR_ENTRY("/usr/lib/Shadow.dylib"),
-                PT_STR_ENTRY("/usr/lib/Choicy.dylib"),
-                PT_STR_ENTRY("/usr/lib/substrate"),
-                PT_STR_ENTRY("/usr/sbin/frida-server"),
-                PT_STR_ENTRY("/usr/bin/cycript"),
-                PT_STR_ENTRY("/usr/local/bin/cycript"),
-                PT_STR_ENTRY("/usr/lib/libcycript.dylib"),
-                PT_STR_ENTRY("/usr/libexec/ssh-keysign"),
-                PT_STR_ENTRY("/usr/libexec/sftp-server"),
-                PT_STR_ENTRY("/usr/sbin/sshd"),
-                PT_STR_ENTRY("/usr/bin/sshd"),
-                PT_STR_ENTRY("/usr/bin/ssh"),
-                PT_STR_ENTRY("/etc/ssh"),
-                PT_STR_ENTRY("/etc/apt"),
-                PT_STR_ENTRY("/cores/binpack"),
-                PT_STR_ENTRY("/.installed_unc0ver"),
-                PT_STR_ENTRY("/.bootstrapped_electra"),
-                PT_STR_ENTRY("/.installed_dopamine"),
-                PT_STR_ENTRY("/.installed_palera1n"),
-                PT_STR_ENTRY("/.palera1n_strapped"),
-                PT_STR_ENTRY("/.procursus_strapped")
-            };
-            for (size_t i = 0; i < sizeof(always_blocked) / sizeof(always_blocked[0]); ++i) {
-                size_t len = always_blocked[i].len;
-                if (c1 == (char)tolower((unsigned char)always_blocked[i].prefix[1]) &&
-                    strncasecmp(stripped, always_blocked[i].prefix, len) == 0 &&
-                    (stripped[len] == '\0' || stripped[len] == '/')) {
-                    return YES;
-                }
+        typedef struct {
+            const char *prefix;
+            size_t len;
+        } pt_prefix_entry_t;
+        const pt_prefix_entry_t *entries = NULL;
+        size_t entry_count = 0U;
+        switch (c1) {
+            case 'a': {
+                static const pt_prefix_entry_t kBlockedA[] = {
+                    PT_STR_ENTRY("/Applications/MacOver.app"),
+                    PT_STR_ENTRY("/Applications/PlayCover.app"),
+                    PT_STR_ENTRY("/Applications/Cydia.app"),
+                    PT_STR_ENTRY("/Applications/Sileo.app"),
+                    PT_STR_ENTRY("/Applications/Zebra.app"),
+                    PT_STR_ENTRY("/Applications/TrollStore.app"),
+                    PT_STR_ENTRY("/Applications/Dopamine.app"),
+                    PT_STR_ENTRY("/Applications/palera1n.app"),
+                    PT_STR_ENTRY("/Applications/Filza.app"),
+                };
+                entries = kBlockedA;
+                entry_count = sizeof(kBlockedA) / sizeof(kBlockedA[0]);
+                break;
+            }
+            case 'l': {
+                static const pt_prefix_entry_t kBlockedL[] = {
+                    PT_STR_ENTRY("/Library/MobileSubstrate"),
+                    PT_STR_ENTRY("/Library/TweakInject"),
+                    PT_STR_ENTRY("/Library/dpkg"),
+                    PT_STR_ENTRY("/Library/Frameworks/CydiaSubstrate.framework"),
+                    PT_STR_ENTRY("/Library/Frameworks/ElleKit.framework"),
+                    PT_STR_ENTRY("/Library/Frameworks/libhooker.dylib"),
+                    PT_STR_ENTRY("/Library/PreferenceBundles/LaunchInSafeMode.bundle"),
+                };
+                entries = kBlockedL;
+                entry_count = sizeof(kBlockedL) / sizeof(kBlockedL[0]);
+                break;
+            }
+            case 'p': {
+                static const pt_prefix_entry_t kBlockedP[] = {
+                    PT_STR_ENTRY("/private/preboot"),
+                    PT_STR_ENTRY("/private/var/jb"),
+                    PT_STR_ENTRY("/private/var/binpack"),
+                    PT_STR_ENTRY("/private/var/checkra1n.dmg"),
+                    PT_STR_ENTRY("/private/var/lib/apt"),
+                    PT_STR_ENTRY("/private/var/lib/cydia"),
+                    PT_STR_ENTRY("/private/var/lib/dpkg"),
+                    PT_STR_ENTRY("/private/var/lib/undecimus"),
+                    PT_STR_ENTRY("/private/var/containers/Bundle/tweaksupport"),
+                    PT_STR_ENTRY("/private/var/containers/Bundle/iosbinpack64"),
+                    PT_STR_ENTRY("/private/var/mobile/Library/palera1n"),
+                    PT_STR_ENTRY("/private/var/mobile/Library/Caches/com.opa334.TrollStore"),
+                    PT_STR_ENTRY("/private/var/log/apt"),
+                    PT_STR_ENTRY("/private/var/log/syslog"),
+                    PT_STR_ENTRY("/private/var/stash"),
+                    PT_STR_ENTRY("/private/etc/apt"),
+                    PT_STR_ENTRY("/private/etc/ssh"),
+                    PT_STR_ENTRY("/private/var/jb/usr/lib/TweakInject"),
+                };
+                entries = kBlockedP;
+                entry_count = sizeof(kBlockedP) / sizeof(kBlockedP[0]);
+                break;
+            }
+            case 'v': {
+                static const pt_prefix_entry_t kBlockedV[] = {
+                    PT_STR_ENTRY("/var/jb"),
+                    PT_STR_ENTRY("/var/binpack"),
+                    PT_STR_ENTRY("/var/checkra1n.dmg"),
+                    PT_STR_ENTRY("/var/cache/apt"),
+                    PT_STR_ENTRY("/var/lib/apt"),
+                    PT_STR_ENTRY("/var/lib/cydia"),
+                    PT_STR_ENTRY("/var/lib/dpkg"),
+                    PT_STR_ENTRY("/var/lib/undecimus"),
+                    PT_STR_ENTRY("/var/containers/Bundle/tweaksupport"),
+                    PT_STR_ENTRY("/var/containers/Bundle/iosbinpack64"),
+                    PT_STR_ENTRY("/var/mobile/Library/palera1n"),
+                    PT_STR_ENTRY("/var/mobile/Library/Caches/com.opa334.TrollStore"),
+                    PT_STR_ENTRY("/var/log/apt"),
+                    PT_STR_ENTRY("/var/log/syslog"),
+                    PT_STR_ENTRY("/var/jb/usr/lib/TweakInject"),
+                };
+                entries = kBlockedV;
+                entry_count = sizeof(kBlockedV) / sizeof(kBlockedV[0]);
+                break;
+            }
+            case 'u': {
+                static const pt_prefix_entry_t kBlockedU[] = {
+                    PT_STR_ENTRY("/usr/lib/TweakInject"),
+                    PT_STR_ENTRY("/usr/lib/ellekit.dylib"),
+                    PT_STR_ENTRY("/usr/lib/libhooker.dylib"),
+                    PT_STR_ENTRY("/usr/lib/libsubstitute.dylib"),
+                    PT_STR_ENTRY("/usr/lib/SSLKillSwitch2.dylib"),
+                    PT_STR_ENTRY("/usr/lib/Shadow.dylib"),
+                    PT_STR_ENTRY("/usr/lib/Choicy.dylib"),
+                    PT_STR_ENTRY("/usr/lib/substrate"),
+                    PT_STR_ENTRY("/usr/sbin/frida-server"),
+                    PT_STR_ENTRY("/usr/bin/cycript"),
+                    PT_STR_ENTRY("/usr/local/bin/cycript"),
+                    PT_STR_ENTRY("/usr/lib/libcycript.dylib"),
+                    PT_STR_ENTRY("/usr/libexec/ssh-keysign"),
+                    PT_STR_ENTRY("/usr/libexec/sftp-server"),
+                    PT_STR_ENTRY("/usr/sbin/sshd"),
+                    PT_STR_ENTRY("/usr/bin/sshd"),
+                    PT_STR_ENTRY("/usr/bin/ssh"),
+                };
+                entries = kBlockedU;
+                entry_count = sizeof(kBlockedU) / sizeof(kBlockedU[0]);
+                break;
+            }
+            case 'e': {
+                static const pt_prefix_entry_t kBlockedE[] = {
+                    PT_STR_ENTRY("/etc/ssh"),
+                    PT_STR_ENTRY("/etc/apt"),
+                };
+                entries = kBlockedE;
+                entry_count = sizeof(kBlockedE) / sizeof(kBlockedE[0]);
+                break;
+            }
+            case 'c': {
+                static const pt_prefix_entry_t kBlockedC[] = {
+                    PT_STR_ENTRY("/cores/binpack"),
+                };
+                entries = kBlockedC;
+                entry_count = sizeof(kBlockedC) / sizeof(kBlockedC[0]);
+                break;
+            }
+            case '.': {
+                static const pt_prefix_entry_t kBlockedDot[] = {
+                    PT_STR_ENTRY("/.installed_unc0ver"),
+                    PT_STR_ENTRY("/.bootstrapped_electra"),
+                    PT_STR_ENTRY("/.installed_dopamine"),
+                    PT_STR_ENTRY("/.installed_palera1n"),
+                    PT_STR_ENTRY("/.palera1n_strapped"),
+                    PT_STR_ENTRY("/.procursus_strapped"),
+                };
+                entries = kBlockedDot;
+                entry_count = sizeof(kBlockedDot) / sizeof(kBlockedDot[0]);
+                break;
+            }
+            default:
+                break;
+        }
+        for (size_t i = 0; i < entry_count; ++i) {
+            size_t len = entries[i].len;
+            if (strncasecmp(stripped, entries[i].prefix, len) == 0 &&
+                (stripped[len] == '\0' || stripped[len] == '/')) {
+                return YES;
             }
         }
     }

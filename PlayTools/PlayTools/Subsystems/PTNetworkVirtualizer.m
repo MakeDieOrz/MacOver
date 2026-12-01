@@ -196,13 +196,11 @@ static BOOL ps_trust_accepted_by_custom_ca(SecTrustRef serverTrust, NSString *ho
     if (!snap.mitmAllowPinningBypass && ps_trust_state_is_anchors_only(serverTrust)) {
         return NO;
     }
-    if (!snap.mitmAllHosts) {
-        BOOL inScope = (host.length > 0)
-            ? ps_host_matches_mitm_scope(host, snap)
-            : ps_should_apply_custom_ca_for_trust(serverTrust, snap);
-        if (!inScope) {
-            return NO;
-        }
+    BOOL inScope = (host.length > 0)
+        ? ps_host_matches_mitm_scope(host, snap)
+        : ps_should_apply_custom_ca_for_trust(serverTrust, snap);
+    if (!inScope) {
+        return NO;
     }
     return ps_evaluate_trust_with_custom_anchors(serverTrust, snap, NULL);
 }
@@ -234,9 +232,7 @@ static void ps_handle_server_trust_challenge(
     PSNetworkRuleSnapshot *snap = [PTSafeMode isActive] ? nil : ps_get_network_snapshot();
     BOOL inCustomCAScope = NO;
     if (snap != nil && snap.customCertificates.count > 0) {
-        if (snap.mitmAllHosts) {
-            inCustomCAScope = YES;
-        } else if (host.length > 0) {
+        if (host.length > 0) {
             inCustomCAScope = ps_host_matches_mitm_scope(host, snap);
         } else {
             inCustomCAScope = ps_should_apply_custom_ca_for_trust(serverTrust, snap);
@@ -891,9 +887,9 @@ __attribute__((visibility("hidden")))
     BOOL needsCustomSession = (snap != nil &&
                                (snap.customCertificates.count > 0 ||
                                 snap.activeProxyDictionary.count > 0 ||
-                                (snap.enabled && (snap.hostRules.count > 0 ||
-                                                  snap.urlRules.count > 0 ||
-                                                  snap.regexRules.count > 0))));
+                                (snap.enabled && (snap.hostRuleCount > 0 ||
+                                                  snap.urlRuleCount > 0 ||
+                                                  snap.regexRuleCount > 0))));
     if (!needsCustomSession) {
         NSURLSession *stale = nil;
         os_unfair_lock_lock(&s_ptSharedSessionLock);
@@ -1060,7 +1056,7 @@ __attribute__((visibility("hidden")))
                 return NO;
             }
             BOOL mitmDecrypted = (snap.customCertificates.count > 0 &&
-                                  (snap.mitmAllHosts || ps_host_matches_mitm_scope(host, snap)));
+                                  ps_host_matches_mitm_scope(host, snap));
             if (mitmDecrypted || ps_should_block_host_cstr(hostCStr) != 0) {
                 // MITM-decrypted HTTPS (full URL/regex/MOCK-200) and host-blocked CONNECT tunnels
                 // are enforced and recorded by LocalMITMProxyServer.
@@ -1173,11 +1169,11 @@ __attribute__((visibility("hidden"))) void ps_install_network_blocker_hooks(void
     [NSURLProtocol registerClass:[PTNetworkBlockProtocol class]];
     PSNetworkRuleSnapshot *snap = ps_get_network_snapshot();
     if (snap != nil && snap.enabled &&
-        (snap.hostRules.count > 0 || snap.urlRules.count > 0 || snap.regexRules.count > 0)) {
+        (snap.hostRuleCount > 0 || snap.urlRuleCount > 0 || snap.regexRuleCount > 0)) {
         PT_DEBUG_TRACE("network", "installing network blocker hooks hosts=%lu urls=%lu regex=%lu",
-                       (unsigned long)snap.hostRules.count,
-                       (unsigned long)snap.urlRules.count,
-                       (unsigned long)snap.regexRules.count);
+                       (unsigned long)snap.hostRuleCount,
+                       (unsigned long)snap.urlRuleCount,
+                       (unsigned long)snap.regexRuleCount);
     }
     Class cfgCls = objc_getClass("NSURLSessionConfiguration");
     ps_swizzle_class_method(cfgCls, @selector(defaultSessionConfiguration), @selector(pm_defaultSessionConfiguration));
@@ -1292,22 +1288,36 @@ __attribute__((visibility("hidden"))) void ps_install_webkit_network_hooks_if_lo
     static os_unfair_lock s_wkNetHookLock = OS_UNFAIR_LOCK_INIT;
     static BOOL s_wkDataStoreHooked = NO;
     static BOOL s_wkWebViewNetHooked = NO;
+    static _Atomic bool s_wk_net_all_done = false;
+    if (atomic_load_explicit(&s_wk_net_all_done, memory_order_acquire)) {
+        return;
+    }
 
-    Class dsCls = objc_getClass("WKWebsiteDataStore");
-    Class wkCls = objc_getClass("WKWebView");
+    Class dsCls = Nil;
+    Class wkCls = Nil;
     BOOL needDS = NO;
     BOOL needWK = NO;
 
     os_unfair_lock_lock(&s_wkNetHookLock);
-    if (dsCls != Nil && !s_wkDataStoreHooked) {
-        s_wkDataStoreHooked = YES;
-        needDS = YES;
+    if (!s_wkDataStoreHooked) {
+        dsCls = objc_getClass("WKWebsiteDataStore");
+        if (dsCls != Nil) {
+            s_wkDataStoreHooked = YES;
+            needDS = YES;
+        }
     }
-    if (wkCls != Nil && !s_wkWebViewNetHooked) {
-        s_wkWebViewNetHooked = YES;
-        needWK = YES;
+    if (!s_wkWebViewNetHooked) {
+        wkCls = objc_getClass("WKWebView");
+        if (wkCls != Nil) {
+            s_wkWebViewNetHooked = YES;
+            needWK = YES;
+        }
     }
+    BOOL wkNetAllDone = (s_wkDataStoreHooked && s_wkWebViewNetHooked);
     os_unfair_lock_unlock(&s_wkNetHookLock);
+    if (wkNetAllDone) {
+        atomic_store_explicit(&s_wk_net_all_done, true, memory_order_release);
+    }
 
     if (needDS) {
         SEL defSel = NSSelectorFromString(@"defaultDataStore");
@@ -1709,7 +1719,7 @@ static NW_RETURNS_RETAINED nw_connection_t pt_nw_connection_create(
     PSNetworkRuleSnapshot *snap = [PTSafeMode isActive] ? nil : ps_get_network_snapshot();
     BOOL hasProxy = (snap != nil && snap.proxyHost.length > 0 && snap.proxyPort > 0);
     BOOL hasRules = (snap != nil && snap.enabled &&
-                     (snap.hostRules.count > 0 || snap.urlRules.count > 0 || snap.regexRules.count > 0));
+                     (snap.hostRuleCount > 0 || snap.urlRuleCount > 0 || snap.regexRuleCount > 0));
     if (hasProxy || hasRules) {
         nw_endpoint_type_t endpointType = nw_endpoint_get_type(endpoint);
         const char *host = NULL;
@@ -1762,8 +1772,9 @@ static NW_RETURNS_RETAINED nw_connection_t pt_nw_connection_create(
                 if (!shouldBlockUDP && snap.isBuiltInMITM && hasProxy && port == 443) {
                     // Force QUIC/HTTP3 over UDP/443 to fail over to TCP/HTTPS so traffic
                     // traverses LocalMITMProxyServer when MITM or network rules are active.
-                    if (hasRules || snap.mitmAllHosts ||
-                        (host != NULL && ps_host_matches_mitm_scope([NSString stringWithUTF8String:host], snap))) {
+                    if (hasRules ||
+                        (host != NULL && ps_host_matches_mitm_scope([NSString stringWithUTF8String:host], snap)) ||
+                        (host == NULL && snap.mitmAllHosts)) {
                         shouldBlockUDP = YES;
                     }
                 }
@@ -1898,27 +1909,35 @@ static CFArrayRef _Nullable pt_CNCopySupportedInterfaces(void) CF_RETURNS_RETAIN
 @end
 
 __attribute__((visibility("hidden"))) void ps_install_coretelephony_hooks_if_loaded(void) {
-    Class ctCls = objc_getClass("CTTelephonyNetworkInfo");
-    if (ctCls != Nil) {
-        static dispatch_once_t ctOnce;
-        dispatch_once(&ctOnce, ^{
-            SEL provSel = sel_registerName("serviceSubscriberCellularProviders");
-            if (class_getInstanceMethod(ctCls, provSel) != NULL) {
-                ps_swizzle_instance_method(ctCls,
-                                           provSel,
-                                           @selector(pm_ps_ct_serviceSubscriberCellularProviders));
-            }
-        });
+    static _Atomic bool s_ct_info_done = false;
+    static _Atomic bool s_ct_carrier_done = false;
+    if (!atomic_load_explicit(&s_ct_info_done, memory_order_acquire)) {
+        Class ctCls = objc_getClass("CTTelephonyNetworkInfo");
+        if (ctCls != Nil) {
+            static dispatch_once_t ctOnce;
+            dispatch_once(&ctOnce, ^{
+                SEL provSel = sel_registerName("serviceSubscriberCellularProviders");
+                if (class_getInstanceMethod(ctCls, provSel) != NULL) {
+                    ps_swizzle_instance_method(ctCls,
+                                               provSel,
+                                               @selector(pm_ps_ct_serviceSubscriberCellularProviders));
+                }
+                atomic_store_explicit(&s_ct_info_done, true, memory_order_release);
+            });
+        }
     }
-    Class carrierCls = objc_getClass("CTCarrier");
-    if (carrierCls != Nil) {
-        static dispatch_once_t carrierOnce;
-        dispatch_once(&carrierOnce, ^{
-            SEL voipSel = sel_registerName("allowsVOIP");
-            if (class_getInstanceMethod(carrierCls, voipSel) != NULL) {
-                ps_swizzle_instance_method(carrierCls, voipSel, @selector(pm_ps_ct_allowsVOIP));
-            }
-        });
+    if (!atomic_load_explicit(&s_ct_carrier_done, memory_order_acquire)) {
+        Class carrierCls = objc_getClass("CTCarrier");
+        if (carrierCls != Nil) {
+            static dispatch_once_t carrierOnce;
+            dispatch_once(&carrierOnce, ^{
+                SEL voipSel = sel_registerName("allowsVOIP");
+                if (class_getInstanceMethod(carrierCls, voipSel) != NULL) {
+                    ps_swizzle_instance_method(carrierCls, voipSel, @selector(pm_ps_ct_allowsVOIP));
+                }
+                atomic_store_explicit(&s_ct_carrier_done, true, memory_order_release);
+            });
+        }
     }
 }
 

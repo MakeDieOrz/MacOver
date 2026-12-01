@@ -2025,17 +2025,22 @@ static inline BOOL pt_is_playtools_injected_method(Method m, SEL sel) {
     return pt_is_address_in_playtools(imp) || pt_is_swizzled_orig_imp(imp);
 }
 
-#define PT_SWIZZLED_METHOD_BACKUP_CAP 1024U
+#define PT_SWIZZLED_METHOD_BACKUP_SLOTS 2048U
 typedef struct {
     Method orig_method;
     Method backup_method;
     IMP hook_imp;
     IMP orig_imp;
-} pt_swizzled_method_backup_entry_t;
+    _Atomic uint64_t seq;
+} pt_swizzled_method_backup_slot_t;
 
 static os_unfair_lock s_swizzled_method_backups_lock = OS_UNFAIR_LOCK_INIT;
-static pt_swizzled_method_backup_entry_t s_swizzled_method_backups[PT_SWIZZLED_METHOD_BACKUP_CAP];
-static size_t s_swizzled_method_backups_count = 0;
+static pt_swizzled_method_backup_slot_t s_swizzled_method_backup_slots[PT_SWIZZLED_METHOD_BACKUP_SLOTS];
+
+static inline size_t pt_swizzled_method_hash(uintptr_t key) {
+    uint64_t h = ((uint64_t)(key >> 2) * 11400714819323198485ULL);
+    return (size_t)((h >> 53) & (PT_SWIZZLED_METHOD_BACKUP_SLOTS - 1U));
+}
 
 __attribute__((visibility("hidden"))) void pt_register_swizzled_method_backup(Method orig_method,
                                                                               Method backup_method,
@@ -2044,23 +2049,24 @@ __attribute__((visibility("hidden"))) void pt_register_swizzled_method_backup(Me
     if (orig_method == NULL || backup_method == NULL || hook_imp == NULL || orig_imp == NULL) {
         return;
     }
+    uintptr_t key = (uintptr_t)orig_method;
+    size_t start = pt_swizzled_method_hash(key);
     os_unfair_lock_lock(&s_swizzled_method_backups_lock);
-    for (size_t i = 0; i < s_swizzled_method_backups_count; i++) {
-        if (s_swizzled_method_backups[i].orig_method == orig_method) {
-            s_swizzled_method_backups[i].backup_method = backup_method;
-            s_swizzled_method_backups[i].hook_imp = hook_imp;
-            s_swizzled_method_backups[i].orig_imp = orig_imp;
-            os_unfair_lock_unlock(&s_swizzled_method_backups_lock);
-            return;
+    for (size_t probe = 0; probe < PT_SWIZZLED_METHOD_BACKUP_SLOTS; probe++) {
+        size_t idx = (start + probe) & (PT_SWIZZLED_METHOD_BACKUP_SLOTS - 1U);
+        pt_swizzled_method_backup_slot_t *slot = &s_swizzled_method_backup_slots[idx];
+        Method cur = slot->orig_method;
+        if (cur == orig_method || cur == NULL) {
+            uint64_t s = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+            atomic_store_explicit(&slot->seq, s + 1U, memory_order_release);
+            atomic_thread_fence(memory_order_release);
+            slot->orig_method = orig_method;
+            slot->backup_method = backup_method;
+            slot->hook_imp = hook_imp;
+            slot->orig_imp = orig_imp;
+            atomic_store_explicit(&slot->seq, s + 2U, memory_order_release);
+            break;
         }
-    }
-    if (s_swizzled_method_backups_count < PT_SWIZZLED_METHOD_BACKUP_CAP) {
-        s_swizzled_method_backups[s_swizzled_method_backups_count++] = (pt_swizzled_method_backup_entry_t){
-            .orig_method = orig_method,
-            .backup_method = backup_method,
-            .hook_imp = hook_imp,
-            .orig_imp = orig_imp,
-        };
     }
     os_unfair_lock_unlock(&s_swizzled_method_backups_lock);
 }
@@ -2072,19 +2078,54 @@ static BOOL pt_lookup_swizzled_method_backup(Method m,
     if (m == NULL) {
         return NO;
     }
-    BOOL found = NO;
-    os_unfair_lock_lock(&s_swizzled_method_backups_lock);
-    for (size_t i = 0; i < s_swizzled_method_backups_count; i++) {
-        if (s_swizzled_method_backups[i].orig_method == m) {
-            if (out_backup != NULL) *out_backup = s_swizzled_method_backups[i].backup_method;
-            if (out_hook != NULL) *out_hook = s_swizzled_method_backups[i].hook_imp;
-            if (out_orig != NULL) *out_orig = s_swizzled_method_backups[i].orig_imp;
-            found = YES;
-            break;
+    uintptr_t key = (uintptr_t)m;
+    size_t start = pt_swizzled_method_hash(key);
+    for (size_t probe = 0; probe < PT_SWIZZLED_METHOD_BACKUP_SLOTS; probe++) {
+        size_t idx = (start + probe) & (PT_SWIZZLED_METHOD_BACKUP_SLOTS - 1U);
+        pt_swizzled_method_backup_slot_t *slot = &s_swizzled_method_backup_slots[idx];
+        Method cur = NULL;
+        Method bk = NULL;
+        IMP hk = NULL;
+        IMP og = NULL;
+        BOOL resolved = NO;
+        for (int retry = 0; retry < 4; retry++) {
+            uint64_t s1 = atomic_load_explicit(&slot->seq, memory_order_acquire);
+            if ((s1 & 1ULL) != 0ULL) {
+                continue;
+            }
+            if (s1 == 0ULL) {
+                return NO;
+            }
+            cur = slot->orig_method;
+            bk = slot->backup_method;
+            hk = slot->hook_imp;
+            og = slot->orig_imp;
+            atomic_thread_fence(memory_order_acquire);
+            uint64_t s2 = atomic_load_explicit(&slot->seq, memory_order_acquire);
+            if (s1 == s2) {
+                resolved = YES;
+                break;
+            }
+        }
+        if (!resolved) {
+            os_unfair_lock_lock(&s_swizzled_method_backups_lock);
+            cur = slot->orig_method;
+            bk = slot->backup_method;
+            hk = slot->hook_imp;
+            og = slot->orig_imp;
+            os_unfair_lock_unlock(&s_swizzled_method_backups_lock);
+        }
+        if (cur == NULL) {
+            return NO;
+        }
+        if (cur == m) {
+            if (out_backup != NULL) *out_backup = bk;
+            if (out_hook != NULL) *out_hook = hk;
+            if (out_orig != NULL) *out_orig = og;
+            return YES;
         }
     }
-    os_unfair_lock_unlock(&s_swizzled_method_backups_lock);
-    return found;
+    return NO;
 }
 
 static IMP pt_resolve_guest_visible_swizzled_imp(Method m, IMP imp) {
@@ -3139,6 +3180,18 @@ static pt_shadow_mach_header_entry_t s_shadow_mh_entries[PT_MAX_SHADOW_MACH_HEAD
 static uint32_t s_shadow_mh_count = 0;
 static _Atomic uint32_t s_shadow_mh_count_atomic = 0;
 
+#define PT_NO_SHADOW_MH_SLOTS 256U
+typedef struct {
+    _Atomic(uintptr_t) mh;
+    _Atomic(uint64_t) tag;
+} pt_no_shadow_mh_slot_t;
+static pt_no_shadow_mh_slot_t s_no_shadow_mh_cache[PT_NO_SHADOW_MH_SLOTS];
+
+static inline size_t pt_no_shadow_mh_slot_idx(uintptr_t mh_ptr) {
+    uint64_t h = ((uint64_t)(mh_ptr >> 4) * 11400714819323198485ULL);
+    return (size_t)((h >> 56) & (PT_NO_SHADOW_MH_SLOTS - 1U));
+}
+
 static BOOL pt_lc_dylib_name_should_drop(const char *name) {
     if (name == NULL || name[0] == '\0') {
         return NO;
@@ -3442,6 +3495,10 @@ const struct mach_header *pt_maybe_shadow_mach_header(const struct mach_header *
     if (real_mh == NULL || !pt_is_valid_user_pointer((const void *)real_mh)) {
         return real_mh;
     }
+    const struct mach_header_64 *mh64 = (const struct mach_header_64 *)real_mh;
+    if (mh64->magic == MH_MAGIC_64 && (mh64->flags & MH_DYLIB_IN_CACHE) != 0) {
+        return real_mh;
+    }
     if (atomic_load_explicit(&s_shadow_mh_count_atomic, memory_order_acquire) > 0) {
         os_unfair_lock_lock(&s_shadow_mh_lock);
         for (uint32_t i = 0; i < s_shadow_mh_count; i++) {
@@ -3455,8 +3512,38 @@ const struct mach_header *pt_maybe_shadow_mach_header(const struct mach_header *
         os_unfair_lock_unlock(&s_shadow_mh_lock);
     }
 
-    const struct mach_header_64 *mh64 = (const struct mach_header_64 *)real_mh;
+    uint64_t cur_tag = 0;
+    size_t neg_idx = 0;
+    BOOL can_cache_negative = (atomic_load_explicit(&s_pt_loaded, memory_order_acquire) &&
+                               atomic_load_explicit(&s_pt_bypass_inited, memory_order_acquire));
+    if (can_cache_negative) {
+        uint64_t dyld_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
+        uint64_t reg_gen = pt_hidden_registry_generation();
+        uint64_t clamp = (uint64_t)pt_get_compat_version_clamp();
+        cur_tag = ((dyld_gen << 32) ^ (reg_gen << 12) ^ (clamp << 1)) | 1ULL;
+        neg_idx = pt_no_shadow_mh_slot_idx((uintptr_t)real_mh);
+        pt_no_shadow_mh_slot_t *slot = &s_no_shadow_mh_cache[neg_idx];
+        uint64_t t1 = atomic_load_explicit(&slot->tag, memory_order_acquire);
+        if (t1 == cur_tag) {
+            uintptr_t m = atomic_load_explicit(&slot->mh, memory_order_acquire);
+            atomic_thread_fence(memory_order_acquire);
+            uint64_t t2 = atomic_load_explicit(&slot->tag, memory_order_acquire);
+            if (t1 == t2 && m == (uintptr_t)real_mh) {
+                return real_mh;
+            }
+        }
+    }
+
     if (!pt_mach_header_64_needs_shadow(mh64)) {
+        if (can_cache_negative) {
+            pt_no_shadow_mh_slot_t *slot = &s_no_shadow_mh_cache[neg_idx];
+            os_unfair_lock_lock(&s_shadow_mh_lock);
+            atomic_store_explicit(&slot->tag, 0ULL, memory_order_release);
+            atomic_thread_fence(memory_order_release);
+            atomic_store_explicit(&slot->mh, (uintptr_t)real_mh, memory_order_release);
+            atomic_store_explicit(&slot->tag, cur_tag, memory_order_release);
+            os_unfair_lock_unlock(&s_shadow_mh_lock);
+        }
         return real_mh;
     }
 
@@ -3668,14 +3755,14 @@ static void pt_try_sanitize_mach_header_page0_impl(const struct mach_header *mh,
     if ((mh64->flags & 0x80000000U) != 0U) {
         return;
     }
-    os_unfair_lock_lock(&s_inplace_mh_lock);
-    for (size_t i = 0; i < s_inplace_mh_checked_count; i++) {
-        if (s_inplace_mh_checked[i] == mh) {
-            os_unfair_lock_unlock(&s_inplace_mh_lock);
-            return;
-        }
-    }
     if (!allow_early_exec_page) {
+        os_unfair_lock_lock(&s_inplace_mh_lock);
+        for (size_t i = 0; i < s_inplace_mh_checked_count; i++) {
+            if (s_inplace_mh_checked[i] == mh) {
+                os_unfair_lock_unlock(&s_inplace_mh_lock);
+                return;
+            }
+        }
         if (s_inplace_mh_checked_count >= s_inplace_mh_checked_cap) {
             size_t new_cap = (s_inplace_mh_checked_cap == 0U) ? 64U : (s_inplace_mh_checked_cap * 2U);
             if (new_cap <= 16384U) {
@@ -3690,8 +3777,8 @@ static void pt_try_sanitize_mach_header_page0_impl(const struct mach_header *mh,
         if (s_inplace_mh_checked_count < s_inplace_mh_checked_cap) {
             s_inplace_mh_checked[s_inplace_mh_checked_count++] = mh;
         }
+        os_unfair_lock_unlock(&s_inplace_mh_lock);
     }
-    os_unfair_lock_unlock(&s_inplace_mh_lock);
 
     if (pt_is_hidden_dyld_image_header(mh)) {
         return;
@@ -4168,13 +4255,19 @@ static const char *pt_dyld_image_path_containing_address(const void *addr) {
         addr = pt_resolve_interposed_target(addr);
     }
     const char *path = dyld_image_path_containing_address(addr);
-    const struct mach_header *hdr = hide ? dyld_image_header_containing_address(addr) : NULL;
-    if (hide && ((hdr != NULL && pt_is_hidden_dyld_image_header(hdr)) ||
-                 (path != NULL && pt_should_hide_dyld_image(path)))) {
-        return pt_fallback_system_image_path();
-    }
-    if (path != NULL && hide) {
-        return pt_sanitize_image_path_for_app(path);
+    if (hide) {
+        if (path != NULL && pt_should_hide_dyld_image(path)) {
+            return pt_fallback_system_image_path();
+        }
+        if (pt_registered_hidden_image_header_count() > 0) {
+            const struct mach_header *hdr = dyld_image_header_containing_address(addr);
+            if (hdr != NULL && pt_is_hidden_dyld_image_header(hdr)) {
+                return pt_fallback_system_image_path();
+            }
+        }
+        if (path != NULL) {
+            return pt_sanitize_image_path_for_app(path);
+        }
     }
     return path;
 }
@@ -4211,6 +4304,17 @@ static int pt_dladdr(const void *addr, Dl_info *info) {
                  !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
     const void *orig_addr = addr;
     if (hide) {
+        // C-interposed / PT_DLSYM functions and cloaked PlayTools code reside in
+        // hidden VM ranges outside the dyld shared cache. Returning 0 keeps
+        // dladdr consistent with vm_region_64 and write(EFAULT), while ObjC
+        // swizzled IMPs still resolve to their original framework symbols.
+        if (!pt_is_swizzled_hook_imp(orig_addr) &&
+            (pt_is_c_interposed_replacement(orig_addr) || pt_is_address_in_playtools(orig_addr))) {
+            if (info != NULL) {
+                memset(info, 0, sizeof(*info));
+            }
+            return 0;
+        }
         addr = pt_resolve_interposed_target(addr);
     }
     int ret = dladdr(addr, info);
@@ -4231,12 +4335,12 @@ static int pt_dladdr(const void *addr, Dl_info *info) {
                     fb_path = pt_sanitize_image_path_for_app(name0);
                 }
             }
-            if (fb_hdr != NULL && fb_path != NULL) {
-                info->dli_fname = fb_path;
-                info->dli_fbase = (void *)fb_hdr;
-            } else {
-                info->dli_fname = "/System/Library/Frameworks/UIKit.framework/UIKit";
+            if (fb_hdr == NULL || fb_path == NULL || (uintptr_t)fb_hdr > stripped_addr) {
+                memset(info, 0, sizeof(*info));
+                return 0;
             }
+            info->dli_fname = fb_path;
+            info->dli_fbase = (void *)fb_hdr;
             info->dli_sname = NULL;
             info->dli_saddr = NULL;
         } else {
@@ -4252,7 +4356,10 @@ static int pt_dladdr(const void *addr, Dl_info *info) {
             } else if (addr != orig_addr &&
                        info->dli_saddr != NULL &&
                        pt_strip_code_ptr(info->dli_saddr) == pt_strip_code_ptr(addr)) {
-                info->dli_saddr = (void *)pt_strip_code_ptr(orig_addr);
+                const void *stripped_orig = pt_strip_code_ptr(orig_addr);
+                if (info->dli_fbase == NULL || (uintptr_t)stripped_orig >= (uintptr_t)info->dli_fbase) {
+                    info->dli_saddr = (void *)stripped_orig;
+                }
             }
         }
     }
@@ -4288,15 +4395,147 @@ static BOOL ps_hook_nsobject_conformsToProtocol_cls(__unsafe_unretained id self,
     return s_orig_nsobject_conformsToProtocol_cls ? s_orig_nsobject_conformsToProtocol_cls(self, _cmd, proto) : NO;
 }
 
+#define PT_HIDDEN_STATIC_SEL_SLOTS 512U
+static SEL s_hidden_static_sel_set[PT_HIDDEN_STATIC_SEL_SLOTS];
+
+static inline size_t pt_static_sel_hash(SEL s) {
+    uint64_t h = ((uint64_t)(((uintptr_t)s) >> 2) * 11400714819323198485ULL);
+    return (size_t)((h >> 55) & (PT_HIDDEN_STATIC_SEL_SLOTS - 1U));
+}
+
+static void pt_init_hidden_static_sel_set(void) {
+    static const char *const kStaticHiddenSelectors[] = {
+        // MTLDevice (base)
+        "isLowPower",
+        "isHeadless",
+        "isRemovable",
+        "location",
+        "locationNumber",
+        "peerGroupID",
+        "peerIndex",
+        "peerCount",
+        // MTLDevice (compat13)
+        "recommendedMaxWorkingSetSize",
+        "architecture",
+        "supportsBCTextureCompression",
+        "supports32BitFloatFiltering",
+        "supports32BitMSAA",
+        "supportsRaytracing",
+        "supportsRaytracingFromRender",
+        "supportsPrimitiveMotionBlur",
+        "supportsFunctionPointers",
+        "supportsFunctionPointersFromRender",
+        "supportsDynamicLibraries",
+        "supportsRenderDynamicLibraries",
+        "supportsPullModelInterpolation",
+        "supportsShaderBarycentricCoordinates",
+        "areBarycentricCoordsSupported",
+        "supportsQueryTextureLOD",
+        "supportsCounterSampling:",
+        "counterSets",
+        "sparseTileSizeInBytes",
+        // pt_is_hidden_macos_only_method exact selectors
+        "macCatalystVersionIsAtLeastVersion:",
+        "macCatalystVersion",
+        "automaticTerminationSupportEnabled",
+        "setAutomaticTerminationSupportEnabled:",
+        "disableAutomaticTermination:",
+        "enableAutomaticTermination:",
+        "disableSuddenTermination",
+        "enableSuddenTermination",
+        "titlebar",
+        "toggleKeymapEditor:",
+        "rotateView:",
+        // pt_is_hidden_post13_7_method instance + class exact selectors
+        "addAction:forControlEvents:",
+        "removeAction:forControlEvents:",
+        "removeActionForIdentifier:forControlEvents:",
+        "enumerateEventHandlers:",
+        "contextMenuInteraction",
+        "isContextMenuInteractionEnabled",
+        "setContextMenuInteractionEnabled:",
+        "showsMenuAsPrimaryAction",
+        "setShowsMenuAsPrimaryAction:",
+        "initWithFrame:primaryAction:",
+        "menu",
+        "setMenu:",
+        "isiOSAppOnMac",
+        "isiOSAppOnVision",
+        "sizeRestrictions",
+        "activeAppearance",
+        "toolbarItemPresentationSize",
+        "accuracyAuthorization",
+        "requestTemporaryFullAccuracyAuthorizationWithPurposeKey:completion:",
+        "libraryType",
+        "setLibraryType:",
+        "preserveInvariance",
+        "setPreserveInvariance:",
+        "preferredFrameRateRange",
+        "setPreferredFrameRateRange:",
+        "buttonWithType:primaryAction:",
+        "systemButtonWithPrimaryAction:",
+        "actionWithHandler:",
+        "shouldMonitorBackgroundEvents",
+        "setShouldMonitorBackgroundEvents:",
+        "systemImageNamed:variableValue:withConfiguration:",
+    };
+    for (size_t i = 0; i < sizeof(kStaticHiddenSelectors) / sizeof(kStaticHiddenSelectors[0]); i++) {
+        SEL s = sel_registerName(kStaticHiddenSelectors[i]);
+        if (s == NULL) {
+            continue;
+        }
+        size_t slot = pt_static_sel_hash(s);
+        while (s_hidden_static_sel_set[slot] != NULL && s_hidden_static_sel_set[slot] != s) {
+            slot = (slot + 1U) & (PT_HIDDEN_STATIC_SEL_SLOTS - 1U);
+        }
+        s_hidden_static_sel_set[slot] = s;
+    }
+}
+
+static inline BOOL pt_is_in_hidden_static_sel_set(SEL aSelector) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        pt_init_hidden_static_sel_set();
+    });
+    size_t slot = pt_static_sel_hash(aSelector);
+    for (size_t probe = 0; probe < PT_HIDDEN_STATIC_SEL_SLOTS; probe++) {
+        SEL cur = s_hidden_static_sel_set[slot];
+        if (cur == NULL) {
+            return NO;
+        }
+        if (cur == aSelector) {
+            return YES;
+        }
+        slot = (slot + 1U) & (PT_HIDDEN_STATIC_SEL_SLOTS - 1U);
+    }
+    return NO;
+}
+
 static inline BOOL ps_should_hide_selector_for_target_class(Class targetCls, SEL aSelector, const void *caller) {
     if (targetCls == Nil ||
         aSelector == NULL ||
         !pt_is_bypass_enabled()) {
         return NO;
     }
-    BOOL isMeta = class_isMetaClass(targetCls);
-    if (pt_is_hidden_post13_7_method(targetCls, aSelector, isMeta) ||
-        pt_is_hidden_macos_only_method(targetCls, aSelector, isMeta)) {
+    BOOL maybeStaticHidden = pt_is_in_hidden_static_sel_set(aSelector);
+    BOOL maybeSwizzledHidden = (!maybeStaticHidden && pt_is_registered_hidden_swizzle_selector(aSelector));
+    if (!maybeStaticHidden && !maybeSwizzledHidden) {
+        const char *sname = sel_getName(aSelector);
+        if (sname == NULL || (sname[0] != 'p' && sname[0] != 'k')) {
+            return NO;
+        }
+        if (!pt_is_hidden_objc_selector_name(sname)) {
+            return NO;
+        }
+    }
+    if (maybeStaticHidden) {
+        BOOL isMeta = class_isMetaClass(targetCls);
+        if (pt_is_hidden_post13_7_method(targetCls, aSelector, isMeta) ||
+            pt_is_hidden_macos_only_method(targetCls, aSelector, isMeta)) {
+            return !pt_is_effective_system_or_playtools_caller(caller);
+        }
+    } else if (!class_isMetaClass(targetCls) &&
+               pt_is_hidden_macos_only_method(targetCls, aSelector, NO)) {
         return !pt_is_effective_system_or_playtools_caller(caller);
     }
     Method m = class_getInstanceMethod(targetCls, aSelector);

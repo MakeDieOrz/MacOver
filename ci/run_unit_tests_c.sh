@@ -21,6 +21,7 @@ xcrun clang \
   -fno-omit-frame-pointer \
   -I"${REPO_ROOT}/PlayTools/PlayTools" \
   -I"${REPO_ROOT}/PlayTools/PlayTools/Subsystems" \
+  -I"${REPO_ROOT}/Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include" \
   "${REPO_ROOT}/Tests/UnitTests/test_compat104_fixes.c" \
   "${REPO_ROOT}/PlayTools/PlayTools/PTCallerAddressMath.c" \
   "${REPO_ROOT}/PlayTools/PlayTools/Subsystems/PTDebugTrace.c" \
@@ -29,6 +30,8 @@ xcrun clang \
   "${REPO_ROOT}/PlayTools/PlayTools/Subsystems/PTCodeSignParser.c" \
   "${REPO_ROOT}/PlayTools/PlayTools/Subsystems/PTArm64StubMath.c" \
   "${REPO_ROOT}/PlayTools/PlayTools/Subsystems/PTDetectionRules.c" \
+  "${REPO_ROOT}/PlayTools/PlayTools/Subsystems/PTMetalLibRewriter.c" \
+  "${REPO_ROOT}/Packages/PlayCoverModules/Sources/CPlayCoverNetRules/PTNetRuleCore.c" \
   -o "${BIN_PATH}"
 
 echo "==> Running ${BIN_PATH}..."

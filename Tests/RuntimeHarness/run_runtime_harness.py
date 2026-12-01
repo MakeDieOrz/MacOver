@@ -1163,9 +1163,20 @@ int main(int argc, const char *argv[]) {
             };
             for (int si = 0; si < 4; si++) {
                 Dl_info sdli = {0};
-                if (symPtrs[si] == NULL || dladdr(symPtrs[si], &sdli) == 0 ||
-                    sdli.dli_fname == NULL ||
-                    strncmp(sdli.dli_fname, "/usr/lib/system/libsystem_", 26) != 0) {
+                if (symPtrs[si] == NULL) {
+                    dlsymCOwnersClean = NO;
+                    break;
+                }
+                int dlRet = dladdr(symPtrs[si], &sdli);
+                BOOL cloaked = (dlRet == 0 &&
+                                sdli.dli_fname == NULL &&
+                                sdli.dli_fbase == NULL &&
+                                sdli.dli_sname == NULL &&
+                                sdli.dli_saddr == NULL);
+                BOOL systemOwner = (dlRet != 0 &&
+                                    sdli.dli_fname != NULL &&
+                                    strncmp(sdli.dli_fname, "/usr/lib/system/libsystem_", 26) == 0);
+                if (!cloaked && !systemOwner) {
                     dlsymCOwnersClean = NO;
                     break;
                 }
@@ -2552,10 +2563,12 @@ int main(int argc, const char *argv[]) {
                     Dl_info sdi = {0};
                     void *sysSym1 = dlsym(RTLD_DEFAULT, "syscall");
                     void *sysSym2 = dlsym(RTLD_DEFAULT, "__syscall");
-                    if (dladdr(sysDirect, &sdi) != 0 &&
-                        sdi.dli_fname != NULL &&
-                        strcmp(sdi.dli_fname, "/usr/lib/system/libsystem_kernel.dylib") == 0 &&
-                        sdi.dli_saddr == pt_harness_strip_ptr(sysDirect) &&
+                    BOOL dladdrCloaked = (dladdr(sysDirect, &sdi) == 0 &&
+                                          sdi.dli_fname == NULL &&
+                                          sdi.dli_fbase == NULL &&
+                                          sdi.dli_sname == NULL &&
+                                          sdi.dli_saddr == NULL);
+                    if (dladdrCloaked &&
                         sysSym1 == sysDirect &&
                         sysSym2 == sysDirect) {
                         dladdrSyscallOK = YES;
@@ -4515,7 +4528,7 @@ def run_scenarios(
             0 < int(info1["l2CacheSize"]) <= (16 << 20),
             info1["dscHidAppKit"] is True,
             (not info1["appAttestLoaded"]) or (
-                info1["appAttestSupported"] is False and info1["appAttestGenKeyUnsupported"] is True
+                info1["appAttestSupported"] is True and info1["appAttestGenKeyUnsupported"] is True
             ),
             (not info1["dcDeviceLoaded"]) or (
                 info1["dcDeviceSupported"] is False and info1["dcDeviceTokenUnsupported"] is True

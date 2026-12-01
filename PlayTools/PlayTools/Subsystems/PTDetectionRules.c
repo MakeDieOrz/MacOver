@@ -111,144 +111,209 @@ __attribute__((visibility("hidden"))) bool pt_path_has_component(const char *pat
     return false;
 }
 
+static bool pt_sorted_cstr_contains_slice(const char *const *table, size_t n, const char *seg, size_t seg_len) {
+    size_t lo = 0;
+    size_t hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2U;
+        const char *entry = table[mid];
+        int cmp = strncmp(entry, seg, seg_len);
+        if (cmp == 0) {
+            if (entry[seg_len] == '\0') {
+                return true;
+            }
+            // entry is longer than seg, so entry > seg
+            cmp = 1;
+        }
+        if (cmp < 0) {
+            lo = mid + 1U;
+        } else {
+            hi = mid;
+        }
+    }
+    return false;
+}
+
+static bool pt_sorted_cstr_contains(const char *const *table, size_t n, const char *key) {
+    size_t lo = 0;
+    size_t hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2U;
+        int cmp = strcmp(table[mid], key);
+        if (cmp == 0) {
+            return true;
+        }
+        if (cmp < 0) {
+            lo = mid + 1U;
+        } else {
+            hi = mid;
+        }
+    }
+    return false;
+}
+
+static bool pt_path_has_sorted_bundle_component(const char *path, const char *const *sorted_table, size_t n) {
+    if (path == NULL || path[0] == '\0') {
+        return false;
+    }
+    const char *p = path;
+    while (*p != '\0') {
+        while (*p == '/') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *end = p;
+        while (*end != '\0' && *end != '/') {
+            end++;
+        }
+        size_t len = (size_t)(end - p);
+        if ((len > 10U && memcmp(end - 10U, ".framework", 10U) == 0) ||
+            (len > 6U && memcmp(end - 6U, ".dylib", 6U) == 0)) {
+            if (pt_sorted_cstr_contains_slice(sorted_table, n, p, len)) {
+                return true;
+            }
+        }
+        p = end;
+    }
+    return false;
+}
+
 __attribute__((visibility("hidden"))) bool pt_is_macos_only_framework_path_cstr(const char *name) {
     if (name == NULL || name[0] == '\0') {
         return false;
     }
+    // Sorted strictly in ASCII byte order (strcmp). Keep sorted if adding entries.
     static const char *const kMacOSOnlyFrameworks[] = {
+        "AE.framework",
+        "AGL.framework",
+        "AVKitMacHelper.framework",
+        "AmbientDisplay.framework",
         "AppKit.framework",
+        "AppleLDAP.framework",
+        "AppleScriptObjC.framework",
+        "AppleSystemInfo.framework",
+        "AppleVA.framework",
+        "ApplicationServices.framework",
+        "AuthKitUIMacHelper.framework",
+        "Automator.framework",
+        "BezelServices.framework",
+        "Carbon.framework",
+        "CarbonCore.framework",
+        "Catalyst.framework",
+        "Cocoa.framework",
+        "Collaboration.framework",
+        "CombineCocoa.framework",
+        "CommerceCore.framework",
+        "CommerceKit.framework",
+        "ContactsUIMacHelper.framework",
+        "CoreDisplay.framework",
+        "CoreMediaIO.framework",
+        "CoreWLAN.framework",
+        "DFRFoundation.framework",
+        "DSExternalDisplay.framework",
+        "DVDPlayback.framework",
+        "DebugSymbols.framework",
+        "DesktopServicesPriv.framework",
+        "DictionaryServices.framework",
+        "DirectoryService.framework",
+        "DiscRecording.framework",
+        "DiskArbitration.framework",
+        "DiskImages.framework",
+        "DiskManagement.framework",
+        "DisplayServices.framework",
+        "DriverKit.framework",
+        "EFILogin.framework",
+        "EndpointSecurity.framework",
+        "ExceptionHandling.framework",
+        "FSEvents.framework",
+        "FaceTimeNotificationViewBridge.framework",
+        "FinderKit.framework",
+        "FinderSync.framework",
+        "ForceFeedback.framework",
+        "GLUT.framework",
+        "HIDDisplay.framework",
+        "HIToolbox.framework",
+        "Hypervisor.framework",
+        "ICADevices.framework",
+        "IO80211.framework",
+        "IOBluetooth.framework",
+        "IOBluetoothUI.framework",
+        "IOUSBHost.framework",
+        "InputMethodKit.framework",
+        "InstallerPlugins.framework",
+        "JITAppKit.framework",
+        "Kerberos.framework",
+        "LDAP.framework",
+        "LaunchServices.framework",
+        "LoginUIKit.framework",
+        "MachineSettings.framework",
+        "MenuBarClientCore.framework",
+        "MessageUIMacHelper.framework",
+        "Metadata.framework",
+        "MobileActivationMacOS.framework",
+        "MonitorPanel.framework",
+        "NetAuth.framework",
+        "NetFS.framework",
+        "OSAKit.framework",
+        "OSServices.framework",
+        "OpenCL.framework",
+        "OpenDirectory.framework",
+        "OpenGL.framework",
+        "PCSC.framework",
+        "PackageKit.framework",
+        "ParavirtualizedGraphics.framework",
+        "PreferencePanes.framework",
+        "PreferencePanesSupport.framework",
+        "PreviewsUIKitMacHelper.framework",
+        "ProDisplayLibrary.framework",
+        "Quartz.framework",
+        "QuickLookIosmac.framework",
+        "QuickLookNonBaseSystem.framework",
+        "QuickLookUI.framework",
+        "QuickLookUIIosmac.framework",
+        "ReplayKitMacHelper.framework",
+        "ScreenCaptureKit.framework",
+        "ScreenSaver.framework",
+        "ScriptingBridge.framework",
+        "SearchKit.framework",
+        "SecurityFoundation.framework",
+        "SecurityInterface.framework",
+        "ServiceManagement.framework",
+        "SharedFileList.framework",
+        "SkyLight.framework",
+        "SpeechObjects.framework",
+        "SyncServices.framework",
+        "SystemAdministration.framework",
+        "SystemPolicy.framework",
+        "TWAIN.framework",
+        "TextInputUIMacHelper.framework",
+        "UIKitMacHelper.framework",
+        "Uninstall.framework",
+        "UniversalAccess.framework",
+        "UniversalControl.framework",
+        "VideoToolboxParavirtualizationSupport.framework",
+        "ViewBridge.framework",
+        "Virtualization.framework",
+        "WatchdogServiceManagement.framework",
+        "WindowManagement.framework",
+        "XprotectFramework.framework",
         "_AppIntents_AppKit.framework",
         "_FoundationModels_AppKit.framework",
         "_GroupActivities_AppKit.framework",
         "_PermissionKit_AppKit.framework",
-        "JITAppKit.framework",
-        "UIKitMacHelper.framework",
-        "PreviewsUIKitMacHelper.framework",
-        "ViewBridge.framework",
-        "FaceTimeNotificationViewBridge.framework",
-        "SkyLight.framework",
-        "HIToolbox.framework",
-        "Carbon.framework",
-        "Cocoa.framework",
-        "CombineCocoa.framework",
-        "ApplicationServices.framework",
-        "IOBluetooth.framework",
-        "ServiceManagement.framework",
-        "WatchdogServiceManagement.framework",
-        "ScriptingBridge.framework",
-        "DiskArbitration.framework",
-        "EndpointSecurity.framework",
-        "Hypervisor.framework",
-        "Virtualization.framework",
-        "CoreWLAN.framework",
-        "CoreDisplay.framework",
-        "OpenDirectory.framework",
-        "DirectoryService.framework",
-        "FinderSync.framework",
-        "SystemAdministration.framework",
-        "Automator.framework",
-        "AppleScriptObjC.framework",
-        "InputMethodKit.framework",
-        "PreferencePanes.framework",
-        "ScreenSaver.framework",
-        "SecurityInterface.framework",
-        "OSAKit.framework",
-        "NetFS.framework",
-        "ParavirtualizedGraphics.framework",
-        "DriverKit.framework",
-        "DFRFoundation.framework",
-        "LoginUIKit.framework",
-        "BezelServices.framework",
-        "DisplayServices.framework",
-        "AmbientDisplay.framework",
-        "AppleSystemInfo.framework",
-        "FinderKit.framework",
-        "DesktopServicesPriv.framework",
-        "PackageKit.framework",
-        "Uninstall.framework",
-        "MonitorPanel.framework",
-        "UniversalAccess.framework",
-        "SpeechObjects.framework",
-        "FSEvents.framework",
-        "AE.framework",
-        "CarbonCore.framework",
-        "OSServices.framework",
-        "Metadata.framework",
-        "SearchKit.framework",
-        "LaunchServices.framework",
-        "DictionaryServices.framework",
-        "SharedFileList.framework",
-        "CoreMediaIO.framework",
-        "IOUSBHost.framework",
-        "Quartz.framework",
-        "DiscRecording.framework",
-        "Collaboration.framework",
-        "ForceFeedback.framework",
-        "PCSC.framework",
-        "ExceptionHandling.framework",
-        "ICADevices.framework",
-        "IOBluetoothUI.framework",
-        "InstallerPlugins.framework",
-        "AGL.framework",
-        "TWAIN.framework",
-        "DVDPlayback.framework",
-        "SyncServices.framework",
-        "Catalyst.framework",
-        "AVKitMacHelper.framework",
-        "AuthKitUIMacHelper.framework",
-        "ContactsUIMacHelper.framework",
-        "MessageUIMacHelper.framework",
-        "ReplayKitMacHelper.framework",
-        "TextInputUIMacHelper.framework",
-        "QuickLookIosmac.framework",
-        "QuickLookUIIosmac.framework",
-        "MobileActivationMacOS.framework",
-        "MenuBarClientCore.framework",
-        "WindowManagement.framework",
-        "UniversalControl.framework",
-        "VideoToolboxParavirtualizationSupport.framework",
-        "ScreenCaptureKit.framework",
-        "DiskImages.framework",
-        "DiskManagement.framework",
-        "EFILogin.framework",
-        "SystemPolicy.framework",
-        "XprotectFramework.framework",
+        "libCoreStorage.dylib",
+        "libEndpointSecuritySystem.dylib",
+        "libRosetta.dylib",
+        "libSMC.dylib",
+        "libUniversalAccess.dylib",
+        "liboah.dylib",
         "login.framework",
         "loginsupport.framework",
-        "DSExternalDisplay.framework",
-        "ProDisplayLibrary.framework",
-        "HIDDisplay.framework",
-        "MachineSettings.framework",
-        "DebugSymbols.framework",
-        "CommerceKit.framework",
-        "CommerceCore.framework",
-        "OpenGL.framework",
-        "OpenCL.framework",
-        "GLUT.framework",
-        "Kerberos.framework",
-        "LDAP.framework",
-        "AppleLDAP.framework",
-        "QuickLookUI.framework",
-        "QuickLookNonBaseSystem.framework",
-        "PreferencePanesSupport.framework",
-        "SecurityFoundation.framework",
-        "NetAuth.framework",
-        "IO80211.framework",
-        "AppleVA.framework",
-        "libUniversalAccess.dylib",
-        "libRosetta.dylib",
-        "liboah.dylib",
-        "libSMC.dylib",
-        "libEndpointSecuritySystem.dylib",
-        "libCoreStorage.dylib",
     };
     const size_t n = sizeof(kMacOSOnlyFrameworks) / sizeof(kMacOSOnlyFrameworks[0]);
-    for (size_t i = 0; i < n; i++) {
-        if (pt_path_has_component(name, kMacOSOnlyFrameworks[i])) {
-            return true;
-        }
-    }
-    return false;
+    return pt_path_has_sorted_bundle_component(name, kMacOSOnlyFrameworks, n);
 }
 
 __attribute__((visibility("hidden"))) bool pt_is_hidden_macos_only_dlsym_symbol_cstr(const char *symbol) {
@@ -364,48 +429,45 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_env_key_cstr(const char 
         strcasestr(name, "macover") != NULL || strcasestr(name, "playtools") != NULL) {
         return true;
     }
-    static const char *const kHiddenKeys[] = {"MallocStackLogging",
-                                              "MallocStackLoggingNoCompact",
-                                              "MallocNanoZone",
-                                              "NSZombieEnabled",
-                                              "CLASSIC",
-                                              "OSSignpostLogging",
-                                              "OS_ACTIVITY_DT_MODE",
-                                              "OS_ACTIVITY_MODE",
-                                              "OBJC_DISABLE_INITIALIZE_FORK_SAFETY",
-                                              "MTLCaptureEnabled",
-                                              "__CFBundleIdentifier",
-                                              "__CF_USER_TEXT_ENCODING",
-                                              "DARWIN_USER_TEMP_DIR",
-                                              "DARWIN_USER_CACHE_DIR",
-                                              "DARWIN_USER_DIR",
-                                              "SQLITE_EXEMPT_PATH_FROM_VNODE_GUARDS",
-                                              "TERM",
-                                              "TERM_PROGRAM",
-                                              "TERM_PROGRAM_VERSION",
-                                              "TERM_SESSION_ID",
-                                              "Apple_PubSub_Socket_Render",
-                                              "DISPLAY",
-                                              "SHELL",
-                                              "SSH_AUTH_SOCK",
-                                              "SECURITYSESSIONID",
-                                              "LaunchInstanceID",
-                                              "COMMAND_MODE",
-                                              "USE_EXTRA_ANTIJB",
-                                              "USER",
-                                              "LOGNAME",
-                                              "OLDPWD",
-                                              "SHLVL",
-                                              "_",
-                                              "APP_SANDBOX_CONTAINER_ID",
-                                              "DISABLE_PLAYSHADOW_BYPASS"};
-    size_t count = sizeof(kHiddenKeys) / sizeof(kHiddenKeys[0]);
-    for (size_t i = 0; i < count; i++) {
-        if (strcmp(name, kHiddenKeys[i]) == 0) {
-            return true;
-        }
-    }
-    return false;
+    // Sorted strictly in ASCII byte order (strcmp).
+    static const char *const kHiddenKeys[] = {
+        "APP_SANDBOX_CONTAINER_ID",
+        "Apple_PubSub_Socket_Render",
+        "CLASSIC",
+        "COMMAND_MODE",
+        "DARWIN_USER_CACHE_DIR",
+        "DARWIN_USER_DIR",
+        "DARWIN_USER_TEMP_DIR",
+        "DISABLE_PLAYSHADOW_BYPASS",
+        "DISPLAY",
+        "LOGNAME",
+        "LaunchInstanceID",
+        "MTLCaptureEnabled",
+        "MallocNanoZone",
+        "MallocStackLogging",
+        "MallocStackLoggingNoCompact",
+        "NSZombieEnabled",
+        "OBJC_DISABLE_INITIALIZE_FORK_SAFETY",
+        "OLDPWD",
+        "OSSignpostLogging",
+        "OS_ACTIVITY_DT_MODE",
+        "OS_ACTIVITY_MODE",
+        "SECURITYSESSIONID",
+        "SHELL",
+        "SHLVL",
+        "SQLITE_EXEMPT_PATH_FROM_VNODE_GUARDS",
+        "SSH_AUTH_SOCK",
+        "TERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "TERM_SESSION_ID",
+        "USER",
+        "USE_EXTRA_ANTIJB",
+        "_",
+        "__CFBundleIdentifier",
+        "__CF_USER_TEXT_ENCODING",
+    };
+    return pt_sorted_cstr_contains(kHiddenKeys, sizeof(kHiddenKeys) / sizeof(kHiddenKeys[0]), name);
 }
 
 __attribute__((visibility("hidden"))) bool pt_is_hidden_bundle_id_rule_cstr(const char *bid, bool compat13_7) {
@@ -417,129 +479,130 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_bundle_id_rule_cstr(cons
         strcasestr(bid, "AKInterface") != NULL) {
         return true;
     }
+    if (strncmp(bid, "com.apple.", 10) != 0) {
+        return false;
+    }
+    // Both tables sorted strictly in ASCII byte order (strcmp).
     static const char *const kMacOSHiddenBundleIDs[] = {
+        "com.apple.AE",
+        "com.apple.AGL",
+        "com.apple.AmbientDisplay",
         "com.apple.AppKit",
-        "com.apple.UIKitMacHelper",
-        "com.apple.ViewBridge",
-        "com.apple.SkyLight",
-        "com.apple.HIToolbox",
+        "com.apple.AppleScriptObjC",
+        "com.apple.AppleSystemInfo",
+        "com.apple.ApplicationServices",
+        "com.apple.Automator",
+        "com.apple.BezelServices",
         "com.apple.Carbon",
         "com.apple.Cocoa",
-        "com.apple.ApplicationServices",
-        "com.apple.ServiceManagement",
-        "com.apple.ScriptingBridge",
-        "com.apple.DiskArbitration",
-        "com.apple.Hypervisor",
-        "com.apple.Virtualization",
-        "com.apple.CoreWLAN",
-        "com.apple.OpenDirectory",
-        "com.apple.DirectoryService",
-        "com.apple.FinderSync",
-        "com.apple.SystemAdministration",
-        "com.apple.Automator",
-        "com.apple.AppleScriptObjC",
-        "com.apple.InputMethodKit",
-        "com.apple.PreferencePanes",
-        "com.apple.ScreenSaver",
-        "com.apple.SecurityInterface",
-        "com.apple.OSAKit",
-        "com.apple.NetFS",
-        "com.apple.ParavirtualizedGraphics",
-        "com.apple.DriverKit",
-        "com.apple.CoreServices.CarbonCore",
-        "com.apple.AE",
-        "com.apple.LaunchServices",
-        "com.apple.FSEvents",
-        "com.apple.OSServices",
-        "com.apple.Metadata",
-        "com.apple.SearchKit",
-        "com.apple.DictionaryServices",
-        "com.apple.SharedFileList",
+        "com.apple.CoreDisplay",
         "com.apple.CoreMediaIO",
-        "com.apple.IOUSBHost",
+        "com.apple.CoreServices.CarbonCore",
+        "com.apple.CoreWLAN",
+        "com.apple.DFRFoundation",
+        "com.apple.DesktopServicesPriv",
+        "com.apple.DictionaryServices",
+        "com.apple.DirectoryService",
         "com.apple.DiscRecording",
+        "com.apple.DiskArbitration",
+        "com.apple.DisplayServices",
+        "com.apple.DriverKit",
+        "com.apple.EndpointSecurity",
+        "com.apple.FSEvents",
+        "com.apple.FinderKit",
+        "com.apple.FinderSync",
+        "com.apple.HIToolbox",
+        "com.apple.Hypervisor",
+        "com.apple.IO80211",
         "com.apple.IOBluetooth",
         "com.apple.IOBluetoothUI",
-        "com.apple.AGL",
-        "com.apple.Quartz",
-        "com.apple.DesktopServicesPriv",
-        "com.apple.FinderKit",
-        "com.apple.LoginUIKit",
-        "com.apple.DFRFoundation",
-        "com.apple.BezelServices",
-        "com.apple.DisplayServices",
-        "com.apple.AmbientDisplay",
-        "com.apple.AppleSystemInfo",
-        "com.apple.PackageKit",
-        "com.apple.CoreDisplay",
-        "com.apple.EndpointSecurity",
-        "com.apple.opengl",
-        "com.apple.opencl",
+        "com.apple.IOUSBHost",
+        "com.apple.InputMethodKit",
         "com.apple.Kerberos",
         "com.apple.LDAP",
-        "com.apple.QuickLookUIFramework",
-        "com.apple.PreferencePanesSupport",
-        "com.apple.securityfoundation",
+        "com.apple.LaunchServices",
+        "com.apple.LoginUIKit",
+        "com.apple.Metadata",
         "com.apple.NetAuth",
-        "com.apple.IO80211",
+        "com.apple.NetFS",
+        "com.apple.OSAKit",
+        "com.apple.OSServices",
+        "com.apple.OpenDirectory",
+        "com.apple.PackageKit",
+        "com.apple.ParavirtualizedGraphics",
+        "com.apple.PreferencePanes",
+        "com.apple.PreferencePanesSupport",
+        "com.apple.Quartz",
+        "com.apple.QuickLookUIFramework",
+        "com.apple.ScreenSaver",
+        "com.apple.ScriptingBridge",
+        "com.apple.SearchKit",
+        "com.apple.SecurityInterface",
+        "com.apple.ServiceManagement",
+        "com.apple.SharedFileList",
+        "com.apple.SkyLight",
+        "com.apple.SystemAdministration",
+        "com.apple.UIKitMacHelper",
+        "com.apple.ViewBridge",
+        "com.apple.Virtualization",
+        "com.apple.opencl",
+        "com.apple.opengl",
+        "com.apple.securityfoundation",
     };
-    for (size_t i = 0; i < sizeof(kMacOSHiddenBundleIDs) / sizeof(kMacOSHiddenBundleIDs[0]); i++) {
-        if (strcmp(bid, kMacOSHiddenBundleIDs[i]) == 0) {
-            return true;
-        }
+    if (pt_sorted_cstr_contains(kMacOSHiddenBundleIDs, sizeof(kMacOSHiddenBundleIDs) / sizeof(kMacOSHiddenBundleIDs[0]),
+                                bid)) {
+        return true;
     }
     if (compat13_7) {
         static const char *const kPost137BundleIDs[] = {
-            "com.apple.AppTrackingTransparency",
-            "com.apple.WidgetKit",
-            "com.apple.AppClip",
-            "com.apple.UniformTypeIdentifiers",
-            "com.apple.ScreenTime",
-            "com.apple.SensorKit",
-            "com.apple.NearbyInteraction",
-            "com.apple.MLCompute",
-            "com.apple.ExtensionKit",
-            "com.apple.ExtensionFoundation",
-            "com.apple.AppIntents",
-            "com.apple.OSLog",
-            "com.apple.WorkoutKit",
-            "com.apple.FamilyControls",
-            "com.apple.ManagedSettings",
-            "com.apple.DeviceActivity",
-            "com.apple.CoreTransferable",
-            "com.apple.Spatial",
-            "com.apple.LockedCameraCapture",
-            "com.apple.MarketplaceKit",
-            "com.apple.GroupActivities",
-            "com.apple.ShazamKit",
-            "com.apple.MusicKit",
-            "com.apple.WeatherKit",
-            "com.apple.Charts",
-            "com.apple.ActivityKit",
-            "com.apple.LiveCommunicationKit",
-            "com.apple.TipKit",
-            "com.apple.SwiftData",
-            "com.apple.Observation",
-            "com.apple.Translation",
-            "com.apple.JournalingSuggestions",
-            "com.apple.BrowserEngineKit",
-            "com.apple.DeviceDiscoveryExtension",
-            "com.apple.RoomPlan",
-            "com.apple.BackgroundAssets",
-            "com.apple.ThreadNetwork",
-            "com.apple.Matter",
-            "com.apple.DockKit",
-            "com.apple.Cinematic",
-            "com.apple.SensitiveContentAnalysis",
-            "com.apple.Symbols",
             "com.apple.AccessorySetupKit",
-            "com.apple.WritingTools",
+            "com.apple.ActivityKit",
+            "com.apple.AppClip",
+            "com.apple.AppIntents",
+            "com.apple.AppTrackingTransparency",
+            "com.apple.BackgroundAssets",
+            "com.apple.BrowserEngineKit",
+            "com.apple.Charts",
+            "com.apple.Cinematic",
+            "com.apple.CoreTransferable",
+            "com.apple.DeviceActivity",
+            "com.apple.DeviceDiscoveryExtension",
+            "com.apple.DockKit",
+            "com.apple.ExtensionFoundation",
+            "com.apple.ExtensionKit",
+            "com.apple.FamilyControls",
             "com.apple.FinanceKit",
+            "com.apple.GroupActivities",
+            "com.apple.JournalingSuggestions",
+            "com.apple.LiveCommunicationKit",
+            "com.apple.LockedCameraCapture",
+            "com.apple.MLCompute",
+            "com.apple.ManagedSettings",
+            "com.apple.MarketplaceKit",
+            "com.apple.Matter",
+            "com.apple.MusicKit",
+            "com.apple.NearbyInteraction",
+            "com.apple.OSLog",
+            "com.apple.Observation",
+            "com.apple.RoomPlan",
+            "com.apple.ScreenTime",
+            "com.apple.SensitiveContentAnalysis",
+            "com.apple.SensorKit",
+            "com.apple.ShazamKit",
+            "com.apple.Spatial",
+            "com.apple.SwiftData",
+            "com.apple.Symbols",
+            "com.apple.ThreadNetwork",
+            "com.apple.TipKit",
+            "com.apple.Translation",
+            "com.apple.UniformTypeIdentifiers",
+            "com.apple.WeatherKit",
+            "com.apple.WidgetKit",
+            "com.apple.WorkoutKit",
+            "com.apple.WritingTools",
         };
-        for (size_t i = 0; i < sizeof(kPost137BundleIDs) / sizeof(kPost137BundleIDs[0]); i++) {
-            if (strcmp(bid, kPost137BundleIDs[i]) == 0) {
-                return true;
-            }
+        if (pt_sorted_cstr_contains(kPost137BundleIDs, sizeof(kPost137BundleIDs) / sizeof(kPost137BundleIDs[0]), bid)) {
+            return true;
         }
     }
     return false;
@@ -692,89 +755,149 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_desktop_font_name_cstr(c
     if (*name == '\0') {
         return false;
     }
-    static const char *const kHiddenFontPrefixes[] = {"monaco",
-                                                      "geneva",
-                                                      "herculanum",
-                                                      "lucida grande",
-                                                      "lucidagrande",
-                                                      "skia",
-                                                      "osaka",
-                                                      "applegothic",
-                                                      "applemyungjo",
-                                                      "apple chancery",
-                                                      "applechancery",
-                                                      "apple braille",
-                                                      "applebraille",
-                                                      "andale mono",
-                                                      "andalemono",
-                                                      "ayuthaya",
-                                                      "baghdad",
-                                                      "big caslon",
-                                                      "bigcaslon",
-                                                      "brush script mt",
-                                                      "brushscriptmt",
-                                                      "comic sans ms",
-                                                      "comicsansms",
-                                                      "corsiva hebrew",
-                                                      "corsivahebrew",
-                                                      "decotype naskh",
-                                                      "decotypenaskh",
-                                                      "gurmukhi mt",
-                                                      "gurmukhimt",
-                                                      "impact",
-                                                      "inaimathi",
-                                                      "krungthep",
-                                                      "kufistandardgk",
-                                                      "luminari",
-                                                      "microsoft sans serif",
-                                                      "microsoftsansserif",
-                                                      "mshtakan",
-                                                      "muna",
-                                                      "new peninim mt",
-                                                      "newpeninimmt",
-                                                      "plantagenet cherokee",
-                                                      "plantagenetcherokee",
-                                                      "pt mono",
-                                                      "ptmono",
-                                                      "pt sans",
-                                                      "ptsans",
-                                                      "pt serif",
-                                                      "ptserif",
-                                                      "raanana",
-                                                      "sathu",
-                                                      "silom",
-                                                      "tahoma",
-                                                      "trattatello",
-                                                      "webdings",
-                                                      "wingdings",
-                                                      "gb18030 bitmap",
-                                                      "pcmyungjo",
-                                                      "pilgi",
-                                                      "gungseo",
-                                                      "headlinea",
-                                                      "lihei pro",
-                                                      "lisong pro",
-                                                      "biaukai",
-                                                      "wawati",
-                                                      "xingkai",
-                                                      "yuanti",
-                                                      "hannotate",
-                                                      "hanzipen",
-                                                      "lantinghei",
-                                                      "baoli",
-                                                      "libian",
-                                                      "weibei",
-                                                      "yuppy",
-                                                      "klee",
-                                                      "tsukushi",
-                                                      "toppan bunkyu",
-                                                      "yugothic",
-                                                      "yumincho",
-                                                      "sf mono",
-                                                      "sfmono"};
-    for (size_t i = 0; i < sizeof(kHiddenFontPrefixes) / sizeof(kHiddenFontPrefixes[0]); i++) {
-        size_t plen = strlen(kHiddenFontPrefixes[i]);
-        if (strncasecmp(name, kHiddenFontPrefixes[i], plen) == 0) {
+    unsigned char raw0 = (unsigned char)name[0];
+    int c0 = (raw0 >= 'A' && raw0 <= 'Z') ? (int)(raw0 - 'A' + 'a') : (int)raw0;
+    if (c0 < 'a' || c0 > 'z') {
+        return false;
+    }
+    typedef struct {
+        const char *prefix;
+        uint8_t len;
+    } pt_font_prefix_t;
+#define PT_FONT_LIT(lit)                                                                                               \
+    {                                                                                                                  \
+        (lit), (uint8_t)(sizeof(lit) - 1U)                                                                             \
+    }
+    // Grouped and sorted by first letter (a..z) with precomputed length.
+    static const pt_font_prefix_t kHiddenFontPrefixes[] = {
+        /* 0..8: 'a' */
+        PT_FONT_LIT("andale mono"),
+        PT_FONT_LIT("andalemono"),
+        PT_FONT_LIT("apple braille"),
+        PT_FONT_LIT("apple chancery"),
+        PT_FONT_LIT("applebraille"),
+        PT_FONT_LIT("applechancery"),
+        PT_FONT_LIT("applegothic"),
+        PT_FONT_LIT("applemyungjo"),
+        PT_FONT_LIT("ayuthaya"),
+        /* 9..16: 'b' */
+        PT_FONT_LIT("baghdad"),
+        PT_FONT_LIT("baoli"),
+        PT_FONT_LIT("biaukai"),
+        PT_FONT_LIT("big caslon"),
+        PT_FONT_LIT("bigcaslon"),
+        PT_FONT_LIT("brush script mt"),
+        PT_FONT_LIT("brushscriptmt"),
+        /* 16..20: 'c' */
+        PT_FONT_LIT("comic sans ms"),
+        PT_FONT_LIT("comicsansms"),
+        PT_FONT_LIT("corsiva hebrew"),
+        PT_FONT_LIT("corsivahebrew"),
+        /* 20..22: 'd' */
+        PT_FONT_LIT("decotype naskh"),
+        PT_FONT_LIT("decotypenaskh"),
+        /* 22..27: 'g' */
+        PT_FONT_LIT("gb18030 bitmap"),
+        PT_FONT_LIT("geneva"),
+        PT_FONT_LIT("gungseo"),
+        PT_FONT_LIT("gurmukhi mt"),
+        PT_FONT_LIT("gurmukhimt"),
+        /* 27..31: 'h' */
+        PT_FONT_LIT("hannotate"),
+        PT_FONT_LIT("hanzipen"),
+        PT_FONT_LIT("headlinea"),
+        PT_FONT_LIT("herculanum"),
+        /* 31..33: 'i' */
+        PT_FONT_LIT("impact"),
+        PT_FONT_LIT("inaimathi"),
+        /* 33..36: 'k' */
+        PT_FONT_LIT("klee"),
+        PT_FONT_LIT("krungthep"),
+        PT_FONT_LIT("kufistandardgk"),
+        /* 36..43: 'l' */
+        PT_FONT_LIT("lantinghei"),
+        PT_FONT_LIT("libian"),
+        PT_FONT_LIT("lihei pro"),
+        PT_FONT_LIT("lisong pro"),
+        PT_FONT_LIT("lucida grande"),
+        PT_FONT_LIT("lucidagrande"),
+        PT_FONT_LIT("luminari"),
+        /* 43..48: 'm' */
+        PT_FONT_LIT("microsoft sans serif"),
+        PT_FONT_LIT("microsoftsansserif"),
+        PT_FONT_LIT("monaco"),
+        PT_FONT_LIT("mshtakan"),
+        PT_FONT_LIT("muna"),
+        /* 48..50: 'n' */
+        PT_FONT_LIT("new peninim mt"),
+        PT_FONT_LIT("newpeninimmt"),
+        /* 50..51: 'o' */
+        PT_FONT_LIT("osaka"),
+        /* 51..62: 'p' */
+        PT_FONT_LIT("pcmyungjo"),
+        PT_FONT_LIT("pilgi"),
+        PT_FONT_LIT("plantagenet cherokee"),
+        PT_FONT_LIT("plantagenetcherokee"),
+        PT_FONT_LIT("pt mono"),
+        PT_FONT_LIT("pt sans"),
+        PT_FONT_LIT("pt serif"),
+        PT_FONT_LIT("ptmono"),
+        PT_FONT_LIT("ptsans"),
+        PT_FONT_LIT("ptserif"),
+        /* 61..62: 'r' */
+        PT_FONT_LIT("raanana"),
+        /* 62..67: 's' */
+        PT_FONT_LIT("sathu"),
+        PT_FONT_LIT("sf mono"),
+        PT_FONT_LIT("sfmono"),
+        PT_FONT_LIT("silom"),
+        PT_FONT_LIT("skia"),
+        /* 67..71: 't' */
+        PT_FONT_LIT("tahoma"),
+        PT_FONT_LIT("toppan bunkyu"),
+        PT_FONT_LIT("trattatello"),
+        PT_FONT_LIT("tsukushi"),
+        /* 71..76: 'w' */
+        PT_FONT_LIT("wawati"),
+        PT_FONT_LIT("webdings"),
+        PT_FONT_LIT("weibei"),
+        PT_FONT_LIT("wingdings"),
+        /* 75..80: 'x', 'y' */
+        PT_FONT_LIT("xingkai"),
+        PT_FONT_LIT("yuanti"),
+        PT_FONT_LIT("yugothic"),
+        PT_FONT_LIT("yumincho"),
+        PT_FONT_LIT("yuppy"),
+    };
+#undef PT_FONT_LIT
+    static const struct {
+        uint8_t start;
+        uint8_t end;
+    } kFontBuckets[26] = {
+        [0] = {0U, 9U},    // 'a'
+        [1] = {9U, 16U},   // 'b'
+        [2] = {16U, 20U},  // 'c'
+        [3] = {20U, 22U},  // 'd'
+        [6] = {22U, 27U},  // 'g'
+        [7] = {27U, 31U},  // 'h'
+        [8] = {31U, 33U},  // 'i'
+        [10] = {33U, 36U}, // 'k'
+        [11] = {36U, 43U}, // 'l'
+        [12] = {43U, 48U}, // 'm'
+        [13] = {48U, 50U}, // 'n'
+        [14] = {50U, 51U}, // 'o'
+        [15] = {51U, 61U}, // 'p'
+        [17] = {61U, 62U}, // 'r'
+        [18] = {62U, 67U}, // 's'
+        [19] = {67U, 71U}, // 't'
+        [22] = {71U, 75U}, // 'w'
+        [23] = {75U, 76U}, // 'x'
+        [24] = {76U, 80U}, // 'y'
+    };
+    uint8_t s = kFontBuckets[c0 - 'a'].start;
+    uint8_t e = kFontBuckets[c0 - 'a'].end;
+    for (uint8_t i = s; i < e; i++) {
+        if (strncasecmp(name, kHiddenFontPrefixes[i].prefix, kHiddenFontPrefixes[i].len) == 0) {
             return true;
         }
     }
@@ -1438,48 +1561,44 @@ __attribute__((visibility("hidden"))) bool pt_is_post13_7_framework_path_cstr(co
     if (path == NULL || path[0] == '\0' || pt_is_app_embedded_bundle_path_cstr(path)) {
         return false;
     }
+    // Sorted strictly in ASCII byte order (strcmp).
     static const char *const kPost13_7Components[] = {
-        "ExtensionKit.framework",
-        "ExtensionFoundation.framework",
-        "WidgetKit.framework",
-        "TipKit.framework",
+        "ActivityKit.framework",
         "AppIntents.framework",
         "AppTrackingTransparency.framework",
-        "UniformTypeIdentifiers.framework",
-        "Observation.framework",
-        "SwiftData.framework",
-        "ActivityKit.framework",
-        "GroupActivities.framework",
-        "NearbyInteraction.framework",
         "Charts.framework",
-        "OSLog.framework",
-        "WeatherKit.framework",
-        "MusicKit.framework",
-        "RoomPlan.framework",
-        "WorkoutKit.framework",
-        "Translation.framework",
-        "FamilyControls.framework",
-        "ManagedSettings.framework",
-        "DeviceActivity.framework",
         "Cinematic.framework",
         "CoreTransferable.framework",
-        "Spatial.framework",
+        "DeviceActivity.framework",
         "DockKit.framework",
+        "ExtensionFoundation.framework",
+        "ExtensionKit.framework",
+        "FamilyControls.framework",
         "FinanceKit.framework",
+        "GroupActivities.framework",
         "JournalingSuggestions.framework",
-        "SensitiveContentAnalysis.framework",
         "LockedCameraCapture.framework",
+        "ManagedSettings.framework",
         "MarketplaceKit.framework",
+        "MusicKit.framework",
+        "NearbyInteraction.framework",
+        "OSLog.framework",
+        "Observation.framework",
+        "RoomPlan.framework",
+        "SensitiveContentAnalysis.framework",
+        "Spatial.framework",
+        "SwiftData.framework",
+        "TipKit.framework",
+        "Translation.framework",
+        "UniformTypeIdentifiers.framework",
+        "WeatherKit.framework",
+        "WidgetKit.framework",
+        "WorkoutKit.framework",
         "libswift_Concurrency.dylib",
         "libswift_StringProcessing.dylib",
     };
     const size_t n = sizeof(kPost13_7Components) / sizeof(kPost13_7Components[0]);
-    for (size_t i = 0; i < n; i++) {
-        if (pt_path_has_component(path, kPost13_7Components[i])) {
-            return true;
-        }
-    }
-    return false;
+    return pt_path_has_sorted_bundle_component(path, kPost13_7Components, n);
 }
 
 __attribute__((visibility("hidden"))) bool pt_collapse_macos_framework_versions_in_place_cstr(char *work, size_t cap) {

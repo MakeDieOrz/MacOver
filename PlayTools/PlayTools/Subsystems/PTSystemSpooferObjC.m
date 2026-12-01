@@ -2893,30 +2893,33 @@ void ps_install_notification_center_hooks(void) {
 }
 
 __attribute__((visibility("hidden")))
-void ps_notify_dynamic_image_loaded(void) {
-    if (atomic_load_explicit(&s_ps_dynamic_hooks_ready, memory_order_acquire)) {
-        ps_install_dynamic_system_bundle_hooks();
-    }
-}
+void ps_install_dynamic_system_bundle_hooks(void);
 
+static _Atomic uint64_t s_dyn_hooks_last_dyld_gen = UINT64_MAX;
+static _Atomic uint32_t s_dyn_hooks_last_img_count = UINT32_MAX;
 
-
-@interface PSSwizzleHooks (PlayShadowNSURLFilePath)
-- (NSURL *) pm_filePathURL;
-@end
-
-
-__attribute__((visibility("hidden")))
-void ps_install_dynamic_system_bundle_hooks(void) {
+static void ps_install_dynamic_system_bundle_hooks_internal(BOOL force) {
     static _Thread_local bool s_tls_installing_dynamic_hooks = false;
     static _Thread_local bool s_tls_needs_rescan = false;
+    if (!force) {
+        uint64_t cur_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
+        uint32_t cur_ic = _dyld_image_count();
+        if (cur_gen == atomic_load_explicit(&s_dyn_hooks_last_dyld_gen, memory_order_acquire) &&
+            cur_ic == atomic_load_explicit(&s_dyn_hooks_last_img_count, memory_order_acquire)) {
+            return;
+        }
+    }
     if (s_tls_installing_dynamic_hooks) {
         s_tls_needs_rescan = true;
         return;
     }
     s_tls_installing_dynamic_hooks = true;
+    uint64_t start_gen = 0;
+    uint32_t start_ic = 0;
     do {
         s_tls_needs_rescan = false;
+        start_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
+        start_ic = _dyld_image_count();
         ps_install_uifont_hooks_if_loaded();
         pt_install_graphics_hooks_if_loaded();
         ps_install_webkit_hooks_if_loaded();
@@ -2933,7 +2936,32 @@ void ps_install_dynamic_system_bundle_hooks(void) {
         ps_install_game_controller_hooks_if_loaded();
         ps_install_jscontext_hooks_if_loaded();
     } while (s_tls_needs_rescan);
+    uint64_t end_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
+    uint32_t end_ic = _dyld_image_count();
+    if (start_gen == end_gen && start_ic == end_ic) {
+        atomic_store_explicit(&s_dyn_hooks_last_dyld_gen, end_gen, memory_order_release);
+        atomic_store_explicit(&s_dyn_hooks_last_img_count, end_ic, memory_order_release);
+    }
     s_tls_installing_dynamic_hooks = false;
+}
+
+__attribute__((visibility("hidden")))
+void ps_notify_dynamic_image_loaded(void) {
+    if (atomic_load_explicit(&s_ps_dynamic_hooks_ready, memory_order_acquire)) {
+        ps_install_dynamic_system_bundle_hooks_internal(NO);
+    }
+}
+
+
+
+@interface PSSwizzleHooks (PlayShadowNSURLFilePath)
+- (NSURL *) pm_filePathURL;
+@end
+
+
+__attribute__((visibility("hidden")))
+void ps_install_dynamic_system_bundle_hooks(void) {
+    ps_install_dynamic_system_bundle_hooks_internal(YES);
 }
 
 

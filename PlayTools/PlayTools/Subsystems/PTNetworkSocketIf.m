@@ -30,6 +30,8 @@ static void pt_mitm_record_recent_dns_from_addrinfo(const struct addrinfo *res);
 static int pt_getaddrinfo(const char *hostname, const char *servname,
                           const struct addrinfo *hints, struct addrinfo **res) {
     if (hostname != NULL && ps_should_block_host_cstr(hostname)) {
+        pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
+        pt_telemetry_record_inproc_net(false, true, false);
         PT_DEBUG_TRACE("network", "blocked getaddrinfo host=%s", hostname);
         return EAI_NONAME;
     }
@@ -42,6 +44,8 @@ static int pt_getaddrinfo(const char *hostname, const char *servname,
 
 static struct hostent *pt_gethostbyname(const char *name) {
     if (name != NULL && ps_should_block_host_cstr(name)) {
+        pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
+        pt_telemetry_record_inproc_net(false, true, false);
         h_errno = HOST_NOT_FOUND;
         return NULL;
     }
@@ -50,6 +54,8 @@ static struct hostent *pt_gethostbyname(const char *name) {
 
 static struct hostent *pt_gethostbyname2(const char *name, int af) {
     if (name != NULL && ps_should_block_host_cstr(name)) {
+        pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
+        pt_telemetry_record_inproc_net(false, true, false);
         h_errno = HOST_NOT_FOUND;
         return NULL;
     }
@@ -65,6 +71,8 @@ static DNSServiceErrorType pt_DNSServiceGetAddrInfo(
     DNSServiceGetAddrInfoReply callBack,
     void *context) {
     if (hostname != NULL && ps_should_block_host_cstr(hostname)) {
+        pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
+        pt_telemetry_record_inproc_net(false, true, false);
         return kDNSServiceErr_NoSuchRecord;
     }
     return DNSServiceGetAddrInfo(sdRef, flags, interfaceIndex, protocol, hostname, callBack, context);
@@ -72,6 +80,8 @@ static DNSServiceErrorType pt_DNSServiceGetAddrInfo(
 
 static CFHostRef pt_CFHostCreateWithName(CFAllocatorRef allocator, CFStringRef hostname) {
     if (pt_should_block_cfstring_host(hostname)) {
+        pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
+        pt_telemetry_record_inproc_net(false, true, false);
         return CFHostCreateWithName(allocator, CFSTR("invalid.invalid."));
     }
     return CFHostCreateWithName(allocator, hostname);
@@ -84,6 +94,8 @@ static void pt_CFStreamCreatePairWithSocketToHost(
     CFReadStreamRef *readStream,
     CFWriteStreamRef *writeStream) {
     if (pt_should_block_cfstring_host(host)) {
+        pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
+        pt_telemetry_record_inproc_net(false, true, false);
         CFStreamCreatePairWithSocketToHost(alloc, CFSTR("0.0.0.0"), 1, readStream, writeStream);
         return;
     }
@@ -103,6 +115,8 @@ static NW_RETURNS_RETAINED nw_endpoint_t pt_nw_endpoint_create_host(const char *
                              strcmp(port, "8080") == 0 || strcmp(port, "8443") == 0 ||
                              strcasecmp(port, "http") == 0 || strcasecmp(port, "https") == 0));
         if (!deferToMITM) {
+            pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
+            pt_telemetry_record_inproc_net(false, true, false);
             PT_DEBUG_TRACE("network", "blocked nw_endpoint host=%s port=%s", hostname, port);
             return nw_endpoint_create_host("0.0.0.0", "1");
         }
@@ -119,7 +133,13 @@ static SCNetworkReachabilityRef pt_SCNetworkReachabilityCreateWithName(
         return NULL;
     }
     if (ps_should_block_host_cstr(nodename)) {
-        return SCNetworkReachabilityCreateWithName(allocator, "invalid.invalid.");
+        PSNetworkRuleSnapshot *snap = ps_get_network_rules();
+        BOOL deferToMITM = (snap != nil && snap.isBuiltInMITM && snap.proxyPort > 0);
+        if (!deferToMITM) {
+            pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
+            pt_telemetry_record_inproc_net(false, true, false);
+            return SCNetworkReachabilityCreateWithName(allocator, "invalid.invalid.");
+        }
     }
     return SCNetworkReachabilityCreateWithName(allocator, nodename);
 }

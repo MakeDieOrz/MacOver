@@ -758,7 +758,7 @@ static NSError *ps_make_devicecheck_unsupported_error(void) {
 - (BOOL) pm_ps_appAttest_isSupported {
     if (pt_is_bypass_enabled() &&
         !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return NO;
+        return !pt_is_compat13_7_active();
     }
     return [self pm_ps_appAttest_isSupported];
 }
@@ -2748,11 +2748,15 @@ static os_unfair_lock s_audio_port_swizzle_lock = OS_UNFAIR_LOCK_INIT;
 static BOOL s_audio_port_hooks_installed = NO;
 static BOOL s_audio_route_hooks_installed = NO;
 static BOOL s_audio_session_avail_hooks_installed = NO;
+static _Atomic bool s_audio_all_hooks_done = false;
 
 __attribute__((visibility("hidden"))) void ps_install_audio_session_port_hooks(void) {
+    if (atomic_load_explicit(&s_audio_all_hooks_done, memory_order_acquire)) {
+        return;
+    }
     os_unfair_lock_lock(&s_audio_port_swizzle_lock);
     if (!s_audio_port_hooks_installed) {
-        Class cls = NSClassFromString(@"AVAudioSessionPortDescription");
+        Class cls = objc_getClass("AVAudioSessionPortDescription");
         if (cls != Nil) {
             SEL portTypeSel = NSSelectorFromString(@"portType");
             if (class_getInstanceMethod(cls, portTypeSel) != NULL) {
@@ -2776,7 +2780,7 @@ __attribute__((visibility("hidden"))) void ps_install_audio_session_port_hooks(v
         }
     }
     if (!s_audio_route_hooks_installed) {
-        Class routeCls = NSClassFromString(@"AVAudioSessionRouteDescription");
+        Class routeCls = objc_getClass("AVAudioSessionRouteDescription");
         if (routeCls != Nil) {
             if (class_getInstanceMethod(routeCls, @selector(description)) != NULL) {
                 ps_swizzle_instance_method(routeCls, @selector(description), @selector(pm_ps_audio_route_description));
@@ -2793,7 +2797,7 @@ __attribute__((visibility("hidden"))) void ps_install_audio_session_port_hooks(v
         }
     }
     if (!s_audio_session_avail_hooks_installed) {
-        Class sessCls = NSClassFromString(@"AVAudioSession");
+        Class sessCls = objc_getClass("AVAudioSession");
         if (sessCls != Nil) {
             SEL availSel = sel_registerName("availableInputs");
             if (class_getInstanceMethod(sessCls, availSel) != NULL) {
@@ -2802,11 +2806,21 @@ __attribute__((visibility("hidden"))) void ps_install_audio_session_port_hooks(v
             s_audio_session_avail_hooks_installed = YES;
         }
     }
+    BOOL audioAllDone = (s_audio_port_hooks_installed &&
+                         s_audio_route_hooks_installed &&
+                         s_audio_session_avail_hooks_installed);
     os_unfair_lock_unlock(&s_audio_port_swizzle_lock);
+    if (audioAllDone) {
+        atomic_store_explicit(&s_audio_all_hooks_done, true, memory_order_release);
+    }
 }
 
 __attribute__((visibility("hidden"))) void ps_install_avfoundation_audio_unit_hooks_if_loaded(void) {
-    Class mgrCls = NSClassFromString(@"AVAudioUnitComponentManager");
+    static _Atomic bool s_avau_hooks_done = false;
+    if (atomic_load_explicit(&s_avau_hooks_done, memory_order_acquire)) {
+        return;
+    }
+    Class mgrCls = objc_getClass("AVAudioUnitComponentManager");
     if (mgrCls != Nil) {
         static dispatch_once_t avauOnce;
         dispatch_once(&avauOnce, ^{
@@ -2818,12 +2832,17 @@ __attribute__((visibility("hidden"))) void ps_install_avfoundation_audio_unit_ho
             if (class_getInstanceMethod(mgrCls, passSel) != NULL) {
                 ps_swizzle_instance_method(mgrCls, passSel, @selector(pm_ps_avau_componentsPassingTest:));
             }
+            atomic_store_explicit(&s_avau_hooks_done, true, memory_order_release);
         });
     }
 }
 
 __attribute__((visibility("hidden"))) void ps_install_corehaptics_hooks_if_loaded(void) {
-    Class chCls = NSClassFromString(@"CHHapticEngine");
+    static _Atomic bool s_ch_hooks_done = false;
+    if (atomic_load_explicit(&s_ch_hooks_done, memory_order_acquire)) {
+        return;
+    }
+    Class chCls = objc_getClass("CHHapticEngine");
     if (chCls != Nil) {
         static dispatch_once_t chOnce;
         dispatch_once(&chOnce, ^{
@@ -2839,6 +2858,7 @@ __attribute__((visibility("hidden"))) void ps_install_corehaptics_hooks_if_loade
             if (class_getInstanceMethod(chCls, startCompSel) != NULL) {
                 ps_swizzle_instance_method(chCls, startCompSel, @selector(pm_ps_ch_startWithCompletionHandler:));
             }
+            atomic_store_explicit(&s_ch_hooks_done, true, memory_order_release);
         });
     }
 }
@@ -2846,8 +2866,13 @@ __attribute__((visibility("hidden"))) void ps_install_corehaptics_hooks_if_loade
 static os_unfair_lock s_av_hooks_lock = OS_UNFAIR_LOCK_INIT;
 static BOOL s_av_device_hooks_installed = NO;
 static BOOL s_av_session_hooks_installed = NO;
+static _Atomic bool s_av_input_hooks_done = false;
+static _Atomic bool s_av_all_hooks_done = false;
 
 __attribute__((visibility("hidden"))) void ps_install_avcapture_hooks_if_loaded(void) {
+    if (atomic_load_explicit(&s_av_all_hooks_done, memory_order_acquire)) {
+        return;
+    }
     os_unfair_lock_lock(&s_av_hooks_lock);
     if (!s_av_device_hooks_installed) {
         Class avCls = objc_getClass("AVCaptureDevice");
@@ -2894,157 +2919,194 @@ __attribute__((visibility("hidden"))) void ps_install_avcapture_hooks_if_loaded(
             s_av_session_hooks_installed = YES;
         }
     }
-    Class inputCls = objc_getClass("AVCaptureDeviceInput");
-    if (inputCls != Nil) {
-        static dispatch_once_t avInputOnce;
-        dispatch_once(&avInputOnce, ^{
-            SEL clsInputSel = sel_registerName("deviceInputWithDevice:error:");
-            if (class_getClassMethod(inputCls, clsInputSel) != NULL) {
-                ps_swizzle_class_method(inputCls, clsInputSel, @selector(pm_ps_av_deviceInputWithDevice:error:));
-            }
-            SEL initInputSel = sel_registerName("initWithDevice:error:");
-            if (class_getInstanceMethod(inputCls, initInputSel) != NULL) {
-                ps_swizzle_instance_method(inputCls, initInputSel, @selector(pm_ps_av_initWithDevice:error:));
-            }
-        });
+    if (!atomic_load_explicit(&s_av_input_hooks_done, memory_order_acquire)) {
+        Class inputCls = objc_getClass("AVCaptureDeviceInput");
+        if (inputCls != Nil) {
+            static dispatch_once_t avInputOnce;
+            dispatch_once(&avInputOnce, ^{
+                SEL clsInputSel = sel_registerName("deviceInputWithDevice:error:");
+                if (class_getClassMethod(inputCls, clsInputSel) != NULL) {
+                    ps_swizzle_class_method(inputCls, clsInputSel, @selector(pm_ps_av_deviceInputWithDevice:error:));
+                }
+                SEL initInputSel = sel_registerName("initWithDevice:error:");
+                if (class_getInstanceMethod(inputCls, initInputSel) != NULL) {
+                    ps_swizzle_instance_method(inputCls, initInputSel, @selector(pm_ps_av_initWithDevice:error:));
+                }
+                atomic_store_explicit(&s_av_input_hooks_done, true, memory_order_release);
+            });
+        }
     }
+    BOOL avAllDone = (s_av_device_hooks_installed &&
+                      s_av_session_hooks_installed &&
+                      atomic_load_explicit(&s_av_input_hooks_done, memory_order_acquire));
     os_unfair_lock_unlock(&s_av_hooks_lock);
+    if (avAllDone) {
+        atomic_store_explicit(&s_av_all_hooks_done, true, memory_order_release);
+    }
 }
 
 
 __attribute__((visibility("hidden"))) void ps_install_app_attest_hooks_if_loaded(void) {
-    Class appAttestCls = objc_getClass("DCAppAttestService");
-    if (appAttestCls != Nil) {
-        static dispatch_once_t appAttestOnce;
-        dispatch_once(&appAttestOnce, ^{
-            SEL isSupportedSel = NSSelectorFromString(@"isSupported");
-            if (class_getInstanceMethod(appAttestCls, isSupportedSel) != NULL) {
-                ps_swizzle_instance_method(appAttestCls, isSupportedSel, @selector(pm_ps_appAttest_isSupported));
-            }
-            SEL genKeySel = NSSelectorFromString(@"generateKeyWithCompletionHandler:");
-            if (class_getInstanceMethod(appAttestCls, genKeySel) != NULL) {
-                ps_swizzle_instance_method(appAttestCls, genKeySel, @selector(pm_ps_appAttest_generateKeyWithCompletionHandler:));
-            }
-            SEL attestSel = NSSelectorFromString(@"attestKey:clientDataHash:completionHandler:");
-            if (class_getInstanceMethod(appAttestCls, attestSel) != NULL) {
-                ps_swizzle_instance_method(appAttestCls, attestSel, @selector(pm_ps_appAttest_attestKey:clientDataHash:completionHandler:));
-            }
-            SEL assertSel = NSSelectorFromString(@"generateAssertion:clientDataHash:completionHandler:");
-            if (class_getInstanceMethod(appAttestCls, assertSel) != NULL) {
-                ps_swizzle_instance_method(appAttestCls, assertSel, @selector(pm_ps_appAttest_generateAssertion:clientDataHash:completionHandler:));
-            }
-        });
+    static _Atomic bool s_app_attest_done = false;
+    static _Atomic bool s_dc_device_done = false;
+    if (!atomic_load_explicit(&s_app_attest_done, memory_order_acquire)) {
+        Class appAttestCls = objc_getClass("DCAppAttestService");
+        if (appAttestCls != Nil) {
+            static dispatch_once_t appAttestOnce;
+            dispatch_once(&appAttestOnce, ^{
+                SEL isSupportedSel = sel_registerName("isSupported");
+                if (class_getInstanceMethod(appAttestCls, isSupportedSel) != NULL) {
+                    ps_swizzle_instance_method(appAttestCls, isSupportedSel, @selector(pm_ps_appAttest_isSupported));
+                }
+                SEL genKeySel = sel_registerName("generateKeyWithCompletionHandler:");
+                if (class_getInstanceMethod(appAttestCls, genKeySel) != NULL) {
+                    ps_swizzle_instance_method(appAttestCls, genKeySel, @selector(pm_ps_appAttest_generateKeyWithCompletionHandler:));
+                }
+                SEL attestSel = sel_registerName("attestKey:clientDataHash:completionHandler:");
+                if (class_getInstanceMethod(appAttestCls, attestSel) != NULL) {
+                    ps_swizzle_instance_method(appAttestCls, attestSel, @selector(pm_ps_appAttest_attestKey:clientDataHash:completionHandler:));
+                }
+                SEL assertSel = sel_registerName("generateAssertion:clientDataHash:completionHandler:");
+                if (class_getInstanceMethod(appAttestCls, assertSel) != NULL) {
+                    ps_swizzle_instance_method(appAttestCls, assertSel, @selector(pm_ps_appAttest_generateAssertion:clientDataHash:completionHandler:));
+                }
+                atomic_store_explicit(&s_app_attest_done, true, memory_order_release);
+            });
+        }
     }
-    Class dcDeviceCls = objc_getClass("DCDevice");
-    if (dcDeviceCls != Nil) {
-        static dispatch_once_t dcDeviceOnce;
-        dispatch_once(&dcDeviceOnce, ^{
-            SEL isSupportedSel = NSSelectorFromString(@"isSupported");
-            if (class_getInstanceMethod(dcDeviceCls, isSupportedSel) != NULL) {
-                ps_swizzle_instance_method(dcDeviceCls, isSupportedSel, @selector(pm_ps_dcDevice_isSupported));
-            }
-            SEL genTokenSel = NSSelectorFromString(@"generateTokenWithCompletionHandler:");
-            if (class_getInstanceMethod(dcDeviceCls, genTokenSel) != NULL) {
-                ps_swizzle_instance_method(dcDeviceCls, genTokenSel, @selector(pm_ps_dcDevice_generateTokenWithCompletionHandler:));
-            }
-        });
+    if (!atomic_load_explicit(&s_dc_device_done, memory_order_acquire)) {
+        Class dcDeviceCls = objc_getClass("DCDevice");
+        if (dcDeviceCls != Nil) {
+            static dispatch_once_t dcDeviceOnce;
+            dispatch_once(&dcDeviceOnce, ^{
+                SEL isSupportedSel = sel_registerName("isSupported");
+                if (class_getInstanceMethod(dcDeviceCls, isSupportedSel) != NULL) {
+                    ps_swizzle_instance_method(dcDeviceCls, isSupportedSel, @selector(pm_ps_dcDevice_isSupported));
+                }
+                SEL genTokenSel = sel_registerName("generateTokenWithCompletionHandler:");
+                if (class_getInstanceMethod(dcDeviceCls, genTokenSel) != NULL) {
+                    ps_swizzle_instance_method(dcDeviceCls, genTokenSel, @selector(pm_ps_dcDevice_generateTokenWithCompletionHandler:));
+                }
+                atomic_store_explicit(&s_dc_device_done, true, memory_order_release);
+            });
+        }
     }
 }
 
 __attribute__((visibility("hidden"))) void ps_install_uifont_hooks_if_loaded(void) {
-    Class fontCls = objc_getClass("UIFont");
-    if (fontCls != Nil) {
-        static dispatch_once_t fontOnce;
-        dispatch_once(&fontOnce, ^{
-            if (class_getClassMethod(fontCls, @selector(familyNames)) != NULL) {
-                ps_swizzle_class_method(fontCls, @selector(familyNames), @selector(pm_ps_uifont_familyNames));
-            }
-            if (class_getClassMethod(fontCls, @selector(fontNamesForFamilyName:)) != NULL) {
-                ps_swizzle_class_method(fontCls,
-                                        @selector(fontNamesForFamilyName:),
-                                        @selector(pm_ps_uifont_fontNamesForFamilyName:));
-            }
-            if (class_getClassMethod(fontCls, @selector(fontWithName:size:)) != NULL) {
-                ps_swizzle_class_method(fontCls,
-                                        @selector(fontWithName:size:),
-                                        @selector(pm_ps_uifont_fontWithName:size:));
-            }
-            SEL withDescSel = sel_registerName("fontWithDescriptor:size:");
-            if (class_getClassMethod(fontCls, withDescSel) != NULL) {
-                ps_swizzle_class_method(fontCls,
-                                        withDescSel,
-                                        @selector(pm_ps_uifont_fontWithDescriptor:size:));
-            }
-        });
+    static _Atomic bool s_uifont_done = false;
+    static _Atomic bool s_uifont_desc_done = false;
+    if (!atomic_load_explicit(&s_uifont_done, memory_order_acquire)) {
+        Class fontCls = objc_getClass("UIFont");
+        if (fontCls != Nil) {
+            static dispatch_once_t fontOnce;
+            dispatch_once(&fontOnce, ^{
+                if (class_getClassMethod(fontCls, @selector(familyNames)) != NULL) {
+                    ps_swizzle_class_method(fontCls, @selector(familyNames), @selector(pm_ps_uifont_familyNames));
+                }
+                if (class_getClassMethod(fontCls, @selector(fontNamesForFamilyName:)) != NULL) {
+                    ps_swizzle_class_method(fontCls,
+                                            @selector(fontNamesForFamilyName:),
+                                            @selector(pm_ps_uifont_fontNamesForFamilyName:));
+                }
+                if (class_getClassMethod(fontCls, @selector(fontWithName:size:)) != NULL) {
+                    ps_swizzle_class_method(fontCls,
+                                            @selector(fontWithName:size:),
+                                            @selector(pm_ps_uifont_fontWithName:size:));
+                }
+                SEL withDescSel = sel_registerName("fontWithDescriptor:size:");
+                if (class_getClassMethod(fontCls, withDescSel) != NULL) {
+                    ps_swizzle_class_method(fontCls,
+                                            withDescSel,
+                                            @selector(pm_ps_uifont_fontWithDescriptor:size:));
+                }
+                atomic_store_explicit(&s_uifont_done, true, memory_order_release);
+            });
+        }
     }
-    Class descCls = objc_getClass("UIFontDescriptor");
-    if (descCls != Nil) {
-        static dispatch_once_t descOnce;
-        dispatch_once(&descOnce, ^{
-            SEL matchSel = sel_registerName("matchingFontDescriptorsWithMandatoryKeys:");
-            if (class_getInstanceMethod(descCls, matchSel) != NULL) {
-                ps_swizzle_instance_method(descCls,
-                                           matchSel,
-                                           @selector(pm_ps_uifontdesc_matchingFontDescriptorsWithMandatoryKeys:));
-            }
-            Class ctDescCls = objc_getClass("NSCTFontDescriptor");
-            if (ctDescCls != Nil && ctDescCls != descCls && ps_class_defines_instance_method(ctDescCls, matchSel)) {
-                ps_swizzle_instance_method(ctDescCls,
-                                           matchSel,
-                                           @selector(pm_ps_ctfontdesc_matchingFontDescriptorsWithMandatoryKeys:));
-            }
-            Class uiCtDescCls = objc_getClass("UICTFontDescriptor");
-            if (uiCtDescCls != Nil && uiCtDescCls != descCls && uiCtDescCls != ctDescCls &&
-                ps_class_defines_instance_method(uiCtDescCls, matchSel)) {
-                ps_swizzle_instance_method(uiCtDescCls,
-                                           matchSel,
-                                           @selector(pm_ps_uictfontdesc_matchingFontDescriptorsWithMandatoryKeys:));
-            }
-        });
+    if (!atomic_load_explicit(&s_uifont_desc_done, memory_order_acquire)) {
+        Class descCls = objc_getClass("UIFontDescriptor");
+        if (descCls != Nil) {
+            static dispatch_once_t descOnce;
+            dispatch_once(&descOnce, ^{
+                SEL matchSel = sel_registerName("matchingFontDescriptorsWithMandatoryKeys:");
+                if (class_getInstanceMethod(descCls, matchSel) != NULL) {
+                    ps_swizzle_instance_method(descCls,
+                                               matchSel,
+                                               @selector(pm_ps_uifontdesc_matchingFontDescriptorsWithMandatoryKeys:));
+                }
+                Class ctDescCls = objc_getClass("NSCTFontDescriptor");
+                if (ctDescCls != Nil && ctDescCls != descCls && ps_class_defines_instance_method(ctDescCls, matchSel)) {
+                    ps_swizzle_instance_method(ctDescCls,
+                                               matchSel,
+                                               @selector(pm_ps_ctfontdesc_matchingFontDescriptorsWithMandatoryKeys:));
+                }
+                Class uiCtDescCls = objc_getClass("UICTFontDescriptor");
+                if (uiCtDescCls != Nil && uiCtDescCls != descCls && uiCtDescCls != ctDescCls &&
+                    ps_class_defines_instance_method(uiCtDescCls, matchSel)) {
+                    ps_swizzle_instance_method(uiCtDescCls,
+                                               matchSel,
+                                               @selector(pm_ps_uictfontdesc_matchingFontDescriptorsWithMandatoryKeys:));
+                }
+                atomic_store_explicit(&s_uifont_desc_done, true, memory_order_release);
+            });
+        }
     }
 }
 
 
 __attribute__((visibility("hidden"))) void ps_install_local_auth_hooks_if_loaded(void) {
-    Class laCtxCls = NSClassFromString(@"LAContext");
-    if (laCtxCls != Nil) {
-        static dispatch_once_t laOnce;
-        dispatch_once(&laOnce, ^{
-            SEL canEvalSel = NSSelectorFromString(@"canEvaluatePolicy:error:");
-            if (class_getInstanceMethod(laCtxCls, canEvalSel) != NULL) {
-                ps_swizzle_instance_method(laCtxCls,
-                                           canEvalSel,
-                                           @selector(pm_ps_la_canEvaluatePolicy:error:));
-            }
-            SEL evalSel = NSSelectorFromString(@"evaluatePolicy:localizedReason:reply:");
-            if (class_getInstanceMethod(laCtxCls, evalSel) != NULL) {
-                ps_swizzle_instance_method(laCtxCls,
-                                           evalSel,
-                                           @selector(pm_ps_la_evaluatePolicy:localizedReason:reply:));
-            }
-            SEL biometrySel = NSSelectorFromString(@"biometryType");
-            if (class_getInstanceMethod(laCtxCls, biometrySel) != NULL) {
-                ps_swizzle_instance_method(laCtxCls,
-                                           biometrySel,
-                                           @selector(pm_ps_la_biometryType));
-            }
-        });
+    static _Atomic bool s_la_ctx_done = false;
+    static _Atomic bool s_la_domain_done = false;
+    if (!atomic_load_explicit(&s_la_ctx_done, memory_order_acquire)) {
+        Class laCtxCls = objc_getClass("LAContext");
+        if (laCtxCls != Nil) {
+            static dispatch_once_t laOnce;
+            dispatch_once(&laOnce, ^{
+                SEL canEvalSel = sel_registerName("canEvaluatePolicy:error:");
+                if (class_getInstanceMethod(laCtxCls, canEvalSel) != NULL) {
+                    ps_swizzle_instance_method(laCtxCls,
+                                               canEvalSel,
+                                               @selector(pm_ps_la_canEvaluatePolicy:error:));
+                }
+                SEL evalSel = sel_registerName("evaluatePolicy:localizedReason:reply:");
+                if (class_getInstanceMethod(laCtxCls, evalSel) != NULL) {
+                    ps_swizzle_instance_method(laCtxCls,
+                                               evalSel,
+                                               @selector(pm_ps_la_evaluatePolicy:localizedReason:reply:));
+                }
+                SEL biometrySel = sel_registerName("biometryType");
+                if (class_getInstanceMethod(laCtxCls, biometrySel) != NULL) {
+                    ps_swizzle_instance_method(laCtxCls,
+                                               biometrySel,
+                                               @selector(pm_ps_la_biometryType));
+                }
+                atomic_store_explicit(&s_la_ctx_done, true, memory_order_release);
+            });
+        }
     }
-    Class domainBiometryCls = NSClassFromString(@"LADomainStateBiometry");
-    if (domainBiometryCls != Nil) {
-        static dispatch_once_t domainBioOnce;
-        dispatch_once(&domainBioOnce, ^{
-            SEL biometrySel = NSSelectorFromString(@"biometryType");
-            if (class_getInstanceMethod(domainBiometryCls, biometrySel) != NULL) {
-                ps_swizzle_instance_method(domainBiometryCls,
-                                           biometrySel,
-                                           @selector(pm_ps_la_domain_biometryType));
-            }
-        });
+    if (!atomic_load_explicit(&s_la_domain_done, memory_order_acquire)) {
+        Class domainBiometryCls = objc_getClass("LADomainStateBiometry");
+        if (domainBiometryCls != Nil) {
+            static dispatch_once_t domainBioOnce;
+            dispatch_once(&domainBioOnce, ^{
+                SEL biometrySel = sel_registerName("biometryType");
+                if (class_getInstanceMethod(domainBiometryCls, biometrySel) != NULL) {
+                    ps_swizzle_instance_method(domainBiometryCls,
+                                               biometrySel,
+                                               @selector(pm_ps_la_domain_biometryType));
+                }
+                atomic_store_explicit(&s_la_domain_done, true, memory_order_release);
+            });
+        }
     }
 }
 
 __attribute__((visibility("hidden"))) void ps_install_jscontext_hooks_if_loaded(void) {
+    static _Atomic bool s_jsc_done = false;
+    if (atomic_load_explicit(&s_jsc_done, memory_order_acquire)) {
+        return;
+    }
     Class jscCls = objc_getClass("JSContext");
     if (jscCls != Nil) {
         static dispatch_once_t jscOnce;
@@ -3052,71 +3114,84 @@ __attribute__((visibility("hidden"))) void ps_install_jscontext_hooks_if_loaded(
             if (class_getInstanceMethod(jscCls, @selector(init)) != NULL) {
                 ps_swizzle_instance_method(jscCls, @selector(init), @selector(pm_ps_jsc_init));
             }
-            SEL initVMSel = NSSelectorFromString(@"initWithVirtualMachine:");
+            SEL initVMSel = sel_registerName("initWithVirtualMachine:");
             if (class_getInstanceMethod(jscCls, initVMSel) != NULL) {
                 ps_swizzle_instance_method(jscCls, initVMSel, @selector(pm_ps_jsc_initWithVirtualMachine:));
             }
-            SEL ctxRefSel = NSSelectorFromString(@"contextWithJSGlobalContextRef:");
+            SEL ctxRefSel = sel_registerName("contextWithJSGlobalContextRef:");
             if (class_getClassMethod(jscCls, ctxRefSel) != NULL) {
                 ps_swizzle_class_method(jscCls, ctxRefSel, @selector(pm_ps_jsc_contextWithJSGlobalContextRef:));
             }
+            atomic_store_explicit(&s_jsc_done, true, memory_order_release);
         });
     }
 }
 
 __attribute__((visibility("hidden"))) void ps_install_game_controller_hooks_if_loaded(void) {
-    Class gcCls = objc_getClass("GCController");
-    if (gcCls != Nil) {
-        static dispatch_once_t gcOnce;
-        dispatch_once(&gcOnce, ^{
-            SEL bgSel = NSSelectorFromString(@"shouldMonitorBackgroundEvents");
-            if (class_getClassMethod(gcCls, bgSel) != NULL) {
-                ps_swizzle_class_method(gcCls,
-                                        bgSel,
-                                        @selector(pm_ps_gc_shouldMonitorBackgroundEvents));
-                if ([gcCls respondsToSelector:@selector(pm_ps_gc_shouldMonitorBackgroundEvents)]) {
-                    BOOL alreadyOn = ((BOOL (*)(id, SEL))objc_msgSend)(
-                        (id)gcCls, @selector(pm_ps_gc_shouldMonitorBackgroundEvents));
-                    if (alreadyOn) {
-                        atomic_store_explicit(&s_gc_playtools_bg_active, true, memory_order_release);
+    static _Atomic bool s_gc_ctrl_done = false;
+    static _Atomic bool s_gc_mouse_done = false;
+    static _Atomic bool s_gc_key_done = false;
+    if (!atomic_load_explicit(&s_gc_ctrl_done, memory_order_acquire)) {
+        Class gcCls = objc_getClass("GCController");
+        if (gcCls != Nil) {
+            static dispatch_once_t gcOnce;
+            dispatch_once(&gcOnce, ^{
+                SEL bgSel = sel_registerName("shouldMonitorBackgroundEvents");
+                if (class_getClassMethod(gcCls, bgSel) != NULL) {
+                    ps_swizzle_class_method(gcCls,
+                                            bgSel,
+                                            @selector(pm_ps_gc_shouldMonitorBackgroundEvents));
+                    if ([gcCls respondsToSelector:@selector(pm_ps_gc_shouldMonitorBackgroundEvents)]) {
+                        BOOL alreadyOn = ((BOOL (*)(id, SEL))objc_msgSend)(
+                            (id)gcCls, @selector(pm_ps_gc_shouldMonitorBackgroundEvents));
+                        if (alreadyOn) {
+                            atomic_store_explicit(&s_gc_playtools_bg_active, true, memory_order_release);
+                        }
                     }
                 }
-            }
-            SEL setBgSel = NSSelectorFromString(@"setShouldMonitorBackgroundEvents:");
-            if (class_getClassMethod(gcCls, setBgSel) != NULL) {
-                ps_swizzle_class_method(gcCls,
-                                        setBgSel,
-                                        @selector(pm_ps_gc_setShouldMonitorBackgroundEvents:));
-            }
-            if (class_getClassMethod(gcCls, @selector(respondsToSelector:)) != NULL) {
-                ps_swizzle_class_method(gcCls,
-                                        @selector(respondsToSelector:),
-                                        @selector(pm_ps_gc_respondsToSelector:));
-            }
-        });
+                SEL setBgSel = sel_registerName("setShouldMonitorBackgroundEvents:");
+                if (class_getClassMethod(gcCls, setBgSel) != NULL) {
+                    ps_swizzle_class_method(gcCls,
+                                            setBgSel,
+                                            @selector(pm_ps_gc_setShouldMonitorBackgroundEvents:));
+                }
+                if (class_getClassMethod(gcCls, @selector(respondsToSelector:)) != NULL) {
+                    ps_swizzle_class_method(gcCls,
+                                            @selector(respondsToSelector:),
+                                            @selector(pm_ps_gc_respondsToSelector:));
+                }
+                atomic_store_explicit(&s_gc_ctrl_done, true, memory_order_release);
+            });
+        }
     }
-    Class gcMouseCls = objc_getClass("GCMouse");
-    if (gcMouseCls != Nil) {
-        static dispatch_once_t gcMouseOnce;
-        dispatch_once(&gcMouseOnce, ^{
-            SEL miceSel = NSSelectorFromString(@"mice");
-            if (class_getClassMethod(gcMouseCls, miceSel) != NULL) {
-                ps_swizzle_class_method(gcMouseCls, miceSel, @selector(pm_ps_gc_mice));
-            }
-            SEL curSel = NSSelectorFromString(@"current");
-            if (class_getClassMethod(gcMouseCls, curSel) != NULL) {
-                ps_swizzle_class_method(gcMouseCls, curSel, @selector(pm_ps_gc_currentMouse));
-            }
-        });
+    if (!atomic_load_explicit(&s_gc_mouse_done, memory_order_acquire)) {
+        Class gcMouseCls = objc_getClass("GCMouse");
+        if (gcMouseCls != Nil) {
+            static dispatch_once_t gcMouseOnce;
+            dispatch_once(&gcMouseOnce, ^{
+                SEL miceSel = sel_registerName("mice");
+                if (class_getClassMethod(gcMouseCls, miceSel) != NULL) {
+                    ps_swizzle_class_method(gcMouseCls, miceSel, @selector(pm_ps_gc_mice));
+                }
+                SEL curSel = sel_registerName("current");
+                if (class_getClassMethod(gcMouseCls, curSel) != NULL) {
+                    ps_swizzle_class_method(gcMouseCls, curSel, @selector(pm_ps_gc_currentMouse));
+                }
+                atomic_store_explicit(&s_gc_mouse_done, true, memory_order_release);
+            });
+        }
     }
-    Class gcKeyCls = objc_getClass("GCKeyboard");
-    if (gcKeyCls != Nil) {
-        static dispatch_once_t gcKeyOnce;
-        dispatch_once(&gcKeyOnce, ^{
-            SEL coalescedSel = NSSelectorFromString(@"coalescedKeyboard");
-            if (class_getClassMethod(gcKeyCls, coalescedSel) != NULL) {
-                ps_swizzle_class_method(gcKeyCls, coalescedSel, @selector(pm_ps_gc_coalescedKeyboard));
-            }
-        });
+    if (!atomic_load_explicit(&s_gc_key_done, memory_order_acquire)) {
+        Class gcKeyCls = objc_getClass("GCKeyboard");
+        if (gcKeyCls != Nil) {
+            static dispatch_once_t gcKeyOnce;
+            dispatch_once(&gcKeyOnce, ^{
+                SEL coalescedSel = sel_registerName("coalescedKeyboard");
+                if (class_getClassMethod(gcKeyCls, coalescedSel) != NULL) {
+                    ps_swizzle_class_method(gcKeyCls, coalescedSel, @selector(pm_ps_gc_coalescedKeyboard));
+                }
+                atomic_store_explicit(&s_gc_key_done, true, memory_order_release);
+            });
+        }
     }
 }

@@ -39,6 +39,7 @@ __attribute__((visibility("hidden"))) void pt_register_hidden_swizzle_selector(S
 __attribute__((visibility("hidden"))) BOOL pt_is_address_in_playtools(const void *addr);
 __attribute__((visibility("hidden"))) void pt_init_nonlazy_got_cloaking(void);
 __attribute__((visibility("hidden"))) void pt_refresh_hidden_image_bounds(void);
+__attribute__((visibility("hidden"))) void pt_mark_hidden_bounds_ready(void);
 __attribute__((visibility("hidden"))) BOOL pt_range_overlaps_hidden_playtools_image(uintptr_t addr, size_t len);
 __attribute__((visibility("hidden"))) void ps_install_nsobject_reflection_hooks(void);
 
@@ -52,6 +53,8 @@ __attribute__((visibility("hidden"))) const char *pt_dyld_lookup_image_name_for_
 __attribute__((visibility("hidden"))) void pt_ensure_dyld_master_callbacks(void);
 __attribute__((visibility("hidden"))) const void *pt_strip_code_ptr(const void *p);
 __attribute__((visibility("hidden"))) const void *pt_resolve_interposed_target(const void *addr);
+__attribute__((visibility("hidden"))) BOOL pt_is_c_interposed_replacement(const void *addr);
+__attribute__((visibility("hidden"))) BOOL pt_is_swizzled_hook_imp(const void *addr);
 __attribute__((visibility("hidden"))) const void *pt_lookup_swizzled_raw_orig_imp(const void *addr);
 __attribute__((visibility("hidden"))) BOOL pt_is_registered_hidden_swizzle_selector(SEL sel);
 __attribute__((visibility("hidden"))) BOOL pt_is_swizzled_orig_imp(const void *addr);

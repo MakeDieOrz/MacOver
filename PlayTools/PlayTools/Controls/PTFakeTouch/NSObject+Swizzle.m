@@ -479,14 +479,36 @@ static CGRect pt_hook_scene_frame(id self, SEL _cmd) {
     return [PlayScreen frame:orig];
 }
 
+static void pt_record_telemetry_logical_bounds(CGRect rect) {
+    if (rect.size.width <= 1.0 || rect.size.height <= 1.0) {
+        return;
+    }
+    double scale = pt_get_device_native_scale();
+    if (scale <= 0.0) {
+        scale = (double)[[PlaySettings shared] customScaler];
+    }
+    if (scale <= 0.0) {
+        scale = 1.0;
+    }
+    pt_telemetry_record_surface_geometry(
+        (uint32_t)llround((double)rect.size.width),
+        (uint32_t)llround((double)rect.size.height),
+        (float)scale
+    );
+}
+
 static CGRect pt_hook_scene_bounds_default(id self, SEL _cmd) {
     CGRect orig = s_orig_scene_bounds ? s_orig_scene_bounds(self, _cmd) : CGRectZero;
-    return [PlayScreen boundsDefault:orig];
+    CGRect res = [PlayScreen boundsDefault:orig];
+    pt_record_telemetry_logical_bounds(res);
+    return res;
 }
 
 static CGRect pt_hook_scene_bounds(id self, SEL _cmd) {
     CGRect orig = s_orig_scene_bounds ? s_orig_scene_bounds(self, _cmd) : CGRectZero;
-    return [PlayScreen bounds:orig];
+    CGRect res = [PlayScreen bounds:orig];
+    pt_record_telemetry_logical_bounds(res);
+    return res;
 }
 
 static CGSize pt_hook_fbs_mode_size_default(id self, SEL _cmd) {
@@ -529,11 +551,15 @@ static double pt_hook_fbs_mode_refreshRate(id self, SEL _cmd) {
 }
 
 static CGRect pt_hook_screen_bounds_resizable(id self, SEL _cmd) {
+    CGRect res;
     if ([[PlaySettings shared] strictEmulationMode]) {
-        return [PlayScreen boundsResizable:CGRectZero];
+        res = [PlayScreen boundsResizable:CGRectZero];
+    } else {
+        CGRect orig = s_orig_screen_bounds ? s_orig_screen_bounds(self, _cmd) : CGRectZero;
+        res = [PlayScreen boundsResizable:orig];
     }
-    CGRect orig = s_orig_screen_bounds ? s_orig_screen_bounds(self, _cmd) : CGRectZero;
-    return [PlayScreen boundsResizable:orig];
+    pt_record_telemetry_logical_bounds(res);
+    return res;
 }
 
 static CGRect pt_hook_screen_nativeBounds(id self, SEL _cmd) {

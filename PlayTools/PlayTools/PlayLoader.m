@@ -148,6 +148,9 @@ __attribute__((visibility("hidden"))) void pt_ensure_playloader_early_init(void)
         atomic_store_explicit(&s_playchain_debug_cached, playChainDebug ? 1 : 0, memory_order_release);
         atomic_store_explicit(&s_block_sleep_spamming_cached, blockSleep ? 1 : 0, memory_order_release);
         atomic_store_explicit(&s_pt_loaded, YES, memory_order_release);
+        pt_ensure_dyld_master_callbacks();
+        pt_refresh_hidden_image_bounds();
+        pt_mark_hidden_bounds_ready();
         if (bypass && ![PTSafeMode isActive]) {
             pt_init_nonlazy_got_cloaking();
         }
@@ -156,7 +159,6 @@ __attribute__((visibility("hidden"))) void pt_ensure_playloader_early_init(void)
         if (bypass && ![PTSafeMode isActive]) {
             pt_init_linkedit_cs_blob_cloaking();
             pt_sanitize_main_image_header_early();
-            pt_refresh_hidden_image_bounds();
         }
         char telemetry_bid[256] = {0};
         if (!pt_read_main_bundle_id_early(telemetry_bid, sizeof(telemetry_bid)) || telemetry_bid[0] == '\0') {

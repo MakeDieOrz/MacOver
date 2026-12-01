@@ -2108,6 +2108,10 @@ characterEncodingName:(NSString *)characterEncodingName
 @end
 
 __attribute__((visibility("hidden"))) void ps_install_webkit_hooks_if_loaded(void) {
+    static _Atomic bool s_wk_hooks_done = false;
+    if (atomic_load_explicit(&s_wk_hooks_done, memory_order_acquire)) {
+        return;
+    }
     static dispatch_once_t wkHiddenOnce;
     dispatch_once(&wkHiddenOnce, ^{
         pt_register_hidden_class("PSVirtualFileSchemeHandler");
@@ -2211,6 +2215,7 @@ __attribute__((visibility("hidden"))) void ps_install_webkit_hooks_if_loaded(voi
             }
             ps_install_webkit_network_hooks_if_loaded();
             ps_install_wk_scheme_privacy_hooks_if_loaded();
+            atomic_store_explicit(&s_wk_hooks_done, true, memory_order_release);
         });
     }
 }

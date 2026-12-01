@@ -2813,18 +2813,24 @@ static inline id ps_cm_cached_pull_sample(BOOL active,
 @end
 
 __attribute__((visibility("hidden"))) void ps_install_coremotion_hooks_if_loaded(void) {
-    Class logCls = objc_getClass("CMLogItem");
-    Class accelCls = objc_getClass("CMAccelerometerData");
-    Class gyroCls = objc_getClass("CMGyroData");
-    Class magCls = objc_getClass("CMMagnetometerData");
-    Class attCls = objc_getClass("CMAttitude");
-    Class dmCls = objc_getClass("CMDeviceMotion");
-    Class altDataCls = objc_getClass("CMAltitudeData");
-    if (logCls != Nil || accelCls != Nil || gyroCls != Nil || magCls != Nil ||
-        attCls != Nil || dmCls != Nil || altDataCls != Nil) {
-        static dispatch_once_t cmDataOnce;
-        dispatch_once(&cmDataOnce, ^{
-            SEL contTsSel = NSSelectorFromString(@"continuousTimestamp");
+    static _Atomic bool s_cm_data_done = false;
+    static _Atomic bool s_cm_mgr_done = false;
+    static _Atomic bool s_cm_alt_done = false;
+    static _Atomic bool s_cm_ped_done = false;
+    static _Atomic bool s_cm_act_done = false;
+    if (!atomic_load_explicit(&s_cm_data_done, memory_order_acquire)) {
+        Class logCls = objc_getClass("CMLogItem");
+        Class accelCls = objc_getClass("CMAccelerometerData");
+        Class gyroCls = objc_getClass("CMGyroData");
+        Class magCls = objc_getClass("CMMagnetometerData");
+        Class attCls = objc_getClass("CMAttitude");
+        Class dmCls = objc_getClass("CMDeviceMotion");
+        Class altDataCls = objc_getClass("CMAltitudeData");
+        if (logCls != Nil || accelCls != Nil || gyroCls != Nil || magCls != Nil ||
+            attCls != Nil || dmCls != Nil || altDataCls != Nil) {
+            static dispatch_once_t cmDataOnce;
+            dispatch_once(&cmDataOnce, ^{
+                SEL contTsSel = NSSelectorFromString(@"continuousTimestamp");
             Class logHierarchy[] = { logCls, accelCls, gyroCls, magCls, dmCls, altDataCls };
             for (size_t i = 0; i < sizeof(logHierarchy) / sizeof(logHierarchy[0]); i++) {
                 Class c = logHierarchy[i];
@@ -2907,12 +2913,15 @@ __attribute__((visibility("hidden"))) void ps_install_coremotion_hooks_if_loaded
                 ps_swizzle_cm_sel_if_defined(&s_cm_orig_ped_curCadence_imps, pedDataCls, @selector(currentCadence), @selector(pm_ps_cm_ped_data_currentCadence));
                 ps_swizzle_cm_sel_if_defined(&s_cm_orig_ped_avgPace_imps, pedDataCls, @selector(averageActivePace), @selector(pm_ps_cm_ped_data_averageActivePace));
             }
-        });
+                atomic_store_explicit(&s_cm_data_done, true, memory_order_release);
+            });
+        }
     }
-    Class cmCls = objc_getClass("CMMotionManager");
-    if (cmCls != Nil) {
-        static dispatch_once_t cmOnce;
-        dispatch_once(&cmOnce, ^{
+    if (!atomic_load_explicit(&s_cm_mgr_done, memory_order_acquire)) {
+        Class cmCls = objc_getClass("CMMotionManager");
+        if (cmCls != Nil) {
+            static dispatch_once_t cmOnce;
+            dispatch_once(&cmOnce, ^{
             char frameTypes[32];
             snprintf(frameTypes, sizeof(frameTypes), "%s@:", @encode(CMAttitudeReferenceFrame));
             SEL availFramesSel = sel_registerName("availableAttitudeReferenceFrames");
@@ -2972,76 +2981,87 @@ __attribute__((visibility("hidden"))) void ps_install_coremotion_hooks_if_loaded
             ps_swizzle_instance_method(cmCls, @selector(startDeviceMotionUpdatesToQueue:withHandler:), @selector(pm_ps_cm_startDeviceMotionUpdatesToQueue:withHandler:));
             ps_swizzle_instance_method(cmCls, @selector(startDeviceMotionUpdatesUsingReferenceFrame:toQueue:withHandler:), @selector(pm_ps_cm_startDeviceMotionUpdatesUsingReferenceFrame:toQueue:withHandler:));
             ps_swizzle_instance_method(cmCls, @selector(stopDeviceMotionUpdates), @selector(pm_ps_cm_stopDeviceMotionUpdates));
+            atomic_store_explicit(&s_cm_mgr_done, true, memory_order_release);
         });
+        }
     }
-    Class altCls = objc_getClass("CMAltimeter");
-    if (altCls != Nil) {
-        static dispatch_once_t altOnce;
-        dispatch_once(&altOnce, ^{
-            ps_swizzle_class_method(altCls, @selector(isRelativeAltitudeAvailable), @selector(pm_ps_cm_isRelativeAltitudeAvailable));
-            SEL absAltSel = sel_registerName("isAbsoluteAltitudeAvailable");
-            if (class_getClassMethod(altCls, absAltSel) != NULL) {
-                ps_swizzle_class_method(altCls, absAltSel, @selector(pm_ps_cm_isAbsoluteAltitudeAvailable));
-            }
-            if (class_getInstanceMethod(altCls, @selector(startRelativeAltitudeUpdatesToQueue:withHandler:)) != NULL) {
-                ps_swizzle_instance_method(altCls,
-                                           @selector(startRelativeAltitudeUpdatesToQueue:withHandler:),
-                                           @selector(pm_ps_cm_startRelativeAltitudeUpdatesToQueue:withHandler:));
-            }
-            if (class_getInstanceMethod(altCls, @selector(stopRelativeAltitudeUpdates)) != NULL) {
-                ps_swizzle_instance_method(altCls,
-                                           @selector(stopRelativeAltitudeUpdates),
-                                           @selector(pm_ps_cm_stopRelativeAltitudeUpdates));
-            }
-        });
-    }
-    Class pedCls = objc_getClass("CMPedometer");
-    if (pedCls != Nil) {
-        static dispatch_once_t pedOnce;
-        dispatch_once(&pedOnce, ^{
-            const struct {
-                const char *origName;
-                SEL hookSel;
-            } kPedSwizzles[] = {
-                { "isStepCountingAvailable", @selector(pm_ps_cm_ped_isStepCountingAvailable) },
-                { "isDistanceAvailable", @selector(pm_ps_cm_ped_isDistanceAvailable) },
-                { "isFloorCountingAvailable", @selector(pm_ps_cm_ped_isFloorCountingAvailable) },
-                { "isPaceAvailable", @selector(pm_ps_cm_ped_isPaceAvailable) },
-                { "isCadenceAvailable", @selector(pm_ps_cm_ped_isCadenceAvailable) },
-                { "isPedometerEventTrackingAvailable", @selector(pm_ps_cm_ped_isPedometerEventTrackingAvailable) },
-                { "authorizationStatus", @selector(pm_ps_cm_ped_authorizationStatus) }
-            };
-            for (size_t i = 0; i < sizeof(kPedSwizzles) / sizeof(kPedSwizzles[0]); i++) {
-                SEL s = sel_registerName(kPedSwizzles[i].origName);
-                if (class_getClassMethod(pedCls, s) != NULL) {
-                    ps_swizzle_class_method(pedCls, s, kPedSwizzles[i].hookSel);
+    if (!atomic_load_explicit(&s_cm_alt_done, memory_order_acquire)) {
+        Class altCls = objc_getClass("CMAltimeter");
+        if (altCls != Nil) {
+            static dispatch_once_t altOnce;
+            dispatch_once(&altOnce, ^{
+                ps_swizzle_class_method(altCls, @selector(isRelativeAltitudeAvailable), @selector(pm_ps_cm_isRelativeAltitudeAvailable));
+                SEL absAltSel = sel_registerName("isAbsoluteAltitudeAvailable");
+                if (class_getClassMethod(altCls, absAltSel) != NULL) {
+                    ps_swizzle_class_method(altCls, absAltSel, @selector(pm_ps_cm_isAbsoluteAltitudeAvailable));
                 }
-            }
-            if (class_getInstanceMethod(pedCls, @selector(queryPedometerDataFromDate:toDate:withHandler:)) != NULL) {
-                ps_swizzle_instance_method(pedCls,
-                                           @selector(queryPedometerDataFromDate:toDate:withHandler:),
-                                           @selector(pm_ps_cm_ped_queryPedometerDataFromDate:toDate:withHandler:));
-            }
-            if (class_getInstanceMethod(pedCls, @selector(startPedometerUpdatesFromDate:withHandler:)) != NULL) {
-                ps_swizzle_instance_method(pedCls,
-                                           @selector(startPedometerUpdatesFromDate:withHandler:),
-                                           @selector(pm_ps_cm_ped_startPedometerUpdatesFromDate:withHandler:));
-            }
-            if (class_getInstanceMethod(pedCls, @selector(stopPedometerUpdates)) != NULL) {
-                ps_swizzle_instance_method(pedCls,
-                                           @selector(stopPedometerUpdates),
-                                           @selector(pm_ps_cm_ped_stopPedometerUpdates));
-            }
-        });
+                if (class_getInstanceMethod(altCls, @selector(startRelativeAltitudeUpdatesToQueue:withHandler:)) != NULL) {
+                    ps_swizzle_instance_method(altCls,
+                                               @selector(startRelativeAltitudeUpdatesToQueue:withHandler:),
+                                               @selector(pm_ps_cm_startRelativeAltitudeUpdatesToQueue:withHandler:));
+                }
+                if (class_getInstanceMethod(altCls, @selector(stopRelativeAltitudeUpdates)) != NULL) {
+                    ps_swizzle_instance_method(altCls,
+                                               @selector(stopRelativeAltitudeUpdates),
+                                               @selector(pm_ps_cm_stopRelativeAltitudeUpdates));
+                }
+                atomic_store_explicit(&s_cm_alt_done, true, memory_order_release);
+            });
+        }
     }
-    Class actCls = objc_getClass("CMMotionActivityManager");
-    if (actCls != Nil) {
-        static dispatch_once_t actOnce;
-        dispatch_once(&actOnce, ^{
-            SEL isActSel = sel_registerName("isActivityAvailable");
-            if (class_getClassMethod(actCls, isActSel) != NULL) {
-                ps_swizzle_class_method(actCls, isActSel, @selector(pm_ps_cm_activity_isActivityAvailable));
-            }
-        });
+    if (!atomic_load_explicit(&s_cm_ped_done, memory_order_acquire)) {
+        Class pedCls = objc_getClass("CMPedometer");
+        if (pedCls != Nil) {
+            static dispatch_once_t pedOnce;
+            dispatch_once(&pedOnce, ^{
+                const struct {
+                    const char *origName;
+                    SEL hookSel;
+                } kPedSwizzles[] = {
+                    { "isStepCountingAvailable", @selector(pm_ps_cm_ped_isStepCountingAvailable) },
+                    { "isDistanceAvailable", @selector(pm_ps_cm_ped_isDistanceAvailable) },
+                    { "isFloorCountingAvailable", @selector(pm_ps_cm_ped_isFloorCountingAvailable) },
+                    { "isPaceAvailable", @selector(pm_ps_cm_ped_isPaceAvailable) },
+                    { "isCadenceAvailable", @selector(pm_ps_cm_ped_isCadenceAvailable) },
+                    { "isPedometerEventTrackingAvailable", @selector(pm_ps_cm_ped_isPedometerEventTrackingAvailable) },
+                    { "authorizationStatus", @selector(pm_ps_cm_ped_authorizationStatus) }
+                };
+                for (size_t i = 0; i < sizeof(kPedSwizzles) / sizeof(kPedSwizzles[0]); i++) {
+                    SEL s = sel_registerName(kPedSwizzles[i].origName);
+                    if (class_getClassMethod(pedCls, s) != NULL) {
+                        ps_swizzle_class_method(pedCls, s, kPedSwizzles[i].hookSel);
+                    }
+                }
+                if (class_getInstanceMethod(pedCls, @selector(queryPedometerDataFromDate:toDate:withHandler:)) != NULL) {
+                    ps_swizzle_instance_method(pedCls,
+                                               @selector(queryPedometerDataFromDate:toDate:withHandler:),
+                                               @selector(pm_ps_cm_ped_queryPedometerDataFromDate:toDate:withHandler:));
+                }
+                if (class_getInstanceMethod(pedCls, @selector(startPedometerUpdatesFromDate:withHandler:)) != NULL) {
+                    ps_swizzle_instance_method(pedCls,
+                                               @selector(startPedometerUpdatesFromDate:withHandler:),
+                                               @selector(pm_ps_cm_ped_startPedometerUpdatesFromDate:withHandler:));
+                }
+                if (class_getInstanceMethod(pedCls, @selector(stopPedometerUpdates)) != NULL) {
+                    ps_swizzle_instance_method(pedCls,
+                                               @selector(stopPedometerUpdates),
+                                               @selector(pm_ps_cm_ped_stopPedometerUpdates));
+                }
+                atomic_store_explicit(&s_cm_ped_done, true, memory_order_release);
+            });
+        }
+    }
+    if (!atomic_load_explicit(&s_cm_act_done, memory_order_acquire)) {
+        Class actCls = objc_getClass("CMMotionActivityManager");
+        if (actCls != Nil) {
+            static dispatch_once_t actOnce;
+            dispatch_once(&actOnce, ^{
+                SEL isActSel = sel_registerName("isActivityAvailable");
+                if (class_getClassMethod(actCls, isActSel) != NULL) {
+                    ps_swizzle_class_method(actCls, isActSel, @selector(pm_ps_cm_activity_isActivityAvailable));
+                }
+                atomic_store_explicit(&s_cm_act_done, true, memory_order_release);
+            });
+        }
     }
 }

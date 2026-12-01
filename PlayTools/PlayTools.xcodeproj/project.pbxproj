@@ -106,6 +106,12 @@
 		AA71A2082F00000D00623C15 /* DiscordActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71A2092F00000D00623C15 /* DiscordActivity.swift */; };
 		AA71A20A2F00000D00623C15 /* DiscordActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71A2092F00000D00623C15 /* DiscordActivity.swift */; };
 		AA71A20B2F00000D00623C15 /* DiscordActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71A2092F00000D00623C15 /* DiscordActivity.swift */; };
+		AA71C0012F00001000623C15 /* NetworkRewriteRule.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71C0042F00001000623C15 /* NetworkRewriteRule.swift */; };
+		AA71C0022F00001000623C15 /* NetworkRewriteRule.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71C0042F00001000623C15 /* NetworkRewriteRule.swift */; };
+		AA71C0032F00001000623C15 /* NetworkRewriteRule.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71C0042F00001000623C15 /* NetworkRewriteRule.swift */; };
+		AA71C0062F00001000623C15 /* PTNetRuleCore.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71C0052F00001000623C15 /* PTNetRuleCore.h */; };
+		AA71C0082F00001000623C15 /* PTNetRuleCore.c in Sources */ = {isa = PBXBuildFile; fileRef = AA71C0072F00001000623C15 /* PTNetRuleCore.c */; };
+		AA71C0092F00001000623C15 /* PTNetRuleCore.c in Sources */ = {isa = PBXBuildFile; fileRef = AA71C0072F00001000623C15 /* PTNetRuleCore.c */; };
 		AA71A0902F00000600623C15 /* PTCoordinateMathTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71A08F2F00000600623C15 /* PTCoordinateMathTests.swift */; };
 		AA71A0922F00000600623C15 /* PTPasteboardTextSanitizerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71A0912F00000600623C15 /* PTPasteboardTextSanitizerTests.swift */; };
 		AA71A0942F00000600623C15 /* PTCallerAddressMathTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71A0932F00000600623C15 /* PTCallerAddressMathTests.swift */; };
@@ -137,9 +143,11 @@
 		AA71A1932F00000C00623C15 /* PTArm64StubMath.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1922F00000C00623C15 /* PTArm64StubMath.h */; };
 		AA71A1952F00000C00623C15 /* PTCodeSignParser.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1942F00000C00623C15 /* PTCodeSignParser.h */; };
 		AA71A1972F00000C00623C15 /* PTDetectionRules.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1962F00000C00623C15 /* PTDetectionRules.h */; };
+		AA71D0022F00002000623C15 /* PTMetalLibRewriter.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71D0012F00002000623C15 /* PTMetalLibRewriter.h */; };
 		AA71A1992F00000C00623C15 /* PTArm64StubMath.c in Sources */ = {isa = PBXBuildFile; fileRef = AA71A1982F00000C00623C15 /* PTArm64StubMath.c */; };
 		AA71A19B2F00000C00623C15 /* PTCodeSignParser.c in Sources */ = {isa = PBXBuildFile; fileRef = AA71A19A2F00000C00623C15 /* PTCodeSignParser.c */; };
 		AA71A19D2F00000C00623C15 /* PTDetectionRules.c in Sources */ = {isa = PBXBuildFile; fileRef = AA71A19C2F00000C00623C15 /* PTDetectionRules.c */; };
+		AA71D0042F00002000623C15 /* PTMetalLibRewriter.c in Sources */ = {isa = PBXBuildFile; fileRef = AA71D0032F00002000623C15 /* PTMetalLibRewriter.c */; };
 		AA71A2212F00000E00623C15 /* PTTelemetryShm.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A2202F00000E00623C15 /* PTTelemetryShm.h */; };
 		AA71A2232F00000E00623C15 /* PTTelemetryShm.c in Sources */ = {isa = PBXBuildFile; fileRef = AA71A2222F00000E00623C15 /* PTTelemetryShm.c */; };
 		AA71A1612F00000C00623C15 /* PTCommon.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1602F00000C00623C15 /* PTCommon.h */; };
@@ -331,9 +339,11 @@
 		AA71A1922F00000C00623C15 /* PTArm64StubMath.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTArm64StubMath.h; sourceTree = "<group>"; };
 		AA71A1942F00000C00623C15 /* PTCodeSignParser.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTCodeSignParser.h; sourceTree = "<group>"; };
 		AA71A1962F00000C00623C15 /* PTDetectionRules.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTDetectionRules.h; sourceTree = "<group>"; };
+		AA71D0012F00002000623C15 /* PTMetalLibRewriter.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTMetalLibRewriter.h; sourceTree = "<group>"; };
 		AA71A1982F00000C00623C15 /* PTArm64StubMath.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PTArm64StubMath.c; sourceTree = "<group>"; };
 		AA71A19A2F00000C00623C15 /* PTCodeSignParser.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PTCodeSignParser.c; sourceTree = "<group>"; };
 		AA71A19C2F00000C00623C15 /* PTDetectionRules.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PTDetectionRules.c; sourceTree = "<group>"; };
+		AA71D0032F00002000623C15 /* PTMetalLibRewriter.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PTMetalLibRewriter.c; sourceTree = "<group>"; };
 		AA71A2202F00000E00623C15 /* PTTelemetryShm.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTTelemetryShm.h; sourceTree = "<group>"; };
 		AA71A2222F00000E00623C15 /* PTTelemetryShm.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PTTelemetryShm.c; sourceTree = "<group>"; };
 		AA71A1602F00000C00623C15 /* PTCommon.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTCommon.h; sourceTree = "<group>"; };
@@ -378,6 +388,9 @@
 		AA71A2012F00000D00623C15 /* AppSettingsModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettingsModels.swift; sourceTree = "<group>"; };
 		AA71A2052F00000D00623C15 /* AppSettingsSchema.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettingsSchema.swift; sourceTree = "<group>"; };
 		AA71A2092F00000D00623C15 /* DiscordActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscordActivity.swift; sourceTree = "<group>"; };
+		AA71C0042F00001000623C15 /* NetworkRewriteRule.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkRewriteRule.swift; sourceTree = "<group>"; };
+		AA71C0052F00001000623C15 /* PTNetRuleCore.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = include/PTNetRuleCore.h; sourceTree = "<group>"; };
+		AA71C0072F00001000623C15 /* PTNetRuleCore.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PTNetRuleCore.c; sourceTree = "<group>"; };
 		B1E8CF8928BBE2AB004340D3 /* Keymapping.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Keymapping.swift; sourceTree = "<group>"; };
 		B444BB0B2F49C1D100ADCC5A /* ControllerFocus.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ControllerFocus.m; sourceTree = "<group>"; };
 		B46C02C62C634AB5007637AB /* BatteryLevel.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = BatteryLevel.m; sourceTree = "<group>"; };
@@ -633,6 +646,7 @@
 			children = (
 				AA71A0102F00000100623C15 /* Config */,
 				AA71A2102F00000D00623C15 /* SharedSchema */,
+				AA71C0102F00001000623C15 /* SharedNetRules */,
 				AA7196DA287A447700623C15 /* PlayTools */,
 				AA71B0062F00005000623C15 /* CoverUseBridge */,
 				AA71A0972F00000600623C15 /* PlayToolsTests */,
@@ -658,9 +672,20 @@
 				AA71A2012F00000D00623C15 /* AppSettingsModels.swift */,
 				AA71A2052F00000D00623C15 /* AppSettingsSchema.swift */,
 				AA71A2092F00000D00623C15 /* DiscordActivity.swift */,
+				AA71C0042F00001000623C15 /* NetworkRewriteRule.swift */,
 			);
 			name = SharedSchema;
 			path = ../Packages/PlayCoverModules/Sources/PlayCoverCore;
+			sourceTree = "<group>";
+		};
+		AA71C0102F00001000623C15 /* SharedNetRules */ = {
+			isa = PBXGroup;
+			children = (
+				AA71C0052F00001000623C15 /* PTNetRuleCore.h */,
+				AA71C0072F00001000623C15 /* PTNetRuleCore.c */,
+			);
+			name = SharedNetRules;
+			path = ../Packages/PlayCoverModules/Sources/CPlayCoverNetRules;
 			sourceTree = "<group>";
 		};
 		AA71A0972F00000600623C15 /* PlayToolsTests */ = {
@@ -759,6 +784,7 @@
 				AA71A1922F00000C00623C15 /* PTArm64StubMath.h */,
 				AA71A1942F00000C00623C15 /* PTCodeSignParser.h */,
 				AA71A1962F00000C00623C15 /* PTDetectionRules.h */,
+				AA71D0012F00002000623C15 /* PTMetalLibRewriter.h */,
 				AA71A2202F00000E00623C15 /* PTTelemetryShm.h */,
 				AA71A1602F00000C00623C15 /* PTCommon.h */,
 				AA71A1622F00000C00623C15 /* PTDyldInternal.h */,
@@ -788,6 +814,7 @@
 				AA71A1982F00000C00623C15 /* PTArm64StubMath.c */,
 				AA71A19A2F00000C00623C15 /* PTCodeSignParser.c */,
 				AA71A19C2F00000C00623C15 /* PTDetectionRules.c */,
+				AA71D0032F00002000623C15 /* PTMetalLibRewriter.c */,
 				AA71A2222F00000E00623C15 /* PTTelemetryShm.c */,
 				AA71A1702F00000C00623C15 /* PTDyldLoaders.m */,
 				AA71A1722F00000C00623C15 /* PTFSAttrStatfs.m */,
@@ -921,7 +948,9 @@
 				AA71A1932F00000C00623C15 /* PTArm64StubMath.h in Headers */,
 				AA71A1952F00000C00623C15 /* PTCodeSignParser.h in Headers */,
 				AA71A1972F00000C00623C15 /* PTDetectionRules.h in Headers */,
+				AA71D0022F00002000623C15 /* PTMetalLibRewriter.h in Headers */,
 				AA71A2212F00000E00623C15 /* PTTelemetryShm.h in Headers */,
+				AA71C0062F00001000623C15 /* PTNetRuleCore.h in Headers */,
 				AA71A1612F00000C00623C15 /* PTCommon.h in Headers */,
 				AA71A1632F00000C00623C15 /* PTDyldInternal.h in Headers */,
 				AA71A1652F00000C00623C15 /* PTEntitlementsInternal.h in Headers */,
@@ -1204,6 +1233,9 @@
 				"$(SRCROOT)/../Packages/PlayCoverModules/Sources/PlayCoverCore/AppSettingsModels.swift",
 				"$(SRCROOT)/../Packages/PlayCoverModules/Sources/PlayCoverCore/AppSettingsSchema.swift",
 				"$(SRCROOT)/../Packages/PlayCoverModules/Sources/PlayCoverCore/DiscordActivity.swift",
+				"$(SRCROOT)/../Packages/PlayCoverModules/Sources/PlayCoverCore/NetworkRewriteRule.swift",
+				"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include/PTNetRuleCore.h",
+				"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/PTNetRuleCore.c",
 				"$(SRCROOT)/PlayTools/Info.plist",
 				"$(SRCROOT)/PlayTools/Playtools.xcstrings",
 				"$(SRCROOT)/AKInterface-Bridging-Header.h",
@@ -1297,6 +1329,7 @@
 				"$(SRCROOT)/PlayTools/Subsystems/PTArm64StubMath.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTCodeSignParser.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTDetectionRules.h",
+				"$(SRCROOT)/PlayTools/Subsystems/PTMetalLibRewriter.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTTelemetryShm.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTSFSymbols13Allowlist.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTCommon.h",
@@ -1327,6 +1360,7 @@
 				"$(SRCROOT)/PlayTools/Subsystems/PTArm64StubMath.c",
 				"$(SRCROOT)/PlayTools/Subsystems/PTCodeSignParser.c",
 				"$(SRCROOT)/PlayTools/Subsystems/PTDetectionRules.c",
+				"$(SRCROOT)/PlayTools/Subsystems/PTMetalLibRewriter.c",
 				"$(SRCROOT)/PlayTools/Subsystems/PTTelemetryShm.c",
 				"$(SRCROOT)/PlayTools/Subsystems/PTDyldLoaders.m",
 				"$(SRCROOT)/PlayTools/Subsystems/PTFSAttrStatfs.m",
@@ -1377,6 +1411,7 @@
 				AA71A2002F00000D00623C15 /* AppSettingsModels.swift in Sources */,
 				AA71A2042F00000D00623C15 /* AppSettingsSchema.swift in Sources */,
 				AA71A2082F00000D00623C15 /* DiscordActivity.swift in Sources */,
+				AA71C0012F00001000623C15 /* NetworkRewriteRule.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1396,6 +1431,8 @@
 				AA71A2022F00000D00623C15 /* AppSettingsModels.swift in Sources */,
 				AA71A2062F00000D00623C15 /* AppSettingsSchema.swift in Sources */,
 				AA71A20A2F00000D00623C15 /* DiscordActivity.swift in Sources */,
+				AA71C0022F00001000623C15 /* NetworkRewriteRule.swift in Sources */,
+				AA71C0082F00001000623C15 /* PTNetRuleCore.c in Sources */,
 				EEB248592B81D074000C230A /* PlayedAppleDB.swift in Sources */,
 				954389CC2B39F03D00B063BB /* EditorView.swift in Sources */,
 				954389C22B38922400B063BB /* MouseArea.swift in Sources */,
@@ -1437,6 +1474,7 @@
 				AA71A1992F00000C00623C15 /* PTArm64StubMath.c in Sources */,
 				AA71A19B2F00000C00623C15 /* PTCodeSignParser.c in Sources */,
 				AA71A19D2F00000C00623C15 /* PTDetectionRules.c in Sources */,
+				AA71D0042F00002000623C15 /* PTMetalLibRewriter.c in Sources */,
 				AA71A2232F00000E00623C15 /* PTTelemetryShm.c in Sources */,
 				AA71A1712F00000C00623C15 /* PTDyldLoaders.m in Sources */,
 				AA71A1732F00000C00623C15 /* PTFSAttrStatfs.m in Sources */,
@@ -1511,6 +1549,8 @@
 				AA71A2032F00000D00623C15 /* AppSettingsModels.swift in Sources */,
 				AA71A2072F00000D00623C15 /* AppSettingsSchema.swift in Sources */,
 				AA71A20B2F00000D00623C15 /* DiscordActivity.swift in Sources */,
+				AA71C0032F00001000623C15 /* NetworkRewriteRule.swift in Sources */,
+				AA71C0092F00001000623C15 /* PTNetRuleCore.c in Sources */,
 				AA71A0A02F00000600623C15 /* Plugin.swift in Sources */,
 				AA71A0A12F00000600623C15 /* AKPluginLoader.swift in Sources */,
 				AA71A0902F00000600623C15 /* PTCoordinateMathTests.swift in Sources */,
@@ -1640,6 +1680,7 @@
 					"$(inherited)",
 					"$(SRCROOT)/PlayTools",
 					"$(SRCROOT)/PlayTools/Subsystems",
+					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include",
 				);
 				INFOPLIST_FILE = "$(SWIFT_MODULE_NAME)/Info.plist";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -1677,6 +1718,7 @@
 					"$(inherited)",
 					"$(SRCROOT)/PlayTools",
 					"$(SRCROOT)/PlayTools/Subsystems",
+					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include",
 				);
 				INFOPLIST_FILE = "$(SWIFT_MODULE_NAME)/Info.plist";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -1714,6 +1756,7 @@
 					"$(inherited)",
 					"$(SRCROOT)/PlayTools",
 					"$(SRCROOT)/PlayTools/Subsystems",
+					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include",
 				);
 				INFOPLIST_FILE = "$(SWIFT_MODULE_NAME)/Info.plist";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -1790,6 +1833,7 @@
 					"$(inherited)",
 					"$(SRCROOT)/PlayTools",
 					"$(SRCROOT)/PlayTools/Subsystems",
+					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.makedie.PlayToolsTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -1810,6 +1854,7 @@
 					"$(inherited)",
 					"$(SRCROOT)/PlayTools",
 					"$(SRCROOT)/PlayTools/Subsystems",
+					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.makedie.PlayToolsTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -1830,6 +1875,7 @@
 					"$(inherited)",
 					"$(SRCROOT)/PlayTools",
 					"$(SRCROOT)/PlayTools/Subsystems",
+					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.makedie.PlayToolsTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";

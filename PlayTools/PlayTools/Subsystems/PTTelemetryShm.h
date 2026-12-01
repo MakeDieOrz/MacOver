@@ -28,13 +28,13 @@ extern "C" {
 #define PT_TELEMETRY_SVC_TABLE_CAP 560U
 #define PT_TELEMETRY_SYSCTL_TABLE_CAP 96U
 
-#define PT_TELEMETRY_FLAG_SHM_ACTIVE      (1U << 0)
-#define PT_TELEMETRY_FLAG_BYPASS_ENABLED  (1U << 1)
-#define PT_TELEMETRY_FLAG_SVC_ACTIVE      (1U << 2)
-#define PT_TELEMETRY_FLAG_NET_RULES       (1U << 3)
-#define PT_TELEMETRY_FLAG_STRICT_MODE     (1U << 4)
-#define PT_TELEMETRY_FLAG_BRIDGE_ACTIVE   (1U << 5)
-#define PT_TELEMETRY_FLAG_SAFE_MODE       (1U << 6)
+#define PT_TELEMETRY_FLAG_SHM_ACTIVE (1U << 0)
+#define PT_TELEMETRY_FLAG_BYPASS_ENABLED (1U << 1)
+#define PT_TELEMETRY_FLAG_SVC_ACTIVE (1U << 2)
+#define PT_TELEMETRY_FLAG_NET_RULES (1U << 3)
+#define PT_TELEMETRY_FLAG_STRICT_MODE (1U << 4)
+#define PT_TELEMETRY_FLAG_BRIDGE_ACTIVE (1U << 5)
+#define PT_TELEMETRY_FLAG_SAFE_MODE (1U << 6)
 
 typedef enum {
     // Domain 0: SYSCTL
@@ -104,7 +104,7 @@ typedef struct {
 
 typedef struct {
     uint64_t timestamp_ns;
-    uint32_t kind;        // 1=hitch, 2=shader_stutter, 3=shield_burst
+    uint32_t kind; // 1=hitch, 2=shader_stutter, 3=shield_burst
     uint32_t probe_or_id;
     uint32_t duration_us;
     uint32_t _pad;
@@ -193,59 +193,43 @@ static inline void pt_shield_hit(pt_shield_probe_id_t id) {
     }
 }
 
-__attribute__((visibility("hidden")))
-uint64_t pt_telemetry_continuous_ns_now(void);
+__attribute__((visibility("hidden"))) uint64_t pt_telemetry_continuous_ns_now(void);
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_shm_init(const char *bundle_id,
-                           const char *user_root,
-                           bool export_shm,
-                           uint32_t flags,
-                           uint64_t spoofed_ram_bytes,
-                           uint32_t target_fps,
-                           const char *coerced_machine,
-                           const char *coerced_ios_version);
+__attribute__((visibility("hidden"))) void pt_telemetry_shm_init(const char *bundle_id, const char *user_root,
+                                                                 bool export_shm, uint32_t flags,
+                                                                 uint64_t spoofed_ram_bytes, uint32_t target_fps,
+                                                                 const char *coerced_machine,
+                                                                 const char *coerced_ios_version);
 
-__attribute__((visibility("hidden")))
-bool pt_telemetry_get_shm_range(uintptr_t *out_base, uintptr_t *out_size);
+__attribute__((visibility("hidden"))) bool pt_telemetry_get_shm_range(uintptr_t *out_base, uintptr_t *out_size);
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_update_flags(uint32_t set_mask, uint32_t clear_mask);
+__attribute__((visibility("hidden"))) void pt_telemetry_update_flags(uint32_t set_mask, uint32_t clear_mask);
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_set_svc_sites_patched(uint32_t count);
+__attribute__((visibility("hidden"))) void pt_telemetry_set_svc_sites_patched(uint32_t count);
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_svc_sysno(uint16_t sysno, bool blocked);
+__attribute__((visibility("hidden"))) void pt_telemetry_record_svc_sysno(uint16_t sysno, bool blocked);
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_sysctl_mib(uint32_t mib_slot);
+__attribute__((visibility("hidden"))) void pt_telemetry_record_sysctl_mib(uint32_t mib_slot);
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_frame_present(uint64_t now_continuous_ns,
-                                       uint32_t drawable_width,
-                                       uint32_t drawable_height,
-                                       float drawable_scale,
-                                       uint32_t logical_width,
-                                       uint32_t logical_height);
+__attribute__((visibility("hidden"))) void
+pt_telemetry_record_frame_present(uint64_t now_continuous_ns, uint32_t drawable_width, uint32_t drawable_height,
+                                  float drawable_scale, uint32_t logical_width, uint32_t logical_height);
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_gpu_pass_us(uint32_t gpu_us, uint32_t kernel_us);
+__attribute__((visibility("hidden"))) void
+pt_telemetry_record_surface_geometry(uint32_t logical_width, uint32_t logical_height, float drawable_scale);
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_shader_compile_us(uint32_t duration_us);
+__attribute__((visibility("hidden"))) void pt_telemetry_record_gpu_pass_us(uint32_t gpu_us, uint32_t kernel_us);
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_input_latency_us(uint32_t latency_us);
+__attribute__((visibility("hidden"))) void pt_telemetry_record_shader_compile_us(uint32_t duration_us);
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_inproc_net(bool url_blocked, bool dns_blocked, bool mock200);
+__attribute__((visibility("hidden"))) void pt_telemetry_record_input_latency_us(uint32_t latency_us);
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_record_bridge_state(bool connected, bool increment_rpc);
+__attribute__((visibility("hidden"))) void pt_telemetry_record_inproc_net(bool url_blocked, bool dns_blocked,
+                                                                          bool mock200);
 
-__attribute__((visibility("hidden")))
-void pt_telemetry_flush_now(void);
+__attribute__((visibility("hidden"))) void pt_telemetry_record_bridge_state(bool connected, bool increment_rpc);
+
+__attribute__((visibility("hidden"))) void pt_telemetry_flush_now(void);
 
 #ifdef __cplusplus
 }

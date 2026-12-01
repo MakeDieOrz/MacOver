@@ -4,6 +4,7 @@
 //
 
 #import "PSInternal.h"
+#import "PTMetalLibRewriter.h"
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -19,6 +20,7 @@ __attribute__((visibility("hidden")))
 @public
     __weak id _device;
     NSString *_nearestSource;
+    NSData *_nearestMetallibData;
     id _compileOptionsCopy;
     id _nearestLibrary;
     BOOL _attempted;
@@ -34,7 +36,27 @@ __attribute__((visibility("hidden")))
         }
         _attempted = YES;
         id dev = _device;
-        if (dev == nil || _nearestSource == nil) {
+        if (dev == nil) {
+            return nil;
+        }
+        if (_nearestMetallibData != nil && _nearestMetallibData.length > 0) {
+            SEL dataSel = sel_registerName("newLibraryWithData:error:");
+            if ([dev respondsToSelector:dataSel]) {
+                NSData *dataCopy = _nearestMetallibData;
+                dispatch_data_t dd = dispatch_data_create(
+                    dataCopy.bytes,
+                    dataCopy.length,
+                    dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+                    DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+                if (dd != nil) {
+                    NSError *err = nil;
+                    typedef id (*PTMTLBuildLibDataFn)(id, SEL, id, NSError **) NS_RETURNS_RETAINED;
+                    _nearestLibrary = ((PTMTLBuildLibDataFn)objc_msgSend)(dev, dataSel, dd, &err);
+                }
+            }
+            return _nearestLibrary;
+        }
+        if (_nearestSource == nil) {
             return nil;
         }
         SEL sel = sel_registerName("newLibraryWithSource:options:error:");
@@ -206,10 +228,48 @@ __attribute__((visibility("hidden")))
 @end
 
 __attribute__((visibility("hidden")))
+@interface PSMTLArgBuffer32FInfo : NSObject {
+@public
+    __weak id _device;
+    id _nearestBuffer;
+    NSUInteger _length;
+    NSUInteger _resourceOptions;
+}
+@end
+
+@implementation PSMTLArgBuffer32FInfo
+@end
+
+__attribute__((visibility("hidden")))
+@interface PSMTLArgEncoderState : NSObject {
+@public
+    id _origBuffer;
+    NSUInteger _startOffset;
+    NSUInteger _arrayElement;
+    BOOL _hasArrayElement;
+}
+@end
+
+@implementation PSMTLArgEncoderState
+@end
+
+__attribute__((visibility("hidden")))
+@interface PSMTLBufferBindEntry : NSObject {
+@public
+    id _buffer;
+    NSUInteger _offset;
+}
+@end
+
+@implementation PSMTLBufferBindEntry
+@end
+
+__attribute__((visibility("hidden")))
 @interface PSMTLEncoderBindingState : NSObject {
 @public
     NSMutableSet<NSNumber *> *_tex32FSlots;
     NSMutableDictionary<NSNumber *, PSMTLSamplerBindEntry *> *_samplersByStageSlot;
+    NSMutableDictionary<NSNumber *, PSMTLBufferBindEntry *> *_buffersByStageSlot;
     id _currentPipeline;
 }
 @end
@@ -220,6 +280,7 @@ __attribute__((visibility("hidden")))
     if (self != nil) {
         _tex32FSlots = [[NSMutableSet alloc] init];
         _samplersByStageSlot = [[NSMutableDictionary alloc] init];
+        _buffersByStageSlot = [[NSMutableDictionary alloc] init];
     }
     return self;
 }
@@ -281,9 +342,22 @@ static CFMutableDictionaryRef s_mtl_orig_new_lib_async_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_new_lib_data_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_new_lib_url_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_new_lib_file_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_new_default_lib_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_new_default_lib_bundle_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_lib_new_fn_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_lib_new_fn_const_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_lib_new_fn_const_async_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_fn_new_arg_enc_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_fn_new_arg_enc_refl_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_dev_new_arg_enc_args_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_argenc_set_buf_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_argenc_set_buf_arr_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_argenc_set_samp_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_argenc_set_samps_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_argenc_set_tex_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_argenc_set_texs_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_argenc_set_dbuf_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_argenc_set_dbufs_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_new_comp_pipe_fn_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_new_comp_pipe_fn_async_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_new_comp_pipe_fn_opts_imps = NULL;
@@ -320,17 +394,23 @@ static CFMutableDictionaryRef s_mtl_orig_cenc_set_texs_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_cenc_set_samp_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_cenc_set_samp_lod_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_cenc_set_samps_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_cenc_set_buf_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_cenc_set_bufs_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_renc_set_pipe_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_renc_set_ftex_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_renc_set_ftexs_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_renc_set_fsamp_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_renc_set_fsamp_lod_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_renc_set_fsamps_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_renc_set_fbuf_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_renc_set_fbufs_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_renc_set_vtex_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_renc_set_vtexs_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_renc_set_vsamp_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_renc_set_vsamp_lod_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_renc_set_vsamps_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_renc_set_vbuf_imps = NULL;
+static CFMutableDictionaryRef s_mtl_orig_renc_set_vbufs_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_opts_langver_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_opts_set_langver_imps = NULL;
 static CFMutableSetRef s_mtl_swizzled_classes = NULL;
@@ -341,6 +421,8 @@ static const char kPSMTLEncoderStateKey = 0;
 static const char kPSMTLLibrary32FInfoKey = 0;
 static const char kPSMTLFunction32FInfoKey = 0;
 static const char kPSMTLPipeline32FInfoKey = 0;
+static const char kPSMTLArgBuffer32FInfoKey = 0;
+static const char kPSMTLArgEncoderStateKey = 0;
 
 static void pt_mtl_line_and_col_for_location(NSString *source, NSUInteger loc, NSUInteger *outLine, NSUInteger *outCol) {
     NSUInteger line = 1;
@@ -1086,6 +1168,8 @@ static BOOL pt_mtl_should_reject_metallib_path_for_compat13(NSString *path, NSEr
 }
 
 static void ps_swizzle_mtl_library_class(Class cls);
+static void ps_swizzle_mtl_function_class(Class cls);
+static void ps_swizzle_mtl_argument_encoder_class(Class cls);
 static void ps_swizzle_mtl_command_queue_class(Class cls);
 static void ps_swizzle_mtl_command_buffer_class(Class cls);
 static void ps_swizzle_mtl_compute_encoder_class(Class cls);
@@ -1213,10 +1297,13 @@ static void pt_mtl_prepare_options_and_source(NSString *source,
 }
 
 static void ps_mtl_attach_library_32f_info(id library, id device, NSString *nearestSource, id compileOptions) {
-    if (library == nil || device == nil || nearestSource == nil) {
+    if (library == nil) {
         return;
     }
     ps_swizzle_mtl_library_class(object_getClass(library));
+    if (device == nil || nearestSource == nil) {
+        return;
+    }
     PSMTLLibrary32FInfo *info = [[PSMTLLibrary32FInfo alloc] init];
     info->_device = device;
     info->_nearestSource = [nearestSource copy];
@@ -1226,8 +1313,84 @@ static void ps_mtl_attach_library_32f_info(id library, id device, NSString *near
     objc_setAssociatedObject(library, &kPSMTLLibrary32FInfoKey, info, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+static void ps_mtl_attach_library_32f_data_if_needed(id library, id device, const uint8_t *bytes, size_t len) {
+    if (library == nil) {
+        return;
+    }
+    ps_swizzle_mtl_library_class(object_getClass(library));
+    if (device == nil || bytes == NULL || len == 0U ||
+        !pt_is_bypass_enabled() ||
+        (!pt_is_compat13_7_active() && pt_get_spoofed_max_apple_gpu_family() >= 1007)) {
+        return;
+    }
+    uint8_t *patched = NULL;
+    size_t patchedLen = 0U;
+    if (!pt_metallib_rewrite_constexpr_samplers_nearest(bytes, len, &patched, &patchedLen) ||
+        patched == NULL || patchedLen == 0U) {
+        free(patched);
+        return;
+    }
+    NSData *nearestData = [NSData dataWithBytes:patched length:patchedLen];
+    free(patched);
+    if (nearestData == nil) {
+        return;
+    }
+    PSMTLLibrary32FInfo *info = [[PSMTLLibrary32FInfo alloc] init];
+    info->_device = device;
+    info->_nearestMetallibData = nearestData;
+    objc_setAssociatedObject(library, &kPSMTLLibrary32FInfoKey, info, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void ps_mtl_attach_library_32f_dispatch_data_if_needed(id library, id device, id ddataObj) {
+    if (library == nil) {
+        return;
+    }
+    ps_swizzle_mtl_library_class(object_getClass(library));
+    if (device == nil || ddataObj == nil ||
+        !pt_is_bypass_enabled() ||
+        (!pt_is_compat13_7_active() && pt_get_spoofed_max_apple_gpu_family() >= 1007)) {
+        return;
+    }
+    dispatch_data_t ddata = (dispatch_data_t)ddataObj;
+    size_t total = dispatch_data_get_size(ddata);
+    if (total == 0U || total > (64U * 1024U * 1024U)) {
+        return;
+    }
+    const void *mappedPtr = NULL;
+    size_t mappedSize = 0U;
+    dispatch_data_t contig = dispatch_data_create_map(ddata, &mappedPtr, &mappedSize);
+    if (contig != nil && mappedPtr != NULL && mappedSize > 0U) {
+        ps_mtl_attach_library_32f_data_if_needed(library, device, (const uint8_t *)mappedPtr, mappedSize);
+    }
+    (void)contig;
+}
+
+static void ps_mtl_attach_library_32f_path_if_needed(id library, id device, NSString *path) {
+    if (library == nil) {
+        return;
+    }
+    ps_swizzle_mtl_library_class(object_getClass(library));
+    if (device == nil || path.length == 0 ||
+        !pt_is_bypass_enabled() ||
+        (!pt_is_compat13_7_active() && pt_get_spoofed_max_apple_gpu_family() >= 1007)) {
+        return;
+    }
+    NSString *resolved = ps_resolve_virtual_nsstring_path(path);
+    if (resolved.length == 0) {
+        return;
+    }
+    NSData *raw = [NSData dataWithContentsOfFile:resolved options:NSDataReadingMappedIfSafe error:nil];
+    if (raw.length > 0 && raw.bytes != NULL) {
+        ps_mtl_attach_library_32f_data_if_needed(library, device, (const uint8_t *)raw.bytes, raw.length);
+    }
+}
+
 static void ps_mtl_attach_function_32f_info(id fn, id library, NSString *name, id constantValues) {
-    if (fn == nil || library == nil || name == nil) {
+    if (fn == nil) {
+        return;
+    }
+    ps_swizzle_mtl_function_class(object_getClass(fn));
+    if (library == nil || name == nil) {
         return;
     }
     PSMTLLibrary32FInfo *libInfo = objc_getAssociatedObject(library, &kPSMTLLibrary32FInfoKey);
@@ -1385,6 +1548,41 @@ static void ps_mtl_encoder_apply_sampler(id encoder,
     }
 }
 
+static void ps_mtl_encoder_apply_buffer(id encoder,
+                                        PSMTLEncoderStage stage,
+                                        NSUInteger index,
+                                        PSMTLBufferBindEntry *entry,
+                                        id bufferToBind) {
+    if (encoder == nil || entry == nil) {
+        return;
+    }
+    CFMutableDictionaryRef dict = NULL;
+    SEL sel = NULL;
+    if (stage == PSMTLEncoderStageCompute) {
+        dict = s_mtl_orig_cenc_set_buf_imps;
+        sel = sel_registerName("setBuffer:offset:atIndex:");
+    } else if (stage == PSMTLEncoderStageFragment) {
+        dict = s_mtl_orig_renc_set_fbuf_imps;
+        sel = sel_registerName("setFragmentBuffer:offset:atIndex:");
+    } else if (stage == PSMTLEncoderStageVertex) {
+        dict = s_mtl_orig_renc_set_vbuf_imps;
+        sel = sel_registerName("setVertexBuffer:offset:atIndex:");
+    }
+    if (dict == NULL || sel == NULL) {
+        return;
+    }
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, dict, encoder, &pushed);
+    if (origIMP != NULL) {
+        @try {
+            ((void (*)(id, SEL, id, NSUInteger, NSUInteger))origIMP)(
+                encoder, sel, bufferToBind, entry->_offset, index);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+}
+
 static void ps_mtl_encoder_record_textures(id encoder,
                                            PSMTLEncoderStage stage,
                                            const id __unsafe_unretained *textures,
@@ -1396,6 +1594,7 @@ static void ps_mtl_encoder_record_textures(id encoder,
     }
     PSMTLEncoderBindingState *state = ps_mtl_encoder_state(encoder, YES);
     NSMutableArray *updates = nil;
+    NSMutableArray *bufUpdates = nil;
     id currentPipeline = nil;
     BOOL switched32F = NO;
     BOOL nowHas32F = NO;
@@ -1429,6 +1628,21 @@ static void ps_mtl_encoder_record_textures(id encoder,
                     }
                 }];
             }
+            if (state->_buffersByStageSlot.count > 0) {
+                bufUpdates = [NSMutableArray arrayWithCapacity:state->_buffersByStageSlot.count * 3];
+                [state->_buffersByStageSlot enumerateKeysAndObjectsUsingBlock:^(NSNumber *key, PSMTLBufferBindEntry *entry, BOOL *stop) {
+                    (void)stop;
+                    PSMTLArgBuffer32FInfo *binfo = objc_getAssociatedObject(entry->_buffer, &kPSMTLArgBuffer32FInfoKey);
+                    id target = (has32F && binfo != nil && binfo->_nearestBuffer != nil)
+                        ? binfo->_nearestBuffer
+                        : entry->_buffer;
+                    if (target != nil) {
+                        [bufUpdates addObject:key];
+                        [bufUpdates addObject:entry];
+                        [bufUpdates addObject:target];
+                    }
+                }];
+            }
         }
     }
     for (NSUInteger i = 0; i + 2 < updates.count; i += 3) {
@@ -1437,11 +1651,142 @@ static void ps_mtl_encoder_record_textures(id encoder,
         NSUInteger idx = (NSUInteger)(k & 0xFFFFFFFFULL);
         ps_mtl_encoder_apply_sampler(encoder, s, idx, updates[i + 1], updates[i + 2]);
     }
+    for (NSUInteger i = 0; i + 2 < bufUpdates.count; i += 3) {
+        uint64_t k = ((NSNumber *)bufUpdates[i]).unsignedLongLongValue;
+        PSMTLEncoderStage s = (PSMTLEncoderStage)((k >> 32) & 0xFULL);
+        NSUInteger idx = (NSUInteger)(k & 0xFFFFFFFFULL);
+        ps_mtl_encoder_apply_buffer(encoder, s, idx, bufUpdates[i + 1], bufUpdates[i + 2]);
+    }
     if (switched32F && currentPipeline != nil) {
         PSMTLPipeline32FInfo *pinfo = objc_getAssociatedObject(currentPipeline, &kPSMTLPipeline32FInfoKey);
         if (pinfo != nil) {
             id targetPipeline = nowHas32F ? ([pinfo nearestPipeline] ?: currentPipeline) : currentPipeline;
             ps_mtl_encoder_apply_pipeline(encoder, stage, targetPipeline);
+        }
+    }
+}
+
+static id ps_mtl_encoder_record_buffer(id encoder,
+                                       PSMTLEncoderStage stage,
+                                       id buffer,
+                                       NSUInteger offset,
+                                       NSUInteger index) {
+    if (encoder == nil ||
+        !pt_is_bypass_enabled() ||
+        (!pt_is_compat13_7_active() && pt_get_spoofed_max_apple_gpu_family() >= 1007)) {
+        return buffer;
+    }
+    PSMTLArgBuffer32FInfo *binfo = (buffer != nil) ? objc_getAssociatedObject(buffer, &kPSMTLArgBuffer32FInfoKey) : nil;
+    id nearest = (binfo != nil) ? binfo->_nearestBuffer : nil;
+    PSMTLEncoderBindingState *state = ps_mtl_encoder_state(encoder, (nearest != nil));
+    if (state == nil) {
+        return buffer;
+    }
+    NSNumber *slotKey = @(ps_mtl_stage_slot_key(stage, index));
+    @synchronized (state) {
+        if (nearest != nil) {
+            PSMTLBufferBindEntry *entry = [[PSMTLBufferBindEntry alloc] init];
+            entry->_buffer = buffer;
+            entry->_offset = offset;
+            state->_buffersByStageSlot[slotKey] = entry;
+            if (state->_tex32FSlots.count > 0) {
+                return nearest;
+            }
+        } else {
+            [state->_buffersByStageSlot removeObjectForKey:slotKey];
+        }
+    }
+    return buffer;
+}
+
+static PSMTLArgEncoderState *ps_mtl_arg_encoder_state(id argEncoder, BOOL createIfMissing) {
+    if (argEncoder == nil) {
+        return nil;
+    }
+    PSMTLArgEncoderState *state = objc_getAssociatedObject(argEncoder, &kPSMTLArgEncoderStateKey);
+    if (state == nil && createIfMissing) {
+        state = [[PSMTLArgEncoderState alloc] init];
+        objc_setAssociatedObject(argEncoder, &kPSMTLArgEncoderStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return state;
+}
+
+static id ps_mtl_arg_buffer_ensure_nearest(id origBuffer) {
+    if (origBuffer == nil) {
+        return nil;
+    }
+    @synchronized (origBuffer) {
+        PSMTLArgBuffer32FInfo *existing = objc_getAssociatedObject(origBuffer, &kPSMTLArgBuffer32FInfoKey);
+        if (existing != nil) {
+            return existing->_nearestBuffer;
+        }
+        SEL devSel = sel_registerName("device");
+        SEL lenSel = sel_registerName("length");
+        SEL optsSel = sel_registerName("resourceOptions");
+        if (![origBuffer respondsToSelector:devSel] || ![origBuffer respondsToSelector:lenSel]) {
+            return nil;
+        }
+        id dev = ((id (*)(id, SEL))objc_msgSend)(origBuffer, devSel);
+        NSUInteger len = ((NSUInteger (*)(id, SEL))objc_msgSend)(origBuffer, lenSel);
+        if (dev == nil || len == 0U) {
+            return nil;
+        }
+        NSUInteger opts = [origBuffer respondsToSelector:optsSel]
+            ? ((NSUInteger (*)(id, SEL))objc_msgSend)(origBuffer, optsSel)
+            : 0U;
+        SEL newBufSel = sel_registerName("newBufferWithLength:options:");
+        if (![dev respondsToSelector:newBufSel]) {
+            return nil;
+        }
+        typedef id (*PTMTLNewBufFn)(id, SEL, NSUInteger, NSUInteger) NS_RETURNS_RETAINED;
+        id nearest = ((PTMTLNewBufFn)objc_msgSend)(dev, newBufSel, len, opts);
+        if (nearest == nil) {
+            return nil;
+        }
+        SEL contentsSel = sel_registerName("contents");
+        if ([origBuffer respondsToSelector:contentsSel] && [nearest respondsToSelector:contentsSel]) {
+            const void *srcPtr = ((const void *(*)(id, SEL))objc_msgSend)(origBuffer, contentsSel);
+            void *dstPtr = ((void *(*)(id, SEL))objc_msgSend)(nearest, contentsSel);
+            if (srcPtr != NULL && dstPtr != NULL) {
+                memcpy(dstPtr, srcPtr, len);
+            }
+        }
+        PSMTLArgBuffer32FInfo *info = [[PSMTLArgBuffer32FInfo alloc] init];
+        info->_device = dev;
+        info->_nearestBuffer = nearest;
+        info->_length = len;
+        info->_resourceOptions = opts;
+        objc_setAssociatedObject(origBuffer, &kPSMTLArgBuffer32FInfoKey, info, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return nearest;
+    }
+}
+
+static void ps_mtl_arg_encoder_bind_orig_imp(id argEncoder, PSMTLArgEncoderState *state, id targetBuffer) {
+    if (argEncoder == nil || state == nil) {
+        return;
+    }
+    if (state->_hasArrayElement) {
+        SEL sel = sel_registerName("setArgumentBuffer:startOffset:arrayElement:");
+        BOOL pushed = NO;
+        IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_buf_arr_imps, argEncoder, &pushed);
+        if (origIMP != NULL) {
+            @try {
+                ((void (*)(id, SEL, id, NSUInteger, NSUInteger))origIMP)(
+                    argEncoder, sel, targetBuffer, state->_startOffset, state->_arrayElement);
+            } @finally {
+                ps_pop_orig_imp_frame(pushed);
+            }
+        }
+    } else {
+        SEL sel = sel_registerName("setArgumentBuffer:offset:");
+        BOOL pushed = NO;
+        IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_buf_imps, argEncoder, &pushed);
+        if (origIMP != NULL) {
+            @try {
+                ((void (*)(id, SEL, id, NSUInteger))origIMP)(argEncoder, sel, targetBuffer, state->_startOffset);
+            } @finally {
+                ps_pop_orig_imp_frame(pushed);
+            }
         }
     }
 }
@@ -2549,6 +2894,9 @@ static inline void pt_mtl_record_compile_since(uint64_t t0_ns) {
             ps_pop_orig_imp_frame(pushed);
         }
     }
+    if (lib != nil) {
+        ps_swizzle_mtl_library_class(object_getClass(lib));
+    }
     if (appCaller) {
         pt_mtl_record_compile_since(compileT0);
         if (lib != nil && nearestSource != nil) {
@@ -2586,8 +2934,11 @@ static inline void pt_mtl_record_compile_since(uint64_t t0_ns) {
         void (^origHandler)(id, NSError *) = [completionHandler copy];
         effectiveHandler = ^(id library, NSError *error) {
             pt_mtl_record_compile_since(compileT0);
-            if (attach32F && library != nil) {
-                ps_mtl_attach_library_32f_info(library, dev, nearestSource, compileOptionsCopy);
+            if (library != nil) {
+                ps_swizzle_mtl_library_class(object_getClass(library));
+                if (attach32F) {
+                    ps_mtl_attach_library_32f_info(library, dev, nearestSource, compileOptionsCopy);
+                }
             }
             origHandler(library, error);
         };
@@ -2606,7 +2957,8 @@ static inline void pt_mtl_record_compile_since(uint64_t t0_ns) {
 
 - (id) pm_ps_mtl_newLibraryWithData:(id)data error:(NSError **)error NS_RETURNS_RETAINED {
     const void *caller = __builtin_return_address(0);
-    if (!ps_is_effective_system_or_playtools_caller(caller)) {
+    BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    if (appCaller) {
         NSError *rejectError = nil;
         if (pt_mtl_should_reject_metallib_dispatch_data_for_compat13(data, &rejectError)) {
             if (error != NULL) {
@@ -2618,20 +2970,29 @@ static inline void pt_mtl_record_compile_since(uint64_t t0_ns) {
     SEL sel = sel_registerName("newLibraryWithData:error:");
     BOOL pushed = NO;
     IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_new_lib_data_imps, self, &pushed);
+    id lib = nil;
     if (origIMP != NULL) {
         typedef id (*Fn)(id, SEL, id, NSError **) NS_RETURNS_RETAINED;
         @try {
-            return ((Fn)origIMP)(self, sel, data, error);
+            lib = ((Fn)origIMP)(self, sel, data, error);
         } @finally {
             ps_pop_orig_imp_frame(pushed);
         }
     }
-    return nil;
+    if (lib != nil) {
+        if (appCaller) {
+            ps_mtl_attach_library_32f_dispatch_data_if_needed(lib, self, data);
+        } else {
+            ps_swizzle_mtl_library_class(object_getClass(lib));
+        }
+    }
+    return lib;
 }
 
 - (id) pm_ps_mtl_newLibraryWithURL:(NSURL *)url error:(NSError **)error NS_RETURNS_RETAINED {
     const void *caller = __builtin_return_address(0);
-    if (!ps_is_effective_system_or_playtools_caller(caller) && [url isKindOfClass:[NSURL class]] && [url isFileURL]) {
+    BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    if (appCaller && [url isKindOfClass:[NSURL class]] && [url isFileURL]) {
         NSError *rejectError = nil;
         if (pt_mtl_should_reject_metallib_path_for_compat13(url.path, &rejectError)) {
             if (error != NULL) {
@@ -2643,20 +3004,29 @@ static inline void pt_mtl_record_compile_since(uint64_t t0_ns) {
     SEL sel = sel_registerName("newLibraryWithURL:error:");
     BOOL pushed = NO;
     IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_new_lib_url_imps, self, &pushed);
+    id lib = nil;
     if (origIMP != NULL) {
         typedef id (*Fn)(id, SEL, NSURL *, NSError **) NS_RETURNS_RETAINED;
         @try {
-            return ((Fn)origIMP)(self, sel, url, error);
+            lib = ((Fn)origIMP)(self, sel, url, error);
         } @finally {
             ps_pop_orig_imp_frame(pushed);
         }
     }
-    return nil;
+    if (lib != nil) {
+        if (appCaller && [url isKindOfClass:[NSURL class]] && [url isFileURL]) {
+            ps_mtl_attach_library_32f_path_if_needed(lib, self, url.path);
+        } else {
+            ps_swizzle_mtl_library_class(object_getClass(lib));
+        }
+    }
+    return lib;
 }
 
 - (id) pm_ps_mtl_newLibraryWithFile:(NSString *)filepath error:(NSError **)error NS_RETURNS_RETAINED {
     const void *caller = __builtin_return_address(0);
-    if (!ps_is_effective_system_or_playtools_caller(caller) && [filepath isKindOfClass:[NSString class]]) {
+    BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    if (appCaller && [filepath isKindOfClass:[NSString class]]) {
         NSError *rejectError = nil;
         if (pt_mtl_should_reject_metallib_path_for_compat13(filepath, &rejectError)) {
             if (error != NULL) {
@@ -2668,15 +3038,96 @@ static inline void pt_mtl_record_compile_since(uint64_t t0_ns) {
     SEL sel = sel_registerName("newLibraryWithFile:error:");
     BOOL pushed = NO;
     IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_new_lib_file_imps, self, &pushed);
+    id lib = nil;
     if (origIMP != NULL) {
         typedef id (*Fn)(id, SEL, NSString *, NSError **) NS_RETURNS_RETAINED;
         @try {
-            return ((Fn)origIMP)(self, sel, filepath, error);
+            lib = ((Fn)origIMP)(self, sel, filepath, error);
         } @finally {
             ps_pop_orig_imp_frame(pushed);
         }
     }
-    return nil;
+    if (lib != nil) {
+        if (appCaller && [filepath isKindOfClass:[NSString class]]) {
+            ps_mtl_attach_library_32f_path_if_needed(lib, self, filepath);
+        } else {
+            ps_swizzle_mtl_library_class(object_getClass(lib));
+        }
+    }
+    return lib;
+}
+
+- (id) pm_ps_mtl_newDefaultLibrary NS_RETURNS_RETAINED {
+    const void *caller = __builtin_return_address(0);
+    BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    SEL sel = sel_registerName("newDefaultLibrary");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_new_default_lib_imps, self, &pushed);
+    id lib = nil;
+    if (origIMP != NULL) {
+        typedef id (*Fn)(id, SEL) NS_RETURNS_RETAINED;
+        @try {
+            lib = ((Fn)origIMP)(self, sel);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+    if (lib != nil) {
+        NSString *defaultPath = appCaller ? [[NSBundle mainBundle] pathForResource:@"default" ofType:@"metallib"] : nil;
+        if (defaultPath.length > 0) {
+            ps_mtl_attach_library_32f_path_if_needed(lib, self, defaultPath);
+        } else {
+            ps_swizzle_mtl_library_class(object_getClass(lib));
+        }
+    }
+    return lib;
+}
+
+- (id) pm_ps_mtl_newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error NS_RETURNS_RETAINED {
+    const void *caller = __builtin_return_address(0);
+    BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    SEL sel = sel_registerName("newDefaultLibraryWithBundle:error:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_new_default_lib_bundle_imps, self, &pushed);
+    id lib = nil;
+    if (origIMP != NULL) {
+        typedef id (*Fn)(id, SEL, NSBundle *, NSError **) NS_RETURNS_RETAINED;
+        @try {
+            lib = ((Fn)origIMP)(self, sel, bundle, error);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+    if (lib != nil) {
+        NSString *defaultPath = (appCaller && [bundle isKindOfClass:[NSBundle class]])
+            ? [bundle pathForResource:@"default" ofType:@"metallib"]
+            : nil;
+        if (defaultPath.length > 0) {
+            ps_mtl_attach_library_32f_path_if_needed(lib, self, defaultPath);
+        } else {
+            ps_swizzle_mtl_library_class(object_getClass(lib));
+        }
+    }
+    return lib;
+}
+
+- (id) pm_ps_mtl_newArgumentEncoderWithArguments:(id)arguments NS_RETURNS_RETAINED {
+    SEL sel = sel_registerName("newArgumentEncoderWithArguments:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_dev_new_arg_enc_args_imps, self, &pushed);
+    id enc = nil;
+    if (origIMP != NULL) {
+        typedef id (*Fn)(id, SEL, id) NS_RETURNS_RETAINED;
+        @try {
+            enc = ((Fn)origIMP)(self, sel, arguments);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+    if (enc != nil) {
+        ps_swizzle_mtl_argument_encoder_class(object_getClass(enc));
+    }
+    return enc;
 }
 
 - (id) pm_ps_mtl_lib_newFunctionWithName:(NSString *)name NS_RETURNS_RETAINED {
@@ -2694,8 +3145,12 @@ static inline void pt_mtl_record_compile_since(uint64_t t0_ns) {
             ps_pop_orig_imp_frame(pushed);
         }
     }
-    if (appCaller && fn != nil) {
-        ps_mtl_attach_function_32f_info(fn, self, name, nil);
+    if (fn != nil) {
+        if (appCaller) {
+            ps_mtl_attach_function_32f_info(fn, self, name, nil);
+        } else {
+            ps_swizzle_mtl_function_class(object_getClass(fn));
+        }
     }
     return fn;
 }
@@ -2717,8 +3172,12 @@ static inline void pt_mtl_record_compile_since(uint64_t t0_ns) {
             ps_pop_orig_imp_frame(pushed);
         }
     }
-    if (appCaller && fn != nil) {
-        ps_mtl_attach_function_32f_info(fn, self, name, constantValues);
+    if (fn != nil) {
+        if (appCaller) {
+            ps_mtl_attach_function_32f_info(fn, self, name, constantValues);
+        } else {
+            ps_swizzle_mtl_function_class(object_getClass(fn));
+        }
     }
     return fn;
 }
@@ -2729,8 +3188,7 @@ static inline void pt_mtl_record_compile_since(uint64_t t0_ns) {
     const void *caller = __builtin_return_address(0);
     BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
     void (^effectiveHandler)(id, NSError *) = completionHandler;
-    if (appCaller && completionHandler != nil &&
-        objc_getAssociatedObject(self, &kPSMTLLibrary32FInfoKey) != nil) {
+    if (appCaller && completionHandler != nil) {
         id lib = self;
         NSString *nameCopy = [name copy];
         id constCopy = [constantValues respondsToSelector:@selector(copy)] ? [constantValues copy] : constantValues;
@@ -2750,6 +3208,359 @@ static inline void pt_mtl_record_compile_since(uint64_t t0_ns) {
             ((void (*)(id, SEL, NSString *, id, id))origIMP)(self, sel, name, constantValues, effectiveHandler);
         } @finally {
             ps_pop_orig_imp_frame(pushed);
+        }
+    }
+}
+
+- (id) pm_ps_mtl_fn_newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex NS_RETURNS_RETAINED {
+    SEL sel = sel_registerName("newArgumentEncoderWithBufferIndex:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_fn_new_arg_enc_imps, self, &pushed);
+    id enc = nil;
+    if (origIMP != NULL) {
+        typedef id (*Fn)(id, SEL, NSUInteger) NS_RETURNS_RETAINED;
+        @try {
+            enc = ((Fn)origIMP)(self, sel, bufferIndex);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+    if (enc != nil) {
+        ps_swizzle_mtl_argument_encoder_class(object_getClass(enc));
+    }
+    return enc;
+}
+
+- (id) pm_ps_mtl_fn_newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex
+                                           reflection:(id __autoreleasing *)reflection NS_RETURNS_RETAINED {
+    SEL sel = sel_registerName("newArgumentEncoderWithBufferIndex:reflection:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_fn_new_arg_enc_refl_imps, self, &pushed);
+    id enc = nil;
+    if (origIMP != NULL) {
+        typedef id (*Fn)(id, SEL, NSUInteger, id __autoreleasing *) NS_RETURNS_RETAINED;
+        @try {
+            enc = ((Fn)origIMP)(self, sel, bufferIndex, reflection);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+    if (enc != nil) {
+        ps_swizzle_mtl_argument_encoder_class(object_getClass(enc));
+    }
+    return enc;
+}
+
+- (void) pm_ps_mtl_argenc_setArgumentBuffer:(id)argumentBuffer offset:(NSUInteger)offset {
+    const void *caller = __builtin_return_address(0);
+    BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    if (appCaller) {
+        PSMTLArgEncoderState *state = ps_mtl_arg_encoder_state(self, argumentBuffer != nil);
+        if (state != nil) {
+            @synchronized (state) {
+                state->_origBuffer = argumentBuffer;
+                state->_startOffset = offset;
+                state->_arrayElement = 0U;
+                state->_hasArrayElement = NO;
+            }
+        }
+    }
+    SEL sel = sel_registerName("setArgumentBuffer:offset:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_buf_imps, self, &pushed);
+    if (origIMP != NULL) {
+        @try {
+            ((void (*)(id, SEL, id, NSUInteger))origIMP)(self, sel, argumentBuffer, offset);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+}
+
+- (void) pm_ps_mtl_argenc_setArgumentBuffer:(id)argumentBuffer
+                                startOffset:(NSUInteger)startOffset
+                               arrayElement:(NSUInteger)arrayElement {
+    const void *caller = __builtin_return_address(0);
+    BOOL appCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    if (appCaller) {
+        PSMTLArgEncoderState *state = ps_mtl_arg_encoder_state(self, argumentBuffer != nil);
+        if (state != nil) {
+            @synchronized (state) {
+                state->_origBuffer = argumentBuffer;
+                state->_startOffset = startOffset;
+                state->_arrayElement = arrayElement;
+                state->_hasArrayElement = YES;
+            }
+        }
+    }
+    SEL sel = sel_registerName("setArgumentBuffer:startOffset:arrayElement:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_buf_arr_imps, self, &pushed);
+    if (origIMP != NULL) {
+        @try {
+            ((void (*)(id, SEL, id, NSUInteger, NSUInteger))origIMP)(
+                self, sel, argumentBuffer, startOffset, arrayElement);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+}
+
+- (void) pm_ps_mtl_argenc_setSamplerState:(id)sampler atIndex:(NSUInteger)index {
+    const void *caller = __builtin_return_address(0);
+    SEL sel = sel_registerName("setSamplerState:atIndex:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_samp_imps, self, &pushed);
+    if (origIMP == NULL) {
+        return;
+    }
+    @try {
+        ((void (*)(id, SEL, id, NSUInteger))origIMP)(self, sel, sampler, index);
+    } @finally {
+        ps_pop_orig_imp_frame(pushed);
+    }
+    if (pt_is_bypass_enabled() &&
+        !ps_is_effective_system_or_playtools_caller(caller) &&
+        (pt_is_compat13_7_active() || pt_get_spoofed_max_apple_gpu_family() < 1007)) {
+        PSMTLArgEncoderState *state = ps_mtl_arg_encoder_state(self, NO);
+        id origBuf = nil;
+        @synchronized (state) {
+            origBuf = (state != nil) ? state->_origBuffer : nil;
+        }
+        id fallback = (sampler != nil) ? objc_getAssociatedObject(sampler, &kPSMTLSamplerNearestFallbackKey) : nil;
+        BOOL hasCompanion = (origBuf != nil && objc_getAssociatedObject(origBuf, &kPSMTLArgBuffer32FInfoKey) != nil);
+        if (origBuf != nil && (fallback != nil || hasCompanion)) {
+            id nearestBuf = ps_mtl_arg_buffer_ensure_nearest(origBuf);
+            if (nearestBuf != nil) {
+                id targetSampler = fallback ?: sampler;
+                @synchronized (state) {
+                    ps_mtl_arg_encoder_bind_orig_imp(self, state, nearestBuf);
+                    BOOL pushed2 = NO;
+                    IMP imp2 = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_samp_imps, self, &pushed2);
+                    @try {
+                        if (imp2 != NULL) {
+                            ((void (*)(id, SEL, id, NSUInteger))imp2)(self, sel, targetSampler, index);
+                        }
+                    } @finally {
+                        ps_pop_orig_imp_frame(pushed2);
+                        ps_mtl_arg_encoder_bind_orig_imp(self, state, origBuf);
+                    }
+                }
+            }
+        }
+    }
+}
+
+- (void) pm_ps_mtl_argenc_setSamplerStates:(const id __unsafe_unretained *)samplers withRange:(NSRange)range {
+    const void *caller = __builtin_return_address(0);
+    SEL sel = sel_registerName("setSamplerStates:withRange:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_samps_imps, self, &pushed);
+    if (origIMP == NULL) {
+        return;
+    }
+    @try {
+        ((void (*)(id, SEL, const id __unsafe_unretained *, NSRange))origIMP)(self, sel, samplers, range);
+    } @finally {
+        ps_pop_orig_imp_frame(pushed);
+    }
+    if (pt_is_bypass_enabled() &&
+        !ps_is_effective_system_or_playtools_caller(caller) &&
+        (pt_is_compat13_7_active() || pt_get_spoofed_max_apple_gpu_family() < 1007) &&
+        samplers != NULL && range.length > 0 && range.length <= 256) {
+        PSMTLArgEncoderState *state = ps_mtl_arg_encoder_state(self, NO);
+        id origBuf = nil;
+        @synchronized (state) {
+            origBuf = (state != nil) ? state->_origBuffer : nil;
+        }
+        if (origBuf == nil) {
+            return;
+        }
+        id __unsafe_unretained stackBuf[256];
+        BOOL anyFallback = NO;
+        for (NSUInteger i = 0; i < range.length; i++) {
+            id s = samplers[i];
+            id fb = (s != nil) ? objc_getAssociatedObject(s, &kPSMTLSamplerNearestFallbackKey) : nil;
+            stackBuf[i] = fb ?: s;
+            if (fb != nil) {
+                anyFallback = YES;
+            }
+        }
+        BOOL hasCompanion = (objc_getAssociatedObject(origBuf, &kPSMTLArgBuffer32FInfoKey) != nil);
+        if (anyFallback || hasCompanion) {
+            id nearestBuf = ps_mtl_arg_buffer_ensure_nearest(origBuf);
+            if (nearestBuf != nil) {
+                @synchronized (state) {
+                    ps_mtl_arg_encoder_bind_orig_imp(self, state, nearestBuf);
+                    BOOL pushed2 = NO;
+                    IMP imp2 = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_samps_imps, self, &pushed2);
+                    @try {
+                        if (imp2 != NULL) {
+                            ((void (*)(id, SEL, const id __unsafe_unretained *, NSRange))imp2)(
+                                self, sel, anyFallback ? stackBuf : samplers, range);
+                        }
+                    } @finally {
+                        ps_pop_orig_imp_frame(pushed2);
+                        ps_mtl_arg_encoder_bind_orig_imp(self, state, origBuf);
+                    }
+                }
+            }
+        }
+    }
+}
+
+- (void) pm_ps_mtl_argenc_setTexture:(id)texture atIndex:(NSUInteger)index {
+    const void *caller = __builtin_return_address(0);
+    SEL sel = sel_registerName("setTexture:atIndex:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_tex_imps, self, &pushed);
+    if (origIMP == NULL) {
+        return;
+    }
+    @try {
+        ((void (*)(id, SEL, id, NSUInteger))origIMP)(self, sel, texture, index);
+    } @finally {
+        ps_pop_orig_imp_frame(pushed);
+    }
+    if (!ps_is_effective_system_or_playtools_caller(caller)) {
+        PSMTLArgEncoderState *state = ps_mtl_arg_encoder_state(self, NO);
+        id origBuf = nil;
+        @synchronized (state) {
+            origBuf = (state != nil) ? state->_origBuffer : nil;
+        }
+        PSMTLArgBuffer32FInfo *binfo = (origBuf != nil) ? objc_getAssociatedObject(origBuf, &kPSMTLArgBuffer32FInfoKey) : nil;
+        if (binfo != nil && binfo->_nearestBuffer != nil) {
+            @synchronized (state) {
+                ps_mtl_arg_encoder_bind_orig_imp(self, state, binfo->_nearestBuffer);
+                BOOL pushed2 = NO;
+                IMP imp2 = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_tex_imps, self, &pushed2);
+                @try {
+                    if (imp2 != NULL) {
+                        ((void (*)(id, SEL, id, NSUInteger))imp2)(self, sel, texture, index);
+                    }
+                } @finally {
+                    ps_pop_orig_imp_frame(pushed2);
+                    ps_mtl_arg_encoder_bind_orig_imp(self, state, origBuf);
+                }
+            }
+        }
+    }
+}
+
+- (void) pm_ps_mtl_argenc_setTextures:(const id __unsafe_unretained *)textures withRange:(NSRange)range {
+    const void *caller = __builtin_return_address(0);
+    SEL sel = sel_registerName("setTextures:withRange:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_texs_imps, self, &pushed);
+    if (origIMP == NULL) {
+        return;
+    }
+    @try {
+        ((void (*)(id, SEL, const id __unsafe_unretained *, NSRange))origIMP)(self, sel, textures, range);
+    } @finally {
+        ps_pop_orig_imp_frame(pushed);
+    }
+    if (!ps_is_effective_system_or_playtools_caller(caller)) {
+        PSMTLArgEncoderState *state = ps_mtl_arg_encoder_state(self, NO);
+        id origBuf = nil;
+        @synchronized (state) {
+            origBuf = (state != nil) ? state->_origBuffer : nil;
+        }
+        PSMTLArgBuffer32FInfo *binfo = (origBuf != nil) ? objc_getAssociatedObject(origBuf, &kPSMTLArgBuffer32FInfoKey) : nil;
+        if (binfo != nil && binfo->_nearestBuffer != nil) {
+            @synchronized (state) {
+                ps_mtl_arg_encoder_bind_orig_imp(self, state, binfo->_nearestBuffer);
+                BOOL pushed2 = NO;
+                IMP imp2 = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_texs_imps, self, &pushed2);
+                @try {
+                    if (imp2 != NULL) {
+                        ((void (*)(id, SEL, const id __unsafe_unretained *, NSRange))imp2)(self, sel, textures, range);
+                    }
+                } @finally {
+                    ps_pop_orig_imp_frame(pushed2);
+                    ps_mtl_arg_encoder_bind_orig_imp(self, state, origBuf);
+                }
+            }
+        }
+    }
+}
+
+- (void) pm_ps_mtl_argenc_setBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    const void *caller = __builtin_return_address(0);
+    SEL sel = sel_registerName("setBuffer:offset:atIndex:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_dbuf_imps, self, &pushed);
+    if (origIMP == NULL) {
+        return;
+    }
+    @try {
+        ((void (*)(id, SEL, id, NSUInteger, NSUInteger))origIMP)(self, sel, buffer, offset, index);
+    } @finally {
+        ps_pop_orig_imp_frame(pushed);
+    }
+    if (!ps_is_effective_system_or_playtools_caller(caller)) {
+        PSMTLArgEncoderState *state = ps_mtl_arg_encoder_state(self, NO);
+        id origBuf = nil;
+        @synchronized (state) {
+            origBuf = (state != nil) ? state->_origBuffer : nil;
+        }
+        PSMTLArgBuffer32FInfo *binfo = (origBuf != nil) ? objc_getAssociatedObject(origBuf, &kPSMTLArgBuffer32FInfoKey) : nil;
+        if (binfo != nil && binfo->_nearestBuffer != nil) {
+            @synchronized (state) {
+                ps_mtl_arg_encoder_bind_orig_imp(self, state, binfo->_nearestBuffer);
+                BOOL pushed2 = NO;
+                IMP imp2 = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_dbuf_imps, self, &pushed2);
+                @try {
+                    if (imp2 != NULL) {
+                        ((void (*)(id, SEL, id, NSUInteger, NSUInteger))imp2)(self, sel, buffer, offset, index);
+                    }
+                } @finally {
+                    ps_pop_orig_imp_frame(pushed2);
+                    ps_mtl_arg_encoder_bind_orig_imp(self, state, origBuf);
+                }
+            }
+        }
+    }
+}
+
+- (void) pm_ps_mtl_argenc_setBuffers:(const id __unsafe_unretained *)buffers
+                             offsets:(const NSUInteger *)offsets
+                           withRange:(NSRange)range {
+    const void *caller = __builtin_return_address(0);
+    SEL sel = sel_registerName("setBuffers:offsets:withRange:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_dbufs_imps, self, &pushed);
+    if (origIMP == NULL) {
+        return;
+    }
+    @try {
+        ((void (*)(id, SEL, const id __unsafe_unretained *, const NSUInteger *, NSRange))origIMP)(
+            self, sel, buffers, offsets, range);
+    } @finally {
+        ps_pop_orig_imp_frame(pushed);
+    }
+    if (!ps_is_effective_system_or_playtools_caller(caller)) {
+        PSMTLArgEncoderState *state = ps_mtl_arg_encoder_state(self, NO);
+        id origBuf = nil;
+        @synchronized (state) {
+            origBuf = (state != nil) ? state->_origBuffer : nil;
+        }
+        PSMTLArgBuffer32FInfo *binfo = (origBuf != nil) ? objc_getAssociatedObject(origBuf, &kPSMTLArgBuffer32FInfoKey) : nil;
+        if (binfo != nil && binfo->_nearestBuffer != nil) {
+            @synchronized (state) {
+                ps_mtl_arg_encoder_bind_orig_imp(self, state, binfo->_nearestBuffer);
+                BOOL pushed2 = NO;
+                IMP imp2 = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_argenc_set_dbufs_imps, self, &pushed2);
+                @try {
+                    if (imp2 != NULL) {
+                        ((void (*)(id, SEL, const id __unsafe_unretained *, const NSUInteger *, NSRange))imp2)(
+                            self, sel, buffers, offsets, range);
+                    }
+                } @finally {
+                    ps_pop_orig_imp_frame(pushed2);
+                    ps_mtl_arg_encoder_bind_orig_imp(self, state, origBuf);
+                }
+            }
         }
     }
 }
@@ -3694,6 +4505,62 @@ static void pt_mtl_record_present(id cmdBuf, id drawable) {
     }
 }
 
+- (void) pm_ps_mtl_cenc_setBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    const void *caller = __builtin_return_address(0);
+    id effBuffer = ps_is_effective_system_or_playtools_caller(caller)
+        ? buffer
+        : ps_mtl_encoder_record_buffer(self, PSMTLEncoderStageCompute, buffer, offset, index);
+    SEL sel = sel_registerName("setBuffer:offset:atIndex:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_cenc_set_buf_imps, self, &pushed);
+    if (origIMP != NULL) {
+        @try {
+            ((void (*)(id, SEL, id, NSUInteger, NSUInteger))origIMP)(self, sel, effBuffer, offset, index);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+}
+
+- (void) pm_ps_mtl_cenc_setBuffers:(const id __unsafe_unretained *)buffers
+                           offsets:(const NSUInteger *)offsets
+                         withRange:(NSRange)range {
+    const void *caller = __builtin_return_address(0);
+    SEL sel = sel_registerName("setBuffers:offsets:withRange:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_cenc_set_bufs_imps, self, &pushed);
+    if (origIMP == NULL) {
+        return;
+    }
+    if (!ps_is_effective_system_or_playtools_caller(caller) && buffers != NULL && range.length > 0 && range.length <= 256) {
+        id __unsafe_unretained stackBuf[256];
+        BOOL changed = NO;
+        for (NSUInteger i = 0; i < range.length; i++) {
+            id origB = buffers[i];
+            NSUInteger off = (offsets != NULL) ? offsets[i] : 0U;
+            id effB = ps_mtl_encoder_record_buffer(self, PSMTLEncoderStageCompute, origB, off, range.location + i);
+            stackBuf[i] = effB;
+            if (effB != origB) {
+                changed = YES;
+            }
+        }
+        const id __unsafe_unretained *effBuffers = changed ? stackBuf : buffers;
+        @try {
+            ((void (*)(id, SEL, const id __unsafe_unretained *, const NSUInteger *, NSRange))origIMP)(
+                self, sel, effBuffers, offsets, range);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+        return;
+    }
+    @try {
+        ((void (*)(id, SEL, const id __unsafe_unretained *, const NSUInteger *, NSRange))origIMP)(
+            self, sel, buffers, offsets, range);
+    } @finally {
+        ps_pop_orig_imp_frame(pushed);
+    }
+}
+
 - (void) pm_ps_mtl_renc_setRenderPipelineState:(id)pipeline {
     const void *caller = __builtin_return_address(0);
     id effPipeline = pipeline;
@@ -3833,6 +4700,62 @@ static void pt_mtl_record_present(id cmdBuf, id drawable) {
     }
 }
 
+- (void) pm_ps_mtl_renc_setFragmentBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    const void *caller = __builtin_return_address(0);
+    id effBuffer = ps_is_effective_system_or_playtools_caller(caller)
+        ? buffer
+        : ps_mtl_encoder_record_buffer(self, PSMTLEncoderStageFragment, buffer, offset, index);
+    SEL sel = sel_registerName("setFragmentBuffer:offset:atIndex:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_renc_set_fbuf_imps, self, &pushed);
+    if (origIMP != NULL) {
+        @try {
+            ((void (*)(id, SEL, id, NSUInteger, NSUInteger))origIMP)(self, sel, effBuffer, offset, index);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+}
+
+- (void) pm_ps_mtl_renc_setFragmentBuffers:(const id __unsafe_unretained *)buffers
+                                   offsets:(const NSUInteger *)offsets
+                                 withRange:(NSRange)range {
+    const void *caller = __builtin_return_address(0);
+    SEL sel = sel_registerName("setFragmentBuffers:offsets:withRange:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_renc_set_fbufs_imps, self, &pushed);
+    if (origIMP == NULL) {
+        return;
+    }
+    if (!ps_is_effective_system_or_playtools_caller(caller) && buffers != NULL && range.length > 0 && range.length <= 256) {
+        id __unsafe_unretained stackBuf[256];
+        BOOL changed = NO;
+        for (NSUInteger i = 0; i < range.length; i++) {
+            id origB = buffers[i];
+            NSUInteger off = (offsets != NULL) ? offsets[i] : 0U;
+            id effB = ps_mtl_encoder_record_buffer(self, PSMTLEncoderStageFragment, origB, off, range.location + i);
+            stackBuf[i] = effB;
+            if (effB != origB) {
+                changed = YES;
+            }
+        }
+        const id __unsafe_unretained *effBuffers = changed ? stackBuf : buffers;
+        @try {
+            ((void (*)(id, SEL, const id __unsafe_unretained *, const NSUInteger *, NSRange))origIMP)(
+                self, sel, effBuffers, offsets, range);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+        return;
+    }
+    @try {
+        ((void (*)(id, SEL, const id __unsafe_unretained *, const NSUInteger *, NSRange))origIMP)(
+            self, sel, buffers, offsets, range);
+    } @finally {
+        ps_pop_orig_imp_frame(pushed);
+    }
+}
+
 - (void) pm_ps_mtl_renc_setVertexTexture:(id)texture atIndex:(NSUInteger)index {
     const void *caller = __builtin_return_address(0);
     SEL sel = sel_registerName("setVertexTexture:atIndex:");
@@ -3940,6 +4863,62 @@ static void pt_mtl_record_present(id cmdBuf, id drawable) {
     }
 }
 
+- (void) pm_ps_mtl_renc_setVertexBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    const void *caller = __builtin_return_address(0);
+    id effBuffer = ps_is_effective_system_or_playtools_caller(caller)
+        ? buffer
+        : ps_mtl_encoder_record_buffer(self, PSMTLEncoderStageVertex, buffer, offset, index);
+    SEL sel = sel_registerName("setVertexBuffer:offset:atIndex:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_renc_set_vbuf_imps, self, &pushed);
+    if (origIMP != NULL) {
+        @try {
+            ((void (*)(id, SEL, id, NSUInteger, NSUInteger))origIMP)(self, sel, effBuffer, offset, index);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+}
+
+- (void) pm_ps_mtl_renc_setVertexBuffers:(const id __unsafe_unretained *)buffers
+                                 offsets:(const NSUInteger *)offsets
+                               withRange:(NSRange)range {
+    const void *caller = __builtin_return_address(0);
+    SEL sel = sel_registerName("setVertexBuffers:offsets:withRange:");
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_mtl_swizzle_lock, s_mtl_orig_renc_set_vbufs_imps, self, &pushed);
+    if (origIMP == NULL) {
+        return;
+    }
+    if (!ps_is_effective_system_or_playtools_caller(caller) && buffers != NULL && range.length > 0 && range.length <= 256) {
+        id __unsafe_unretained stackBuf[256];
+        BOOL changed = NO;
+        for (NSUInteger i = 0; i < range.length; i++) {
+            id origB = buffers[i];
+            NSUInteger off = (offsets != NULL) ? offsets[i] : 0U;
+            id effB = ps_mtl_encoder_record_buffer(self, PSMTLEncoderStageVertex, origB, off, range.location + i);
+            stackBuf[i] = effB;
+            if (effB != origB) {
+                changed = YES;
+            }
+        }
+        const id __unsafe_unretained *effBuffers = changed ? stackBuf : buffers;
+        @try {
+            ((void (*)(id, SEL, const id __unsafe_unretained *, const NSUInteger *, NSRange))origIMP)(
+                self, sel, effBuffers, offsets, range);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+        return;
+    }
+    @try {
+        ((void (*)(id, SEL, const id __unsafe_unretained *, const NSUInteger *, NSRange))origIMP)(
+            self, sel, buffers, offsets, range);
+    } @finally {
+        ps_pop_orig_imp_frame(pushed);
+    }
+}
+
 - (void) pm_ps_mtl_opts_setLanguageVersion:(NSUInteger)ver {
     if (!ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         objc_setAssociatedObject(self, &kPSMTLCompileOptionsExplicitLangVerKey, @(ver),
@@ -3979,8 +4958,14 @@ static void pt_mtl_record_present(id cmdBuf, id drawable) {
 
 @end
 
+static _Atomic bool s_mtl_compile_options_done = false;
+static _Atomic bool s_mtl_device_hooks_done = false;
+
 static void ps_swizzle_mtl_compile_options_if_loaded(void) {
-    Class optsCls = NSClassFromString(@"MTLCompileOptions");
+    if (atomic_load_explicit(&s_mtl_compile_options_done, memory_order_acquire)) {
+        return;
+    }
+    Class optsCls = objc_getClass("MTLCompileOptions");
     if (optsCls == Nil) {
         return;
     }
@@ -3996,6 +4981,7 @@ static void ps_swizzle_mtl_compile_options_if_loaded(void) {
                                              sel_registerName("setLanguageVersion:"),
                                              @selector(pm_ps_mtl_opts_setLanguageVersion:));
         }
+        atomic_store_explicit(&s_mtl_compile_options_done, true, memory_order_release);
     });
 }
 
@@ -4185,6 +5171,15 @@ static void ps_swizzle_mtl_device_class(Class cls) {
     ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_new_lib_file_imps, cls,
                                      sel_registerName("newLibraryWithFile:error:"),
                                      @selector(pm_ps_mtl_newLibraryWithFile:error:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_new_default_lib_imps, cls,
+                                     sel_registerName("newDefaultLibrary"),
+                                     @selector(pm_ps_mtl_newDefaultLibrary));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_new_default_lib_bundle_imps, cls,
+                                     sel_registerName("newDefaultLibraryWithBundle:error:"),
+                                     @selector(pm_ps_mtl_newDefaultLibraryWithBundle:error:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_dev_new_arg_enc_args_imps, cls,
+                                     sel_registerName("newArgumentEncoderWithArguments:"),
+                                     @selector(pm_ps_mtl_newArgumentEncoderWithArguments:));
     ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_new_comp_pipe_fn_imps, cls,
                                      sel_registerName("newComputePipelineStateWithFunction:error:"),
                                      @selector(pm_ps_mtl_newComputePipelineStateWithFunction:error:));
@@ -4265,6 +5260,48 @@ static void ps_swizzle_mtl_library_class(Class cls) {
                                      @selector(pm_ps_mtl_lib_newFunctionWithName:constantValues:completionHandler:));
 }
 
+static void ps_swizzle_mtl_function_class(Class cls) {
+    if (pt_mtl_class_already_swizzled(cls)) {
+        return;
+    }
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_fn_new_arg_enc_imps, cls,
+                                     sel_registerName("newArgumentEncoderWithBufferIndex:"),
+                                     @selector(pm_ps_mtl_fn_newArgumentEncoderWithBufferIndex:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_fn_new_arg_enc_refl_imps, cls,
+                                     sel_registerName("newArgumentEncoderWithBufferIndex:reflection:"),
+                                     @selector(pm_ps_mtl_fn_newArgumentEncoderWithBufferIndex:reflection:));
+}
+
+static void ps_swizzle_mtl_argument_encoder_class(Class cls) {
+    if (pt_mtl_class_already_swizzled(cls)) {
+        return;
+    }
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_argenc_set_buf_imps, cls,
+                                     sel_registerName("setArgumentBuffer:offset:"),
+                                     @selector(pm_ps_mtl_argenc_setArgumentBuffer:offset:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_argenc_set_buf_arr_imps, cls,
+                                     sel_registerName("setArgumentBuffer:startOffset:arrayElement:"),
+                                     @selector(pm_ps_mtl_argenc_setArgumentBuffer:startOffset:arrayElement:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_argenc_set_samp_imps, cls,
+                                     sel_registerName("setSamplerState:atIndex:"),
+                                     @selector(pm_ps_mtl_argenc_setSamplerState:atIndex:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_argenc_set_samps_imps, cls,
+                                     sel_registerName("setSamplerStates:withRange:"),
+                                     @selector(pm_ps_mtl_argenc_setSamplerStates:withRange:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_argenc_set_tex_imps, cls,
+                                     sel_registerName("setTexture:atIndex:"),
+                                     @selector(pm_ps_mtl_argenc_setTexture:atIndex:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_argenc_set_texs_imps, cls,
+                                     sel_registerName("setTextures:withRange:"),
+                                     @selector(pm_ps_mtl_argenc_setTextures:withRange:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_argenc_set_dbuf_imps, cls,
+                                     sel_registerName("setBuffer:offset:atIndex:"),
+                                     @selector(pm_ps_mtl_argenc_setBuffer:offset:atIndex:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_argenc_set_dbufs_imps, cls,
+                                     sel_registerName("setBuffers:offsets:withRange:"),
+                                     @selector(pm_ps_mtl_argenc_setBuffers:offsets:withRange:));
+}
+
 static void ps_swizzle_mtl_command_queue_class(Class cls) {
     if (pt_mtl_class_already_swizzled(cls)) {
         return;
@@ -4326,6 +5363,12 @@ static void ps_swizzle_mtl_compute_encoder_class(Class cls) {
     ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_cenc_set_samps_imps, cls,
                                      sel_registerName("setSamplerStates:withRange:"),
                                      @selector(pm_ps_mtl_cenc_setSamplerStates:withRange:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_cenc_set_buf_imps, cls,
+                                     sel_registerName("setBuffer:offset:atIndex:"),
+                                     @selector(pm_ps_mtl_cenc_setBuffer:offset:atIndex:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_cenc_set_bufs_imps, cls,
+                                     sel_registerName("setBuffers:offsets:withRange:"),
+                                     @selector(pm_ps_mtl_cenc_setBuffers:offsets:withRange:));
 }
 
 static void ps_swizzle_mtl_render_encoder_class(Class cls) {
@@ -4350,6 +5393,12 @@ static void ps_swizzle_mtl_render_encoder_class(Class cls) {
     ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_renc_set_fsamps_imps, cls,
                                      sel_registerName("setFragmentSamplerStates:withRange:"),
                                      @selector(pm_ps_mtl_renc_setFragmentSamplerStates:withRange:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_renc_set_fbuf_imps, cls,
+                                     sel_registerName("setFragmentBuffer:offset:atIndex:"),
+                                     @selector(pm_ps_mtl_renc_setFragmentBuffer:offset:atIndex:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_renc_set_fbufs_imps, cls,
+                                     sel_registerName("setFragmentBuffers:offsets:withRange:"),
+                                     @selector(pm_ps_mtl_renc_setFragmentBuffers:offsets:withRange:));
     ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_renc_set_vtex_imps, cls,
                                      sel_registerName("setVertexTexture:atIndex:"),
                                      @selector(pm_ps_mtl_renc_setVertexTexture:atIndex:));
@@ -4365,6 +5414,12 @@ static void ps_swizzle_mtl_render_encoder_class(Class cls) {
     ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_renc_set_vsamps_imps, cls,
                                      sel_registerName("setVertexSamplerStates:withRange:"),
                                      @selector(pm_ps_mtl_renc_setVertexSamplerStates:withRange:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_renc_set_vbuf_imps, cls,
+                                     sel_registerName("setVertexBuffer:offset:atIndex:"),
+                                     @selector(pm_ps_mtl_renc_setVertexBuffer:offset:atIndex:));
+    ps_swizzle_class_sel_storing_imp(&s_mtl_swizzle_lock, &s_mtl_orig_renc_set_vbufs_imps, cls,
+                                     sel_registerName("setVertexBuffers:offsets:withRange:"),
+                                     @selector(pm_ps_mtl_renc_setVertexBuffers:offsets:withRange:));
 }
 
 static void ps_register_hidden_mtl_helper_classes(void) {
@@ -4374,6 +5429,9 @@ static void ps_register_hidden_mtl_helper_classes(void) {
         pt_register_hidden_class("PSMTLFunction32FInfo");
         pt_register_hidden_class("PSMTLPipeline32FInfo");
         pt_register_hidden_class("PSMTLSamplerBindEntry");
+        pt_register_hidden_class("PSMTLArgBuffer32FInfo");
+        pt_register_hidden_class("PSMTLArgEncoderState");
+        pt_register_hidden_class("PSMTLBufferBindEntry");
         pt_register_hidden_class("PSMTLEncoderBindingState");
     });
 }
@@ -4381,6 +5439,9 @@ static void ps_register_hidden_mtl_helper_classes(void) {
 __attribute__((visibility("hidden"))) void ps_install_metal_hooks_if_loaded(void) {
     ps_register_hidden_mtl_helper_classes();
     ps_swizzle_mtl_compile_options_if_loaded();
+    if (atomic_load_explicit(&s_mtl_device_hooks_done, memory_order_acquire)) {
+        return;
+    }
     typedef CFTypeRef (*ps_mtl_create_default_fn)(void);
     ps_mtl_create_default_fn mtlCreateDefault = (ps_mtl_create_default_fn)dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
 #if TARGET_OS_MACCATALYST
@@ -4417,6 +5478,7 @@ __attribute__((visibility("hidden"))) void ps_install_metal_hooks_if_loaded(void
                 }
             }
 #endif
+            atomic_store_explicit(&s_mtl_device_hooks_done, true, memory_order_release);
         });
     }
 }
@@ -4652,7 +5714,13 @@ static void ps_hook_mtkview_didMoveToWindow(id self, SEL _cmd) {
     }
 }
 
+static _Atomic bool s_dl_hooks_done = false;
+static _Atomic bool s_mtkview_hooks_done = false;
+
 static void ps_install_display_link_hooks_if_loaded(void) {
+    if (atomic_load_explicit(&s_dl_hooks_done, memory_order_acquire)) {
+        return;
+    }
     Class dlCls = objc_getClass("CADisplayLink");
     if (dlCls == Nil) {
         return;
@@ -4670,10 +5738,14 @@ static void ps_install_display_link_hooks_if_loaded(void) {
             dlCls, sel_registerName("setPreferredFramesPerSecond:"), (IMP)ps_hook_dl_setPreferredFramesPerSecond);
         s_orig_dl_addToRunLoopForMode = (void (*)(id, SEL, NSRunLoop *, NSRunLoopMode))ps_replace_method_with_c_hook(
             dlCls, sel_registerName("addToRunLoop:forMode:"), (IMP)ps_hook_dl_addToRunLoopForMode);
+        atomic_store_explicit(&s_dl_hooks_done, true, memory_order_release);
     });
 }
 
 static void ps_install_mtkview_frame_rate_hooks_if_loaded(void) {
+    if (atomic_load_explicit(&s_mtkview_hooks_done, memory_order_acquire)) {
+        return;
+    }
     Class mtkCls = objc_getClass("MTKView");
     if (mtkCls == Nil) {
         static dispatch_once_t obsOnce;
@@ -4683,7 +5755,8 @@ static void ps_install_mtkview_frame_rate_hooks_if_loaded(void) {
                                                                queue:nil
                                                           usingBlock:^(NSNotification * _Nonnull note) {
                 (void)note;
-                if (objc_getClass("MTKView") != Nil) {
+                if (!atomic_load_explicit(&s_mtkview_hooks_done, memory_order_acquire) &&
+                    objc_getClass("MTKView") != Nil) {
                     ps_install_mtkview_frame_rate_hooks_if_loaded();
                 }
             }];
@@ -4699,6 +5772,7 @@ static void ps_install_mtkview_frame_rate_hooks_if_loaded(void) {
             mtkCls, sel_registerName("setPreferredFramesPerSecond:"), (IMP)ps_hook_mtkview_setPreferredFramesPerSecond);
         s_orig_mtkview_didMoveToWindow = (void (*)(id, SEL))ps_replace_method_with_c_hook(
             mtkCls, sel_registerName("didMoveToWindow"), (IMP)ps_hook_mtkview_didMoveToWindow);
+        atomic_store_explicit(&s_mtkview_hooks_done, true, memory_order_release);
     });
 }
 
