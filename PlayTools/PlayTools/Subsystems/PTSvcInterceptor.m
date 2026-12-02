@@ -136,6 +136,15 @@ typedef struct {
     int64_t schema_version;
 } pt_svc_manifest_t;
 
+#define PT_SVC_SNAPSHOT_RING_CAP 16U
+
+typedef struct {
+    uintptr_t *pcs;
+    size_t count;
+    uintptr_t min_pc;
+    uintptr_t max_pc;
+} pt_svc_pc_snapshot_t;
+
 static _Atomic bool s_svc_interceptor_active = false;
 static _Atomic bool s_svc_has_registered_sites = false;
 static _Atomic bool s_svc_safe_mode_passthrough = false;
@@ -147,6 +156,9 @@ static os_unfair_lock s_svc_sites_lock = OS_UNFAIR_LOCK_INIT;
 static uintptr_t *s_registered_pcs = NULL;
 static size_t s_registered_pc_count = 0;
 static size_t s_registered_pc_cap = 0;
+static pt_svc_pc_snapshot_t s_svc_snapshots[PT_SVC_SNAPSHOT_RING_CAP] = {{0}};
+static uint32_t s_svc_snapshot_next_slot = 0;
+static _Atomic(const pt_svc_pc_snapshot_t *) s_svc_active_snapshot = NULL;
 
 static _Atomic mach_port_t s_svc_exc_port = MACH_PORT_NULL;
 static pthread_t s_svc_exc_thread;
@@ -1208,11 +1220,31 @@ static void pt_svc_on_dyld_image_added(const struct mach_header *mh, intptr_t vm
         if (s_registered_pc_count > 0) {
             atomic_store_explicit(&s_svc_min_pc, s_registered_pcs[0], memory_order_release);
             atomic_store_explicit(&s_svc_max_pc, s_registered_pcs[s_registered_pc_count - 1U], memory_order_release);
+            size_t snap_bytes = s_registered_pc_count * sizeof(uintptr_t);
+            uintptr_t *snap_buf = (uintptr_t *)malloc(snap_bytes);
+            if (snap_buf != NULL) {
+                memcpy(snap_buf, s_registered_pcs, snap_bytes);
+                uint32_t slot = s_svc_snapshot_next_slot % PT_SVC_SNAPSHOT_RING_CAP;
+                s_svc_snapshot_next_slot++;
+                s_svc_snapshots[slot].pcs = snap_buf;
+                s_svc_snapshots[slot].count = s_registered_pc_count;
+                s_svc_snapshots[slot].min_pc = s_registered_pcs[0];
+                s_svc_snapshots[slot].max_pc = s_registered_pcs[s_registered_pc_count - 1U];
+                atomic_store_explicit(&s_svc_active_snapshot, &s_svc_snapshots[slot], memory_order_release);
+            }
         }
         atomic_store_explicit(&s_svc_has_registered_sites, true, memory_order_release);
         pt_telemetry_set_svc_sites_patched((uint32_t)s_registered_pc_count);
     }
     os_unfair_lock_unlock(&s_svc_sites_lock);
+}
+
+static inline const pt_svc_pc_snapshot_t *pt_svc_load_active_snapshot(void) {
+    const pt_svc_pc_snapshot_t *snap = atomic_load_explicit(&s_svc_active_snapshot, memory_order_acquire);
+    if (snap == NULL || snap->pcs == NULL || snap->count == 0) {
+        return NULL;
+    }
+    return snap;
 }
 
 __attribute__((visibility("hidden")))
@@ -1221,8 +1253,12 @@ BOOL pt_svc_range_overlaps_patched_site(uintptr_t addr, size_t len) {
         addr == 0 || len == 0) {
         return NO;
     }
-    uintptr_t min_pc = atomic_load_explicit(&s_svc_min_pc, memory_order_acquire);
-    uintptr_t max_pc = atomic_load_explicit(&s_svc_max_pc, memory_order_acquire);
+    const pt_svc_pc_snapshot_t *snap = pt_svc_load_active_snapshot();
+    if (snap == NULL) {
+        return NO;
+    }
+    uintptr_t min_pc = snap->min_pc;
+    uintptr_t max_pc = snap->max_pc;
     if (min_pc == 0 || max_pc < min_pc) {
         return NO;
     }
@@ -1231,44 +1267,45 @@ BOOL pt_svc_range_overlaps_patched_site(uintptr_t addr, size_t len) {
     if (end <= min_pc || addr >= max_end) {
         return NO;
     }
-    BOOL overlap = NO;
-    os_unfair_lock_lock(&s_svc_sites_lock);
     size_t lo = 0;
-    size_t hi = s_registered_pc_count;
+    size_t hi = snap->count;
     uintptr_t first_target = (addr >= 3U) ? (addr - 3U) : 0U;
     while (lo < hi) {
         size_t mid = lo + ((hi - lo) / 2U);
-        if (s_registered_pcs[mid] < first_target) {
+        if (snap->pcs[mid] < first_target) {
             lo = mid + 1U;
         } else {
             hi = mid;
         }
     }
-    if (lo < s_registered_pc_count) {
-        uintptr_t site_start = s_registered_pcs[lo];
+    if (lo < snap->count) {
+        uintptr_t site_start = snap->pcs[lo];
         uintptr_t site_end = (site_start <= UINTPTR_MAX - 4U) ? (site_start + 4U) : UINTPTR_MAX;
         if (site_start < end && site_end > addr) {
-            overlap = YES;
+            return YES;
         }
     }
-    os_unfair_lock_unlock(&s_svc_sites_lock);
-    return overlap;
+    return NO;
 }
 
 static BOOL pt_svc_is_registered_pc(uintptr_t pc) {
     if (!atomic_load_explicit(&s_svc_has_registered_sites, memory_order_acquire)) {
         return NO;
     }
-    BOOL found = NO;
-    os_unfair_lock_lock(&s_svc_sites_lock);
+    const pt_svc_pc_snapshot_t *snap = pt_svc_load_active_snapshot();
+    if (snap == NULL) {
+        return NO;
+    }
+    if (pc < snap->min_pc || pc > snap->max_pc) {
+        return NO;
+    }
     size_t lo = 0;
-    size_t hi = s_registered_pc_count;
+    size_t hi = snap->count;
     while (lo < hi) {
         size_t mid = lo + ((hi - lo) / 2U);
-        uintptr_t cur = s_registered_pcs[mid];
+        uintptr_t cur = snap->pcs[mid];
         if (cur == pc) {
-            found = YES;
-            break;
+            return YES;
         }
         if (cur < pc) {
             lo = mid + 1U;
@@ -1276,8 +1313,7 @@ static BOOL pt_svc_is_registered_pc(uintptr_t pc) {
             hi = mid;
         }
     }
-    os_unfair_lock_unlock(&s_svc_sites_lock);
-    return found;
+    return NO;
 }
 
 __attribute__((visibility("hidden")))
@@ -1286,23 +1322,30 @@ void pt_svc_restore_patched_bytes_in_buffer(uintptr_t read_start, uint8_t *dst, 
         dst == NULL || copied == 0 || read_start > UINTPTR_MAX - copied) {
         return;
     }
+    const pt_svc_pc_snapshot_t *snap = pt_svc_load_active_snapshot();
+    if (snap == NULL) {
+        return;
+    }
     static const uint8_t kOrigSvcBytes[4] = {0x01U, 0x10U, 0x00U, 0xD4U};
     uintptr_t read_end = read_start + copied;
+    uintptr_t max_end = (snap->max_pc <= UINTPTR_MAX - 4U) ? (snap->max_pc + 4U) : UINTPTR_MAX;
+    if (read_end <= snap->min_pc || read_start >= max_end) {
+        return;
+    }
 
-    os_unfair_lock_lock(&s_svc_sites_lock);
     size_t lo = 0;
-    size_t hi = s_registered_pc_count;
+    size_t hi = snap->count;
     uintptr_t first_target = (read_start >= 3U) ? (read_start - 3U) : 0U;
     while (lo < hi) {
         size_t mid = lo + ((hi - lo) / 2U);
-        if (s_registered_pcs[mid] < first_target) {
+        if (snap->pcs[mid] < first_target) {
             lo = mid + 1U;
         } else {
             hi = mid;
         }
     }
-    for (size_t i = lo; i < s_registered_pc_count; i++) {
-        uintptr_t site_start = s_registered_pcs[i];
+    for (size_t i = lo; i < snap->count; i++) {
+        uintptr_t site_start = snap->pcs[i];
         if (site_start >= read_end) {
             break;
         }
@@ -1316,7 +1359,6 @@ void pt_svc_restore_patched_bytes_in_buffer(uintptr_t read_start, uint8_t *dst, 
             memcpy(dst + dst_off, kOrigSvcBytes + site_off, ov_len);
         }
     }
-    os_unfair_lock_unlock(&s_svc_sites_lock);
 }
 
 // MARK: - Mach EXC_BREAKPOINT Server

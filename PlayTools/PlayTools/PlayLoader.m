@@ -160,6 +160,7 @@ __attribute__((visibility("hidden"))) void pt_ensure_playloader_early_init(void)
             pt_init_linkedit_cs_blob_cloaking();
             (void)pt_get_cached_backup_main_mach_header(NULL);
             pt_sanitize_main_image_header_early();
+            pt_prewarm_shadow_dyld_info();
         }
         char telemetry_bid[256] = {0};
         if (!pt_read_main_bundle_id_early(telemetry_bid, sizeof(telemetry_bid)) || telemetry_bid[0] == '\0') {

@@ -2891,6 +2891,7 @@ static mach_msg_return_t pt_mach_msg_overwrite_impl(mach_msg_header_t *msg,
                                                     const void *caller) {
     BOOL force_dyld = pt_dyld_is_force_task_dyld_sanitize();
     if (s_tls_in_pt_mach_msg > 0 ||
+        pt_other_threads_may_be_suspended() ||
         !pt_is_bypass_enabled() ||
         (!force_dyld && pt_is_effective_system_or_playtools_caller(caller))) {
         return use_trap
@@ -3022,6 +3023,7 @@ static mach_msg_return_t pt_mach_msg_impl(mach_msg_header_t *msg,
                                           const void *caller) {
     BOOL force_dyld = pt_dyld_is_force_task_dyld_sanitize();
     if (s_tls_in_pt_mach_msg > 0 ||
+        pt_other_threads_may_be_suspended() ||
         !pt_is_bypass_enabled() ||
         (!force_dyld && pt_is_effective_system_or_playtools_caller(caller))) {
         return use_trap
@@ -3148,6 +3150,7 @@ static kern_return_t pt_mach_msg2_impl(void *data,
     }
     BOOL force_dyld = pt_dyld_is_force_task_dyld_sanitize();
     if (s_tls_in_pt_mach_msg > 0 ||
+        pt_other_threads_may_be_suspended() ||
         !pt_is_bypass_enabled() ||
         (!force_dyld && pt_is_effective_system_or_playtools_caller(caller))) {
         return use_trap

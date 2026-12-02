@@ -1662,7 +1662,9 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_runtime_artifact_name_cs
     if (name == NULL || name[0] == '\0') {
         return false;
     }
-    if (strcasecmp(name, "toucher.log") == 0 || strcasecmp(name, "pm_keymapping_state.plist") == 0) {
+    if (strcasecmp(name, "toucher.log") == 0 || strcasecmp(name, "pm_keymapping_state.plist") == 0 ||
+        strcasecmp(name, "PTCompatUbiquitousKVS.plist") == 0 ||
+        strcasecmp(name, ".com.apple.ubiquity.kvs.plist") == 0) {
         return true;
     }
     if (strncasecmp(name, "pm_keymapping_state_", 20) == 0) {

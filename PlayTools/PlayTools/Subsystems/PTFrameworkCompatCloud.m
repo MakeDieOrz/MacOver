@@ -42,10 +42,23 @@ extern CFTypeRef pt_compat_raw_SecTaskCopyValueForEntitlement(pt_compat_sec_task
 - (id)fetchRecordZonesCompletionBlock;
 - (id)modifyRecordZonesCompletionBlock;
 - (id)modifySubscriptionsCompletionBlock;
-- (id)fetchSubscriptionsCompletionBlock;
+- (id)fetchSubscriptionCompletionBlock;
 - (id)fetchDatabaseChangesCompletionBlock;
 - (id)fetchRecordZoneChangesCompletionBlock;
+- (id)acceptSharesCompletionBlock;
+- (id)fetchShareMetadataCompletionBlock;
+- (id)fetchShareParticipantsCompletionBlock;
+- (id)discoverUserIdentitiesCompletionBlock;
+- (id)discoverAllUserIdentitiesCompletionBlock;
+- (id)fetchWebAuthTokenCompletionBlock;
+- (id)fetchRecordChangesCompletionBlock;
+- (id)shareRequestAccessCompletionBlock;
 - (id)completionBlock;
+- (id)resultHandler;
+- (id)resultsHandler;
+- (id)completionHandler;
+- (id)initialResultsHandler;
+- (id)updateHandler;
 @end
 
 #define PT_COMPAT_ENT_CACHE_CAP 32
@@ -68,7 +81,7 @@ __attribute__((visibility("hidden"))) BOOL pt_compat_is_enabled(void) {
     if ([PTSafeMode isActive]) {
         return NO;
     }
-    const char *disableEnv = getenv("PLAYTOOLS_DISABLE_FRAMEWORK_COMPAT");
+    const char *disableEnv = pt_raw_getenv("PLAYTOOLS_DISABLE_FRAMEWORK_COMPAT");
     if (disableEnv != NULL && strcmp(disableEnv, "1") == 0) {
         return NO;
     }
@@ -200,40 +213,38 @@ static NSError *pt_compat_ck_not_authenticated_error(void) {
     return pt_compat_make_error("CKErrorDomain",
                                 @"CKErrorDomain",
                                 9, // CKErrorNotAuthenticated
-                                @"iCloud account unavailable in MacOver compatibility mode.");
+                                @"Account unavailable.");
+}
+
+static id pt_compat_copy_block_for_selector(id target, SEL sel) {
+    if (target == nil || sel == NULL || ![target respondsToSelector:sel]) {
+        return nil;
+    }
+    id blk = ((id (*)(id, SEL))objc_msgSend)(target, sel);
+    return (blk != nil) ? [blk copy] : nil;
 }
 
 static void pt_compat_complete_ck_operation(id operation) {
     if (operation == nil) {
         return;
     }
-    id modRecBlk = [operation respondsToSelector:@selector(modifyRecordsCompletionBlock)]
-        ? [operation modifyRecordsCompletionBlock]
-        : nil;
-    id fetchRecBlk = [operation respondsToSelector:@selector(fetchRecordsCompletionBlock)]
-        ? [operation fetchRecordsCompletionBlock]
-        : nil;
-    id queryBlk = [operation respondsToSelector:@selector(queryCompletionBlock)]
-        ? [operation queryCompletionBlock]
-        : nil;
-    id fetchZonesBlk = [operation respondsToSelector:@selector(fetchRecordZonesCompletionBlock)]
-        ? [operation fetchRecordZonesCompletionBlock]
-        : nil;
-    id modZonesBlk = [operation respondsToSelector:@selector(modifyRecordZonesCompletionBlock)]
-        ? [operation modifyRecordZonesCompletionBlock]
-        : nil;
-    id modSubsBlk = [operation respondsToSelector:@selector(modifySubscriptionsCompletionBlock)]
-        ? [operation modifySubscriptionsCompletionBlock]
-        : nil;
-    id fetchSubsBlk = [operation respondsToSelector:@selector(fetchSubscriptionsCompletionBlock)]
-        ? [operation fetchSubscriptionsCompletionBlock]
-        : nil;
-    id dbChangesBlk = [operation respondsToSelector:@selector(fetchDatabaseChangesCompletionBlock)]
-        ? [operation fetchDatabaseChangesCompletionBlock]
-        : nil;
-    id zoneChangesBlk = [operation respondsToSelector:@selector(fetchRecordZoneChangesCompletionBlock)]
-        ? [operation fetchRecordZoneChangesCompletionBlock]
-        : nil;
+    id modRecBlk = pt_compat_copy_block_for_selector(operation, @selector(modifyRecordsCompletionBlock));
+    id fetchRecBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchRecordsCompletionBlock));
+    id queryBlk = pt_compat_copy_block_for_selector(operation, @selector(queryCompletionBlock));
+    id fetchZonesBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchRecordZonesCompletionBlock));
+    id modZonesBlk = pt_compat_copy_block_for_selector(operation, @selector(modifyRecordZonesCompletionBlock));
+    id modSubsBlk = pt_compat_copy_block_for_selector(operation, @selector(modifySubscriptionsCompletionBlock));
+    id fetchSubsBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchSubscriptionCompletionBlock));
+    id dbChangesBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchDatabaseChangesCompletionBlock));
+    id zoneChangesBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchRecordZoneChangesCompletionBlock));
+    id acceptSharesBlk = pt_compat_copy_block_for_selector(operation, @selector(acceptSharesCompletionBlock));
+    id fetchShareMetaBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchShareMetadataCompletionBlock));
+    id fetchSharePartBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchShareParticipantsCompletionBlock));
+    id discoverUsersBlk = pt_compat_copy_block_for_selector(operation, @selector(discoverUserIdentitiesCompletionBlock));
+    id discoverAllBlk = pt_compat_copy_block_for_selector(operation, @selector(discoverAllUserIdentitiesCompletionBlock));
+    id fetchTokenBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchWebAuthTokenCompletionBlock));
+    id fetchRecChangesBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchRecordChangesCompletionBlock));
+    id shareAccessBlk = pt_compat_copy_block_for_selector(operation, @selector(shareRequestAccessCompletionBlock));
     void (^baseCompletion)(void) = [operation respondsToSelector:@selector(completionBlock)]
         ? [[operation completionBlock] copy]
         : nil;
@@ -266,6 +277,30 @@ static void pt_compat_complete_ck_operation(id operation) {
         }
         if (zoneChangesBlk != nil) {
             ((void (^)(NSError *))zoneChangesBlk)(err);
+        }
+        if (acceptSharesBlk != nil) {
+            ((void (^)(NSError *))acceptSharesBlk)(err);
+        }
+        if (fetchShareMetaBlk != nil) {
+            ((void (^)(NSError *))fetchShareMetaBlk)(err);
+        }
+        if (fetchSharePartBlk != nil) {
+            ((void (^)(NSError *))fetchSharePartBlk)(err);
+        }
+        if (discoverUsersBlk != nil) {
+            ((void (^)(NSError *))discoverUsersBlk)(err);
+        }
+        if (discoverAllBlk != nil) {
+            ((void (^)(NSError *))discoverAllBlk)(err);
+        }
+        if (fetchTokenBlk != nil) {
+            ((void (^)(NSString *, NSError *))fetchTokenBlk)(nil, err);
+        }
+        if (fetchRecChangesBlk != nil) {
+            ((void (^)(id, NSData *, NSError *))fetchRecChangesBlk)(nil, nil, err);
+        }
+        if (shareAccessBlk != nil) {
+            ((void (^)(NSError *))shareAccessBlk)(err);
         }
         if (baseCompletion != nil) {
             baseCompletion();
@@ -726,6 +761,7 @@ __attribute__((visibility("hidden")))
     if (self != nil) {
         _lock = OS_UNFAIR_LOCK_INIT;
         _storage = [NSMutableDictionary dictionary];
+        pt_enter_internal_scope();
         NSString *libDir = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
         if (libDir.length > 0) {
             NSString *prefsDir = [libDir stringByAppendingPathComponent:@"Preferences"];
@@ -733,8 +769,12 @@ __attribute__((visibility("hidden")))
                                       withIntermediateDirectories:YES
                                                        attributes:nil
                                                             error:nil];
-            _plistPath = [[prefsDir stringByAppendingPathComponent:@"PTCompatUbiquitousKVS.plist"] copy];
+            _plistPath = [[prefsDir stringByAppendingPathComponent:@".com.apple.ubiquity.kvs.plist"] copy];
             NSData *data = [NSData dataWithContentsOfFile:_plistPath];
+            if (data.length == 0) {
+                NSString *legacyPath = [prefsDir stringByAppendingPathComponent:@"PTCompatUbiquitousKVS.plist"];
+                data = [NSData dataWithContentsOfFile:legacyPath];
+            }
             if (data.length > 0) {
                 id obj = [NSPropertyListSerialization propertyListWithData:data
                                                                    options:NSPropertyListImmutable
@@ -745,6 +785,7 @@ __attribute__((visibility("hidden")))
                 }
             }
         }
+        pt_leave_internal_scope();
     }
     return self;
 }
@@ -877,7 +918,10 @@ __attribute__((visibility("hidden")))
     if (data == nil) {
         return NO;
     }
-    return [data writeToFile:_plistPath atomically:YES];
+    pt_enter_internal_scope();
+    BOOL ok = [data writeToFile:_plistPath atomically:YES];
+    pt_leave_internal_scope();
+    return ok;
 }
 
 @end
@@ -1049,9 +1093,75 @@ __attribute__((visibility("hidden")))
     [self pm_ptc_hk_getRequestStatusForAuthorizationToShareTypes:typesToShare readTypes:typesToRead completion:completion];
 }
 
+static void pt_compat_deliver_hk_query_unavailable_error(id query) {
+    if (query == nil) {
+        return;
+    }
+    Class sampleCls = objc_getClass("HKSampleQuery");
+    Class statsCls = objc_getClass("HKStatisticsQuery");
+    Class statsCollCls = objc_getClass("HKStatisticsCollectionQuery");
+    Class anchoredCls = objc_getClass("HKAnchoredObjectQuery");
+    Class observerCls = objc_getClass("HKObserverQuery");
+    Class sourceCls = objc_getClass("HKSourceQuery");
+    Class corrCls = objc_getClass("HKCorrelationQuery");
+    Class actCls = objc_getClass("HKActivitySummaryQuery");
+    Class docCls = objc_getClass("HKDocumentQuery");
+
+    id copiedBlk = nil;
+    int kind = 0;
+    if (sampleCls != Nil && [query isKindOfClass:sampleCls]) {
+        copiedBlk = pt_compat_copy_block_for_selector(query, @selector(resultHandler));
+        kind = 1;
+    } else if (statsCls != Nil && [query isKindOfClass:statsCls]) {
+        copiedBlk = pt_compat_copy_block_for_selector(query, @selector(completionHandler));
+        kind = 1;
+    } else if (statsCollCls != Nil && [query isKindOfClass:statsCollCls]) {
+        copiedBlk = pt_compat_copy_block_for_selector(query, @selector(initialResultsHandler));
+        kind = 1;
+    } else if (anchoredCls != Nil && [query isKindOfClass:anchoredCls]) {
+        copiedBlk = pt_compat_copy_block_for_selector(query, @selector(completionHandler));
+        kind = 2;
+    } else if (observerCls != Nil && [query isKindOfClass:observerCls]) {
+        copiedBlk = pt_compat_copy_block_for_selector(query, @selector(updateHandler));
+        kind = 3;
+    } else if ((sourceCls != Nil && [query isKindOfClass:sourceCls]) ||
+               (corrCls != Nil && [query isKindOfClass:corrCls]) ||
+               (actCls != Nil && [query isKindOfClass:actCls])) {
+        copiedBlk = pt_compat_copy_block_for_selector(query, @selector(completionHandler));
+        kind = 1;
+    } else if (docCls != Nil && [query isKindOfClass:docCls]) {
+        copiedBlk = pt_compat_copy_block_for_selector(query, @selector(resultsHandler));
+        kind = 4;
+    } else {
+        copiedBlk = pt_compat_copy_block_for_selector(query, @selector(completionHandler));
+        if (copiedBlk != nil) {
+            kind = 1;
+        }
+    }
+    if (copiedBlk == nil || kind == 0) {
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        NSError *err = pt_compat_make_error("HKErrorDomain",
+                                            @"com.apple.healthkit",
+                                            1 /* HKErrorHealthDataUnavailable */,
+                                            @"Health data is unavailable on this device.");
+        if (kind == 1) {
+            ((void (^)(id, id, NSError *))copiedBlk)(query, nil, err);
+        } else if (kind == 2) {
+            ((void (^)(id, id, id, id, NSError *))copiedBlk)(query, nil, nil, nil, err);
+        } else if (kind == 3) {
+            ((void (^)(id, void (^)(void), NSError *))copiedBlk)(query, ^{}, err);
+        } else if (kind == 4) {
+            ((void (^)(id, id, BOOL, NSError *))copiedBlk)(query, nil, YES, err);
+        }
+    });
+}
+
 - (void)pm_ptc_hk_executeQuery:(id)query {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        pt_compat_deliver_hk_query_unavailable_error(query);
         return;
     }
     [self pm_ptc_hk_executeQuery:query];
@@ -1122,7 +1232,7 @@ __attribute__((visibility("hidden")))
         objc_setAssociatedObject(self,
                                  s_compat_pushkit_desired_types_key,
                                  [desiredPushTypes copy],
-                                 OBJC_ASSOCIATION_COPY_NONATOMIC);
+                                 OBJC_ASSOCIATION_COPY);
         return;
     }
     [self pm_ptc_pk_setDesiredPushTypes:desiredPushTypes];

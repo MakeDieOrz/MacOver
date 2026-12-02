@@ -75,6 +75,7 @@ static inline const char *pt_join_path_fast(char *buf,
 __attribute__((visibility("hidden"))) BOOL pt_is_system_or_playtools_caller(const void *ret_addr);
 __attribute__((visibility("hidden"))) BOOL pt_is_effective_system_or_playtools_caller(const void *ret_addr);
 __attribute__((visibility("hidden"))) BOOL pt_is_cached_system_or_playtools_caller_lockfree(const void *ret_addr);
+__attribute__((visibility("hidden"))) BOOL pt_other_threads_may_be_suspended(void);
 __attribute__((visibility("hidden"))) BOOL pt_needs_lexical_norm(const char *p);
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_path(const char *path, const void *caller);
 __attribute__((visibility("hidden"))) void pt_ensure_bundle_path_map(void);

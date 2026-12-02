@@ -814,6 +814,23 @@ static BOOL pt_extract_host_user_root_from_env_val(const char *env_val, char *ou
     return NO;
 }
 
+static _Thread_local int s_tls_host_kern_init_depth = 0;
+static _Thread_local int s_tls_early_init_no_getpwuid_depth = 0;
+
+__attribute__((visibility("hidden"))) void pt_enter_early_init_no_getpwuid(void) {
+    s_tls_early_init_no_getpwuid_depth++;
+}
+
+__attribute__((visibility("hidden"))) void pt_leave_early_init_no_getpwuid(void) {
+    if (s_tls_early_init_no_getpwuid_depth > 0) {
+        s_tls_early_init_no_getpwuid_depth--;
+    }
+}
+
+__attribute__((visibility("hidden"))) BOOL pt_is_in_early_init_no_getpwuid(void) {
+    return (s_tls_early_init_no_getpwuid_depth > 0);
+}
+
 static void pt_init_host_user_root(void) {
     if (pt_extract_host_user_root_from_env_val(pt_raw_getenv("HOME"), s_cached_host_user_root, sizeof(s_cached_host_user_root))) {
         return;
@@ -823,11 +840,15 @@ static void pt_init_host_user_root(void) {
     }
     if (atomic_load_explicit(&s_libsystem_ready, memory_order_acquire) &&
         s_tls_bypass_init_depth == 0 &&
-        s_tls_early_device_init == 0) {
+        s_tls_early_device_init == 0 &&
+        s_tls_host_kern_init_depth == 0 &&
+        !pt_is_in_early_init_no_getpwuid()) {
+        pt_enter_internal_scope();
         struct passwd *pw = getpwuid(getuid());
         if (pw != NULL && pw->pw_dir != NULL && pw->pw_dir[0] == '/') {
             strlcpy(s_cached_host_user_root, pw->pw_dir, sizeof(s_cached_host_user_root));
         }
+        pt_leave_internal_scope();
     }
 }
 
@@ -836,7 +857,8 @@ const char *pt_get_host_user_root_cstr(void) {
     if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
         return NULL;
     }
-    if (s_tls_bypass_init_depth > 0 || s_tls_early_device_init > 0) {
+    if (s_tls_bypass_init_depth > 0 || s_tls_early_device_init > 0 ||
+        s_tls_host_kern_init_depth > 0 || pt_is_in_early_init_no_getpwuid()) {
         if (s_cached_host_user_root[0] != '\0') {
             return s_cached_host_user_root;
         }
@@ -1706,6 +1728,8 @@ __attribute__((visibility("hidden"))) BOOL pt_sanitize_ios_build_version_with_ke
 }
 
 static void pt_init_host_kernel_info(void) {
+    pt_enter_internal_scope();
+    s_tls_host_kern_init_depth++;
     struct utsname real_uts;
     memset(&real_uts, 0, sizeof(real_uts));
     if (uname(&real_uts) == 0) {
@@ -1776,9 +1800,14 @@ static void pt_init_host_kernel_info(void) {
             close(settings_fd);
         }
     }
+    s_tls_host_kern_init_depth--;
+    pt_leave_internal_scope();
 }
 
 __attribute__((visibility("hidden"))) void pt_ensure_host_kernel_info(void) {
+    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire) || s_tls_host_kern_init_depth > 0) {
+        return;
+    }
     pthread_once(&s_host_kern_once, pt_init_host_kernel_info);
 }
 

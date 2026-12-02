@@ -214,7 +214,13 @@ characterEncodingName:(NSString *)characterEncodingName
 + (NSArray *) pm_arrayWithContentsOfFile:(NSString *)path;
 + (NSArray *) pm_arrayWithContentsOfURL:(NSURL *)url;
 + (NSArray *) pm_arrayWithContentsOfURL:(NSURL *)url error:(NSError * __autoreleasing *)error;
+- (instancetype) pm_arr_initWithContentsOfFile:(NSString *)path __attribute__((objc_method_family(init)));
+- (instancetype) pm_arr_initWithContentsOfURL:(NSURL *)url __attribute__((objc_method_family(init)));
+- (instancetype) pm_arr_initWithContentsOfURL:(NSURL *)url error:(NSError * __autoreleasing *)error __attribute__((objc_method_family(init)));
 + (NSDictionary *) pm_dictionaryWithContentsOfURL:(NSURL *)url error:(NSError * __autoreleasing *)error;
+- (instancetype) pm_dict_initWithContentsOfFile:(NSString *)path __attribute__((objc_method_family(init)));
+- (instancetype) pm_dict_initWithContentsOfURL:(NSURL *)url __attribute__((objc_method_family(init)));
+- (instancetype) pm_dict_initWithContentsOfURL:(NSURL *)url error:(NSError * __autoreleasing *)error __attribute__((objc_method_family(init)));
 + (NSString *) pm_stringWithContentsOfFile:(NSString *)path encoding:(NSStringEncoding)enc error:(NSError **)error;
 + (NSString *) pm_stringWithContentsOfURL:(NSURL *)url encoding:(NSStringEncoding)enc error:(NSError **)error;
 - (BOOL) pm_str_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile encoding:(NSStringEncoding)enc error:(NSError **)error;

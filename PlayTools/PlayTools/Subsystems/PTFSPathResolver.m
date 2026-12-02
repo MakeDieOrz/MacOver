@@ -85,10 +85,15 @@ static void pt_maybe_init_test_group_root_locked(void) {
     }
 }
 
+static _Thread_local int s_tls_data_map_init_depth = 0;
+
 __attribute__((visibility("hidden"))) BOOL pt_ensure_data_container_map(void) {
     int st = atomic_load_explicit(&s_data_map_state, memory_order_acquire);
     if (st != 0) {
         return (st == 1);
+    }
+    if (s_tls_data_map_init_depth > 0) {
+        return NO;
     }
     os_unfair_lock_lock(&s_container_map_lock);
     st = atomic_load_explicit(&s_data_map_state, memory_order_relaxed);
@@ -96,6 +101,9 @@ __attribute__((visibility("hidden"))) BOOL pt_ensure_data_container_map(void) {
         os_unfair_lock_unlock(&s_container_map_lock);
         return (st == 1);
     }
+    pt_enter_internal_scope();
+    pt_enter_early_init_no_getpwuid();
+    s_tls_data_map_init_depth++;
 
     pt_maybe_init_test_group_root_locked();
 
@@ -187,6 +195,9 @@ __attribute__((visibility("hidden"))) BOOL pt_ensure_data_container_map(void) {
             ready = YES;
         }
     }
+    s_tls_data_map_init_depth--;
+    pt_leave_early_init_no_getpwuid();
+    pt_leave_internal_scope();
     os_unfair_lock_unlock(&s_container_map_lock);
     return ready;
 }
@@ -939,6 +950,16 @@ const char *pt_sanitize_image_path_for_app(const char *raw_path) {
         return atomic_load_explicit(&s_img_fast_vals[fast_slot], memory_order_relaxed);
     }
 
+    if (pt_other_threads_may_be_suspended()) {
+        char transformed[PATH_MAX];
+        BOOL used_buf = NO;
+        const char *candidate = pt_compute_sanitized_image_path(raw_path, transformed, sizeof(transformed), &used_buf);
+        if (!used_buf) {
+            return candidate;
+        }
+        return pt_copy_to_tls_cstr_ring(candidate);
+    }
+
     pt_ensure_bundle_path_map();
     pt_ensure_data_container_map();
 
@@ -1473,7 +1494,7 @@ static pt_fs_path_disposition_t pt_prepare_fs_path_abs_cached_caller(const char 
                                                                       int *inout_is_sys_caller,
                                                                       BOOL for_readonly) {
     *out_path = cleaned;
-    if (cleaned == NULL || cleaned[0] == '\0') {
+    if (cleaned == NULL || cleaned[0] == '\0' || pt_is_in_internal_scope()) {
         return PT_FS_PATH_NORMAL;
     }
 
@@ -1733,7 +1754,7 @@ __attribute__((visibility("hidden"))) pt_fs_path_disposition_t pt_prepare_fs_pat
                                                                      BOOL for_readonly) {
     const char *cleaned = pt_fs_ue_fix_filename(raw_path);
     *out_path = cleaned;
-    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
+    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire) || pt_is_in_internal_scope()) {
         return PT_FS_PATH_NORMAL;
     }
     if (cleaned == NULL || cleaned[0] == '\0') {

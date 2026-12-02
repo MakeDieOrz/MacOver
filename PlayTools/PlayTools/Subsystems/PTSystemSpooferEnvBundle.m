@@ -771,7 +771,7 @@ static BOOL pt_is_hidden_bundle_identifier(CFStringRef bundleID) {
 }
 
 static BOOL pt_bundle_is_hidden(CFBundleRef bundle, const void *caller) {
-    if (bundle == NULL) {
+    if (bundle == NULL || bundle == CFBundleGetMainBundle()) {
         return NO;
     }
     pt_enter_internal_scope();
@@ -2065,19 +2065,41 @@ static CFBundleRef pt_CFBundleCreate(CFAllocatorRef allocator, CFURLRef bundleUR
     return bundle;
 }
 
+static inline BOOL pt_cfbundle_needs_internal_scope(CFBundleRef bundle) {
+    return (bundle != NULL && bundle != CFBundleGetMainBundle());
+}
+
+static BOOL pt_cfurl_is_iossupport_path(CFURLRef url);
+
 static CFURLRef pt_CFBundleCopyBundleURL(CFBundleRef bundle) {
     return pt_sanitize_cfbundle_returned_url(CFBundleCopyBundleURL(bundle),
                                              __builtin_return_address(0));
 }
 
 static CFURLRef pt_CFBundleCopyResourcesDirectoryURL(CFBundleRef bundle) {
-    return pt_sanitize_cfbundle_returned_url(CFBundleCopyResourcesDirectoryURL(bundle),
-                                             __builtin_return_address(0));
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFURLRef raw = CFBundleCopyResourcesDirectoryURL(bundle);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    return pt_sanitize_cfbundle_returned_url(raw, caller);
 }
 
 static CFURLRef pt_CFBundleCopyExecutableURL(CFBundleRef bundle) {
-    return pt_sanitize_cfbundle_returned_url(CFBundleCopyExecutableURL(bundle),
-                                             __builtin_return_address(0));
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFURLRef raw = CFBundleCopyExecutableURL(bundle);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    return pt_sanitize_cfbundle_returned_url(raw, caller);
 }
 
 static CFURLRef pt_copy_virtual_mobileprovision_cfurl_if_applicable(CFBundleRef bundle,
@@ -2121,7 +2143,14 @@ static CFURLRef pt_CFBundleCopyResourceURL(CFBundleRef bundle,
                                            CFStringRef resourceType,
                                            CFStringRef subDirName) {
     const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
     CFURLRef out = CFBundleCopyResourceURL(bundle, resourceName, resourceType, subDirName);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
     if (out == NULL) {
         return pt_copy_virtual_mobileprovision_cfurl_if_applicable(
             bundle, resourceName, resourceType, subDirName, caller);
@@ -2132,9 +2161,16 @@ static CFURLRef pt_CFBundleCopyResourceURL(CFBundleRef bundle,
 static CFArrayRef pt_CFBundleCopyResourceURLsOfType(CFBundleRef bundle,
                                                    CFStringRef resourceType,
                                                    CFStringRef subDirName) {
-    return pt_sanitize_cfbundle_returned_url_array(
-        CFBundleCopyResourceURLsOfType(bundle, resourceType, subDirName),
-        __builtin_return_address(0));
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFArrayRef raw = CFBundleCopyResourceURLsOfType(bundle, resourceType, subDirName);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    return pt_sanitize_cfbundle_returned_url_array(raw, caller);
 }
 
 static CFURLRef pt_CFBundleCopyResourceURLInDirectory(CFURLRef bundleURL,
@@ -2147,8 +2183,15 @@ static CFURLRef pt_CFBundleCopyResourceURLInDirectory(CFURLRef bundleURL,
     if (blocked) {
         return NULL;
     }
-    CFURLRef out = CFBundleCopyResourceURLInDirectory(resolvedURL != NULL ? resolvedURL : bundleURL,
-                                                      resourceName, resourceType, subDirName);
+    CFURLRef effectiveURL = (resolvedURL != NULL) ? resolvedURL : bundleURL;
+    BOOL needsInternal = pt_cfurl_is_iossupport_path(effectiveURL);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFURLRef out = CFBundleCopyResourceURLInDirectory(effectiveURL, resourceName, resourceType, subDirName);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
     if (resolvedURL != NULL) {
         CFRelease(resolvedURL);
     }
@@ -2164,8 +2207,15 @@ static CFArrayRef pt_CFBundleCopyResourceURLsOfTypeInDirectory(CFURLRef bundleUR
     if (blocked) {
         return NULL;
     }
-    CFArrayRef out = CFBundleCopyResourceURLsOfTypeInDirectory(resolvedURL != NULL ? resolvedURL : bundleURL,
-                                                               resourceType, subDirName);
+    CFURLRef effectiveURL = (resolvedURL != NULL) ? resolvedURL : bundleURL;
+    BOOL needsInternal = pt_cfurl_is_iossupport_path(effectiveURL);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFArrayRef out = CFBundleCopyResourceURLsOfTypeInDirectory(effectiveURL, resourceType, subDirName);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
     if (resolvedURL != NULL) {
         CFRelease(resolvedURL);
     }
@@ -2178,8 +2228,15 @@ static CFURLRef pt_CFBundleCopyResourceURLForLocalization(CFBundleRef bundle,
                                                           CFStringRef subDirName,
                                                           CFStringRef localizationName) {
     const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
     CFURLRef out = CFBundleCopyResourceURLForLocalization(
         bundle, resourceName, resourceType, subDirName, localizationName);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
     if (out == NULL) {
         return pt_copy_virtual_mobileprovision_cfurl_if_applicable(
             bundle, resourceName, resourceType, subDirName, caller);
@@ -2191,45 +2248,94 @@ static CFArrayRef pt_CFBundleCopyResourceURLsOfTypeForLocalization(CFBundleRef b
                                                                   CFStringRef resourceType,
                                                                   CFStringRef subDirName,
                                                                   CFStringRef localizationName) {
-    return pt_sanitize_cfbundle_returned_url_array(
-        CFBundleCopyResourceURLsOfTypeForLocalization(bundle, resourceType, subDirName, localizationName),
-        __builtin_return_address(0));
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFArrayRef raw = CFBundleCopyResourceURLsOfTypeForLocalization(bundle, resourceType, subDirName, localizationName);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    return pt_sanitize_cfbundle_returned_url_array(raw, caller);
 }
 
 static CFURLRef pt_CFBundleCopyAuxiliaryExecutableURL(CFBundleRef bundle, CFStringRef executableName) {
-    return pt_sanitize_cfbundle_returned_url(
-        CFBundleCopyAuxiliaryExecutableURL(bundle, executableName),
-        __builtin_return_address(0));
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFURLRef raw = CFBundleCopyAuxiliaryExecutableURL(bundle, executableName);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    return pt_sanitize_cfbundle_returned_url(raw, caller);
 }
 
 static CFURLRef pt_CFBundleCopyBuiltInPlugInsURL(CFBundleRef bundle) {
-    return pt_sanitize_cfbundle_returned_url(
-        CFBundleCopyBuiltInPlugInsURL(bundle),
-        __builtin_return_address(0));
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFURLRef raw = CFBundleCopyBuiltInPlugInsURL(bundle);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    return pt_sanitize_cfbundle_returned_url(raw, caller);
 }
 
 static CFURLRef pt_CFBundleCopySharedFrameworksURL(CFBundleRef bundle) {
-    return pt_sanitize_cfbundle_returned_url(
-        CFBundleCopySharedFrameworksURL(bundle),
-        __builtin_return_address(0));
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFURLRef raw = CFBundleCopySharedFrameworksURL(bundle);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    return pt_sanitize_cfbundle_returned_url(raw, caller);
 }
 
 static CFURLRef pt_CFBundleCopyPrivateFrameworksURL(CFBundleRef bundle) {
-    return pt_sanitize_cfbundle_returned_url(
-        CFBundleCopyPrivateFrameworksURL(bundle),
-        __builtin_return_address(0));
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFURLRef raw = CFBundleCopyPrivateFrameworksURL(bundle);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    return pt_sanitize_cfbundle_returned_url(raw, caller);
 }
 
 static CFURLRef pt_CFBundleCopySharedSupportURL(CFBundleRef bundle) {
-    return pt_sanitize_cfbundle_returned_url(
-        CFBundleCopySharedSupportURL(bundle),
-        __builtin_return_address(0));
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFURLRef raw = CFBundleCopySharedSupportURL(bundle);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    return pt_sanitize_cfbundle_returned_url(raw, caller);
 }
 
 static CFURLRef pt_CFBundleCopySupportFilesDirectoryURL(CFBundleRef bundle) {
-    return pt_sanitize_cfbundle_returned_url(
-        CFBundleCopySupportFilesDirectoryURL(bundle),
-        __builtin_return_address(0));
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFURLRef raw = CFBundleCopySupportFilesDirectoryURL(bundle);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    return pt_sanitize_cfbundle_returned_url(raw, caller);
 }
 
 static BOOL pt_cfurl_is_iossupport_path(CFURLRef url) {
@@ -2590,7 +2696,14 @@ static CFArrayRef pt_CFBundleCopyExecutableArchitectures(CFBundleRef bundle) CF_
     if (app_caller && pt_bundle_is_hidden(bundle, caller)) {
         return NULL;
     }
+    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
     CFArrayRef archs = CFBundleCopyExecutableArchitectures(bundle);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
     if (app_caller && archs != NULL) {
         return pt_filter_executable_architectures_array(archs);
     }
@@ -2608,7 +2721,15 @@ static CFArrayRef pt_CFBundleCopyExecutableArchitecturesForURL(CFURLRef url) CF_
         }
         return NULL;
     }
-    CFArrayRef archs = CFBundleCopyExecutableArchitecturesForURL(resolved != NULL ? resolved : url);
+    CFURLRef effectiveURL = (resolved != NULL) ? resolved : url;
+    BOOL needsInternal = pt_cfurl_is_iossupport_path(effectiveURL);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFArrayRef archs = CFBundleCopyExecutableArchitecturesForURL(effectiveURL);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
     if (resolved != NULL) {
         CFRelease(resolved);
     }

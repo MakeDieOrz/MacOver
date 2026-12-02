@@ -1211,6 +1211,78 @@ struct PlayCoverCoreSPMTests {
             releaseTag: "v1.0.13"
         )
         #expect(!unsafeAttr.runs.contains { $0.link != nil })
+
+        // 6. Underscore emphasis with inner snake_case & URL underscore, plus nested *italic **bold***
+        let underscoreAttr = GitHubReleaseUpdateParser.renderInlineMarkdown("_prefix foo_bar_baz suffix_")
+        #expect(String(underscoreAttr.characters) == "prefix foo_bar_baz suffix")
+        #expect(underscoreAttr.runs.allSatisfy { $0.inlinePresentationIntent?.contains(.emphasized) == true })
+
+        let underscoreWithLinkAttr = GitHubReleaseUpdateParser.renderInlineMarkdown(
+            "_see [doc](https://example.com/a_b) now_"
+        )
+        #expect(String(underscoreWithLinkAttr.characters) == "see doc now")
+        #expect(underscoreWithLinkAttr.runs.allSatisfy { $0.inlinePresentationIntent?.contains(.emphasized) == true })
+
+        let nestedAttr = GitHubReleaseUpdateParser.renderInlineMarkdown("*italic **bold*** and ***both***")
+        #expect(String(nestedAttr.characters) == "italic bold and both")
+        let nestedBoldRun = nestedAttr.runs.first { String(nestedAttr[$0.range].characters) == "bold" }
+        #expect(nestedBoldRun?.inlinePresentationIntent?.contains(.stronglyEmphasized) == true)
+        #expect(nestedBoldRun?.inlinePresentationIntent?.contains(.emphasized) == true)
+        let nestedBothRun = nestedAttr.runs.first { String(nestedAttr[$0.range].characters) == "both" }
+        #expect(nestedBothRun?.inlinePresentationIntent?.contains(.stronglyEmphasized) == true)
+        #expect(nestedBothRun?.inlinePresentationIntent?.contains(.emphasized) == true)
+
+        // 7. Relative #fragment/?query links, dotted schemes, CJK-adjacent autolinks, escaped targets, images, headings
+        let fragmentAttr = GitHubReleaseUpdateParser.renderInlineMarkdown(
+            "[changelog](CHANGELOG.md?raw=1#v1015) [sys](x-apple.systempreferences:com.apple.Security)",
+            releaseTag: "v1.0.15"
+        )
+        let changelogRun = fragmentAttr.runs.first { String(fragmentAttr[$0.range].characters) == "changelog" }
+        #expect(
+            changelogRun?.link?.absoluteString
+                == "https://github.com/MakeDieOrz/MacOver/blob/v1.0.15/CHANGELOG.md?raw=1#v1015"
+        )
+        let sysRun = fragmentAttr.runs.first { String(fragmentAttr[$0.range].characters) == "sys" }
+        #expect(sysRun?.link == nil)
+
+        let cjkAutolink = GitHubReleaseUpdateParser.renderInlineMarkdown(
+            "详见https://github.com/MakeDieOrz/MacOver查看详情 和 [https://example.org/a]"
+        )
+        let urls = cjkAutolink.runs.compactMap(\.link?.absoluteString)
+        #expect(urls == ["https://github.com/MakeDieOrz/MacOver", "https://example.org/a"])
+
+        let escapedTarget = GitHubReleaseUpdateParser.renderInlineMarkdown("[esc](https://example.com/a_\\(b\\))")
+        #expect(escapedTarget.runs.compactMap(\.link?.absoluteString) == ["https://example.com/a_(b)"])
+
+        let imageAttr = GitHubReleaseUpdateParser.renderInlineMarkdown("![Demo](https://example.com/demo.png)")
+        #expect(String(imageAttr.characters) == "Demo")
+        #expect(imageAttr.runs.first?.link?.absoluteString == "https://example.com/demo.png")
+
+        let headingBlocks = GitHubReleaseUpdateParser.parseMarkdownBlocks(from: "## Release Notes ##\n## C#")
+        #expect(headingBlocks.contains(.heading(level: 2, text: "Release Notes")))
+        #expect(headingBlocks.contains(.heading(level: 2, text: "C#")))
+
+        // 8. Truncation enforces maxChars on overly long single line, and unclosed delimiters stay fast (< 0.1s)
+        let singleLongLine = String(repeating: "a", count: 5200)
+        let singleTruncated = GitHubReleaseUpdateParser.localizedNotesSummary(
+            from: singleLongLine,
+            localeIdentifier: "en_US"
+        )
+        #expect(singleTruncated.count <= 4004)
+        #expect(singleTruncated.hasSuffix("\n..."))
+
+        let pathological = [
+            String(repeating: "*a", count: 2000),
+            String(repeating: "_a", count: 2000),
+            String(repeating: "`a", count: 2000),
+            String(repeating: "[a", count: 2000)
+        ]
+        let perfStart = Date()
+        for input in pathological {
+            _ = GitHubReleaseUpdateParser.renderInlineMarkdown(input)
+        }
+        let perfElapsed = Date().timeIntervalSince(perfStart)
+        #expect(perfElapsed < 0.25)
     }
 
     @Test

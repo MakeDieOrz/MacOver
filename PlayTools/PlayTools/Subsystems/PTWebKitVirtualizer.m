@@ -911,6 +911,27 @@ static id ps_shared_vfile_scheme_handler(void) {
     return s_handler;
 }
 
+static _Atomic(IMP) s_wk_orig_set_url_scheme_handler_imp = NULL;
+static _Atomic(IMP) s_wk_orig_add_user_script_imp = NULL;
+
+static void ps_wk_ucc_add_user_script_internal(id ucc, id userScript) {
+    if (ucc == nil || userScript == nil) {
+        return;
+    }
+    SEL addSel = NSSelectorFromString(@"addUserScript:");
+    IMP directIMP = atomic_load_explicit(&s_wk_orig_add_user_script_imp, memory_order_acquire);
+    if (directIMP != NULL) {
+        ((void (*)(id, SEL, id))directIMP)(ucc, addSel, userScript);
+        return;
+    }
+    SEL origAddSel = @selector(pm_wk_addUserScript:);
+    if ([ucc respondsToSelector:origAddSel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(ucc, origAddSel, userScript);
+    } else if ([ucc respondsToSelector:addSel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(ucc, addSel, userScript);
+    }
+}
+
 static void ps_install_wk_scheme_privacy_hooks_if_loaded(void) {
     Class wkCfgCls = objc_getClass("WKWebViewConfiguration");
     if (wkCfgCls != Nil) {
@@ -923,7 +944,12 @@ static void ps_install_wk_scheme_privacy_hooks_if_loaded(void) {
                                            @selector(pm_wk_cfg_urlSchemeHandlerForURLScheme:));
             }
             SEL setHandlerSel = NSSelectorFromString(@"setURLSchemeHandler:forURLScheme:");
-            if (class_getInstanceMethod(wkCfgCls, setHandlerSel) != NULL) {
+            Method setHandlerM = class_getInstanceMethod(wkCfgCls, setHandlerSel);
+            if (setHandlerM != NULL) {
+                IMP preIMP = method_getImplementation(setHandlerM);
+                if (preIMP != NULL && !pt_is_msg_forward_imp(preIMP)) {
+                    atomic_store_explicit(&s_wk_orig_set_url_scheme_handler_imp, preIMP, memory_order_release);
+                }
                 ps_swizzle_instance_method(wkCfgCls,
                                            setHandlerSel,
                                            @selector(pm_wk_cfg_setURLSchemeHandler:forURLScheme:));
@@ -1243,13 +1269,7 @@ static void ps_ensure_playtools_env_in_world(id ucc, id contentWorld) {
     if (needAdd) {
         id script = ps_create_wk_user_script_in_world(ps_build_wk_env_user_script_source(), contentWorld);
         if (script != nil) {
-            SEL origAddSel = @selector(pm_wk_addUserScript:);
-            SEL addSel = NSSelectorFromString(@"addUserScript:");
-            if ([ucc respondsToSelector:origAddSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(ucc, origAddSel, script);
-            } else if ([ucc respondsToSelector:addSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(ucc, addSel, script);
-            }
+            ps_wk_ucc_add_user_script_internal(ucc, script);
         }
     }
 }
@@ -1272,7 +1292,7 @@ static BOOL ps_ucc_has_script_with_marker(id ucc, NSString *marker) {
     return NO;
 }
 
-static void ps_apply_playtools_scripts_to_ucc(id ucc, BOOL enableVFile) {
+static void ps_apply_playtools_scripts_to_ucc_ex(id ucc, BOOL enableVFile, BOOL alreadyCleared) {
     if (ucc == nil) {
         return;
     }
@@ -1292,38 +1312,42 @@ static void ps_apply_playtools_scripts_to_ucc(id ucc, BOOL enableVFile) {
         id vfileScript = (enableVFile && !hasVFile) ? ps_cached_wk_vfile_user_script() : nil;
         SEL scriptsSel = NSSelectorFromString(@"userScripts");
         SEL origRemoveSel = @selector(pm_wk_removeAllUserScripts);
-        NSArray *existing = ([ucc respondsToSelector:scriptsSel])
+        NSArray *existing = (!alreadyCleared && [ucc respondsToSelector:scriptsSel])
             ? [((NSArray *(*)(id, SEL))objc_msgSend)(ucc, scriptsSel) copy]
             : nil;
-        if (existing.count > 0 && [ucc respondsToSelector:origRemoveSel]) {
+        if (!alreadyCleared && existing.count > 0 && [ucc respondsToSelector:origRemoveSel]) {
             ((void (*)(id, SEL))objc_msgSend)(ucc, origRemoveSel);
             if (envScript != nil) {
-                ((void (*)(id, SEL, id))objc_msgSend)(ucc, addSel, envScript);
+                ps_wk_ucc_add_user_script_internal(ucc, envScript);
             }
             if (vfileScript != nil) {
-                ((void (*)(id, SEL, id))objc_msgSend)(ucc, addSel, vfileScript);
+                ps_wk_ucc_add_user_script_internal(ucc, vfileScript);
                 hasVFile = YES;
             }
             for (id s in existing) {
-                ((void (*)(id, SEL, id))objc_msgSend)(ucc, addSel, s);
+                ps_wk_ucc_add_user_script_internal(ucc, s);
             }
         } else {
             if (envScript != nil) {
-                ((void (*)(id, SEL, id))objc_msgSend)(ucc, addSel, envScript);
+                ps_wk_ucc_add_user_script_internal(ucc, envScript);
             }
             if (vfileScript != nil) {
-                ((void (*)(id, SEL, id))objc_msgSend)(ucc, addSel, vfileScript);
+                ps_wk_ucc_add_user_script_internal(ucc, vfileScript);
                 hasVFile = YES;
             }
         }
     } else if (enableVFile && !hasVFile) {
         id vfileScript = ps_cached_wk_vfile_user_script();
         if (vfileScript != nil) {
-            ((void (*)(id, SEL, id))objc_msgSend)(ucc, addSel, vfileScript);
+            ps_wk_ucc_add_user_script_internal(ucc, vfileScript);
             hasVFile = YES;
         }
     }
     objc_setAssociatedObject(ucc, &kPSWKUCCManagedModeKey, @((enableVFile || hasVFile) ? 2 : 1), OBJC_ASSOCIATION_RETAIN);
+}
+
+static void ps_apply_playtools_scripts_to_ucc(id ucc, BOOL enableVFile) {
+    ps_apply_playtools_scripts_to_ucc_ex(ucc, enableVFile, NO);
 }
 
 static BOOL ps_wk_config_has_custom_file_interception(id cfg) {
@@ -1624,7 +1648,7 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
         if (ps_wk_spoofing_active()) {
             BOOL wantVFile = ([mode integerValue] == 2) &&
                              !atomic_load_explicit(&s_wk_custom_protocol_handles_file, memory_order_relaxed);
-            ps_apply_playtools_scripts_to_ucc(self, wantVFile);
+            ps_apply_playtools_scripts_to_ucc_ex(self, wantVFile, YES);
         }
     }
 }
@@ -1721,12 +1745,24 @@ static BOOL ps_wk_can_safely_register_vfile_scheme(void) {
     if (curIMP == NULL) {
         return YES;
     }
+    if (pt_is_msg_forward_imp(curIMP)) {
+        return NO;
+    }
+    const void *strippedIMP = pt_strip_code_ptr((const void *)curIMP);
     const void *expectedHook = atomic_load_explicit(&s_wk_handles_url_scheme_hook_imp, memory_order_acquire);
-    if (expectedHook != NULL &&
-        pt_strip_code_ptr((const void *)curIMP) == pt_strip_code_ptr(expectedHook)) {
+    if (expectedHook != NULL && strippedIMP == pt_strip_code_ptr(expectedHook)) {
         return YES;
     }
-    return ps_is_effective_system_or_playtools_caller((const void *)curIMP);
+    if (pt_is_address_in_playtools(strippedIMP)) {
+        return YES;
+    }
+    const char *imgPath = dyld_image_path_containing_address(strippedIMP);
+    if (imgPath == NULL || imgPath[0] == '\0') {
+        return NO;
+    }
+    bool cacheable = false;
+    uint8_t kind = pt_classify_caller_image_path(imgPath, &cacheable);
+    return (kind == PT_CALLER_SYS_NON_WRAPPER || kind == PT_CALLER_PLAYTOOLS);
 }
 
 static void ps_prepare_wk_configuration(id cfg) {
@@ -1742,10 +1778,14 @@ static void ps_prepare_wk_configuration(id cfg) {
             id existingHandler = ((id (*)(id, SEL, NSString *))objc_msgSend)(cfg, getHandlerSel, @"pt-vfile");
             if (existingHandler == nil) {
                 @try {
-                    ((void (*)(id, SEL, id, NSString *))objc_msgSend)(cfg,
-                                                                      setHandlerSel,
-                                                                      ps_shared_vfile_scheme_handler(),
-                                                                      @"pt-vfile");
+                    IMP directSetIMP = atomic_load_explicit(&s_wk_orig_set_url_scheme_handler_imp, memory_order_acquire);
+                    if (directSetIMP != NULL) {
+                        ((void (*)(id, SEL, id, NSString *))directSetIMP)(
+                            cfg, setHandlerSel, ps_shared_vfile_scheme_handler(), @"pt-vfile");
+                    } else {
+                        ((void (*)(id, SEL, id, NSString *))objc_msgSend)(
+                            cfg, setHandlerSel, ps_shared_vfile_scheme_handler(), @"pt-vfile");
+                    }
                 } @catch (NSException *exception) {
                     (void)exception;
                 }
@@ -2097,7 +2137,7 @@ static PSVirtualFileReadScope *ps_make_read_scope_for_base_url_or_nil(NSURL *bas
                 SEL addSel = NSSelectorFromString(@"addUserScript:");
                 if (ucc != nil && [ucc respondsToSelector:addSel] &&
                     !ps_ucc_has_script_with_marker(ucc, kPSWKGeoScriptMarker)) {
-                    ((void (*)(id, SEL, id))objc_msgSend)(ucc, addSel, geoScript);
+                    ps_wk_ucc_add_user_script_internal(ucc, geoScript);
                 }
             }
         }
@@ -2257,7 +2297,12 @@ __attribute__((visibility("hidden"))) void ps_install_webkit_hooks_if_loaded(voi
             Class uccCls = objc_getClass("WKUserContentController");
             if (uccCls != nil) {
                 SEL addScriptSel = NSSelectorFromString(@"addUserScript:");
-                if (class_getInstanceMethod(uccCls, addScriptSel) != NULL) {
+                Method addScriptM = class_getInstanceMethod(uccCls, addScriptSel);
+                if (addScriptM != NULL) {
+                    IMP preIMP = method_getImplementation(addScriptM);
+                    if (preIMP != NULL && !pt_is_msg_forward_imp(preIMP)) {
+                        atomic_store_explicit(&s_wk_orig_add_user_script_imp, preIMP, memory_order_release);
+                    }
                     ps_swizzle_instance_method(uccCls, addScriptSel, @selector(pm_wk_addUserScript:));
                 }
                 if (class_getInstanceMethod(uccCls, NSSelectorFromString(@"userScripts")) != NULL) {

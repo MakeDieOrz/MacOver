@@ -149,6 +149,22 @@ BOOL pt_is_effective_system_or_playtools_caller(const void *ret_addr) {
     if (pt_is_in_internal_scope()) {
         return YES;
     }
+    if (pt_other_threads_may_be_suspended()) {
+        const void *stripped = (ret_addr != NULL) ? pt_strip_return_addr((uintptr_t)ret_addr) : NULL;
+        if (stripped == NULL) {
+            return YES;
+        }
+        uint64_t key = (uint64_t)(uintptr_t)stripped;
+        if (pt_caller_addr_is_cacheable_aligned(key)) {
+            size_t slot = pt_caller_addr_cache_slot(key);
+            uint64_t entry = atomic_load_explicit(&s_caller_addr_cache[slot], memory_order_relaxed);
+            uint8_t cached_kind = PT_CALLER_UNKNOWN;
+            if (pt_caller_addr_cache_match(entry, key, &cached_kind)) {
+                return (cached_kind != PT_CALLER_APP);
+            }
+        }
+        return YES;
+    }
     uint8_t kind = pt_classify_caller_addr(ret_addr);
     if (kind == PT_CALLER_APP) {
         return NO;
@@ -1213,8 +1229,12 @@ static void pt_derive_app_folder_name(const char *real_bundle_dir, char *out_nam
     strlcpy(out_name, fallback, out_size);
 }
 
+static _Thread_local int s_tls_bundle_map_init_depth = 0;
+
 static void pt_init_bundle_path_map(void) {
     pt_enter_internal_scope();
+    pt_enter_early_init_no_getpwuid();
+    s_tls_bundle_map_init_depth++;
     char bundle_buf[PATH_MAX];
     const char *bundle_src = NULL;
     size_t bundle_len = 0;
@@ -1282,10 +1302,15 @@ static void pt_init_bundle_path_map(void) {
         }
     }
     atomic_store_explicit(&s_bundle_map_ready, true, memory_order_release);
+    s_tls_bundle_map_init_depth--;
+    pt_leave_early_init_no_getpwuid();
     pt_leave_internal_scope();
 }
 
 __attribute__((visibility("hidden"))) void pt_ensure_bundle_path_map(void) {
+    if (s_tls_bundle_map_init_depth > 0) {
+        return;
+    }
     if (!atomic_load_explicit(&s_bundle_map_ready, memory_order_acquire)) {
         pthread_once(&s_bundle_path_once, pt_init_bundle_path_map);
     }
@@ -2483,21 +2508,24 @@ ssize_t pt_fs_write_with_caller(int fd,
     }
 
     uint8_t stack_copy[4096];
-    uint8_t *heap_copy = NULL;
+    uint8_t *mmap_copy = NULL;
+    size_t mmap_size = 0;
     uint8_t *copy_buf = stack_copy;
     if (nbyte > sizeof(stack_copy)) {
-        heap_copy = (uint8_t *)malloc(nbyte);
-        if (heap_copy == NULL) {
+        mmap_size = nbyte;
+        void *mapped = mmap(NULL, mmap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (mapped == MAP_FAILED) {
             return pt_raw_write_dispatch(fd, buf, nbyte, offset, has_offset, nocancel);
         }
-        copy_buf = heap_copy;
+        mmap_copy = (uint8_t *)mapped;
+        copy_buf = mmap_copy;
     }
     memcpy(copy_buf, buf, nbyte);
     pt_svc_restore_patched_bytes_in_buffer(uaddr, copy_buf, nbyte);
     ssize_t ret = pt_raw_write_dispatch(fd, copy_buf, nbyte, offset, has_offset, nocancel);
     int saved_err = errno;
-    if (heap_copy != NULL) {
-        free(heap_copy);
+    if (mmap_copy != NULL) {
+        (void)munmap(mmap_copy, mmap_size);
     }
     errno = saved_err;
     return ret;
@@ -2552,12 +2580,26 @@ ssize_t pt_fs_writev_with_caller(int fd,
         return -1;
     }
 
-    struct iovec *patched_iov = (struct iovec *)malloc((size_t)iovcnt * sizeof(struct iovec));
-    uint8_t **temp_bufs = (uint8_t **)calloc((size_t)iovcnt, sizeof(uint8_t *));
-    if (patched_iov == NULL || temp_bufs == NULL) {
-        free(patched_iov);
-        free(temp_bufs);
-        return pt_raw_writev_dispatch(fd, iov, iovcnt, nocancel);
+    struct iovec stack_iov[32];
+    uint8_t *stack_temp_bufs[32] = {0};
+    size_t stack_temp_sizes[32] = {0};
+    struct iovec *patched_iov = stack_iov;
+    uint8_t **temp_bufs = stack_temp_bufs;
+    size_t *temp_sizes = stack_temp_sizes;
+    size_t meta_mmap_bytes = 0;
+    void *meta_mmap = NULL;
+    if (iovcnt > 32) {
+        size_t iov_bytes = (size_t)iovcnt * sizeof(struct iovec);
+        size_t ptr_bytes = (size_t)iovcnt * sizeof(uint8_t *);
+        size_t sz_bytes = (size_t)iovcnt * sizeof(size_t);
+        meta_mmap_bytes = iov_bytes + ptr_bytes + sz_bytes;
+        meta_mmap = mmap(NULL, meta_mmap_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (meta_mmap == MAP_FAILED) {
+            return pt_raw_writev_dispatch(fd, iov, iovcnt, nocancel);
+        }
+        patched_iov = (struct iovec *)meta_mmap;
+        temp_bufs = (uint8_t **)((uint8_t *)meta_mmap + iov_bytes);
+        temp_sizes = (size_t *)((uint8_t *)meta_mmap + iov_bytes + ptr_bytes);
     }
 
     for (int i = 0; i < iovcnt; i++) {
@@ -2569,11 +2611,13 @@ ssize_t pt_fs_writev_with_caller(int fd,
         }
         uintptr_t uaddr = (uintptr_t)base;
         if (pt_svc_range_overlaps_patched_site(uaddr, len)) {
-            uint8_t *copy = (uint8_t *)malloc(len);
-            if (copy != NULL) {
+            void *mapped = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (mapped != MAP_FAILED) {
+                uint8_t *copy = (uint8_t *)mapped;
                 memcpy(copy, base, len);
                 pt_svc_restore_patched_bytes_in_buffer(uaddr, copy, len);
                 temp_bufs[i] = copy;
+                temp_sizes[i] = len;
                 patched_iov[i].iov_base = copy;
             }
         }
@@ -2582,10 +2626,13 @@ ssize_t pt_fs_writev_with_caller(int fd,
     ssize_t ret = pt_raw_writev_dispatch(fd, patched_iov, iovcnt, nocancel);
     int saved_err = errno;
     for (int i = 0; i < iovcnt; i++) {
-        free(temp_bufs[i]);
+        if (temp_bufs[i] != NULL && temp_sizes[i] > 0) {
+            (void)munmap(temp_bufs[i], temp_sizes[i]);
+        }
     }
-    free(temp_bufs);
-    free(patched_iov);
+    if (meta_mmap != NULL && meta_mmap_bytes > 0) {
+        (void)munmap(meta_mmap, meta_mmap_bytes);
+    }
     errno = saved_err;
     return ret;
 }

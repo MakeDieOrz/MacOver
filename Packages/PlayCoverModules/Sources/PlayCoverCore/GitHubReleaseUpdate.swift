@@ -356,10 +356,30 @@ public enum GitHubReleaseUpdateParser {
         return blocks
     }
 
-    private struct InlineRenderContext {
+    private final class InlineRenderContext {
         let chars: [Character]
         let releaseTag: String?
         let repositoryWebBaseURL: URL?
+        let lastCloseBracket: Int
+        let lastCloseParen: Int
+        var noMatchFloor: [String: Int] = [:]
+
+        init(chars: [Character], releaseTag: String?, repositoryWebBaseURL: URL?) {
+            self.chars = chars
+            self.releaseTag = releaseTag
+            self.repositoryWebBaseURL = repositoryWebBaseURL
+            var lastBracket = -1
+            var lastParen = -1
+            for (idx, ch) in chars.enumerated() {
+                if ch == "]" {
+                    lastBracket = idx
+                } else if ch == ")" {
+                    lastParen = idx
+                }
+            }
+            self.lastCloseBracket = lastBracket
+            self.lastCloseParen = lastParen
+        }
     }
 
     public static func renderInlineMarkdown(
@@ -491,7 +511,7 @@ public enum GitHubReleaseUpdateParser {
 
         for line in lines {
             let addition = kept.isEmpty ? line.count : line.count + 1
-            if totalChars + addition > maxChars && !kept.isEmpty {
+            if totalChars + addition > maxChars {
                 break
             }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -578,13 +598,15 @@ public enum GitHubReleaseUpdateParser {
         let afterHashes = trimmedLine.dropFirst(level)
         guard let sep = afterHashes.first, sep == " " || sep == "\t" else { return nil }
         var title = String(afterHashes.dropFirst()).trimmingCharacters(in: .whitespaces)
-        while title.hasSuffix("#") {
-            let withoutTrailing = String(title.dropLast())
-            if withoutTrailing.isEmpty || withoutTrailing.hasSuffix(" ") || withoutTrailing.hasSuffix("\t") {
-                title = withoutTrailing.trimmingCharacters(in: .whitespaces)
-            } else {
-                break
-            }
+        var withoutTrailingHashes = title
+        while withoutTrailingHashes.hasSuffix("#") {
+            withoutTrailingHashes.removeLast()
+        }
+        if withoutTrailingHashes.count < title.count,
+           withoutTrailingHashes.isEmpty
+            || withoutTrailingHashes.hasSuffix(" ")
+            || withoutTrailingHashes.hasSuffix("\t") {
+            title = withoutTrailingHashes.trimmingCharacters(in: .whitespaces)
         }
         return (level, title)
     }
@@ -724,7 +746,7 @@ public enum GitHubReleaseUpdateParser {
 
             // 2. Inline code span
             if ch == "`" {
-                if let match = matchCodeSpan(chars: chars, start: i, end: end) {
+                if let match = matchCodeSpan(context: context, start: i, end: end) {
                     flushPlain()
                     appendSegment(
                         match.content,
@@ -744,8 +766,32 @@ public enum GitHubReleaseUpdateParser {
                 continue
             }
 
-            // 3. Markdown link [label](target)
-            if ch == "[", let parsedLink = matchMarkdownLink(chars: chars, start: i, end: end) {
+            // 3. Inline image ![alt](target)
+            if ch == "!", i + 1 < end, chars[i + 1] == "[",
+               let parsedImage = matchMarkdownLink(context: context, start: i + 1, end: end) {
+                flushPlain()
+                let resolvedURL = link ?? resolveSafeLinkURL(
+                    parsedImage.target,
+                    releaseTag: context.releaseTag,
+                    repositoryWebBaseURL: context.repositoryWebBaseURL
+                )
+                if parsedImage.labelStart < parsedImage.labelEnd {
+                    appendInlineRange(
+                        context: context,
+                        range: parsedImage.labelStart..<parsedImage.labelEnd,
+                        intent: intent,
+                        link: resolvedURL,
+                        into: &output
+                    )
+                } else if resolvedURL != nil {
+                    appendSegment("Image", intent: intent, link: resolvedURL, into: &output)
+                }
+                i = parsedImage.nextIndex
+                continue
+            }
+
+            // 4. Markdown link [label](target)
+            if ch == "[", let parsedLink = matchMarkdownLink(context: context, start: i, end: end) {
                 flushPlain()
                 let resolvedURL = link ?? resolveSafeLinkURL(
                     parsedLink.target,
@@ -763,9 +809,15 @@ public enum GitHubReleaseUpdateParser {
                 continue
             }
 
-            // 4. Strikethrough ~~...~~
+            // 5. Strikethrough ~~...~~
             if ch == "~", i + 1 < end, chars[i + 1] == "~",
-               let close = findClosingDoubleDelimiter(chars: chars, start: i + 2, end: end, delimiter: "~") {
+               let close = findClosingDoubleDelimiter(
+                   context: context,
+                   start: i + 2,
+                   end: end,
+                   delimiter: "~",
+                   requireWordBoundary: false
+               ) {
                 flushPlain()
                 appendInlineRange(
                     context: context,
@@ -778,9 +830,15 @@ public enum GitHubReleaseUpdateParser {
                 continue
             }
 
-            // 5. Bold **...** or __...__
+            // 6. Bold **...** or __...__
             if ch == "*", i + 1 < end, chars[i + 1] == "*",
-               let close = findClosingDoubleDelimiter(chars: chars, start: i + 2, end: end, delimiter: "*") {
+               let close = findClosingDoubleDelimiter(
+                   context: context,
+                   start: i + 2,
+                   end: end,
+                   delimiter: "*",
+                   requireWordBoundary: false
+               ) {
                 flushPlain()
                 appendInlineRange(
                     context: context,
@@ -796,8 +854,13 @@ public enum GitHubReleaseUpdateParser {
             if ch == "_", i + 1 < end, chars[i + 1] == "_" {
                 let startsAtBoundary = i == start || !isASCIIWordChar(chars[i - 1])
                 if startsAtBoundary,
-                   let close = findClosingDoubleDelimiter(chars: chars, start: i + 2, end: end, delimiter: "_"),
-                   close + 2 == end || !isASCIIWordChar(chars[close + 2]) {
+                   let close = findClosingDoubleDelimiter(
+                       context: context,
+                       start: i + 2,
+                       end: end,
+                       delimiter: "_",
+                       requireWordBoundary: true
+                   ) {
                     flushPlain()
                     appendInlineRange(
                         context: context,
@@ -811,10 +874,16 @@ public enum GitHubReleaseUpdateParser {
                 }
             }
 
-            // 6. Italic *...* or _..._
+            // 7. Italic *...* or _..._
             if ch == "*",
                i + 1 >= end || chars[i + 1] != "*",
-               let close = findClosingSingleDelimiter(chars: chars, start: i + 1, end: end, delimiter: "*") {
+               let close = findClosingSingleDelimiter(
+                   context: context,
+                   start: i + 1,
+                   end: end,
+                   delimiter: "*",
+                   requireWordBoundary: false
+               ) {
                 flushPlain()
                 appendInlineRange(
                     context: context,
@@ -830,8 +899,13 @@ public enum GitHubReleaseUpdateParser {
             if ch == "_", i + 1 >= end || chars[i + 1] != "_" {
                 let startsAtBoundary = i == start || !isASCIIWordChar(chars[i - 1])
                 if startsAtBoundary,
-                   let close = findClosingSingleDelimiter(chars: chars, start: i + 1, end: end, delimiter: "_"),
-                   close + 1 == end || !isASCIIWordChar(chars[close + 1]) {
+                   let close = findClosingSingleDelimiter(
+                       context: context,
+                       start: i + 1,
+                       end: end,
+                       delimiter: "_",
+                       requireWordBoundary: true
+                   ) {
                     flushPlain()
                     appendInlineRange(
                         context: context,
@@ -870,10 +944,11 @@ public enum GitHubReleaseUpdateParser {
     }
 
     private static func matchCodeSpan(
-        chars: [Character],
+        context: InlineRenderContext,
         start: Int,
         end: Int
     ) -> (content: String, nextIndex: Int)? {
+        let chars = context.chars
         var openCount = 0
         var idx = start
         while idx < end && chars[idx] == "`" {
@@ -881,6 +956,11 @@ public enum GitHubReleaseUpdateParser {
             idx += 1
         }
         guard openCount > 0 else { return nil }
+
+        let memoKey = "bt_\(openCount)_\(end)"
+        if let floor = context.noMatchFloor[memoKey], start >= floor {
+            return nil
+        }
 
         var scan = idx
         while scan < end {
@@ -908,86 +988,173 @@ public enum GitHubReleaseUpdateParser {
                 scan += 1
             }
         }
+        let existing = context.noMatchFloor[memoKey] ?? Int.max
+        if start < existing {
+            context.noMatchFloor[memoKey] = start
+        }
         return nil
     }
 
     private static func findClosingDoubleDelimiter(
-        chars: [Character],
+        context: InlineRenderContext,
         start: Int,
         end: Int,
-        delimiter: Character
+        delimiter: Character,
+        requireWordBoundary: Bool
     ) -> Int? {
+        let chars = context.chars
         guard start < end, !chars[start].isWhitespace else { return nil }
+        let memoKey = "dbl_\(delimiter)_\(requireWordBoundary ? 1 : 0)_\(end)"
+        if let floor = context.noMatchFloor[memoKey], start >= floor {
+            return nil
+        }
+
         var idx = start
+        var sawUnmatchedSingle = false
+        var skippedInner = false
         while idx + 1 < end {
             if chars[idx] == "\\", idx + 1 < end, isEscapableMarkdownChar(chars[idx + 1]) {
                 idx += 2
                 continue
             }
-            if chars[idx] == "`", let span = matchCodeSpan(chars: chars, start: idx, end: end) {
+            if chars[idx] == "`", let span = matchCodeSpan(context: context, start: idx, end: end) {
+                skippedInner = true
                 idx = span.nextIndex
                 continue
             }
-            if chars[idx] == delimiter && chars[idx + 1] == delimiter {
-                // Skip past extra delimiter characters if inside a triple run (e.g. ***bold italic***)
-                if idx + 2 < end && chars[idx + 2] == delimiter {
-                    idx += 1
-                    continue
-                }
-                if idx > start && !chars[idx - 1].isWhitespace {
-                    return idx
+            if chars[idx] == "[", let parsedLink = matchMarkdownLink(context: context, start: idx, end: end) {
+                skippedInner = true
+                idx = parsedLink.nextIndex
+                continue
+            }
+            if chars[idx] == delimiter {
+                if chars[idx + 1] == delimiter {
+                    let isTripleOrLonger = idx + 2 < end && chars[idx + 2] == delimiter
+                    if isTripleOrLonger && sawUnmatchedSingle {
+                        idx += 1
+                        sawUnmatchedSingle = false
+                        continue
+                    }
+                    let boundaryOK = !requireWordBoundary
+                        || idx + 2 == end
+                        || !isASCIIWordChar(chars[idx + 2])
+                    if idx > start && !chars[idx - 1].isWhitespace && boundaryOK {
+                        return idx
+                    }
+                    if isTripleOrLonger {
+                        idx += 1
+                        continue
+                    }
+                } else {
+                    sawUnmatchedSingle.toggle()
                 }
             }
             idx += 1
+        }
+        if !skippedInner {
+            let existing = context.noMatchFloor[memoKey] ?? Int.max
+            if start < existing {
+                context.noMatchFloor[memoKey] = start
+            }
         }
         return nil
     }
 
     private static func findClosingSingleDelimiter(
-        chars: [Character],
+        context: InlineRenderContext,
         start: Int,
         end: Int,
-        delimiter: Character
+        delimiter: Character,
+        requireWordBoundary: Bool
     ) -> Int? {
+        let chars = context.chars
         guard start < end, !chars[start].isWhitespace else { return nil }
+        let memoKey = "sgl_\(delimiter)_\(requireWordBoundary ? 1 : 0)_\(end)"
+        if let floor = context.noMatchFloor[memoKey], start >= floor {
+            return nil
+        }
+
         var idx = start
+        var skippedInner = false
         while idx < end {
             if chars[idx] == "\\", idx + 1 < end, isEscapableMarkdownChar(chars[idx + 1]) {
                 idx += 2
                 continue
             }
-            if chars[idx] == "`", let span = matchCodeSpan(chars: chars, start: idx, end: end) {
+            if chars[idx] == "`", let span = matchCodeSpan(context: context, start: idx, end: end) {
+                skippedInner = true
                 idx = span.nextIndex
+                continue
+            }
+            if chars[idx] == "[", let parsedLink = matchMarkdownLink(context: context, start: idx, end: end) {
+                skippedInner = true
+                idx = parsedLink.nextIndex
                 continue
             }
             if chars[idx] == delimiter {
                 if idx + 1 < end && chars[idx + 1] == delimiter {
                     if let innerClose = findClosingDoubleDelimiter(
-                        chars: chars,
+                        context: context,
                         start: idx + 2,
                         end: end,
-                        delimiter: delimiter
+                        delimiter: delimiter,
+                        requireWordBoundary: requireWordBoundary
                     ) {
+                        skippedInner = true
                         idx = innerClose + 2
                         continue
                     }
                     idx += 2
                     continue
                 }
-                if idx > start && !chars[idx - 1].isWhitespace {
+                let boundaryOK = !requireWordBoundary
+                    || idx + 1 == end
+                    || !isASCIIWordChar(chars[idx + 1])
+                if idx > start && !chars[idx - 1].isWhitespace && boundaryOK {
                     return idx
                 }
             }
             idx += 1
         }
+        if !skippedInner {
+            let existing = context.noMatchFloor[memoKey] ?? Int.max
+            if start < existing {
+                context.noMatchFloor[memoKey] = start
+            }
+        }
         return nil
     }
 
+    private static func unescapeMarkdownTarget(_ raw: String) -> String {
+        var result = ""
+        let chars = Array(raw)
+        var idx = 0
+        while idx < chars.count {
+            if chars[idx] == "\\", idx + 1 < chars.count, isEscapableMarkdownChar(chars[idx + 1]) {
+                result.append(chars[idx + 1])
+                idx += 2
+            } else {
+                result.append(chars[idx])
+                idx += 1
+            }
+        }
+        return result
+    }
+
     private static func matchMarkdownLink(
-        chars: [Character],
+        context: InlineRenderContext,
         start: Int,
         end: Int
     ) -> (labelStart: Int, labelEnd: Int, target: String, nextIndex: Int)? {
+        if start > context.lastCloseBracket || start > context.lastCloseParen {
+            return nil
+        }
+        let memoKey = "lnk_\(end)"
+        if let floor = context.noMatchFloor[memoKey], start >= floor {
+            return nil
+        }
+
+        let chars = context.chars
         var idx = start + 1
         var bracketDepth = 1
         var labelEnd: Int?
@@ -997,7 +1164,7 @@ public enum GitHubReleaseUpdateParser {
                 idx += 2
                 continue
             }
-            if chars[idx] == "`", let span = matchCodeSpan(chars: chars, start: idx, end: end) {
+            if chars[idx] == "`", let span = matchCodeSpan(context: context, start: idx, end: end) {
                 idx = span.nextIndex
                 continue
             }
@@ -1013,8 +1180,16 @@ public enum GitHubReleaseUpdateParser {
             idx += 1
         }
 
-        guard let closeBracket = labelEnd,
-              closeBracket > start + 1,
+        guard let closeBracket = labelEnd else {
+            if context.lastCloseBracket < end {
+                let existing = context.noMatchFloor[memoKey] ?? Int.max
+                if start < existing && bracketDepth > 0 {
+                    // Only safe to memoize if no `]` existed at or beyond `start` inside this range
+                }
+            }
+            return nil
+        }
+        guard closeBracket > start + 1,
               closeBracket + 1 < end,
               chars[closeBracket + 1] == "(" else {
             return nil
@@ -1056,6 +1231,7 @@ public enum GitHubReleaseUpdateParser {
             rawTarget = String(rawTarget[..<spaceIdx])
         }
 
+        rawTarget = unescapeMarkdownTarget(rawTarget)
         guard !rawTarget.isEmpty, !rawTarget.contains(where: \.isWhitespace) else {
             return nil
         }
@@ -1078,14 +1254,14 @@ public enum GitHubReleaseUpdateParser {
         var urlEnd = start
         while urlEnd < end {
             let ch = chars[urlEnd]
-            if ch.isWhitespace || ch == "<" || ch == ">" || ch == "\"" || ch == "'" {
+            if !ch.isASCII || ch.isWhitespace || ch == "<" || ch == ">" || ch == "\"" || ch == "'" {
                 break
             }
             urlEnd += 1
         }
 
         let trailingPunctuation: Set<Character> = [
-            ".", ",", ";", ":", "!", "?", "。", "，", "；", "：", "！", "？", "）", "」", "』", "】", "、"
+            ".", ",", ";", ":", "!", "?"
         ]
         var candidate = Array(chars[start..<urlEnd])
         while let last = candidate.last {
@@ -1094,9 +1270,10 @@ public enum GitHubReleaseUpdateParser {
                 urlEnd -= 1
                 continue
             }
-            if last == ")" {
-                let openCount = candidate.filter { $0 == "(" }.count
-                let closeCount = candidate.filter { $0 == ")" }.count
+            if last == ")" || last == "]" {
+                let opener: Character = (last == ")") ? "(" : "["
+                let openCount = candidate.filter { $0 == opener }.count
+                let closeCount = candidate.filter { $0 == last }.count
                 if closeCount > openCount {
                     candidate.removeLast()
                     urlEnd -= 1
@@ -1118,6 +1295,15 @@ public enum GitHubReleaseUpdateParser {
         return (rawURLString, url, urlEnd)
     }
 
+    private static func isRFC3986SchemeName(_ candidate: String) -> Bool {
+        guard let first = candidate.first, first.isASCII, first.isLetter else {
+            return false
+        }
+        return candidate.allSatisfy { ch in
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "+" || ch == "." || ch == "-")
+        }
+    }
+
     private static func resolveSafeLinkURL(
         _ rawTarget: String,
         releaseTag: String?,
@@ -1128,10 +1314,7 @@ public enum GitHubReleaseUpdateParser {
 
         if let colonIndex = trimmed.firstIndex(of: ":") {
             let beforeColon = String(trimmed[..<colonIndex])
-            let looksLikeScheme = !beforeColon.isEmpty
-                && !beforeColon.contains("/")
-                && !beforeColon.contains(".")
-            if looksLikeScheme {
+            if isRFC3986SchemeName(beforeColon) {
                 guard let url = URL(string: trimmed),
                       let scheme = url.scheme?.lowercased(),
                       scheme == "https" || scheme == "http" || scheme == "mailto" else {
@@ -1152,7 +1335,19 @@ public enum GitHubReleaseUpdateParser {
             return nil
         }
 
-        var relative = trimmed
+        var pathPart = trimmed
+        var fragmentPart: String?
+        if let hashIdx = pathPart.firstIndex(of: "#") {
+            fragmentPart = String(pathPart[pathPart.index(after: hashIdx)...])
+            pathPart = String(pathPart[..<hashIdx])
+        }
+        var queryPart: String?
+        if let queryIdx = pathPart.firstIndex(of: "?") {
+            queryPart = String(pathPart[pathPart.index(after: queryIdx)...])
+            pathPart = String(pathPart[..<queryIdx])
+        }
+
+        var relative = pathPart
         while relative.hasPrefix("./") {
             relative = String(relative.dropFirst(2))
         }
@@ -1173,6 +1368,12 @@ public enum GitHubReleaseUpdateParser {
             let isDirectory = index < segments.count - 1
             resolved.appendPathComponent(segment, isDirectory: isDirectory)
         }
-        return resolved
+        if queryPart == nil && fragmentPart == nil {
+            return resolved
+        }
+        var components = URLComponents(url: resolved, resolvingAgainstBaseURL: false)
+        components?.percentEncodedQuery = queryPart
+        components?.percentEncodedFragment = fragmentPart
+        return components?.url
     }
 }

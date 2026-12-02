@@ -615,10 +615,9 @@ static BOOL pt_handle_sysctl_name(const char *name,
     if (name == NULL || out_ret == NULL) {
         return NO;
     }
-    if (pt_is_hidden_sysctl_name(name)) {
-        if (!pt_is_bypass_enabled() || pt_sysctl_resolve_is_sys(caller, inout_is_sys_caller)) {
-            return NO;
-        }
+    if (pt_is_bypass_enabled() &&
+        !pt_sysctl_resolve_is_sys(caller, inout_is_sys_caller) &&
+        pt_is_hidden_sysctl_name(name)) {
         pt_shield_hit(PT_SHIELD_SYSCTL_MACOS_CLOAK);
         int32_t slot = pt_lookup_sysctl_mib_slot(name);
         if (slot >= 0) {
@@ -668,6 +667,9 @@ static BOOL pt_handle_sysctl_name(const char *name,
 }
 
 static int pt_sysctlnametomib(const char *sname, int *mibp, size_t *sizep) {
+    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire) || pt_is_in_internal_scope()) {
+        return sysctlnametomib(sname, mibp, sizep);
+    }
     if (sname != NULL &&
         pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
@@ -1817,6 +1819,9 @@ int pt_sysctlbyname_with_caller(const char *name,
                                 void *newp,
                                 size_t newlen,
                                 const void *caller) {
+    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire) || pt_is_in_internal_scope()) {
+        return sysctlbyname(name, oldp, oldlenp, newp, newlen);
+    }
     if (name != NULL) {
         int is_sys_caller = -1;
         int sret = 0;
@@ -1845,7 +1850,7 @@ static int pt_kernel_sysctlbyname(const char *name,
                                   size_t *oldlenp,
                                   void *newp,
                                   size_t newlen) {
-    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
+    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire) || pt_is_in_internal_scope()) {
         return pt_orig_kernel_sysctlbyname(name, namelen, oldp, oldlenp, newp, newlen);
     }
     const void *caller = __builtin_return_address(0);

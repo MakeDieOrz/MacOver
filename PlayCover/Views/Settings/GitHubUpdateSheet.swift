@@ -99,16 +99,54 @@ struct GitHubUpdateSheet: View {
 }
 
 private struct GitHubReleaseNotesMarkdownView: View {
-    let markdown: String
-    let releaseTag: String
+    private enum RenderedBlock {
+        case heading(level: Int, text: AttributedString)
+        case paragraph(AttributedString)
+        case bulletItem(indent: Int, text: AttributedString)
+        case orderedItem(indent: Int, ordinal: String, text: AttributedString)
+        case codeBlock(code: String)
+        case blockquote(AttributedString)
+        case divider
+    }
 
-    private var blocks: [GitHubReleaseNotesBlock] {
-        GitHubReleaseUpdateParser.parseMarkdownBlocks(from: markdown)
+    private let renderedBlocks: [RenderedBlock]
+
+    init(markdown: String, releaseTag: String) {
+        let blocks = GitHubReleaseUpdateParser.parseMarkdownBlocks(from: markdown)
+        self.renderedBlocks = blocks.map { block in
+            switch block {
+            case let .heading(level, text):
+                return .heading(
+                    level: level,
+                    text: Self.styledInlineText(
+                        text,
+                        releaseTag: releaseTag,
+                        isCodeFontScaledForHeading: level <= 2
+                    )
+                )
+            case let .paragraph(text):
+                return .paragraph(Self.styledInlineText(text, releaseTag: releaseTag))
+            case let .bulletItem(indent, text):
+                return .bulletItem(indent: indent, text: Self.styledInlineText(text, releaseTag: releaseTag))
+            case let .orderedItem(indent, ordinal, text):
+                return .orderedItem(
+                    indent: indent,
+                    ordinal: ordinal,
+                    text: Self.styledInlineText(text, releaseTag: releaseTag)
+                )
+            case let .codeBlock(_, code):
+                return .codeBlock(code: code)
+            case let .blockquote(text):
+                return .blockquote(Self.styledInlineText(text, releaseTag: releaseTag))
+            case .divider:
+                return .divider
+            }
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: MCSpacing.small) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+            ForEach(Array(renderedBlocks.enumerated()), id: \.offset) { index, block in
                 blockView(for: block, isFirst: index == 0)
             }
         }
@@ -118,15 +156,15 @@ private struct GitHubReleaseNotesMarkdownView: View {
     }
 
     @ViewBuilder
-    private func blockView(for block: GitHubReleaseNotesBlock, isFirst: Bool) -> some View {
+    private func blockView(for block: RenderedBlock, isFirst: Bool) -> some View {
         switch block {
         case let .heading(level, text):
-            Text(styledInlineText(text, isCodeFontScaledForHeading: level <= 2))
+            Text(text)
                 .font(headingFont(for: level))
                 .padding(.top, isFirst ? 0 : MCSpacing.xxSmall)
                 .fixedSize(horizontal: false, vertical: true)
         case let .paragraph(text):
-            Text(styledInlineText(text))
+            Text(text)
                 .font(.callout)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -135,7 +173,7 @@ private struct GitHubReleaseNotesMarkdownView: View {
                 Text(verbatim: indent == 0 ? "•" : "◦")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                Text(styledInlineText(text))
+                Text(text)
                     .font(.callout)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -146,13 +184,13 @@ private struct GitHubReleaseNotesMarkdownView: View {
                 Text(verbatim: "\(ordinal).")
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
-                Text(styledInlineText(text))
+                Text(text)
                     .font(.callout)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.leading, CGFloat(min(indent, 4)) * 14)
-        case let .codeBlock(_, code):
+        case let .codeBlock(code):
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(verbatim: code)
                     .font(MCTypography.captionMono)
@@ -169,7 +207,7 @@ private struct GitHubReleaseNotesMarkdownView: View {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                     .fill(Color.accentColor.opacity(0.6))
                     .frame(width: 3)
-                Text(styledInlineText(text))
+                Text(text)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineSpacing(2)
@@ -191,8 +229,9 @@ private struct GitHubReleaseNotesMarkdownView: View {
         return .callout.weight(.semibold)
     }
 
-    private func styledInlineText(
+    private static func styledInlineText(
         _ raw: String,
+        releaseTag: String,
         isCodeFontScaledForHeading: Bool = false
     ) -> AttributedString {
         var attributed = GitHubReleaseUpdateParser.renderInlineMarkdown(

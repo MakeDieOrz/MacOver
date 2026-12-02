@@ -2479,6 +2479,65 @@ static void ps_prepare_file_url_for_io(NSURL *url,
     return arr;
 }
 
+- (instancetype) pm_arr_initWithContentsOfFile:(NSString *)path __attribute__((objc_method_family(init))) {
+    BOOL hidden = NO, usedBackup = NO;
+    ps_prepare_fm_path_mode(path, __builtin_return_address(0), YES, &path, &hidden, NULL, &usedBackup);
+    if (hidden) {
+        return nil;
+    }
+    if (usedBackup) {
+        pt_enter_internal_scope();
+        id arr = [self pm_arr_initWithContentsOfFile:path];
+        pt_leave_internal_scope();
+        return arr;
+    }
+    return [self pm_arr_initWithContentsOfFile:path];
+}
+
+- (instancetype) pm_arr_initWithContentsOfURL:(NSURL *)url __attribute__((objc_method_family(init))) {
+    BOOL hidden = NO, usedBackup = NO;
+    NSURL *resolvedURL = nil;
+    ps_prepare_file_url_for_io(url, __builtin_return_address(0), YES, &resolvedURL, &hidden, NULL, NULL, &usedBackup);
+    if (hidden) {
+        return nil;
+    }
+    if (usedBackup) {
+        pt_enter_internal_scope();
+        id arr = [self pm_arr_initWithContentsOfURL:resolvedURL];
+        pt_leave_internal_scope();
+        return arr;
+    }
+    return [self pm_arr_initWithContentsOfURL:resolvedURL];
+}
+
+- (instancetype) pm_arr_initWithContentsOfURL:(NSURL *)url error:(NSError * __autoreleasing *)error __attribute__((objc_method_family(init))) {
+    const void *caller = __builtin_return_address(0);
+    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO, usedBackup = NO;
+    NSURL *resolvedURL = nil;
+    ps_prepare_file_url_for_io(url, caller, YES, &resolvedURL, &hidden, &wasVirtual, &usePrivatePrefix, &usedBackup);
+    if (hidden) {
+        // Clear *error instead of populating an autoreleased NSError for hidden host paths so
+        // manual/non-ARC callers that pass &strongVar directly do not over-release on exit.
+        if (error != NULL) {
+            *error = nil;
+        }
+        return nil;
+    }
+    NSError *localErr = nil;
+    id arr = nil;
+    if (usedBackup) {
+        pt_enter_internal_scope();
+        arr = [self pm_arr_initWithContentsOfURL:resolvedURL error:(error != NULL ? &localErr : NULL)];
+        pt_leave_internal_scope();
+    } else {
+        arr = [self pm_arr_initWithContentsOfURL:resolvedURL error:(error != NULL ? &localErr : NULL)];
+    }
+    if (arr == nil) {
+        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
+    }
+    return arr;
+}
+
 - (BOOL) pm_str_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile encoding:(NSStringEncoding)enc error:(NSError **)error {
     const void *caller = __builtin_return_address(0);
     BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO;

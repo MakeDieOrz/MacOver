@@ -26,7 +26,7 @@ __attribute__((visibility("hidden"))) void ps_swizzle_instance_method(Class cls,
     const char *swizzledTypes = method_getTypeEncoding(swizzledMethod);
     IMP hookIMP = method_getImplementation(swizzledMethod);
     IMP origIMP = method_getImplementation(originalMethod);
-    if (origIMP == NULL || pt_is_msg_forward_imp(origIMP)) {
+    if (origIMP == NULL || origIMP == hookIMP || pt_is_msg_forward_imp(origIMP)) {
         return;
     }
     class_replaceMethod(cls, newSelector, origIMP, origTypes);
@@ -64,11 +64,16 @@ __attribute__((visibility("hidden"))) void ps_replace_instance_method(Class cls,
     }
     IMP hookIMP = method_getImplementation(swizzledMethod);
     IMP origIMP = method_getImplementation(originalMethod);
-    IMP prevIMP = class_replaceMethod(cls,
-                                      origSelector,
-                                      hookIMP,
-                                      method_getTypeEncoding(originalMethod));
-    IMP actualOrig = prevIMP ?: origIMP;
+    if (origIMP == NULL || origIMP == hookIMP || pt_is_msg_forward_imp(origIMP)) {
+        return;
+    }
+    const char *origTypes = method_getTypeEncoding(originalMethod);
+    IMP prevIMP = class_replaceMethod(cls, origSelector, hookIMP, origTypes);
+    if (pt_is_msg_forward_imp(prevIMP)) {
+        class_replaceMethod(cls, origSelector, prevIMP, origTypes);
+        return;
+    }
+    IMP actualOrig = (prevIMP != NULL && prevIMP != hookIMP) ? prevIMP : origIMP;
     pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
 }
 
@@ -87,7 +92,7 @@ __attribute__((visibility("hidden"))) void ps_swizzle_class_method(Class cls, SE
     const char *swizzledTypes = method_getTypeEncoding(swizzledMethod);
     IMP hookIMP = method_getImplementation(swizzledMethod);
     IMP origIMP = method_getImplementation(originalMethod);
-    if (origIMP == NULL || pt_is_msg_forward_imp(origIMP)) {
+    if (origIMP == NULL || origIMP == hookIMP || pt_is_msg_forward_imp(origIMP)) {
         return;
     }
     class_replaceMethod(metaCls, newSelector, origIMP, origTypes);
@@ -126,11 +131,16 @@ __attribute__((visibility("hidden"))) void ps_replace_class_method(Class cls, SE
     }
     IMP hookIMP = method_getImplementation(swizzledMethod);
     IMP origIMP = method_getImplementation(originalMethod);
-    IMP prevIMP = class_replaceMethod(metaCls,
-                                      origSelector,
-                                      hookIMP,
-                                      method_getTypeEncoding(originalMethod));
-    IMP actualOrig = prevIMP ?: origIMP;
+    if (origIMP == NULL || origIMP == hookIMP || pt_is_msg_forward_imp(origIMP)) {
+        return;
+    }
+    const char *origTypes = method_getTypeEncoding(originalMethod);
+    IMP prevIMP = class_replaceMethod(metaCls, origSelector, hookIMP, origTypes);
+    if (pt_is_msg_forward_imp(prevIMP)) {
+        class_replaceMethod(metaCls, origSelector, prevIMP, origTypes);
+        return;
+    }
+    IMP actualOrig = (prevIMP != NULL && prevIMP != hookIMP) ? prevIMP : origIMP;
     pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
 }
 
@@ -229,7 +239,7 @@ __attribute__((visibility("hidden"))) void ps_swizzle_class_sel_storing_imp(os_u
     if (*dictPtr != NULL &&
         !CFDictionaryContainsKey(*dictPtr, (__bridge const void *)ownerCls)) {
         IMP currentIMP = method_getImplementation(origMethod);
-        if (currentIMP != NULL && currentIMP != hookIMP) {
+        if (currentIMP != NULL && currentIMP != hookIMP && !pt_is_msg_forward_imp(currentIMP)) {
             CFDictionarySetValue(*dictPtr, (__bridge const void *)ownerCls, (const void *)currentIMP);
             class_replaceMethod(ownerCls, origSel, hookIMP, types);
             registeredOrigIMP = currentIMP;

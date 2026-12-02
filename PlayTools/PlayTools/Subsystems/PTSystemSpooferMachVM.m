@@ -58,6 +58,48 @@ static uint32_t s_shadow_dyld_slab_idx = 0;
 static uint32_t s_shadow_dyld_max_count = 0;
 static uintptr_t s_shadow_uuid_max_count = 0;
 static BOOL s_shadow_dyld_initialized = NO;
+static _Atomic bool s_shadow_dyld_ready_atomic = false;
+static _Atomic uint32_t s_pt_suspended_other_threads = 0;
+
+__attribute__((visibility("hidden")))
+BOOL pt_other_threads_may_be_suspended(void) {
+    return atomic_load_explicit(&s_pt_suspended_other_threads, memory_order_acquire) > 0U;
+}
+
+static kern_return_t pt_thread_suspend(thread_act_t target_act) {
+    BOOL is_other = (target_act != MACH_PORT_NULL && target_act != mach_thread_self());
+    if (is_other) {
+        atomic_fetch_add_explicit(&s_pt_suspended_other_threads, 1U, memory_order_acq_rel);
+    }
+    kern_return_t kr = thread_suspend(target_act);
+    if (is_other && kr != KERN_SUCCESS) {
+        uint32_t cur = atomic_load_explicit(&s_pt_suspended_other_threads, memory_order_acquire);
+        while (cur > 0U &&
+               !atomic_compare_exchange_weak_explicit(&s_pt_suspended_other_threads,
+                                                      &cur,
+                                                      cur - 1U,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+        }
+    }
+    return kr;
+}
+
+static kern_return_t pt_thread_resume(thread_act_t target_act) {
+    BOOL is_other = (target_act != MACH_PORT_NULL && target_act != mach_thread_self());
+    kern_return_t kr = thread_resume(target_act);
+    if (is_other && kr == KERN_SUCCESS) {
+        uint32_t cur = atomic_load_explicit(&s_pt_suspended_other_threads, memory_order_acquire);
+        while (cur > 0U &&
+               !atomic_compare_exchange_weak_explicit(&s_pt_suspended_other_threads,
+                                                      &cur,
+                                                      cur - 1U,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+        }
+    }
+    return kr;
+}
 static uint64_t s_shadow_dyld_reg_gen = UINT64_MAX;
 static void *s_shadow_dyld_retired_bufs[PT_SHADOW_DYLD_RETIRED_CAP] = {0};
 static uint32_t s_shadow_dyld_retired_count = 0;
@@ -382,6 +424,14 @@ __attribute__((visibility("hidden"))) void pt_sanitize_task_dyld_info_buf(task_d
     if (dyld_info->all_image_info_addr != 0 &&
         (dyld_info->all_image_info_format == TASK_DYLD_ALL_IMAGE_INFO_64 ||
          dyld_info->all_image_info_format == TASK_DYLD_ALL_IMAGE_INFO_32)) {
+        if (pt_other_threads_may_be_suspended()) {
+            if (atomic_load_explicit(&s_shadow_dyld_ready_atomic, memory_order_acquire) &&
+                s_shadow_dyld_infos.infoArray != NULL) {
+                dyld_info->all_image_info_addr = (mach_vm_address_t)(uintptr_t)&s_shadow_dyld_infos;
+                dyld_info->all_image_info_size = sizeof(s_shadow_dyld_infos);
+            }
+            return;
+        }
         const struct dyld_all_image_infos *real_infos =
             (const struct dyld_all_image_infos *)(uintptr_t)dyld_info->all_image_info_addr;
         os_unfair_lock_lock(&s_shadow_dyld_lock);
@@ -486,11 +536,8 @@ __attribute__((visibility("hidden"))) void pt_sanitize_task_dyld_info_buf(task_d
                                     break;
                                 }
                             }
-                            if (!hide_uuid && umh != NULL) {
-                                const char *upath = dyld_image_path_containing_address((const void *)umh);
-                                if (upath != NULL && pt_should_hide_dyld_image(upath)) {
-                                    hide_uuid = YES;
-                                }
+                            if (!hide_uuid && umh != NULL && pt_is_hidden_dyld_image_header(umh)) {
+                                hide_uuid = YES;
                             }
                             if (!hide_uuid) {
                                 filtered_uuids[uuid_write_idx++] = real_uuid_arr[j];
@@ -560,6 +607,7 @@ __attribute__((visibility("hidden"))) void pt_sanitize_task_dyld_info_buf(task_d
                         memcpy(&s_shadow_dyld_infos, &tmp_infos, sizeof(s_shadow_dyld_infos));
                         atomic_thread_fence(memory_order_release);
                         s_shadow_dyld_initialized = YES;
+                        atomic_store_explicit(&s_shadow_dyld_ready_atomic, true, memory_order_release);
                     } else {
                         atomic_thread_fence(memory_order_release);
                         if (write_idx < s_shadow_dyld_infos.infoArrayCount) {
@@ -631,13 +679,27 @@ BOOL pt_dyld_is_force_task_dyld_sanitize(void) {
     return (s_tls_force_task_dyld_sanitize > 0);
 }
 
+__attribute__((visibility("hidden"))) void pt_prewarm_shadow_dyld_info(void) {
+    task_dyld_info_data_t info;
+    mach_msg_type_number_t cnt = TASK_DYLD_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&info, &cnt) == KERN_SUCCESS) {
+        pt_sanitize_task_dyld_info_buf(&info, (size_t)cnt * sizeof(natural_t));
+    }
+}
+
 static kern_return_t pt_task_info(task_name_t target_task,
                                   task_flavor_t flavor,
                                   task_info_t task_info_out,
                                   mach_msg_type_number_t *task_info_outCnt) {
     kern_return_t kr = task_info(target_task, flavor, task_info_out, task_info_outCnt);
+    BOOL handled_flavor = (flavor == TASK_VM_INFO ||
+                           flavor == TASK_VM_INFO_PURGEABLE ||
+                           flavor == TASK_AUDIT_TOKEN ||
+                           flavor == TASK_SECURITY_TOKEN ||
+                           flavor == TASK_DYLD_INFO);
     BOOL force_dyld = (flavor == TASK_DYLD_INFO && pt_dyld_is_force_task_dyld_sanitize());
     if (kr != KERN_SUCCESS ||
+        !handled_flavor ||
         target_task != mach_task_self() ||
         task_info_out == NULL ||
         task_info_outCnt == NULL ||
@@ -788,6 +850,9 @@ BOOL pt_is_hidden_unregistered_macho_region(uintptr_t addr, uintptr_t size, vm_p
     if ((prot & (VM_PROT_READ | VM_PROT_EXECUTE)) != (VM_PROT_READ | VM_PROT_EXECUTE) ||
         addr == 0 ||
         size < sizeof(struct mach_header_64)) {
+        return NO;
+    }
+    if (pt_other_threads_may_be_suspended()) {
         return NO;
     }
     if (dyld_image_header_containing_address((const void *)addr) != NULL) {
@@ -1242,7 +1307,8 @@ BOOL pt_vm_region_should_hide_range(uintptr_t cur_addr,
                                     const void *caller) {
     vm_prot_t prot = pt_extract_vm_region_prot(flavor, info, infoCnt, is_recurse);
     BOOL path_hidden = NO;
-    if (pt_vm_region_should_probe_path(flavor, info, infoCnt, is_recurse) &&
+    if (!pt_other_threads_may_be_suspended() &&
+        pt_vm_region_should_probe_path(flavor, info, infoCnt, is_recurse) &&
         dyld_image_header_containing_address((const void *)cur_addr) == NULL) {
         path_hidden = pt_fs_probe_hidden_region_path(cur_addr, caller);
     }
@@ -1653,3 +1719,5 @@ PT_INTERPOSE(pt_host_statistics, host_statistics)
 PT_INTERPOSE(pt_host_statistics64, host_statistics64)
 PT_INTERPOSE(pt_task_info, task_info)
 PT_INTERPOSE(pt_host_kernel_version, host_kernel_version)
+PT_INTERPOSE(pt_thread_suspend, thread_suspend)
+PT_INTERPOSE(pt_thread_resume, thread_resume)

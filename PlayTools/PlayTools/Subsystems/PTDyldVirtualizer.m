@@ -1370,11 +1370,13 @@ BOOL pt_range_overlaps_hidden_playtools_image(uintptr_t addr, size_t len) {
     if (addr == 0 || len == 0) {
         return NO;
     }
-    uint64_t cur_dyld_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
-    uint64_t cur_reg_gen = pt_hidden_registry_generation();
-    if (atomic_load_explicit(&s_pt_hidden_img_dyld_gen, memory_order_acquire) != cur_dyld_gen ||
-        atomic_load_explicit(&s_pt_hidden_img_reg_gen, memory_order_acquire) != cur_reg_gen) {
-        pt_refresh_hidden_image_bounds();
+    if (!pt_other_threads_may_be_suspended()) {
+        uint64_t cur_dyld_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
+        uint64_t cur_reg_gen = pt_hidden_registry_generation();
+        if (atomic_load_explicit(&s_pt_hidden_img_dyld_gen, memory_order_acquire) != cur_dyld_gen ||
+            atomic_load_explicit(&s_pt_hidden_img_reg_gen, memory_order_acquire) != cur_reg_gen) {
+            pt_refresh_hidden_image_bounds();
+        }
     }
     uintptr_t env_lo = atomic_load_explicit(&s_pt_hidden_img_lo, memory_order_acquire);
     uintptr_t env_hi = atomic_load_explicit(&s_pt_hidden_img_hi, memory_order_acquire);
@@ -1396,6 +1398,14 @@ BOOL pt_range_overlaps_hidden_playtools_image(uintptr_t addr, size_t len) {
         if (seq1 == seq2) {
             return hit;
         }
+    }
+    if (pt_other_threads_may_be_suspended()) {
+        if (os_unfair_lock_trylock(&s_pt_hidden_span_lock)) {
+            BOOL hit = pt_hidden_spans_overlap_locked_array(s_pt_hidden_spans, s_pt_hidden_span_count, addr, end);
+            os_unfair_lock_unlock(&s_pt_hidden_span_lock);
+            return hit;
+        }
+        return YES;
     }
     os_unfair_lock_lock(&s_pt_hidden_span_lock);
     BOOL hit = pt_hidden_spans_overlap_locked_array(s_pt_hidden_spans, s_pt_hidden_span_count, addr, end);

@@ -4554,7 +4554,7 @@ def build_mock_app(work_dir: Path, playtools_fw: Path) -> Path:
     return target_bin
 
 
-def parse_scenarios_spec(spec: Optional[str], max_scenario: int = 19) -> set[int]:
+def parse_scenarios_spec(spec: Optional[str], max_scenario: int = 20) -> set[int]:
     if not spec:
         return set(range(1, max_scenario + 1))
     selected: set[int] = set()
@@ -9447,6 +9447,471 @@ int main(int argc, const char *argv[]) {
         )
         return [(19, res19, [f"  Scenario 19 payload: {payload19}"])]
 
+    def run_s20() -> list[tuple[int, ScenarioResult, list[str]]]:
+        t20 = time.monotonic()
+        tool_env20, sdk_path20, fw_parent20 = resolve_sdk_and_tool_env(playtools_fw)
+        ios_sup_fw20 = f"{sdk_path20}/System/iOSSupport/System/Library/Frameworks"
+        b20_dir = work_dir / "Scenario20V15Hardening"
+        b20_app_dir = b20_dir / "MockV15Hardening.app"
+        b20_app_dir.mkdir(parents=True, exist_ok=True)
+        with open(b20_app_dir / "Info.plist", "wb") as fp:
+            plistlib.dump({
+                "CFBundleIdentifier": "app.makedie.harness.v15hardening",
+                "CFBundleName": "MockV15Hardening",
+                "CFBundleExecutable": "MockV15Hardening",
+                "CFBundlePackageType": "APPL",
+                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": "1",
+            }, fp)
+
+        b20_m = b20_dir / "mock_v15_hardening.m"
+        b20_m.write_text(r'''
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <WebKit/WebKit.h>
+#import <CloudKit/CloudKit.h>
+#import <HealthKit/HealthKit.h>
+#import <NetworkExtension/NetworkExtension.h>
+#import <StoreKit/StoreKit.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <mach/task_info.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+static _Atomic bool s_worker_running = false;
+static _Atomic bool s_worker_stop = false;
+static _Atomic int s_3p_vfile_seen = 0;
+static _Atomic int s_3p_ptscript_seen = 0;
+
+static void *hammer_worker(void *ctx) {
+    (void)ctx;
+    atomic_store_explicit(&s_worker_running, true, memory_order_release);
+    while (!atomic_load_explicit(&s_worker_stop, memory_order_acquire)) {
+        Dl_info dli;
+        (void)dladdr((const void *)&hammer_worker, &dli);
+        char osver[64] = {0};
+        size_t oslen = sizeof(osver);
+        (void)sysctlbyname("kern.osversion", osver, &oslen, NULL, 0);
+        task_dyld_info_data_t dyld_info;
+        mach_msg_type_number_t cnt = TASK_DYLD_INFO_COUNT;
+        (void)task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&dyld_info, &cnt);
+        uint32_t probe = 0;
+        vm_size_t out_sz = 0;
+        (void)vm_read_overwrite(mach_task_self(),
+                                (vm_address_t)&hammer_worker,
+                                sizeof(probe),
+                                (vm_address_t)&probe,
+                                &out_sz);
+    }
+    return NULL;
+}
+
+@interface PTThirdPartyHooks : NSObject
+@end
+
+@implementation PTThirdPartyHooks
+- (void)tp_setURLSchemeHandler:(id)handler forURLScheme:(NSString *)scheme {
+    if ([scheme isKindOfClass:[NSString class]] &&
+        [scheme caseInsensitiveCompare:@"pt-vfile"] == NSOrderedSame) {
+        atomic_fetch_add_explicit(&s_3p_vfile_seen, 1, memory_order_relaxed);
+    }
+    [self tp_setURLSchemeHandler:handler forURLScheme:scheme];
+}
+- (void)tp_addUserScript:(WKUserScript *)script {
+    NSString *src = script.source;
+    if ([src containsString:@"__pt_env_guard"] ||
+        [src containsString:@"__pt_vfile_patched__"] ||
+        [src containsString:@"__pt_geo_override__"]) {
+        atomic_fetch_add_explicit(&s_3p_ptscript_seen, 1, memory_order_relaxed);
+    }
+    [self tp_addUserScript:script];
+}
+@end
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        if (argc > 1 && strcmp(argv[1], "--disable-compat-probe") == 0) {
+            NSDictionary *out = @{
+                @"skCanPayDisabledCompat": @([SKPaymentQueue canMakePayments]),
+                @"hiddenCompatClsNil": @((BOOL)(NSClassFromString(@"PTCompatCKContainer") == Nil)),
+            };
+            NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
+            printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+            return 0;
+        }
+
+        // 1. NSBundle & CFBundle on /System/iOSSupport/ frameworks + mainBundle archs
+        NSBundle *uiKitBundle = [NSBundle bundleForClass:[UIView class]];
+        NSURL *uiPlistURL = [uiKitBundle URLForResource:@"Info" withExtension:@"plist"];
+        NSString *uiPlistPath = [uiKitBundle pathForResource:@"Info" ofType:@"plist"];
+        Class uiViewFromBundle = [uiKitBundle classNamed:@"UIView"];
+        NSArray<NSNumber *> *mainArchs = [[NSBundle mainBundle] executableArchitectures];
+        CFBundleRef cfUIKit = CFBundleGetBundleWithIdentifier(CFSTR("com.apple.UIKitCore"));
+        if (cfUIKit == NULL) {
+            cfUIKit = CFBundleGetBundleWithIdentifier(CFSTR("com.apple.UIKit"));
+        }
+        CFURLRef cfExecURL = (cfUIKit != NULL) ? CFBundleCopyExecutableURL(cfUIKit) : NULL;
+        CFURLRef cfResURL = (cfUIKit != NULL) ? CFBundleCopyResourceURL(cfUIKit, CFSTR("Info"), CFSTR("plist"), NULL) : NULL;
+        CFArrayRef cfMainArchs = CFBundleCopyExecutableArchitectures(CFBundleGetMainBundle());
+        NSString *cfExecPath = (cfExecURL != NULL) ? ((__bridge NSURL *)cfExecURL).path : nil;
+        NSString *cfResPath = (cfResURL != NULL) ? ((__bridge NSURL *)cfResURL).path : nil;
+        BOOL nsBundleOK = (uiPlistURL != nil && uiPlistPath != nil &&
+                           uiViewFromBundle == [UIView class] &&
+                           ![uiPlistPath containsString:@"/System/iOSSupport/"] &&
+                           ![uiPlistURL.path containsString:@"/System/iOSSupport/"] &&
+                           mainArchs.count > 0 && ![mainArchs containsObject:@(0x01000007)]);
+        BOOL cfBundleOK = (cfUIKit != NULL && cfExecPath != nil && cfResPath != nil &&
+                           ![cfExecPath containsString:@"/System/iOSSupport/"] &&
+                           ![cfResPath containsString:@"/System/iOSSupport/"] &&
+                           cfMainArchs != NULL && CFArrayGetCount(cfMainArchs) > 0);
+        if (cfExecURL) CFRelease(cfExecURL);
+        if (cfResURL) CFRelease(cfResURL);
+        if (cfMainArchs) CFRelease(cfMainArchs);
+
+        // 2. NSDictionary / NSMutableDictionary / NSArray / NSMutableArray instance initializers
+        NSURL *svURL = [NSURL fileURLWithPath:@"/System/Library/CoreServices/SystemVersion.plist"];
+        NSError *svErr = nil;
+        NSDictionary *initDict = [[NSDictionary alloc] initWithContentsOfURL:svURL error:&svErr];
+        NSMutableDictionary *initMutDict = [[NSMutableDictionary alloc] initWithContentsOfURL:svURL error:&svErr];
+        BOOL initSvOK = ([initDict[@"ProductName"] isKindOfClass:[NSString class]] &&
+                         ![initDict[@"ProductName"] isEqualToString:@"macOS"] &&
+                         [initMutDict isKindOfClass:[NSMutableDictionary class]] &&
+                         ![initMutDict[@"ProductName"] isEqualToString:@"macOS"]);
+        NSString *tmPath = @"/Library/Preferences/com.apple.TimeMachine.plist";
+        NSURL *tmURL = [NSURL fileURLWithPath:tmPath];
+        NSError *tmErr = [NSError errorWithDomain:@"Pre" code:1 userInfo:nil];
+        id hidDict1 = [[NSDictionary alloc] initWithContentsOfFile:tmPath];
+        id hidDict2 = [[NSMutableDictionary alloc] initWithContentsOfURL:tmURL error:&tmErr];
+        NSString *rcPath = @"/Library/Receipts/InstallHistory.plist";
+        NSURL *rcURL = [NSURL fileURLWithPath:rcPath];
+        NSError *rcErr = [NSError errorWithDomain:@"Pre" code:1 userInfo:nil];
+        id hidArr1 = [[NSArray alloc] initWithContentsOfFile:rcPath];
+        id hidArr2 = [[NSMutableArray alloc] initWithContentsOfURL:rcURL error:&rcErr];
+        BOOL initHideOK = (hidDict1 == nil && hidDict2 == nil && tmErr == nil &&
+                           hidArr1 == nil && hidArr2 == nil && rcErr == nil);
+
+        // 3. WKWebView third-party swizzle isolation + _objc_msgForward guard
+        Class cfgCls = [WKWebViewConfiguration class];
+        Class uccCls = [WKUserContentController class];
+        class_addMethod(cfgCls, @selector(tp_setURLSchemeHandler:forURLScheme:),
+                        method_getImplementation(class_getInstanceMethod([PTThirdPartyHooks class], @selector(tp_setURLSchemeHandler:forURLScheme:))), "v@:@@");
+        method_exchangeImplementations(class_getInstanceMethod(cfgCls, @selector(setURLSchemeHandler:forURLScheme:)),
+                                       class_getInstanceMethod(cfgCls, @selector(tp_setURLSchemeHandler:forURLScheme:)));
+        class_addMethod(uccCls, @selector(tp_addUserScript:),
+                        method_getImplementation(class_getInstanceMethod([PTThirdPartyHooks class], @selector(tp_addUserScript:))), "v@:@");
+        method_exchangeImplementations(class_getInstanceMethod(uccCls, @selector(addUserScript:)),
+                                       class_getInstanceMethod(uccCls, @selector(tp_addUserScript:)));
+        WKWebViewConfiguration *wkCfg = [[WKWebViewConfiguration alloc] init];
+        [wkCfg.userContentController removeAllUserScripts];
+        BOOL wkIsolationOK = (atomic_load_explicit(&s_3p_vfile_seen, memory_order_relaxed) == 0 &&
+                              atomic_load_explicit(&s_3p_ptscript_seen, memory_order_relaxed) == 0);
+
+        // 4. PTFrameworkCompat fixes: CKFetchSubscriptionsOperation, HKHealthStore executeQuery:, NETunnelProviderManager, KVS stealth
+        __block NSError *subErr = nil;
+        dispatch_semaphore_t subSema = dispatch_semaphore_create(0);
+        CKFetchSubscriptionsOperation *subOp = [CKFetchSubscriptionsOperation fetchAllSubscriptionsOperation];
+        subOp.fetchSubscriptionCompletionBlock = ^(NSDictionary *subs, NSError *err) {
+            (void)subs;
+            subErr = err;
+            dispatch_semaphore_signal(subSema);
+        };
+        [[CKContainer defaultContainer].privateCloudDatabase addOperation:subOp];
+        dispatch_semaphore_wait(subSema, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        BOOL ckSubOK = (subErr != nil && subErr.code == 9 &&
+                        ![subErr.localizedDescription containsString:@"MacOver"]);
+
+        HKHealthStore *hkStore = [[HKHealthStore alloc] init];
+        __block NSError *hkSampleErr = nil;
+        dispatch_semaphore_t hkSema1 = dispatch_semaphore_create(0);
+        HKSampleQuery *sampleQ = [[HKSampleQuery alloc] initWithSampleType:[HKObjectType workoutType]
+                                                                 predicate:nil
+                                                                     limit:1
+                                                           sortDescriptors:nil
+                                                            resultsHandler:^(HKSampleQuery *q, NSArray *s, NSError *e) {
+            (void)q; (void)s;
+            hkSampleErr = e;
+            dispatch_semaphore_signal(hkSema1);
+        }];
+        [hkStore executeQuery:sampleQ];
+        dispatch_semaphore_wait(hkSema1, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        __block NSError *hkStatsErr = nil;
+        dispatch_semaphore_t hkSema2 = dispatch_semaphore_create(0);
+        HKQuantityType *stepType = [HKObjectType quantityTypeForIdentifier:HKQuantityTypeIdentifierStepCount];
+        HKStatisticsQuery *statsQ = [[HKStatisticsQuery alloc] initWithQuantityType:stepType
+                                                              quantitySamplePredicate:nil
+                                                                              options:HKStatisticsOptionCumulativeSum
+                                                                    completionHandler:^(HKStatisticsQuery *q, HKStatistics *r, NSError *e) {
+            (void)q; (void)r;
+            hkStatsErr = e;
+            dispatch_semaphore_signal(hkSema2);
+        }];
+        [hkStore executeQuery:statsQ];
+        dispatch_semaphore_wait(hkSema2, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        BOOL hkExecOK = (hkSampleErr != nil && hkSampleErr.code == 1 &&
+                         hkStatsErr != nil && hkStatsErr.code == 1);
+
+        __block NSError *tunErr = nil;
+        dispatch_semaphore_t tunSema = dispatch_semaphore_create(0);
+        NETunnelProviderManager *tunMgr = [[NETunnelProviderManager alloc] init];
+        [tunMgr loadFromPreferencesWithCompletionHandler:^(NSError *err) {
+            tunErr = err;
+            dispatch_semaphore_signal(tunSema);
+        }];
+        dispatch_semaphore_wait(tunSema, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        BOOL neTunnelOK = (tunErr != nil && tunErr.code == 2);
+
+        NSUbiquitousKeyValueStore *kvs = [NSUbiquitousKeyValueStore defaultStore];
+        [kvs setString:@"v15-secret" forKey:@"v15_k"];
+        [kvs synchronize];
+        NSString *libDir = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
+        NSString *prefsDir = [libDir stringByAppendingPathComponent:@"Preferences"];
+        NSString *kvsHiddenPath = [prefsDir stringByAppendingPathComponent:@".com.apple.ubiquity.kvs.plist"];
+        struct stat stKvs;
+        BOOL kvsFileHidden = (![[NSFileManager defaultManager] fileExistsAtPath:kvsHiddenPath] &&
+                              stat(kvsHiddenPath.fileSystemRepresentation, &stKvs) != 0);
+        BOOL kvsReaddirClean = YES;
+        DIR *pdir = opendir(prefsDir.fileSystemRepresentation);
+        if (pdir != NULL) {
+            struct dirent *de = NULL;
+            while ((de = readdir(pdir)) != NULL) {
+                if (strcmp(de->d_name, ".com.apple.ubiquity.kvs.plist") == 0 ||
+                    strcmp(de->d_name, "PTCompatUbiquitousKVS.plist") == 0) {
+                    kvsReaddirClean = NO;
+                    break;
+                }
+            }
+            closedir(pdir);
+        }
+
+        // 5. thread_suspend deadlock check
+        pthread_t worker;
+        BOOL suspendOK = NO;
+        if (pthread_create(&worker, NULL, hammer_worker, NULL) == 0) {
+            while (!atomic_load_explicit(&s_worker_running, memory_order_acquire)) {
+                usleep(1000);
+            }
+            usleep(5000);
+            mach_port_t wmach = pthread_mach_thread_np(worker);
+            if (thread_suspend(wmach) == KERN_SUCCESS) {
+                Dl_info dli;
+                (void)dladdr((const void *)&main, &dli);
+                char mdl[64] = {0};
+                size_t mlen = sizeof(mdl);
+                (void)sysctlbyname("hw.model", mdl, &mlen, NULL, 0);
+                task_dyld_info_data_t dinfo;
+                mach_msg_type_number_t dcnt = TASK_DYLD_INFO_COUNT;
+                kern_return_t tikr = task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&dinfo, &dcnt);
+                uint32_t probe = 0;
+                vm_size_t psz = 0;
+                kern_return_t vmkr = vm_read_overwrite(mach_task_self(),
+                                                       (vm_address_t)&main,
+                                                       sizeof(probe),
+                                                       (vm_address_t)&probe,
+                                                       &psz);
+                int fds[2] = {-1, -1};
+                BOOL wrOK = YES;
+                if (pipe(fds) == 0) {
+                    ssize_t wn = write(fds[1], "ok", 2);
+                    wrOK = (wn == 2);
+                    close(fds[0]);
+                    close(fds[1]);
+                }
+                thread_resume(wmach);
+                suspendOK = (tikr == KERN_SUCCESS && vmkr == KERN_SUCCESS && wrOK);
+            }
+            atomic_store_explicit(&s_worker_stop, true, memory_order_release);
+            pthread_join(worker, NULL);
+        }
+
+        NSDictionary *out = @{
+            @"nsBundleOK": @(nsBundleOK),
+            @"cfBundleOK": @(cfBundleOK),
+            @"initSvOK": @(initSvOK),
+            @"initHideOK": @(initHideOK),
+            @"wkIsolationOK": @(wkIsolationOK),
+            @"ckSubOK": @(ckSubOK),
+            @"hkExecOK": @(hkExecOK),
+            @"neTunnelOK": @(neTunnelOK),
+            @"kvsStealthOK": @((BOOL)(kvsFileHidden && kvsReaddirClean)),
+            @"suspendOK": @(suspendOK),
+        };
+        NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
+        printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+    }
+    return 0;
+}
+''', encoding="utf-8")
+
+        b20_bin = b20_app_dir / "MockV15Hardening"
+        run_cmd([
+            "xcrun", "clang", "-fobjc-arc", "-arch", "arm64",
+            "-target", "arm64-apple-ios18.0-macabi",
+            "-isysroot", sdk_path20,
+            "-iframework", ios_sup_fw20,
+            "-F", fw_parent20,
+            "-framework", "Foundation",
+            "-framework", "CoreFoundation",
+            "-framework", "UIKit",
+            "-framework", "WebKit",
+            "-framework", "CloudKit",
+            "-framework", "HealthKit",
+            "-framework", "NetworkExtension",
+            "-framework", "StoreKit",
+            "-Wl,-needed_framework,PlayTools",
+            "-Wl,-rpath,@executable_path/Frameworks",
+            f"-Wl,-rpath,{fw_parent20}",
+            str(b20_m),
+            "-o", str(b20_bin),
+        ], env=tool_env20)
+        run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b20_app_dir)], env=tool_env20)
+
+        # Also build a minimal binary WITHOUT CloudKit linked to verify PTCompat* hiding & _objc_msgForward handlesURLScheme guard
+        b20_min_dir = work_dir / "Scenario20NoCloudKit"
+        b20_min_app = b20_min_dir / "MockV15Min.app"
+        b20_min_app.mkdir(parents=True, exist_ok=True)
+        with open(b20_min_app / "Info.plist", "wb") as fp:
+            plistlib.dump({
+                "CFBundleIdentifier": "app.makedie.harness.v15min",
+                "CFBundleName": "MockV15Min",
+                "CFBundleExecutable": "MockV15Min",
+                "CFBundlePackageType": "APPL",
+                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": "1",
+            }, fp)
+        b20_min_m = b20_min_dir / "mock_v15_min.m"
+        b20_min_m.write_text(r'''
+#import <Foundation/Foundation.h>
+#import <WebKit/WebKit.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <stdio.h>
+
+extern void _objc_msgForward(void);
+
+@interface PTMinLoader : NSObject
+@end
+
+@implementation PTMinLoader
++ (void)load {
+    Class wkCls = objc_getClass("WKWebView");
+    if (wkCls != Nil) {
+        Class meta = object_getClass((id)wkCls);
+        Method m = class_getClassMethod(wkCls, NSSelectorFromString(@"handlesURLScheme:"));
+        if (meta != Nil && m != NULL) {
+            class_replaceMethod(meta, NSSelectorFromString(@"handlesURLScheme:"), (IMP)_objc_msgForward, method_getTypeEncoding(m));
+        }
+    }
+}
+@end
+
+int main(int argc, const char *argv[]) {
+    (void)argc; (void)argv;
+    @autoreleasepool {
+        BOOL noCloudCompatHidden = (NSClassFromString(@"PTCompatCKContainer") == Nil &&
+                                    NSClassFromString(@"PTCompatCKDatabase") == Nil &&
+                                    NSClassFromString(@"PTCompatUNUserNotificationCenter") == Nil);
+        WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+        NSDictionary *out = @{
+            @"noCloudCompatHidden": @(noCloudCompatHidden),
+            @"wkMsgForwardSurvives": @((BOOL)(cfg != nil)),
+        };
+        NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
+        printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+    }
+    return 0;
+}
+''', encoding="utf-8")
+        b20_min_bin = b20_min_app / "MockV15Min"
+        run_cmd([
+            "xcrun", "clang", "-fobjc-arc", "-arch", "arm64",
+            "-target", "arm64-apple-ios18.0-macabi",
+            "-isysroot", sdk_path20,
+            "-iframework", ios_sup_fw20,
+            "-F", fw_parent20,
+            "-framework", "Foundation",
+            "-framework", "WebKit",
+            "-Wl,-needed_framework,PlayTools",
+            "-Wl,-rpath,@executable_path/Frameworks",
+            f"-Wl,-rpath,{fw_parent20}",
+            str(b20_min_m),
+            "-o", str(b20_min_bin),
+        ], env=tool_env20)
+        run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b20_min_app)], env=tool_env20)
+
+        iso_root_20 = work_dir / "IsolatedHome20"
+        data_home_20 = iso_root_20 / "Library/Containers/app.makedie.harness.v15hardening/Data"
+        data_home_20.mkdir(parents=True, exist_ok=True)
+        plist20_dir = iso_root_20 / "Library/Containers/app.makedie.MacOver/App Settings"
+        plist20_dir.mkdir(parents=True, exist_ok=True)
+        plist20_path = plist20_dir / "app.makedie.harness.v15hardening.plist"
+        with open(plist20_path, "wb") as fp:
+            plistlib.dump({"bypass": True}, fp)
+
+        env20 = make_env(
+            data_home_20, plist20_path, work_dir / "tmp_s20", work_dir / "marker_20.txt",
+            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.v15hardening",
+            PLAYTOOLS_SAFE_MODE="0",
+        )
+        proc20 = subprocess.run([str(b20_bin)], env=env20, text=True, capture_output=True, timeout=15)
+        info20 = parse_harness_json(proc20.stdout) if proc20.returncode == 0 else {"stderr": proc20.stderr, "rc": proc20.returncode}
+
+        env20_dis = dict(env20)
+        env20_dis["PLAYTOOLS_DISABLE_FRAMEWORK_COMPAT"] = "1"
+        proc20_dis = subprocess.run([str(b20_bin), "--disable-compat-probe"], env=env20_dis, text=True, capture_output=True, timeout=10)
+        info20_dis = parse_harness_json(proc20_dis.stdout) if proc20_dis.returncode == 0 else {"stderr": proc20_dis.stderr, "rc": proc20_dis.returncode}
+
+        data_home_min = iso_root_20 / "Library/Containers/app.makedie.harness.v15min/Data"
+        data_home_min.mkdir(parents=True, exist_ok=True)
+        plist20_min = plist20_dir / "app.makedie.harness.v15min.plist"
+        with open(plist20_min, "wb") as fp:
+            plistlib.dump({"bypass": True}, fp)
+        env20_min = make_env(
+            data_home_min, plist20_min, work_dir / "tmp_s20_min", work_dir / "marker_20_min.txt",
+            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.v15min",
+            PLAYTOOLS_SAFE_MODE="0",
+        )
+        proc20_min = subprocess.run([str(b20_min_bin)], env=env20_min, text=True, capture_output=True, timeout=10)
+        info20_min = parse_harness_json(proc20_min.stdout) if proc20_min.returncode == 0 else {"stderr": proc20_min.stderr, "rc": proc20_min.returncode}
+
+        checks20 = [
+            proc20.returncode == 0,
+            info20.get("nsBundleOK") is True,
+            info20.get("cfBundleOK") is True,
+            info20.get("initSvOK") is True,
+            info20.get("initHideOK") is True,
+            info20.get("wkIsolationOK") is True,
+            info20.get("ckSubOK") is True,
+            info20.get("hkExecOK") is True,
+            info20.get("neTunnelOK") is True,
+            info20.get("kvsStealthOK") is True,
+            info20.get("suspendOK") is True,
+            proc20_dis.returncode == 0,
+            info20_dis.get("skCanPayDisabledCompat") is True,
+            info20_dis.get("hiddenCompatClsNil") is True,
+            proc20_min.returncode == 0,
+            info20_min.get("noCloudCompatHidden") is True,
+            info20_min.get("wkMsgForwardSurvives") is True,
+        ]
+        payload20 = {"main": info20, "disableEnv": info20_dis, "min": info20_min}
+        res20 = ScenarioResult(
+            name="20. v1.0.15 Hardening (Bundle/CFBundle Scope, Plist Init, WK Interop, Compat Shims/Stealth, thread_suspend Deadlock)",
+            passed=all(checks20),
+            duration_sec=time.monotonic() - t20,
+            details=json.dumps(payload20, sort_keys=True),
+        )
+        return [(20, res20, [f"  Scenario 20 payload: {payload20}"])]
+
     tasks = []
     if selected & {1, 2, 3}:
         tasks.append(run_chain_1_to_3)
@@ -9467,6 +9932,7 @@ int main(int argc, const char *argv[]) {
         17: run_s17,
         18: run_s18,
         19: run_s19,
+        20: run_s20,
     }
     for sid in sorted(selected):
         if sid in runners:

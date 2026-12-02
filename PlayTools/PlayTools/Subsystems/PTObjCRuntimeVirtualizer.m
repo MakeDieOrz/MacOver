@@ -38,6 +38,7 @@ static BOOL pt_is_hidden_playtools_class_name(const char *name) {
         strstr(name, "PlayCover") != NULL ||
         strstr(name, "MacOver") != NULL ||
         PT_HAS_PREFIX_LIT(name, "AKInterface") ||
+        PT_HAS_PREFIX_LIT(name, "PTCompat") ||
         PT_HAS_PREFIX_LIT(name, "PlayShadow") ||
         PT_HAS_PREFIX_LIT(name, "PSSwizzleHooks") ||
         PT_HAS_PREFIX_LIT(name, "PSNotifFilterProxy")) {
@@ -823,7 +824,8 @@ static BOOL pt_is_hidden_protocol_property_name(const char *protoName, const cha
             return YES;
         }
     }
-    if (compat13 && strstr(protoName, "Control") != NULL) {
+    if (compat13 && (strcmp(protoName, "UIControl") == 0 ||
+                     strcmp(protoName, "UIControlProtocol") == 0)) {
         if (strcmp(pname, "showsMenuAsPrimaryAction") == 0 ||
             strcmp(pname, "contextMenuInteraction") == 0 ||
             strcmp(pname, "contextMenuInteractionEnabled") == 0) {
@@ -3857,16 +3859,26 @@ BOOL pt_is_hidden_vm_region_range(uintptr_t addr, uintptr_t size) {
         }
     }
     if (atomic_load_explicit(&s_shadow_mh_count_atomic, memory_order_acquire) > 0) {
-        os_unfair_lock_lock(&s_shadow_mh_lock);
-        for (uint32_t i = 0; i < s_shadow_mh_count; i++) {
-            uintptr_t sbase = (uintptr_t)s_shadow_mh_entries[i].shadow_mh;
-            uintptr_t send = sbase + (uintptr_t)s_shadow_mh_entries[i].alloc_size;
-            if (addr < send && end > sbase) {
-                os_unfair_lock_unlock(&s_shadow_mh_lock);
-                return YES;
+        BOOL locked = pt_other_threads_may_be_suspended()
+            ? os_unfair_lock_trylock(&s_shadow_mh_lock)
+            : (os_unfair_lock_lock(&s_shadow_mh_lock), YES);
+        if (locked) {
+            for (uint32_t i = 0; i < s_shadow_mh_count; i++) {
+                uintptr_t sbase = (uintptr_t)s_shadow_mh_entries[i].shadow_mh;
+                uintptr_t send = sbase + (uintptr_t)s_shadow_mh_entries[i].alloc_size;
+                if (addr < send && end > sbase) {
+                    os_unfair_lock_unlock(&s_shadow_mh_lock);
+                    return YES;
+                }
             }
+            os_unfair_lock_unlock(&s_shadow_mh_lock);
+        } else {
+            return YES;
         }
-        os_unfair_lock_unlock(&s_shadow_mh_lock);
+    }
+
+    if (pt_other_threads_may_be_suspended()) {
+        return pt_range_overlaps_hidden_playtools_image(addr, (size_t)(end - addr));
     }
 
     const struct mach_header *mh = dyld_image_header_containing_address((const void *)addr);
@@ -4898,74 +4910,114 @@ __attribute__((visibility("hidden"))) void ps_install_nsobject_reflection_hooks(
         Method m = class_getInstanceMethod(nsObjCls, @selector(respondsToSelector:));
         if (m != NULL) {
             IMP origBefore = method_getImplementation(m);
-            IMP prev = class_replaceMethod(
-                nsObjCls, @selector(respondsToSelector:), (IMP)ps_hook_nsobject_respondsToSelector, method_getTypeEncoding(m));
-            IMP orig = prev ?: origBefore;
-            s_orig_nsobject_respondsToSelector = (BOOL (*)(id, SEL, SEL))orig;
-            pt_register_swizzled_imp((const void *)ps_hook_nsobject_respondsToSelector, (const void *)orig);
+            IMP hook = (IMP)ps_hook_nsobject_respondsToSelector;
+            if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
+                __atomic_store_n(&s_orig_nsobject_respondsToSelector, (BOOL (*)(id, SEL, SEL))origBefore, __ATOMIC_RELEASE);
+                IMP prev = class_replaceMethod(nsObjCls, @selector(respondsToSelector:), hook, method_getTypeEncoding(m));
+                IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
+                if (orig != origBefore) {
+                    __atomic_store_n(&s_orig_nsobject_respondsToSelector, (BOOL (*)(id, SEL, SEL))orig, __ATOMIC_RELEASE);
+                }
+                pt_register_swizzled_imp((const void *)hook, (const void *)orig);
+            }
         }
         m = class_getClassMethod(nsObjCls, @selector(instancesRespondToSelector:));
         if (m != NULL && nsObjMeta != Nil) {
             IMP origBefore = method_getImplementation(m);
-            IMP prev = class_replaceMethod(
-                nsObjMeta, @selector(instancesRespondToSelector:), (IMP)ps_hook_nsobject_instancesRespondToSelector, method_getTypeEncoding(m));
-            IMP orig = prev ?: origBefore;
-            s_orig_nsobject_instancesRespondToSelector = (BOOL (*)(id, SEL, SEL))orig;
-            pt_register_swizzled_imp((const void *)ps_hook_nsobject_instancesRespondToSelector, (const void *)orig);
+            IMP hook = (IMP)ps_hook_nsobject_instancesRespondToSelector;
+            if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
+                __atomic_store_n(&s_orig_nsobject_instancesRespondToSelector, (BOOL (*)(id, SEL, SEL))origBefore, __ATOMIC_RELEASE);
+                IMP prev = class_replaceMethod(nsObjMeta, @selector(instancesRespondToSelector:), hook, method_getTypeEncoding(m));
+                IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
+                if (orig != origBefore) {
+                    __atomic_store_n(&s_orig_nsobject_instancesRespondToSelector, (BOOL (*)(id, SEL, SEL))orig, __ATOMIC_RELEASE);
+                }
+                pt_register_swizzled_imp((const void *)hook, (const void *)orig);
+            }
         }
         m = class_getInstanceMethod(nsObjCls, @selector(methodSignatureForSelector:));
         if (m != NULL) {
             IMP origBefore = method_getImplementation(m);
-            IMP prev = class_replaceMethod(
-                nsObjCls, @selector(methodSignatureForSelector:), (IMP)ps_hook_nsobject_methodSignatureForSelector, method_getTypeEncoding(m));
-            IMP orig = prev ?: origBefore;
-            s_orig_nsobject_methodSignatureForSelector = (id (*)(id, SEL, SEL))orig;
-            pt_register_swizzled_imp((const void *)ps_hook_nsobject_methodSignatureForSelector, (const void *)orig);
+            IMP hook = (IMP)ps_hook_nsobject_methodSignatureForSelector;
+            if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
+                __atomic_store_n(&s_orig_nsobject_methodSignatureForSelector, (id (*)(id, SEL, SEL))origBefore, __ATOMIC_RELEASE);
+                IMP prev = class_replaceMethod(nsObjCls, @selector(methodSignatureForSelector:), hook, method_getTypeEncoding(m));
+                IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
+                if (orig != origBefore) {
+                    __atomic_store_n(&s_orig_nsobject_methodSignatureForSelector, (id (*)(id, SEL, SEL))orig, __ATOMIC_RELEASE);
+                }
+                pt_register_swizzled_imp((const void *)hook, (const void *)orig);
+            }
         }
         m = class_getClassMethod(nsObjCls, @selector(instanceMethodSignatureForSelector:));
         if (m != NULL && nsObjMeta != Nil) {
             IMP origBefore = method_getImplementation(m);
-            IMP prev = class_replaceMethod(
-                nsObjMeta, @selector(instanceMethodSignatureForSelector:), (IMP)ps_hook_nsobject_instanceMethodSignatureForSelector, method_getTypeEncoding(m));
-            IMP orig = prev ?: origBefore;
-            s_orig_nsobject_instanceMethodSignatureForSelector = (id (*)(id, SEL, SEL))orig;
-            pt_register_swizzled_imp((const void *)ps_hook_nsobject_instanceMethodSignatureForSelector, (const void *)orig);
+            IMP hook = (IMP)ps_hook_nsobject_instanceMethodSignatureForSelector;
+            if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
+                __atomic_store_n(&s_orig_nsobject_instanceMethodSignatureForSelector, (id (*)(id, SEL, SEL))origBefore, __ATOMIC_RELEASE);
+                IMP prev = class_replaceMethod(nsObjMeta, @selector(instanceMethodSignatureForSelector:), hook, method_getTypeEncoding(m));
+                IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
+                if (orig != origBefore) {
+                    __atomic_store_n(&s_orig_nsobject_instanceMethodSignatureForSelector, (id (*)(id, SEL, SEL))orig, __ATOMIC_RELEASE);
+                }
+                pt_register_swizzled_imp((const void *)hook, (const void *)orig);
+            }
         }
         m = class_getInstanceMethod(nsObjCls, @selector(methodForSelector:));
         if (m != NULL) {
             IMP origBefore = method_getImplementation(m);
-            IMP prev = class_replaceMethod(
-                nsObjCls, @selector(methodForSelector:), (IMP)ps_hook_nsobject_methodForSelector, method_getTypeEncoding(m));
-            IMP orig = prev ?: origBefore;
-            s_orig_nsobject_methodForSelector = (IMP (*)(id, SEL, SEL))orig;
-            pt_register_swizzled_imp((const void *)ps_hook_nsobject_methodForSelector, (const void *)orig);
+            IMP hook = (IMP)ps_hook_nsobject_methodForSelector;
+            if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
+                __atomic_store_n(&s_orig_nsobject_methodForSelector, (IMP (*)(id, SEL, SEL))origBefore, __ATOMIC_RELEASE);
+                IMP prev = class_replaceMethod(nsObjCls, @selector(methodForSelector:), hook, method_getTypeEncoding(m));
+                IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
+                if (orig != origBefore) {
+                    __atomic_store_n(&s_orig_nsobject_methodForSelector, (IMP (*)(id, SEL, SEL))orig, __ATOMIC_RELEASE);
+                }
+                pt_register_swizzled_imp((const void *)hook, (const void *)orig);
+            }
         }
         m = class_getClassMethod(nsObjCls, @selector(instanceMethodForSelector:));
         if (m != NULL && nsObjMeta != Nil) {
             IMP origBefore = method_getImplementation(m);
-            IMP prev = class_replaceMethod(
-                nsObjMeta, @selector(instanceMethodForSelector:), (IMP)ps_hook_nsobject_instanceMethodForSelector, method_getTypeEncoding(m));
-            IMP orig = prev ?: origBefore;
-            s_orig_nsobject_instanceMethodForSelector = (IMP (*)(id, SEL, SEL))orig;
-            pt_register_swizzled_imp((const void *)ps_hook_nsobject_instanceMethodForSelector, (const void *)orig);
+            IMP hook = (IMP)ps_hook_nsobject_instanceMethodForSelector;
+            if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
+                __atomic_store_n(&s_orig_nsobject_instanceMethodForSelector, (IMP (*)(id, SEL, SEL))origBefore, __ATOMIC_RELEASE);
+                IMP prev = class_replaceMethod(nsObjMeta, @selector(instanceMethodForSelector:), hook, method_getTypeEncoding(m));
+                IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
+                if (orig != origBefore) {
+                    __atomic_store_n(&s_orig_nsobject_instanceMethodForSelector, (IMP (*)(id, SEL, SEL))orig, __ATOMIC_RELEASE);
+                }
+                pt_register_swizzled_imp((const void *)hook, (const void *)orig);
+            }
         }
         m = class_getInstanceMethod(nsObjCls, @selector(conformsToProtocol:));
         if (m != NULL) {
             IMP origBefore = method_getImplementation(m);
-            IMP prev = class_replaceMethod(
-                nsObjCls, @selector(conformsToProtocol:), (IMP)ps_hook_nsobject_conformsToProtocol_inst, method_getTypeEncoding(m));
-            IMP orig = prev ?: origBefore;
-            s_orig_nsobject_conformsToProtocol_inst = (BOOL (*)(id, SEL, Protocol *))orig;
-            pt_register_swizzled_imp((const void *)ps_hook_nsobject_conformsToProtocol_inst, (const void *)orig);
+            IMP hook = (IMP)ps_hook_nsobject_conformsToProtocol_inst;
+            if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
+                __atomic_store_n(&s_orig_nsobject_conformsToProtocol_inst, (BOOL (*)(id, SEL, Protocol *))origBefore, __ATOMIC_RELEASE);
+                IMP prev = class_replaceMethod(nsObjCls, @selector(conformsToProtocol:), hook, method_getTypeEncoding(m));
+                IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
+                if (orig != origBefore) {
+                    __atomic_store_n(&s_orig_nsobject_conformsToProtocol_inst, (BOOL (*)(id, SEL, Protocol *))orig, __ATOMIC_RELEASE);
+                }
+                pt_register_swizzled_imp((const void *)hook, (const void *)orig);
+            }
         }
         m = class_getClassMethod(nsObjCls, @selector(conformsToProtocol:));
         if (m != NULL && nsObjMeta != Nil) {
             IMP origBefore = method_getImplementation(m);
-            IMP prev = class_replaceMethod(
-                nsObjMeta, @selector(conformsToProtocol:), (IMP)ps_hook_nsobject_conformsToProtocol_cls, method_getTypeEncoding(m));
-            IMP orig = prev ?: origBefore;
-            s_orig_nsobject_conformsToProtocol_cls = (BOOL (*)(id, SEL, Protocol *))orig;
-            pt_register_swizzled_imp((const void *)ps_hook_nsobject_conformsToProtocol_cls, (const void *)orig);
+            IMP hook = (IMP)ps_hook_nsobject_conformsToProtocol_cls;
+            if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
+                __atomic_store_n(&s_orig_nsobject_conformsToProtocol_cls, (BOOL (*)(id, SEL, Protocol *))origBefore, __ATOMIC_RELEASE);
+                IMP prev = class_replaceMethod(nsObjMeta, @selector(conformsToProtocol:), hook, method_getTypeEncoding(m));
+                IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
+                if (orig != origBefore) {
+                    __atomic_store_n(&s_orig_nsobject_conformsToProtocol_cls, (BOOL (*)(id, SEL, Protocol *))orig, __ATOMIC_RELEASE);
+                }
+                pt_register_swizzled_imp((const void *)hook, (const void *)orig);
+            }
         }
     });
 }

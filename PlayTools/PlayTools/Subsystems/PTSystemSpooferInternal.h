@@ -41,6 +41,9 @@ extern "C" {
 __attribute__((visibility("hidden"))) void pt_init_early_bypass(void);
 __attribute__((visibility("hidden"))) const char *pt_raw_getenv(const char *name);
 __attribute__((visibility("hidden"))) void pt_ensure_early_device_info_safe(void);
+__attribute__((visibility("hidden"))) void pt_enter_early_init_no_getpwuid(void);
+__attribute__((visibility("hidden"))) void pt_leave_early_init_no_getpwuid(void);
+__attribute__((visibility("hidden"))) BOOL pt_is_in_early_init_no_getpwuid(void);
 __attribute__((visibility("hidden"))) void pt_init_device_info(void);
 __attribute__((visibility("hidden"))) BOOL pt_is_bypass_enabled(void);
 __attribute__((visibility("hidden"))) const char *pt_get_host_user_root_cstr(void);
@@ -170,6 +173,7 @@ __attribute__((visibility("hidden"))) void pt_sanitize_task_vm_info_buf(task_vm_
 __attribute__((visibility("hidden"))) void pt_sanitize_task_audit_token_buf(audit_token_t *tok, size_t out_bytes);
 __attribute__((visibility("hidden"))) void pt_sanitize_task_security_token_buf(security_token_t *tok, size_t out_bytes);
 __attribute__((visibility("hidden"))) void pt_sanitize_task_dyld_info_buf(task_dyld_info_data_t *dyld_info, size_t out_bytes);
+__attribute__((visibility("hidden"))) void pt_prewarm_shadow_dyld_info(void);
 __attribute__((visibility("hidden"))) void pt_sanitize_vm_read_buffer(uintptr_t read_start, uint8_t *dst, size_t copied);
 
 extern intptr_t pt_orig_syscall(int, ...) __asm("_syscall");
