@@ -3123,6 +3123,7 @@ static NSArray<NSString *> *ps_sanitize_process_arguments(NSArray<NSString *> *o
 @end
 
 static _Atomic bool s_ps_dynamic_hooks_ready = false;
+static _Atomic bool s_ps_bypass_dynamic_hooks_enabled = false;
 
 static void ps_register_safe_false_cf_imp(Class cls, SEL hookSel) {
     Method safeFalseM = class_getInstanceMethod([NSObject class], NSSelectorFromString(@"isNSString__"));
@@ -3339,15 +3340,8 @@ void ps_load_environment_bypass_hooks(void) {
         }
     }
 
-    ps_install_dynamic_system_bundle_hooks();
-    atomic_store_explicit(&s_ps_dynamic_hooks_ready, true, memory_order_release);
-    [[NSNotificationCenter defaultCenter] addObserverForName:NSBundleDidLoadNotification
-                                                      object:nil
-                                                       queue:nil
-                                                  usingBlock:^(NSNotification * _Nonnull note) {
-        (void)note;
-        ps_install_dynamic_system_bundle_hooks();
-    }];
+    atomic_store_explicit(&s_ps_bypass_dynamic_hooks_enabled, true, memory_order_release);
+    ps_enable_dynamic_feature_hooks();
 }
 
 __attribute__((visibility("hidden")))
@@ -3418,6 +3412,8 @@ static void ps_install_dynamic_system_bundle_hooks_internal(BOOL force) {
         s_tls_needs_rescan = true;
         return;
     }
+    BOOL installBypassHooks = atomic_load_explicit(&s_ps_bypass_dynamic_hooks_enabled, memory_order_acquire);
+    BOOL isSafeMode = [PTSafeMode isActive];
     s_tls_installing_dynamic_hooks = true;
     uint64_t start_gen = 0;
     uint32_t start_ic = 0;
@@ -3425,23 +3421,27 @@ static void ps_install_dynamic_system_bundle_hooks_internal(BOOL force) {
         s_tls_needs_rescan = false;
         start_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
         start_ic = _dyld_image_count();
-        ps_install_uifont_hooks_if_loaded();
-        pt_install_graphics_hooks_if_loaded();
-        ps_install_webkit_hooks_if_loaded();
-        ps_install_webkit_network_hooks_if_loaded();
-        ps_install_quicklook_hooks_if_loaded();
-        ps_install_audio_session_port_hooks();
-        ps_install_avfoundation_audio_unit_hooks_if_loaded();
-        ps_install_corehaptics_hooks_if_loaded();
-        ps_install_avcapture_hooks_if_loaded();
-        ps_install_corelocation_hooks_if_loaded();
-        ps_install_coretelephony_hooks_if_loaded();
-        ps_install_app_attest_hooks_if_loaded();
-        ps_install_coremotion_hooks_if_loaded();
-        ps_install_local_auth_hooks_if_loaded();
-        ps_install_game_controller_hooks_if_loaded();
-        ps_install_jscontext_hooks_if_loaded();
-        ps_install_framework_compat_hooks_if_loaded();
+        if (!isSafeMode) {
+            pt_install_graphics_hooks_if_loaded();
+            ps_install_webkit_hooks_if_loaded();
+            ps_install_webkit_network_hooks_if_loaded();
+            ps_install_avcapture_hooks_if_loaded();
+            ps_install_corelocation_hooks_if_loaded();
+            ps_install_framework_compat_hooks_if_loaded();
+        }
+        if (installBypassHooks) {
+            ps_install_uifont_hooks_if_loaded();
+            ps_install_quicklook_hooks_if_loaded();
+            ps_install_audio_session_port_hooks();
+            ps_install_avfoundation_audio_unit_hooks_if_loaded();
+            ps_install_corehaptics_hooks_if_loaded();
+            ps_install_coretelephony_hooks_if_loaded();
+            ps_install_app_attest_hooks_if_loaded();
+            ps_install_coremotion_hooks_if_loaded();
+            ps_install_local_auth_hooks_if_loaded();
+            ps_install_game_controller_hooks_if_loaded();
+            ps_install_jscontext_hooks_if_loaded();
+        }
     } while (s_tls_needs_rescan);
     uint64_t end_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
     uint32_t end_ic = _dyld_image_count();
@@ -3470,6 +3470,22 @@ void ps_notify_dynamic_image_loaded(void) {
 __attribute__((visibility("hidden")))
 void ps_install_dynamic_system_bundle_hooks(void) {
     ps_install_dynamic_system_bundle_hooks_internal(YES);
+}
+
+__attribute__((visibility("hidden")))
+void ps_enable_dynamic_feature_hooks(void) {
+    ps_install_dynamic_system_bundle_hooks_internal(YES);
+    atomic_store_explicit(&s_ps_dynamic_hooks_ready, true, memory_order_release);
+    static dispatch_once_t observerOnce;
+    dispatch_once(&observerOnce, ^{
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSBundleDidLoadNotification
+                                                          object:nil
+                                                           queue:nil
+                                                      usingBlock:^(NSNotification * _Nonnull note) {
+            (void)note;
+            ps_install_dynamic_system_bundle_hooks();
+        }];
+    });
 }
 
 

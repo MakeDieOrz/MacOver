@@ -462,6 +462,47 @@ static void *ps_vcam_create_420_from_bgra(void *bgraPB, uint32_t targetFmt) {
     return dstPB;
 }
 
+static CGImageRef ps_vcam_create_cgimage_from_bgra_pixel_buffer(void *bgraPB) CF_RETURNS_RETAINED {
+    ps_vcam_ensure_cm_cv_api();
+    if (bgraPB == NULL || !s_cm_cv_api.resolved ||
+        s_cm_cv_api.pbWidth == NULL || s_cm_cv_api.pbHeight == NULL ||
+        s_cm_cv_api.pbBase == NULL || s_cm_cv_api.pbBPR == NULL) {
+        return NULL;
+    }
+    size_t w = s_cm_cv_api.pbWidth(bgraPB);
+    size_t h = s_cm_cv_api.pbHeight(bgraPB);
+    if (w < 2U || h < 2U) {
+        return NULL;
+    }
+    if (s_cm_cv_api.pbLock(bgraPB, 1ULL) != 0) {
+        return NULL;
+    }
+    const uint8_t *srcBase = (const uint8_t *)s_cm_cv_api.pbBase(bgraPB);
+    size_t srcBPR = s_cm_cv_api.pbBPR(bgraPB);
+    CGImageRef img = NULL;
+    if (srcBase != NULL && srcBPR >= w * 4U) {
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (cs != NULL) {
+            size_t dstBPR = w * 4U;
+            CGBitmapInfo bitmapInfo = (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst);
+            CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, dstBPR, cs, bitmapInfo);
+            CGColorSpaceRelease(cs);
+            if (ctx != NULL) {
+                uint8_t *dstBase = (uint8_t *)CGBitmapContextGetData(ctx);
+                if (dstBase != NULL) {
+                    for (size_t row = 0U; row < h; row++) {
+                        memcpy(dstBase + row * dstBPR, srcBase + row * srcBPR, dstBPR);
+                    }
+                    img = CGBitmapContextCreateImage(ctx);
+                }
+                CGContextRelease(ctx);
+            }
+        }
+    }
+    s_cm_cv_api.pbUnlock(bgraPB, 1ULL);
+    return img;
+}
+
 static CGImageRef ps_vcam_create_placeholder_cgimage(void) {
     size_t w = 640U;
     size_t h = 480U;
@@ -915,6 +956,7 @@ __attribute__((visibility("hidden")))
     NSMutableArray *_virtualInputs;
     NSMutableArray *_trackedOutputs;
     NSHashTable *_previewLayers;
+    dispatch_queue_t _tickQueue;
     dispatch_source_t _timer;
     BOOL _virtuallyRunning;
     uint64_t _frameCounter;
@@ -939,6 +981,7 @@ __attribute__((visibility("hidden")))
         _virtualInputs = [NSMutableArray array];
         _trackedOutputs = [NSMutableArray array];
         _previewLayers = [NSHashTable weakObjectsHashTable];
+        _tickQueue = dispatch_queue_create("com.apple.avfoundation.session.feed", DISPATCH_QUEUE_SERIAL);
         _currentFPS = 15;
     }
     return self;
@@ -1185,25 +1228,37 @@ static void ps_vcam_emit_tick(id session, PSVirtualSessionController *ctrl) {
     ps_vcam_refresh_media_cache_if_needed(cfg);
 
     os_unfair_lock_lock(&ctrl->_lock);
-    NSArray *outputs = [ctrl->_trackedOutputs copy];
-    NSArray *layers = [ctrl->_previewLayers allObjects];
-    uint64_t frameSeq = ++ctrl->_frameCounter;
+    BOOL isRunning = ctrl->_virtuallyRunning;
+    NSArray *outputs = isRunning ? [ctrl->_trackedOutputs copy] : nil;
+    NSArray *layers = isRunning ? [ctrl->_previewLayers allObjects] : nil;
+    uint64_t frameSeq = isRunning ? (++ctrl->_frameCounter) : ctrl->_frameCounter;
     os_unfair_lock_unlock(&ctrl->_lock);
+    if (!isRunning) {
+        return;
+    }
 
     CGImageRef previewCG = NULL;
     void *videoFramePB = ps_vcam_next_video_pixel_buffer(ctrl, cfg);
+    if (layers.count > 0 && videoFramePB != NULL) {
+        previewCG = ps_vcam_create_cgimage_from_bgra_pixel_buffer(videoFramePB);
+    }
     CGImageRef staticCG = NULL;
-    void *fallbackBGRA = ps_vcam_retain_pixel_buffer_for_format(kPTPixelFormatBGRA, &staticCG);
-    previewCG = staticCG;
-    if (videoFramePB != NULL && previewCG == NULL && s_cm_cv_api.pbRelease != NULL) {
-        // Keep static preview CGImage as fallback
+    void *fallbackBGRA = ps_vcam_retain_pixel_buffer_for_format(
+        kPTPixelFormatBGRA, (layers.count > 0 && previewCG == NULL) ? &staticCG : NULL
+    );
+    if (previewCG == NULL) {
         previewCG = staticCG;
+    } else if (staticCG != NULL) {
+        CGImageRelease(staticCG);
     }
 
     ps_vcam_update_preview_layers(layers, previewCG, YES);
     if (previewCG != NULL) {
         CGImageRelease(previewCG);
     }
+
+    void *video420fPB = NULL;
+    void *video420vPB = NULL;
 
     Class videoOutCls = objc_getClass("AVCaptureVideoDataOutput");
     Class metaOutCls = objc_getClass("AVCaptureMetadataOutput");
@@ -1232,9 +1287,26 @@ static void ps_vcam_emit_tick(id session, PSVirtualSessionController *ctrl) {
             }
             uint32_t fmt = ps_vcam_requested_pixel_format(output);
             void *pb = NULL;
-            if (videoFramePB != NULL && fmt == kPTPixelFormatBGRA) {
-                pb = s_cm_cv_api.pbRetain(videoFramePB);
-            } else {
+            if (videoFramePB != NULL) {
+                if (fmt == kPTPixelFormatBGRA) {
+                    pb = s_cm_cv_api.pbRetain(videoFramePB);
+                } else if (fmt == kPTPixelFormat420f) {
+                    if (video420fPB == NULL) {
+                        video420fPB = ps_vcam_create_420_from_bgra(videoFramePB, kPTPixelFormat420f);
+                    }
+                    if (video420fPB != NULL) {
+                        pb = s_cm_cv_api.pbRetain(video420fPB);
+                    }
+                } else if (fmt == kPTPixelFormat420v) {
+                    if (video420vPB == NULL) {
+                        video420vPB = ps_vcam_create_420_from_bgra(videoFramePB, kPTPixelFormat420v);
+                    }
+                    if (video420vPB != NULL) {
+                        pb = s_cm_cv_api.pbRetain(video420vPB);
+                    }
+                }
+            }
+            if (pb == NULL) {
                 pb = ps_vcam_retain_pixel_buffer_for_format(fmt, NULL);
             }
             if (pb == NULL && fallbackBGRA != NULL) {
@@ -1301,6 +1373,12 @@ static void ps_vcam_emit_tick(id session, PSVirtualSessionController *ctrl) {
         }
     }
 
+    if (video420fPB != NULL && s_cm_cv_api.pbRelease != NULL) {
+        s_cm_cv_api.pbRelease(video420fPB);
+    }
+    if (video420vPB != NULL && s_cm_cv_api.pbRelease != NULL) {
+        s_cm_cv_api.pbRelease(video420vPB);
+    }
     if (videoFramePB != NULL && s_cm_cv_api.pbRelease != NULL) {
         s_cm_cv_api.pbRelease(videoFramePB);
     }
@@ -1326,7 +1404,7 @@ static void ps_vcam_start_session_timer(id session, PSVirtualSessionController *
     }
     ctrl->_virtuallyRunning = YES;
     ctrl->_currentFPS = fps;
-    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_queue_t q = ctrl->_tickQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
     if (timer != nil) {
         dispatch_source_set_timer(timer,
@@ -1357,12 +1435,25 @@ static void ps_vcam_stop_session_timer(PSVirtualSessionController *ctrl) {
         ctrl->_timer = nil;
     }
     NSArray *layers = [ctrl->_previewLayers allObjects];
+    dispatch_queue_t tickQueue = ctrl->_tickQueue;
     os_unfair_lock_unlock(&ctrl->_lock);
+    if (tickQueue != nil) {
+        dispatch_async(tickQueue, ^{
+            os_unfair_lock_lock(&ctrl->_lock);
+            BOOL stopped = !ctrl->_virtuallyRunning;
+            os_unfair_lock_unlock(&ctrl->_lock);
+            if (stopped) {
+                ctrl->_assetReader = nil;
+                ctrl->_assetOutput = nil;
+            }
+        });
+    }
     ps_vcam_update_preview_layers(layers, NULL, NO);
 }
 
 __attribute__((visibility("hidden")))
 @interface PSSwizzleHooks (PlayShadowVirtualCamFeed)
+- (id) pm_ps_vcam_initWithSession:(id)session __attribute__((objc_method_family(init)));
 @end
 
 @implementation PSSwizzleHooks (PlayShadowVirtualCamFeed)
@@ -1570,15 +1661,15 @@ __attribute__((visibility("hidden")))
     return layer;
 }
 
-- (id) pm_ps_vcam_initWithSession:(id)session {
-    id layer = [self pm_ps_vcam_initWithSession:session];
-    if (layer != nil && session != nil) {
+- (id) pm_ps_vcam_initWithSession:(id)session __attribute__((objc_method_family(init))) {
+    self = [self pm_ps_vcam_initWithSession:session];
+    if (self != nil && session != nil) {
         PSVirtualSessionController *ctrl = ps_vcam_session_ctrl(session, YES);
         os_unfair_lock_lock(&ctrl->_lock);
-        [ctrl->_previewLayers addObject:layer];
+        [ctrl->_previewLayers addObject:self];
         os_unfair_lock_unlock(&ctrl->_lock);
     }
-    return layer;
+    return self;
 }
 
 - (void) pm_ps_vcam_layer_setSession:(id)session {

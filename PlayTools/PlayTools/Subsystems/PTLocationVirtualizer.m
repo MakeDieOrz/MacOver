@@ -215,9 +215,11 @@ static id ps_build_virtual_cllocation_raw(double lat,
     if (srcInfoCls != Nil) {
         SEL srcInitSel = sel_registerName("initWithSoftwareSimulationState:andExternalAccessoryState:");
         if ([srcInfoCls instancesRespondToSelector:srcInitSel]) {
+            typedef id __attribute__((ns_returns_retained)) (*pt_src_init_fn)(
+                id __attribute__((ns_consumed)), SEL, BOOL, BOOL);
             id allocSrc = [srcInfoCls alloc];
             if (allocSrc != nil) {
-                srcInfo = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(allocSrc, srcInitSel, NO, NO);
+                srcInfo = ((pt_src_init_fn)objc_msgSend)(allocSrc, srcInitSel, NO, NO);
             }
         }
     }
@@ -227,9 +229,11 @@ static id ps_build_virtual_cllocation_raw(double lat,
         "initWithCoordinate:altitude:horizontalAccuracy:verticalAccuracy:course:courseAccuracy:speed:speedAccuracy:timestamp:sourceInfo:"
     );
     if (srcInfo != nil && [locCls instancesRespondToSelector:fullSrcSel]) {
+        typedef id __attribute__((ns_returns_retained)) (*pt_loc_init_full_src_fn)(
+            id __attribute__((ns_consumed)), SEL, pt_cl_coord2d_t, double, double, double, double, double, double, double, NSDate *, id);
         id allocLoc = [locCls alloc];
         if (allocLoc != nil) {
-            result = ((id (*)(id, SEL, pt_cl_coord2d_t, double, double, double, double, double, double, double, NSDate *, id))objc_msgSend)(
+            result = ((pt_loc_init_full_src_fn)objc_msgSend)(
                 allocLoc, fullSrcSel, coord, alt, hAcc, vAcc, course, courseAcc, speed, speedAcc, ts, srcInfo
             );
         }
@@ -240,9 +244,11 @@ static id ps_build_virtual_cllocation_raw(double lat,
             "initWithCoordinate:altitude:horizontalAccuracy:verticalAccuracy:course:speed:timestamp:"
         );
         if ([locCls instancesRespondToSelector:fullSel]) {
+            typedef id __attribute__((ns_returns_retained)) (*pt_loc_init_full_fn)(
+                id __attribute__((ns_consumed)), SEL, pt_cl_coord2d_t, double, double, double, double, double, NSDate *);
             id allocLoc = [locCls alloc];
             if (allocLoc != nil) {
-                result = ((id (*)(id, SEL, pt_cl_coord2d_t, double, double, double, double, double, NSDate *))objc_msgSend)(
+                result = ((pt_loc_init_full_fn)objc_msgSend)(
                     allocLoc, fullSel, coord, alt, hAcc, vAcc, course, speed, ts
                 );
             }
@@ -252,9 +258,11 @@ static id ps_build_virtual_cllocation_raw(double lat,
     if (result == nil) {
         SEL simpleSel = sel_registerName("initWithLatitude:longitude:");
         if ([locCls instancesRespondToSelector:simpleSel]) {
+            typedef id __attribute__((ns_returns_retained)) (*pt_loc_init_simple_fn)(
+                id __attribute__((ns_consumed)), SEL, double, double);
             id allocLoc = [locCls alloc];
             if (allocLoc != nil) {
-                result = ((id (*)(id, SEL, double, double))objc_msgSend)(allocLoc, simpleSel, lat, lon);
+                result = ((pt_loc_init_simple_fn)objc_msgSend)(allocLoc, simpleSel, lat, lon);
             }
         }
     }
@@ -484,6 +492,7 @@ BOOL pt_virtual_location_get_current(double *outLat,
 __attribute__((visibility("hidden")))
 @interface PSVirtualLocationUpdaterState : NSObject {
 @public
+    os_unfair_lock _lock;
     dispatch_queue_t _queue;
     void (^_origHandler)(id update);
     BOOL _isHistorical;
@@ -496,6 +505,13 @@ __attribute__((visibility("hidden")))
 @implementation PSVirtualLocationUpdaterState
 + (void)load {
     pt_register_hidden_class("PSVirtualLocationUpdaterState");
+}
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+    }
+    return self;
 }
 @end
 
@@ -541,9 +557,11 @@ static id ps_build_virtual_clupdate(id location) {
     if (m != NULL) {
         const char *enc = method_getTypeEncoding(m);
         if (enc != NULL && strchr(enc, 'Q') != NULL) {
+            typedef id __attribute__((ns_returns_retained)) (*pt_upd_init_fn)(
+                id __attribute__((ns_consumed)), SEL, id, uint64_t);
             id allocUpd = [updCls alloc];
             if (allocUpd != nil) {
-                id upd = ((id (*)(id, SEL, id, uint64_t))objc_msgSend)(allocUpd, initSel, location, 0ULL);
+                id upd = ((pt_upd_init_fn)objc_msgSend)(allocUpd, initSel, location, 0ULL);
                 if (upd != nil) {
                     objc_setAssociatedObject(upd, &kPSCLVirtualObjectTagKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     objc_setAssociatedObject(upd, &kPSCLUpdateOverrideLocKey, location, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -616,14 +634,24 @@ static void ps_cl_deliver_to_updater(id updater, id loc) {
         return;
     }
     PSVirtualLocationUpdaterState *state = objc_getAssociatedObject(updater, &kPSCLUpdaterStateKey);
-    if (state == nil || !state->_active || state->_origHandler == nil) {
+    if (state == nil) {
         return;
     }
-    if (state->_isHistorical && state->_historicalDelivered) {
+    os_unfair_lock_lock(&state->_lock);
+    BOOL canDeliver = (state->_active && state->_origHandler != nil &&
+                       !(state->_isHistorical && state->_historicalDelivered));
+    os_unfair_lock_unlock(&state->_lock);
+    if (!canDeliver) {
         return;
     }
     id upd = ps_build_virtual_clupdate(loc);
     if (upd == nil) {
+        return;
+    }
+    os_unfair_lock_lock(&state->_lock);
+    if (!state->_active || state->_origHandler == nil ||
+        (state->_isHistorical && state->_historicalDelivered)) {
+        os_unfair_lock_unlock(&state->_lock);
         return;
     }
     dispatch_queue_t q = state->_queue ?: dispatch_get_main_queue();
@@ -633,6 +661,7 @@ static void ps_cl_deliver_to_updater(id updater, id loc) {
         state->_historicalDelivered = YES;
         sendHistoricalEnd = YES;
     }
+    os_unfair_lock_unlock(&state->_lock);
     dispatch_async(q, ^{
         handler(upd);
         if (sendHistoricalEnd) {
@@ -675,14 +704,21 @@ static void ps_cl_ensure_timer_running(void) {
                         SEL pauseOrigSel = sel_registerName("pm_ps_cl_updater_pause");
                         for (id upd in updaters) {
                             PSVirtualLocationUpdaterState *st = objc_getAssociatedObject(upd, &kPSCLUpdaterStateKey);
-                            if (st != nil && st->_realRunning) {
+                            if (st == nil) {
+                                continue;
+                            }
+                            os_unfair_lock_lock(&st->_lock);
+                            BOOL wasReal = st->_realRunning;
+                            dispatch_queue_t uq = nil;
+                            if (wasReal) {
                                 st->_realRunning = NO;
-                                if ([upd respondsToSelector:pauseOrigSel]) {
-                                    dispatch_queue_t uq = st->_queue ?: dispatch_get_main_queue();
-                                    dispatch_async(uq, ^{
-                                        ((void (*)(id, SEL))objc_msgSend)(upd, pauseOrigSel);
-                                    });
-                                }
+                                uq = st->_queue ?: dispatch_get_main_queue();
+                            }
+                            os_unfair_lock_unlock(&st->_lock);
+                            if (wasReal && [upd respondsToSelector:pauseOrigSel]) {
+                                dispatch_async(uq, ^{
+                                    ((void (*)(id, SEL))objc_msgSend)(upd, pauseOrigSel);
+                                });
                             }
                         }
                     }
@@ -724,9 +760,20 @@ static void ps_cl_ensure_timer_running(void) {
                             SEL resumeOrigSel = sel_registerName("pm_ps_cl_updater_resume");
                             for (id upd in updaters) {
                                 PSVirtualLocationUpdaterState *st = objc_getAssociatedObject(upd, &kPSCLUpdaterStateKey);
-                                if (st != nil && st->_active && !st->_realRunning && [upd respondsToSelector:resumeOrigSel]) {
+                                if (st == nil) {
+                                    continue;
+                                }
+                                os_unfair_lock_lock(&st->_lock);
+                                BOOL shouldResume = (st->_active && !st->_realRunning);
+                                dispatch_queue_t uq = nil;
+                                if (shouldResume && [upd respondsToSelector:resumeOrigSel]) {
                                     st->_realRunning = YES;
-                                    dispatch_queue_t uq = st->_queue ?: dispatch_get_main_queue();
+                                    uq = st->_queue ?: dispatch_get_main_queue();
+                                } else {
+                                    shouldResume = NO;
+                                }
+                                os_unfair_lock_unlock(&st->_lock);
+                                if (shouldResume) {
                                     dispatch_async(uq, ^{
                                         ((void (*)(id, SEL))objc_msgSend)(upd, resumeOrigSel);
                                     });
@@ -841,6 +888,18 @@ static void (^ps_cl_wrap_updater_handler(id updater, void (^origHandler)(id)))(i
 
 __attribute__((visibility("hidden")))
 @interface PSSwizzleHooks (PlayShadowCoreLocation)
+- (id) pm_ps_cl_loc_initWithCoder:(NSCoder *)coder __attribute__((objc_method_family(init)));
+- (id) pm_ps_cl_updater_initWithRegName:(const char *)msgName
+                         messagePayload:(id)payload
+                        locationManager:(id)mgr
+                                  queue:(dispatch_queue_t)queue
+                                handler:(void (^)(id update))handler
+                      connectionManager:(id)connMgr __attribute__((objc_method_family(init)));
+- (id) pm_ps_cl_updater_initWithRegName:(const char *)msgName
+                         messagePayload:(id)payload
+                        locationManager:(id)mgr
+                                  queue:(dispatch_queue_t)queue
+                                handler:(void (^)(id update))handler __attribute__((objc_method_family(init)));
 @end
 
 @implementation PSSwizzleHooks (PlayShadowCoreLocation)
@@ -967,21 +1026,21 @@ __attribute__((visibility("hidden")))
 
 // MARK: - CLLocation XPC Backstop & MKUserLocation
 
-- (id) pm_ps_cl_loc_initWithCoder:(NSCoder *)coder {
-    id res = [self pm_ps_cl_loc_initWithCoder:coder];
-    if (res != nil && coder != nil) {
+- (id) pm_ps_cl_loc_initWithCoder:(NSCoder *)coder __attribute__((objc_method_family(init))) {
+    self = [self pm_ps_cl_loc_initWithCoder:coder];
+    if (self != nil && coder != nil) {
         pt_virtual_loc_config_t cfg = ps_get_virtual_location_config();
         if (cfg.enabled) {
             Class xpcCoderCls = objc_getClass("NSXPCCoder");
             if (xpcCoderCls != Nil && [coder isKindOfClass:xpcCoderCls]) {
                 id vloc = nil;
                 if (ps_loc_get_or_advance_sample(-1.0, NULL, &vloc) && vloc != nil) {
-                    return vloc;
+                    self = vloc;
                 }
             }
         }
     }
-    return res;
+    return self;
 }
 
 - (id) pm_ps_mk_userLocation_location {
@@ -1002,84 +1061,92 @@ __attribute__((visibility("hidden")))
                         locationManager:(id)mgr
                                   queue:(dispatch_queue_t)queue
                                 handler:(void (^)(id update))handler
-                      connectionManager:(id)connMgr {
+                      connectionManager:(id)connMgr __attribute__((objc_method_family(init))) {
     BOOL isHist = (msgName != NULL && strcasestr(msgName, "Historical") != NULL);
     void (^wrapped)(id) = ps_cl_wrap_updater_handler(self, handler);
-    id inst = [self pm_ps_cl_updater_initWithRegName:msgName
-                                      messagePayload:payload
-                                     locationManager:mgr
-                                               queue:queue
-                                             handler:(wrapped ?: handler)
-                                   connectionManager:connMgr];
-    if (inst != nil && objc_getAssociatedObject(inst, &kPSCLUpdaterStateKey) == nil) {
+    self = [self pm_ps_cl_updater_initWithRegName:msgName
+                                   messagePayload:payload
+                                  locationManager:mgr
+                                            queue:queue
+                                          handler:(wrapped ?: handler)
+                                connectionManager:connMgr];
+    if (self != nil && objc_getAssociatedObject(self, &kPSCLUpdaterStateKey) == nil) {
         PSVirtualLocationUpdaterState *st = [[PSVirtualLocationUpdaterState alloc] init];
         st->_queue = queue ?: dispatch_get_main_queue();
         st->_origHandler = [handler copy];
         st->_isHistorical = isHist;
-        objc_setAssociatedObject(inst, &kPSCLUpdaterStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(self, &kPSCLUpdaterStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    return inst;
+    return self;
 }
 
 - (id) pm_ps_cl_updater_initWithRegName:(const char *)msgName
                          messagePayload:(id)payload
                         locationManager:(id)mgr
                                   queue:(dispatch_queue_t)queue
-                                handler:(void (^)(id update))handler {
+                                handler:(void (^)(id update))handler __attribute__((objc_method_family(init))) {
     BOOL isHist = (msgName != NULL && strcasestr(msgName, "Historical") != NULL);
     void (^wrapped)(id) = ps_cl_wrap_updater_handler(self, handler);
-    id inst = [self pm_ps_cl_updater_initWithRegName:msgName
-                                      messagePayload:payload
-                                     locationManager:mgr
-                                               queue:queue
-                                             handler:(wrapped ?: handler)];
-    if (inst != nil && objc_getAssociatedObject(inst, &kPSCLUpdaterStateKey) == nil) {
+    self = [self pm_ps_cl_updater_initWithRegName:msgName
+                                   messagePayload:payload
+                                  locationManager:mgr
+                                            queue:queue
+                                          handler:(wrapped ?: handler)];
+    if (self != nil && objc_getAssociatedObject(self, &kPSCLUpdaterStateKey) == nil) {
         PSVirtualLocationUpdaterState *st = [[PSVirtualLocationUpdaterState alloc] init];
         st->_queue = queue ?: dispatch_get_main_queue();
         st->_origHandler = [handler copy];
         st->_isHistorical = isHist;
-        objc_setAssociatedObject(inst, &kPSCLUpdaterStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(self, &kPSCLUpdaterStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    return inst;
+    return self;
 }
 
 - (void) pm_ps_cl_updater_setHandler:(void (^)(id update))handler {
     PSVirtualLocationUpdaterState *st = objc_getAssociatedObject(self, &kPSCLUpdaterStateKey);
     if (st != nil) {
-        st->_origHandler = [handler copy];
+        void (^newCopy)(id) = [handler copy];
+        void (^oldHandler)(id) = nil;
+        os_unfair_lock_lock(&st->_lock);
+        oldHandler = st->_origHandler;
+        st->_origHandler = newCopy;
+        os_unfair_lock_unlock(&st->_lock);
+        (void)oldHandler;
     }
     void (^wrapped)(id) = ps_cl_wrap_updater_handler(self, handler);
     [self pm_ps_cl_updater_setHandler:(wrapped ?: handler)];
 }
 
 - (void) pm_ps_cl_updater_resume {
+    pt_virtual_loc_config_t cfg = ps_get_virtual_location_config();
     PSVirtualLocationUpdaterState *st = objc_getAssociatedObject(self, &kPSCLUpdaterStateKey);
     if (st != nil) {
+        os_unfair_lock_lock(&st->_lock);
         st->_active = YES;
         st->_historicalDelivered = NO;
+        st->_realRunning = !cfg.enabled;
+        os_unfair_lock_unlock(&st->_lock);
         ps_cl_register_updater(self);
     }
-    pt_virtual_loc_config_t cfg = ps_get_virtual_location_config();
     if (cfg.enabled && st != nil) {
-        st->_realRunning = NO;
         id vloc = nil;
         if (ps_loc_get_or_advance_sample(-1.0, NULL, &vloc) && vloc != nil) {
             ps_cl_deliver_to_updater(self, vloc);
         }
         return;
     }
-    if (st != nil) {
-        st->_realRunning = YES;
-    }
     [self pm_ps_cl_updater_resume];
 }
 
 - (void) pm_ps_cl_updater_pause {
     PSVirtualLocationUpdaterState *st = objc_getAssociatedObject(self, &kPSCLUpdaterStateKey);
-    BOOL wasRealRunning = (st != nil && st->_realRunning);
+    BOOL wasRealRunning = NO;
     if (st != nil) {
+        os_unfair_lock_lock(&st->_lock);
+        wasRealRunning = st->_realRunning;
         st->_active = NO;
         st->_realRunning = NO;
+        os_unfair_lock_unlock(&st->_lock);
         ps_cl_unregister_updater(self);
     }
     if (ps_get_virtual_location_config().enabled && !wasRealRunning) {
@@ -1091,9 +1158,14 @@ __attribute__((visibility("hidden")))
 - (void) pm_ps_cl_updater_invalidate {
     PSVirtualLocationUpdaterState *st = objc_getAssociatedObject(self, &kPSCLUpdaterStateKey);
     if (st != nil) {
+        void (^oldHandler)(id) = nil;
+        os_unfair_lock_lock(&st->_lock);
+        oldHandler = st->_origHandler;
         st->_active = NO;
         st->_realRunning = NO;
         st->_origHandler = nil;
+        os_unfair_lock_unlock(&st->_lock);
+        (void)oldHandler;
         ps_cl_unregister_updater(self);
     }
     [self pm_ps_cl_updater_invalidate];

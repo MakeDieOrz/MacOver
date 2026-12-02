@@ -328,6 +328,7 @@ __attribute__((visibility("hidden"))) void ps_install_system_jailbreak_bypass_ho
 __attribute__((visibility("hidden"))) void ps_install_notification_center_hooks(void);
 __attribute__((visibility("hidden"))) void ps_install_bridged_scene_hooks(void);
 __attribute__((visibility("hidden"))) void ps_load_environment_bypass_hooks(void);
+__attribute__((visibility("hidden"))) void ps_enable_dynamic_feature_hooks(void);
 __attribute__((visibility("hidden"))) void ps_install_dynamic_system_bundle_hooks(void);
 __attribute__((visibility("hidden"))) void ps_install_uifont_hooks_if_loaded(void);
 __attribute__((visibility("hidden"))) void ps_install_audio_session_port_hooks(void);

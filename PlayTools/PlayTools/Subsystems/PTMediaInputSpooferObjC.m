@@ -2077,8 +2077,10 @@ static NSArray *ps_filter_capture_devices(NSArray *devices, BOOL isAppCaller) {
 
 + (id) pm_ps_av_deviceWithUniqueID:(NSString *)deviceUniqueID {
     NSString *lookupID = deviceUniqueID;
-    BOOL isAppCaller = pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    BOOL nonSystemCaller = !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    BOOL isAppCaller = pt_is_bypass_enabled() && nonSystemCaller;
+    BOOL allowVirtualCam = isAppCaller ||
+        (nonSystemCaller && ![PTSafeMode isActive] && pt_vcam_feed_is_enabled_for_position(0));
     if (isAppCaller && lookupID.length > 0) {
         NSMutableDictionary<NSString *, NSString *> *uidMap = ps_av_synth_uid_map();
         os_unfair_lock_lock(&s_av_uid_map_lock);
@@ -2095,7 +2097,7 @@ static NSArray *ps_filter_capture_devices(NSArray *devices, BOOL isAppCaller) {
             dev = nil;
         }
     }
-    if (dev == nil && isAppCaller && [deviceUniqueID isKindOfClass:[NSString class]]) {
+    if (dev == nil && allowVirtualCam && [deviceUniqueID isKindOfClass:[NSString class]]) {
         if ([deviceUniqueID isEqualToString:@"com.apple.avfoundation.avcapturedevice.built-in_video:0"]) {
             return ps_virtual_camera_for_position(1);
         }
@@ -2108,28 +2110,34 @@ static NSArray *ps_filter_capture_devices(NSArray *devices, BOOL isAppCaller) {
 
 + (NSArray *) pm_ps_av_devices {
     NSArray *devices = [self pm_ps_av_devices];
-    BOOL isAppCaller = pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    BOOL nonSystemCaller = !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    BOOL isAppCaller = pt_is_bypass_enabled() && nonSystemCaller;
+    BOOL allowVirtualCam = isAppCaller ||
+        (nonSystemCaller && ![PTSafeMode isActive] && pt_vcam_feed_is_enabled_for_position(0));
     NSArray *filtered = ps_filter_capture_devices(devices, isAppCaller);
-    return isAppCaller
+    return allowVirtualCam
         ? ps_augment_capture_devices_with_virtual_cameras(filtered, nil, nil, 0)
         : filtered;
 }
 
 + (NSArray *) pm_ps_av_devicesWithMediaType:(NSString *)mediaType {
     NSArray *devices = [self pm_ps_av_devicesWithMediaType:mediaType];
-    BOOL isAppCaller = pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    BOOL nonSystemCaller = !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    BOOL isAppCaller = pt_is_bypass_enabled() && nonSystemCaller;
+    BOOL allowVirtualCam = isAppCaller ||
+        (nonSystemCaller && ![PTSafeMode isActive] && pt_vcam_feed_is_enabled_for_position(0));
     NSArray *filtered = ps_filter_capture_devices(devices, isAppCaller);
-    return isAppCaller
+    return allowVirtualCam
         ? ps_augment_capture_devices_with_virtual_cameras(filtered, nil, mediaType, 0)
         : filtered;
 }
 
 + (id) pm_ps_av_defaultDeviceWithMediaType:(NSString *)mediaType {
     id dev = [self pm_ps_av_defaultDeviceWithMediaType:mediaType];
-    BOOL isAppCaller = pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    BOOL nonSystemCaller = !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    BOOL isAppCaller = pt_is_bypass_enabled() && nonSystemCaller;
+    BOOL allowVirtualCam = isAppCaller ||
+        (nonSystemCaller && ![PTSafeMode isActive] && pt_vcam_feed_is_enabled_for_position(0));
     if (dev != nil) {
         ps_swizzle_capture_device_class(object_getClass(dev));
         if (isAppCaller) {
@@ -2146,7 +2154,7 @@ static NSArray *ps_filter_capture_devices(NSArray *devices, BOOL isAppCaller) {
             }
         }
     }
-    if (dev == nil && isAppCaller && [mediaType isKindOfClass:[NSString class]] && [mediaType isEqualToString:@"vide"]) {
+    if (dev == nil && allowVirtualCam && [mediaType isKindOfClass:[NSString class]] && [mediaType isEqualToString:@"vide"]) {
         return ps_virtual_camera_for_position(1);
     }
     return dev;
@@ -2154,8 +2162,10 @@ static NSArray *ps_filter_capture_devices(NSArray *devices, BOOL isAppCaller) {
 
 + (id) pm_ps_av_defaultDeviceWithDeviceType:(NSString *)deviceType mediaType:(NSString *)mediaType position:(NSInteger)position {
     id dev = [self pm_ps_av_defaultDeviceWithDeviceType:deviceType mediaType:mediaType position:position];
-    BOOL isAppCaller = pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    BOOL nonSystemCaller = !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    BOOL isAppCaller = pt_is_bypass_enabled() && nonSystemCaller;
+    BOOL allowVirtualCam = isAppCaller ||
+        (nonSystemCaller && ![PTSafeMode isActive] && pt_vcam_feed_is_enabled_for_position(position));
     if (dev != nil) {
         ps_swizzle_capture_device_class(object_getClass(dev));
         if (isAppCaller) {
@@ -2171,7 +2181,7 @@ static NSArray *ps_filter_capture_devices(NSArray *devices, BOOL isAppCaller) {
             }
         }
     }
-    if (dev == nil && isAppCaller &&
+    if (dev == nil && allowVirtualCam &&
         (mediaType == nil || [mediaType isEqualToString:@"vide"]) &&
         (deviceType == nil || [deviceType isEqualToString:@"AVCaptureDeviceTypeBuiltInWideAngleCamera"])) {
         return ps_virtual_camera_for_position((position == 2) ? 2 : 1);
@@ -2201,10 +2211,12 @@ static NSArray *ps_filter_capture_devices(NSArray *devices, BOOL isAppCaller) {
 
 - (NSArray *) pm_ps_av_session_devices {
     NSArray *devices = [self pm_ps_av_session_devices];
-    BOOL isAppCaller = pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    BOOL nonSystemCaller = !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    BOOL isAppCaller = pt_is_bypass_enabled() && nonSystemCaller;
+    BOOL allowVirtualCam = isAppCaller ||
+        (nonSystemCaller && ![PTSafeMode isActive] && pt_vcam_feed_is_enabled_for_position(0));
     NSArray *filtered = ps_filter_capture_devices(devices, isAppCaller);
-    if (!isAppCaller) {
+    if (!allowVirtualCam) {
         return filtered;
     }
     NSDictionary *criteria = objc_getAssociatedObject(self, &kPSAVDiscoveryCriteriaKey);

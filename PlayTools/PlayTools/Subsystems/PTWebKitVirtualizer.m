@@ -1217,14 +1217,18 @@ static id ps_create_wk_user_script_in_world(NSString *source, id contentWorld) {
         SEL worldInitSel = NSSelectorFromString(@"initWithSource:injectionTime:forMainFrameOnly:inContentWorld:");
         id allocWorldObj = [usCls alloc];
         if (allocWorldObj != nil && [allocWorldObj respondsToSelector:worldInitSel]) {
-            return ((id (*)(id, SEL, NSString *, NSInteger, BOOL, id))objc_msgSend)(
+            typedef id __attribute__((ns_returns_retained)) (*pt_wk_init_world_script_fn)(
+                id __attribute__((ns_consumed)), SEL, NSString *, NSInteger, BOOL, id);
+            return ((pt_wk_init_world_script_fn)objc_msgSend)(
                 allocWorldObj, worldInitSel, source, 0, NO, contentWorld);
         }
     }
     SEL initSel = NSSelectorFromString(@"initWithSource:injectionTime:forMainFrameOnly:");
     id allocObj = [usCls alloc];
     if (allocObj != nil && [allocObj respondsToSelector:initSel]) {
-        return ((id (*)(id, SEL, NSString *, NSInteger, BOOL))objc_msgSend)(allocObj, initSel, source, 0, NO);
+        typedef id __attribute__((ns_returns_retained)) (*pt_wk_init_script_fn)(
+            id __attribute__((ns_consumed)), SEL, NSString *, NSInteger, BOOL);
+        return ((pt_wk_init_script_fn)objc_msgSend)(allocObj, initSel, source, 0, NO);
     }
     return nil;
 }
@@ -1592,7 +1596,9 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
 - (NSArray *) pm_wk_userScripts {
     const void *caller = __builtin_return_address(0);
     NSArray *scripts = [self pm_wk_userScripts];
-    if (scripts.count == 0 || !ps_wk_spoofing_active() || ps_is_effective_system_or_playtools_caller(caller)) {
+    BOOL hideEnvAndVFile = ps_wk_spoofing_active();
+    BOOL hideGeo = ![PTSafeMode isActive];
+    if (scripts.count == 0 || (!hideEnvAndVFile && !hideGeo) || ps_is_effective_system_or_playtools_caller(caller)) {
         return scripts;
     }
     SEL srcSel = NSSelectorFromString(@"source");
@@ -1603,9 +1609,9 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
         if ([script respondsToSelector:srcSel]) {
             NSString *src = ((NSString *(*)(id, SEL))objc_msgSend)(script, srcSel);
             if ([src isKindOfClass:[NSString class]] &&
-                ([src hasPrefix:kPSWKEnvScriptMarker] ||
-                 [src hasPrefix:kPSWKVFileScriptMarker] ||
-                 [src hasPrefix:kPSWKGeoScriptMarker])) {
+                ((hideEnvAndVFile &&
+                  ([src hasPrefix:kPSWKEnvScriptMarker] || [src hasPrefix:kPSWKVFileScriptMarker])) ||
+                 (hideGeo && [src hasPrefix:kPSWKGeoScriptMarker]))) {
                 isInternal = YES;
             }
         }
@@ -1655,11 +1661,14 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
 
 - (void) pm_wk_evaluateJavaScript:(NSString *)javaScriptString
                 completionHandler:(void (^)(id, NSError *))completionHandler {
-    if (ps_wk_spoofing_active() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
+    const void *caller = __builtin_return_address(0);
+    if (![PTSafeMode isActive] &&
+        !ps_is_effective_system_or_playtools_caller(caller) &&
         ps_should_inject_bootstrap_for_world(self, nil, nil, YES)) {
-        [self pm_wk_evaluateJavaScript:ps_build_wk_env_user_script_source()
-                     completionHandler:nil];
+        if (ps_wk_spoofing_active()) {
+            [self pm_wk_evaluateJavaScript:ps_build_wk_env_user_script_source()
+                         completionHandler:nil];
+        }
         double lat = 0, lon = 0, alt = 0, acc = 6.5, vAcc = 9.8, speed = -1, course = -1;
         if (pt_virtual_location_get_current_with_vacc(&lat, &lon, &alt, &acc, &vAcc, &speed, &course)) {
             [self pm_wk_evaluateJavaScript:ps_build_wk_geolocation_override_js(lat, lon, alt, acc, vAcc, speed, course)

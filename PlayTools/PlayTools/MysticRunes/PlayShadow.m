@@ -301,17 +301,11 @@ __attribute__((visibility("hidden"))) BOOL ps_class_defines_instance_method(Clas
     if (bypassLoaded) {
         [self loadJailbreakBypass];
         [self loadEnvironmentBypass];
-    } else if (!safeMode && [[PlaySettings shared] disableBuiltinMouse]) {
-        ps_install_notification_center_hooks();
-    }
-    if (!safeMode && !bypassLoaded) {
-        [[NSNotificationCenter defaultCenter] addObserverForName:NSBundleDidLoadNotification
-                                                          object:nil
-                                                           queue:nil
-                                                      usingBlock:^(NSNotification * _Nonnull note) {
-            (void)note;
-            ps_install_framework_compat_hooks_if_loaded();
-        }];
+    } else if (!safeMode) {
+        ps_enable_dynamic_feature_hooks();
+        if ([[PlaySettings shared] disableBuiltinMouse]) {
+            ps_install_notification_center_hooks();
+        }
     }
 }
 

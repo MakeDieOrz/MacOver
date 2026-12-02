@@ -8712,6 +8712,7 @@ int main(int argc, char *argv[]) {
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <WebKit/WebKit.h>
 #include <math.h>
 #include <objc/message.h>
 #include <stdio.h>
@@ -8723,6 +8724,7 @@ int main(int argc, char *argv[]) {
 @property (nonatomic, assign) NSInteger locationCallbacks;
 @property (nonatomic, assign) NSInteger filteredCallbacks;
 @property (nonatomic, assign) NSInteger videoFrames;
+@property (nonatomic, assign) NSInteger video420Frames;
 @property (nonatomic, assign) NSInteger qrHits;
 @property (nonatomic, copy) NSString *lastQR;
 @end
@@ -8741,10 +8743,17 @@ int main(int argc, char *argv[]) {
     }
 }
 - (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection {
-    (void)output; (void)connection;
-    if (sampleBuffer != NULL && CMSampleBufferGetImageBuffer(sampleBuffer) != NULL) {
-        self.videoFrames++;
+    (void)connection;
+    if (sampleBuffer != NULL) {
+        CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
+        if (imgBuf != NULL) {
+            self.videoFrames++;
+            if (CVPixelBufferGetPixelFormatType(imgBuf) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+                self.video420Frames++;
+            }
+        }
     }
+    (void)output;
 }
 - (void)captureOutput:(AVCaptureOutput *)output didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)metadataObjects fromConnection:(AVCaptureConnection *)connection {
     (void)output; (void)connection;
@@ -8844,17 +8853,72 @@ int main(void) {
         if (canAddOut) {
             [session addOutput:vdo];
         }
+        AVCaptureVideoDataOutput *vdo420 = [[AVCaptureVideoDataOutput alloc] init];
+        vdo420.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) };
+        [vdo420 setSampleBufferDelegate:del queue:q];
+        if ([session canAddOutput:vdo420]) {
+            [session addOutput:vdo420];
+        }
         AVCaptureMetadataOutput *metaOut = [[AVCaptureMetadataOutput alloc] init];
         [metaOut setMetadataObjectsDelegate:del queue:q];
         if ([session canAddOutput:metaOut]) {
             [session addOutput:metaOut];
         }
+        AVCaptureVideoPreviewLayer *previewLayer = [[AVCaptureVideoPreviewLayer alloc] initWithSession:session];
+        BOOL previewInitOK = (previewLayer != nil && previewLayer.session == session);
         if (canAddIn) {
+            [session startRunning];
+            [session stopRunning];
             [session startRunning];
         }
         BOOL running = [session isRunning];
 
+        // 3. CLLocation initWithCoder: round-trip (#1 ARC check)
+        BOOL coderLocOK = YES;
+        if (curLoc != nil) {
+            NSError *archErr = nil;
+            NSData *archData = [NSKeyedArchiver archivedDataWithRootObject:curLoc requiringSecureCoding:YES error:&archErr];
+            CLLocation *unarchLoc = archData
+                ? [NSKeyedUnarchiver unarchivedObjectOfClass:[CLLocation class] fromData:archData error:&archErr]
+                : nil;
+            coderLocOK = (unarchLoc != nil && isfinite(unarchLoc.coordinate.latitude));
+        }
+
+        // 4. WebKit geolocation JS hook stealth + Geolocation.prototype + bypass-OFF check (#7, #17)
+        WKWebViewConfiguration *wkCfg = [[WKWebViewConfiguration alloc] init];
+        WKWebView *webView = [[WKWebView alloc] initWithFrame:CGRectMake(0, 0, 200, 200) configuration:wkCfg];
+        __block BOOL wkGeoStealthOK = NO;
+        __block double wkGeoLat = 0.0;
+        [webView evaluateJavaScript:@"(function(){\n"
+            "  var hasProtoMarker = ('__ptGeoToStrPatched' in Function.prototype);\n"
+            "  var hasOwnGeo = (typeof navigator !== 'undefined' && navigator.geolocation) ? Object.prototype.hasOwnProperty.call(navigator.geolocation, 'getCurrentPosition') : true;\n"
+            "  var fnToStr = Function.prototype.toString.toString();\n"
+            "  var getToStr = (navigator.geolocation && navigator.geolocation.getCurrentPosition) ? navigator.geolocation.getCurrentPosition.toString() : '';\n"
+            "  window.__ptGeoTestDone = false; window.__ptGeoLat = 0;\n"
+            "  if (typeof Geolocation !== 'undefined' && Geolocation.prototype && navigator.geolocation) {\n"
+            "    Geolocation.prototype.getCurrentPosition.call(navigator.geolocation, function(p){ window.__ptGeoLat = p.coords.latitude; window.__ptGeoTestDone = true; });\n"
+            "  }\n"
+            "  return (!hasProtoMarker && !hasOwnGeo && fnToStr.indexOf('[native code]') !== -1 && getToStr.indexOf('[native code]') !== -1);\n"
+            "})()"
+                   completionHandler:^(id result, NSError *err) {
+            if (err == nil && [result respondsToSelector:@selector(boolValue)]) {
+                wkGeoStealthOK = [result boolValue];
+            }
+        }];
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.4, false);
+        __block BOOL wkGeoEvalDone = NO;
+        [webView evaluateJavaScript:@"[Boolean(window.__ptGeoTestDone), Number(window.__ptGeoLat || 0)]"
+                   completionHandler:^(id result, NSError *err) {
+            if (err == nil && [result isKindOfClass:[NSArray class]] && [(NSArray *)result count] == 2) {
+                if ([result[0] boolValue]) {
+                    wkGeoLat = [result[1] doubleValue];
+                }
+            }
+            wkGeoEvalDone = YES;
+        }];
+        for (int wi = 0; wi < 40 && !wkGeoEvalDone; wi++) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.025, false);
+        }
         [mgr stopUpdatingLocation];
         [filteredMgr stopUpdatingLocation];
         if (liveUpdater != nil && [liveUpdater respondsToSelector:NSSelectorFromString(@"invalidate")]) {
@@ -8871,6 +8935,7 @@ int main(void) {
             @"vAccDecoupled": @(vAccDecoupled),
             @"stationaryOK": @(stationaryOK),
             @"isSimulatedBySoftware": @(isSim),
+            @"coderLocOK": @(coderLocOK),
             @"locationCallbacks": @(del.locationCallbacks),
             @"filteredCallbacks": @(del.filteredCallbacks),
             @"delegateLat": @(del.delegateLat),
@@ -8882,12 +8947,16 @@ int main(void) {
             @"updaterUnavailable": @(updaterUnavailable),
             @"hasBackCam": @((BOOL)(backCam != nil)),
             @"hasVirtualInput": @((BOOL)(input != nil)),
+            @"previewInitOK": @(previewInitOK),
             @"canAddIn": @(canAddIn),
             @"canAddOut": @(canAddOut),
             @"sessionRunning": @(running),
             @"videoFrames": @(del.videoFrames),
+            @"video420Frames": @(del.video420Frames),
             @"qrHits": @(del.qrHits),
-            @"lastQR": del.lastQR ?: @""
+            @"lastQR": del.lastQR ?: @"",
+            @"wkGeoStealthOK": @(wkGeoStealthOK),
+            @"wkGeoLat": @(wkGeoLat),
         };
         NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
         printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
@@ -8908,6 +8977,7 @@ int main(void) {
             "-framework", "AVFoundation",
             "-framework", "CoreMedia",
             "-framework", "CoreVideo",
+            "-framework", "WebKit",
             "-Wl,-needed_framework,PlayTools",
             "-Wl,-rpath,@executable_path/Frameworks",
             f"-Wl,-rpath,{fw_parent18}",
@@ -8958,6 +9028,39 @@ int main(void) {
         proc18_live = run_cmd([str(b18_bin)], env=env18_live, check=False)
         info18_live = parse_harness_json(proc18_live.stdout) if proc18_live.returncode == 0 else {"stderr": proc18_live.stderr}
 
+        plist18_nobypass_dir = iso_root_18 / "Library/Containers/app.makedie.MacOver/AppSettingsNoBypass"
+        plist18_nobypass_dir.mkdir(parents=True, exist_ok=True)
+        plist18_nobypass = plist18_nobypass_dir / "app.makedie.harness.sim.plist"
+        with open(plist18_nobypass, "wb") as fp:
+            plistlib.dump({
+                "bypass": False,
+                "virtualLocationEnabled": True,
+                "virtualLocationLatitude": 39.9075,
+                "virtualLocationLongitude": 116.3912,
+                "virtualLocationAltitude": 44.0,
+                "virtualLocationHorizontalAccuracy": 5.0,
+                "virtualLocationJitterMeters": 1.0,
+                "virtualCameraEnabled": True,
+                "virtualCameraSourceType": "qrText",
+                "virtualCameraDetectedQRPayload": "https://example.test/qr",
+                "virtualCameraDetectedBarcodeType": "org.iso.QRCode",
+                "virtualCameraFPS": 15,
+                "virtualCameraPosition": "both",
+            }, fp)
+
+        env18_nobypass = make_env(
+            data_home_18, plist18_nobypass, work_dir / "tmp_s18_nobypass", work_dir / "marker_18_nobypass.txt",
+            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.sim",
+            PLAYTOOLS_SAFE_MODE="0",
+            PLAYTOOLS_VIRTUAL_CAMERA_IMAGE=str(cam_img_path),
+        )
+        proc18_nobypass = run_cmd([str(b18_bin)], env=env18_nobypass, check=False)
+        info18_nobypass = (
+            parse_harness_json(proc18_nobypass.stdout)
+            if proc18_nobypass.returncode == 0
+            else {"stderr": proc18_nobypass.stderr}
+        )
+
         env18_safe = make_env(
             data_home_18, plist18, work_dir / "tmp_s18_safe", work_dir / "marker_18_safe.txt",
             APP_SANDBOX_CONTAINER_ID="app.makedie.harness.sim",
@@ -8977,6 +9080,7 @@ int main(void) {
             info18_live.get("vAccDecoupled") is True,
             info18_live.get("stationaryOK") is True,
             info18_live.get("isSimulatedBySoftware") is False,
+            info18_live.get("coderLocOK") is True,
             info18_live.get("locationCallbacks", 0) >= 1,
             info18_live.get("filteredCallbacks", 0) == 1,
             abs(float(info18_live.get("delegateLat", 0.0)) - 39.9075) < 0.01,
@@ -8987,17 +9091,31 @@ int main(void) {
             info18_live.get("updaterUnavailable") is False,
             info18_live.get("hasBackCam") is True,
             info18_live.get("hasVirtualInput") is True,
+            info18_live.get("previewInitOK") is True,
             info18_live.get("canAddIn") is True,
             info18_live.get("canAddOut") is True,
             info18_live.get("sessionRunning") is True,
             info18_live.get("videoFrames", 0) >= 1,
+            info18_live.get("video420Frames", 0) >= 1,
             info18_live.get("qrHits", 0) >= 1,
             info18_live.get("lastQR") == "https://example.test/qr",
+            info18_live.get("wkGeoStealthOK") is True,
+            abs(float(info18_live.get("wkGeoLat", 0.0)) - 39.9075) < 0.01,
+            proc18_nobypass.returncode == 0,
+            info18_nobypass.get("locServicesEnabled") is True,
+            abs(float(info18_nobypass.get("curLat", 0.0)) - 39.9075) < 0.01,
+            info18_nobypass.get("locationCallbacks", 0) >= 1,
+            info18_nobypass.get("hasBackCam") is True,
+            info18_nobypass.get("hasVirtualInput") is True,
+            info18_nobypass.get("videoFrames", 0) >= 1,
+            info18_nobypass.get("video420Frames", 0) >= 1,
+            info18_nobypass.get("wkGeoStealthOK") is True,
+            abs(float(info18_nobypass.get("wkGeoLat", 0.0)) - 39.9075) < 0.01,
             proc18_safe.returncode == 0,
             info18_safe.get("videoFrames", 0) == 0,
             info18_safe.get("qrHits", 0) == 0,
         ]
-        payload18 = {"live": info18_live, "safe": info18_safe}
+        payload18 = {"live": info18_live, "noBypass": info18_nobypass, "safe": info18_safe}
         res18 = ScenarioResult(
             name="18. Live Virtual Location (CoreLocation) & Virtual Camera Feed (Video/QR) + Safe Mode",
             passed=all(checks18),
