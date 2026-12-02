@@ -4859,14 +4859,20 @@ def run_scenarios(
             env=base_env(marker1, HARNESS_SLEEP_SECS="3.5"),
         )
         host_crumb_seen_during_launch = False
-        poll_deadline = time.monotonic() + 2.5
-        while time.monotonic() < poll_deadline:
-            if real_crumb_path.exists():
-                host_crumb_seen_during_launch = True
-                break
-            if proc1.poll() is not None:
-                break
-            time.sleep(0.05)
+        stop_crumb_watch = threading.Event()
+
+        def watch_crumb() -> None:
+            nonlocal host_crumb_seen_during_launch
+            while not stop_crumb_watch.is_set():
+                if real_crumb_path.exists():
+                    host_crumb_seen_during_launch = True
+                    return
+                if proc1.poll() is not None:
+                    return
+                stop_crumb_watch.wait(0.02)
+
+        crumb_watcher = threading.Thread(target=watch_crumb, daemon=True)
+        crumb_watcher.start()
         try:
             stdout1, stderr1 = proc1.communicate(timeout=60)
         except subprocess.TimeoutExpired:
@@ -4880,6 +4886,9 @@ def run_scenarios(
             )
             chain_items.append((1, res1, []))
             return chain_items
+        finally:
+            stop_crumb_watch.set()
+            crumb_watcher.join(timeout=1.0)
         if proc1.returncode != 0:
             res1 = ScenarioResult(
                 name="1. Normal launch, injection & stability breadcrumb clear",
