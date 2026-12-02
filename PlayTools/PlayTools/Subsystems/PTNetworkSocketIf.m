@@ -5,6 +5,7 @@
 
 #import "PSInternal.h"
 #import "PTDetectionRules.h"
+#import "PTFSInternal.h"
 #import "PTRegistration.h"
 #import "PTSystemSpooferInternal.h"
 #import "PTTelemetryShm.h"
@@ -1534,11 +1535,14 @@ static int pt_bind(int socket, const struct sockaddr *address, socklen_t address
     return pt_network_bind_with_caller(socket, address, address_len, -1, __builtin_return_address(0));
 }
 
-__attribute__((visibility("hidden")))
-int pt_network_connect_with_caller(int socket,
+extern int pt_orig_connect_nocancel(int, const struct sockaddr *, socklen_t)
+    __asm__("_connect$NOCANCEL") __attribute__((weak_import));
+
+static int pt_network_connect_impl(int socket,
                                    const struct sockaddr *address,
                                    socklen_t address_len,
                                    int raw_syscall_num,
+                                   BOOL nocancel,
                                    const void *caller) {
     if (pt_is_hidden_fd(socket) && !ps_is_effective_system_or_playtools_caller(caller)) {
         errno = EBADF;
@@ -1557,9 +1561,14 @@ int pt_network_connect_with_caller(int socket,
     }
     const struct sockaddr *use_addr = (prep > 0) ? (const struct sockaddr *)&mapped : address;
     socklen_t use_len = (prep > 0) ? mapped_len : address_len;
-    int ret = (raw_syscall_num >= 0)
-        ? (int)pt_orig_syscall(raw_syscall_num, (uintptr_t)socket, (uintptr_t)use_addr, (uintptr_t)use_len, 0, 0, 0, 0, 0)
-        : connect(socket, use_addr, use_len);
+    int ret;
+    if (raw_syscall_num >= 0) {
+        ret = (int)pt_orig_syscall(raw_syscall_num, (uintptr_t)socket, (uintptr_t)use_addr, (uintptr_t)use_len, 0, 0, 0, 0, 0);
+    } else if (nocancel && &pt_orig_connect_nocancel != NULL) {
+        ret = pt_orig_connect_nocancel(socket, use_addr, use_len);
+    } else {
+        ret = connect(socket, use_addr, use_len);
+    }
     int saved_err = errno;
     pt_end_unix_fchdir(&guard);
     if (ret == 0 || (ret < 0 && saved_err == EINPROGRESS)) {
@@ -1574,8 +1583,21 @@ int pt_network_connect_with_caller(int socket,
     return ret;
 }
 
+__attribute__((visibility("hidden")))
+int pt_network_connect_with_caller(int socket,
+                                   const struct sockaddr *address,
+                                   socklen_t address_len,
+                                   int raw_syscall_num,
+                                   const void *caller) {
+    return pt_network_connect_impl(socket, address, address_len, raw_syscall_num, NO, caller);
+}
+
 static int pt_connect(int socket, const struct sockaddr *address, socklen_t address_len) {
-    return pt_network_connect_with_caller(socket, address, address_len, -1, __builtin_return_address(0));
+    return pt_network_connect_impl(socket, address, address_len, -1, NO, __builtin_return_address(0));
+}
+
+static int pt_connect_nocancel(int socket, const struct sockaddr *address, socklen_t address_len) {
+    return pt_network_connect_impl(socket, address, address_len, -1, YES, __builtin_return_address(0));
 }
 
 __attribute__((visibility("hidden")))
@@ -1692,20 +1714,30 @@ static int pt_connectx(int socket,
                                            -1, __builtin_return_address(0));
 }
 
-__attribute__((visibility("hidden")))
-int pt_network_accept_with_caller(int socket,
+extern int pt_orig_accept_nocancel(int, struct sockaddr *, socklen_t *)
+    __asm__("_accept$NOCANCEL") __attribute__((weak_import));
+extern ssize_t pt_orig_sendto_nocancel(int, const void *, size_t, int, const struct sockaddr *, socklen_t)
+    __asm__("_sendto$NOCANCEL") __attribute__((weak_import));
+
+static int pt_network_accept_impl(int socket,
                                   struct sockaddr * __restrict address,
                                   socklen_t * __restrict address_len,
                                   int raw_syscall_num,
+                                  BOOL nocancel,
                                   const void *caller) {
     if (pt_is_hidden_fd(socket) && !ps_is_effective_system_or_playtools_caller(caller)) {
         errno = EBADF;
         return -1;
     }
     socklen_t caller_cap = (address_len != NULL) ? *address_len : 0;
-    int ret = (raw_syscall_num >= 0)
-        ? (int)pt_orig_syscall(raw_syscall_num, (uintptr_t)socket, (uintptr_t)address, (uintptr_t)address_len, 0, 0, 0, 0, 0)
-        : accept(socket, address, address_len);
+    int ret;
+    if (raw_syscall_num >= 0) {
+        ret = (int)pt_orig_syscall(raw_syscall_num, (uintptr_t)socket, (uintptr_t)address, (uintptr_t)address_len, 0, 0, 0, 0, 0);
+    } else if (nocancel && &pt_orig_accept_nocancel != NULL) {
+        ret = pt_orig_accept_nocancel(socket, address, address_len);
+    } else {
+        ret = accept(socket, address, address_len);
+    }
     if (ret >= 0) {
         pt_unix_copy_local_for_accept(socket, ret);
         if (address != NULL && address_len != NULL) {
@@ -1715,18 +1747,31 @@ int pt_network_accept_with_caller(int socket,
     return ret;
 }
 
-static int pt_accept(int socket, struct sockaddr * __restrict address, socklen_t * __restrict address_len) {
-    return pt_network_accept_with_caller(socket, address, address_len, -1, __builtin_return_address(0));
+__attribute__((visibility("hidden")))
+int pt_network_accept_with_caller(int socket,
+                                  struct sockaddr * __restrict address,
+                                  socklen_t * __restrict address_len,
+                                  int raw_syscall_num,
+                                  const void *caller) {
+    return pt_network_accept_impl(socket, address, address_len, raw_syscall_num, NO, caller);
 }
 
-__attribute__((visibility("hidden")))
-ssize_t pt_network_sendto_with_caller(int socket,
+static int pt_accept(int socket, struct sockaddr * __restrict address, socklen_t * __restrict address_len) {
+    return pt_network_accept_impl(socket, address, address_len, -1, NO, __builtin_return_address(0));
+}
+
+static int pt_accept_nocancel(int socket, struct sockaddr * __restrict address, socklen_t * __restrict address_len) {
+    return pt_network_accept_impl(socket, address, address_len, -1, YES, __builtin_return_address(0));
+}
+
+static ssize_t pt_network_sendto_impl(int socket,
                                       const void *buffer,
                                       size_t length,
                                       int flags,
                                       const struct sockaddr *dest_addr,
                                       socklen_t dest_len,
                                       int raw_syscall_num,
+                                      BOOL nocancel,
                                       const void *caller) {
     if (pt_is_hidden_fd(socket) && !ps_is_effective_system_or_playtools_caller(caller)) {
         errno = EBADF;
@@ -1743,13 +1788,30 @@ ssize_t pt_network_sendto_with_caller(int socket,
     }
     const struct sockaddr *use_addr = (prep > 0) ? (const struct sockaddr *)&mapped : dest_addr;
     socklen_t use_len = (prep > 0) ? mapped_len : dest_len;
-    ssize_t ret = (raw_syscall_num >= 0)
-        ? (ssize_t)pt_orig_syscall(raw_syscall_num, (uintptr_t)socket, (uintptr_t)buffer, (uintptr_t)length, (uintptr_t)flags, (uintptr_t)use_addr, (uintptr_t)use_len, 0, 0)
-        : sendto(socket, buffer, length, flags, use_addr, use_len);
+    ssize_t ret;
+    if (raw_syscall_num >= 0) {
+        ret = (ssize_t)pt_orig_syscall(raw_syscall_num, (uintptr_t)socket, (uintptr_t)buffer, (uintptr_t)length, (uintptr_t)flags, (uintptr_t)use_addr, (uintptr_t)use_len, 0, 0);
+    } else if (nocancel && &pt_orig_sendto_nocancel != NULL) {
+        ret = pt_orig_sendto_nocancel(socket, buffer, length, flags, use_addr, use_len);
+    } else {
+        ret = sendto(socket, buffer, length, flags, use_addr, use_len);
+    }
     int saved_err = errno;
     pt_end_unix_fchdir(&guard);
     errno = saved_err;
     return ret;
+}
+
+__attribute__((visibility("hidden")))
+ssize_t pt_network_sendto_with_caller(int socket,
+                                      const void *buffer,
+                                      size_t length,
+                                      int flags,
+                                      const struct sockaddr *dest_addr,
+                                      socklen_t dest_len,
+                                      int raw_syscall_num,
+                                      const void *caller) {
+    return pt_network_sendto_impl(socket, buffer, length, flags, dest_addr, dest_len, raw_syscall_num, NO, caller);
 }
 
 static ssize_t pt_sendto(int socket,
@@ -1758,7 +1820,16 @@ static ssize_t pt_sendto(int socket,
                          int flags,
                          const struct sockaddr *dest_addr,
                          socklen_t dest_len) {
-    return pt_network_sendto_with_caller(socket, buffer, length, flags, dest_addr, dest_len, -1, __builtin_return_address(0));
+    return pt_network_sendto_impl(socket, buffer, length, flags, dest_addr, dest_len, -1, NO, __builtin_return_address(0));
+}
+
+static ssize_t pt_sendto_nocancel(int socket,
+                                  const void *buffer,
+                                  size_t length,
+                                  int flags,
+                                  const struct sockaddr *dest_addr,
+                                  socklen_t dest_len) {
+    return pt_network_sendto_impl(socket, buffer, length, flags, dest_addr, dest_len, -1, YES, __builtin_return_address(0));
 }
 
 extern ssize_t pt_orig_sendmsg_nocancel(int, const struct msghdr *, int) __asm__("_sendmsg$NOCANCEL") __attribute__((weak_import));
@@ -2076,6 +2147,25 @@ static int pt_close_nocancel(int fd) {
     return pt_orig_close_nocancel(fd);
 }
 
+extern int pt_orig_guarded_close_np(int fd, const void *guard)
+    __asm__("_guarded_close_np") __attribute__((weak_import));
+extern int pt_orig_dup3(int fd, int fd2, int flags)
+    __asm__("_dup3") __attribute__((weak_import));
+
+static int pt_guarded_close_np(int fd, const void *guard) {
+    if (pt_is_hidden_fd(fd) && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        errno = EBADF;
+        return -1;
+    }
+    int ret = (&pt_orig_guarded_close_np != NULL)
+        ? pt_orig_guarded_close_np(fd, guard)
+        : (int)pt_orig_syscall(442, (uintptr_t)fd, (uintptr_t)guard, 0, 0, 0, 0, 0, 0);
+    if (ret == 0) {
+        pt_network_notify_fd_close(fd);
+    }
+    return ret;
+}
+
 static int pt_dup(int fd) {
     if (pt_is_hidden_fd(fd) && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         errno = EBADF;
@@ -2096,6 +2186,29 @@ static int pt_dup2(int fd, int fd2) {
     }
     int ret = dup2(fd, fd2);
     if (ret >= 0) {
+        pt_network_notify_fd_dup(fd, ret);
+    }
+    return ret;
+}
+
+static int pt_dup3(int fd, int fd2, int flags) {
+    const void *caller = __builtin_return_address(0);
+    BOOL is_sys = ps_is_effective_system_or_playtools_caller(caller);
+    if (!is_sys && (pt_is_hidden_fd(fd) || pt_is_hidden_fd(fd2))) {
+        errno = EBADF;
+        return -1;
+    }
+    if (pt_is_bypass_enabled() && !is_sys && pt_fd_is_sensitive(fd, caller)) {
+        errno = EBADF;
+        return -1;
+    }
+    int ret = (&pt_orig_dup3 != NULL)
+        ? pt_orig_dup3(fd, fd2, flags)
+        : (int)pt_orig_syscall(149, (uintptr_t)fd, (uintptr_t)fd2, (uintptr_t)flags, 0, 0, 0, 0, 0);
+    if (ret >= 0) {
+        if (fd2 >= 0 && fd2 != fd) {
+            pt_network_notify_fd_close(fd2);
+        }
         pt_network_notify_fd_dup(fd, ret);
     }
     return ret;
@@ -2861,9 +2974,12 @@ PT_INTERPOSE(pt_SCNetworkReachabilityCreateWithName, SCNetworkReachabilityCreate
 #pragma clang diagnostic pop
 PT_INTERPOSE(pt_bind, bind)
 PT_INTERPOSE(pt_connect, connect)
+PT_INTERPOSE_WEAK_NAMED(pt_connect_nocancel, pt_orig_connect_nocancel, "connect$NOCANCEL")
 PT_INTERPOSE(pt_connectx, connectx)
 PT_INTERPOSE(pt_accept, accept)
+PT_INTERPOSE_WEAK_NAMED(pt_accept_nocancel, pt_orig_accept_nocancel, "accept$NOCANCEL")
 PT_INTERPOSE(pt_sendto, sendto)
+PT_INTERPOSE_WEAK_NAMED(pt_sendto_nocancel, pt_orig_sendto_nocancel, "sendto$NOCANCEL")
 PT_INTERPOSE(pt_sendmsg, sendmsg)
 PT_INTERPOSE_WEAK_NAMED(pt_sendmsg_nocancel, pt_orig_sendmsg_nocancel, "sendmsg$NOCANCEL")
 PT_INTERPOSE(pt_recvfrom, recvfrom)
@@ -2874,8 +2990,10 @@ PT_INTERPOSE(pt_getsockname, getsockname)
 PT_INTERPOSE(pt_getpeername, getpeername)
 PT_INTERPOSE(pt_close, close)
 PT_INTERPOSE_NAMED(pt_close_nocancel, pt_orig_close_nocancel, "close$NOCANCEL")
+PT_INTERPOSE_WEAK_NAMED(pt_guarded_close_np, pt_orig_guarded_close_np, "guarded_close_np")
 PT_INTERPOSE(pt_dup, dup)
 PT_INTERPOSE(pt_dup2, dup2)
+PT_INTERPOSE_WEAK_NAMED(pt_dup3, pt_orig_dup3, "dup3")
 PT_INTERPOSE(pt_getifaddrs, getifaddrs)
 PT_INTERPOSE(pt_freeifaddrs, freeifaddrs)
 PT_INTERPOSE(pt_if_nameindex, if_nameindex)

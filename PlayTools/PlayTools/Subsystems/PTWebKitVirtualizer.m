@@ -1117,7 +1117,7 @@ static void ps_get_cached_wk_env(NSString **outSource, id *outScript) {
     int ptHeight = 0;
     double dpr = 0.0;
     BOOL compat13 = pt_is_compat13_7_active();
-    int32_t maxAppleFam = pt_get_spoofed_max_apple_gpu_family();
+    int32_t maxAppleFam = pt_get_effective_max_apple_gpu_family();
     ps_get_wk_env_profile_params(&plat, &uaToken, &cores, &ptWidth, &ptHeight, &dpr);
 
     os_unfair_lock_lock(&s_wkEnvCacheLock);

@@ -8,6 +8,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 #include <stdatomic.h>
+#include <sys/sysctl.h>
 
 typedef NS_ENUM(NSUInteger, PSMTLEncoderStage) {
     PSMTLEncoderStageCompute = 0,
@@ -297,6 +298,7 @@ typedef struct {
 static os_unfair_lock s_mtl_swizzle_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock s_mtl_host_fam_lock = OS_UNFAIR_LOCK_INIT;
 static int32_t s_mtl_host_max_apple_family = 0;
+static BOOL s_mtl_host_fam_from_device = NO;
 static CFMutableDictionaryRef s_mtl_orig_name_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_description_imps = NULL;
 static CFMutableDictionaryRef s_mtl_orig_debug_description_imps = NULL;
@@ -1827,11 +1829,51 @@ static id ps_mtl_encoder_record_sampler(id encoder,
     return sampler;
 }
 
+static int32_t pt_mtl_infer_host_apple_family_from_sysctl(void) {
+    char brand[128] = {0};
+    size_t len = sizeof(brand) - 1U;
+    int rc = -1;
+    pt_enter_internal_scope();
+    rc = sysctlbyname("machdep.cpu.brand_string", brand, &len, NULL, 0);
+    pt_leave_internal_scope();
+    if (rc != 0 || brand[0] == '\0') {
+        return 0;
+    }
+    if (strcasestr(brand, "Apple M1") != NULL) {
+        return 1007;
+    }
+    if (strcasestr(brand, "Apple M2") != NULL) {
+        return 1008;
+    }
+    if (strcasestr(brand, "Apple M3") != NULL ||
+        strcasestr(brand, "Apple M4") != NULL ||
+        strcasestr(brand, "Apple M5") != NULL) {
+        return 1009;
+    }
+    return 0;
+}
+
 static int32_t pt_mtl_host_max_apple_family(id dev) {
     os_unfair_lock_lock(&s_mtl_host_fam_lock);
     int32_t cached = s_mtl_host_max_apple_family;
+    BOOL from_dev = s_mtl_host_fam_from_device;
     os_unfair_lock_unlock(&s_mtl_host_fam_lock);
-    if (cached > 0 || dev == nil) {
+    if (from_dev && cached > 0) {
+        return cached;
+    }
+    if (dev == nil) {
+        if (cached > 0) {
+            return cached;
+        }
+        int32_t inferred = pt_mtl_infer_host_apple_family_from_sysctl();
+        if (inferred > 0) {
+            os_unfair_lock_lock(&s_mtl_host_fam_lock);
+            if (s_mtl_host_max_apple_family == 0) {
+                s_mtl_host_max_apple_family = inferred;
+            }
+            cached = s_mtl_host_max_apple_family;
+            os_unfair_lock_unlock(&s_mtl_host_fam_lock);
+        }
         return cached;
     }
     SEL sel = sel_registerName("supportsFamily:");
@@ -1852,11 +1894,20 @@ static int32_t pt_mtl_host_max_apple_family(id dev) {
     }
     if (found > 0) {
         os_unfair_lock_lock(&s_mtl_host_fam_lock);
-        if (s_mtl_host_max_apple_family == 0) {
-            s_mtl_host_max_apple_family = found;
-        }
-        cached = s_mtl_host_max_apple_family;
+        s_mtl_host_max_apple_family = found;
+        s_mtl_host_fam_from_device = YES;
+        cached = found;
         os_unfair_lock_unlock(&s_mtl_host_fam_lock);
+    } else if (cached == 0) {
+        int32_t inferred = pt_mtl_infer_host_apple_family_from_sysctl();
+        if (inferred > 0) {
+            os_unfair_lock_lock(&s_mtl_host_fam_lock);
+            if (s_mtl_host_max_apple_family == 0) {
+                s_mtl_host_max_apple_family = inferred;
+            }
+            cached = s_mtl_host_max_apple_family;
+            os_unfair_lock_unlock(&s_mtl_host_fam_lock);
+        }
     }
     return cached;
 }
@@ -1873,7 +1924,9 @@ static int32_t pt_mtl_effective_max_apple_gpu_family(id dev) {
 static BOOL pt_mtl_effective_gpu_identity_override(id dev,
                                                    NSString **outName,
                                                    NSString **outArch,
-                                                   const char **outGen) {
+                                                   const char **outArchCStr,
+                                                   const char **outGen,
+                                                   uint32_t *outCores) {
     int32_t profileFam = pt_get_spoofed_max_apple_gpu_family();
     int32_t hostFam = pt_mtl_host_max_apple_family(dev);
     if (hostFam <= 0 || hostFam >= profileFam) {
@@ -1883,54 +1936,94 @@ static BOOL pt_mtl_effective_gpu_identity_override(id dev,
     BOOL isIPad = (prof != NULL && prof->is_ipad);
     NSString *name = nil;
     NSString *arch = nil;
+    const char *archCStr = NULL;
     const char *gen = NULL;
+    uint32_t cores = 0;
     if (hostFam <= 1007) {
         if (isIPad) {
             name = @"Apple M1 GPU";
             arch = @"applegpu_g13g";
+            archCStr = "applegpu_g13g";
             gen = "G13G";
+            cores = 8U;
         } else {
             name = @"Apple A14 GPU";
             arch = @"applegpu_g13p";
+            archCStr = "applegpu_g13p";
             gen = "G13P";
+            cores = 4U;
         }
     } else if (hostFam == 1008) {
         if (isIPad) {
             name = @"Apple M2 GPU";
             arch = @"applegpu_g14g";
+            archCStr = "applegpu_g14g";
             gen = "G14G";
+            cores = 10U;
         } else {
             name = @"Apple A16 GPU";
             arch = @"applegpu_g15p";
+            archCStr = "applegpu_g15p";
             gen = "G15P";
+            cores = 5U;
         }
     } else if (hostFam == 1009) {
         if (isIPad) {
             name = @"Apple M3 GPU";
             arch = @"applegpu_g15g";
+            archCStr = "applegpu_g15g";
             gen = "G15G";
+            cores = 10U;
         } else {
             name = @"Apple A18 Pro GPU";
             arch = @"applegpu_g17p";
+            archCStr = "applegpu_g17p";
             gen = "G17P";
+            cores = 6U;
         }
     } else {
         return NO;
     }
     if (outName != NULL) *outName = name;
     if (outArch != NULL) *outArch = arch;
+    if (outArchCStr != NULL) *outArchCStr = archCStr;
     if (outGen != NULL) *outGen = gen;
+    if (outCores != NULL) *outCores = cores;
     return YES;
 }
 
 __attribute__((visibility("hidden"))) const char *pt_get_effective_gpu_gen_cstr(void) {
     const pt_device_profile_t *prof = pt_get_active_device_profile();
     const char *overrideGen = NULL;
-    if (pt_mtl_effective_gpu_identity_override(nil, NULL, NULL, &overrideGen) &&
+    if (pt_mtl_effective_gpu_identity_override(nil, NULL, NULL, NULL, &overrideGen, NULL) &&
         overrideGen != NULL && overrideGen[0] != '\0') {
         return overrideGen;
     }
     return (prof != NULL && prof->gpu_gen != NULL && prof->gpu_gen[0] != '\0') ? prof->gpu_gen : "G13G";
+}
+
+__attribute__((visibility("hidden"))) const char *pt_get_effective_gpu_arch_cstr(void) {
+    const char *overrideArch = NULL;
+    if (pt_mtl_effective_gpu_identity_override(nil, NULL, NULL, &overrideArch, NULL, NULL) &&
+        overrideArch != NULL && overrideArch[0] != '\0') {
+        return overrideArch;
+    }
+    const char *arch = pt_get_spoofed_gpu_arch_cstr();
+    return (arch != NULL && arch[0] != '\0') ? arch : "applegpu_g13g";
+}
+
+__attribute__((visibility("hidden"))) uint32_t pt_get_effective_gpu_cores(void) {
+    uint32_t overrideCores = 0;
+    if (pt_mtl_effective_gpu_identity_override(nil, NULL, NULL, NULL, NULL, &overrideCores) &&
+        overrideCores > 0U) {
+        return overrideCores;
+    }
+    const pt_device_profile_t *prof = pt_get_active_device_profile();
+    return (prof != NULL && prof->gpu_cores > 0U) ? prof->gpu_cores : 8U;
+}
+
+__attribute__((visibility("hidden"))) int32_t pt_get_effective_max_apple_gpu_family(void) {
+    return pt_mtl_effective_max_apple_gpu_family(nil);
 }
 
 static uint64_t ps_mtl_spoofed_ram_bytes(void) {
@@ -1977,7 +2070,7 @@ static NSString *pt_mtl_spoofed_gpu_name_string(void) {
 
 static NSString *pt_mtl_spoofed_gpu_name_string_for_device(id dev) {
     NSString *overrideName = nil;
-    if (pt_mtl_effective_gpu_identity_override(dev, &overrideName, NULL, NULL) &&
+    if (pt_mtl_effective_gpu_identity_override(dev, &overrideName, NULL, NULL, NULL, NULL) &&
         overrideName.length > 0) {
         return overrideName;
     }
@@ -1994,7 +2087,7 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
         : "G13G";
     NSString *overrideName = nil;
     const char *overrideGen = NULL;
-    if (pt_mtl_effective_gpu_identity_override(dev, &overrideName, NULL, &overrideGen) &&
+    if (pt_mtl_effective_gpu_identity_override(dev, &overrideName, NULL, NULL, &overrideGen, NULL) &&
         overrideGen != NULL && overrideGen[0] != '\0') {
         gpuGen = overrideGen;
     }
@@ -2799,13 +2892,7 @@ static NSString *ps_mtl_sanitize_device_description(id dev, NSString *rawDesc) {
 - (NSString *) pm_ps_mtl_arch_name {
     SEL sel = @selector(name);
     if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        NSString *overrideArch = nil;
-        if (pt_mtl_effective_gpu_identity_override(nil, NULL, &overrideArch, NULL) &&
-            overrideArch.length > 0) {
-            pt_shield_hit(PT_SHIELD_METAL_GPU_SPOOF);
-            return overrideArch;
-        }
-        const char *archCStr = pt_get_spoofed_gpu_arch_cstr();
+        const char *archCStr = pt_get_effective_gpu_arch_cstr();
         if (archCStr != NULL && archCStr[0] != '\0') {
             NSString *spoofed = [NSString stringWithUTF8String:archCStr];
             if (spoofed.length > 0) {

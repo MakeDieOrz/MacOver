@@ -3098,7 +3098,8 @@ static void ps_prepare_file_url_for_io(NSURL *url,
     if (pathHidden || destHidden ||
         ps_is_hidden_path(path, caller) ||
         pathAncestor || destAncestor ||
-        ps_is_virtual_ancestor_nsstring(path)) {
+        ps_is_virtual_ancestor_nsstring(path) ||
+        !pt_fs_symlink_target_is_allowed(AT_FDCWD, path.fileSystemRepresentation, destPath.fileSystemRepresentation, caller)) {
         if (error != NULL) {
             *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
         }
@@ -3126,7 +3127,9 @@ static void ps_prepare_file_url_for_io(NSURL *url,
     BOOL urlHidden = NO, urlAncestor = NO, destHidden = NO, destAncestor = NO;
     ps_prepare_fm_url_for_modify(url, caller, &url, &urlHidden, &urlAncestor);
     ps_prepare_fm_url_for_modify(destURL, caller, &destURL, &destHidden, &destAncestor);
-    if (urlHidden || destHidden || urlAncestor || destAncestor) {
+    if (urlHidden || destHidden || urlAncestor || destAncestor ||
+        ([url isFileURL] && [destURL isFileURL] &&
+         !pt_fs_symlink_target_is_allowed(AT_FDCWD, url.path.fileSystemRepresentation, destURL.path.fileSystemRepresentation, caller))) {
         if (error != NULL) {
             *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
         }

@@ -6,6 +6,7 @@
 #import "PTInternal.h"
 
 #include <dlfcn.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -162,6 +163,7 @@ static _Atomic(const pt_svc_pc_snapshot_t *) s_svc_active_snapshot = NULL;
 
 static _Atomic mach_port_t s_svc_exc_port = MACH_PORT_NULL;
 static pthread_t s_svc_exc_thread;
+static dispatch_queue_t s_svc_worker_queue = nil;
 static ipc_info_port_t s_svc_exc_iip = {0, 0};
 static _Atomic bool s_svc_exc_iip_valid = false;
 
@@ -1365,6 +1367,110 @@ void pt_svc_restore_patched_bytes_in_buffer(uintptr_t read_start, uint8_t *dst, 
 
 #if defined(__arm64__) || defined(__aarch64__)
 
+extern void pt_svc_passthrough_trampoline(void);
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    "_pt_svc_passthrough_trampoline:\n"
+    "    svc #0x80\n"
+    "    br x17\n"
+);
+
+static inline void pt_svc_redirect_state_to_trampoline(arm_thread_state64_t *state, uintptr_t return_pc) {
+    PT_TS_X(*state)[17] = (uint64_t)return_pc;
+#if __has_feature(ptrauth_calls)
+    void *raw_tramp = ptrauth_strip((void *)&pt_svc_passthrough_trampoline, ptrauth_key_function_pointer);
+    void *tramp_fptr = ptrauth_sign_unauthenticated(raw_tramp, ptrauth_key_function_pointer, 0);
+#else
+    void *tramp_fptr = (void *)&pt_svc_passthrough_trampoline;
+#endif
+    arm_thread_state64_set_pc_fptr(*state, tramp_fptr);
+}
+
+static BOOL pt_svc_bsd_syscall_may_block(int sys_num) {
+    switch (sys_num) {
+        case 4:   // SYS_write
+        case 5:   // SYS_open
+        case 27:  // SYS_recvmsg
+        case 28:  // SYS_sendmsg
+        case 29:  // SYS_recvfrom
+        case 30:  // SYS_accept
+        case 92:  // SYS_fcntl
+        case 98:  // SYS_connect
+        case 121: // SYS_writev
+        case 133: // SYS_sendto
+        case 154: // SYS_pwrite
+        case 216: // SYS_open_dprotected_np
+        case 218: // SYS_openat_dprotected_np
+        case 277: // SYS_open_extended
+        case 363: // SYS_kevent
+        case 369: // SYS_kevent64
+        case 374: // SYS_kevent_qos
+        case 375: // SYS_kevent_id
+        case 397: // SYS_write_nocancel
+        case 398: // SYS_open_nocancel
+        case 401: // SYS_recvmsg_nocancel
+        case 402: // SYS_sendmsg_nocancel
+        case 403: // SYS_recvfrom_nocancel
+        case 404: // SYS_accept_nocancel
+        case 406: // SYS_fcntl_nocancel
+        case 409: // SYS_connect_nocancel
+        case 412: // SYS_writev_nocancel
+        case 413: // SYS_sendto_nocancel
+        case 415: // SYS_pwrite_nocancel
+        case 441: // SYS_guarded_open_np
+        case 447: // SYS_connectx
+        case 463: // SYS_openat
+        case 464: // SYS_openat_nocancel
+        case 479: // SYS_openbyid_np
+        case 484: // SYS_guarded_open_dprotected_np
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static BOOL pt_svc_mach_trap_needs_mig_interception(int64_t x16, const uint64_t in_x[8]) {
+    if ((x16 != -31 && x16 != -32 && x16 != -47) ||
+        in_x[0] == 0 ||
+        !pt_is_valid_user_pointer((const void *)(uintptr_t)in_x[0])) {
+        return NO;
+    }
+    const mach_msg_header_t *hdr = (const mach_msg_header_t *)(uintptr_t)in_x[0];
+    if (x16 == -31 || x16 == -32) {
+        mach_msg_option_t option = (mach_msg_option_t)in_x[1];
+        mach_port_t rcv_name = (mach_port_t)in_x[4];
+        BOOL sending = (option & MACH_SEND_MSG) != 0;
+        BOOL receiving = (option & MACH_RCV_MSG) != 0;
+        if (sending && pt_mig_is_tracked_req_id(hdr->msgh_id)) {
+            return YES;
+        }
+        if (receiving && pt_mig_has_pending_reply_port(rcv_name)) {
+            return YES;
+        }
+        return NO;
+    }
+    uint64_t option64 = in_x[1];
+    bool is_vector = (option64 & 0x0000000100000000ULL) != 0;
+    if (is_vector) {
+        return NO;
+    }
+    BOOL sending = (option64 & MACH_SEND_MSG) != 0;
+    BOOL receiving = (option64 & MACH_RCV_MSG) != 0;
+    int parsed_id = (int)(in_x[4] >> 32);
+    if (parsed_id == 0 && sending) {
+        parsed_id = hdr->msgh_id;
+    }
+    mach_port_t rcv_name = (mach_port_t)(in_x[5] >> 32);
+    if (sending && pt_mig_is_tracked_req_id(parsed_id)) {
+        return YES;
+    }
+    if (receiving && pt_mig_has_pending_reply_port(rcv_name)) {
+        return YES;
+    }
+    return NO;
+}
+
 extern mach_msg_return_t mach_msg_overwrite_trap(mach_msg_header_t *msg,
                                                  mach_msg_option_t option,
                                                  mach_msg_size_t send_size,
@@ -1893,6 +1999,7 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
     BOOL safe_passthrough = atomic_load_explicit(&s_svc_safe_mode_passthrough, memory_order_acquire);
     BOOL bypass_active = pt_is_bypass_enabled();
     BOOL passthrough = safe_passthrough || !bypass_active || (x16 < 0);
+    BOOL redirected_to_trampoline = NO;
     if (handled_faulting_thread_identity) {
         // Already populated x0 (and CPSR.C if applicable) on state.
     } else if (passthrough) {
@@ -1901,141 +2008,145 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
             uint16_t trap_no = (x16 < 0 && -x16 < 65536) ? (uint16_t)(-x16) : 0U;
             pt_telemetry_record_svc_sysno(trap_no, false);
         }
-        uint64_t sp_args[2] = {0, 0};
-        pt_svc_load_sp_args(&state, sp_args);
         BOOL intercept_mach_msg = ((x16 == -31 || x16 == -32 || x16 == -47) &&
-                                   !atomic_load_explicit(&s_svc_safe_mode_passthrough, memory_order_acquire) &&
-                                   pt_is_bypass_enabled() &&
+                                   !safe_passthrough &&
+                                   bypass_active &&
                                    !pt_is_effective_system_or_playtools_caller((const void *)pc));
-        bool mig_sending = false;
-        bool mig_receiving = false;
-        bool mig_had_req = false;
-        int mig_req_id = 0;
-        int32_t mig_req_flavor = 0;
-        bool mig_target_is_self = false;
-        mach_port_t mig_reply_port = MACH_PORT_NULL;
-        void *mig_rcv_buf = NULL;
-        size_t mig_rcv_cap = 0;
-        mach_port_t mig_rcv_name = MACH_PORT_NULL;
+        BOOL needs_mig = (intercept_mach_msg && pt_svc_mach_trap_needs_mig_interception(x16, in_x));
+        if (!needs_mig) {
+            pt_svc_redirect_state_to_trampoline(&state, pc + 4U);
+            redirected_to_trampoline = YES;
+        } else {
+            uint64_t sp_args[2] = {0, 0};
+            pt_svc_load_sp_args(&state, sp_args);
+            bool mig_sending = false;
+            bool mig_receiving = false;
+            bool mig_had_req = false;
+            int mig_req_id = 0;
+            int32_t mig_req_flavor = 0;
+            bool mig_target_is_self = false;
+            mach_port_t mig_reply_port = MACH_PORT_NULL;
+            void *mig_rcv_buf = NULL;
+            size_t mig_rcv_cap = 0;
+            mach_port_t mig_rcv_name = MACH_PORT_NULL;
 
-        if (intercept_mach_msg && in_x[0] != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)in_x[0])) {
-            if (x16 == -31 || x16 == -32) {
-                // mach_msg_trap / mach_msg_overwrite_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify[, rcv_msg, rcv_limit@[sp]])
-                mach_msg_header_t *hdr = (mach_msg_header_t *)(uintptr_t)in_x[0];
-                mach_msg_option_t option = (mach_msg_option_t)in_x[1];
-                mach_msg_size_t send_size = (mach_msg_size_t)in_x[2];
-                mach_msg_size_t rcv_size = (mach_msg_size_t)in_x[3];
-                mig_rcv_name = (mach_port_t)in_x[4];
-                mig_sending = (option & MACH_SEND_MSG) != 0;
-                mig_receiving = (option & MACH_RCV_MSG) != 0;
-                mig_rcv_buf = hdr;
-                mig_rcv_cap = (size_t)rcv_size;
-                if (x16 == -32 && in_x[7] != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)in_x[7])) {
-                    mig_rcv_buf = (void *)(uintptr_t)in_x[7];
-                    mig_rcv_cap = (size_t)(uint32_t)sp_args[0];
-                }
-                if (mig_sending) {
-                    mach_msg_size_t eff_sz = (send_size > 0) ? send_size : hdr->msgh_size;
-                    mig_req_id = hdr->msgh_id;
-                    mig_reply_port = hdr->msgh_local_port;
-                    mig_had_req = pt_mig_prepare_trap_request(hdr,
-                                                              hdr->msgh_bits,
-                                                              eff_sz,
-                                                              hdr->msgh_remote_port,
-                                                              mig_reply_port,
-                                                              mig_req_id,
-                                                              mig_receiving,
-                                                              &mig_req_flavor,
-                                                              &mig_target_is_self);
-                }
-            } else if (x16 == -47) {
-                // mach_msg2_trap(data, option64, bits_and_send_sz, remote_and_local, voucher_and_id, desc_and_rcv_name, rcv_size, prio_timeout)
-                void *data = (void *)(uintptr_t)in_x[0];
-                uint64_t option64 = in_x[1];
-                bool is_vector = (option64 & 0x0000000100000000ULL) != 0;
-                mig_sending = !is_vector && ((option64 & MACH_SEND_MSG) != 0);
-                mig_receiving = !is_vector && ((option64 & MACH_RCV_MSG) != 0);
-                mig_rcv_buf = data;
-                mig_rcv_cap = (size_t)(uint32_t)(in_x[6] & 0xFFFFFFFFULL);
-                mig_rcv_name = (mach_port_t)(in_x[5] >> 32);
-                if (mig_sending) {
-                    const mach_msg_header_t *hdr = (const mach_msg_header_t *)data;
-                    mach_msg_bits_t bits = (mach_msg_bits_t)(in_x[2] & 0xFFFFFFFFU);
-                    mach_msg_size_t send_size = (mach_msg_size_t)(in_x[2] >> 32);
-                    if (send_size == 0) {
-                        send_size = hdr->msgh_size;
+            if (in_x[0] != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)in_x[0])) {
+                if (x16 == -31 || x16 == -32) {
+                    // mach_msg_trap / mach_msg_overwrite_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify[, rcv_msg, rcv_limit@[sp]])
+                    mach_msg_header_t *hdr = (mach_msg_header_t *)(uintptr_t)in_x[0];
+                    mach_msg_option_t option = (mach_msg_option_t)in_x[1];
+                    mach_msg_size_t send_size = (mach_msg_size_t)in_x[2];
+                    mach_msg_size_t rcv_size = (mach_msg_size_t)in_x[3];
+                    mig_rcv_name = (mach_port_t)in_x[4];
+                    mig_sending = (option & MACH_SEND_MSG) != 0;
+                    mig_receiving = (option & MACH_RCV_MSG) != 0;
+                    mig_rcv_buf = hdr;
+                    mig_rcv_cap = (size_t)rcv_size;
+                    if (x16 == -32 && in_x[7] != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)in_x[7])) {
+                        mig_rcv_buf = (void *)(uintptr_t)in_x[7];
+                        mig_rcv_cap = (size_t)(uint32_t)sp_args[0];
                     }
-                    mach_port_t remote_port = (mach_port_t)(in_x[3] & 0xFFFFFFFFU);
-                    mach_port_t local_port = (mach_port_t)(in_x[3] >> 32);
-                    int parsed_id = (int)(in_x[4] >> 32);
-                    if (parsed_id == 0) {
-                        parsed_id = hdr->msgh_id;
+                    if (mig_sending) {
+                        mach_msg_size_t eff_sz = (send_size > 0) ? send_size : hdr->msgh_size;
+                        mig_req_id = hdr->msgh_id;
+                        mig_reply_port = hdr->msgh_local_port;
+                        mig_had_req = pt_mig_prepare_trap_request(hdr,
+                                                                  hdr->msgh_bits,
+                                                                  eff_sz,
+                                                                  hdr->msgh_remote_port,
+                                                                  mig_reply_port,
+                                                                  mig_req_id,
+                                                                  mig_receiving,
+                                                                  &mig_req_flavor,
+                                                                  &mig_target_is_self);
                     }
-                    if (local_port == MACH_PORT_NULL) {
-                        local_port = hdr->msgh_local_port;
+                } else if (x16 == -47) {
+                    // mach_msg2_trap(data, option64, bits_and_send_sz, remote_and_local, voucher_and_id, desc_and_rcv_name, rcv_size, prio_timeout)
+                    void *data = (void *)(uintptr_t)in_x[0];
+                    uint64_t option64 = in_x[1];
+                    bool is_vector = (option64 & 0x0000000100000000ULL) != 0;
+                    mig_sending = !is_vector && ((option64 & MACH_SEND_MSG) != 0);
+                    mig_receiving = !is_vector && ((option64 & MACH_RCV_MSG) != 0);
+                    mig_rcv_buf = data;
+                    mig_rcv_cap = (size_t)(uint32_t)(in_x[6] & 0xFFFFFFFFULL);
+                    mig_rcv_name = (mach_port_t)(in_x[5] >> 32);
+                    if (mig_sending) {
+                        const mach_msg_header_t *hdr = (const mach_msg_header_t *)data;
+                        mach_msg_bits_t bits = (mach_msg_bits_t)(in_x[2] & 0xFFFFFFFFU);
+                        mach_msg_size_t send_size = (mach_msg_size_t)(in_x[2] >> 32);
+                        if (send_size == 0) {
+                            send_size = hdr->msgh_size;
+                        }
+                        mach_port_t remote_port = (mach_port_t)(in_x[3] & 0xFFFFFFFFU);
+                        mach_port_t local_port = (mach_port_t)(in_x[3] >> 32);
+                        int parsed_id = (int)(in_x[4] >> 32);
+                        if (parsed_id == 0) {
+                            parsed_id = hdr->msgh_id;
+                        }
+                        if (local_port == MACH_PORT_NULL) {
+                            local_port = hdr->msgh_local_port;
+                        }
+                        mig_req_id = parsed_id;
+                        mig_reply_port = local_port;
+                        mig_had_req = pt_mig_prepare_trap_request(data,
+                                                                  bits,
+                                                                  send_size,
+                                                                  remote_port,
+                                                                  local_port,
+                                                                  parsed_id,
+                                                                  mig_receiving,
+                                                                  &mig_req_flavor,
+                                                                  &mig_target_is_self);
                     }
-                    mig_req_id = parsed_id;
-                    mig_reply_port = local_port;
-                    mig_had_req = pt_mig_prepare_trap_request(data,
-                                                              bits,
-                                                              send_size,
-                                                              remote_port,
-                                                              local_port,
-                                                              parsed_id,
-                                                              mig_receiving,
-                                                              &mig_req_flavor,
-                                                              &mig_target_is_self);
                 }
             }
-        }
 
-        uint64_t out_x[2] = {0, 0};
-        bool carry = false;
-        if (x16 == -32) {
-            mach_msg_return_t mr_ov = mach_msg_overwrite_trap((mach_msg_header_t *)(uintptr_t)in_x[0],
-                                                              (mach_msg_option_t)in_x[1],
-                                                              (mach_msg_size_t)in_x[2],
-                                                              (mach_msg_size_t)in_x[3],
-                                                              (mach_port_name_t)in_x[4],
-                                                              (mach_msg_timeout_t)in_x[5],
-                                                              (mach_port_name_t)in_x[6],
-                                                              (mach_msg_header_t *)(uintptr_t)in_x[7],
-                                                              (mach_msg_size_t)sp_args[0]);
-            out_x[0] = (uint64_t)(int64_t)mr_ov;
-        } else {
-            pt_raw_arm64_svc80_sp(x16, in_x, sp_args[0], sp_args[1], out_x, &carry);
-        }
-        PT_TS_X(state)[0] = out_x[0];
-        PT_TS_X(state)[1] = out_x[1];
-        if (intercept_mach_msg && (mig_sending || mig_receiving)) {
-            pt_mig_finish_trap_reply(mig_rcv_buf,
-                                     mig_rcv_cap,
-                                     mig_rcv_name,
-                                     mig_sending,
-                                     mig_receiving,
-                                     mig_had_req,
-                                     mig_req_id,
-                                     mig_req_flavor,
-                                     mig_target_is_self,
-                                     mig_reply_port,
-                                     (kern_return_t)(int32_t)out_x[0],
-                                     (const void *)pc);
-        }
-        if (x16 >= 0) {
-            if (carry) {
-                PT_TS_CPSR(state) |= PT_ARM64_CPSR_C;
+            uint64_t out_x[2] = {0, 0};
+            bool carry = false;
+            if (x16 == -32) {
+                mach_msg_return_t mr_ov = mach_msg_overwrite_trap((mach_msg_header_t *)(uintptr_t)in_x[0],
+                                                                  (mach_msg_option_t)in_x[1],
+                                                                  (mach_msg_size_t)in_x[2],
+                                                                  (mach_msg_size_t)in_x[3],
+                                                                  (mach_port_name_t)in_x[4],
+                                                                  (mach_msg_timeout_t)in_x[5],
+                                                                  (mach_port_name_t)in_x[6],
+                                                                  (mach_msg_header_t *)(uintptr_t)in_x[7],
+                                                                  (mach_msg_size_t)sp_args[0]);
+                out_x[0] = (uint64_t)(int64_t)mr_ov;
             } else {
-                PT_TS_CPSR(state) &= ~PT_ARM64_CPSR_C;
+                pt_raw_arm64_svc80_sp(x16, in_x, sp_args[0], sp_args[1], out_x, &carry);
+            }
+            PT_TS_X(state)[0] = out_x[0];
+            PT_TS_X(state)[1] = out_x[1];
+            if (mig_sending || mig_receiving) {
+                pt_mig_finish_trap_reply(mig_rcv_buf,
+                                         mig_rcv_cap,
+                                         mig_rcv_name,
+                                         mig_sending,
+                                         mig_receiving,
+                                         mig_had_req,
+                                         mig_req_id,
+                                         mig_req_flavor,
+                                         mig_target_is_self,
+                                         mig_reply_port,
+                                         (kern_return_t)(int32_t)out_x[0],
+                                         (const void *)pc);
+            }
+            if (x16 >= 0) {
+                if (carry) {
+                    PT_TS_CPSR(state) |= PT_ARM64_CPSR_C;
+                } else {
+                    PT_TS_CPSR(state) &= ~PT_ARM64_CPSR_C;
+                }
             }
         }
     } else {
         uintptr_t args[8] = {0};
         int sys_num = (int)x16;
-        uint64_t sp_args[2] = {0, 0};
-        BOOL sp_loaded = NO;
         if (sys_num == 0 || sys_num == 198) {
+            uint64_t sp_args[2] = {0, 0};
             pt_svc_load_sp_args(&state, sp_args);
-            sp_loaded = YES;
             sys_num = (int)in_x[0];
             for (size_t i = 0; i < 7U; i++) {
                 args[i] = (uintptr_t)in_x[i + 1U];
@@ -2046,51 +2157,53 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
                 args[i] = (uintptr_t)in_x[i];
             }
         }
-        BOOL handled = NO;
-        errno = 0;
-        intptr_t ret = pt_syscall_dispatch_with_caller(sys_num, args, (const void *)pc, &handled);
-        if (!pt_is_effective_system_or_playtools_caller((const void *)pc)) {
-            pt_shield_hit(PT_SHIELD_SVC_EXC_FALLBACK);
-            if (handled) {
-                pt_shield_hit(PT_SHIELD_SVC_TRAMPOLINE);
+        BOOL is_sys = pt_is_effective_system_or_playtools_caller((const void *)pc);
+        if (!pt_syscall_is_intercepted(sys_num)) {
+            if (!is_sys) {
+                pt_shield_hit(PT_SHIELD_SVC_EXC_FALLBACK);
+                uint16_t rec_no = (sys_num >= 0 && sys_num < 65536) ? (uint16_t)sys_num : 0U;
+                pt_telemetry_record_svc_sysno(rec_no, false);
             }
-            bool blocked = (handled && ret == -1 &&
-                            (errno == EPERM || errno == EACCES || errno == ENOENT || errno == ESRCH));
-            uint16_t rec_no = (sys_num >= 0 && sys_num < 65536) ? (uint16_t)sys_num : 0U;
-            pt_telemetry_record_svc_sysno(rec_no, blocked);
-        }
-        if (handled) {
-            if (ret == -1 && errno != 0) {
-                PT_TS_X(state)[0] = (uint64_t)(unsigned int)errno;
-                PT_TS_CPSR(state) |= PT_ARM64_CPSR_C;
-            } else {
-                PT_TS_X(state)[0] = (uint64_t)ret;
-                PT_TS_CPSR(state) &= ~PT_ARM64_CPSR_C;
-            }
+            pt_svc_redirect_state_to_trampoline(&state, pc + 4U);
+            redirected_to_trampoline = YES;
         } else {
-            if (!sp_loaded) {
-                pt_svc_load_sp_args(&state, sp_args);
+            BOOL handled = NO;
+            errno = 0;
+            intptr_t ret = pt_syscall_dispatch_with_caller(sys_num, args, (const void *)pc, &handled);
+            if (!is_sys) {
+                pt_shield_hit(PT_SHIELD_SVC_EXC_FALLBACK);
+                if (handled) {
+                    pt_shield_hit(PT_SHIELD_SVC_TRAMPOLINE);
+                }
+                bool blocked = (handled && ret == -1 &&
+                                (errno == EPERM || errno == EACCES || errno == ENOENT || errno == ESRCH));
+                uint16_t rec_no = (sys_num >= 0 && sys_num < 65536) ? (uint16_t)sys_num : 0U;
+                pt_telemetry_record_svc_sysno(rec_no, blocked);
             }
-            uint64_t out_x[2] = {0, 0};
-            bool carry = false;
-            pt_raw_arm64_svc80_sp(x16, in_x, sp_args[0], sp_args[1], out_x, &carry);
-            PT_TS_X(state)[0] = out_x[0];
-            PT_TS_X(state)[1] = out_x[1];
-            if (carry) {
-                PT_TS_CPSR(state) |= PT_ARM64_CPSR_C;
+            if (handled) {
+                if (ret == -1 && errno != 0) {
+                    PT_TS_X(state)[0] = (uint64_t)(unsigned int)errno;
+                    PT_TS_CPSR(state) |= PT_ARM64_CPSR_C;
+                } else {
+                    PT_TS_X(state)[0] = (uint64_t)ret;
+                    PT_TS_CPSR(state) &= ~PT_ARM64_CPSR_C;
+                }
             } else {
-                PT_TS_CPSR(state) &= ~PT_ARM64_CPSR_C;
+                pt_svc_redirect_state_to_trampoline(&state, pc + 4U);
+                redirected_to_trampoline = YES;
             }
         }
     }
 
-    uintptr_t next_pc = pc + 4U;
+    if (!redirected_to_trampoline) {
+        uintptr_t next_pc = pc + 4U;
 #if __has_feature(ptrauth_calls)
-    void *next_fptr = ptrauth_sign_unauthenticated((void *)next_pc, ptrauth_key_function_pointer, 0);
+        void *next_fptr = ptrauth_sign_unauthenticated((void *)next_pc, ptrauth_key_function_pointer, 0);
 #else
-    void *next_fptr = (void *)next_pc;
+        void *next_fptr = (void *)next_pc;
 #endif
-    arm_thread_state64_set_pc_fptr(state, next_fptr);
+        arm_thread_state64_set_pc_fptr(state, next_fptr);
+    }
 
     reply->RetCode = KERN_SUCCESS;
     reply->flavor = flavor;
@@ -2105,6 +2218,83 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
     reply->Head.msgh_size = (mach_msg_size_t)(offsetof(pt_mach_exc_reply_t, new_state) +
                                               reply_state_bytes);
     return YES;
+}
+
+static BOOL pt_svc_req_needs_worker(const pt_mach_exc_req_t *req) {
+    if (req == NULL || req->Head.msgh_id != 2407) {
+        return NO;
+    }
+    size_t req_prefix = offsetof(pt_mach_exc_req_t, code);
+    if (req->Head.msgh_size < req_prefix || req->codeCnt > 2U) {
+        return NO;
+    }
+    size_t code_bytes = (size_t)req->codeCnt * sizeof(int64_t);
+    size_t tail_off = req_prefix + code_bytes;
+    size_t min_tail = sizeof(int) + sizeof(mach_msg_type_number_t);
+    if (req->Head.msgh_size < tail_off + min_tail) {
+        return NO;
+    }
+    const uint8_t *tail = (const uint8_t *)req + tail_off;
+    int flavor = 0;
+    mach_msg_type_number_t old_stateCnt = 0;
+    memcpy(&flavor, tail, sizeof(flavor));
+    memcpy(&old_stateCnt, tail + sizeof(flavor), sizeof(old_stateCnt));
+    if (flavor != ARM_THREAD_STATE64 || old_stateCnt < ARM_THREAD_STATE64_COUNT ||
+        old_stateCnt > 1296U ||
+        req->Head.msgh_size < tail_off + min_tail + (size_t)old_stateCnt * sizeof(natural_t)) {
+        return NO;
+    }
+    arm_thread_state64_t state;
+    memcpy(&state, tail + min_tail, sizeof(state));
+    uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(state);
+    if (!pt_svc_is_registered_pc(pc)) {
+        return YES;
+    }
+    int64_t x16 = (int64_t)PT_TS_X(state)[16];
+    uint64_t in_x[8];
+    for (int i = 0; i < 8; i++) {
+        in_x[i] = PT_TS_X(state)[i];
+    }
+    if (x16 == -27 || x16 == 372 || x16 == 20) {
+        return NO;
+    }
+    BOOL safe_passthrough = atomic_load_explicit(&s_svc_safe_mode_passthrough, memory_order_acquire);
+    BOOL bypass_active = pt_is_bypass_enabled();
+    if (safe_passthrough || !bypass_active) {
+        return NO;
+    }
+    if (x16 < 0) {
+        return (!pt_is_effective_system_or_playtools_caller((const void *)pc) &&
+                pt_svc_mach_trap_needs_mig_interception(x16, in_x));
+    }
+    int eff_sys = (x16 == 0 || x16 == 198) ? (int)in_x[0] : (int)x16;
+    return (pt_syscall_is_intercepted(eff_sys) && pt_svc_bsd_syscall_may_block(eff_sys));
+}
+
+static void pt_svc_send_reply_and_cleanup(pt_mach_exc_reply_t *reply) {
+    mach_msg_return_t sr = mach_msg(&reply->Head,
+                                    MACH_SEND_MSG,
+                                    reply->Head.msgh_size,
+                                    0,
+                                    MACH_PORT_NULL,
+                                    MACH_MSG_TIMEOUT_NONE,
+                                    MACH_PORT_NULL);
+    if (sr != MACH_MSG_SUCCESS) {
+        mach_msg_destroy(&reply->Head);
+    }
+}
+
+static void pt_svc_worker_func(void *ctx) {
+    pt_mach_exc_req_t *req_copy = (pt_mach_exc_req_t *)ctx;
+    if (req_copy == NULL) {
+        return;
+    }
+    pt_mach_exc_reply_t local_reply;
+    if (pt_svc_handle_exception_msg(req_copy, &local_reply) &&
+        MACH_PORT_VALID(local_reply.Head.msgh_remote_port)) {
+        pt_svc_send_reply_and_cleanup(&local_reply);
+    }
+    free(req_copy);
 }
 
 static void *pt_svc_exc_server_thread(void *arg) {
@@ -2128,18 +2318,24 @@ static void *pt_svc_exc_server_thread(void *arg) {
             }
             continue;
         }
+        if (s_svc_worker_queue != nil && pt_svc_req_needs_worker(&req)) {
+            pt_mach_exc_req_t *req_copy = (pt_mach_exc_req_t *)malloc(sizeof(pt_mach_exc_req_t));
+            if (req_copy != NULL) {
+                size_t copy_sz = req.Head.msgh_size;
+                if (copy_sz > sizeof(*req_copy)) {
+                    copy_sz = sizeof(*req_copy);
+                }
+                memcpy(req_copy, &req, copy_sz);
+                if (copy_sz < sizeof(*req_copy)) {
+                    memset((uint8_t *)req_copy + copy_sz, 0, sizeof(*req_copy) - copy_sz);
+                }
+                dispatch_async_f(s_svc_worker_queue, req_copy, pt_svc_worker_func);
+                continue;
+            }
+        }
         if (pt_svc_handle_exception_msg(&req, &reply) &&
             MACH_PORT_VALID(reply.Head.msgh_remote_port)) {
-            mach_msg_return_t sr = mach_msg(&reply.Head,
-                                            MACH_SEND_MSG,
-                                            reply.Head.msgh_size,
-                                            0,
-                                            MACH_PORT_NULL,
-                                            MACH_MSG_TIMEOUT_NONE,
-                                            MACH_PORT_NULL);
-            if (sr != MACH_MSG_SUCCESS) {
-                mach_msg_destroy(&reply.Head);
-            }
+            pt_svc_send_reply_and_cleanup(&reply);
         }
     }
     return NULL;
@@ -2155,6 +2351,10 @@ static BOOL pt_svc_install_exception_handler(void) {
     if (kr != KERN_SUCCESS) {
         mach_port_destruct(mach_task_self(), port, 0, 0);
         return NO;
+    }
+
+    if (s_svc_worker_queue == nil) {
+        s_svc_worker_queue = dispatch_queue_create("app.makedie.playtools.svc_worker", DISPATCH_QUEUE_CONCURRENT);
     }
 
     atomic_store_explicit(&s_svc_exc_port, port, memory_order_release);

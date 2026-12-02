@@ -1486,6 +1486,157 @@ static BOOL pt_ensure_synthesized_system_version_plist(const char *ver,
     return NO;
 }
 
+__attribute__((visibility("hidden"))) BOOL pt_is_path_inside_app_containers(const char *abs_path) {
+    if (abs_path == NULL || abs_path[0] != '/') {
+        return NO;
+    }
+    const char *work = abs_path;
+    if (strncasecmp(work, "/System/Volumes/Data/", 21) == 0) {
+        work += 20;
+    }
+    pt_ensure_bundle_path_map();
+    pt_ensure_data_container_map();
+    if (s_real_data_container_len > 0 &&
+        pt_match_prefix_modulo_private(work, s_real_data_container_dir, s_real_data_container_len) != NULL) {
+        return YES;
+    }
+    if (s_real_app_bundle_len > 0 &&
+        pt_match_prefix_modulo_private(work, s_real_app_bundle_dir, s_real_app_bundle_len) != NULL) {
+        return YES;
+    }
+    if (atomic_load_explicit(&s_group_map_nonempty, memory_order_acquire)) {
+        BOOL in_group = NO;
+        os_unfair_lock_lock(&s_group_map_lock);
+        for (size_t i = 0; i < s_group_map_count; i++) {
+            if (s_group_map[i].real_len > 0 &&
+                pt_match_prefix_modulo_private(work, s_group_map[i].real_dir, s_group_map[i].real_len) != NULL) {
+                in_group = YES;
+                break;
+            }
+        }
+        os_unfair_lock_unlock(&s_group_map_lock);
+        if (in_group) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL pt_getattrlist_fullpath_raw(const char *path, char *out_buf, size_t out_cap) {
+    if (path == NULL || path[0] == '\0' || out_buf == NULL || out_cap == 0) {
+        return NO;
+    }
+    struct attrlist al;
+    memset(&al, 0, sizeof(al));
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.commonattr = ATTR_CMN_FULLPATH;
+
+    struct {
+        uint32_t length;
+        attrreference_t fullpath_ref;
+        char space[PATH_MAX + 64];
+    } abuf;
+    memset(&abuf, 0, sizeof(abuf));
+
+    int saved_errno = errno;
+    pt_enter_internal_scope();
+    int rc = getattrlist(path, &al, &abuf, sizeof(abuf), 0);
+    int gl_errno = errno;
+    pt_leave_internal_scope();
+    if (rc != 0) {
+        errno = (gl_errno != 0) ? gl_errno : saved_errno;
+        return NO;
+    }
+    errno = saved_errno;
+
+    if (abuf.length < sizeof(uint32_t) + sizeof(attrreference_t) || abuf.length > sizeof(abuf)) {
+        return NO;
+    }
+    if (abuf.fullpath_ref.attr_dataoffset <= 0 || abuf.fullpath_ref.attr_length == 0) {
+        return NO;
+    }
+    uintptr_t ref_addr = (uintptr_t)&abuf.fullpath_ref;
+    uintptr_t str_addr = ref_addr + (uintptr_t)abuf.fullpath_ref.attr_dataoffset;
+    uintptr_t buf_end = (uintptr_t)&abuf + sizeof(abuf);
+    if (str_addr < (uintptr_t)&abuf || str_addr >= buf_end) {
+        return NO;
+    }
+    size_t max_avail = (size_t)(buf_end - str_addr);
+    size_t copy_n = (abuf.fullpath_ref.attr_length < max_avail)
+        ? (size_t)abuf.fullpath_ref.attr_length
+        : max_avail;
+    if (copy_n >= out_cap) {
+        copy_n = out_cap - 1U;
+    }
+    memcpy(out_buf, (const void *)str_addr, copy_n);
+    out_buf[copy_n] = '\0';
+    return (out_buf[0] == '/');
+}
+
+static BOOL pt_canonicalize_container_escape(const char *norm, char *out_canon, size_t out_cap) {
+    if (norm == NULL || norm[0] != '/' || out_canon == NULL || out_cap == 0 ||
+        !pt_is_path_inside_app_containers(norm)) {
+        return NO;
+    }
+    char real_buf[PATH_MAX];
+    int saved_errno = errno;
+    if (pt_getattrlist_fullpath_raw(norm, real_buf, sizeof(real_buf))) {
+        errno = saved_errno;
+        if (pt_is_path_inside_app_containers(real_buf)) {
+            return NO;
+        }
+        return (strlcpy(out_canon, real_buf, out_cap) < out_cap);
+    }
+    if (errno != ENOENT) {
+        errno = saved_errno;
+        return NO;
+    }
+
+    char probe[PATH_MAX];
+    if (strlcpy(probe, norm, sizeof(probe)) >= sizeof(probe)) {
+        errno = saved_errno;
+        return NO;
+    }
+    size_t norm_len = strlen(norm);
+    for (;;) {
+        char *slash = strrchr(probe, '/');
+        if (slash == NULL || slash == probe) {
+            errno = saved_errno;
+            return NO;
+        }
+        *slash = '\0';
+        size_t prefix_len = (size_t)(slash - probe);
+        if (!pt_is_path_inside_app_containers(probe)) {
+            errno = saved_errno;
+            return NO;
+        }
+        char anc_buf[PATH_MAX];
+        if (pt_getattrlist_fullpath_raw(probe, anc_buf, sizeof(anc_buf))) {
+            errno = saved_errno;
+            if (pt_is_path_inside_app_containers(anc_buf)) {
+                return NO;
+            }
+            const char *tail = (prefix_len < norm_len) ? (norm + prefix_len) : "";
+            char joined[PATH_MAX];
+            int jn = snprintf(joined, sizeof(joined), "%s%s",
+                              (strcmp(anc_buf, "/") == 0 && tail[0] == '/') ? "" : anc_buf,
+                              tail);
+            if (jn <= 0 || (size_t)jn >= sizeof(joined)) {
+                return NO;
+            }
+            if (pt_needs_lexical_norm(joined)) {
+                const char *collapsed = pt_normalize_lexical_path(joined, out_canon, out_cap);
+                return (collapsed != NULL);
+            }
+            return (strlcpy(out_canon, joined, out_cap) < out_cap);
+        }
+        if (errno != ENOENT) {
+            errno = saved_errno;
+            return NO;
+        }
+    }
+}
+
 static pt_fs_path_disposition_t pt_prepare_fs_path_abs_cached_caller(const char *cleaned,
                                                                       const void *caller,
                                                                       char *vbuf,
@@ -1590,7 +1741,15 @@ static pt_fs_path_disposition_t pt_prepare_fs_path_abs_cached_caller(const char 
                                            s_real_app_bundle_len,
                                            s_real_data_container_dir,
                                            s_real_data_container_len)) {
-        return PT_FS_PATH_NORMAL;
+        if (!pt_is_bypass_enabled()) {
+            return PT_FS_PATH_NORMAL;
+        }
+        if (*inout_is_sys_caller < 0) {
+            *inout_is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
+        }
+        if (*inout_is_sys_caller == 1) {
+            return PT_FS_PATH_NORMAL;
+        }
     }
 
     if (norm[0] == '/' &&
@@ -1608,6 +1767,19 @@ static pt_fs_path_disposition_t pt_prepare_fs_path_abs_cached_caller(const char 
         }
     }
 
+    char canon_escape_buf[PATH_MAX];
+    BOOL escaped_container_symlink = NO;
+    if (pt_is_bypass_enabled() && pt_is_path_inside_app_containers(norm)) {
+        if (*inout_is_sys_caller < 0) {
+            *inout_is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
+        }
+        if (*inout_is_sys_caller == 0 &&
+            pt_canonicalize_container_escape(norm, canon_escape_buf, sizeof(canon_escape_buf))) {
+            norm = canon_escape_buf;
+            escaped_container_symlink = YES;
+        }
+    }
+
     if (for_readonly) {
         const char *backup = pt_lookup_app_backup_redirect_for_caller(
             norm, caller, vbuf, vbuf_size, inout_is_sys_caller);
@@ -1617,11 +1789,12 @@ static pt_fs_path_disposition_t pt_prepare_fs_path_abs_cached_caller(const char 
         }
     }
 
-    if (pt_is_nonsensitive_app_or_tmp_path(norm,
-                                            s_real_app_bundle_dir,
-                                            s_real_app_bundle_len,
-                                            s_real_data_container_dir,
-                                            s_real_data_container_len)) {
+    if (!escaped_container_symlink &&
+        pt_is_nonsensitive_app_or_tmp_path(norm,
+                                           s_real_app_bundle_dir,
+                                           s_real_app_bundle_len,
+                                           s_real_data_container_dir,
+                                           s_real_data_container_len)) {
         return PT_FS_PATH_NORMAL;
     }
 
@@ -1925,6 +2098,150 @@ __attribute__((visibility("hidden"))) pt_fs_path_disposition_t pt_prepare_fs_pat
     return pt_prepare_fs_path_at_cached_caller(AT_FDCWD, raw_path, caller, vbuf, vbuf_size, out_path, inout_is_sys_caller, NO);
 }
 
+
+__attribute__((visibility("hidden"))) BOOL pt_fs_symlink_target_is_allowed(int dirfd2,
+                                                                   const char *path2,
+                                                                   const char *path1,
+                                                                   const void *caller) {
+    if (!pt_is_bypass_enabled() || pt_is_in_internal_scope() ||
+        pt_is_effective_system_or_playtools_caller(caller)) {
+        return YES;
+    }
+    if (path1 == NULL || path1[0] == '\0' || path2 == NULL || path2[0] == '\0') {
+        return NO;
+    }
+
+    char abs_link[PATH_MAX];
+    abs_link[0] = '\0';
+    if (path2[0] == '/') {
+        char tmp2[PATH_MAX];
+        const char *mapped2 = pt_resolve_virtual_path(path2, tmp2, sizeof(tmp2));
+        if (pt_needs_lexical_norm(mapped2)) {
+            if (pt_normalize_lexical_path(mapped2, abs_link, sizeof(abs_link)) == NULL) {
+                return NO;
+            }
+        } else if (strlcpy(abs_link, mapped2, sizeof(abs_link)) >= sizeof(abs_link)) {
+            return NO;
+        }
+    } else {
+        char base_dir[PATH_MAX];
+        base_dir[0] = '\0';
+        int saved_errno = errno;
+        pt_enter_internal_scope();
+        if (dirfd2 >= 0 && dirfd2 != AT_FDCWD) {
+            if (fcntl(dirfd2, F_GETPATH, base_dir) == -1) {
+                base_dir[0] = '\0';
+            }
+        } else {
+            int cfd = pt_orig_open_nocancel(".", O_RDONLY | O_DIRECTORY);
+            if (cfd < 0) {
+                cfd = pt_orig_open_nocancel(".", O_RDONLY);
+            }
+            if (cfd >= 0) {
+                if (fcntl(cfd, F_GETPATH, base_dir) == -1) {
+                    base_dir[0] = '\0';
+                }
+                close(cfd);
+            }
+            if (base_dir[0] != '/' && getcwd(base_dir, sizeof(base_dir)) == NULL) {
+                base_dir[0] = '\0';
+            }
+        }
+        pt_leave_internal_scope();
+        errno = saved_errno;
+        if (base_dir[0] != '/') {
+            return NO;
+        }
+        const char *base_use = base_dir;
+        if (strncasecmp(base_use, "/System/Volumes/Data/", 21) == 0) {
+            base_use += 20;
+        }
+        char joined[PATH_MAX];
+        int jn = snprintf(joined, sizeof(joined), "%s/%s",
+                          (strcmp(base_use, "/") == 0) ? "" : base_use, path2);
+        if (jn <= 0 || (size_t)jn >= sizeof(joined)) {
+            return NO;
+        }
+        if (pt_needs_lexical_norm(joined)) {
+            if (pt_normalize_lexical_path(joined, abs_link, sizeof(abs_link)) == NULL) {
+                return NO;
+            }
+        } else if (strlcpy(abs_link, joined, sizeof(abs_link)) >= sizeof(abs_link)) {
+            return NO;
+        }
+    }
+
+    char abs_target[PATH_MAX];
+    abs_target[0] = '\0';
+    if (path1[0] == '/') {
+        char map1[PATH_MAX];
+        const char *mapped1 = NULL;
+        int is_sys = 0;
+        pt_fs_path_disposition_t disp1 = pt_prepare_fs_path_abs_cached_caller(
+            path1, caller, map1, sizeof(map1), &mapped1, &is_sys, YES);
+        if (disp1 == PT_FS_PATH_HIDDEN || disp1 == PT_FS_PATH_VIRTUAL_ANCESTOR || mapped1 == NULL) {
+            return NO;
+        }
+        if (pt_needs_lexical_norm(mapped1)) {
+            if (pt_normalize_lexical_path(mapped1, abs_target, sizeof(abs_target)) == NULL) {
+                return NO;
+            }
+        } else if (strlcpy(abs_target, mapped1, sizeof(abs_target)) >= sizeof(abs_target)) {
+            return NO;
+        }
+    } else {
+        char parent_link[PATH_MAX];
+        if (strlcpy(parent_link, abs_link, sizeof(parent_link)) >= sizeof(parent_link)) {
+            return NO;
+        }
+        char *last_slash = strrchr(parent_link, '/');
+        if (last_slash == NULL) {
+            return NO;
+        }
+        if (last_slash == parent_link) {
+            parent_link[1] = '\0';
+        } else {
+            *last_slash = '\0';
+        }
+        char canon_parent[PATH_MAX];
+        const char *parent_use = parent_link;
+        if (pt_getattrlist_fullpath_raw(parent_link, canon_parent, sizeof(canon_parent))) {
+            parent_use = canon_parent;
+        }
+        if (strncasecmp(parent_use, "/System/Volumes/Data/", 21) == 0) {
+            parent_use += 20;
+        }
+        char joined[PATH_MAX];
+        int jn = snprintf(joined, sizeof(joined), "%s/%s",
+                          (strcmp(parent_use, "/") == 0) ? "" : parent_use, path1);
+        if (jn <= 0 || (size_t)jn >= sizeof(joined)) {
+            return NO;
+        }
+        if (pt_needs_lexical_norm(joined)) {
+            if (pt_normalize_lexical_path(joined, abs_target, sizeof(abs_target)) == NULL) {
+                return NO;
+            }
+        } else if (strlcpy(abs_target, joined, sizeof(abs_target)) >= sizeof(abs_target)) {
+            return NO;
+        }
+    }
+
+    char esc_buf[PATH_MAX];
+    const char *check_target = abs_target;
+    if (pt_is_path_inside_app_containers(abs_target) &&
+        pt_canonicalize_container_escape(abs_target, esc_buf, sizeof(esc_buf))) {
+        check_target = esc_buf;
+    }
+    if (strncasecmp(check_target, "/System/Volumes/Data/", 21) == 0) {
+        check_target += 20;
+    }
+    int is_sys_chk = 0;
+    if (pt_is_hidden_normalized_path_cached_caller(check_target, caller, &is_sys_chk)) {
+        return NO;
+    }
+    return (pt_is_path_inside_app_containers(check_target) ||
+            strcmp(check_target, "/dev/null") == 0);
+}
 
 __attribute__((visibility("hidden"))) int pt_stat_virtual_ancestor(const char *virtual_path,
                                                                    struct stat *buf,

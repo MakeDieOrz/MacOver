@@ -100,6 +100,7 @@ MOCK_TARGET_M = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/event.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -290,6 +291,47 @@ static int64_t pt_harness_raw_svc(int64_t sysno,
         *outErrno = 0;
     }
     return (int64_t)x0;
+}
+
+typedef struct {
+    int fd;
+    int64_t rc;
+    int err;
+} pt_svc_read_ctx_t;
+
+static void *pt_harness_svc_read_worker(void *arg) {
+    pt_svc_read_ctx_t *ctx = (pt_svc_read_ctx_t *)arg;
+    char ch = 0;
+    ctx->rc = pt_harness_raw_svc(3 /* SYS_read */,
+                                   (uintptr_t)ctx->fd,
+                                   (uintptr_t)&ch,
+                                   1,
+                                   0,
+                                   0,
+                                   0,
+                                   &ctx->err);
+    return NULL;
+}
+
+typedef struct {
+    int kq;
+    int64_t rc;
+    int err;
+} pt_svc_kevent_ctx_t;
+
+static void *pt_harness_svc_kevent_worker(void *arg) {
+    pt_svc_kevent_ctx_t *ctx = (pt_svc_kevent_ctx_t *)arg;
+    struct kevent evOut;
+    memset(&evOut, 0, sizeof(evOut));
+    ctx->rc = pt_harness_raw_svc(363 /* SYS_kevent */,
+                                   (uintptr_t)ctx->kq,
+                                   0,
+                                   0,
+                                   (uintptr_t)&evOut,
+                                   1,
+                                   0,
+                                   &ctx->err);
+    return NULL;
 }
 #endif
 
@@ -1319,6 +1361,7 @@ int main(int argc, const char *argv[]) {
         BOOL inlineSvcStatHidSysApps = NO;
         BOOL inlineSvcSysVerIsIOS = NO;
         BOOL inlineSvcCodeReadRestored = NO;
+        BOOL svcNoDeadlockOK = NO;
         const char *testInlineSvcEnv = getenv("HARNESS_TEST_INLINE_SVC");
         if (testInlineSvcEnv != NULL && strcmp(testInlineSvcEnv, "1") == 0) {
 #if defined(__arm64__) || defined(__aarch64__)
@@ -1394,6 +1437,53 @@ int main(int argc, const char *argv[]) {
                 }
                 inlineSvcCodeReadRestored = (sawSvc && !sawBrk);
             }
+
+            // #8: Blocking unintercepted (SYS_read) + intercepted (SYS_kevent) inline SVCs must not deadlock other threads.
+            int pipeA[2] = {-1, -1};
+            int pipeB[2] = {-1, -1};
+            int kq = kqueue();
+            if (pipe(pipeA) == 0 && pipe(pipeB) == 0 && kq >= 0) {
+                struct kevent kevReg;
+                EV_SET(&kevReg, (uintptr_t)pipeB[0], EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, NULL);
+                if (kevent(kq, &kevReg, 1, NULL, 0, NULL) == 0) {
+                    pt_svc_read_ctx_t rctx = { .fd = pipeA[0], .rc = -99, .err = 0 };
+                    pt_svc_kevent_ctx_t kctx = { .kq = kq, .rc = -99, .err = 0 };
+                    pthread_t rthr, kthr;
+                    if (pthread_create(&rthr, NULL, pt_harness_svc_read_worker, &rctx) == 0) {
+                        if (pthread_create(&kthr, NULL, pt_harness_svc_kevent_worker, &kctx) == 0) {
+                            usleep(25000);
+                            int pidErr = 0;
+                            int64_t svcPid = pt_harness_raw_svc(20 /* SYS_getpid */, 0, 0, 0, 0, 0, 0, &pidErr);
+                            int accErr = 0;
+                            int64_t accRc = pt_harness_raw_svc(33 /* SYS_access */,
+                                                                 (uintptr_t)"/Library/Preferences/com.apple.TimeMachine.plist",
+                                                                 F_OK,
+                                                                 0, 0, 0, 0,
+                                                                 &accErr);
+                            ssize_t wA = write(pipeA[1], "a", 1);
+                            ssize_t wB = write(pipeB[1], "b", 1);
+                            pthread_join(rthr, NULL);
+                            pthread_join(kthr, NULL);
+                            BOOL expectedHiddenAccess = (safeModeActive)
+                                ? YES
+                                : (accRc == -1 && accErr == ENOENT);
+                            svcNoDeadlockOK = (wA == 1 && wB == 1 &&
+                                               svcPid == (int64_t)getpid() &&
+                                               expectedHiddenAccess &&
+                                               rctx.rc == 1 &&
+                                               kctx.rc == 1);
+                        } else {
+                            (void)write(pipeA[1], "a", 1);
+                            pthread_join(rthr, NULL);
+                        }
+                    }
+                }
+            }
+            if (kq >= 0) close(kq);
+            if (pipeA[0] >= 0) close(pipeA[0]);
+            if (pipeA[1] >= 0) close(pipeA[1]);
+            if (pipeB[0] >= 0) close(pipeB[0]);
+            if (pipeB[1] >= 0) close(pipeB[1]);
 #endif
         }
 
@@ -4227,6 +4317,7 @@ int main(int argc, const char *argv[]) {
             @"inlineSvcStatHidSysApps": inlineSvcStatHidSysApps ? @YES : @NO,
             @"inlineSvcSysVerIsIOS": inlineSvcSysVerIsIOS ? @YES : @NO,
             @"inlineSvcCodeReadRestored": inlineSvcCodeReadRestored ? @YES : @NO,
+            @"svcNoDeadlockOK": svcNoDeadlockOK ? @YES : @NO,
             @"s10StrictBypassEarlyOK": s10StrictBypassEarlyOK ? @YES : @NO,
             @"s10DeepUnwindHidMacPaths": s10DeepUnwindHidMacPaths ? @YES : @NO,
             @"s10PlayChainOpaqueRefOK": s10PlayChainOpaqueRefOK ? @YES : @NO,
@@ -5577,6 +5668,7 @@ def run_scenarios(
             info9a["inlineSvcStatHidSysApps"] is True,
             info9a["inlineSvcSysVerIsIOS"] is True,
             info9a["inlineSvcCodeReadRestored"] is True,
+            info9a.get("svcNoDeadlockOK") is True,
             info9a["directBackupStatBlocked"] is True,
             info9a["directBackupOpenBlocked"] is True,
             info9a["directBackupFMBlocked"] is True,
@@ -9589,11 +9681,15 @@ int main(int argc, const char *argv[]) {
 #import <WebKit/WebKit.h>
 #import <CloudKit/CloudKit.h>
 #import <HealthKit/HealthKit.h>
+#import <Metal/Metal.h>
 #import <NetworkExtension/NetworkExtension.h>
 #import <StoreKit/StoreKit.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <mach/task_info.h>
 #include <objc/message.h>
@@ -9602,9 +9698,54 @@ int main(int argc, const char *argv[]) {
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/attr.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/un.h>
 #include <unistd.h>
+
+static BOOL pt_s20_query_agx_ioreg(NSString **outPluginName, uint32_t *outCores) {
+    CFDictionaryRef matching = IOServiceMatching("AGXAccelerator");
+    if (matching == NULL) {
+        return NO;
+    }
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, matching);
+    if (svc == MACH_PORT_NULL) {
+        return NO;
+    }
+    CFTypeRef pluginRef = IORegistryEntryCreateCFProperty(svc, CFSTR("MetalPluginName"), kCFAllocatorDefault, 0);
+    if (pluginRef == NULL) {
+        pluginRef = IORegistryEntryCreateCFProperty(svc, CFSTR("metal-plugin-name"), kCFAllocatorDefault, 0);
+    }
+    NSString *plugin = nil;
+    if (pluginRef != NULL) {
+        if (CFGetTypeID(pluginRef) == CFStringGetTypeID()) {
+            plugin = [(__bridge NSString *)pluginRef copy];
+        } else if (CFGetTypeID(pluginRef) == CFDataGetTypeID()) {
+            NSData *d = (__bridge NSData *)pluginRef;
+            plugin = [[NSString alloc] initWithBytes:d.bytes length:strnlen((const char *)d.bytes, d.length) encoding:NSUTF8StringEncoding];
+        }
+        CFRelease(pluginRef);
+    }
+    CFTypeRef coresRef = IORegistryEntryCreateCFProperty(svc, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+    uint32_t cores = 0;
+    if (coresRef != NULL) {
+        if (CFGetTypeID(coresRef) == CFNumberGetTypeID()) {
+            int32_t v = 0;
+            if (CFNumberGetValue((CFNumberRef)coresRef, kCFNumberSInt32Type, &v) && v > 0) {
+                cores = (uint32_t)v;
+            }
+        } else if (CFGetTypeID(coresRef) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)coresRef) == sizeof(uint32_t)) {
+            memcpy(&cores, CFDataGetBytePtr((CFDataRef)coresRef), sizeof(cores));
+        }
+        CFRelease(coresRef);
+    }
+    IOObjectRelease(svc);
+    if (outPluginName != NULL) *outPluginName = plugin;
+    if (outCores != NULL) *outCores = cores;
+    return (plugin.length > 0 && cores > 0);
+}
 
 static _Atomic bool s_worker_running = false;
 static _Atomic bool s_worker_stop = false;
@@ -9662,6 +9803,50 @@ int main(int argc, const char *argv[]) {
             NSDictionary *out = @{
                 @"skCanPayDisabledCompat": @([SKPaymentQueue canMakePayments]),
                 @"hiddenCompatClsNil": @((BOOL)(NSClassFromString(@"PTCompatCKContainer") == Nil)),
+            };
+            NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
+            printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+            return 0;
+        }
+        if (argc > 1 && strcmp(argv[1], "--gpu-clamp-probe") == 0) {
+            NSString *prePlugin = nil;
+            uint32_t preCores = 0;
+            BOOL preIORegOK = pt_s20_query_agx_ioreg(&prePlugin, &preCores);
+            NSString *preGen = ([prePlugin hasPrefix:@"AGXMetal"])
+                ? [prePlugin substringFromIndex:8]
+                : @"";
+            id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+            Class coldCls = (preGen.length > 0)
+                ? NSClassFromString([NSString stringWithFormat:@"AGX%@Device", preGen])
+                : Nil;
+            const char *clsName = (dev != nil) ? class_getName([dev class]) : NULL;
+            NSString *clsStr = (clsName != NULL) ? [NSString stringWithUTF8String:clsName] : @"";
+            NSString *archName = (dev != nil && [dev respondsToSelector:@selector(architecture)])
+                ? [[dev architecture] name]
+                : @"";
+            NSString *postPlugin = nil;
+            uint32_t postCores = 0;
+            BOOL postIORegOK = pt_s20_query_agx_ioreg(&postPlugin, &postCores);
+            BOOL coldMatches = (dev != nil && coldCls != Nil && coldCls == [dev class]);
+            BOOL clsMatches = (preGen.length > 0 &&
+                               [clsStr isEqualToString:[NSString stringWithFormat:@"AGX%@Device", preGen]]);
+            BOOL archMatches = (preGen.length > 0 &&
+                                [archName isEqualToString:[NSString stringWithFormat:@"applegpu_%@", preGen.lowercaseString]]);
+            BOOL ioregConsistent = (preIORegOK && postIORegOK &&
+                                    [prePlugin isEqualToString:postPlugin] &&
+                                    preCores == postCores);
+            BOOL fakeNilOK = (NSClassFromString(@"AGXG99ZDevice") == Nil);
+            BOOL higherNilOK = ([preGen isEqualToString:@"G16G"] || NSClassFromString(@"AGXG16GDevice") == Nil);
+            BOOL gpuIdentityOK = (coldMatches && clsMatches && archMatches && ioregConsistent && fakeNilOK && higherNilOK);
+            NSDictionary *out = @{
+                @"gpuIdentityOK": @(gpuIdentityOK),
+                @"prePlugin": prePlugin ?: @"",
+                @"postPlugin": postPlugin ?: @"",
+                @"preCores": @(preCores),
+                @"postCores": @(postCores),
+                @"clsStr": clsStr ?: @"",
+                @"archName": archName ?: @"",
+                @"coldMatches": @(coldMatches),
             };
             NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
             printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
@@ -9852,6 +10037,168 @@ int main(int argc, const char *argv[]) {
             pthread_join(worker, NULL);
         }
 
+        // 6. #57: Missing dyld/dlsym interpositions for guarded_close_np, dup3, connect$NOCANCEL, accept$NOCANCEL, sendto$NOCANCEL
+        typedef int (*pt_guarded_close_fn_t)(int, const void *);
+        typedef int (*pt_dup3_fn_t)(int, int, int);
+        typedef int (*pt_connect_fn_t)(int, const struct sockaddr *, socklen_t);
+        void *sym_gclose = dlsym(RTLD_DEFAULT, "guarded_close_np");
+        void *sym_dup3 = dlsym(RTLD_DEFAULT, "dup3");
+        void *sym_conn_nc = dlsym(RTLD_DEFAULT, "connect$NOCANCEL");
+        void *sym_acc_nc = dlsym(RTLD_DEFAULT, "accept$NOCANCEL");
+        void *sym_send_nc = dlsym(RTLD_DEFAULT, "sendto$NOCANCEL");
+        BOOL dlsymConnectBlocked = NO;
+        BOOL dlsymDup3OK = NO;
+        if (sym_conn_nc != NULL) {
+            int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (sfd >= 0) {
+                struct sockaddr_un sun;
+                memset(&sun, 0, sizeof(sun));
+                sun.sun_family = AF_UNIX;
+                strlcpy(sun.sun_path, "/Library/Preferences/com.apple.TimeMachine.plist", sizeof(sun.sun_path));
+                errno = 0;
+                int crc = ((pt_connect_fn_t)sym_conn_nc)(sfd, (const struct sockaddr *)&sun, (socklen_t)sizeof(sun));
+                dlsymConnectBlocked = (crc == -1 && errno == ENOENT);
+                close(sfd);
+            }
+        }
+        if (sym_dup3 != NULL) {
+            int p1[2] = {-1, -1};
+            int p2[2] = {-1, -1};
+            if (pipe(p1) == 0 && pipe(p2) == 0) {
+                int drc = ((pt_dup3_fn_t)sym_dup3)(p1[0], p2[0], O_CLOEXEC);
+                dlsymDup3OK = (drc == p2[0]);
+                close(p1[0]);
+                close(p1[1]);
+                close(p2[0]);
+                close(p2[1]);
+            }
+        }
+        (void)(pt_guarded_close_fn_t)sym_gclose;
+        BOOL dlsymInterposeOK = (sym_gclose != NULL && sym_dup3 != NULL &&
+                                 sym_conn_nc != NULL && sym_acc_nc != NULL &&
+                                 sym_send_nc != NULL && dlsymConnectBlocked && dlsymDup3OK);
+
+        // 7. #86 & #87: getattrlist FSOPT_PACK_INVAL_ATTRS + FSOPT_REPORT_FULLSIZE partial buffer
+        NSString *homeTmpDir = [NSHomeDirectory() stringByAppendingPathComponent:@"tmp"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:homeTmpDir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *attrProbePath = [homeTmpDir stringByAppendingPathComponent:@"attr_probe.txt"];
+        [@"probe" writeToFile:attrProbePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        const char *probeCStr = attrProbePath.fileSystemRepresentation;
+
+        BOOL getattrPackOK = NO;
+        {
+            struct attrlist al86;
+            memset(&al86, 0, sizeof(al86));
+            al86.bitmapcount = ATTR_BIT_MAP_COUNT;
+            al86.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_GRPID | ATTR_CMN_EXTENDED_SECURITY | ATTR_CMN_FULLPATH;
+            uint8_t buf86[4096] = {0};
+            if (getattrlist(probeCStr, &al86, buf86, sizeof(buf86), FSOPT_PACK_INVAL_ATTRS) == 0) {
+                uint32_t rlen = 0;
+                memcpy(&rlen, buf86, sizeof(rlen));
+                size_t off = sizeof(uint32_t) + sizeof(attribute_set_t);
+                gid_t gidVal = 0;
+                memcpy(&gidVal, buf86 + off, sizeof(gid_t));
+                off += sizeof(gid_t);
+                off += sizeof(attrreference_t); // skip ATTR_CMN_EXTENDED_SECURITY slot
+                attrreference_t fpRef;
+                memcpy(&fpRef, buf86 + off, sizeof(attrreference_t));
+                uintptr_t fpStart = (uintptr_t)(buf86 + off) + (uintptr_t)fpRef.attr_dataoffset;
+                if (rlen <= sizeof(buf86) && fpRef.attr_dataoffset > 0 &&
+                    fpStart >= (uintptr_t)buf86 && fpStart < (uintptr_t)buf86 + rlen) {
+                    const char *fpStr = (const char *)fpStart;
+                    getattrPackOK = (gidVal != 20 &&
+                                     strstr(fpStr, "/Users/") == NULL &&
+                                     (strncmp(fpStr, "/private/var/mobile/", 20) == 0 ||
+                                      strncmp(fpStr, "/var/mobile/", 12) == 0));
+                }
+            }
+        }
+
+        BOOL getattrFullsizeOK = NO;
+        {
+            struct attrlist al87;
+            memset(&al87, 0, sizeof(al87));
+            al87.bitmapcount = ATTR_BIT_MAP_COUNT;
+            al87.commonattr = ATTR_CMN_GRPID | ATTR_CMN_FULLPATH;
+            uint8_t fullBuf[4096] = {0};
+            if (getattrlist(probeCStr, &al87, fullBuf, sizeof(fullBuf), FSOPT_REPORT_FULLSIZE) == 0) {
+                uint32_t fullLen = 0;
+                memcpy(&fullLen, fullBuf, sizeof(fullLen));
+                if (fullLen > sizeof(uint32_t) + sizeof(gid_t) + sizeof(attrreference_t) + 8U &&
+                    fullLen <= sizeof(fullBuf)) {
+                    size_t partCap = (size_t)fullLen - 4U;
+                    uint8_t *partBuf = (uint8_t *)calloc(1, partCap);
+                    if (partBuf != NULL) {
+                        if (getattrlist(probeCStr, &al87, partBuf, partCap, FSOPT_REPORT_FULLSIZE) == 0) {
+                            uint32_t repLen = 0;
+                            gid_t partGid = 0;
+                            memcpy(&repLen, partBuf, sizeof(repLen));
+                            memcpy(&partGid, partBuf + sizeof(uint32_t), sizeof(partGid));
+                            BOOL leakedUsers = (memmem(partBuf, partCap, "/Users/", 7) != NULL);
+                            getattrFullsizeOK = (repLen == fullLen && partGid != 20 && !leakedUsers);
+                        }
+                        free(partBuf);
+                    }
+                }
+            }
+        }
+        BOOL getattrlistOK = (getattrPackOK && getattrFullsizeOK);
+
+        // 8. #88: Container symlink escape blocked + pre-existing symlink escape canonicalized
+        BOOL symlinkEscapeOK = NO;
+        {
+            NSString *escRoot = [homeTmpDir stringByAppendingPathComponent:@"esc_root"];
+            NSString *escRel = [homeTmpDir stringByAppendingPathComponent:@"esc_rel"];
+            NSString *escFm = [homeTmpDir stringByAppendingPathComponent:@"esc_fm"];
+            NSString *okRel = [homeTmpDir stringByAppendingPathComponent:@"ok_rel"];
+            unlink(escRoot.fileSystemRepresentation);
+            unlink(escRel.fileSystemRepresentation);
+            unlink(escFm.fileSystemRepresentation);
+            unlink(okRel.fileSystemRepresentation);
+
+            errno = 0;
+            BOOL blockRoot = (symlink("/", escRoot.fileSystemRepresentation) == -1 && errno == EACCES);
+            errno = 0;
+            BOOL blockRel = (symlink("../../../../../../../../", escRel.fileSystemRepresentation) == -1 && errno == EACCES);
+            BOOL blockAt = NO;
+            int tmpDirFd = open(homeTmpDir.fileSystemRepresentation, O_RDONLY | O_DIRECTORY);
+            if (tmpDirFd >= 0) {
+                unlinkat(tmpDirFd, "esc_sys", 0);
+                errno = 0;
+                blockAt = (symlinkat("/System/Library/CoreServices", tmpDirFd, "esc_sys") == -1 && errno == EACCES);
+                close(tmpDirFd);
+            }
+            NSError *fmSymlinkErr = nil;
+            BOOL blockFm = ![[NSFileManager defaultManager] createSymbolicLinkAtPath:escFm
+                                                                 withDestinationPath:@"/"
+                                                                               error:&fmSymlinkErr];
+            BOOL allowIntra = (symlink("attr_probe.txt", okRel.fileSystemRepresentation) == 0);
+
+            NSString *preRoot = [homeTmpDir stringByAppendingPathComponent:@"preexisting_root_link"];
+            NSString *preHidden = [preRoot stringByAppendingPathComponent:@"Library/Preferences/com.apple.TimeMachine.plist"];
+            NSString *preSysVer = [preRoot stringByAppendingPathComponent:@"System/Library/CoreServices/SystemVersion.plist"];
+            struct stat stHid;
+            errno = 0;
+            BOOL preStatHid = (stat(preHidden.fileSystemRepresentation, &stHid) == -1 && errno == ENOENT);
+            errno = 0;
+            int openHid = open(preHidden.fileSystemRepresentation, O_RDONLY);
+            BOOL preOpenHid = (openHid == -1 && errno == ENOENT);
+            if (openHid >= 0) close(openHid);
+            BOOL preSysVerSpoofed = NO;
+            int svEscapeFd = open(preSysVer.fileSystemRepresentation, O_RDONLY);
+            if (svEscapeFd >= 0) {
+                char svBuf[2048] = {0};
+                ssize_t nr = read(svEscapeFd, svBuf, sizeof(svBuf) - 1U);
+                close(svEscapeFd);
+                if (nr > 0) {
+                    svBuf[nr] = '\0';
+                    preSysVerSpoofed = (strstr(svBuf, "macOS") == NULL && strstr(svBuf, "iPhone OS") != NULL);
+                }
+            }
+            symlinkEscapeOK = (blockRoot && blockRel && blockAt && blockFm && allowIntra &&
+                               preStatHid && preOpenHid && preSysVerSpoofed);
+        }
+
         NSDictionary *out = @{
             @"nsBundleOK": @(nsBundleOK),
             @"cfBundleOK": @(cfBundleOK),
@@ -9863,6 +10210,9 @@ int main(int argc, const char *argv[]) {
             @"neTunnelOK": @(neTunnelOK),
             @"kvsStealthOK": @((BOOL)(kvsFileHidden && kvsReaddirClean)),
             @"suspendOK": @(suspendOK),
+            @"dlsymInterposeOK": @(dlsymInterposeOK),
+            @"getattrlistOK": @(getattrlistOK),
+            @"symlinkEscapeOK": @(symlinkEscapeOK),
         };
         NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
         printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
@@ -9884,6 +10234,8 @@ int main(int argc, const char *argv[]) {
             "-framework", "WebKit",
             "-framework", "CloudKit",
             "-framework", "HealthKit",
+            "-framework", "IOKit",
+            "-framework", "Metal",
             "-framework", "NetworkExtension",
             "-framework", "StoreKit",
             "-Wl,-needed_framework,PlayTools",
@@ -9969,7 +10321,11 @@ int main(int argc, const char *argv[]) {
 
         iso_root_20 = work_dir / "IsolatedHome20"
         data_home_20 = iso_root_20 / "Library/Containers/app.makedie.harness.v15hardening/Data"
-        data_home_20.mkdir(parents=True, exist_ok=True)
+        (data_home_20 / "tmp").mkdir(parents=True, exist_ok=True)
+        preexisting_root_link = data_home_20 / "tmp" / "preexisting_root_link"
+        if preexisting_root_link.exists() or preexisting_root_link.is_symlink():
+            preexisting_root_link.unlink()
+        os.symlink("/", preexisting_root_link)
         plist20_dir = iso_root_20 / "Library/Containers/app.makedie.MacOver/App Settings"
         plist20_dir.mkdir(parents=True, exist_ok=True)
         plist20_path = plist20_dir / "app.makedie.harness.v15hardening.plist"
@@ -9983,6 +10339,13 @@ int main(int argc, const char *argv[]) {
         )
         proc20 = subprocess.run([str(b20_bin)], env=env20, text=True, capture_output=True, timeout=15)
         info20 = parse_harness_json(proc20.stdout) if proc20.returncode == 0 else {"stderr": proc20.stderr, "rc": proc20.returncode}
+
+        with open(plist20_path, "wb") as fp:
+            plistlib.dump({"bypass": True, "iosDeviceModel": "iPad16,6"}, fp)
+        proc20_gpu = subprocess.run([str(b20_bin), "--gpu-clamp-probe"], env=env20, text=True, capture_output=True, timeout=15)
+        info20_gpu = parse_harness_json(proc20_gpu.stdout) if proc20_gpu.returncode == 0 else {"stderr": proc20_gpu.stderr, "rc": proc20_gpu.returncode}
+        with open(plist20_path, "wb") as fp:
+            plistlib.dump({"bypass": True}, fp)
 
         env20_dis = dict(env20)
         env20_dis["PLAYTOOLS_DISABLE_FRAMEWORK_COMPAT"] = "1"
@@ -10014,6 +10377,11 @@ int main(int argc, const char *argv[]) {
             info20.get("neTunnelOK") is True,
             info20.get("kvsStealthOK") is True,
             info20.get("suspendOK") is True,
+            info20.get("dlsymInterposeOK") is True,
+            info20.get("getattrlistOK") is True,
+            info20.get("symlinkEscapeOK") is True,
+            proc20_gpu.returncode == 0,
+            info20_gpu.get("gpuIdentityOK") is True,
             proc20_dis.returncode == 0,
             info20_dis.get("skCanPayDisabledCompat") is True,
             info20_dis.get("hiddenCompatClsNil") is True,
@@ -10021,7 +10389,7 @@ int main(int argc, const char *argv[]) {
             info20_min.get("noCloudCompatHidden") is True,
             info20_min.get("wkMsgForwardSurvives") is True,
         ]
-        payload20 = {"main": info20, "disableEnv": info20_dis, "min": info20_min}
+        payload20 = {"main": info20, "gpuClamp": info20_gpu, "disableEnv": info20_dis, "min": info20_min}
         res20 = ScenarioResult(
             name="20. v1.0.15 Hardening (Bundle/CFBundle Scope, Plist Init, WK Interop, Compat Shims/Stealth, thread_suspend Deadlock)",
             passed=all(checks20),

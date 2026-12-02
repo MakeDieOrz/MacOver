@@ -49,6 +49,23 @@ typedef enum {
     PT_ATTR_GROUP_FORK = 4,
 } pt_attr_group_t;
 
+static inline uint32_t pt_attr_effective_rec_len(const char *rec_ptr, size_t max_rec_cap, uint64_t options) {
+    if (rec_ptr == NULL || max_rec_cap < sizeof(uint32_t)) {
+        return 0;
+    }
+    uint32_t rec_len = *(const uint32_t *)rec_ptr;
+    if (rec_len < sizeof(uint32_t)) {
+        return 0;
+    }
+    if ((size_t)rec_len > max_rec_cap) {
+        if ((options & FSOPT_REPORT_FULLSIZE) == 0) {
+            return 0;
+        }
+        rec_len = (max_rec_cap > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)max_rec_cap;
+    }
+    return rec_len;
+}
+
 static size_t pt_attr_offset_in_record(const struct attrlist *req,
                                         const char *rec_ptr,
                                         uint32_t rec_len,
@@ -66,32 +83,46 @@ static size_t pt_attr_offset_in_record(const struct attrlist *req,
     uint32_t dir_mask = req->dirattr;
     uint32_t file_mask = req->fileattr;
     uint32_t fork_mask = req->forkattr;
+    uint32_t valid_cmn_mask = cmn_mask;
+    uint32_t valid_vol_mask = vol_mask;
+    uint32_t valid_dir_mask = dir_mask;
+    uint32_t valid_file_mask = file_mask;
+    uint32_t valid_fork_mask = fork_mask;
     if ((req->commonattr & ATTR_CMN_RETURNED_ATTRS) != 0) {
         if (off + sizeof(attribute_set_t) > rec_len) {
             return 0;
         }
         const attribute_set_t *ret_attrs = (const attribute_set_t *)(rec_ptr + off);
-        cmn_mask = ret_attrs->commonattr;
-        vol_mask = ret_attrs->volattr;
-        dir_mask = ret_attrs->dirattr;
-        file_mask = ret_attrs->fileattr;
-        fork_mask = ret_attrs->forkattr;
+        valid_cmn_mask = ret_attrs->commonattr;
+        valid_vol_mask = ret_attrs->volattr;
+        valid_dir_mask = ret_attrs->dirattr;
+        valid_file_mask = ret_attrs->fileattr;
+        valid_fork_mask = ret_attrs->forkattr;
+        if ((options & FSOPT_PACK_INVAL_ATTRS) == 0) {
+            cmn_mask = valid_cmn_mask;
+            vol_mask = valid_vol_mask;
+            dir_mask = valid_dir_mask;
+            file_mask = valid_file_mask;
+            fork_mask = valid_fork_mask;
+        }
         off += sizeof(attribute_set_t);
     }
     cmn_mask &= ~(uint32_t)ATTR_CMN_RETURNED_ATTRS;
     vol_mask &= ~(uint32_t)ATTR_VOL_INFO;
+    valid_cmn_mask &= ~(uint32_t)ATTR_CMN_RETURNED_ATTRS;
+    valid_vol_mask &= ~(uint32_t)ATTR_VOL_INFO;
 
     uint32_t target_mask = 0;
     switch (target_group) {
-        case PT_ATTR_GROUP_COMMON: target_mask = cmn_mask; break;
-        case PT_ATTR_GROUP_VOL:    target_mask = vol_mask; break;
-        case PT_ATTR_GROUP_DIR:    target_mask = dir_mask; break;
-        case PT_ATTR_GROUP_FILE:   target_mask = file_mask; break;
+        case PT_ATTR_GROUP_COMMON: target_mask = valid_cmn_mask; break;
+        case PT_ATTR_GROUP_VOL:    target_mask = valid_vol_mask; break;
+        case PT_ATTR_GROUP_DIR:    target_mask = valid_dir_mask; break;
+        case PT_ATTR_GROUP_FILE:   target_mask = valid_file_mask; break;
         case PT_ATTR_GROUP_FORK:
             if ((options & FSOPT_ATTR_CMN_EXTENDED) == 0) {
                 return 0;
             }
-            target_mask = fork_mask;
+            target_mask = valid_fork_mask;
             break;
     }
     if ((target_mask & target_bit) == 0) {
@@ -331,7 +362,7 @@ static void pt_write_attr_ref_replacement(char *rec_ptr,
         ref->attr_length = (uint32_t)vlen;
         return;
     }
-    if (can_grow_record) {
+    if (can_grow_record && (size_t)rec_len <= max_rec_cap) {
         size_t padded = (vlen + 3U) & ~3U;
         if ((size_t)rec_len + padded <= max_rec_cap) {
             if (old_len > 0) {
@@ -398,8 +429,8 @@ static void pt_sanitize_attr_path_ref(const struct attrlist *alist,
                                       BOOL is_mountpoint,
                                       const char *override_path,
                                       const void *caller) {
-    uint32_t rec_len = *(uint32_t *)rec_ptr;
-    if (rec_len < sizeof(uint32_t) || (size_t)rec_len > max_rec_cap) {
+    uint32_t rec_len = pt_attr_effective_rec_len(rec_ptr, max_rec_cap, options);
+    if (rec_len < sizeof(uint32_t)) {
         return;
     }
     BOOL has_attr = NO;
@@ -556,8 +587,8 @@ static void pt_sanitize_attr_scalars_in_record(const struct attrlist *alist,
     if (alist == NULL || rec_ptr == NULL || max_rec_cap < sizeof(uint32_t) || !pt_is_bypass_enabled()) {
         return;
     }
-    uint32_t rec_len = *(uint32_t *)rec_ptr;
-    if (rec_len < sizeof(uint32_t) || (size_t)rec_len > max_rec_cap) {
+    uint32_t rec_len = pt_attr_effective_rec_len(rec_ptr, max_rec_cap, options);
+    if (rec_len < sizeof(uint32_t)) {
         return;
     }
     if ((alist->commonattr & ATTR_CMN_OWNERID) != 0 && is_synth_sysver) {

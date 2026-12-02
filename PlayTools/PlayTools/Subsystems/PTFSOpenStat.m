@@ -10,6 +10,63 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
+static int pt_fs_verify_opened_fd_path(int fd, int oflag, const void *caller) {
+    if (fd < 0 || !pt_is_bypass_enabled() || pt_is_in_internal_scope() ||
+        pt_is_effective_system_or_playtools_caller(caller)) {
+        return fd;
+    }
+    int saved_errno = errno;
+    char opened_path[PATH_MAX];
+    opened_path[0] = '\0';
+    int gprc = fcntl(fd, F_GETPATH, opened_path);
+    errno = saved_errno;
+    if (gprc == -1 || opened_path[0] != '/') {
+        return fd;
+    }
+    if (pt_is_synth_system_version_path(opened_path) ||
+        pt_is_synth_info_plist_path(opened_path) ||
+        pt_is_synth_code_resources_path(opened_path) ||
+        pt_is_active_app_backup_file_path(opened_path) ||
+        strcasecmp(opened_path, "/System/Library/CoreServices/iOSSystemVersion.plist") == 0) {
+        return fd;
+    }
+    int is_sys = 0;
+    if (pt_is_hidden_normalized_path_cached_caller(opened_path, caller, &is_sys)) {
+        close(fd);
+        errno = ENOENT;
+        return -1;
+    }
+    const char *stripped = opened_path;
+    if (strncasecmp(stripped, "/System/Volumes/Data/", 21) == 0) {
+        stripped += 20;
+    }
+    if (pt_open_flags_are_readonly(oflag) &&
+        strcasecmp(stripped, "/System/Library/CoreServices/SystemVersion.plist") == 0) {
+        char vbuf[PATH_MAX];
+        const char *vpath = NULL;
+        (void)pt_prepare_fs_path_mode("/System/Library/CoreServices/SystemVersion.plist",
+                                      caller,
+                                      vbuf,
+                                      sizeof(vbuf),
+                                      &vpath,
+                                      YES);
+        if (vpath != NULL && strcasecmp(vpath, opened_path) != 0) {
+            int ro_flags = O_RDONLY | (oflag & (O_CLOEXEC | O_NONBLOCK));
+            pt_enter_internal_scope();
+            int repl_fd = open(vpath, ro_flags);
+            pt_leave_internal_scope();
+            close(fd);
+            if (repl_fd < 0) {
+                errno = ENOENT;
+                return -1;
+            }
+            errno = saved_errno;
+            return repl_fd;
+        }
+    }
+    return fd;
+}
+
 __attribute__((visibility("hidden")))
 int pt_fs_open_with_caller(const char *filename, int oflag, mode_t mode, const void *caller) {
     char vbuf[PATH_MAX];
@@ -37,10 +94,10 @@ int pt_fs_open_with_caller(const char *filename, int oflag, mode_t mode, const v
     if (filename != NULL && resolved != filename) {
         PT_DEBUG_TRACE("fs", "redirected open %s -> %s", filename, resolved);
     }
-    if (oflag & O_CREAT) {
-        return open(resolved, oflag, (int)mode);
-    }
-    return open(resolved, oflag);
+    int ret = (oflag & O_CREAT)
+        ? open(resolved, oflag, (int)mode)
+        : open(resolved, oflag);
+    return pt_fs_verify_opened_fd_path(ret, oflag, caller);
 }
 
 static int pt_open(char const* restrict filename, int oflag, ... ) {
@@ -74,10 +131,10 @@ int pt_fs_openat_with_caller(int fd, const char *path, int oflag, mode_t mode, c
         errno = (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) ? EACCES : EPERM;
         return -1;
     }
-    if (oflag & O_CREAT) {
-        return openat(fd, path, oflag, (int)mode);
-    }
-    return openat(fd, path, oflag);
+    int ret = (oflag & O_CREAT)
+        ? openat(fd, path, oflag, (int)mode)
+        : openat(fd, path, oflag);
+    return pt_fs_verify_opened_fd_path(ret, oflag, caller);
 }
 
 static int pt_openat(int fd, const char *path, int oflag, ...) {
@@ -112,8 +169,9 @@ extern int pt_orig_creat_nocancel(const char *, mode_t) __asm("_creat$NOCANCEL")
 static int pt_open_nocancel(char const* restrict filename, int oflag, ...) {
     char vbuf[PATH_MAX];
     const char *resolved = NULL;
+    const void *caller = __builtin_return_address(0);
     pt_fs_path_disposition_t disp = pt_prepare_fs_path_mode(filename,
-                                                            __builtin_return_address(0),
+                                                            caller,
                                                             vbuf,
                                                             sizeof(vbuf),
                                                             &resolved,
@@ -131,21 +189,25 @@ static int pt_open_nocancel(char const* restrict filename, int oflag, ...) {
     if (resolved != NULL && filename != NULL && resolved != filename) {
         pt_shield_hit(PT_SHIELD_FS_CONTAINER_REDIRECT);
     }
+    int ret = -1;
     if (oflag & O_CREAT) {
         va_list ap;
         va_start(ap, oflag);
         int mod = va_arg(ap, int);
         va_end(ap);
-        return pt_orig_open_nocancel(resolved, oflag, mod);
+        ret = pt_orig_open_nocancel(resolved, oflag, mod);
+    } else {
+        ret = pt_orig_open_nocancel(resolved, oflag);
     }
-    return pt_orig_open_nocancel(resolved, oflag);
+    return pt_fs_verify_opened_fd_path(ret, oflag, caller);
 }
 
 static int pt_openat_nocancel(int fd, const char *path, int oflag, ...) {
     char vbuf[PATH_MAX];
+    const void *caller = __builtin_return_address(0);
     pt_fs_path_disposition_t disp = pt_prepare_fs_path_at_mode(fd,
                                                                path,
-                                                               __builtin_return_address(0),
+                                                               caller,
                                                                vbuf,
                                                                sizeof(vbuf),
                                                                &path,
@@ -160,14 +222,17 @@ static int pt_openat_nocancel(int fd, const char *path, int oflag, ...) {
         errno = (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) ? EACCES : EPERM;
         return -1;
     }
+    int ret = -1;
     if (oflag & O_CREAT) {
         va_list ap;
         va_start(ap, oflag);
         int mod = va_arg(ap, int);
         va_end(ap);
-        return pt_orig_openat_nocancel(fd, path, oflag, mod);
+        ret = pt_orig_openat_nocancel(fd, path, oflag, mod);
+    } else {
+        ret = pt_orig_openat_nocancel(fd, path, oflag);
     }
-    return pt_orig_openat_nocancel(fd, path, oflag);
+    return pt_fs_verify_opened_fd_path(ret, oflag, caller);
 }
 
 static int pt_creat_nocancel(const char *path, mode_t mode) {
@@ -211,6 +276,7 @@ int pt_fs_open_dprotected_np_with_caller(const char *path,
     int ret = (flags & O_CREAT)
         ? open_dprotected_np(path, flags, dpclass, dpflags, (int)mode)
         : open_dprotected_np(path, flags, dpclass, dpflags);
+    ret = pt_fs_verify_opened_fd_path(ret, flags, caller);
     if (ret >= 0 && dpclass >= 1 && dpclass <= 7 &&
         pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
         pt_record_fd_dpclass(ret, dpclass);
@@ -256,6 +322,7 @@ int pt_fs_openat_dprotected_np_with_caller(int fd,
     int ret = (flags & O_CREAT)
         ? openat_dprotected_np(fd, path, flags, dpclass, dpflags, (int)mode)
         : openat_dprotected_np(fd, path, flags, dpclass, dpflags);
+    ret = pt_fs_verify_opened_fd_path(ret, flags, caller);
     if (ret >= 0 && dpclass >= 1 && dpclass <= 7 &&
         pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
         pt_record_fd_dpclass(ret, dpclass);
@@ -390,15 +457,16 @@ int pt_fs_open_extended_with_caller(const char *path,
         errno = EFAULT;
         return -1;
     }
-    return (int)pt_orig_syscall(277,
-                                (uintptr_t)resolved,
-                                (uintptr_t)flags,
-                                (uintptr_t)uid,
-                                (uintptr_t)gid,
-                                (uintptr_t)mode,
-                                (uintptr_t)xsecurity,
-                                0,
-                                0);
+    int ret = (int)pt_orig_syscall(277,
+                                    (uintptr_t)resolved,
+                                    (uintptr_t)flags,
+                                    (uintptr_t)uid,
+                                    (uintptr_t)gid,
+                                    (uintptr_t)mode,
+                                    (uintptr_t)xsecurity,
+                                    0,
+                                    0);
+    return pt_fs_verify_opened_fd_path(ret, flags, caller);
 }
 
 extern FILE *pt_orig_fopen_darwin_extsn(const char *, const char *) __asm("_fopen$DARWIN_EXTSN");

@@ -310,12 +310,13 @@ static CFTypeRef pt_spoof_ioreg_value_for_key(CFStringRef key, CFTypeRef orig_va
         return pt_create_ioreg_cstr_like("Apple Inc.", orig_val, allocator);
     }
     if (CFStringCompare(key, CFSTR("gpu-core-count"), 0) == kCFCompareEqualTo) {
+        uint32_t eff_cores = pt_get_effective_gpu_cores();
         if (CFGetTypeID(orig_val) == CFNumberGetTypeID()) {
-            int32_t cores = (int32_t)profile->gpu_cores;
+            int32_t cores = (int32_t)eff_cores;
             return CFNumberCreate(allocator, kCFNumberSInt32Type, &cores);
         }
         if (CFGetTypeID(orig_val) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)orig_val) == sizeof(uint32_t)) {
-            uint32_t cores = profile->gpu_cores;
+            uint32_t cores = eff_cores;
             return CFDataCreate(allocator, (const UInt8 *)&cores, sizeof(cores));
         }
         return NULL;
@@ -728,7 +729,7 @@ __attribute__((visibility("hidden"))) void pt_sanitize_io_hardware_name(char *bu
         (profile != NULL) ? profile->soc_code : NULL,
         pt_get_effective_gpu_gen_cstr(),
         (profile != NULL) ? profile->oem_id : NULL,
-        (profile != NULL) ? profile->gpu_arch : NULL,
+        pt_get_effective_gpu_arch_cstr(),
         pt_is_compat13_7_active() ? true : false
     );
 }

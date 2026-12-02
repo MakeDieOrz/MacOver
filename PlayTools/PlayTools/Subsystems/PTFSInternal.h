@@ -277,6 +277,10 @@ __attribute__((visibility("hidden"))) int pt_fs_fstat_with_caller(int fd, struct
 __attribute__((visibility("hidden"))) int pt_fs_fstatat_with_caller(int fd, const char *path, struct stat *buf, int flag, const void *caller);
 __attribute__((visibility("hidden"))) int pt_fs_stat_extended_with_caller(const char *path, void *ub, void *xsecurity, size_t *xsecurity_size, BOOL is_64, BOOL follow_links, const void *caller);
 __attribute__((visibility("hidden"))) int pt_fs_fstat_extended_with_caller(int fd, void *ub, void *xsecurity, size_t *xsecurity_size, BOOL is_64, const void *caller);
+__attribute__((visibility("hidden"))) int pt_fs_symlink_with_caller(const char *path1, const char *path2, const void *caller);
+__attribute__((visibility("hidden"))) int pt_fs_symlinkat_with_caller(const char *path1, int fd, const char *path2, const void *caller);
+__attribute__((visibility("hidden"))) BOOL pt_is_path_inside_app_containers(const char *abs_path);
+__attribute__((visibility("hidden"))) BOOL pt_fs_symlink_target_is_allowed(int dirfd2, const char *path2, const char *path1, const void *caller);
 __attribute__((visibility("hidden"))) int pt_fs_prepare_legacy_stat_path_with_caller(int dirfd, BOOL is_at, const char *path, const void *caller, char *vbuf, size_t vbuf_size, const char **out_resolved, BOOL *out_virtual_ancestor);
 __attribute__((visibility("hidden"))) long pt_fs_pathconf_with_caller(const char *path, int name, const void *caller);
 __attribute__((visibility("hidden"))) long pt_fs_fpathconf_with_caller(int fd, int name, const void *caller);

@@ -346,26 +346,68 @@ static int pt_linkat(int fd1, const char *path1, int fd2, const char *path2, int
     return linkat(fd1, path1, fd2, path2, flag);
 }
 
-static int pt_symlink(const char *path1, const char *path2) {
-    char vbuf1[PATH_MAX];
-    char vbuf2[PATH_MAX];
-    const void *caller = __builtin_return_address(0);
-    if (!pt_prepare_fs_path_for_modify(AT_FDCWD, path1, caller, vbuf1, sizeof(vbuf1), &path1, EACCES) ||
-        !pt_prepare_fs_path_for_modify(AT_FDCWD, path2, caller, vbuf2, sizeof(vbuf2), &path2, EACCES)) {
+__attribute__((visibility("hidden")))
+int pt_fs_symlink_with_caller(const char *path1, const char *path2, const void *caller) {
+    if (path1 == NULL || path2 == NULL) {
+        errno = EFAULT;
         return -1;
     }
-    return symlink(path1, path2);
+    char vbuf1[PATH_MAX];
+    char vbuf2[PATH_MAX];
+    const char *resolved_path1 = path1;
+    const char *resolved_path2 = path2;
+    if (!pt_prepare_fs_path_for_modify(AT_FDCWD, path2, caller, vbuf2, sizeof(vbuf2), &resolved_path2, EACCES)) {
+        return -1;
+    }
+    if (!pt_fs_symlink_target_is_allowed(AT_FDCWD, resolved_path2, path1, caller)) {
+        errno = EACCES;
+        return -1;
+    }
+    if (path1[0] == '/' &&
+        !pt_prepare_fs_path_for_modify(AT_FDCWD, path1, caller, vbuf1, sizeof(vbuf1), &resolved_path1, EACCES)) {
+        return -1;
+    }
+    if (resolved_path1 == NULL || resolved_path2 == NULL) {
+        errno = EFAULT;
+        return -1;
+    }
+    return symlink(resolved_path1, resolved_path2);
+}
+
+static int pt_symlink(const char *path1, const char *path2) {
+    return pt_fs_symlink_with_caller(path1, path2, __builtin_return_address(0));
+}
+
+__attribute__((visibility("hidden")))
+int pt_fs_symlinkat_with_caller(const char *path1, int fd, const char *path2, const void *caller) {
+    if (path1 == NULL || path2 == NULL) {
+        errno = EFAULT;
+        return -1;
+    }
+    char vbuf1[PATH_MAX];
+    char vbuf2[PATH_MAX];
+    const char *resolved_path1 = path1;
+    const char *resolved_path2 = path2;
+    if (!pt_prepare_fs_path_for_modify(fd, path2, caller, vbuf2, sizeof(vbuf2), &resolved_path2, EACCES)) {
+        return -1;
+    }
+    if (!pt_fs_symlink_target_is_allowed(fd, resolved_path2, path1, caller)) {
+        errno = EACCES;
+        return -1;
+    }
+    if (path1[0] == '/' &&
+        !pt_prepare_fs_path_for_modify(AT_FDCWD, path1, caller, vbuf1, sizeof(vbuf1), &resolved_path1, EACCES)) {
+        return -1;
+    }
+    if (resolved_path1 == NULL || resolved_path2 == NULL) {
+        errno = EFAULT;
+        return -1;
+    }
+    return symlinkat(resolved_path1, fd, resolved_path2);
 }
 
 static int pt_symlinkat(const char *path1, int fd, const char *path2) {
-    char vbuf1[PATH_MAX];
-    char vbuf2[PATH_MAX];
-    const void *caller = __builtin_return_address(0);
-    if (!pt_prepare_fs_path_for_modify(AT_FDCWD, path1, caller, vbuf1, sizeof(vbuf1), &path1, EACCES) ||
-        !pt_prepare_fs_path_for_modify(fd, path2, caller, vbuf2, sizeof(vbuf2), &path2, EACCES)) {
-        return -1;
-    }
-    return symlinkat(path1, fd, path2);
+    return pt_fs_symlinkat_with_caller(path1, fd, path2, __builtin_return_address(0));
 }
 
 static int pt_chmod(const char *path, mode_t mode) {

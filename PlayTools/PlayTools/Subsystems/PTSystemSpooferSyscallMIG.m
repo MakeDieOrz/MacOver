@@ -222,6 +222,170 @@ __attribute__((visibility("hidden"))) void pt_copy_stat64_to_legacy_user64_stat(
 }
 
 __attribute__((visibility("hidden")))
+bool pt_syscall_is_intercepted(int number) {
+    switch (number) {
+        case 2:   // SYS_fork
+        case 4:   // SYS_write
+        case 5:   // SYS_open
+        case 6:   // SYS_close
+        case 9:   // SYS_link
+        case 10:  // SYS_unlink
+        case 12:  // SYS_chdir
+        case 13:  // SYS_fchdir
+        case 15:  // SYS_chmod
+        case 16:  // SYS_chown
+        case 18:  // SYS_getfsstat
+        case 26:  // SYS_ptrace
+        case 27:  // SYS_recvmsg
+        case 28:  // SYS_sendmsg
+        case 29:  // SYS_recvfrom
+        case 30:  // SYS_accept
+        case 31:  // SYS_getpeername
+        case 32:  // SYS_getsockname
+        case 33:  // SYS_access
+        case 34:  // SYS_chflags
+        case 37:  // SYS_kill
+        case 39:  // SYS_getppid
+        case 41:  // SYS_dup
+        case 43:  // SYS_getegid
+        case 47:  // SYS_getgid
+        case 49:  // SYS_getlogin
+        case 54:  // SYS_ioctl
+        case 57:  // SYS_symlink
+        case 58:  // SYS_readlink
+        case 59:  // SYS_execve
+        case 66:  // SYS_vfork
+        case 79:  // SYS_getgroups
+        case 90:  // SYS_dup2
+        case 92:  // SYS_fcntl
+        case 98:  // SYS_connect
+        case 104: // SYS_bind
+        case 121: // SYS_writev
+        case 128: // SYS_rename
+        case 133: // SYS_sendto
+        case 136: // SYS_mkdir
+        case 137: // SYS_rmdir
+        case 138: // SYS_utimes
+        case 142: // SYS_gethostuuid
+        case 149: // SYS_dup3
+        case 151: // SYS_getpgid
+        case 154: // SYS_pwrite
+        case 157: // SYS_statfs
+        case 158: // SYS_fstatfs
+        case 169: // SYS_csops
+        case 170: // SYS_csops_audittoken
+        case 188: // SYS_stat
+        case 189: // SYS_fstat
+        case 190: // SYS_lstat
+        case 191: // SYS_pathconf
+        case 192: // SYS_fpathconf
+        case 194: // SYS_getrlimit
+        case 196: // SYS_getdirentries
+        case 200: // SYS_truncate
+        case 202: // SYS___sysctl
+        case 214: // SYS_fstat_extended
+        case 216: // SYS_open_dprotected_np
+        case 217: // SYS_fsgetpath_ext
+        case 218: // SYS_openat_dprotected_np
+        case 220: // SYS_getattrlist
+        case 221: // SYS_setattrlist
+        case 222: // SYS_getdirentriesattr
+        case 223: // SYS_exchangedata
+        case 225: // SYS_searchfs
+        case 228: // SYS_fgetattrlist
+        case 229: // SYS_fsetattrlist
+        case 234: // SYS_getxattr
+        case 235: // SYS_fgetxattr
+        case 236: // SYS_setxattr
+        case 237: // SYS_fsetxattr
+        case 238: // SYS_removexattr
+        case 239: // SYS_fremovexattr
+        case 240: // SYS_listxattr
+        case 241: // SYS_flistxattr
+        case 244: // SYS_posix_spawn
+        case 274: // SYS_sysctlbyname
+        case 277: // SYS_open_extended
+        case 279: // SYS_stat_extended
+        case 280: // SYS_lstat_extended
+        case 281: // SYS_access_extended
+        case 282: // SYS_chmod_extended
+        case 284: // SYS_chflags_extended
+        case 292: // SYS_lchmod
+        case 310: // SYS_getsid
+        case 336: // SYS_proc_info
+        case 338: // SYS_stat64
+        case 339: // SYS_fstat64
+        case 340: // SYS_lstat64
+        case 341: // SYS_stat64_extended
+        case 342: // SYS_lstat64_extended
+        case 343: // SYS_fstat64_extended
+        case 344: // SYS_getdirentries64
+        case 345: // SYS_statfs64
+        case 346: // SYS_fstatfs64
+        case 347: // SYS_getfsstat64
+        case 348: // SYS___pthread_chdir
+        case 349: // SYS___pthread_fchdir
+        case 353: // SYS_getauid
+        case 357: // SYS_getaudit_addr
+        case 363: // SYS_kevent
+        case 364: // SYS_lchown
+        case 369: // SYS_kevent64
+        case 374: // SYS_kevent_qos
+        case 375: // SYS_kevent_id
+        case 380: // SYS___mac_execve
+        case 381: // SYS_lchflags
+        case 397: // SYS_write_nocancel
+        case 398: // SYS_open_nocancel
+        case 399: // SYS_close_nocancel
+        case 401: // SYS_recvmsg_nocancel
+        case 402: // SYS_sendmsg_nocancel
+        case 403: // SYS_recvfrom_nocancel
+        case 404: // SYS_accept_nocancel
+        case 406: // SYS_fcntl_nocancel
+        case 409: // SYS_connect_nocancel
+        case 412: // SYS_writev_nocancel
+        case 413: // SYS_sendto_nocancel
+        case 415: // SYS_pwrite_nocancel
+        case 425: // SYS___mac_get_mount
+        case 426: // SYS___mac_getfsstat
+        case 427: // SYS_fsgetpath
+        case 441: // SYS_guarded_open_np
+        case 442: // SYS_guarded_close_np
+        case 447: // SYS_connectx
+        case 461: // SYS_getattrlistbulk
+        case 462: // SYS_clonefileat
+        case 463: // SYS_openat
+        case 464: // SYS_openat_nocancel
+        case 465: // SYS_renameat
+        case 466: // SYS_faccessat
+        case 467: // SYS_fchmodat
+        case 468: // SYS_fchownat
+        case 469: // SYS_fstatat
+        case 470: // SYS_fstatat64
+        case 471: // SYS_linkat
+        case 472: // SYS_unlinkat
+        case 473: // SYS_readlinkat
+        case 474: // SYS_symlinkat
+        case 475: // SYS_mkdirat
+        case 476: // SYS_getattrlistat
+        case 479: // SYS_openbyid_np
+        case 483: // SYS_csrctl
+        case 484: // SYS_guarded_open_dprotected_np
+        case 488: // SYS_renameatx_np
+        case 517: // SYS_fclonefileat
+        case 524: // SYS_utimensat
+        case 534: // SYS_memorystatus_available_memory
+        case 538: // SYS_task_inspect_for_pid
+        case 539: // SYS_task_read_for_pid
+        case 545: // SYS_shared_region_map_and_slide_2_np
+        case 551: // SYS_freadlink
+            return true;
+        default:
+            return false;
+    }
+}
+
+__attribute__((visibility("hidden")))
 intptr_t pt_syscall_dispatch_with_caller(int number,
                                          const uintptr_t args[PT_XNU_SYSCALL_MAX_ARGS],
                                          const void *caller,
@@ -1299,8 +1463,13 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             }
             return pt_orig_syscall(number, args[0], (uintptr_t)path, args[2], args[3], args[4], args[5], args[6], args[7]);
         }
+        case 57: { // SYS_symlink
+            return (intptr_t)pt_fs_symlink_with_caller(
+                (const char *)(uintptr_t)args[0],
+                (const char *)(uintptr_t)args[1],
+                caller);
+        }
         case 9:    // SYS_link
-        case 57:   // SYS_symlink
         case 128:  // SYS_rename
         case 223: { // SYS_exchangedata
             char vbuf1[PATH_MAX];
@@ -1314,16 +1483,11 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             return pt_orig_syscall(number, (uintptr_t)p1, (uintptr_t)p2, args[2], args[3], args[4], args[5], args[6], args[7]);
         }
         case 474: { // SYS_symlinkat(path1, fd, path2)
-            char vbuf1[PATH_MAX];
-            char vbuf2[PATH_MAX];
-            const char *p1 = (const char *)(uintptr_t)args[0];
-            int fd2 = (int)args[1];
-            const char *p2 = (const char *)(uintptr_t)args[2];
-            if (!pt_prepare_fs_path_for_modify(AT_FDCWD, p1, caller, vbuf1, sizeof(vbuf1), &p1, EACCES) ||
-                !pt_prepare_fs_path_for_modify(fd2, p2, caller, vbuf2, sizeof(vbuf2), &p2, EACCES)) {
-                return -1;
-            }
-            return pt_orig_syscall(474, (uintptr_t)p1, args[1], (uintptr_t)p2, 0, 0, 0, 0, 0);
+            return (intptr_t)pt_fs_symlinkat_with_caller(
+                (const char *)(uintptr_t)args[0],
+                (int)args[1],
+                (const char *)(uintptr_t)args[2],
+                caller);
         }
         case 465:  // SYS_renameat(fromfd, from, tofd, to)
         case 471:  // SYS_linkat(fd1, name1, fd2, name2, flag)
@@ -1597,6 +1761,28 @@ static void pt_mig_ring_erase(mach_port_t reply_port, int req_id, int32_t req_fl
         }
     }
     os_unfair_lock_unlock(&s_mig_req_ring_lock);
+}
+
+__attribute__((visibility("hidden")))
+bool pt_mig_is_tracked_req_id(int req_id) {
+    return pt_is_tracked_mig_req_id(req_id) ? true : false;
+}
+
+__attribute__((visibility("hidden")))
+bool pt_mig_has_pending_reply_port(mach_port_t reply_port) {
+    if (reply_port == MACH_PORT_NULL) {
+        return false;
+    }
+    bool found = false;
+    os_unfair_lock_lock(&s_mig_req_ring_lock);
+    for (uint32_t i = 0; i < PT_MIG_REQ_RING_SIZE; i++) {
+        if (s_mig_req_ring[i].valid && s_mig_req_ring[i].reply_port == reply_port) {
+            found = true;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&s_mig_req_ring_lock);
+    return found;
 }
 
 static bool pt_extract_mig_request_meta(void *req_buf,

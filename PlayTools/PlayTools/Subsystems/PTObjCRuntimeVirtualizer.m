@@ -99,10 +99,8 @@ static const char *pt_virtualize_agx_class_name(const char *raw_name, Class cls)
     if (!pt_parse_agx_gpu_class_name(raw_name, &prefix_len, &suffix)) {
         return raw_name;
     }
-    const pt_device_profile_t *profile = pt_get_active_device_profile();
-    const char *gpu_gen = (profile != NULL && profile->gpu_gen != NULL && profile->gpu_gen[0] != '\0')
-        ? profile->gpu_gen
-        : "G13G";
+    const char *eff_gen = pt_get_effective_gpu_gen_cstr();
+    const char *gpu_gen = (eff_gen != NULL && eff_gen[0] != '\0') ? eff_gen : "G13G";
 
     os_unfair_lock_lock(&s_agx_virt_lock);
     for (size_t i = 0; i < s_agx_virt_count; i++) {
@@ -153,13 +151,20 @@ static const char *pt_virtualize_agx_class_name(const char *raw_name, Class cls)
 }
 
 static Class pt_lookup_virtualized_agx_class(const char *virt_name) {
-    if (virt_name == NULL || !pt_parse_agx_gpu_class_name(virt_name, NULL, NULL)) {
+    size_t prefix_len = 0;
+    const char *suffix = NULL;
+    if (virt_name == NULL || !pt_parse_agx_gpu_class_name(virt_name, &prefix_len, &suffix)) {
         return Nil;
     }
-    const pt_device_profile_t *profile = pt_get_active_device_profile();
-    const char *gpu_gen = (profile != NULL && profile->gpu_gen != NULL && profile->gpu_gen[0] != '\0')
-        ? profile->gpu_gen
-        : "G13G";
+    const char *eff_gen = pt_get_effective_gpu_gen_cstr();
+    const char *gpu_gen = (eff_gen != NULL && eff_gen[0] != '\0') ? eff_gen : "G13G";
+    size_t name_gen_len = (suffix != NULL && suffix >= virt_name + prefix_len)
+        ? (size_t)(suffix - (virt_name + prefix_len))
+        : 0U;
+    if (strlen(gpu_gen) != name_gen_len || strncmp(virt_name + prefix_len, gpu_gen, name_gen_len) != 0) {
+        return Nil;
+    }
+
     Class found = Nil;
     os_unfair_lock_lock(&s_agx_virt_lock);
     for (size_t i = 0; i < s_agx_virt_count; i++) {
@@ -173,7 +178,36 @@ static Class pt_lookup_virtualized_agx_class(const char *virt_name) {
         }
     }
     os_unfair_lock_unlock(&s_agx_virt_lock);
-    return found;
+    if (found != Nil) {
+        return found;
+    }
+
+    static const char *const kHostAgxGens[] = {
+        "G13G", "G13S", "G13C", "G13D", "G13X",
+        "G14G", "G14S", "G14C", "G14D", "G14X",
+        "G15G", "G15S", "G15C", "G15D", "G15X",
+        "G16G", "G16S", "G16C", "G16D", "G16X",
+        "G17G", "G17S", "G17C", "G17D", "G17X",
+        "G13P", "G14P", "G15P", "G16P", "G17P",
+    };
+    for (size_t i = 0; i < sizeof(kHostAgxGens) / sizeof(kHostAgxGens[0]); i++) {
+        char cand[256];
+        int n = snprintf(cand, sizeof(cand), "%.*s%s%s",
+                         (int)prefix_len, virt_name, kHostAgxGens[i], (suffix != NULL) ? suffix : "");
+        if (n <= 0 || (size_t)n >= sizeof(cand)) {
+            continue;
+        }
+        const void *raw = pt_orig_objc_lookUpClass(cand);
+        if (raw != NULL) {
+            Class realCls = (__bridge Class)raw;
+            const char *realName = class_getName(realCls);
+            if (realName != NULL && pt_parse_agx_gpu_class_name(realName, NULL, NULL)) {
+                (void)pt_virtualize_agx_class_name(realName, realCls);
+            }
+            return realCls;
+        }
+    }
+    return Nil;
 }
 
 static Class pt_visible_superclass_for_hidden_class(Class cls) {
