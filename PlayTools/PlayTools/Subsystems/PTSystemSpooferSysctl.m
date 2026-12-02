@@ -108,6 +108,7 @@ static pthread_once_t s_pt_sysctl_mibs_once = PTHREAD_ONCE_INIT;
 static uint32_t s_sysctl_root_mask = 0;
 
 static void pt_init_sysctl_mibs(void) {
+    pt_enter_internal_scope();
     size_t count = sizeof(s_sysctl_mibs) / sizeof(s_sysctl_mibs[0]);
     uint32_t mask = 0;
     for (size_t i = 0; i < count; i++) {
@@ -121,6 +122,7 @@ static void pt_init_sysctl_mibs(void) {
         }
     }
     s_sysctl_root_mask = mask;
+    pt_leave_internal_scope();
 }
 
 static const char *pt_lookup_mib_name(const int *name, u_int types) {
@@ -1487,6 +1489,11 @@ int pt_sysctl_with_caller(int *name,
                           void *arg0,
                           size_t arg1,
                           const void *ret_addr) {
+    if (pt_is_in_internal_scope()) {
+        return (name != NULL && types >= 1 && name[0] == CTL_USER)
+            ? sysctl(name, types, buf, size, arg0, arg1)
+            : pt_orig_kernel_sysctl(name, types, buf, size, arg0, arg1);
+    }
     int is_sys_caller = -1;
     if (name != NULL && types >= 2) {
         if (name[0] == 0 &&

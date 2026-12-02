@@ -74,6 +74,7 @@ static inline const char *pt_join_path_fast(char *buf,
 // Core path classification, backup & resolution
 __attribute__((visibility("hidden"))) BOOL pt_is_system_or_playtools_caller(const void *ret_addr);
 __attribute__((visibility("hidden"))) BOOL pt_is_effective_system_or_playtools_caller(const void *ret_addr);
+__attribute__((visibility("hidden"))) BOOL pt_is_cached_system_or_playtools_caller_lockfree(const void *ret_addr);
 __attribute__((visibility("hidden"))) BOOL pt_needs_lexical_norm(const char *p);
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_path(const char *path, const void *caller);
 __attribute__((visibility("hidden"))) void pt_ensure_bundle_path_map(void);
@@ -100,6 +101,7 @@ __attribute__((visibility("hidden"))) BOOL pt_has_backup_mobileprovision(void);
 __attribute__((visibility("hidden"))) const char *pt_copy_virtual_mobileprovision_path(char *buf, size_t bufsize);
 __attribute__((visibility("hidden"))) const char *pt_lookup_app_backup_redirect_for_caller(const char *raw_path, const void *caller, char *vbuf, size_t vbuf_size, int *inout_is_sys_caller);
 __attribute__((visibility("hidden"))) const uint8_t *pt_get_cached_backup_main_mach_header(size_t *out_len);
+__attribute__((visibility("hidden"))) const uint8_t *pt_try_get_cached_backup_main_mach_header_lockfree(size_t *out_len);
 __attribute__((visibility("hidden"))) BOOL pt_is_active_app_backup_file_path(const char *p);
 __attribute__((visibility("hidden"))) const char *pt_virtualize_app_backup_path(const char *p, char *buf, size_t bufsize, BOOL use_private_prefix);
 __attribute__((visibility("hidden"))) BOOL pt_is_synth_system_version_path(const char *p);

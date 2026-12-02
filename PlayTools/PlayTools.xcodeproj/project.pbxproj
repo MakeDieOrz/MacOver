@@ -145,6 +145,9 @@
 		AA71A15A2F00000B00623C15 /* PTWebKitVirtualizer.m in Sources */ = {isa = PBXBuildFile; fileRef = AA71A1542F00000B00623C15 /* PTWebKitVirtualizer.m */; };
 		AA72F1022F00020100623C15 /* PTLocationVirtualizer.m in Sources */ = {isa = PBXBuildFile; fileRef = AA72F1012F00020100623C15 /* PTLocationVirtualizer.m */; };
 		AA72F1042F00020200623C15 /* PTVirtualCameraFeed.m in Sources */ = {isa = PBXBuildFile; fileRef = AA72F1032F00020200623C15 /* PTVirtualCameraFeed.m */; };
+		AA72F2022F00030100623C15 /* PTFrameworkCompatInternal.h in Headers */ = {isa = PBXBuildFile; fileRef = AA72F2012F00030100623C15 /* PTFrameworkCompatInternal.h */; };
+		AA72F2042F00030200623C15 /* PTFrameworkCompatCloud.m in Sources */ = {isa = PBXBuildFile; fileRef = AA72F2032F00030200623C15 /* PTFrameworkCompatCloud.m */; };
+		AA72F2062F00030300623C15 /* PTFrameworkCompatServices.m in Sources */ = {isa = PBXBuildFile; fileRef = AA72F2052F00030300623C15 /* PTFrameworkCompatServices.m */; };
 		AA71A1932F00000C00623C15 /* PTArm64StubMath.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1922F00000C00623C15 /* PTArm64StubMath.h */; };
 		AA71A1952F00000C00623C15 /* PTCodeSignParser.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1942F00000C00623C15 /* PTCodeSignParser.h */; };
 		AA71A1972F00000C00623C15 /* PTDetectionRules.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1962F00000C00623C15 /* PTDetectionRules.h */; };
@@ -343,6 +346,9 @@
 		AA71A1542F00000B00623C15 /* PTWebKitVirtualizer.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PTWebKitVirtualizer.m; sourceTree = "<group>"; };
 		AA72F1012F00020100623C15 /* PTLocationVirtualizer.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PTLocationVirtualizer.m; sourceTree = "<group>"; };
 		AA72F1032F00020200623C15 /* PTVirtualCameraFeed.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PTVirtualCameraFeed.m; sourceTree = "<group>"; };
+		AA72F2012F00030100623C15 /* PTFrameworkCompatInternal.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTFrameworkCompatInternal.h; sourceTree = "<group>"; };
+		AA72F2032F00030200623C15 /* PTFrameworkCompatCloud.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PTFrameworkCompatCloud.m; sourceTree = "<group>"; };
+		AA72F2052F00030300623C15 /* PTFrameworkCompatServices.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PTFrameworkCompatServices.m; sourceTree = "<group>"; };
 		AA71A1922F00000C00623C15 /* PTArm64StubMath.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTArm64StubMath.h; sourceTree = "<group>"; };
 		AA71A1942F00000C00623C15 /* PTCodeSignParser.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTCodeSignParser.h; sourceTree = "<group>"; };
 		AA71A1962F00000C00623C15 /* PTDetectionRules.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTDetectionRules.h; sourceTree = "<group>"; };
@@ -818,6 +824,9 @@
 				AA71A1542F00000B00623C15 /* PTWebKitVirtualizer.m */,
 				AA72F1012F00020100623C15 /* PTLocationVirtualizer.m */,
 				AA72F1032F00020200623C15 /* PTVirtualCameraFeed.m */,
+				AA72F2012F00030100623C15 /* PTFrameworkCompatInternal.h */,
+				AA72F2032F00030200623C15 /* PTFrameworkCompatCloud.m */,
+				AA72F2052F00030300623C15 /* PTFrameworkCompatServices.m */,
 				AA71A1092F00000700623C15 /* PTGraphicsVirtualizer.m */,
 				AA71A10A2F00000700623C15 /* PTNetworkVirtualizer.m */,
 				AA71A10B2F00000700623C15 /* PTEntitlements.m */,
@@ -954,6 +963,7 @@
 				AA71A1112F00000700623C15 /* PTRegistration.h in Headers */,
 				AA71A1122F00000700623C15 /* PTInternal.h in Headers */,
 				AA71A1132F00000700623C15 /* PSInternal.h in Headers */,
+				AA72F2022F00030100623C15 /* PTFrameworkCompatInternal.h in Headers */,
 				AA71A1422F00000900623C15 /* PTDebugTrace.h in Headers */,
 				AA71A1552F00000B00623C15 /* PTInterposeRegistry.h in Headers */,
 				AA71A1932F00000C00623C15 /* PTArm64StubMath.h in Headers */,
@@ -1367,6 +1377,9 @@
 				"$(SRCROOT)/PlayTools/Subsystems/PTWebKitVirtualizer.m",
 				"$(SRCROOT)/PlayTools/Subsystems/PTLocationVirtualizer.m",
 				"$(SRCROOT)/PlayTools/Subsystems/PTVirtualCameraFeed.m",
+				"$(SRCROOT)/PlayTools/Subsystems/PTFrameworkCompatInternal.h",
+				"$(SRCROOT)/PlayTools/Subsystems/PTFrameworkCompatCloud.m",
+				"$(SRCROOT)/PlayTools/Subsystems/PTFrameworkCompatServices.m",
 				"$(SRCROOT)/PlayTools/Subsystems/PTGraphicsVirtualizer.m",
 				"$(SRCROOT)/PlayTools/Subsystems/PTNetworkVirtualizer.m",
 				"$(SRCROOT)/PlayTools/Subsystems/PTEntitlements.m",
@@ -1485,6 +1498,8 @@
 				AA71A15A2F00000B00623C15 /* PTWebKitVirtualizer.m in Sources */,
 				AA72F1022F00020100623C15 /* PTLocationVirtualizer.m in Sources */,
 				AA72F1042F00020200623C15 /* PTVirtualCameraFeed.m in Sources */,
+				AA72F2042F00030200623C15 /* PTFrameworkCompatCloud.m in Sources */,
+				AA72F2062F00030300623C15 /* PTFrameworkCompatServices.m in Sources */,
 				AA71A11C2F00000700623C15 /* PTGraphicsVirtualizer.m in Sources */,
 				AA71A11D2F00000700623C15 /* PTNetworkVirtualizer.m in Sources */,
 				AA71A11E2F00000700623C15 /* PTEntitlements.m in Sources */,

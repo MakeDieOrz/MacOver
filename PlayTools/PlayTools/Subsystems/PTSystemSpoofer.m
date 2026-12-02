@@ -715,10 +715,7 @@ __attribute__((visibility("hidden"))) uint8_t *pt_read_fd_plist_bytes(int fd, si
     }
     (void)lseek(fd, 0, SEEK_SET);
     size_t file_size = (size_t)st.st_size;
-    size_t page_size = (size_t)getpagesize();
-    if (page_size == 0) {
-        page_size = 4096U;
-    }
+    size_t page_size = (vm_page_size > 0) ? (size_t)vm_page_size : 16384U;
     size_t req_size = file_size + 1U;
     size_t map_size = (req_size + page_size - 1U) & ~(page_size - 1U);
     void *mapped = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -855,26 +852,53 @@ const char *pt_get_host_user_root_cstr(void) {
     return (s_cached_host_user_root[0] != '\0') ? s_cached_host_user_root : NULL;
 }
 
+static _Atomic(const char *) s_cached_main_exec_path = NULL;
+static _Atomic(const struct mach_header *) s_cached_main_exec_mh = NULL;
+
 __attribute__((visibility("hidden"))) const char *pt_get_main_executable_path(void) {
+    const char *cached = atomic_load_explicit(&s_cached_main_exec_path, memory_order_acquire);
+    if (cached != NULL) {
+        return cached;
+    }
+    const char *found = NULL;
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         const struct mach_header *mh = _dyld_get_image_header(i);
         if (mh != NULL && mh->filetype == MH_EXECUTE) {
-            return _dyld_get_image_name(i);
+            found = _dyld_get_image_name(i);
+            break;
         }
     }
-    return _dyld_get_image_name(0);
+    if (found == NULL) {
+        found = _dyld_get_image_name(0);
+    }
+    if (found != NULL && found[0] != '\0') {
+        atomic_store_explicit(&s_cached_main_exec_path, found, memory_order_release);
+    }
+    return found;
 }
 
 __attribute__((visibility("hidden"))) const struct mach_header *pt_get_main_executable_header(void) {
+    const struct mach_header *cached = atomic_load_explicit(&s_cached_main_exec_mh, memory_order_acquire);
+    if (cached != NULL) {
+        return cached;
+    }
+    const struct mach_header *found = NULL;
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         const struct mach_header *mh = _dyld_get_image_header(i);
         if (mh != NULL && mh->filetype == MH_EXECUTE) {
-            return mh;
+            found = mh;
+            break;
         }
     }
-    return _dyld_get_image_header(0);
+    if (found == NULL) {
+        found = _dyld_get_image_header(0);
+    }
+    if (found != NULL) {
+        atomic_store_explicit(&s_cached_main_exec_mh, found, memory_order_release);
+    }
+    return found;
 }
 
 __attribute__((visibility("hidden"))) BOOL pt_read_main_bundle_id_early(char *out_bid, size_t out_size) {

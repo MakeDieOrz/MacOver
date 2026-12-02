@@ -945,6 +945,7 @@ static void ps_install_wk_scheme_privacy_hooks_if_loaded(void) {
                     inContentWorld:(id)contentWorld
                  completionHandler:(void (^)(id, NSError *))completionHandler;
 - (void) pm_wk_addUserScript:(id)userScript;
++ (BOOL) pm_wk_handlesURLScheme:(NSString *)urlScheme;
 @end
 
 static inline BOOL ps_wk_spoofing_active(void) {
@@ -954,6 +955,7 @@ static inline BOOL ps_wk_spoofing_active(void) {
 @implementation PSSwizzleHooks (PlayShadowWebKit)
 
 static _Atomic bool s_wk_custom_protocol_handles_file = false;
+static _Atomic(const void *) s_wk_handles_url_scheme_hook_imp = NULL;
 static const char kPSWKExplicitCustomUAKey = 0;
 static const char kPSWKUCCManagedModeKey = 0;
 static const char kPSWKBootstrappedWorldsKey = 0;
@@ -1705,6 +1707,28 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
                   completionHandler:completionHandler];
 }
 
+static BOOL ps_wk_can_safely_register_vfile_scheme(void) {
+    Class wkCls = objc_getClass("WKWebView");
+    if (wkCls == Nil) {
+        return YES;
+    }
+    SEL handlesSchemeSel = NSSelectorFromString(@"handlesURLScheme:");
+    Method m = class_getClassMethod(wkCls, handlesSchemeSel);
+    if (m == NULL) {
+        return YES;
+    }
+    IMP curIMP = method_getImplementation(m);
+    if (curIMP == NULL) {
+        return YES;
+    }
+    const void *expectedHook = atomic_load_explicit(&s_wk_handles_url_scheme_hook_imp, memory_order_acquire);
+    if (expectedHook != NULL &&
+        pt_strip_code_ptr((const void *)curIMP) == pt_strip_code_ptr(expectedHook)) {
+        return YES;
+    }
+    return ps_is_effective_system_or_playtools_caller((const void *)curIMP);
+}
+
 static void ps_prepare_wk_configuration(id cfg) {
     if (cfg == nil) {
         return;
@@ -1712,7 +1736,8 @@ static void ps_prepare_wk_configuration(id cfg) {
     if (ps_wk_spoofing_active()) {
         SEL getHandlerSel = @selector(urlSchemeHandlerForURLScheme:);
         SEL setHandlerSel = NSSelectorFromString(@"setURLSchemeHandler:forURLScheme:");
-        if ([cfg respondsToSelector:getHandlerSel] &&
+        if (ps_wk_can_safely_register_vfile_scheme() &&
+            [cfg respondsToSelector:getHandlerSel] &&
             [cfg respondsToSelector:setHandlerSel]) {
             id existingHandler = ((id (*)(id, SEL, NSString *))objc_msgSend)(cfg, getHandlerSel, @"pt-vfile");
             if (existingHandler == nil) {
@@ -2130,6 +2155,14 @@ characterEncodingName:(NSString *)characterEncodingName
     [self pm_wk_unregisterSchemeForCustomProtocol:scheme];
 }
 
++ (BOOL) pm_wk_handlesURLScheme:(NSString *)urlScheme {
+    if ([urlScheme isKindOfClass:[NSString class]] &&
+        [urlScheme caseInsensitiveCompare:@"pt-vfile"] == NSOrderedSame) {
+        return NO;
+    }
+    return [self pm_wk_handlesURLScheme:urlScheme];
+}
+
 @end
 
 __attribute__((visibility("hidden"))) void ps_install_webkit_hooks_if_loaded(void) {
@@ -2150,6 +2183,16 @@ __attribute__((visibility("hidden"))) void ps_install_webkit_hooks_if_loaded(voi
             Protocol *wkSchemeProto = objc_getProtocol("WKURLSchemeHandler");
             if (wkSchemeProto != NULL) {
                 class_addProtocol([PSVirtualFileSchemeHandler class], wkSchemeProto);
+            }
+            SEL handlesSchemeSel = NSSelectorFromString(@"handlesURLScheme:");
+            if (class_getClassMethod(wkCls, handlesSchemeSel) != NULL) {
+                Method hookM = class_getClassMethod([PSSwizzleHooks class], @selector(pm_wk_handlesURLScheme:));
+                if (hookM != NULL) {
+                    atomic_store_explicit(&s_wk_handles_url_scheme_hook_imp,
+                                          (const void *)method_getImplementation(hookM),
+                                          memory_order_release);
+                }
+                ps_swizzle_class_method(wkCls, handlesSchemeSel, @selector(pm_wk_handlesURLScheme:));
             }
             Class wkCfgCls = objc_getClass("WKWebViewConfiguration");
             if (wkCfgCls != Nil) {

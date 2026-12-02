@@ -84,6 +84,34 @@ BOOL pt_is_system_or_playtools_caller(const void *ret_addr) {
     return pt_classify_caller_addr(ret_addr) != PT_CALLER_APP;
 }
 
+__attribute__((visibility("hidden")))
+BOOL pt_is_cached_system_or_playtools_caller_lockfree(const void *ret_addr) {
+    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
+        return YES;
+    }
+    if (pt_is_in_internal_scope()) {
+        return YES;
+    }
+    if (ret_addr == NULL) {
+        return YES;
+    }
+    ret_addr = pt_strip_return_addr((uintptr_t)ret_addr);
+    if (ret_addr == NULL) {
+        return YES;
+    }
+    uint64_t key = (uint64_t)(uintptr_t)ret_addr;
+    if (!pt_caller_addr_is_cacheable_aligned(key)) {
+        return NO;
+    }
+    size_t slot = pt_caller_addr_cache_slot(key);
+    uint64_t entry = atomic_load_explicit(&s_caller_addr_cache[slot], memory_order_relaxed);
+    uint8_t cached_kind = PT_CALLER_UNKNOWN;
+    if (pt_caller_addr_cache_match(entry, key, &cached_kind)) {
+        return (cached_kind == PT_CALLER_PLAYTOOLS || cached_kind == PT_CALLER_SYS_NON_WRAPPER);
+    }
+    return NO;
+}
+
 static _Thread_local BOOL s_tls_in_callstack = NO;
 static _Thread_local uintptr_t s_tls_stack_bot = 0;
 static _Thread_local uintptr_t s_tls_stack_top = 0;
@@ -1344,7 +1372,10 @@ static BOOL pt_verify_app_backup_manifest(const char *backup_dir,
     return ok;
 }
 
+static _Thread_local BOOL s_tls_in_app_backup_init = NO;
+
 static void pt_init_app_backup_map(void) {
+    s_tls_in_app_backup_init = YES;
     pt_enter_internal_scope();
     do {
         pt_ensure_bundle_path_map();
@@ -1483,11 +1514,21 @@ static void pt_init_app_backup_map(void) {
     } while (0);
     atomic_store_explicit(&s_app_backup_ready, true, memory_order_release);
     pt_leave_internal_scope();
+    s_tls_in_app_backup_init = NO;
 }
 
 static void pt_ensure_app_backup_map(void) {
     if (!atomic_load_explicit(&s_app_backup_ready, memory_order_acquire) &&
+        !s_tls_in_app_backup_init &&
         !pt_is_in_internal_scope() &&
+        atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
+        pthread_once(&s_app_backup_once, pt_init_app_backup_map);
+    }
+}
+
+static void pt_ensure_app_backup_map_allow_internal(void) {
+    if (!atomic_load_explicit(&s_app_backup_ready, memory_order_acquire) &&
+        !s_tls_in_app_backup_init &&
         atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
         pthread_once(&s_app_backup_once, pt_init_app_backup_map);
     }
@@ -2055,6 +2096,8 @@ static os_unfair_lock s_backup_main_hdr_lock = OS_UNFAIR_LOCK_INIT;
 static BOOL s_backup_main_hdr_loaded = NO;
 static uint8_t *s_backup_main_hdr_bytes = NULL;
 static size_t s_backup_main_hdr_len = 0;
+static _Atomic(const uint8_t *) s_backup_main_hdr_atomic = NULL;
+static _Atomic size_t s_backup_main_hdr_len_atomic = 0;
 
 static off_t pt_find_arm64_slice_offset_in_fd(int fd, cpu_subtype_t wanted_subtype) {
     struct fat_header fh;
@@ -2106,7 +2149,7 @@ const uint8_t *pt_get_cached_backup_main_mach_header(size_t *out_len) {
         !pt_is_bypass_enabled()) {
         return NULL;
     }
-    pt_ensure_app_backup_map();
+    pt_ensure_app_backup_map_allow_internal();
     if (!atomic_load_explicit(&s_app_backup_ready, memory_order_acquire) ||
         !s_has_backup_executable ||
         !pt_verify_pinned_backup_file(s_backup_executable_path, s_backup_executable_dev, s_backup_executable_ino)) {
@@ -2137,6 +2180,8 @@ const uint8_t *pt_get_cached_backup_main_mach_header(size_t *out_len) {
                     if (pread(fd, buf, total, slice_off) == (ssize_t)total) {
                         s_backup_main_hdr_bytes = buf;
                         s_backup_main_hdr_len = total;
+                        atomic_store_explicit(&s_backup_main_hdr_len_atomic, total, memory_order_relaxed);
+                        atomic_store_explicit(&s_backup_main_hdr_atomic, buf, memory_order_release);
                     } else {
                         free(buf);
                     }
@@ -2157,6 +2202,26 @@ const uint8_t *pt_get_cached_backup_main_mach_header(size_t *out_len) {
         *out_len = res_len;
     }
     return res;
+}
+
+__attribute__((visibility("hidden")))
+const uint8_t *pt_try_get_cached_backup_main_mach_header_lockfree(size_t *out_len) {
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if (atomic_load_explicit(&s_app_backups_disabled_for_safe_mode, memory_order_acquire) ||
+        !pt_is_bypass_enabled()) {
+        return NULL;
+    }
+    const uint8_t *hdr = atomic_load_explicit(&s_backup_main_hdr_atomic, memory_order_acquire);
+    size_t len = atomic_load_explicit(&s_backup_main_hdr_len_atomic, memory_order_acquire);
+    if (hdr == NULL || len < sizeof(struct mach_header_64)) {
+        return NULL;
+    }
+    if (out_len != NULL) {
+        *out_len = len;
+    }
+    return hdr;
 }
 
 __attribute__((visibility("hidden"))) BOOL pt_is_active_app_backup_file_path(const char *p) {

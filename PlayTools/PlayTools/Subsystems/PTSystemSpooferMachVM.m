@@ -8,6 +8,7 @@
 #import "PTDyldInternal.h"
 #import "PTSvcInternal.h"
 #include <mach/mach_vm.h>
+#include <sys/mman.h>
 
 extern size_t os_proc_available_memory(void);
 
@@ -811,212 +812,228 @@ BOOL pt_is_hidden_unregistered_macho_region(uintptr_t addr, uintptr_t size, vm_p
             (hdr.filetype == MH_DYLIB || hdr.filetype == MH_BUNDLE || hdr.filetype == MH_DYLINKER));
 }
 
+static uint8_t *pt_vm_alloc_scratch(size_t need, uint8_t *stack_buf, size_t stack_cap, BOOL *out_mapped) {
+    if (out_mapped != NULL) {
+        *out_mapped = NO;
+    }
+    if (need == 0) {
+        return NULL;
+    }
+    if (stack_buf != NULL && need <= stack_cap) {
+        return stack_buf;
+    }
+    void *p = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) {
+        return NULL;
+    }
+    if (out_mapped != NULL) {
+        *out_mapped = YES;
+    }
+    return (uint8_t *)p;
+}
+
+static void pt_vm_free_scratch(uint8_t *buf, size_t len, BOOL mapped) {
+    if (mapped && buf != NULL && len > 0) {
+        (void)munmap(buf, len);
+    }
+}
+
 __attribute__((visibility("hidden"))) void pt_sanitize_vm_read_buffer(uintptr_t read_start, uint8_t *dst, size_t copied) {
     if (dst == NULL || copied == 0 || read_start > UINTPTR_MAX - copied) {
         return;
     }
     pt_svc_restore_patched_bytes_in_buffer(read_start, dst, copied);
     uintptr_t read_end = read_start + copied;
-    const struct mach_header *mh = dyld_image_header_containing_address((const void *)read_start);
-    if (mh == NULL && copied > sizeof(struct mach_header_64)) {
-        uintptr_t next_page = (read_start + (uintptr_t)0x3FFFU) & ~(uintptr_t)0x3FFFU;
-        if (next_page > read_start && next_page < read_end) {
-            mh = dyld_image_header_containing_address((const void *)next_page);
+
+    // 1. Lock-free fast path for cached main executable header (avoids dyld locks & malloc while threads may be suspended).
+    const struct mach_header *main_mh = pt_get_main_executable_header();
+    if (main_mh != NULL && pt_is_valid_user_pointer((const void *)main_mh)) {
+        const struct mach_header_64 *main_mh64 = (const struct mach_header_64 *)main_mh;
+        if (main_mh64->magic == MH_MAGIC_64 &&
+            main_mh64->sizeofcmds > 0 &&
+            main_mh64->sizeofcmds <= (1U << 20)) {
+            uintptr_t mh_base = (uintptr_t)main_mh64;
+            size_t real_hdr_total = sizeof(struct mach_header_64) + (size_t)main_mh64->sizeofcmds;
+            size_t backup_len = 0;
+            const uint8_t *backup_hdr = pt_try_get_cached_backup_main_mach_header_lockfree(&backup_len);
+            size_t eff_hdr_total = (backup_hdr != NULL && backup_len >= sizeof(struct mach_header_64) && backup_len > real_hdr_total)
+                ? backup_len
+                : real_hdr_total;
+            if (mh_base <= UINTPTR_MAX - eff_hdr_total) {
+                uintptr_t mh_end = mh_base + eff_hdr_total;
+                if (read_start < mh_end && read_end > mh_base) {
+                    uintptr_t ov_start = (read_start > mh_base) ? read_start : mh_base;
+                    uintptr_t ov_end = (read_end < mh_end) ? read_end : mh_end;
+                    size_t dst_off = (size_t)(ov_start - read_start);
+                    size_t rel_off = (size_t)(ov_start - mh_base);
+                    size_t ov_len = (size_t)(ov_end - ov_start);
+                    BOOL handled_hdr = NO;
+
+                    if (backup_hdr != NULL && backup_len >= sizeof(struct mach_header_64)) {
+                        const uint8_t *copy_src = backup_hdr;
+                        size_t copy_total = backup_len;
+                        uint8_t stack_bkp[32768];
+                        BOOL bkp_mapped = NO;
+                        uint8_t *work_bkp = NULL;
+                        if (pt_get_compat_version_clamp() != 0) {
+                            work_bkp = pt_vm_alloc_scratch(backup_len, stack_bkp, sizeof(stack_bkp), &bkp_mapped);
+                            if (work_bkp != NULL &&
+                                pt_build_sanitized_mach_header_copy((const struct mach_header_64 *)backup_hdr,
+                                                                    work_bkp, backup_len, NULL)) {
+                                copy_src = work_bkp;
+                            }
+                        }
+                        if (rel_off < copy_total) {
+                            size_t copy_len = ov_len;
+                            if (copy_len > copy_total - rel_off) {
+                                copy_len = copy_total - rel_off;
+                            }
+                            memcpy(dst + dst_off, copy_src + rel_off, copy_len);
+                            if (copy_len < ov_len) {
+                                memset(dst + dst_off + copy_len, 0, ov_len - copy_len);
+                            }
+                        } else {
+                            memset(dst + dst_off, 0, ov_len);
+                        }
+                        pt_vm_free_scratch(work_bkp, backup_len, bkp_mapped);
+                        handled_hdr = YES;
+                    }
+
+                    if (!handled_hdr) {
+                        uint8_t stack_buf[32768];
+                        BOOL buf_mapped = NO;
+                        uint8_t *work_buf = pt_vm_alloc_scratch(real_hdr_total, stack_buf, sizeof(stack_buf), &buf_mapped);
+                        if (work_buf != NULL &&
+                            pt_build_sanitized_mach_header_copy(main_mh64, work_buf, real_hdr_total, NULL)) {
+                            memcpy(dst + dst_off, work_buf + rel_off, ov_len);
+                        }
+                        pt_vm_free_scratch(work_buf, real_hdr_total, buf_mapped);
+                    }
+                    return;
+                }
+            }
         }
     }
-    const struct mach_header_64 *mh64 = NULL;
-    uintptr_t mh_base = 0;
-    size_t real_hdr_total = 0;
 
-    if (mh != NULL && pt_is_valid_user_pointer((const void *)mh)) {
-        mh64 = (const struct mach_header_64 *)mh;
-        if (mh64->magic != MH_MAGIC_64 ||
-            mh64->sizeofcmds == 0 ||
-            mh64->sizeofcmds > (1U << 20)) {
-            return;
+    // 2. Lock-free kernel-trap probing for non-main-executable Mach-O headers (no dyld locks, no malloc).
+    struct mach_header_64 hdr_copy;
+    memset(&hdr_copy, 0, sizeof(hdr_copy));
+    uintptr_t cand_base = 0;
+    if (copied >= sizeof(struct mach_header_64)) {
+        memcpy(&hdr_copy, dst, sizeof(hdr_copy));
+        if (hdr_copy.magic == MH_MAGIC_64 &&
+            pt_is_sanitizable_macho_cputype(hdr_copy.cputype) &&
+            hdr_copy.ncmds > 0 &&
+            hdr_copy.ncmds <= 4096U &&
+            hdr_copy.sizeofcmds > 0 &&
+            hdr_copy.sizeofcmds <= (1U << 20)) {
+            cand_base = read_start;
         }
-        mh_base = (uintptr_t)mh64;
-        real_hdr_total = sizeof(struct mach_header_64) + (size_t)mh64->sizeofcmds;
-        if (mh_base > UINTPTR_MAX - real_hdr_total) {
-            return;
-        }
-    } else {
-        struct mach_header_64 hdr_copy;
-        memset(&hdr_copy, 0, sizeof(hdr_copy));
-        uintptr_t cand_base = 0;
-        if (copied >= sizeof(struct mach_header_64)) {
-            memcpy(&hdr_copy, dst, sizeof(hdr_copy));
+    }
+    if (cand_base == 0 && copied > sizeof(struct mach_header_64)) {
+        uintptr_t next_page = (read_start + (uintptr_t)0x3FFFU) & ~(uintptr_t)0x3FFFU;
+        if (next_page > read_start && next_page + sizeof(struct mach_header_64) <= read_end) {
+            memcpy(&hdr_copy, dst + (next_page - read_start), sizeof(hdr_copy));
             if (hdr_copy.magic == MH_MAGIC_64 &&
                 pt_is_sanitizable_macho_cputype(hdr_copy.cputype) &&
                 hdr_copy.ncmds > 0 &&
                 hdr_copy.ncmds <= 4096U &&
                 hdr_copy.sizeofcmds > 0 &&
                 hdr_copy.sizeofcmds <= (1U << 20)) {
-                cand_base = read_start;
+                cand_base = next_page;
             }
         }
-        if (cand_base == 0 && copied > sizeof(struct mach_header_64)) {
-            uintptr_t next_page = (read_start + (uintptr_t)0x3FFFU) & ~(uintptr_t)0x3FFFU;
-            if (next_page > read_start && next_page + sizeof(struct mach_header_64) <= read_end) {
-                memcpy(&hdr_copy, dst + (next_page - read_start), sizeof(hdr_copy));
-                if (hdr_copy.magic == MH_MAGIC_64 &&
-                    pt_is_sanitizable_macho_cputype(hdr_copy.cputype) &&
-                    hdr_copy.ncmds > 0 &&
-                    hdr_copy.ncmds <= 4096U &&
-                    hdr_copy.sizeofcmds > 0 &&
-                    hdr_copy.sizeofcmds <= (1U << 20)) {
-                    cand_base = next_page;
-                }
-            }
-        }
-        if (cand_base == 0) {
-            uintptr_t cur_page = read_start & ~(uintptr_t)0x3FFFU;
-            for (int p = 0; p < 4; p++) {
-                if (p > 0) {
-                    if (cur_page < (uintptr_t)0x4000U) {
-                        break;
-                    }
-                    cur_page -= (uintptr_t)0x4000U;
-                }
-                if (cur_page == read_start && copied >= sizeof(struct mach_header_64)) {
-                    continue;
-                }
-                if (read_start < cur_page || (read_start - cur_page) > 65536U) {
+    }
+    if (cand_base == 0) {
+        uintptr_t cur_page = read_start & ~(uintptr_t)0x3FFFU;
+        for (int p = 0; p < 4; p++) {
+            if (p > 0) {
+                if (cur_page < (uintptr_t)0x4000U) {
                     break;
                 }
-                mach_vm_size_t hdr_out = 0;
-                kern_return_t hkr = pt_orig_mach_vm_read_overwrite(
-                    mach_task_self(),
-                    (mach_vm_address_t)cur_page,
-                    sizeof(hdr_copy),
-                    (mach_vm_address_t)(uintptr_t)&hdr_copy,
-                    &hdr_out);
-                if (hkr == KERN_SUCCESS &&
-                    hdr_out == sizeof(hdr_copy) &&
-                    hdr_copy.magic == MH_MAGIC_64 &&
-                    pt_is_sanitizable_macho_cputype(hdr_copy.cputype) &&
-                    hdr_copy.ncmds > 0 &&
-                    hdr_copy.ncmds <= 4096U &&
-                    hdr_copy.sizeofcmds > 0 &&
-                    hdr_copy.sizeofcmds <= (1U << 20)) {
-                    size_t cand_total = sizeof(struct mach_header_64) + (size_t)hdr_copy.sizeofcmds;
-                    if (cur_page <= UINTPTR_MAX - cand_total && read_start < cur_page + cand_total) {
-                        cand_base = cur_page;
-                        break;
-                    }
+                cur_page -= (uintptr_t)0x4000U;
+            }
+            if (cur_page == read_start && copied >= sizeof(struct mach_header_64)) {
+                continue;
+            }
+            if (read_start < cur_page || (read_start - cur_page) > 65536U) {
+                break;
+            }
+            mach_vm_size_t hdr_out = 0;
+            kern_return_t hkr = pt_orig_mach_vm_read_overwrite(
+                mach_task_self(),
+                (mach_vm_address_t)cur_page,
+                sizeof(hdr_copy),
+                (mach_vm_address_t)(uintptr_t)&hdr_copy,
+                &hdr_out);
+            if (hkr == KERN_SUCCESS &&
+                hdr_out == sizeof(hdr_copy) &&
+                hdr_copy.magic == MH_MAGIC_64 &&
+                pt_is_sanitizable_macho_cputype(hdr_copy.cputype) &&
+                hdr_copy.ncmds > 0 &&
+                hdr_copy.ncmds <= 4096U &&
+                hdr_copy.sizeofcmds > 0 &&
+                hdr_copy.sizeofcmds <= (1U << 20)) {
+                size_t cand_total = sizeof(struct mach_header_64) + (size_t)hdr_copy.sizeofcmds;
+                if (cur_page <= UINTPTR_MAX - cand_total && read_start < cur_page + cand_total) {
+                    cand_base = cur_page;
+                    break;
                 }
             }
         }
-        if (cand_base == 0) {
-            return;
-        }
-        real_hdr_total = sizeof(struct mach_header_64) + (size_t)hdr_copy.sizeofcmds;
-        if (cand_base > UINTPTR_MAX - real_hdr_total) {
-            return;
-        }
-        uintptr_t cand_end = cand_base + real_hdr_total;
-        uintptr_t ov_start = (read_start > cand_base) ? read_start : cand_base;
-        uintptr_t ov_end = (read_end < cand_end) ? read_end : cand_end;
-        if (ov_start >= ov_end) {
-            return;
-        }
-        uint8_t *raw_hdr = (uint8_t *)malloc(real_hdr_total);
-        uint8_t *san_hdr = (uint8_t *)malloc(real_hdr_total);
-        if (raw_hdr != NULL && san_hdr != NULL) {
-            const uint8_t *src_ptr = NULL;
-            if (cand_base >= read_start && cand_end <= read_end) {
-                src_ptr = dst + (cand_base - read_start);
-            } else {
-                mach_vm_size_t full_out = 0;
-                kern_return_t fkr = pt_orig_mach_vm_read_overwrite(
-                    mach_task_self(),
-                    (mach_vm_address_t)cand_base,
-                    (mach_vm_size_t)real_hdr_total,
-                    (mach_vm_address_t)(uintptr_t)raw_hdr,
-                    &full_out);
-                if (fkr == KERN_SUCCESS && full_out == real_hdr_total) {
-                    src_ptr = raw_hdr;
-                }
-            }
-            if (src_ptr != NULL &&
-                pt_build_sanitized_mach_header_copy((const struct mach_header_64 *)src_ptr,
-                                                    san_hdr,
-                                                    real_hdr_total,
-                                                    NULL)) {
-                size_t dst_off = (size_t)(ov_start - read_start);
-                size_t rel_off = (size_t)(ov_start - cand_base);
-                size_t ov_len = (size_t)(ov_end - ov_start);
-                memcpy(dst + dst_off, san_hdr + rel_off, ov_len);
-            }
-        }
-        free(raw_hdr);
-        free(san_hdr);
+    }
+    if (cand_base == 0) {
+        return;
+    }
+    size_t real_hdr_total = sizeof(struct mach_header_64) + (size_t)hdr_copy.sizeofcmds;
+    if (cand_base > UINTPTR_MAX - real_hdr_total) {
+        return;
+    }
+    uintptr_t cand_end = cand_base + real_hdr_total;
+    uintptr_t ov_start = (read_start > cand_base) ? read_start : cand_base;
+    uintptr_t ov_end = (read_end < cand_end) ? read_end : cand_end;
+    if (ov_start >= ov_end) {
         return;
     }
 
-    size_t backup_len = 0;
-    const uint8_t *backup_hdr = (mh == pt_get_main_executable_header())
-        ? pt_get_cached_backup_main_mach_header(&backup_len)
+    uint8_t stack_raw[32768];
+    uint8_t stack_san[32768];
+    BOOL raw_mapped = NO;
+    BOOL san_mapped = NO;
+    const uint8_t *src_ptr = NULL;
+    uint8_t *raw_hdr = NULL;
+    if (cand_base >= read_start && cand_end <= read_end) {
+        src_ptr = dst + (cand_base - read_start);
+    } else {
+        raw_hdr = pt_vm_alloc_scratch(real_hdr_total, stack_raw, sizeof(stack_raw), &raw_mapped);
+        if (raw_hdr != NULL) {
+            mach_vm_size_t full_out = 0;
+            kern_return_t fkr = pt_orig_mach_vm_read_overwrite(
+                mach_task_self(),
+                (mach_vm_address_t)cand_base,
+                (mach_vm_size_t)real_hdr_total,
+                (mach_vm_address_t)(uintptr_t)raw_hdr,
+                &full_out);
+            if (fkr == KERN_SUCCESS && full_out == real_hdr_total) {
+                src_ptr = raw_hdr;
+            }
+        }
+    }
+    uint8_t *san_hdr = (src_ptr != NULL)
+        ? pt_vm_alloc_scratch(real_hdr_total, stack_san, sizeof(stack_san), &san_mapped)
         : NULL;
-    size_t eff_hdr_total = (backup_hdr != NULL && backup_len >= sizeof(struct mach_header_64) && backup_len > real_hdr_total)
-        ? backup_len
-        : real_hdr_total;
-    if (mh_base > UINTPTR_MAX - eff_hdr_total) {
-        return;
-    }
-    uintptr_t mh_end = mh_base + eff_hdr_total;
-    uintptr_t ov_start = (read_start > mh_base) ? read_start : mh_base;
-    uintptr_t ov_end = (read_end < mh_end) ? read_end : mh_end;
-    if (ov_start < ov_end) {
+    if (src_ptr != NULL && san_hdr != NULL &&
+        pt_build_sanitized_mach_header_copy((const struct mach_header_64 *)src_ptr,
+                                            san_hdr,
+                                            real_hdr_total,
+                                            NULL)) {
         size_t dst_off = (size_t)(ov_start - read_start);
-        size_t rel_off = (size_t)(ov_start - mh_base);
+        size_t rel_off = (size_t)(ov_start - cand_base);
         size_t ov_len = (size_t)(ov_end - ov_start);
-        BOOL handled_hdr = NO;
-
-        if (backup_hdr != NULL && backup_len >= sizeof(struct mach_header_64)) {
-            const uint8_t *copy_src = backup_hdr;
-                size_t copy_total = backup_len;
-                uint8_t stack_bkp[16384];
-                uint8_t *heap_bkp = NULL;
-                if (pt_get_compat_version_clamp() != 0) {
-                    uint8_t *work_bkp = (backup_len <= sizeof(stack_bkp)) ? stack_bkp : (heap_bkp = (uint8_t *)malloc(backup_len));
-                    if (work_bkp != NULL &&
-                        pt_build_sanitized_mach_header_copy((const struct mach_header_64 *)backup_hdr,
-                                                            work_bkp, backup_len, NULL)) {
-                        copy_src = work_bkp;
-                    }
-                }
-                if (rel_off < copy_total) {
-                    size_t copy_len = ov_len;
-                    if (copy_len > copy_total - rel_off) {
-                        copy_len = copy_total - rel_off;
-                    }
-                    memcpy(dst + dst_off, copy_src + rel_off, copy_len);
-                    if (copy_len < ov_len) {
-                        memset(dst + dst_off + copy_len, 0, ov_len - copy_len);
-                    }
-                } else {
-                    memset(dst + dst_off, 0, ov_len);
-                }
-            free(heap_bkp);
-            handled_hdr = YES;
-        }
-
-        if (!handled_hdr) {
-            uint8_t stack_buf[16384];
-            uint8_t *heap_buf = NULL;
-            uint8_t *work_buf = stack_buf;
-            if (real_hdr_total > sizeof(stack_buf)) {
-                heap_buf = (uint8_t *)malloc(real_hdr_total);
-                work_buf = heap_buf;
-            }
-            if (work_buf != NULL &&
-                pt_build_sanitized_mach_header_copy(mh64, work_buf, real_hdr_total, NULL)) {
-                memcpy(dst + dst_off, work_buf + rel_off, ov_len);
-            }
-            free(heap_buf);
-        }
+        memcpy(dst + dst_off, san_hdr + rel_off, ov_len);
     }
+    pt_vm_free_scratch(raw_hdr, real_hdr_total, raw_mapped);
+    pt_vm_free_scratch(san_hdr, real_hdr_total, san_mapped);
 }
 
 static kern_return_t pt_vm_read_overwrite(vm_map_read_t target_task,
@@ -1031,7 +1048,7 @@ static kern_return_t pt_vm_read_overwrite(vm_map_read_t target_task,
         data != 0 &&
         target_task == mach_task_self() &&
         pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !pt_is_cached_system_or_playtools_caller_lockfree(__builtin_return_address(0))) {
         pt_sanitize_vm_read_buffer((uintptr_t)address, (uint8_t *)(uintptr_t)data, (size_t)*outsize);
     }
     return kr;
@@ -1049,7 +1066,7 @@ static kern_return_t pt_mach_vm_read_overwrite(vm_map_read_t target_task,
         data != 0 &&
         target_task == mach_task_self() &&
         pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !pt_is_cached_system_or_playtools_caller_lockfree(__builtin_return_address(0))) {
         pt_sanitize_vm_read_buffer((uintptr_t)address, (uint8_t *)(uintptr_t)data, (size_t)*outsize);
     }
     return kr;
@@ -1068,7 +1085,7 @@ static kern_return_t pt_vm_read(vm_map_read_t target_task,
         *dataCnt > 0 &&
         target_task == mach_task_self() &&
         pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !pt_is_cached_system_or_playtools_caller_lockfree(__builtin_return_address(0))) {
         pt_sanitize_vm_read_buffer((uintptr_t)address, (uint8_t *)(uintptr_t)(*data), (size_t)(*dataCnt));
     }
     return kr;
@@ -1087,7 +1104,7 @@ static kern_return_t pt_mach_vm_read(vm_map_read_t target_task,
         *dataCnt > 0 &&
         target_task == mach_task_self() &&
         pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !pt_is_cached_system_or_playtools_caller_lockfree(__builtin_return_address(0))) {
         pt_sanitize_vm_read_buffer((uintptr_t)address, (uint8_t *)(uintptr_t)(*data), (size_t)(*dataCnt));
     }
     return kr;
@@ -1103,7 +1120,7 @@ static kern_return_t pt_vm_copy(vm_map_t target_task,
         dest_address != 0 &&
         target_task == mach_task_self() &&
         pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !pt_is_cached_system_or_playtools_caller_lockfree(__builtin_return_address(0))) {
         pt_sanitize_vm_read_buffer((uintptr_t)source_address, (uint8_t *)(uintptr_t)dest_address, (size_t)size);
     }
     return kr;
@@ -1119,7 +1136,7 @@ static kern_return_t pt_mach_vm_copy(vm_map_t target_task,
         dest_address != 0 &&
         target_task == mach_task_self() &&
         pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !pt_is_cached_system_or_playtools_caller_lockfree(__builtin_return_address(0))) {
         pt_sanitize_vm_read_buffer((uintptr_t)source_address, (uint8_t *)(uintptr_t)dest_address, (size_t)size);
     }
     return kr;
@@ -1138,7 +1155,7 @@ static kern_return_t pt_vm_read_list(vm_map_read_t target_task,
         clamped > 0U &&
         target_task == mach_task_self() &&
         pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !pt_is_cached_system_or_playtools_caller_lockfree(__builtin_return_address(0))) {
         for (natural_t i = 0; i < clamped; i++) {
             if (orig_addrs[i] != 0 && data_list[i].address != 0 && data_list[i].size > 0) {
                 pt_sanitize_vm_read_buffer((uintptr_t)orig_addrs[i],
@@ -1163,7 +1180,7 @@ static kern_return_t pt_mach_vm_read_list(vm_map_read_t target_task,
         clamped > 0U &&
         target_task == mach_task_self() &&
         pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !pt_is_cached_system_or_playtools_caller_lockfree(__builtin_return_address(0))) {
         for (natural_t i = 0; i < clamped; i++) {
             if (orig_addrs[i] != 0 && data_list[i].address != 0 && data_list[i].size > 0) {
                 pt_sanitize_vm_read_buffer((uintptr_t)orig_addrs[i],

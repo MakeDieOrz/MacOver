@@ -26,41 +26,31 @@ __attribute__((visibility("hidden"))) void ps_swizzle_instance_method(Class cls,
     const char *swizzledTypes = method_getTypeEncoding(swizzledMethod);
     IMP hookIMP = method_getImplementation(swizzledMethod);
     IMP origIMP = method_getImplementation(originalMethod);
-    if (class_addMethod(cls,
-                        origSelector,
-                        hookIMP,
-                        swizzledTypes)) {
-        class_replaceMethod(cls,
-                            newSelector,
-                            origIMP,
-                            origTypes);
-        pt_register_hidden_swizzle_selector(newSelector);
-        pt_register_swizzled_imp((const void *)hookIMP, (const void *)origIMP);
-        pt_register_swizzled_method_backup(
-            class_getInstanceMethod(cls, origSelector),
-            class_getInstanceMethod(cls, newSelector),
-            hookIMP,
-            origIMP
-        );
-    } else {
-        IMP prevIMP = class_replaceMethod(cls,
-                                          origSelector,
-                                          hookIMP,
-                                          swizzledTypes);
-        IMP actualOrig = prevIMP ?: origIMP;
-        class_replaceMethod(cls,
-                            newSelector,
-                            actualOrig,
-                            origTypes);
-        pt_register_hidden_swizzle_selector(newSelector);
-        pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
-        pt_register_swizzled_method_backup(
-            class_getInstanceMethod(cls, origSelector),
-            class_getInstanceMethod(cls, newSelector),
-            hookIMP,
-            actualOrig
-        );
+    if (origIMP == NULL || pt_is_msg_forward_imp(origIMP)) {
+        return;
     }
+    class_replaceMethod(cls, newSelector, origIMP, origTypes);
+    pt_register_hidden_swizzle_selector(newSelector);
+
+    IMP actualOrig = origIMP;
+    if (!class_addMethod(cls, origSelector, hookIMP, swizzledTypes)) {
+        IMP prevIMP = class_replaceMethod(cls, origSelector, hookIMP, swizzledTypes);
+        if (pt_is_msg_forward_imp(prevIMP)) {
+            class_replaceMethod(cls, origSelector, prevIMP, origTypes);
+            return;
+        }
+        actualOrig = (prevIMP != NULL && prevIMP != hookIMP) ? prevIMP : origIMP;
+        if (actualOrig != origIMP) {
+            class_replaceMethod(cls, newSelector, actualOrig, origTypes);
+        }
+    }
+    pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
+    pt_register_swizzled_method_backup(
+        class_getInstanceMethod(cls, origSelector),
+        class_getInstanceMethod(cls, newSelector),
+        hookIMP,
+        actualOrig
+    );
 }
 
 __attribute__((visibility("hidden"))) void ps_replace_instance_method(Class cls, SEL origSelector, SEL newSelector) {
@@ -97,41 +87,31 @@ __attribute__((visibility("hidden"))) void ps_swizzle_class_method(Class cls, SE
     const char *swizzledTypes = method_getTypeEncoding(swizzledMethod);
     IMP hookIMP = method_getImplementation(swizzledMethod);
     IMP origIMP = method_getImplementation(originalMethod);
-    if (class_addMethod(metaCls,
-                        origSelector,
-                        hookIMP,
-                        swizzledTypes)) {
-        class_replaceMethod(metaCls,
-                            newSelector,
-                            origIMP,
-                            origTypes);
-        pt_register_hidden_swizzle_selector(newSelector);
-        pt_register_swizzled_imp((const void *)hookIMP, (const void *)origIMP);
-        pt_register_swizzled_method_backup(
-            class_getInstanceMethod(metaCls, origSelector),
-            class_getInstanceMethod(metaCls, newSelector),
-            hookIMP,
-            origIMP
-        );
-    } else {
-        IMP prevIMP = class_replaceMethod(metaCls,
-                                          origSelector,
-                                          hookIMP,
-                                          swizzledTypes);
-        IMP actualOrig = prevIMP ?: origIMP;
-        class_replaceMethod(metaCls,
-                            newSelector,
-                            actualOrig,
-                            origTypes);
-        pt_register_hidden_swizzle_selector(newSelector);
-        pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
-        pt_register_swizzled_method_backup(
-            class_getInstanceMethod(metaCls, origSelector),
-            class_getInstanceMethod(metaCls, newSelector),
-            hookIMP,
-            actualOrig
-        );
+    if (origIMP == NULL || pt_is_msg_forward_imp(origIMP)) {
+        return;
     }
+    class_replaceMethod(metaCls, newSelector, origIMP, origTypes);
+    pt_register_hidden_swizzle_selector(newSelector);
+
+    IMP actualOrig = origIMP;
+    if (!class_addMethod(metaCls, origSelector, hookIMP, swizzledTypes)) {
+        IMP prevIMP = class_replaceMethod(metaCls, origSelector, hookIMP, swizzledTypes);
+        if (pt_is_msg_forward_imp(prevIMP)) {
+            class_replaceMethod(metaCls, origSelector, prevIMP, origTypes);
+            return;
+        }
+        actualOrig = (prevIMP != NULL && prevIMP != hookIMP) ? prevIMP : origIMP;
+        if (actualOrig != origIMP) {
+            class_replaceMethod(metaCls, newSelector, actualOrig, origTypes);
+        }
+    }
+    pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
+    pt_register_swizzled_method_backup(
+        class_getInstanceMethod(metaCls, origSelector),
+        class_getInstanceMethod(metaCls, newSelector),
+        hookIMP,
+        actualOrig
+    );
 }
 
 __attribute__((visibility("hidden"))) void ps_replace_class_method(Class cls, SEL origSelector, SEL newSelector) {
@@ -286,30 +266,43 @@ __attribute__((visibility("hidden"))) BOOL ps_class_defines_instance_method(Clas
 
 + (void) load {
     pt_ensure_playloader_early_init();
+    (void)pt_get_main_executable_header();
+    (void)pt_get_main_executable_path();
     (void)[PTSafeMode.shared ensureEvaluatedForCurrentProcess];
     if ([PTSafeMode isActive]) {
         pt_disable_reported_ios_override_for_safe_mode();
         pt_disable_app_backups_for_safe_mode();
+    } else if (pt_is_bypass_enabled()) {
+        (void)pt_get_cached_backup_main_mach_header(NULL);
     }
     [self debugLogger:@"PlayShadow is now loading"];
     ps_install_network_blocker_hooks();
     pt_install_frame_rate_hooks_if_loaded();
     ps_install_custom_input_view_host();
     ps_install_game_controller_hooks_if_loaded();
-    if (![PTSafeMode isActive]) {
+    BOOL safeMode = [PTSafeMode isActive];
+    if (!safeMode) {
         ps_install_bridged_scene_hooks();
+        ps_install_framework_compat_hooks_if_loaded();
+        pt_compat_mark_hooks_ready();
     }
-    if (pt_is_bypass_enabled() &&
-        ![[NSProcessInfo processInfo].environment[@"DISABLE_PLAYSHADOW_BYPASS"] isEqualToString:@"1"]) {
+    BOOL bypassLoaded = (pt_is_bypass_enabled() &&
+        ![[NSProcessInfo processInfo].environment[@"DISABLE_PLAYSHADOW_BYPASS"] isEqualToString:@"1"]);
+    if (bypassLoaded) {
         [self loadJailbreakBypass];
         [self loadEnvironmentBypass];
-    } else if (![PTSafeMode isActive] && [[PlaySettings shared] disableBuiltinMouse]) {
+    } else if (!safeMode && [[PlaySettings shared] disableBuiltinMouse]) {
         ps_install_notification_center_hooks();
     }
-
-    // Swizzle ATTrackingManager
-    ps_replace_class_method(objc_getClass("ATTrackingManager"), @selector(requestTrackingAuthorizationWithCompletionHandler:), @selector(pm_return_2_with_completion_handler:));
-    ps_replace_class_method(objc_getClass("ATTrackingManager"), @selector(trackingAuthorizationStatus), @selector(pm_return_2));
+    if (!safeMode && !bypassLoaded) {
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSBundleDidLoadNotification
+                                                          object:nil
+                                                           queue:nil
+                                                      usingBlock:^(NSNotification * _Nonnull note) {
+            (void)note;
+            ps_install_framework_compat_hooks_if_loaded();
+        }];
+    }
 }
 
 + (void) loadJailbreakBypass {

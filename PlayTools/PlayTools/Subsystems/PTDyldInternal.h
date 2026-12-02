@@ -58,6 +58,7 @@ __attribute__((visibility("hidden"))) BOOL pt_is_swizzled_hook_imp(const void *a
 __attribute__((visibility("hidden"))) const void *pt_lookup_swizzled_raw_orig_imp(const void *addr);
 __attribute__((visibility("hidden"))) BOOL pt_is_registered_hidden_swizzle_selector(SEL sel);
 __attribute__((visibility("hidden"))) BOOL pt_is_swizzled_orig_imp(const void *addr);
+__attribute__((visibility("hidden"))) BOOL pt_is_msg_forward_imp(IMP imp);
 __attribute__((visibility("hidden"))) BOOL pt_is_app_embedded_bundle_path(const char *path);
 __attribute__((visibility("hidden"))) BOOL pt_is_macos_only_framework_path(const char *name);
 

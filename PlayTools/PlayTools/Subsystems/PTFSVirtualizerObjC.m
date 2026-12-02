@@ -220,7 +220,7 @@ __attribute__((visibility("hidden"))) NSURL *ps_rebuild_file_nsurl(NSURL *origUR
 }
 
 __attribute__((visibility("hidden"))) NSURL *ps_resolve_virtual_nsurl(NSURL *url) {
-    if (url == nil || ![url isFileURL]) {
+    if (url == nil || ![url isKindOfClass:[NSURL class]] || ![url isFileURL]) {
         return url;
     }
     NSString *origPath = url.path;
@@ -570,11 +570,12 @@ static NSError *ps_virtualize_nserror_recursive_inner(NSError *err,
     return [NSError errorWithDomain:err.domain code:err.code userInfo:newUI];
 }
 
-static inline void ps_assign_virtualized_nserror(NSError **outError,
-                                                 NSError *rawError,
-                                                 BOOL usePrivatePrefix,
-                                                 BOOL forceVirtualize,
-                                                 const void *caller) {
+__attribute__((visibility("hidden")))
+void ps_assign_virtualized_nserror(NSError * __autoreleasing *outError,
+                                   NSError *rawError,
+                                   BOOL usePrivatePrefix,
+                                   BOOL forceVirtualize,
+                                   const void *caller) {
     if (outError == NULL) {
         return;
     }
@@ -2217,7 +2218,14 @@ static void ps_prepare_file_url_for_io(NSURL *url,
                                        BOOL *outUsedBackup) {
     BOOL wasVirt = NO, usePriv = NO, hidden = NO, usedBackup = NO;
     NSURL *resolved = url;
-    if (url != nil && [url isFileURL]) {
+    if (url != nil && [url isKindOfClass:[NSString class]]) {
+        NSString *rawPath = (NSString *)url;
+        wasVirt = ps_is_virtual_container_nsstring(rawPath);
+        usePriv = [rawPath hasPrefix:@"/private/"];
+        NSString *resolvedStr = rawPath;
+        ps_prepare_fm_path_mode(rawPath, caller, allowReadOnlyBackup, &resolvedStr, &hidden, NULL, &usedBackup);
+        resolved = (NSURL *)resolvedStr;
+    } else if (url != nil && [url isKindOfClass:[NSURL class]] && [url isFileURL]) {
         NSString *rawPath = url.path;
         wasVirt = (rawPath != nil && ps_is_virtual_container_nsstring(rawPath));
         usePriv = (rawPath != nil && [rawPath hasPrefix:@"/private/"]);
@@ -2225,9 +2233,11 @@ static void ps_prepare_file_url_for_io(NSURL *url,
             hidden = YES;
         } else {
             resolved = ps_resolve_virtual_nsurl(url);
-            if (resolved != url && ps_is_hidden_path(ps_strip_iossupport_nsstring(resolved.path), caller)) {
+            if (resolved != url && resolved != nil && [resolved isKindOfClass:[NSURL class]] &&
+                [resolved isFileURL] && ps_is_hidden_path(ps_strip_iossupport_nsstring(resolved.path), caller)) {
                 hidden = YES;
-            } else if (allowReadOnlyBackup && resolved != nil && [resolved isFileURL]) {
+            } else if (allowReadOnlyBackup && resolved != nil && [resolved isKindOfClass:[NSURL class]] &&
+                       [resolved isFileURL]) {
                 char resolvedC[PATH_MAX];
                 if (CFURLGetFileSystemRepresentation((__bridge CFURLRef)resolved, true, (UInt8 *)resolvedC, sizeof(resolvedC))) {
                     char backupBuf[PATH_MAX];
@@ -2408,6 +2418,65 @@ static void ps_prepare_file_url_for_io(NSURL *url,
         ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
     }
     return res;
+}
+
++ (NSArray *) pm_arrayWithContentsOfFile:(NSString *)path {
+    BOOL hidden = NO, usedBackup = NO;
+    ps_prepare_fm_path_mode(path, __builtin_return_address(0), YES, &path, &hidden, NULL, &usedBackup);
+    if (hidden) {
+        return nil;
+    }
+    if (usedBackup) {
+        pt_enter_internal_scope();
+        NSArray *arr = [self pm_arrayWithContentsOfFile:path];
+        pt_leave_internal_scope();
+        return arr;
+    }
+    return [self pm_arrayWithContentsOfFile:path];
+}
+
++ (NSArray *) pm_arrayWithContentsOfURL:(NSURL *)url {
+    BOOL hidden = NO, usedBackup = NO;
+    NSURL *resolvedURL = nil;
+    ps_prepare_file_url_for_io(url, __builtin_return_address(0), YES, &resolvedURL, &hidden, NULL, NULL, &usedBackup);
+    if (hidden) {
+        return nil;
+    }
+    if (usedBackup) {
+        pt_enter_internal_scope();
+        NSArray *arr = [self pm_arrayWithContentsOfURL:resolvedURL];
+        pt_leave_internal_scope();
+        return arr;
+    }
+    return [self pm_arrayWithContentsOfURL:resolvedURL];
+}
+
++ (NSArray *) pm_arrayWithContentsOfURL:(NSURL *)url error:(NSError * __autoreleasing *)error {
+    const void *caller = __builtin_return_address(0);
+    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO, usedBackup = NO;
+    NSURL *resolvedURL = nil;
+    ps_prepare_file_url_for_io(url, caller, YES, &resolvedURL, &hidden, &wasVirtual, &usePrivatePrefix, &usedBackup);
+    if (hidden) {
+        // Clear *error instead of populating an autoreleased NSError for hidden host paths so
+        // manual/non-ARC callers that pass &strongVar directly do not over-release on exit.
+        if (error != NULL) {
+            *error = nil;
+        }
+        return nil;
+    }
+    NSError *localErr = nil;
+    NSArray *arr = nil;
+    if (usedBackup) {
+        pt_enter_internal_scope();
+        arr = [self pm_arrayWithContentsOfURL:resolvedURL error:(error != NULL ? &localErr : NULL)];
+        pt_leave_internal_scope();
+    } else {
+        arr = [self pm_arrayWithContentsOfURL:resolvedURL error:(error != NULL ? &localErr : NULL)];
+    }
+    if (arr == nil) {
+        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
+    }
+    return arr;
 }
 
 - (BOOL) pm_str_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile encoding:(NSStringEncoding)enc error:(NSError **)error {

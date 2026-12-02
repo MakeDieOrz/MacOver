@@ -1890,7 +1890,7 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
 
                 for (rowID, currentPKs) in matchedRows {
                     if anyPKUpdated {
-                        let defGroup = currentDefaultAccessGroup()
+                        let defGroup = defaultGroup
                         var dupClauses: [String] = []
                         var dupVals: [CFTypeRef] = []
                         for (idx, pkCol) in pkNames.enumerated() {

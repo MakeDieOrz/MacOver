@@ -774,7 +774,9 @@ static BOOL pt_bundle_is_hidden(CFBundleRef bundle, const void *caller) {
     if (bundle == NULL) {
         return NO;
     }
+    pt_enter_internal_scope();
     CFStringRef bid = CFBundleGetIdentifier(bundle);
+    pt_leave_internal_scope();
     if (bid != NULL && pt_is_hidden_bundle_identifier(bid)) {
         return YES;
     }
@@ -2044,9 +2046,14 @@ static CFBundleRef pt_CFBundleCreate(CFAllocatorRef allocator, CFURLRef bundleUR
     if (blocked) {
         return NULL;
     }
-    CFBundleRef bundle = CFBundleCreate(allocator, resolvedURL != NULL ? resolvedURL : bundleURL);
+    CFBundleRef bundle = NULL;
     if (resolvedURL != NULL) {
+        pt_enter_internal_scope();
+        bundle = CFBundleCreate(allocator, resolvedURL);
+        pt_leave_internal_scope();
         CFRelease(resolvedURL);
+    } else {
+        bundle = CFBundleCreate(allocator, bundleURL);
     }
     if (bundle != NULL &&
         pt_is_bypass_enabled() &&
@@ -2225,6 +2232,17 @@ static CFURLRef pt_CFBundleCopySupportFilesDirectoryURL(CFBundleRef bundle) {
         __builtin_return_address(0));
 }
 
+static BOOL pt_cfurl_is_iossupport_path(CFURLRef url) {
+    if (url == NULL) {
+        return NO;
+    }
+    UInt8 buf[PATH_MAX];
+    if (!CFURLGetFileSystemRepresentation(url, true, buf, sizeof(buf))) {
+        return NO;
+    }
+    return PT_HAS_PREFIX_LIT((const char *)buf, "/System/iOSSupport/");
+}
+
 static CFDictionaryRef pt_CFBundleCopyInfoDictionaryForURL(CFURLRef url) {
     const void *caller = __builtin_return_address(0);
     BOOL blocked = NO;
@@ -2232,7 +2250,14 @@ static CFDictionaryRef pt_CFBundleCopyInfoDictionaryForURL(CFURLRef url) {
     if (blocked) {
         return NULL;
     }
+    BOOL needsInternal = (resolvedURL != NULL && pt_cfurl_is_iossupport_path(resolvedURL));
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
     CFDictionaryRef dict = CFBundleCopyInfoDictionaryForURL(resolvedURL != NULL ? resolvedURL : url);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
     if (resolvedURL != NULL) {
         CFRelease(resolvedURL);
     }
@@ -2246,7 +2271,14 @@ static CFDictionaryRef pt_CFBundleCopyInfoDictionaryInDirectory(CFURLRef bundleU
     if (blocked) {
         return NULL;
     }
+    BOOL needsInternal = (resolvedURL != NULL && pt_cfurl_is_iossupport_path(resolvedURL));
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
     CFDictionaryRef dict = CFBundleCopyInfoDictionaryInDirectory(resolvedURL != NULL ? resolvedURL : bundleURL);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
     if (resolvedURL != NULL) {
         CFRelease(resolvedURL);
     }
@@ -2254,22 +2286,43 @@ static CFDictionaryRef pt_CFBundleCopyInfoDictionaryInDirectory(CFURLRef bundleU
 }
 
 static CFDictionaryRef pt_CFBundleGetInfoDictionary(CFBundleRef bundle) {
-    return pt_sanitize_info_dict_cached_get(
-        CFBundleGetInfoDictionary(bundle),
-        __builtin_return_address(0));
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = (bundle != NULL && bundle != CFBundleGetMainBundle());
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFDictionaryRef raw = CFBundleGetInfoDictionary(bundle);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    return pt_sanitize_info_dict_cached_get(raw, caller);
 }
 
 static CFDictionaryRef pt_CFBundleGetLocalInfoDictionary(CFBundleRef bundle) {
-    return pt_sanitize_info_dict_cached_get(
-        CFBundleGetLocalInfoDictionary(bundle),
-        __builtin_return_address(0));
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = (bundle != NULL && bundle != CFBundleGetMainBundle());
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFDictionaryRef raw = CFBundleGetLocalInfoDictionary(bundle);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    return pt_sanitize_info_dict_cached_get(raw, caller);
 }
 
 static CFTypeRef pt_CFBundleGetValueForInfoDictionaryKey(CFBundleRef bundle, CFStringRef key) {
     const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = (bundle != NULL && bundle != CFBundleGetMainBundle());
     if (bundle != NULL && key != NULL && pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(caller)) {
+        if (needsInternal) {
+            pt_enter_internal_scope();
+        }
         CFDictionaryRef rawLocal = CFBundleGetLocalInfoDictionary(bundle);
+        if (needsInternal) {
+            pt_leave_internal_scope();
+        }
         CFDictionaryRef localSanitized = pt_sanitize_info_dict_cached_get(rawLocal, caller);
         if (localSanitized != NULL && CFDictionaryContainsKey(localSanitized, key)) {
             return CFDictionaryGetValue(localSanitized, key);
@@ -2277,7 +2330,13 @@ static CFTypeRef pt_CFBundleGetValueForInfoDictionaryKey(CFBundleRef bundle, CFS
         if (rawLocal != NULL && CFDictionaryContainsKey(rawLocal, key)) {
             return NULL;
         }
+        if (needsInternal) {
+            pt_enter_internal_scope();
+        }
         CFDictionaryRef rawMain = CFBundleGetInfoDictionary(bundle);
+        if (needsInternal) {
+            pt_leave_internal_scope();
+        }
         CFDictionaryRef mainSanitized = pt_sanitize_info_dict_cached_get(rawMain, caller);
         if (mainSanitized != NULL && CFDictionaryContainsKey(mainSanitized, key)) {
             return CFDictionaryGetValue(mainSanitized, key);
@@ -2286,7 +2345,33 @@ static CFTypeRef pt_CFBundleGetValueForInfoDictionaryKey(CFBundleRef bundle, CFS
             return NULL;
         }
     }
-    return CFBundleGetValueForInfoDictionaryKey(bundle, key);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFTypeRef val = CFBundleGetValueForInfoDictionaryKey(bundle, key);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    return val;
+}
+
+static CFStringRef pt_CFBundleGetIdentifier(CFBundleRef bundle) {
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = (bundle != NULL && bundle != CFBundleGetMainBundle());
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    CFStringRef bid = CFBundleGetIdentifier(bundle);
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    if (bid != NULL &&
+        pt_is_bypass_enabled() &&
+        !pt_is_effective_system_or_playtools_caller(caller) &&
+        pt_is_hidden_bundle_identifier(bid)) {
+        return NULL;
+    }
+    return bid;
 }
 
 static CFBundleRef pt_CFBundleGetBundleWithIdentifier(CFStringRef bundleID) {
@@ -2296,7 +2381,9 @@ static CFBundleRef pt_CFBundleGetBundleWithIdentifier(CFStringRef bundleID) {
             return NULL;
         }
     }
+    pt_enter_internal_scope();
     CFBundleRef b = CFBundleGetBundleWithIdentifier(bundleID);
+    pt_leave_internal_scope();
     if (b != NULL && pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(caller) &&
         pt_bundle_is_hidden(b, caller)) {
@@ -2614,6 +2701,7 @@ PT_INTERPOSE(pt_CFBundleCopyInfoDictionaryInDirectory, CFBundleCopyInfoDictionar
 PT_INTERPOSE(pt_CFBundleGetInfoDictionary, CFBundleGetInfoDictionary)
 PT_INTERPOSE(pt_CFBundleGetLocalInfoDictionary, CFBundleGetLocalInfoDictionary)
 PT_INTERPOSE(pt_CFBundleGetValueForInfoDictionaryKey, CFBundleGetValueForInfoDictionaryKey)
+PT_INTERPOSE(pt_CFBundleGetIdentifier, CFBundleGetIdentifier)
 PT_INTERPOSE(pt_CFBundleGetBundleWithIdentifier, CFBundleGetBundleWithIdentifier)
 PT_INTERPOSE(pt_CFBundleGetAllBundles, CFBundleGetAllBundles)
 PT_INTERPOSE(pt_CFPreferencesCopyAppValue, CFPreferencesCopyAppValue)

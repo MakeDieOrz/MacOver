@@ -516,7 +516,12 @@ __attribute__((visibility("hidden"))) NSBundle *ps_hook_bundle_for_class(id self
     if (aClass == Nil) {
         return nil;
     }
-    NSBundle *orig = s_orig_bundleForClass ? s_orig_bundleForClass(self, _cmd, aClass) : nil;
+    NSBundle *orig = nil;
+    if (s_orig_bundleForClass != NULL) {
+        pt_enter_internal_scope();
+        orig = s_orig_bundleForClass(self, _cmd, aClass);
+        pt_leave_internal_scope();
+    }
     const void *caller = __builtin_return_address(0);
     if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller)) {
         if (orig != nil) {
@@ -551,7 +556,9 @@ __attribute__((visibility("hidden"))) NSBundle *ps_hook_bundle_for_class(id self
     if (identifier != nil && appCaller && ps_is_hidden_bundle_identifier(identifier)) {
         return nil;
     }
+    pt_enter_internal_scope();
     NSBundle *b = [self pm_bundleWithIdentifier:identifier];
+    pt_leave_internal_scope();
     if (b != nil && appCaller && ps_is_hidden_bundle(b, caller)) {
         return nil;
     }
@@ -585,7 +592,14 @@ static BOOL ps_is_hidden_bundle_path_for_caller(NSString *path, const void *call
     if (resolved != path && ps_is_hidden_bundle_path_for_caller(ps_strip_iossupport_nsstring(resolved), caller)) {
         return nil;
     }
-    NSBundle *b = [self pm_bundleWithPath:resolved];
+    NSBundle *b = nil;
+    if (resolved != path) {
+        pt_enter_internal_scope();
+        b = [self pm_bundleWithPath:resolved];
+        pt_leave_internal_scope();
+    } else {
+        b = [self pm_bundleWithPath:resolved];
+    }
     if (b != nil && pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller) &&
         ps_is_hidden_bundle(b, caller)) {
         return nil;
@@ -603,7 +617,14 @@ static BOOL ps_is_hidden_bundle_path_for_caller(NSString *path, const void *call
         ps_is_hidden_bundle_path_for_caller(ps_strip_iossupport_nsstring(resolved.path), caller)) {
         return nil;
     }
-    NSBundle *b = [self pm_bundleWithURL:resolved];
+    NSBundle *b = nil;
+    if (resolved != url) {
+        pt_enter_internal_scope();
+        b = [self pm_bundleWithURL:resolved];
+        pt_leave_internal_scope();
+    } else {
+        b = [self pm_bundleWithURL:resolved];
+    }
     if (b != nil && pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller) &&
         ps_is_hidden_bundle(b, caller)) {
         return nil;
@@ -657,7 +678,14 @@ __attribute__((visibility("hidden"))) NSString *ps_app_settings_plist_path(void)
     if (resolved != path && ps_is_hidden_bundle_path_for_caller(ps_strip_iossupport_nsstring(resolved), caller)) {
         return nil;
     }
-    id b = [self pm_ps_initWithPath:resolved];
+    id b = nil;
+    if (resolved != path) {
+        pt_enter_internal_scope();
+        b = [self pm_ps_initWithPath:resolved];
+        pt_leave_internal_scope();
+    } else {
+        b = [self pm_ps_initWithPath:resolved];
+    }
     if (b != nil && pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller) &&
         ps_is_hidden_bundle((NSBundle *)b, caller)) {
         return nil;
@@ -675,7 +703,14 @@ __attribute__((visibility("hidden"))) NSString *ps_app_settings_plist_path(void)
         ps_is_hidden_bundle_path_for_caller(ps_strip_iossupport_nsstring(resolved.path), caller)) {
         return nil;
     }
-    id b = [self pm_ps_initWithURL:resolved];
+    id b = nil;
+    if (resolved != url) {
+        pt_enter_internal_scope();
+        b = [self pm_ps_initWithURL:resolved];
+        pt_leave_internal_scope();
+    } else {
+        b = [self pm_ps_initWithURL:resolved];
+    }
     if (b != nil && pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller) &&
         ps_is_hidden_bundle((NSBundle *)b, caller)) {
         return nil;
@@ -823,11 +858,38 @@ static BOOL ps_is_hidden_bundle_resolved_class(Class cls) {
     return ps_virtualize_bundle_url_for_caller([self pm_ps_URLForAuxiliaryExecutable:executableName], __builtin_return_address(0));
 }
 
+- (NSString *) pm_ps_bundleIdentifier {
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = (self != [NSBundle mainBundle]);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    NSString *bid = [self pm_ps_bundleIdentifier];
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    if (bid != nil &&
+        pt_is_bypass_enabled() &&
+        !ps_is_effective_system_or_playtools_caller(caller) &&
+        ps_is_hidden_bundle_identifier(bid)) {
+        return nil;
+    }
+    return bid;
+}
+
 - (NSDictionary<NSString *, id> *) pm_ps_localizedInfoDictionary {
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = (self != [NSBundle mainBundle]);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
     NSDictionary<NSString *, id> *orig = [self pm_ps_localizedInfoDictionary];
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
     if (orig != nil &&
         pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !ps_is_effective_system_or_playtools_caller(caller)) {
         if (pt_info_dict_needs_sanitize(orig)) {
             NSDictionary<NSString *, id> *clean = [orig isKindOfClass:[NSMutableDictionary class]]
                 ? pt_build_sanitized_mutable_info_dict(orig)
@@ -841,10 +903,18 @@ static BOOL ps_is_hidden_bundle_resolved_class(Class cls) {
 }
 
 - (NSDictionary<NSString *, id> *) pm_ps_infoDictionary {
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = (self != [NSBundle mainBundle]);
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
     NSDictionary<NSString *, id> *orig = [self pm_ps_infoDictionary];
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
     if (orig != nil &&
         pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !ps_is_effective_system_or_playtools_caller(caller)) {
         if (pt_info_dict_needs_sanitize(orig)) {
             NSDictionary<NSString *, id> *clean = [orig isKindOfClass:[NSMutableDictionary class]]
                 ? pt_build_sanitized_mutable_info_dict(orig)
@@ -858,10 +928,18 @@ static BOOL ps_is_hidden_bundle_resolved_class(Class cls) {
 }
 
 - (id) pm_ps_objectForInfoDictionaryKey:(NSString *)key {
+    const void *caller = __builtin_return_address(0);
+    BOOL needsInternal = (self != [NSBundle mainBundle]);
     if (key != nil &&
         pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !ps_is_effective_system_or_playtools_caller(caller)) {
+        if (needsInternal) {
+            pt_enter_internal_scope();
+        }
         NSDictionary<NSString *, id> *loc = [self pm_ps_localizedInfoDictionary];
+        if (needsInternal) {
+            pt_leave_internal_scope();
+        }
         if (loc != nil) {
             NSDictionary<NSString *, id> *cleanLoc = pt_info_dict_needs_sanitize(loc)
                 ? pt_build_sanitized_info_dict(loc)
@@ -873,7 +951,13 @@ static BOOL ps_is_hidden_bundle_resolved_class(Class cls) {
                 return nil;
             }
         }
+        if (needsInternal) {
+            pt_enter_internal_scope();
+        }
         NSDictionary<NSString *, id> *rawInfo = [self pm_ps_infoDictionary];
+        if (needsInternal) {
+            pt_leave_internal_scope();
+        }
         if (rawInfo != nil) {
             NSDictionary<NSString *, id> *cleanInfo = pt_info_dict_needs_sanitize(rawInfo)
                 ? pt_build_sanitized_info_dict(rawInfo)
@@ -886,7 +970,14 @@ static BOOL ps_is_hidden_bundle_resolved_class(Class cls) {
             }
         }
     }
-    return [self pm_ps_objectForInfoDictionaryKey:key];
+    if (needsInternal) {
+        pt_enter_internal_scope();
+    }
+    id val = [self pm_ps_objectForInfoDictionaryKey:key];
+    if (needsInternal) {
+        pt_leave_internal_scope();
+    }
+    return val;
 }
 
 static BOOL ps_is_embedded_mobileprovision_query(NSString *name, NSString *ext, NSString *subpath) {
@@ -1096,6 +1187,112 @@ static NSMutableDictionary *ps_sanitized_system_version_mutable_dict(NSDictionar
     return modified;
 }
 
+static NSDictionary *ps_sanitize_loaded_plist_dictionary(Class cls, NSDictionary *dict, NSString *resolvedPath, const void *caller) {
+    if (dict != nil && pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller)) {
+        BOOL wantMutable = [cls isSubclassOfClass:[NSMutableDictionary class]];
+        if ([resolvedPath hasSuffix:@"/SystemVersion.plist"] || pt_is_system_version_plist_dict(dict)) {
+            NSMutableDictionary *modified = ps_sanitized_system_version_mutable_dict(dict);
+            return wantMutable ? modified : [modified copy];
+        }
+        if (pt_is_info_plist_dict(dict) && pt_info_dict_needs_sanitize(dict)) {
+            NSMutableDictionary *modified = pt_build_sanitized_mutable_info_dict(dict);
+            if (!wantMutable && [modified[@"CFBundleSupportedPlatforms"] isKindOfClass:[NSMutableArray class]]) {
+                modified[@"CFBundleSupportedPlatforms"] = [modified[@"CFBundleSupportedPlatforms"] copy];
+            }
+            return wantMutable ? modified : [modified copy];
+        }
+    }
+    return dict;
+}
+
+static BOOL ps_prepare_dict_url_for_load(NSURL *url,
+                                         const void *caller,
+                                         NSURL * __autoreleasing *outResolved,
+                                         NSString * __autoreleasing *outResolvedPath,
+                                         BOOL *outWasVirtual,
+                                         BOOL *outUsePrivatePrefix,
+                                         BOOL *outUsedBackup) {
+    BOOL wasVirtual = NO;
+    BOOL usePrivatePrefix = NO;
+    BOOL usedBackup = NO;
+    NSURL *resolved = url;
+    NSString *resolvedPath = nil;
+    if (url != nil && [url isKindOfClass:[NSString class]]) {
+        NSString *rawPath = (NSString *)url;
+        wasVirtual = ps_is_virtual_container_nsstring(rawPath);
+        usePrivatePrefix = [rawPath hasPrefix:@"/private/"];
+        if (ps_is_hidden_path(rawPath, caller)) {
+            if (outWasVirtual != NULL) *outWasVirtual = wasVirtual;
+            if (outUsePrivatePrefix != NULL) *outUsePrivatePrefix = usePrivatePrefix;
+            return NO;
+        }
+        NSString *resolvedStr = ps_resolve_virtual_nsstring_path(rawPath);
+        if (resolvedStr != rawPath && ps_is_hidden_path(ps_strip_iossupport_nsstring(resolvedStr), caller)) {
+            if (outWasVirtual != NULL) *outWasVirtual = wasVirtual;
+            if (outUsePrivatePrefix != NULL) *outUsePrivatePrefix = usePrivatePrefix;
+            return NO;
+        }
+        if (resolvedStr.length > 0) {
+            const char *resolvedC = [resolvedStr fileSystemRepresentation];
+            if (resolvedC != NULL) {
+                char backupBuf[PATH_MAX];
+                int isSysCaller = -1;
+                const char *backup = pt_lookup_app_backup_redirect_for_caller(
+                    resolvedC, caller, backupBuf, sizeof(backupBuf), &isSysCaller);
+                if (backup != NULL) {
+                    CFStringRef cfBackup = CFStringCreateWithFileSystemRepresentation(kCFAllocatorDefault, backup);
+                    if (cfBackup != NULL) {
+                        resolvedStr = (__bridge_transfer NSString *)cfBackup;
+                        usedBackup = YES;
+                    }
+                }
+            }
+        }
+        resolved = (NSURL *)resolvedStr;
+        resolvedPath = resolvedStr;
+    } else if (url != nil && [url isKindOfClass:[NSURL class]] && [url isFileURL]) {
+        NSString *rawPath = url.path;
+        wasVirtual = (rawPath != nil && ps_is_virtual_container_nsstring(rawPath));
+        usePrivatePrefix = (rawPath != nil && [rawPath hasPrefix:@"/private/"]);
+        if (ps_is_hidden_path(rawPath, caller)) {
+            if (outWasVirtual != NULL) *outWasVirtual = wasVirtual;
+            if (outUsePrivatePrefix != NULL) *outUsePrivatePrefix = usePrivatePrefix;
+            return NO;
+        }
+        resolved = ps_resolve_virtual_nsurl(url);
+        if (resolved != url && resolved != nil && [resolved isKindOfClass:[NSURL class]] &&
+            [resolved isFileURL] && ps_is_hidden_path(ps_strip_iossupport_nsstring(resolved.path), caller)) {
+            if (outWasVirtual != NULL) *outWasVirtual = wasVirtual;
+            if (outUsePrivatePrefix != NULL) *outUsePrivatePrefix = usePrivatePrefix;
+            return NO;
+        }
+        if (resolved != nil && [resolved isKindOfClass:[NSURL class]] && [resolved isFileURL]) {
+            char resolvedC[PATH_MAX];
+            if (CFURLGetFileSystemRepresentation((__bridge CFURLRef)resolved, true, (UInt8 *)resolvedC, sizeof(resolvedC))) {
+                char backupBuf[PATH_MAX];
+                int isSysCaller = -1;
+                const char *backup = pt_lookup_app_backup_redirect_for_caller(
+                    resolvedC, caller, backupBuf, sizeof(backupBuf), &isSysCaller);
+                if (backup != NULL) {
+                    CFURLRef cfBackupURL = CFURLCreateFromFileSystemRepresentation(
+                        kCFAllocatorDefault, (const UInt8 *)backup, (CFIndex)strlen(backup), false);
+                    if (cfBackupURL != NULL) {
+                        resolved = (__bridge_transfer NSURL *)cfBackupURL;
+                        usedBackup = YES;
+                    }
+                }
+            }
+            resolvedPath = resolved.path;
+        }
+    }
+    if (outResolved != NULL) *outResolved = resolved;
+    if (outResolvedPath != NULL) *outResolvedPath = resolvedPath;
+    if (outWasVirtual != NULL) *outWasVirtual = wasVirtual;
+    if (outUsePrivatePrefix != NULL) *outUsePrivatePrefix = usePrivatePrefix;
+    if (outUsedBackup != NULL) *outUsedBackup = usedBackup;
+    return YES;
+}
+
 + (NSDictionary *) pm_dictionaryWithContentsOfFile:(NSString *)path {
     const void *caller = __builtin_return_address(0);
     if (ps_is_hidden_path(path, caller)) {
@@ -1130,51 +1327,16 @@ static NSMutableDictionary *ps_sanitized_system_version_mutable_dict(NSDictionar
     } else {
         dict = [self pm_dictionaryWithContentsOfFile:resolved];
     }
-    if (dict != nil && pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(caller)) {
-        BOOL wantMutable = [self isSubclassOfClass:[NSMutableDictionary class]];
-        if ([resolved hasSuffix:@"/SystemVersion.plist"] || pt_is_system_version_plist_dict(dict)) {
-            NSMutableDictionary *modified = ps_sanitized_system_version_mutable_dict(dict);
-            return wantMutable ? modified : [modified copy];
-        }
-        if (pt_is_info_plist_dict(dict) && pt_info_dict_needs_sanitize(dict)) {
-            NSMutableDictionary *modified = pt_build_sanitized_mutable_info_dict(dict);
-            if (!wantMutable && [modified[@"CFBundleSupportedPlatforms"] isKindOfClass:[NSMutableArray class]]) {
-                modified[@"CFBundleSupportedPlatforms"] = [modified[@"CFBundleSupportedPlatforms"] copy];
-            }
-            return wantMutable ? modified : [modified copy];
-        }
-    }
-    return dict;
+    return ps_sanitize_loaded_plist_dictionary(self, dict, resolved, caller);
 }
 
 + (NSDictionary *) pm_dictionaryWithContentsOfURL:(NSURL *)url {
     const void *caller = __builtin_return_address(0);
-    if (url != nil && [url isFileURL] && ps_is_hidden_path(url.path, caller)) {
-        return nil;
-    }
-    NSURL *resolved = ps_resolve_virtual_nsurl(url);
-    if (resolved != url && resolved != nil && [resolved isFileURL] &&
-        ps_is_hidden_path(ps_strip_iossupport_nsstring(resolved.path), caller)) {
-        return nil;
-    }
+    NSURL *resolved = nil;
+    NSString *resolvedPath = nil;
     BOOL usedBackup = NO;
-    if (resolved != nil && [resolved isFileURL]) {
-        char resolvedC[PATH_MAX];
-        if (CFURLGetFileSystemRepresentation((__bridge CFURLRef)resolved, true, (UInt8 *)resolvedC, sizeof(resolvedC))) {
-            char backupBuf[PATH_MAX];
-            int isSysCaller = -1;
-            const char *backup = pt_lookup_app_backup_redirect_for_caller(
-                resolvedC, caller, backupBuf, sizeof(backupBuf), &isSysCaller);
-            if (backup != NULL) {
-                CFURLRef cfBackupURL = CFURLCreateFromFileSystemRepresentation(
-                    kCFAllocatorDefault, (const UInt8 *)backup, (CFIndex)strlen(backup), false);
-                if (cfBackupURL != NULL) {
-                    resolved = (__bridge_transfer NSURL *)cfBackupURL;
-                    usedBackup = YES;
-                }
-            }
-        }
+    if (!ps_prepare_dict_url_for_load(url, caller, &resolved, &resolvedPath, NULL, NULL, &usedBackup)) {
+        return nil;
     }
     NSDictionary *dict = nil;
     if (usedBackup) {
@@ -1184,22 +1346,36 @@ static NSMutableDictionary *ps_sanitized_system_version_mutable_dict(NSDictionar
     } else {
         dict = [self pm_dictionaryWithContentsOfURL:resolved];
     }
-    if (dict != nil && pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(caller)) {
-        BOOL wantMutable = [self isSubclassOfClass:[NSMutableDictionary class]];
-        if ([resolved.path hasSuffix:@"/SystemVersion.plist"] || pt_is_system_version_plist_dict(dict)) {
-            NSMutableDictionary *modified = ps_sanitized_system_version_mutable_dict(dict);
-            return wantMutable ? modified : [modified copy];
+    return ps_sanitize_loaded_plist_dictionary(self, dict, resolvedPath, caller);
+}
+
++ (NSDictionary *) pm_dictionaryWithContentsOfURL:(NSURL *)url error:(NSError * __autoreleasing *)error {
+    const void *caller = __builtin_return_address(0);
+    NSURL *resolved = nil;
+    NSString *resolvedPath = nil;
+    BOOL wasVirtual = NO;
+    BOOL usePrivatePrefix = NO;
+    BOOL usedBackup = NO;
+    if (!ps_prepare_dict_url_for_load(url, caller, &resolved, &resolvedPath, &wasVirtual, &usePrivatePrefix, &usedBackup)) {
+        if (error != NULL) {
+            *error = nil;
         }
-        if (pt_is_info_plist_dict(dict) && pt_info_dict_needs_sanitize(dict)) {
-            NSMutableDictionary *modified = pt_build_sanitized_mutable_info_dict(dict);
-            if (!wantMutable && [modified[@"CFBundleSupportedPlatforms"] isKindOfClass:[NSMutableArray class]]) {
-                modified[@"CFBundleSupportedPlatforms"] = [modified[@"CFBundleSupportedPlatforms"] copy];
-            }
-            return wantMutable ? modified : [modified copy];
-        }
+        return nil;
     }
-    return dict;
+    NSError *localErr = nil;
+    NSDictionary *dict = nil;
+    if (usedBackup) {
+        pt_enter_internal_scope();
+        dict = [self pm_dictionaryWithContentsOfURL:resolved error:(error != NULL ? &localErr : NULL)];
+        pt_leave_internal_scope();
+    } else {
+        dict = [self pm_dictionaryWithContentsOfURL:resolved error:(error != NULL ? &localErr : NULL)];
+    }
+    if (dict == nil) {
+        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
+        return nil;
+    }
+    return ps_sanitize_loaded_plist_dictionary(self, dict, resolvedPath, caller);
 }
 
 + (id) pm_propertyListWithData:(NSData *)data options:(NSPropertyListReadOptions)opt format:(NSPropertyListFormat *)format error:(NSError **)error {
@@ -3032,6 +3208,7 @@ static void ps_install_dynamic_system_bundle_hooks_internal(BOOL force) {
         ps_install_local_auth_hooks_if_loaded();
         ps_install_game_controller_hooks_if_loaded();
         ps_install_jscontext_hooks_if_loaded();
+        ps_install_framework_compat_hooks_if_loaded();
     } while (s_tls_needs_rescan);
     uint64_t end_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
     uint32_t end_ic = _dyld_image_count();
@@ -3047,6 +3224,7 @@ void ps_notify_dynamic_image_loaded(void) {
     if (atomic_load_explicit(&s_ps_dynamic_hooks_ready, memory_order_acquire)) {
         ps_install_dynamic_system_bundle_hooks_internal(NO);
     }
+    ps_notify_compat_image_loaded();
 }
 
 
@@ -3302,6 +3480,7 @@ void ps_install_system_jailbreak_bypass_hooks(void) {
         { @selector(pathsForResourcesOfType:inDirectory:), @selector(pm_ps_pathsForResourcesOfType:inDirectory:) },
         { @selector(URLsForResourcesWithExtension:subdirectory:), @selector(pm_ps_URLsForResourcesWithExtension:subdirectory:) },
         { @selector(URLsForResourcesWithExtension:subdirectory:localization:), @selector(pm_ps_URLsForResourcesWithExtension:subdirectory:localization:) },
+        { @selector(bundleIdentifier), @selector(pm_ps_bundleIdentifier) },
         { @selector(localizedInfoDictionary), @selector(pm_ps_localizedInfoDictionary) },
         { @selector(infoDictionary), @selector(pm_ps_infoDictionary) },
         { @selector(objectForInfoDictionaryKey:), @selector(pm_ps_objectForInfoDictionaryKey:) },
@@ -3329,8 +3508,26 @@ void ps_install_system_jailbreak_bypass_hooks(void) {
             ps_swizzle_class_method(bundleCls, kPSBundleClassSwizzles[i].orig, kPSBundleClassSwizzles[i].hook);
         }
     }
-    ps_swizzle_class_method(objc_getClass("NSDictionary"), @selector(dictionaryWithContentsOfFile:), @selector(pm_dictionaryWithContentsOfFile:));
-    ps_swizzle_class_method(objc_getClass("NSDictionary"), @selector(dictionaryWithContentsOfURL:), @selector(pm_dictionaryWithContentsOfURL:));
+    Class arrCls = objc_getClass("NSArray");
+    if (arrCls != Nil) {
+        if (class_getClassMethod(arrCls, @selector(arrayWithContentsOfFile:)) != NULL) {
+            ps_swizzle_class_method(arrCls, @selector(arrayWithContentsOfFile:), @selector(pm_arrayWithContentsOfFile:));
+        }
+        if (class_getClassMethod(arrCls, @selector(arrayWithContentsOfURL:)) != NULL) {
+            ps_swizzle_class_method(arrCls, @selector(arrayWithContentsOfURL:), @selector(pm_arrayWithContentsOfURL:));
+        }
+        if (class_getClassMethod(arrCls, @selector(arrayWithContentsOfURL:error:)) != NULL) {
+            ps_swizzle_class_method(arrCls, @selector(arrayWithContentsOfURL:error:), @selector(pm_arrayWithContentsOfURL:error:));
+        }
+    }
+    Class dictCls = objc_getClass("NSDictionary");
+    if (dictCls != Nil) {
+        ps_swizzle_class_method(dictCls, @selector(dictionaryWithContentsOfFile:), @selector(pm_dictionaryWithContentsOfFile:));
+        ps_swizzle_class_method(dictCls, @selector(dictionaryWithContentsOfURL:), @selector(pm_dictionaryWithContentsOfURL:));
+        if (class_getClassMethod(dictCls, @selector(dictionaryWithContentsOfURL:error:)) != NULL) {
+            ps_swizzle_class_method(dictCls, @selector(dictionaryWithContentsOfURL:error:), @selector(pm_dictionaryWithContentsOfURL:error:));
+        }
+    }
     ps_swizzle_class_method(objc_getClass("NSPropertyListSerialization"), @selector(propertyListWithData:options:format:error:), @selector(pm_propertyListWithData:options:format:error:));
 
     // Class: UIDevice

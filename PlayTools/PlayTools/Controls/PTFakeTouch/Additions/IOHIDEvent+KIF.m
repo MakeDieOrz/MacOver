@@ -154,7 +154,7 @@ static void kif_append_finger_event(IOHIDEventRef handEvent, UITouch *touch, uin
     }
     // Set eventMask and touch/range state based on actual touch phase.
     // These must accurately reflect the UITouch.phase so that game-side
-    // validation (e.g. Tencent anti-automation) does not flag the IO HID
+    // validation (e.g. strict touch-phase checks) does not flag the IO HID
     // event as inconsistent with the UIKit touch state.
     uint32_t eventMask;
     Boolean isTouching;

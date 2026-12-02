@@ -211,6 +211,10 @@ characterEncodingName:(NSString *)characterEncodingName
 + (NSData *) pm_dataWithContentsOfURL:(NSURL *)url options:(NSDataReadingOptions)readOptionsMask error:(NSError **)errorPtr;
 - (BOOL) pm_data_writeToFile:(NSString *)path options:(NSDataWritingOptions)writeOptionsMask error:(NSError **)errorPtr;
 - (BOOL) pm_data_writeToURL:(NSURL *)url options:(NSDataWritingOptions)writeOptionsMask error:(NSError **)errorPtr;
++ (NSArray *) pm_arrayWithContentsOfFile:(NSString *)path;
++ (NSArray *) pm_arrayWithContentsOfURL:(NSURL *)url;
++ (NSArray *) pm_arrayWithContentsOfURL:(NSURL *)url error:(NSError * __autoreleasing *)error;
++ (NSDictionary *) pm_dictionaryWithContentsOfURL:(NSURL *)url error:(NSError * __autoreleasing *)error;
 + (NSString *) pm_stringWithContentsOfFile:(NSString *)path encoding:(NSStringEncoding)enc error:(NSError **)error;
 + (NSString *) pm_stringWithContentsOfURL:(NSURL *)url encoding:(NSStringEncoding)enc error:(NSError **)error;
 - (BOOL) pm_str_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile encoding:(NSStringEncoding)enc error:(NSError **)error;
@@ -244,6 +248,11 @@ __attribute__((visibility("hidden"))) NSURL *ps_virtualize_nsurl_for_app(NSURL *
 __attribute__((visibility("hidden"))) BOOL ps_is_effective_system_or_playtools_caller(const void *ret_addr);
 __attribute__((visibility("hidden"))) BOOL ps_is_hidden_path(NSString *path, const void *caller);
 __attribute__((visibility("hidden"))) BOOL ps_is_virtual_container_nsstring(NSString *path);
+__attribute__((visibility("hidden"))) void ps_assign_virtualized_nserror(NSError * __autoreleasing *outError,
+                                                                         NSError *rawError,
+                                                                         BOOL usePrivatePrefix,
+                                                                         BOOL forceVirtualize,
+                                                                         const void *caller);
 __attribute__((visibility("hidden"))) void ps_install_quicklook_hooks_if_loaded(void);
 
 // PTWebKitVirtualizer & PTWebKitScripts exports
@@ -337,5 +346,10 @@ __attribute__((visibility("hidden"))) void ps_install_default_wk_trust_delegate(
 
 // PTCustomInputViewHost exports
 __attribute__((visibility("hidden"))) void ps_install_custom_input_view_host(void);
+
+// PTFrameworkCompat exports
+__attribute__((visibility("hidden"))) void ps_install_framework_compat_hooks_if_loaded(void);
+__attribute__((visibility("hidden"))) void ps_notify_compat_image_loaded(void);
+__attribute__((visibility("hidden"))) void pt_compat_mark_hooks_ready(void);
 
 #endif /* PSInternal_h */

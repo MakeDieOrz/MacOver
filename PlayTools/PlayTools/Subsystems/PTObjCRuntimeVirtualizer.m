@@ -6,6 +6,7 @@
 #import "PTDyldInternal.h"
 #import "PTSystemSpooferInternal.h"
 #import "PTFSInternal.h"
+#import <objc/message.h>
 #include <libkern/OSCacheControl.h>
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
@@ -217,6 +218,9 @@ static BOOL pt_is_hidden_objc_protocol_name_extended(const char *pname) {
     return NO;
 }
 
+#define PT_PROTO_HIDE_CACHE_SIZE 2048U
+static _Atomic uint64_t s_proto_hide_cache[PT_PROTO_HIDE_CACHE_SIZE];
+
 static BOOL pt_should_hide_objc_protocol(__unsafe_unretained Protocol *proto, const char *pname) {
     if (pname == NULL && proto != nil) {
         pname = protocol_getName(proto);
@@ -224,22 +228,43 @@ static BOOL pt_should_hide_objc_protocol(__unsafe_unretained Protocol *proto, co
     if (pname != NULL && pt_is_hidden_objc_protocol_name_extended(pname)) {
         return YES;
     }
-    if (proto != nil) {
-        const void *paddr = (__bridge const void *)proto;
-        const struct mach_header *mh = dyld_image_header_containing_address(paddr);
-        if (mh != NULL && pt_is_hidden_dyld_image_header(mh)) {
-            return YES;
+    if (proto == nil) {
+        return NO;
+    }
+    uintptr_t pkey = (uintptr_t)(__bridge const void *)proto;
+    uint64_t dyld_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
+    BOOL cacheable = ((pkey >> 48) == 0ULL && (pkey & 0x3ULL) == 0ULL);
+    size_t slot = 0;
+    uint64_t tag_prefix = 0;
+    if (cacheable) {
+        slot = (size_t)(((pkey >> 2) * 11400714819323198485ULL) >> 53) & (PT_PROTO_HIDE_CACHE_SIZE - 1U);
+        tag_prefix = ((dyld_gen & 0xFFFFULL) << 48) | (uint64_t)pkey;
+        uint64_t entry = atomic_load_explicit(&s_proto_hide_cache[slot], memory_order_relaxed);
+        if ((entry & ~0x3ULL) == tag_prefix && (entry & 0x1ULL) != 0ULL) {
+            return ((entry & 0x2ULL) != 0ULL);
         }
+    }
+
+    BOOL hide = NO;
+    const void *paddr = (__bridge const void *)proto;
+    const struct mach_header *mh = dyld_image_header_containing_address(paddr);
+    if (mh != NULL && pt_is_hidden_dyld_image_header(mh)) {
+        hide = YES;
+    } else {
         const char *img = dyld_image_path_containing_address(paddr);
         if (img != NULL && pt_should_hide_dyld_image(img)) {
             pt_ensure_bundle_path_map();
             if (s_real_app_bundle_len == 0 ||
                 pt_match_prefix_modulo_private(img, s_real_app_bundle_dir, s_real_app_bundle_len) == NULL) {
-                return YES;
+                hide = YES;
             }
         }
     }
-    return NO;
+    if (cacheable) {
+        uint64_t val = tag_prefix | (hide ? 0x3ULL : 0x1ULL);
+        atomic_store_explicit(&s_proto_hide_cache[slot], val, memory_order_relaxed);
+    }
+    return hide;
 }
 
 static BOOL pt_should_hide_resolved_objc_class_with_image(const char *name, Class cls, const char *preloaded_img) {
@@ -2420,6 +2445,28 @@ static BOOL pt_lookup_protected_method(Method m, IMP *out_hook, IMP *out_orig) {
     return found;
 }
 
+static IMP s_nsobject_notFoundIMP = NULL;
+
+__attribute__((visibility("hidden"))) BOOL pt_is_msg_forward_imp(IMP imp) {
+    if (imp == NULL) {
+        return NO;
+    }
+    const void *stripped = pt_strip_code_ptr((const void *)imp);
+    if (stripped == pt_strip_code_ptr((const void *)&_objc_msgForward)) {
+        return YES;
+    }
+#if !defined(__arm64__) && !defined(__aarch64__)
+    if (stripped == pt_strip_code_ptr((const void *)&_objc_msgForward_stret)) {
+        return YES;
+    }
+#endif
+    if (s_nsobject_notFoundIMP != NULL &&
+        stripped == pt_strip_code_ptr((const void *)s_nsobject_notFoundIMP)) {
+        return YES;
+    }
+    return NO;
+}
+
 static IMP pt_method_setImplementation(Method m, IMP imp) {
     if (m == NULL || imp == NULL) {
         return NULL;
@@ -2431,10 +2478,12 @@ static IMP pt_method_setImplementation(Method m, IMP imp) {
             return NULL;
         }
         IMP cur = method_getImplementation(m);
+        BOOL isMsgForward = pt_is_msg_forward_imp(imp);
         Method backup_m = NULL;
         IMP hook_imp = NULL;
         IMP backup_orig = NULL;
-        if (cur != NULL &&
+        if (!isMsgForward &&
+            cur != NULL &&
             pt_lookup_swizzled_method_backup(m, &backup_m, &hook_imp, &backup_orig) &&
             backup_m != NULL &&
             hook_imp != NULL &&
@@ -2444,9 +2493,19 @@ static IMP pt_method_setImplementation(Method m, IMP imp) {
         }
         const void *cloaked_orig = (cur != NULL) ? pt_lookup_swizzled_raw_orig_imp((const void *)cur) : NULL;
         if (cloaked_orig != NULL) {
-            pt_record_protected_method(m, cur, (IMP)cloaked_orig);
-            if (pt_strip_code_ptr((const void *)imp) == pt_strip_code_ptr(cloaked_orig)) {
-                return (IMP)cloaked_orig;
+            IMP effective_orig = (IMP)cloaked_orig;
+            if (backup_m != NULL ||
+                pt_lookup_swizzled_method_backup(m, &backup_m, &hook_imp, &backup_orig)) {
+                if (backup_m != NULL) {
+                    IMP cur_backup = method_getImplementation(backup_m);
+                    if (cur_backup != NULL && !pt_is_msg_forward_imp(cur_backup)) {
+                        effective_orig = cur_backup;
+                    }
+                }
+            }
+            pt_record_protected_method(m, cur, effective_orig);
+            if (pt_strip_code_ptr((const void *)imp) == pt_strip_code_ptr((const void *)effective_orig)) {
+                return effective_orig;
             }
             (void)method_setImplementation(m, imp);
             return cur;
@@ -2478,10 +2537,12 @@ static IMP pt_class_replaceMethod(Class cls, SEL name, IMP imp, const char *type
         Method superM = (superCls != Nil) ? class_getInstanceMethod(superCls, name) : NULL;
         if (m != NULL && m != superM) {
             IMP cur = method_getImplementation(m);
+            BOOL isMsgForward = pt_is_msg_forward_imp(imp);
             Method backup_m = NULL;
             IMP hook_imp = NULL;
             IMP backup_orig = NULL;
-            if (cur != NULL &&
+            if (!isMsgForward &&
+                cur != NULL &&
                 pt_lookup_swizzled_method_backup(m, &backup_m, &hook_imp, &backup_orig) &&
                 backup_m != NULL &&
                 hook_imp != NULL &&
@@ -2491,9 +2552,19 @@ static IMP pt_class_replaceMethod(Class cls, SEL name, IMP imp, const char *type
             }
             const void *cloaked_orig = (cur != NULL) ? pt_lookup_swizzled_raw_orig_imp((const void *)cur) : NULL;
             if (cloaked_orig != NULL) {
-                pt_record_protected_method(m, cur, (IMP)cloaked_orig);
-                if (pt_strip_code_ptr((const void *)imp) == pt_strip_code_ptr(cloaked_orig)) {
-                    return (IMP)cloaked_orig;
+                IMP effective_orig = (IMP)cloaked_orig;
+                if (backup_m != NULL ||
+                    pt_lookup_swizzled_method_backup(m, &backup_m, &hook_imp, &backup_orig)) {
+                    if (backup_m != NULL) {
+                        IMP cur_backup = method_getImplementation(backup_m);
+                        if (cur_backup != NULL && !pt_is_msg_forward_imp(cur_backup)) {
+                            effective_orig = cur_backup;
+                        }
+                    }
+                }
+                pt_record_protected_method(m, cur, effective_orig);
+                if (pt_strip_code_ptr((const void *)imp) == pt_strip_code_ptr((const void *)effective_orig)) {
+                    return effective_orig;
                 }
                 (void)class_replaceMethod(cls, name, imp, types);
                 return cur;
@@ -2534,14 +2605,18 @@ static void pt_method_exchangeImplementations(Method m1, Method m2) {
         Method backup1 = NULL, backup2 = NULL;
         IMP hook1 = NULL, hook2 = NULL;
         IMP backupOrig1 = NULL, backupOrig2 = NULL;
-        if (imp1 != NULL &&
+        BOOL imp1IsMsgFwd = pt_is_msg_forward_imp(imp1);
+        BOOL imp2IsMsgFwd = pt_is_msg_forward_imp(imp2);
+        if (!imp2IsMsgFwd &&
+            imp1 != NULL &&
             pt_lookup_swizzled_method_backup(m1, &backup1, &hook1, &backupOrig1) &&
             backup1 != NULL && hook1 != NULL &&
             pt_strip_code_ptr((const void *)imp1) == pt_strip_code_ptr((const void *)hook1)) {
             eff1 = backup1;
             imp1 = NULL;
         }
-        if (imp2 != NULL &&
+        if (!imp1IsMsgFwd &&
+            imp2 != NULL &&
             pt_lookup_swizzled_method_backup(m2, &backup2, &hook2, &backupOrig2) &&
             backup2 != NULL && hook2 != NULL &&
             pt_strip_code_ptr((const void *)imp2) == pt_strip_code_ptr((const void *)hook2)) {
@@ -2551,12 +2626,30 @@ static void pt_method_exchangeImplementations(Method m1, Method m2) {
         orig1 = (imp1 != NULL) ? pt_lookup_swizzled_raw_orig_imp((const void *)imp1) : NULL;
         orig2 = (imp2 != NULL) ? pt_lookup_swizzled_raw_orig_imp((const void *)imp2) : NULL;
         if (orig1 != NULL) {
+            if (backup1 != NULL ||
+                pt_lookup_swizzled_method_backup(m1, &backup1, &hook1, &backupOrig1)) {
+                if (backup1 != NULL) {
+                    IMP cur_bk1 = method_getImplementation(backup1);
+                    if (cur_bk1 != NULL && !pt_is_msg_forward_imp(cur_bk1)) {
+                        orig1 = (const void *)cur_bk1;
+                    }
+                }
+            }
             pt_record_protected_method(eff1, imp1, (IMP)orig1);
             if (imp2 != NULL && pt_strip_code_ptr((const void *)imp2) == pt_strip_code_ptr(orig1)) {
                 return;
             }
         }
         if (orig2 != NULL) {
+            if (backup2 != NULL ||
+                pt_lookup_swizzled_method_backup(m2, &backup2, &hook2, &backupOrig2)) {
+                if (backup2 != NULL) {
+                    IMP cur_bk2 = method_getImplementation(backup2);
+                    if (cur_bk2 != NULL && !pt_is_msg_forward_imp(cur_bk2)) {
+                        orig2 = (const void *)cur_bk2;
+                    }
+                }
+            }
             pt_record_protected_method(eff2, imp2, (IMP)orig2);
             if (imp1 != NULL && pt_strip_code_ptr((const void *)imp1) == pt_strip_code_ptr(orig2)) {
                 return;
@@ -2592,11 +2685,51 @@ static BOOL pt_is_hidden_objc_ivar_type_str(const char *s) {
             strstr(s, "AGXG") != NULL);
 }
 
+static BOOL pt_is_class_in_app_bundle(Class cls) {
+    if (cls == Nil) {
+        return NO;
+    }
+    pt_ensure_bundle_path_map();
+    if (s_real_app_bundle_len == 0) {
+        return NO;
+    }
+    Class cur = cls;
+    for (int hops = 0; hops < 8 && cur != Nil; hops++) {
+        const char *img = class_getImageName(cur);
+        if (img != NULL && img[0] != '\0') {
+            return (pt_match_prefix_modulo_private(img, s_real_app_bundle_dir, s_real_app_bundle_len) != NULL);
+        }
+        cur = class_getSuperclass(cur);
+    }
+    return NO;
+}
+
+static BOOL pt_ivar_is_inherited_from_non_app_class(Class cls, const char *name, Ivar iv, BOOL isClassVar) {
+    if (!pt_is_class_in_app_bundle(cls)) {
+        return YES;
+    }
+    if (name == NULL || iv == NULL) {
+        return NO;
+    }
+    Class sup = class_getSuperclass(cls);
+    for (int hops = 0; hops < 16 && sup != Nil; hops++) {
+        if (!pt_is_class_in_app_bundle(sup)) {
+            break;
+        }
+        sup = class_getSuperclass(sup);
+    }
+    if (sup == Nil) {
+        return NO;
+    }
+    Ivar superIv = isClassVar ? class_getClassVariable(sup, name) : class_getInstanceVariable(sup, name);
+    return (superIv != NULL && superIv == iv);
+}
+
 static BOOL pt_is_hidden_objc_ivar(Ivar ivar, const char *ivarName) {
     const char *name = (ivarName != NULL) ? ivarName : ((ivar != NULL) ? ivar_getName(ivar) : NULL);
     if (name != NULL &&
         (strstr(name, "UINS") != NULL ||
-         strstr(name, "_uins") != NULL ||
+         PT_HAS_PREFIX_LIT(name, "_uins") ||
          strstr(name, "NSWindow") != NULL ||
          strstr(name, "NSMenu") != NULL ||
          strstr(name, "NSToolbar") != NULL ||
@@ -2627,6 +2760,7 @@ static Ivar *pt_class_copyIvarList(Class cls, unsigned int *outCount) {
     unsigned int count = 0;
     Ivar *ivars = class_copyIvarList(cls, &count);
     if (ivars != NULL && count > 0 && pt_is_bypass_enabled() &&
+        !pt_is_class_in_app_bundle(cls) &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         unsigned int writeIdx = 0;
         for (unsigned int i = 0; i < count; i++) {
@@ -2663,6 +2797,7 @@ static Ivar pt_class_getInstanceVariable(Class cls, const char *name) {
     Ivar iv = class_getInstanceVariable(cls, name);
     if (iv != NULL && pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
+        pt_ivar_is_inherited_from_non_app_class(cls, name, iv, NO) &&
         pt_is_hidden_objc_ivar(iv, name)) {
         return NULL;
     }
@@ -2677,6 +2812,7 @@ static Ivar pt_class_getClassVariable(Class cls, const char *name) {
     Ivar iv = class_getClassVariable(cls, name);
     if (iv != NULL && pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
+        pt_ivar_is_inherited_from_non_app_class(cls, name, iv, YES) &&
         pt_is_hidden_objc_ivar(iv, name)) {
         return NULL;
     }
@@ -3229,6 +3365,43 @@ static BOOL pt_lc_dylib_name_should_drop(const char *name) {
            strcasestr(name, "app.makedie") != NULL;
 }
 
+static BOOL pt_extract_backup_main_code_signature(uint32_t *out_dataoff, uint32_t *out_datasize) {
+    size_t bkp_len = 0;
+    const uint8_t *bkp = pt_try_get_cached_backup_main_mach_header_lockfree(&bkp_len);
+    if (bkp == NULL || bkp_len < sizeof(struct mach_header_64)) {
+        return NO;
+    }
+    const struct mach_header_64 *bmh = (const struct mach_header_64 *)bkp;
+    if (bmh->magic != MH_MAGIC_64 || bmh->sizeofcmds == 0 || bmh->sizeofcmds > (1U << 20)) {
+        return NO;
+    }
+    size_t total = sizeof(struct mach_header_64) + (size_t)bmh->sizeofcmds;
+    if (total > bkp_len) {
+        return NO;
+    }
+    size_t off = sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < bmh->ncmds && off + sizeof(struct load_command) <= total; i++) {
+        const struct load_command *lc = (const struct load_command *)(bkp + off);
+        if (lc->cmdsize < sizeof(struct load_command) || off + lc->cmdsize > total) {
+            break;
+        }
+        if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
+            const struct linkedit_data_command *cs = (const struct linkedit_data_command *)lc;
+            if (cs->datasize > 0U) {
+                if (out_dataoff != NULL) {
+                    *out_dataoff = cs->dataoff;
+                }
+                if (out_datasize != NULL) {
+                    *out_datasize = cs->datasize;
+                }
+                return YES;
+            }
+        }
+        off += lc->cmdsize;
+    }
+    return NO;
+}
+
 static BOOL pt_mach_header_64_needs_shadow(const struct mach_header_64 *mh) {
     if (mh == NULL || mh->magic != MH_MAGIC_64 || (mh->flags & MH_DYLIB_IN_CACHE) != 0) {
         return NO;
@@ -3236,6 +3409,11 @@ static BOOL pt_mach_header_64_needs_shadow(const struct mach_header_64 *mh) {
     if (mh->sizeofcmds == 0 || mh->sizeofcmds > (1U << 20)) {
         return NO;
     }
+    uint32_t backup_cs_dataoff = 0U;
+    uint32_t backup_cs_datasize = 0U;
+    BOOL has_backup_cs = (mh == (const struct mach_header_64 *)pt_get_main_executable_header())
+        ? pt_extract_backup_main_code_signature(&backup_cs_dataoff, &backup_cs_datasize)
+        : NO;
     const uint8_t *base = (const uint8_t *)mh;
     size_t total = sizeof(struct mach_header_64) + (size_t)mh->sizeofcmds;
     size_t off = sizeof(struct mach_header_64);
@@ -3249,6 +3427,13 @@ static BOOL pt_mach_header_64_needs_shadow(const struct mach_header_64 *mh) {
             uint32_t clamp = pt_get_compat_version_clamp();
             if (bv->platform == PLATFORM_MACCATALYST || bv->platform == 1U ||
                 (clamp != 0 && (bv->minos > clamp || bv->sdk > clamp))) {
+                return YES;
+            }
+        } else if (has_backup_cs &&
+                   lc->cmd == LC_CODE_SIGNATURE &&
+                   lc->cmdsize >= sizeof(struct linkedit_data_command)) {
+            const struct linkedit_data_command *cs = (const struct linkedit_data_command *)lc;
+            if (cs->dataoff != backup_cs_dataoff || cs->datasize != backup_cs_datasize) {
                 return YES;
             }
         } else if (lc->cmd == LC_VERSION_MIN_MACOSX) {
@@ -3332,6 +3517,11 @@ BOOL pt_build_sanitized_mach_header_copy(const struct mach_header_64 *src_mh,
 
     const uint8_t *src = (const uint8_t *)src_mh;
     struct mach_header_64 new_hdr = *src_mh;
+    uint32_t backup_cs_dataoff = 0U;
+    uint32_t backup_cs_datasize = 0U;
+    BOOL has_backup_cs = (src_mh == (const struct mach_header_64 *)pt_get_main_executable_header())
+        ? pt_extract_backup_main_code_signature(&backup_cs_dataoff, &backup_cs_datasize)
+        : NO;
     BOOL prefer_ios_or_catalyst = pt_header_has_ios_or_catalyst_build_version(src_mh);
     BOOL emitted_build_version = NO;
     size_t write_off = sizeof(struct mach_header_64);
@@ -3346,6 +3536,21 @@ BOOL pt_build_sanitized_mach_header_copy(const struct mach_header_64 *src_mh,
         uint32_t cmd = lc->cmd;
         uint32_t cmdsize = lc->cmdsize;
         read_off += cmdsize;
+
+        if (has_backup_cs &&
+            cmd == LC_CODE_SIGNATURE &&
+            cmdsize >= sizeof(struct linkedit_data_command)) {
+            if (write_off + cmdsize > total) {
+                return NO;
+            }
+            memcpy(dst_buf + write_off, lc, cmdsize);
+            struct linkedit_data_command *out_cs = (struct linkedit_data_command *)(dst_buf + write_off);
+            out_cs->dataoff = backup_cs_dataoff;
+            out_cs->datasize = backup_cs_datasize;
+            write_off += cmdsize;
+            new_ncmds++;
+            continue;
+        }
 
         if (cmd == LC_BUILD_VERSION && cmdsize >= sizeof(struct build_version_command)) {
             const struct build_version_command *src_bv = (const struct build_version_command *)lc;
@@ -4422,7 +4627,6 @@ static IMP (*s_orig_nsobject_methodForSelector)(__unsafe_unretained id, SEL, SEL
 static IMP (*s_orig_nsobject_instanceMethodForSelector)(__unsafe_unretained id, SEL, SEL) = NULL;
 static BOOL (*s_orig_nsobject_conformsToProtocol_inst)(__unsafe_unretained id, SEL, __unsafe_unretained Protocol *) = NULL;
 static BOOL (*s_orig_nsobject_conformsToProtocol_cls)(__unsafe_unretained id, SEL, __unsafe_unretained Protocol *) = NULL;
-static IMP s_nsobject_notFoundIMP = NULL;
 
 static BOOL ps_hook_nsobject_conformsToProtocol_inst(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained Protocol *proto) {
     if (proto != nil && pt_is_bypass_enabled() &&
