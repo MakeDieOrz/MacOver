@@ -521,61 +521,62 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
         }
     }
 
-    private var modifierFlag: UInt = 0
+    private let keyboardState = Mutex(PTKeyboardMonitorState())
 
     func setupKeyboard(keyboard: @escaping (UInt16, Bool, Bool, Bool) -> Bool,
                        swapMode: @escaping () -> Bool) {
-        func checkCmd(modifier: NSEvent.ModifierFlags) -> Bool {
-            if modifier.contains(.command) {
-                self.cmdPressed = true
-                return true
-            } else if self.cmdPressed {
-                self.cmdPressed = false
-            }
-            return false
-        }
         NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { event in
-            if checkCmd(modifier: event.modifierFlags) {
+            let step = self.keyboardState.withLock { state in
+                state.prepareKeyDown(modifiersRawValue: event.modifierFlags.rawValue)
+            }
+            self.cmdPressed = step.cmdPressed
+            guard step.shouldDispatch else {
                 return event
             }
-            let consumed = keyboard(event.keyCode, true, event.isARepeat,
-                                    event.modifierFlags.contains(.control))
+            let consumed = keyboard(event.keyCode, true, event.isARepeat, step.controlPressed)
             if consumed {
+                self.keyboardState.withLock { state in
+                    state.recordKeyDownConsumed(event.keyCode)
+                }
                 return nil
             }
             return event
         })
         NSEvent.addLocalMonitorForEvents(matching: .keyUp, handler: { event in
-            if checkCmd(modifier: event.modifierFlags) {
+            let step = self.keyboardState.withLock { state in
+                state.prepareKeyUp(keyCode: event.keyCode, modifiersRawValue: event.modifierFlags.rawValue)
+            }
+            self.cmdPressed = step.cmdPressed
+            guard step.shouldDispatch else {
                 return event
             }
-            let consumed = keyboard(event.keyCode, false, false,
-                                    event.modifierFlags.contains(.control))
-            if consumed {
-                return nil
-            }
-            return event
+            let consumed = keyboard(event.keyCode, false, false, step.controlPressed)
+            return (step.swallowOnConsume && consumed) ? nil : event
         })
         NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: { event in
-            if checkCmd(modifier: event.modifierFlags) {
-                return event
+            let (action, cmdDown) = self.keyboardState.withLock { state in
+                let act = state.handleFlagsChanged(
+                    keyCode: event.keyCode,
+                    modifiersRawValue: event.modifierFlags.rawValue
+                )
+                return (act, state.cmdPressed)
             }
-            let pressed = self.modifierFlag < event.modifierFlags.rawValue
-            let changed = self.modifierFlag ^ event.modifierFlags.rawValue
-            self.modifierFlag = event.modifierFlags.rawValue
-            let changedFlags = NSEvent.ModifierFlags(rawValue: changed)
-            if pressed && changedFlags.contains(.option) {
-                if swapMode() {
-                    return nil
+            self.cmdPressed = cmdDown
+            switch action {
+            case let .passThrough(releaseKeyCode, controlPressed):
+                if let releaseKeyCode {
+                    _ = keyboard(releaseKeyCode, false, false, controlPressed)
                 }
                 return event
+            case .swapMode:
+                return swapMode() ? nil : event
+            case let .dispatchKey(keyCode, pressed, controlPressed):
+                let consumed = keyboard(keyCode, pressed, false, controlPressed)
+                self.keyboardState.withLock { state in
+                    state.recordFlagsDispatch(keyCode: keyCode, pressed: pressed, consumed: consumed)
+                }
+                return consumed ? nil : event
             }
-            let consumed = keyboard(event.keyCode, pressed, false,
-                                    event.modifierFlags.contains(.control))
-            if consumed {
-                return nil
-            }
-            return event
         })
     }
 

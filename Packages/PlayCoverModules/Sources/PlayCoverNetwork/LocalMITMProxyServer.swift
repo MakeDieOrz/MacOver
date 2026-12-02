@@ -92,6 +92,16 @@ private struct StreamCaptureSummary: Sendable {
     let totalBytes: Int
 }
 
+private enum ChunkedBufferPreRead: Sendable {
+    case complete(Data)
+    case overflow(bufferedPrefix: Data, nextChunkSize: Int)
+}
+
+private enum CloseDelimitedBufferPreRead: Sendable {
+    case complete(Data)
+    case overflow(bufferedPrefix: Data)
+}
+
 private actor BufferedConnection {
     nonisolated let connection: NWConnection
     private var buffer = Data()
@@ -198,7 +208,7 @@ private actor BufferedConnection {
         }
     }
 
-    private static func parseChunkSize(from sizeLine: String) throws -> Int {
+    static func parseChunkSize(from sizeLine: String) throws -> Int {
         let sizeToken = sizeLine.split(separator: ";", maxSplits: 1).first
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
         guard !sizeToken.isEmpty,
@@ -218,7 +228,7 @@ private actor BufferedConnection {
         return chunkSize
     }
 
-    private static func appendCaptured(
+    static func appendCaptured(
         _ chunk: Data,
         into captured: inout Data,
         truncated: inout Bool,
@@ -282,32 +292,39 @@ private actor BufferedConnection {
         return StreamCaptureSummary(data: captured, truncated: truncated, totalBytes: totalBytes)
     }
 
+    func consumeChunkedTrailers() async throws {
+        var trailerCount = 0
+        while true {
+            guard let trailer = try await readLine() else {
+                throw MITMProxyError.upstreamConnectionFailed("Premature EOF in chunked trailers")
+            }
+            if trailer.isEmpty {
+                break
+            }
+            trailerCount += 1
+            if trailerCount > 128 {
+                throw MITMProxyError.invalidHTTPRequest("Too many chunked trailers")
+            }
+        }
+    }
+
     func streamChunkedBody(
         to destination: BufferedConnection?,
-        captureLimit: Int
+        captureLimit: Int,
+        initialCaptured: Data = Data(),
+        initialTruncated: Bool = false,
+        initialTotalBytes: Int = 0
     ) async throws -> StreamCaptureSummary {
-        var totalBytes = 0
-        var captured = Data()
-        var truncated = false
+        var totalBytes = initialTotalBytes
+        var captured = initialCaptured
+        var truncated = initialTruncated
         while true {
             guard let sizeLine = try await readLine() else {
                 throw MITMProxyError.upstreamConnectionFailed("Premature EOF before chunk size")
             }
             let chunkSize = try Self.parseChunkSize(from: sizeLine)
             if chunkSize == 0 {
-                var trailerCount = 0
-                while true {
-                    guard let trailer = try await readLine() else {
-                        throw MITMProxyError.upstreamConnectionFailed("Premature EOF in chunked trailers")
-                    }
-                    if trailer.isEmpty {
-                        break
-                    }
-                    trailerCount += 1
-                    if trailerCount > 128 {
-                        throw MITMProxyError.invalidHTTPRequest("Too many chunked trailers")
-                    }
-                }
+                try await consumeChunkedTrailers()
                 if let destination {
                     try await destination.writeAll(Data("0\r\n\r\n".utf8))
                 }
@@ -349,11 +366,14 @@ private actor BufferedConnection {
 
     func streamUntilEOF(
         to destination: BufferedConnection?,
-        captureLimit: Int
+        captureLimit: Int,
+        initialCaptured: Data = Data(),
+        initialTruncated: Bool = false,
+        initialTotalBytes: Int = 0
     ) async throws -> StreamCaptureSummary {
-        var totalBytes = 0
-        var captured = Data()
-        var truncated = false
+        var totalBytes = initialTotalBytes
+        var captured = initialCaptured
+        var truncated = initialTruncated
         while true {
             let chunk = try await readUpTo(maxCount: 65_536)
             if chunk.isEmpty {
@@ -1526,7 +1546,7 @@ public actor LocalMITMProxyServer {
             }
         }
 
-        let rewriteLimit = max(captureLimit, Self.maxRewriteBufferBytes)
+        let rewriteLimit = max(1024, currentConfig.rewriteBufferLimit)
         let plan = cachedRewriteEngine.planRequest(
             method: req.method,
             scheme: scheme,
@@ -1704,92 +1724,173 @@ public actor LocalMITMProxyServer {
         var reqBodyModified = false
         var effectiveReqMap = NetworkRewriteEngine.headerMap(from: effectiveReqHeaders)
 
+        var upstreamConn: NWConnection?
+        var upstreamStream: BufferedConnection?
+        defer { upstreamConn?.cancel() }
+
         do {
-            let bufferedReqResult: (body: Data, framing: HTTPBodyFraming)?
+            var bufferedReqResult: (body: Data, framing: HTTPBodyFraming)?
+            var reqStreamedToUpstream = false
+
             if plan.needsRequestBodyBuffering, Self.canBufferBody(framing: reqFraming, limit: rewriteLimit) {
-                let rawSummary = try await Self.readBufferedBody(
-                    framing: reqFraming,
-                    stream: clientStream,
-                    limit: rewriteLimit
-                )
-                capturedReqSummary = rawSummary
-                if !rawSummary.truncated {
-                    let bodyOut = cachedRewriteEngine.applyRequestBodyMutations(
-                        rawBody: rawSummary.data,
-                        headers: effectiveReqHeaders,
-                        rules: plan.requestBodyRules
+                switch reqFraming {
+                case .chunked:
+                    let preRead = try await Self.readChunkedUpToLimit(stream: clientStream, limit: rewriteLimit)
+                    switch preRead {
+                    case let .complete(rawData):
+                        capturedReqSummary = StreamCaptureSummary(
+                            data: rawData.count <= captureLimit ? rawData : Data(rawData.prefix(captureLimit)),
+                            truncated: rawData.count > captureLimit,
+                            totalBytes: rawData.count
+                        )
+                        let bodyOut = cachedRewriteEngine.applyRequestBodyMutations(
+                            rawBody: rawData,
+                            headers: effectiveReqHeaders,
+                            rules: plan.requestBodyRules
+                        )
+                        effectiveReqHeaders = bodyOut.headers
+                        effectiveReqMap = NetworkRewriteEngine.headerMap(from: effectiveReqHeaders)
+                        reqBodyModified = bodyOut.modified
+                        allMutations.append(contentsOf: bodyOut.mutations)
+                        bufferedReqResult = (bodyOut.body, .contentLength(bodyOut.body.count))
+                    case let .overflow(bufferedPrefix, nextChunkSize):
+                        let connectHost = currentConfig.hostOverrides[effectiveHost.lowercased()] ?? effectiveHost
+                        let conn: NWConnection
+                        if effectiveUseTLS {
+                            conn = try await connectTLS(
+                                targetHost: effectiveHost,
+                                connectHost: connectHost,
+                                sniHost: effectiveHost,
+                                port: UInt16(clamping: effectivePort)
+                            )
+                        } else {
+                            conn = try await connectTCP(
+                                targetHost: effectiveHost,
+                                connectHost: connectHost,
+                                port: UInt16(clamping: effectivePort)
+                            )
+                        }
+                        upstreamConn = conn
+                        let upStream = BufferedConnection(connection: conn)
+                        upstreamStream = upStream
+
+                        let overflowHead = ParsedHTTPRequestHead(
+                            method: req.method,
+                            target: effectivePath,
+                            version: req.version,
+                            headers: effectiveReqHeaders,
+                            headerMap: effectiveReqMap
+                        )
+                        let wireHead = Self.serializeRequestHeadForUpstream(
+                            overflowHead,
+                            host: effectiveHost,
+                            portSuffix: effectivePortSuffix,
+                            path: effectivePath,
+                            framing: .chunked
+                        )
+                        try await upStream.writeAll(wireHead)
+                        capturedReqSummary = try await Self.forwardChunkedRemainder(
+                            from: clientStream,
+                            to: upStream,
+                            bufferedPrefix: bufferedPrefix,
+                            nextChunkSize: nextChunkSize,
+                            captureLimit: captureLimit
+                        )
+                        reqStreamedToUpstream = true
+                        captureStore.recordTxBytes(UInt64(wireHead.count + capturedReqSummary.totalBytes))
+                    }
+                default:
+                    let rawSummary = try await Self.readBufferedBody(
+                        framing: reqFraming,
+                        stream: clientStream,
+                        limit: rewriteLimit
                     )
-                    effectiveReqHeaders = bodyOut.headers
-                    effectiveReqMap = NetworkRewriteEngine.headerMap(from: effectiveReqHeaders)
-                    reqBodyModified = bodyOut.modified
-                    allMutations.append(contentsOf: bodyOut.mutations)
-                    bufferedReqResult = (bodyOut.body, .contentLength(bodyOut.body.count))
-                } else {
-                    bufferedReqResult = (rawSummary.data, .contentLength(rawSummary.data.count))
+                    capturedReqSummary = rawSummary
+                    if !rawSummary.truncated {
+                        let bodyOut = cachedRewriteEngine.applyRequestBodyMutations(
+                            rawBody: rawSummary.data,
+                            headers: effectiveReqHeaders,
+                            rules: plan.requestBodyRules
+                        )
+                        effectiveReqHeaders = bodyOut.headers
+                        effectiveReqMap = NetworkRewriteEngine.headerMap(from: effectiveReqHeaders)
+                        reqBodyModified = bodyOut.modified
+                        allMutations.append(contentsOf: bodyOut.mutations)
+                        bufferedReqResult = (bodyOut.body, .contentLength(bodyOut.body.count))
+                    } else {
+                        bufferedReqResult = (rawSummary.data, .contentLength(rawSummary.data.count))
+                    }
                 }
             } else {
                 bufferedReqResult = nil
             }
 
-            let connectHost = currentConfig.hostOverrides[effectiveHost.lowercased()] ?? effectiveHost
-            let upstreamConn: NWConnection
-            if effectiveUseTLS {
-                upstreamConn = try await connectTLS(
-                    targetHost: effectiveHost,
-                    connectHost: connectHost,
-                    sniHost: effectiveHost,
-                    port: UInt16(clamping: effectivePort)
-                )
-            } else {
-                upstreamConn = try await connectTCP(
-                    targetHost: effectiveHost,
-                    connectHost: connectHost,
-                    port: UInt16(clamping: effectivePort)
-                )
+            if upstreamStream == nil {
+                let connectHost = currentConfig.hostOverrides[effectiveHost.lowercased()] ?? effectiveHost
+                let conn: NWConnection
+                if effectiveUseTLS {
+                    conn = try await connectTLS(
+                        targetHost: effectiveHost,
+                        connectHost: connectHost,
+                        sniHost: effectiveHost,
+                        port: UInt16(clamping: effectivePort)
+                    )
+                } else {
+                    conn = try await connectTCP(
+                        targetHost: effectiveHost,
+                        connectHost: connectHost,
+                        port: UInt16(clamping: effectivePort)
+                    )
+                }
+                upstreamConn = conn
+                upstreamStream = BufferedConnection(connection: conn)
             }
-            defer { upstreamConn.cancel() }
+            guard let upstreamConn, let upstreamStream else {
+                throw MITMProxyError.upstreamConnectionFailed("Missing upstream connection")
+            }
 
-            let upstreamStream = BufferedConnection(connection: upstreamConn)
-            let effectiveHead = ParsedHTTPRequestHead(
-                method: req.method,
-                target: effectivePath,
-                version: req.version,
-                headers: effectiveReqHeaders,
-                headerMap: effectiveReqMap
-            )
-            let wireHead = Self.serializeRequestHeadForUpstream(
-                effectiveHead,
-                host: effectiveHost,
-                portSuffix: effectivePortSuffix,
-                path: effectivePath,
-                framing: bufferedReqResult?.framing ?? reqFraming
-            )
+            if !reqStreamedToUpstream {
+                let effectiveHead = ParsedHTTPRequestHead(
+                    method: req.method,
+                    target: effectivePath,
+                    version: req.version,
+                    headers: effectiveReqHeaders,
+                    headerMap: effectiveReqMap
+                )
+                let wireHead = Self.serializeRequestHeadForUpstream(
+                    effectiveHead,
+                    host: effectiveHost,
+                    portSuffix: effectivePortSuffix,
+                    path: effectivePath,
+                    framing: bufferedReqResult?.framing ?? reqFraming
+                )
 
-            if let bufferedReq = bufferedReqResult {
-                var fullWire = wireHead
-                fullWire.append(bufferedReq.body)
-                captureStore.recordTxBytes(UInt64(fullWire.count))
-                try await upstreamStream.writeAll(fullWire)
-            } else {
-                switch reqFraming {
-                case .none, .closeDelimited:
-                    captureStore.recordTxBytes(UInt64(wireHead.count))
-                    try await upstreamStream.writeAll(wireHead)
-                case let .contentLength(len):
-                    capturedReqSummary = try await clientStream.streamFixedLength(
-                        count: len,
-                        to: upstreamStream,
-                        captureLimit: captureLimit,
-                        leadingWirePrefix: wireHead
-                    )
-                    captureStore.recordTxBytes(UInt64(wireHead.count + capturedReqSummary.totalBytes))
-                case .chunked:
-                    try await upstreamStream.writeAll(wireHead)
-                    capturedReqSummary = try await clientStream.streamChunkedBody(
-                        to: upstreamStream,
-                        captureLimit: captureLimit
-                    )
-                    captureStore.recordTxBytes(UInt64(wireHead.count + capturedReqSummary.totalBytes))
+                if let bufferedReq = bufferedReqResult {
+                    var fullWire = wireHead
+                    fullWire.append(bufferedReq.body)
+                    captureStore.recordTxBytes(UInt64(fullWire.count))
+                    try await upstreamStream.writeAll(fullWire)
+                } else {
+                    switch reqFraming {
+                    case .none, .closeDelimited:
+                        captureStore.recordTxBytes(UInt64(wireHead.count))
+                        try await upstreamStream.writeAll(wireHead)
+                    case let .contentLength(len):
+                        capturedReqSummary = try await clientStream.streamFixedLength(
+                            count: len,
+                            to: upstreamStream,
+                            captureLimit: captureLimit,
+                            leadingWirePrefix: wireHead
+                        )
+                        captureStore.recordTxBytes(UInt64(wireHead.count + capturedReqSummary.totalBytes))
+                    case .chunked:
+                        try await upstreamStream.writeAll(wireHead)
+                        capturedReqSummary = try await clientStream.streamChunkedBody(
+                            to: upstreamStream,
+                            captureLimit: captureLimit
+                        )
+                        captureStore.recordTxBytes(UInt64(wireHead.count + capturedReqSummary.totalBytes))
+                    }
                 }
             }
 
@@ -1890,51 +1991,237 @@ public actor LocalMITMProxyServer {
             var origRespBody: Data?
 
             if canBufferRespBody {
-                capturedRespSummary = try await Self.readBufferedBody(
-                    framing: respFraming,
-                    stream: upstreamStream,
-                    limit: rewriteLimit
-                )
-                var bodyToSend = capturedRespSummary.data
-                if !capturedRespSummary.truncated {
-                    let respOut = cachedRewriteEngine.applyResponseMutations(
-                        method: req.method,
-                        host: host,
-                        urlString: fullURL,
-                        statusCode: respHead.statusCode,
-                        headers: respHead.headers,
-                        rawBody: capturedRespSummary.data
-                    )
-                    if respOut.headersModified || respOut.bodyModified {
-                        allMutations.append(contentsOf: respOut.mutations)
-                        if respOut.headersModified {
-                            origRespHeaders = respHead.headerMap
-                        }
-                        if respOut.bodyModified, let updatedBody = respOut.body {
-                            origRespBody = currentConfig.captureBodies ? capturedRespSummary.data : nil
-                            bodyToSend = updatedBody
-                            finalRespFraming = .contentLength(updatedBody.count)
-                        }
-                        finalRespHead = ParsedHTTPResponseHead(
-                            statusCode: respHead.statusCode,
-                            reasonPhrase: respHead.reasonPhrase,
-                            version: respHead.version,
-                            headers: respOut.headers,
-                            headerMap: NetworkRewriteEngine.headerMap(from: respOut.headers)
+                switch respFraming {
+                case .chunked:
+                    let preRead = try await Self.readChunkedUpToLimit(stream: upstreamStream, limit: rewriteLimit)
+                    switch preRead {
+                    case let .complete(rawData):
+                        capturedRespSummary = StreamCaptureSummary(
+                            data: rawData.count <= captureLimit ? rawData : Data(rawData.prefix(captureLimit)),
+                            truncated: rawData.count > captureLimit,
+                            totalBytes: rawData.count
                         )
+                        var bodyToSend = rawData
+                        let respOut = cachedRewriteEngine.applyResponseMutations(
+                            method: req.method,
+                            host: host,
+                            urlString: fullURL,
+                            statusCode: respHead.statusCode,
+                            headers: respHead.headers,
+                            rawBody: rawData
+                        )
+                        if respOut.headersModified || respOut.bodyModified {
+                            allMutations.append(contentsOf: respOut.mutations)
+                            if respOut.headersModified {
+                                origRespHeaders = respHead.headerMap
+                            }
+                            if respOut.bodyModified, let updatedBody = respOut.body {
+                                origRespBody = currentConfig.captureBodies ? rawData : nil
+                                bodyToSend = updatedBody
+                            }
+                            finalRespHead = ParsedHTTPResponseHead(
+                                statusCode: respHead.statusCode,
+                                reasonPhrase: respHead.reasonPhrase,
+                                version: respHead.version,
+                                headers: respOut.headers,
+                                headerMap: NetworkRewriteEngine.headerMap(from: respOut.headers)
+                            )
+                        }
+                        // Issue #9: complete de-chunked payload must always be sent with Content-Length.
+                        finalRespFraming = .contentLength(bodyToSend.count)
+                        let wireRespHead = Self.serializeResponseHeadForClient(
+                            finalRespHead,
+                            method: req.method,
+                            framing: finalRespFraming
+                        )
+                        var combined = wireRespHead
+                        combined.append(bodyToSend)
+                        didWriteResponseHead.withLock { $0 = true }
+                        captureStore.recordRxBytes(UInt64(combined.count))
+                        try await clientStream.writeAll(combined)
+                        finalRespBodyForLog = currentConfig.captureBodies ? bodyToSend : nil
+                    case let .overflow(bufferedPrefix, nextChunkSize):
+                        let headerRespOut = cachedRewriteEngine.applyResponseMutations(
+                            method: req.method,
+                            host: host,
+                            urlString: fullURL,
+                            statusCode: respHead.statusCode,
+                            headers: respHead.headers,
+                            rawBody: nil
+                        )
+                        if headerRespOut.headersModified {
+                            origRespHeaders = respHead.headerMap
+                            allMutations.append(contentsOf: headerRespOut.mutations)
+                            finalRespHead = ParsedHTTPResponseHead(
+                                statusCode: respHead.statusCode,
+                                reasonPhrase: respHead.reasonPhrase,
+                                version: respHead.version,
+                                headers: headerRespOut.headers,
+                                headerMap: NetworkRewriteEngine.headerMap(from: headerRespOut.headers)
+                            )
+                        }
+                        let wireRespHead = Self.serializeResponseHeadForClient(
+                            finalRespHead,
+                            method: req.method,
+                            framing: .chunked
+                        )
+                        didWriteResponseHead.withLock { $0 = true }
+                        try await clientStream.writeAll(wireRespHead)
+                        let summary = try await Self.forwardChunkedRemainder(
+                            from: upstreamStream,
+                            to: clientStream,
+                            bufferedPrefix: bufferedPrefix,
+                            nextChunkSize: nextChunkSize,
+                            captureLimit: captureLimit
+                        )
+                        capturedRespSummary = summary
+                        captureStore.recordRxBytes(UInt64(wireRespHead.count + summary.totalBytes))
+                        finalRespBodyForLog = currentConfig.captureBodies ? summary.data : nil
                     }
+                case .closeDelimited:
+                    let preRead = try await Self.readCloseDelimitedUpToLimit(
+                        stream: upstreamStream,
+                        limit: rewriteLimit
+                    )
+                    switch preRead {
+                    case let .complete(rawData):
+                        capturedRespSummary = StreamCaptureSummary(
+                            data: rawData.count <= captureLimit ? rawData : Data(rawData.prefix(captureLimit)),
+                            truncated: rawData.count > captureLimit,
+                            totalBytes: rawData.count
+                        )
+                        var bodyToSend = rawData
+                        let respOut = cachedRewriteEngine.applyResponseMutations(
+                            method: req.method,
+                            host: host,
+                            urlString: fullURL,
+                            statusCode: respHead.statusCode,
+                            headers: respHead.headers,
+                            rawBody: rawData
+                        )
+                        if respOut.headersModified || respOut.bodyModified {
+                            allMutations.append(contentsOf: respOut.mutations)
+                            if respOut.headersModified {
+                                origRespHeaders = respHead.headerMap
+                            }
+                            if respOut.bodyModified, let updatedBody = respOut.body {
+                                origRespBody = currentConfig.captureBodies ? rawData : nil
+                                bodyToSend = updatedBody
+                            }
+                            finalRespHead = ParsedHTTPResponseHead(
+                                statusCode: respHead.statusCode,
+                                reasonPhrase: respHead.reasonPhrase,
+                                version: respHead.version,
+                                headers: respOut.headers,
+                                headerMap: NetworkRewriteEngine.headerMap(from: respOut.headers)
+                            )
+                        }
+                        finalRespFraming = .contentLength(bodyToSend.count)
+                        let wireRespHead = Self.serializeResponseHeadForClient(
+                            finalRespHead,
+                            method: req.method,
+                            framing: finalRespFraming
+                        )
+                        var combined = wireRespHead
+                        combined.append(bodyToSend)
+                        didWriteResponseHead.withLock { $0 = true }
+                        captureStore.recordRxBytes(UInt64(combined.count))
+                        try await clientStream.writeAll(combined)
+                        finalRespBodyForLog = currentConfig.captureBodies ? bodyToSend : nil
+                    case let .overflow(bufferedPrefix):
+                        let headerRespOut = cachedRewriteEngine.applyResponseMutations(
+                            method: req.method,
+                            host: host,
+                            urlString: fullURL,
+                            statusCode: respHead.statusCode,
+                            headers: respHead.headers,
+                            rawBody: nil
+                        )
+                        if headerRespOut.headersModified {
+                            origRespHeaders = respHead.headerMap
+                            allMutations.append(contentsOf: headerRespOut.mutations)
+                            finalRespHead = ParsedHTTPResponseHead(
+                                statusCode: respHead.statusCode,
+                                reasonPhrase: respHead.reasonPhrase,
+                                version: respHead.version,
+                                headers: headerRespOut.headers,
+                                headerMap: NetworkRewriteEngine.headerMap(from: headerRespOut.headers)
+                            )
+                        }
+                        let wireRespHead = Self.serializeResponseHeadForClient(
+                            finalRespHead,
+                            method: req.method,
+                            framing: .closeDelimited
+                        )
+                        didWriteResponseHead.withLock { $0 = true }
+                        try await clientStream.writeAll(wireRespHead)
+                        var initialCaptured = Data()
+                        var initialTruncated = false
+                        BufferedConnection.appendCaptured(
+                            bufferedPrefix,
+                            into: &initialCaptured,
+                            truncated: &initialTruncated,
+                            limit: captureLimit
+                        )
+                        try await clientStream.writeAll(bufferedPrefix)
+                        let summary = try await upstreamStream.streamUntilEOF(
+                            to: clientStream,
+                            captureLimit: captureLimit,
+                            initialCaptured: initialCaptured,
+                            initialTruncated: initialTruncated,
+                            initialTotalBytes: bufferedPrefix.count
+                        )
+                        capturedRespSummary = summary
+                        captureStore.recordRxBytes(UInt64(wireRespHead.count + summary.totalBytes))
+                        finalRespBodyForLog = currentConfig.captureBodies ? summary.data : nil
+                    }
+                default:
+                    capturedRespSummary = try await Self.readBufferedBody(
+                        framing: respFraming,
+                        stream: upstreamStream,
+                        limit: rewriteLimit
+                    )
+                    var bodyToSend = capturedRespSummary.data
+                    if !capturedRespSummary.truncated {
+                        let respOut = cachedRewriteEngine.applyResponseMutations(
+                            method: req.method,
+                            host: host,
+                            urlString: fullURL,
+                            statusCode: respHead.statusCode,
+                            headers: respHead.headers,
+                            rawBody: capturedRespSummary.data
+                        )
+                        if respOut.headersModified || respOut.bodyModified {
+                            allMutations.append(contentsOf: respOut.mutations)
+                            if respOut.headersModified {
+                                origRespHeaders = respHead.headerMap
+                            }
+                            if respOut.bodyModified, let updatedBody = respOut.body {
+                                origRespBody = currentConfig.captureBodies ? capturedRespSummary.data : nil
+                                bodyToSend = updatedBody
+                            }
+                            finalRespHead = ParsedHTTPResponseHead(
+                                statusCode: respHead.statusCode,
+                                reasonPhrase: respHead.reasonPhrase,
+                                version: respHead.version,
+                                headers: respOut.headers,
+                                headerMap: NetworkRewriteEngine.headerMap(from: respOut.headers)
+                            )
+                        }
+                    }
+                    finalRespFraming = .contentLength(bodyToSend.count)
+                    let wireRespHead = Self.serializeResponseHeadForClient(
+                        finalRespHead,
+                        method: req.method,
+                        framing: finalRespFraming
+                    )
+                    var combined = wireRespHead
+                    combined.append(bodyToSend)
+                    didWriteResponseHead.withLock { $0 = true }
+                    captureStore.recordRxBytes(UInt64(combined.count))
+                    try await clientStream.writeAll(combined)
+                    finalRespBodyForLog = currentConfig.captureBodies ? bodyToSend : nil
                 }
-                let wireRespHead = Self.serializeResponseHeadForClient(
-                    finalRespHead,
-                    method: req.method,
-                    framing: finalRespFraming
-                )
-                var combined = wireRespHead
-                combined.append(bodyToSend)
-                didWriteResponseHead.withLock { $0 = true }
-                captureStore.recordRxBytes(UInt64(combined.count))
-                try await clientStream.writeAll(combined)
-                finalRespBodyForLog = currentConfig.captureBodies ? bodyToSend : nil
             } else {
                 let headerRespOut = cachedRewriteEngine.applyResponseMutations(
                     method: req.method,
@@ -2742,6 +3029,109 @@ public actor LocalMITMProxyServer {
             return try await stream.streamChunkedBody(to: nil, captureLimit: limit)
         case .closeDelimited:
             return try await stream.streamUntilEOF(to: nil, captureLimit: limit)
+        }
+    }
+
+    private static func readChunkedUpToLimit(
+        stream: BufferedConnection,
+        limit: Int
+    ) async throws -> ChunkedBufferPreRead {
+        var buffered = Data()
+        while true {
+            guard let sizeLine = try await stream.readLine() else {
+                throw MITMProxyError.upstreamConnectionFailed("Premature EOF before chunk size")
+            }
+            let chunkSize = try BufferedConnection.parseChunkSize(from: sizeLine)
+            if chunkSize == 0 {
+                try await stream.consumeChunkedTrailers()
+                return .complete(buffered)
+            }
+            if buffered.count + chunkSize > limit {
+                return .overflow(bufferedPrefix: buffered, nextChunkSize: chunkSize)
+            }
+            let payload = try await stream.readExact(count: chunkSize)
+            let trailingCRLF = try await stream.readExact(count: 2)
+            guard trailingCRLF == Data([0x0D, 0x0A]) else {
+                throw MITMProxyError.invalidHTTPRequest("Missing CRLF after HTTP chunk payload")
+            }
+            buffered.append(payload)
+        }
+    }
+
+    private static func forwardChunkedRemainder(
+        from stream: BufferedConnection,
+        to dest: BufferedConnection,
+        bufferedPrefix: Data,
+        nextChunkSize: Int,
+        captureLimit: Int
+    ) async throws -> StreamCaptureSummary {
+        var totalBytes = 0
+        var captured = Data()
+        var truncated = false
+        if !bufferedPrefix.isEmpty {
+            let prefixHeader = Data("\(String(bufferedPrefix.count, radix: 16))\r\n".utf8)
+            try await dest.writeAll(prefixHeader)
+            try await dest.writeAll(bufferedPrefix)
+            try await dest.writeAll(Data([0x0D, 0x0A]))
+            BufferedConnection.appendCaptured(
+                bufferedPrefix,
+                into: &captured,
+                truncated: &truncated,
+                limit: captureLimit
+            )
+            totalBytes += prefixHeader.count + bufferedPrefix.count + 2
+        }
+        let currentHeader = Data("\(String(nextChunkSize, radix: 16))\r\n".utf8)
+        try await dest.writeAll(currentHeader)
+        totalBytes += currentHeader.count
+        var remaining = nextChunkSize
+        while remaining > 0 {
+            let chunk = try await stream.readUpTo(maxCount: min(65_536, remaining))
+            if chunk.isEmpty {
+                throw MITMProxyError.upstreamConnectionFailed(
+                    "Premature EOF mid-chunk (\(remaining) bytes remaining)"
+                )
+            }
+            try await dest.writeAll(chunk)
+            BufferedConnection.appendCaptured(
+                chunk,
+                into: &captured,
+                truncated: &truncated,
+                limit: captureLimit
+            )
+            totalBytes += chunk.count
+            remaining -= chunk.count
+        }
+        let trailingCRLF = try await stream.readExact(count: 2)
+        guard trailingCRLF == Data([0x0D, 0x0A]) else {
+            throw MITMProxyError.invalidHTTPRequest("Missing CRLF after HTTP chunk payload")
+        }
+        try await dest.writeAll(Data([0x0D, 0x0A]))
+        totalBytes += 2
+        return try await stream.streamChunkedBody(
+            to: dest,
+            captureLimit: captureLimit,
+            initialCaptured: captured,
+            initialTruncated: truncated,
+            initialTotalBytes: totalBytes
+        )
+    }
+
+    private static func readCloseDelimitedUpToLimit(
+        stream: BufferedConnection,
+        limit: Int
+    ) async throws -> CloseDelimitedBufferPreRead {
+        var buffered = Data()
+        while true {
+            let chunk = try await stream.readUpTo(maxCount: 65_536)
+            if chunk.isEmpty {
+                return .complete(buffered)
+            }
+            if buffered.count + chunk.count > limit {
+                buffered.append(chunk)
+                return .overflow(bufferedPrefix: buffered)
+            }
+            buffered.append(chunk)
         }
     }
 

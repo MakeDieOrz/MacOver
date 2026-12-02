@@ -964,3 +964,165 @@ public final class PTTerminationWatchdogController: @unchecked Sendable {
         pending?.item.cancel()
     }
 }
+
+/// Tracks pressed keycodes and modifier bitmasks across Command-modified NSEvent streams
+/// so keyUp transitions are never swallowed and flagsChanged deltas never go stale (#12).
+public struct PTKeyboardMonitorState: Sendable {
+    public struct ModifierMask: OptionSet, Hashable, Sendable {
+        public let rawValue: UInt
+
+        public init(rawValue: UInt) {
+            self.rawValue = rawValue
+        }
+
+        public static let capsLock = ModifierMask(rawValue: 1 << 16)
+        public static let shift    = ModifierMask(rawValue: 1 << 17)
+        public static let control  = ModifierMask(rawValue: 1 << 18)
+        public static let option   = ModifierMask(rawValue: 1 << 19)
+        public static let command  = ModifierMask(rawValue: 1 << 20)
+
+        public static let relevant: ModifierMask = [.capsLock, .shift, .control, .option, .command]
+    }
+
+    public enum FlagsChangedAction: Equatable, Sendable {
+        case passThrough(releaseKeyCode: UInt16?, controlPressed: Bool)
+        case swapMode
+        case dispatchKey(keyCode: UInt16, pressed: Bool, controlPressed: Bool)
+    }
+
+    public private(set) var cmdPressed: Bool = false
+    public private(set) var activeModifiers: ModifierMask = []
+    public private(set) var pressedKeyCodes: Set<UInt16> = []
+
+    public init() {}
+
+    public static func modifierMask(forKeyCode keyCode: UInt16) -> ModifierMask? {
+        switch keyCode {
+        case 54, 55: return .command
+        case 56, 60: return .shift
+        case 58, 61: return .option
+        case 59, 62: return .control
+        case 57:     return .capsLock
+        default:     return nil
+        }
+    }
+
+    public mutating func prepareKeyDown(
+        modifiersRawValue: UInt
+    ) -> (shouldDispatch: Bool, cmdPressed: Bool, controlPressed: Bool) {
+        let current = ModifierMask(rawValue: modifiersRawValue).intersection(.relevant)
+        cmdPressed = current.contains(.command)
+        return (!cmdPressed, cmdPressed, current.contains(.control))
+    }
+
+    public mutating func recordKeyDownConsumed(_ keyCode: UInt16) {
+        pressedKeyCodes.insert(keyCode)
+    }
+
+    public mutating func handleKeyDown(
+        keyCode: UInt16,
+        modifiersRawValue: UInt,
+        isRepeat: Bool,
+        keyboard: (UInt16, Bool, Bool, Bool) -> Bool
+    ) -> Bool {
+        let step = prepareKeyDown(modifiersRawValue: modifiersRawValue)
+        guard step.shouldDispatch else {
+            return false
+        }
+        let consumed = keyboard(keyCode, true, isRepeat, step.controlPressed)
+        if consumed {
+            recordKeyDownConsumed(keyCode)
+        }
+        return consumed
+    }
+
+    public mutating func prepareKeyUp(
+        keyCode: UInt16,
+        modifiersRawValue: UInt
+    ) -> (shouldDispatch: Bool, swallowOnConsume: Bool, cmdPressed: Bool, controlPressed: Bool) {
+        let current = ModifierMask(rawValue: modifiersRawValue).intersection(.relevant)
+        cmdPressed = current.contains(.command)
+        let wasPressed = pressedKeyCodes.remove(keyCode) != nil
+        if cmdPressed {
+            return (wasPressed, false, true, current.contains(.control))
+        }
+        return (true, true, false, current.contains(.control))
+    }
+
+    public mutating func handleKeyUp(
+        keyCode: UInt16,
+        modifiersRawValue: UInt,
+        keyboard: (UInt16, Bool, Bool, Bool) -> Bool
+    ) -> Bool {
+        let step = prepareKeyUp(keyCode: keyCode, modifiersRawValue: modifiersRawValue)
+        guard step.shouldDispatch else {
+            return false
+        }
+        let consumed = keyboard(keyCode, false, false, step.controlPressed)
+        return step.swallowOnConsume ? consumed : false
+    }
+
+    public mutating func handleFlagsChanged(
+        keyCode: UInt16,
+        modifiersRawValue: UInt
+    ) -> FlagsChangedAction {
+        let current = ModifierMask(rawValue: modifiersRawValue).intersection(.relevant)
+        let prev = activeModifiers
+        activeModifiers = current
+        cmdPressed = current.contains(.command)
+
+        let toggledFlag = Self.modifierMask(forKeyCode: keyCode)
+        let pressed: Bool
+        if let toggledFlag {
+            pressed = current.contains(toggledFlag)
+        } else {
+            let changed = prev.symmetricDifference(current)
+            pressed = !current.isDisjoint(with: changed)
+        }
+
+        if toggledFlag == .command || current.contains(.command) {
+            let releaseKey: UInt16?
+            if toggledFlag != .command && !pressed && pressedKeyCodes.remove(keyCode) != nil {
+                releaseKey = keyCode
+            } else {
+                releaseKey = nil
+            }
+            return .passThrough(releaseKeyCode: releaseKey, controlPressed: current.contains(.control))
+        }
+
+        if toggledFlag == .option && pressed {
+            return .swapMode
+        }
+
+        return .dispatchKey(
+            keyCode: keyCode,
+            pressed: pressed,
+            controlPressed: current.contains(.control)
+        )
+    }
+
+    public mutating func recordFlagsDispatch(keyCode: UInt16, pressed: Bool, consumed: Bool) {
+        if pressed && consumed {
+            pressedKeyCodes.insert(keyCode)
+        } else if !pressed {
+            pressedKeyCodes.remove(keyCode)
+        }
+    }
+}
+
+/// Evaluates whether an active input action should be invalidated on control-mode transitions (#13).
+public enum PTActionInvalidationPolicy {
+    public static func shouldInvalidateOnModeSwitch(
+        isButtonAction: Bool,
+        isDraggableButtonAction: Bool,
+        isJoystickAction: Bool
+    ) -> Bool {
+        if isJoystickAction {
+            return false
+        }
+        if isButtonAction && !isDraggableButtonAction {
+            return false
+        }
+        return true
+    }
+}

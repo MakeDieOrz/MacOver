@@ -1501,4 +1501,74 @@ struct PlayCoverMCPSPMTests {
         var le = val.littleEndian
         withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
     }
+
+    @Test func bridgeHubConcurrentRequestAndDisconnectDoesNotLeakOrRace() async throws {
+        let hub = MCPBridgeHub()
+        let port = try hub.start()
+        defer { hub.stop() }
+
+        let bid = "com.example.race"
+        let token = hub.issueLaunchToken(for: bid, ttlSeconds: 10)
+        let clientFD = try MCPFramedSocketIO.connectLoopback(port: port, timeoutSeconds: 5)
+        let hello = try JSONEncoder().encode(MCPJSONValue.object([
+            "type": .string("hello"),
+            "token": .string(token),
+            "bundleID": .string(bid),
+            "pid": .int(Int(getpid())),
+            "logicalWidth": .double(800),
+            "logicalHeight": .double(600)
+        ]))
+        try MCPFramedSocketIO.writeFrame(hello, to: clientFD)
+        _ = try MCPFramedSocketIO.readFrame(from: clientFD)
+
+        for _ in 0..<20 where hub.sessionInfo(for: bid) == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(hub.sessionInfo(for: bid) != nil)
+
+        // Race a blocking request against concurrent disconnect/close; must unblock cleanly without crashing
+        let responder = Task.detached {
+            // Keep peer open briefly until shutdown() unblocks readFrame, then close cleanly.
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            _ = Darwin.close(clientFD)
+        }
+        let requester = Task.detached {
+            try? hub.sendRequest(bundleID: bid, method: "get_ui_tree", timeoutSeconds: 5.0)
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        hub.disconnect(bundleID: bid)
+        _ = await requester.value
+        await responder.value
+        #expect(hub.sessionInfo(for: bid) == nil)
+    }
+
+    @Test func transientCompactedSnapshotWithZeroRevisionStaysDeterministicForStableWait() {
+        let store = UITreeRevisionStore()
+        let node = UITreeNode(
+            id: "btn-1",
+            role: "button",
+            label: "Continue",
+            frame: UITreeRect(x: 10, y: 20, width: 100, height: 40),
+            actions: ["tap"],
+            isInteractive: true
+        )
+        let raw = RawUITreeSnapshot(
+            bundleID: "com.example.wait",
+            pid: 99,
+            width: 800,
+            height: 600,
+            source: .bridge,
+            root: UITreeNode(
+                id: "win",
+                role: "window",
+                frame: UITreeRect(x: 0, y: 0, width: 800, height: 600),
+                children: [node]
+            )
+        )
+        let query = UISnapshotQuery(interactiveOnly: false)
+        let poll1 = AXTreeCompactor.compact(snapshot: raw, query: query, revision: 0)
+        let poll2 = AXTreeCompactor.compact(snapshot: raw, query: query, revision: 0)
+        #expect(poll1.text == poll2.text)
+        #expect(store.latestSnapshot(for: "com.example.wait") == nil)
+    }
 }

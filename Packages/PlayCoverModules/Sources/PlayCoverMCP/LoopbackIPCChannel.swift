@@ -920,6 +920,7 @@ public final class MCPBridgeHub: Sendable {
         let viewport: Mutex<ViewportState>
         let ioLock = Mutex<Void>(())
         let closed = Mutex<Bool>(false)
+        private let fdCloseInitiated = Mutex<Bool>(false)
 
         init(
             bundleID: String,
@@ -1011,15 +1012,22 @@ public final class MCPBridgeHub: Sendable {
             }
         }
 
+        deinit {
+            close()
+        }
+
         func close() {
-            let shouldClose = closed.withLock { isClosed -> Bool in
-                if isClosed { return false }
-                isClosed = true
+            closed.withLock { $0 = true }
+            let shouldClose = fdCloseInitiated.withLock { initiated -> Bool in
+                if initiated { return false }
+                initiated = true
                 return true
             }
-            if shouldClose {
-                Darwin.shutdown(fd, SHUT_RDWR)
-                Darwin.close(fd)
+            guard shouldClose else { return }
+            // Unblock any thread sleeping in read/write inside ioLock before taking ioLock to close fd.
+            Darwin.shutdown(fd, SHUT_RDWR)
+            ioLock.withLock { _ in
+                _ = Darwin.close(fd)
             }
         }
     }

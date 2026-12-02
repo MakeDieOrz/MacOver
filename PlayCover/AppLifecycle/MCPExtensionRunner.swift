@@ -52,7 +52,11 @@ final class MCPExtensionRunner {
                 throw AXBridgeError.actionFailed("Extension asset '\(assetName)' not found for \(bundleID)")
             }
 
-            let captured = try await coordinator.captureWindowCGImageForInternalUse(pid: pid)
+            let viewportSize = CGSize(width: viewport.width, height: viewport.height)
+            let captured = try await coordinator.captureWindowCGImageForInternalUse(
+                pid: pid,
+                targetViewport: viewportSize
+            )
             if let hit = MCPVisualPerceptionEngine.matchTemplateAsset(
                 assetImage: assetCG,
                 in: captured.image,
@@ -83,7 +87,11 @@ final class MCPExtensionRunner {
 
             // If initial snapshot was not OCR (or we had a tight region crop), perform targeted local OCR fallback.
             if snap.source != .ocr || effectiveArea != nil {
-                if let captured = try? await coordinator.captureWindowCGImageForInternalUse(pid: pid),
+                let viewportSize = CGSize(width: viewport.width, height: viewport.height)
+                if let captured = try? await coordinator.captureWindowCGImageForInternalUse(
+                    pid: pid,
+                    targetViewport: viewportSize
+                ),
                    let ocrNodes = try? await MCPVisualPerceptionEngine.recognizeTextNodes(
                        image: captured.image,
                        logicalSize: captured.logicalSize,
@@ -380,7 +388,7 @@ final class MCPExtensionRunner {
                     return
                 }
             } else if let stableTargetMs = step.until?.stableMs {
-                let snap = try await coordinator.captureCompactedSnapshot(
+                let snap = try await coordinator.captureTransientCompactedSnapshot(
                     bundleID: bundleID,
                     pid: pid,
                     query: UISnapshotQuery(interactiveOnly: false)
@@ -406,7 +414,7 @@ final class MCPExtensionRunner {
                 }
             } else if let goneRaw = step.until?.gone {
                 let needle = MCPExtensionValidator.interpolate(goneRaw, args: args)
-                let snap = try await coordinator.captureCompactedSnapshot(
+                let snap = try await coordinator.captureTransientCompactedSnapshot(
                     bundleID: bundleID,
                     pid: pid,
                     query: UISnapshotQuery(interactiveOnly: false)

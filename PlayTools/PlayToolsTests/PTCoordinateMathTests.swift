@@ -1185,4 +1185,77 @@ struct PTCoordinateMathTests {
         ]
         #expect(PTWindowGeometryMath.orderedTouchCandidateIndices(candidates) == [1, 0])
     }
+
+    @Test
+    func keyboardMonitorStateReleasesHeldKeysUnderCommandAndPreventsStaleModifierSwap() {
+        var state = PTKeyboardMonitorState()
+        var dispatched: [(UInt16, Bool, Bool, Bool)] = []
+        let recordDispatch: (UInt16, Bool, Bool, Bool) -> Bool = { key, down, rep, ctrl in
+            dispatched.append((key, down, rep, ctrl))
+            return true
+        }
+
+        // Hold W (keyCode 13) with no modifiers
+        let downConsumed = state.handleKeyDown(
+            keyCode: 13,
+            modifiersRawValue: 0,
+            isRepeat: false,
+            keyboard: recordDispatch
+        )
+        #expect(downConsumed)
+        #expect(dispatched.count == 1 && dispatched[0].0 == 13 && dispatched[0].1 == true)
+
+        // Press Command, then release W while Command is held: W release must NOT be swallowed
+        _ = state.handleFlagsChanged(
+            keyCode: 55,
+            modifiersRawValue: PTKeyboardMonitorState.ModifierMask.command.rawValue
+        )
+        #expect(state.cmdPressed)
+        let upHandled = state.handleKeyUp(
+            keyCode: 13,
+            modifiersRawValue: PTKeyboardMonitorState.ModifierMask.command.rawValue,
+            keyboard: recordDispatch
+        )
+        #expect(!upHandled)
+        #expect(dispatched.count == 2 && dispatched[1].0 == 13 && dispatched[1].1 == false)
+
+        // Press Option while Command is held, then release Command: must NOT trigger swapMode or bogus LCmd
+        let cmdOpt = PTKeyboardMonitorState.ModifierMask([.command, .option]).rawValue
+        let optWhileCmd = state.handleFlagsChanged(keyCode: 58, modifiersRawValue: cmdOpt)
+        #expect(optWhileCmd == .passThrough(releaseKeyCode: nil, controlPressed: false))
+
+        let optOnly = PTKeyboardMonitorState.ModifierMask.option.rawValue
+        let releaseCmd = state.handleFlagsChanged(keyCode: 55, modifiersRawValue: optOnly)
+        #expect(releaseCmd == .passThrough(releaseKeyCode: nil, controlPressed: false))
+        #expect(!state.cmdPressed)
+
+        // Pressing Option cleanly afterwards triggers swapMode
+        _ = state.handleFlagsChanged(keyCode: 58, modifiersRawValue: 0)
+        let swapAction = state.handleFlagsChanged(keyCode: 58, modifiersRawValue: optOnly)
+        #expect(swapAction == .swapMode)
+    }
+
+    @Test
+    func actionInvalidationPolicyInvalidatesDraggableButtonOnModeSwitch() {
+        #expect(!PTActionInvalidationPolicy.shouldInvalidateOnModeSwitch(
+            isButtonAction: true,
+            isDraggableButtonAction: false,
+            isJoystickAction: false
+        ))
+        #expect(!PTActionInvalidationPolicy.shouldInvalidateOnModeSwitch(
+            isButtonAction: false,
+            isDraggableButtonAction: false,
+            isJoystickAction: true
+        ))
+        #expect(PTActionInvalidationPolicy.shouldInvalidateOnModeSwitch(
+            isButtonAction: true,
+            isDraggableButtonAction: true,
+            isJoystickAction: false
+        ))
+        #expect(PTActionInvalidationPolicy.shouldInvalidateOnModeSwitch(
+            isButtonAction: false,
+            isDraggableButtonAction: false,
+            isJoystickAction: false
+        ))
+    }
 }

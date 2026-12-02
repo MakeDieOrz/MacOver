@@ -98,7 +98,8 @@ final class DraggableButtonAction: ButtonAction, @unchecked Sendable {
             count -= 1
             return count == 0
         }
-        if shouldUnhide && !mode.cursorHidden() {
+        // Issue #13: always balance hideCursor() with unhideCursor() even if control mode switched to cameraRotate.
+        if shouldUnhide {
             AKInterface.shared?.unhideCursor()
         }
     }
@@ -136,9 +137,7 @@ final class DraggableButtonAction: ButtonAction, @unchecked Sendable {
             guard let self = self else { return }
             Toucher.touchcam(point: self.releasePoint, phase: UITouch.Phase.ended, tid: &self.id,
                              actionName: "DraggableButton", keyName: self.keyName)
-            if self.id == nil {
-                self.releaseCursorHideIfNeeded()
-            }
+            self.releaseCursorHideIfNeeded()
         }
     }
 

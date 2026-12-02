@@ -39,6 +39,12 @@ nonisolated struct EncodedScreenshotPayload: Sendable {
     let logicalHeight: Double
 }
 
+nonisolated struct ContentViewportMapping: Equatable, Sendable {
+    let cropPixelRect: CGRect
+    let contentLogicalSize: CGSize
+    let mappedLogicalSize: CGSize
+}
+
 nonisolated struct ScreenshotCaptureOptions: Sendable {
     let clipRect: UITreeRect?
     let maxDim: Int
@@ -46,6 +52,7 @@ nonisolated struct ScreenshotCaptureOptions: Sendable {
     let quality: Double
     let overlayNodes: [CompactedUINode]
     let drawGrid: Bool
+    let targetViewport: CGSize?
 
     init(
         clipRect: UITreeRect?,
@@ -53,7 +60,8 @@ nonisolated struct ScreenshotCaptureOptions: Sendable {
         format: String,
         quality: Double,
         overlayNodes: [CompactedUINode],
-        drawGrid: Bool = false
+        drawGrid: Bool = false,
+        targetViewport: CGSize? = nil
     ) {
         self.clipRect = clipRect
         self.maxDim = maxDim
@@ -61,6 +69,7 @@ nonisolated struct ScreenshotCaptureOptions: Sendable {
         self.quality = quality
         self.overlayNodes = overlayNodes
         self.drawGrid = drawGrid
+        self.targetViewport = targetViewport
     }
 }
 
@@ -76,11 +85,76 @@ actor AXAccessibilityEngine {
         elementCache.removeValue(forKey: bundleID)
     }
 
+    static nonisolated func resolveContentViewportMapping(
+        windowFrame: CGRect,
+        imagePixelSize: CGSize,
+        axContentFrame: CGRect? = nil,
+        axTitlebarHeight: Double? = nil,
+        targetViewport: CGSize? = nil
+    ) -> ContentViewportMapping {
+        let winW = max(1.0, Double(windowFrame.width))
+        let winH = max(1.0, Double(windowFrame.height))
+        let imgW = max(1.0, Double(imagePixelSize.width))
+        let imgH = max(1.0, Double(imagePixelSize.height))
+
+        var leftInset = 0.0
+        var topInset = 0.0
+        var contentW = winW
+        var contentH = winH
+
+        if let axContentFrame,
+           axContentFrame.width >= 0.85 * winW,
+           axContentFrame.height >= 0.50 * winH,
+           axContentFrame.minY >= windowFrame.minY,
+           (axContentFrame.minY - windowFrame.minY) <= 80.0 {
+            leftInset = max(0.0, Double(axContentFrame.minX - windowFrame.minX))
+            topInset = max(0.0, Double(axContentFrame.minY - windowFrame.minY))
+            contentW = max(1.0, min(Double(axContentFrame.width), winW - leftInset))
+            contentH = max(1.0, min(Double(axContentFrame.height), winH - topInset))
+        } else if let axTitlebarHeight,
+                  axTitlebarHeight >= 1.0,
+                  axTitlebarHeight <= 80.0,
+                  winH > axTitlebarHeight + 20.0 {
+            topInset = axTitlebarHeight
+            contentH = winH - topInset
+        } else if let targetViewport,
+                  targetViewport.width > 0,
+                  targetViewport.height > 0 {
+            let inferredTop = winH - Double(targetViewport.height) * (winW / Double(targetViewport.width))
+            if inferredTop >= 16.0, inferredTop <= 64.0, winH > inferredTop + 20.0 {
+                topInset = inferredTop
+                contentH = winH - topInset
+            }
+        }
+
+        let scaleX = imgW / winW
+        let scaleY = imgH / winH
+        let cropX = max(0.0, min(imgW - 1.0, (leftInset * scaleX).rounded()))
+        let cropY = max(0.0, min(imgH - 1.0, (topInset * scaleY).rounded()))
+        let cropW = max(1.0, min(imgW - cropX, (contentW * scaleX).rounded()))
+        let cropH = max(1.0, min(imgH - cropY, (contentH * scaleY).rounded()))
+        let cropPixelRect = CGRect(x: cropX, y: cropY, width: cropW, height: cropH)
+
+        let contentLogicalSize = CGSize(width: contentW, height: contentH)
+        let mappedLogicalSize: CGSize
+        if let targetViewport, targetViewport.width > 0, targetViewport.height > 0 {
+            mappedLogicalSize = targetViewport
+        } else {
+            mappedLogicalSize = contentLogicalSize
+        }
+        return ContentViewportMapping(
+            cropPixelRect: cropPixelRect,
+            contentLogicalSize: contentLogicalSize,
+            mappedLogicalSize: mappedLogicalSize
+        )
+    }
+
     func captureTree(
         pid: pid_t,
         bundleID: String,
         maxDepth: Int = 12,
-        maxNodes: Int = 500
+        maxNodes: Int = 500,
+        targetViewport: CGSize? = nil
     ) throws -> RawUITreeSnapshot {
         guard Self.isProcessTrusted(prompt: false) else {
             throw AXBridgeError.permissionDenied
@@ -107,12 +181,36 @@ actor AXAccessibilityEngine {
             ?? copyElementAttribute(appElement, kAXFocusedWindowAttribute)
             ?? windows[0]
         let winFrame = readFrame(primaryWindow) ?? UITreeRect(x: 0, y: 0, width: 1280, height: 800)
-        var context = TreeBuildContext(maxDepth: maxDepth, maxNodes: maxNodes)
+        let metrics = extractWindowContentMetrics(from: primaryWindow, windowFrame: CGRect(
+            x: winFrame.x,
+            y: winFrame.y,
+            width: winFrame.width,
+            height: winFrame.height
+        ))
+        let winCGRect = CGRect(x: winFrame.x, y: winFrame.y, width: winFrame.width, height: winFrame.height)
+        let mapping = Self.resolveContentViewportMapping(
+            windowFrame: winCGRect,
+            imagePixelSize: winCGRect.size,
+            axContentFrame: metrics.contentFrame,
+            axTitlebarHeight: metrics.titlebarHeight,
+            targetViewport: targetViewport
+        )
+        let contentOriginFrame = UITreeRect(
+            x: winFrame.x + mapping.cropPixelRect.minX,
+            y: winFrame.y + mapping.cropPixelRect.minY,
+            width: mapping.contentLogicalSize.width,
+            height: mapping.contentLogicalSize.height
+        )
+        let scaleX = mapping.mappedLogicalSize.width / max(1.0, mapping.contentLogicalSize.width)
+        let scaleY = mapping.mappedLogicalSize.height / max(1.0, mapping.contentLogicalSize.height)
+        var context = TreeBuildContext(maxDepth: maxDepth, maxNodes: maxNodes, scaleX: scaleX, scaleY: scaleY)
 
         var rootChildren: [UITreeNode] = []
         rootChildren.reserveCapacity(windows.count)
         for window in windows {
-            let originFrame = readFrame(window) ?? winFrame
+            let originFrame = CFEqual(window, primaryWindow)
+                ? contentOriginFrame
+                : (readFrame(window) ?? contentOriginFrame)
             if let built = buildNode(window, depth: 0, originFrame: originFrame, context: &context) {
                 rootChildren.append(built)
             }
@@ -127,7 +225,12 @@ actor AXAccessibilityEngine {
                 id: "ax-app-root",
                 role: "AXWindow",
                 label: bundleID,
-                frame: UITreeRect(x: 0, y: 0, width: winFrame.width, height: winFrame.height),
+                frame: UITreeRect(
+                    x: 0,
+                    y: 0,
+                    width: mapping.mappedLogicalSize.width,
+                    height: mapping.mappedLogicalSize.height
+                ),
                 children: rootChildren
             )
         }
@@ -135,8 +238,8 @@ actor AXAccessibilityEngine {
         return RawUITreeSnapshot(
             bundleID: bundleID,
             pid: pid,
-            width: max(1, winFrame.width),
-            height: max(1, winFrame.height),
+            width: max(1, mapping.mappedLogicalSize.width),
+            height: max(1, mapping.mappedLogicalSize.height),
             source: .ax,
             isCanvasOnlyHint: !context.hasInteractive && winFrame.width > 100 && winFrame.height > 100,
             root: rootNode
@@ -158,10 +261,74 @@ actor AXAccessibilityEngine {
     private struct TreeBuildContext {
         let maxDepth: Int
         let maxNodes: Int
+        let scaleX: Double
+        let scaleY: Double
         var nodeMap: [String: AXUIElement] = [:]
         var visitedElements = Set<AXElementKey>()
         var nodeCounter = 0
         var hasInteractive = false
+    }
+
+    private func extractWindowContentMetrics(
+        from window: AXUIElement,
+        windowFrame: CGRect
+    ) -> (contentFrame: CGRect?, titlebarHeight: Double?) {
+        var contentFrame: CGRect?
+        var titlebarHeight: Double?
+        let children = copyAttribute(window, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        for child in children {
+            guard let childRect = readFrame(child) else { continue }
+            let cgRect = CGRect(x: childRect.x, y: childRect.y, width: childRect.width, height: childRect.height)
+            let role = (copyAttribute(child, kAXRoleAttribute) as? String) ?? ""
+            if role == kAXToolbarRole || role == kAXButtonRole {
+                let bottomOffset = Double(cgRect.maxY - windowFrame.minY)
+                if bottomOffset > 0, bottomOffset <= 80.0 {
+                    titlebarHeight = max(titlebarHeight ?? 0.0, bottomOffset)
+                }
+                continue
+            }
+            if cgRect.width >= 0.85 * windowFrame.width,
+               cgRect.height >= 0.50 * windowFrame.height,
+               cgRect.minY >= windowFrame.minY,
+               Double(cgRect.minY - windowFrame.minY) <= 80.0 {
+                if let existing = contentFrame {
+                    if cgRect.width * cgRect.height > existing.width * existing.height {
+                        contentFrame = cgRect
+                    }
+                } else {
+                    contentFrame = cgRect
+                }
+            }
+        }
+        return (contentFrame, titlebarHeight)
+    }
+
+    private func queryWindowContentMetrics(
+        pid: pid_t,
+        windowFrame: CGRect
+    ) -> (contentFrame: CGRect?, titlebarHeight: Double?) {
+        guard Self.isProcessTrusted(prompt: false) else {
+            return (nil, nil)
+        }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.5)
+        var windows = copyAttribute(appElement, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        if windows.isEmpty, let focused = copyElementAttribute(appElement, kAXFocusedWindowAttribute) {
+            windows = [focused]
+        }
+        guard !windows.isEmpty else { return (nil, nil) }
+        let matched = windows.min { lhs, rhs in
+            let lf = readFrame(lhs)
+            let rf = readFrame(rhs)
+            let ld = lf.map {
+                abs($0.width - windowFrame.width) + abs($0.height - windowFrame.height)
+            } ?? .greatestFiniteMagnitude
+            let rd = rf.map {
+                abs($0.width - windowFrame.width) + abs($0.height - windowFrame.height)
+            } ?? .greatestFiniteMagnitude
+            return ld < rd
+        } ?? windows[0]
+        return extractWindowContentMetrics(from: matched, windowFrame: windowFrame)
     }
 
     private func buildNode(
@@ -195,10 +362,10 @@ actor AXAccessibilityEngine {
         let focused = (copyAttribute(element, kAXFocusedAttribute) as? Bool) ?? false
         let absFrame = readFrame(element) ?? UITreeRect(x: 0, y: 0, width: 0, height: 0)
         let relFrame = UITreeRect(
-            x: absFrame.x - originFrame.x,
-            y: absFrame.y - originFrame.y,
-            width: absFrame.width,
-            height: absFrame.height
+            x: (absFrame.x - originFrame.x) * context.scaleX,
+            y: (absFrame.y - originFrame.y) * context.scaleY,
+            width: absFrame.width * context.scaleX,
+            height: absFrame.height * context.scaleY
         )
         let actions = copyActions(element)
         let interactive = isInteractiveAX(role: rawRole, actions: actions)
@@ -281,7 +448,10 @@ actor AXAccessibilityEngine {
         }
     }
 
-    func captureWindowCGImage(pid: pid_t) async throws -> (image: CGImage, logicalSize: CGSize) {
+    func captureWindowCGImage(
+        pid: pid_t,
+        targetViewport: CGSize? = nil
+    ) async throws -> (image: CGImage, logicalSize: CGSize) {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         let matchingWindows = content.windows.filter {
             $0.owningApplication?.processID == pid && $0.frame.width > 20 && $0.frame.height > 20
@@ -307,11 +477,26 @@ actor AXAccessibilityEngine {
         config.height = max(1, Int(winSize.height.rounded()))
         config.showsCursor = false
 
-        let image = try await SCScreenshotManager.captureImage(
+        let rawImage = try await SCScreenshotManager.captureImage(
             contentFilter: filter,
             configuration: config
         )
-        return (image, winSize)
+        let metrics = queryWindowContentMetrics(pid: pid, windowFrame: targetWindow.frame)
+        let mapping = Self.resolveContentViewportMapping(
+            windowFrame: targetWindow.frame,
+            imagePixelSize: CGSize(width: rawImage.width, height: rawImage.height),
+            axContentFrame: metrics.contentFrame,
+            axTitlebarHeight: metrics.titlebarHeight,
+            targetViewport: targetViewport
+        )
+        let fullBounds = CGRect(x: 0, y: 0, width: rawImage.width, height: rawImage.height)
+        if mapping.cropPixelRect.width >= 2,
+           mapping.cropPixelRect.height >= 2,
+           mapping.cropPixelRect != fullBounds,
+           let cropped = rawImage.cropping(to: mapping.cropPixelRect) {
+            return (cropped, mapping.mappedLogicalSize)
+        }
+        return (rawImage, mapping.mappedLogicalSize)
     }
 
     func captureWindowScreenshot(
@@ -323,7 +508,7 @@ actor AXAccessibilityEngine {
         let format = options.format
         let quality = options.quality
         let overlayNodes = options.overlayNodes
-        let captured = try await captureWindowCGImage(pid: pid)
+        let captured = try await captureWindowCGImage(pid: pid, targetViewport: options.targetViewport)
         var image = captured.image
         let winSize = captured.logicalSize
 

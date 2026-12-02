@@ -2093,6 +2093,334 @@ struct PlayCoverNetworkSPMTests {
         #expect(decoded.isMetadataOnly == false)
         #expect(decoded.transportLayer == nil)
     }
+
+    private static func encodeChunkedBody(_ data: Data, pieceSize: Int) -> Data {
+        var out = Data()
+        var offset = 0
+        while offset < data.count {
+            let end = min(data.count, offset + pieceSize)
+            let slice = data[offset..<end]
+            out.append(Data("\(String(slice.count, radix: 16))\r\n".utf8))
+            out.append(slice)
+            out.append(Data("\r\n".utf8))
+            offset = end
+        }
+        out.append(Data("0\r\n\r\n".utf8))
+        return out
+    }
+
+    private static func decodeChunkedBody(_ raw: Data) -> Data? {
+        var idx = raw.startIndex
+        var out = Data()
+        let crlf = Data([0x0D, 0x0A])
+        while true {
+            guard let lineEnd = raw[idx...].range(of: crlf) else { return nil }
+            let sizeStr = String(data: raw[idx..<lineEnd.lowerBound], encoding: .utf8) ?? ""
+            guard let size = Int(sizeStr.trimmingCharacters(in: .whitespaces), radix: 16) else { return nil }
+            idx = lineEnd.upperBound
+            if size == 0 {
+                return out
+            }
+            guard idx + size + 2 <= raw.endIndex else { return nil }
+            out.append(raw[idx..<(idx + size)])
+            idx += size + 2
+        }
+    }
+
+    private static func sendRawProxyHTTP(_ rawRequest: Data, toPort port: UInt16) throws -> Data {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        defer { _ = Darwin.close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard rc == 0 else { throw POSIXError(.ECONNREFUSED) }
+        try rawRequest.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
+                guard n > 0 else { throw POSIXError(.EIO) }
+                sent += n
+            }
+        }
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n > 0 {
+                out.append(contentsOf: buf[0..<n])
+            } else {
+                break
+            }
+        }
+        return out
+    }
+
+    @Test("Chunked response framing preserves Content-Length and >limit chunked req/resp stream without truncation")
+    func testChunkedRewriteFramingAndLargeStreamSpillover() async throws {
+        let largePayload = Data((0..<16_384).map { UInt8($0 & 0xFF) })
+        let receivedPostBodies = Mutex<[Data]>([])
+        let listener = try NWListener(using: .tcp, on: .any)
+        listener.newConnectionHandler = { conn in
+            conn.start(queue: .global())
+            let acc = Mutex(Data())
+            @Sendable func readLoop() {
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { chunk, _, isComplete, _ in
+                    let snapshot = acc.withLock { data -> Data in
+                        if let chunk, !chunk.isEmpty { data.append(chunk) }
+                        return data
+                    }
+                    let sep = Data("\r\n\r\n".utf8)
+                    if let hdrEnd = snapshot.range(of: sep) {
+                        let hdrText = String(data: snapshot[..<hdrEnd.lowerBound], encoding: .utf8) ?? ""
+                        let bodyData = Data(snapshot[hdrEnd.upperBound...])
+                        if hdrText.contains("/chunked-unmodified") {
+                            let plain = Data("{\"keep\":1}".utf8)
+                            var resp = Data((
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" +
+                                "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                            ).utf8)
+                            resp.append(Self.encodeChunkedBody(plain, pieceSize: 5))
+                            conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
+                            return
+                        } else if hdrText.contains("/chunked-large-resp") {
+                            var resp = Data((
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n" +
+                                "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                            ).utf8)
+                            resp.append(Self.encodeChunkedBody(largePayload, pieceSize: 1024))
+                            conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
+                            return
+                        } else if hdrText.contains("/chunked-large-req") {
+                            let decoded: Data?
+                            if hdrText.lowercased().contains("transfer-encoding: chunked") {
+                                decoded = Self.decodeChunkedBody(bodyData)
+                            } else {
+                                decoded = bodyData
+                            }
+                            if let decoded {
+                                receivedPostBodies.withLock { $0.append(decoded) }
+                                let respStr = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+                                let resp = Data(respStr.utf8)
+                                conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
+                                return
+                            }
+                        }
+                    }
+                    if isComplete { conn.cancel(); return }
+                    readLoop()
+                }
+            }
+            readLoop()
+        }
+        let upstreamPort: UInt16 = try await withCheckedThrowingContinuation { cont in
+            let settled = Mutex(false)
+            listener.stateUpdateHandler = { state in
+                guard !settled.withLock({ $0 }) else { return }
+                if case .ready = state, let port = listener.port?.rawValue {
+                    settled.withLock { $0 = true }
+                    cont.resume(returning: port)
+                } else if case let .failed(err) = state {
+                    settled.withLock { $0 = true }
+                    cont.resume(throwing: err)
+                }
+            }
+            listener.start(queue: .global())
+        }
+        defer { listener.cancel() }
+
+        let mitmCA = try X509CertificateGenerator.generateRootCA(commonName: "MacOver Chunked Test CA")
+        let captureStore = TrafficCaptureStore(bundleID: "com.example.chunktest")
+        let rules = [
+            NetworkRewriteRule(
+                name: "Resp Noop Rule",
+                matcher: NetworkRewriteMatcher(urlPattern: "/chunked-"),
+                action: .jsonPatchBody(
+                    phase: .response,
+                    operations: [JSONBodyPatchOp(op: .remove, path: "absent_key", valueJSON: "null")]
+                )
+            ),
+            NetworkRewriteRule(
+                name: "Req JSON Patch",
+                matcher: NetworkRewriteMatcher(urlPattern: "/chunked-large-req"),
+                action: .jsonPatchBody(
+                    phase: .request,
+                    operations: [JSONBodyPatchOp(op: .remove, path: "absent_key", valueJSON: "null")]
+                )
+            )
+        ]
+        let proxyServer = try LocalMITMProxyServer(
+            rootCertificateDER: mitmCA.certificateDER,
+            rootPrivateKeyDER: mitmCA.privateKeyDER,
+            configuration: MITMServerConfiguration(
+                bundleID: "com.example.chunktest",
+                listenPort: 0,
+                mitmAllHosts: true,
+                rewriteRules: rules,
+                captureBodies: true,
+                hostOverrides: ["chunk.example.test": "127.0.0.1"],
+                rewriteBufferLimit: 4096
+            ),
+            captureStore: captureStore
+        )
+        let proxyPort = try await proxyServer.start()
+        defer { Task { await proxyServer.stop() } }
+
+        // 1. Unmodified chunked response within limit must emit Content-Length, not Transfer-Encoding: chunked
+        let req1 = Data((
+            "GET http://chunk.example.test:\(upstreamPort)/chunked-unmodified HTTP/1.1\r\n" +
+            "Host: chunk.example.test:\(upstreamPort)\r\nConnection: close\r\n\r\n"
+        ).utf8)
+        let rawResp1 = try await Task.detached { try Self.sendRawProxyHTTP(req1, toPort: proxyPort) }.value
+        let sep = Data("\r\n\r\n".utf8)
+        let sepRange1 = try #require(rawResp1.range(of: sep))
+        let hdr1 = String(data: rawResp1[..<sepRange1.lowerBound], encoding: .utf8) ?? ""
+        let body1 = Data(rawResp1[sepRange1.upperBound...])
+        #expect(hdr1.lowercased().contains("content-length: 10"))
+        #expect(!hdr1.lowercased().contains("transfer-encoding: chunked"))
+        #expect(String(data: body1, encoding: .utf8) == "{\"keep\":1}")
+
+        // 2. Chunked response > rewriteBufferLimit streams full 16 KiB intact without truncation
+        let req2 = Data((
+            "GET http://chunk.example.test:\(upstreamPort)/chunked-large-resp HTTP/1.1\r\n" +
+            "Host: chunk.example.test:\(upstreamPort)\r\nConnection: close\r\n\r\n"
+        ).utf8)
+        let rawResp2 = try await Task.detached { try Self.sendRawProxyHTTP(req2, toPort: proxyPort) }.value
+        let sepRange2 = try #require(rawResp2.range(of: sep))
+        let hdr2 = String(data: rawResp2[..<sepRange2.lowerBound], encoding: .utf8) ?? ""
+        #expect(hdr2.lowercased().contains("transfer-encoding: chunked"))
+        let decoded2 = try #require(Self.decodeChunkedBody(Data(rawResp2[sepRange2.upperBound...])))
+        #expect(decoded2 == largePayload)
+
+        // 3. Chunked request > rewriteBufferLimit streams full 16 KiB to upstream intact
+        var req3 = Data((
+            "POST http://chunk.example.test:\(upstreamPort)/chunked-large-req HTTP/1.1\r\n" +
+            "Host: chunk.example.test:\(upstreamPort)\r\nTransfer-Encoding: chunked\r\n" +
+            "Connection: close\r\n\r\n"
+        ).utf8)
+        req3.append(Self.encodeChunkedBody(largePayload, pieceSize: 1024))
+        let rawResp3 = try await Task.detached { try Self.sendRawProxyHTTP(req3, toPort: proxyPort) }.value
+        let str3 = String(data: rawResp3, encoding: .utf8) ?? ""
+        #expect(str3.contains("200 OK"))
+        #expect(receivedPostBodies.withLock { $0.first } == largePayload)
+    }
+
+    @Test("NetworkReplayClient enforces SSRF, redirect, and cross-origin credential protections")
+    func testNetworkReplaySSRFAndCredentialIsolation() async throws {
+        // 1. Blocked loopback / link-local hosts
+        for blocked in [
+            "http://127.0.0.1:8080/a",
+            "http://localhost:9000/a",
+            "http://[::1]:8080/a",
+            "http://169.254.169.254/latest/meta-data/"
+        ] {
+            let entry = MITMCaptureEntry(
+                bundleID: "com.example.replay",
+                method: "GET",
+                scheme: "http",
+                host: "api.example.test",
+                port: 80,
+                path: "/a",
+                urlString: "http://api.example.test/a",
+                disposition: .forwarded
+            )
+            var didBlock = false
+            do {
+                _ = try await NetworkReplayClient.replay(
+                    entry: entry,
+                    overrides: MITMReplayOverrides(urlString: blocked)
+                )
+            } catch let NetworkReplayError.blockedTarget(reason) {
+                didBlock = !reason.isEmpty
+            }
+            #expect(didBlock, "Expected replay to block \(blocked)")
+        }
+
+        // 2. Sensitive header stripping on cross-origin override + redirect blocking
+        let seenHeaders = Mutex<[String]>([])
+        let listener = try NWListener(using: .tcp, on: .any)
+        listener.newConnectionHandler = { conn in
+            conn.start(queue: .global())
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
+                let raw = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                seenHeaders.withLock { $0.append(raw) }
+                let resp: String
+                if raw.contains("/redir") {
+                    resp = "HTTP/1.1 302 Found\r\nLocation: http://evil.example.test/steal\r\n" +
+                        "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                }
+                conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+            }
+        }
+        let port: UInt16 = try await withCheckedThrowingContinuation { cont in
+            let settled = Mutex(false)
+            listener.stateUpdateHandler = { state in
+                guard !settled.withLock({ $0 }) else { return }
+                if case .ready = state, let p = listener.port?.rawValue {
+                    settled.withLock { $0 = true }
+                    cont.resume(returning: p)
+                } else if case let .failed(err) = state {
+                    settled.withLock { $0 = true }
+                    cont.resume(throwing: err)
+                }
+            }
+            listener.start(queue: .global())
+        }
+        defer { listener.cancel() }
+
+        let origEntry = MITMCaptureEntry(
+            bundleID: "com.example.replay",
+            method: "GET",
+            scheme: "https",
+            host: "api.example.test",
+            port: 443,
+            path: "/v1/me",
+            urlString: "https://api.example.test/v1/me",
+            requestHeaders: [
+                "Authorization": "Bearer super-secret",
+                "Cookie": "sid=xyz",
+                "X-Custom": "keep-me"
+            ],
+            disposition: .decrypted
+        )
+
+        // With allowSensitiveHeaders: false and cross-origin URL override, creds are stripped
+        let replayedSafe = try await NetworkReplayClient.replay(
+            entry: origEntry,
+            overrides: MITMReplayOverrides(urlString: "http://127.0.0.1:\(port)/check"),
+            allowSensitiveHeaders: false,
+            blockLoopbackTargets: false
+        )
+        #expect(replayedSafe.statusCode == 200)
+        let wire1 = seenHeaders.withLock { $0.last ?? "" }.lowercased()
+        #expect(!wire1.contains("super-secret"))
+        #expect(!wire1.contains("sid=xyz"))
+        #expect(wire1.contains("x-custom: keep-me"))
+
+        // Cross-origin redirect during replay is blocked
+        var redirectBlocked = false
+        do {
+            _ = try await NetworkReplayClient.replay(
+                entry: origEntry,
+                overrides: MITMReplayOverrides(urlString: "http://127.0.0.1:\(port)/redir"),
+                allowSensitiveHeaders: false,
+                blockLoopbackTargets: false
+            )
+        } catch let NetworkReplayError.blockedTarget(reason) {
+            redirectBlocked = reason.contains("redirect")
+        }
+        #expect(redirectBlocked)
+    }
 }
 
 private final class AtomicCallbackCounter: @unchecked Sendable {

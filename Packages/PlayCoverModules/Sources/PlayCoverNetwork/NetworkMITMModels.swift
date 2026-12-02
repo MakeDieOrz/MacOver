@@ -426,6 +426,7 @@ public struct MITMServerConfiguration: Equatable, Sendable {
     public var hostOverrides: [String: String]
     public var blockLoopbackTargets: Bool
     public var requiredProxyAuthToken: String?
+    public var rewriteBufferLimit: Int
 
     public init(
         bundleID: String,
@@ -439,7 +440,8 @@ public struct MITMServerConfiguration: Equatable, Sendable {
         captureBodies: Bool = true,
         hostOverrides: [String: String] = [:],
         blockLoopbackTargets: Bool = false,
-        requiredProxyAuthToken: String? = nil
+        requiredProxyAuthToken: String? = nil,
+        rewriteBufferLimit: Int = 2 * 1024 * 1024
     ) {
         self.bundleID = bundleID
         self.listenPort = listenPort
@@ -453,6 +455,7 @@ public struct MITMServerConfiguration: Equatable, Sendable {
         self.hostOverrides = hostOverrides
         self.blockLoopbackTargets = blockLoopbackTargets
         self.requiredProxyAuthToken = requiredProxyAuthToken
+        self.rewriteBufferLimit = rewriteBufferLimit
     }
 }
 

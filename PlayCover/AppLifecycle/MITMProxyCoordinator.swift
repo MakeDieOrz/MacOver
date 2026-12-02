@@ -82,7 +82,9 @@ final class MITMProxyCoordinator {
     func replay(
         entryID: UUID,
         for bundleID: String,
-        overrides: MITMReplayOverrides = MITMReplayOverrides()
+        overrides: MITMReplayOverrides = MITMReplayOverrides(),
+        allowSensitiveHeaders: Bool = false,
+        blockLoopbackTargets: Bool = true
     ) async throws -> MITMCaptureEntry {
         let store = captureStore(for: bundleID)
         let cachedEntry = capturedEntries[bundleID]?.first(where: { $0.id == entryID })
@@ -94,7 +96,9 @@ final class MITMProxyCoordinator {
             entry: targetEntry,
             overrides: overrides,
             upstreamCustomAnchorDERs: customAnchors,
-            captureStore: store
+            captureStore: store,
+            allowSensitiveHeaders: allowSensitiveHeaders,
+            blockLoopbackTargets: blockLoopbackTargets
         )
         if observerTasks[bundleID] == nil {
             capturedEntries[bundleID] = store.entries()

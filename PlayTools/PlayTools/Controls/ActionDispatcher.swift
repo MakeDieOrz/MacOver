@@ -181,7 +181,11 @@ public final class ActionDispatcher: Sendable {
     static public func invalidateNonButtonActions() {
         let currentActions = state.withLock { $0.actions }
         for action in currentActions
-        where !(action is ButtonAction || action is JoystickAction) {
+        where PTActionInvalidationPolicy.shouldInvalidateOnModeSwitch(
+            isButtonAction: action is ButtonAction,
+            isDraggableButtonAction: action is DraggableButtonAction,
+            isJoystickAction: action is JoystickAction
+        ) {
             action.invalidate()
         }
     }

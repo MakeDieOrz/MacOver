@@ -667,4 +667,38 @@ struct LaunchGuardsTests {
         let restored = try Data(contentsOf: idleKey.decryptedKeyDB)
         #expect(restored == originalIdlePayload)
     }
+
+    @Test func axContentViewportMappingCropsTitlebarAndScalesToGuestViewport() {
+        // Explicit AX content frame excludes 28pt titlebar on Retina 2x window
+        let explicit = AXAccessibilityEngine.resolveContentViewportMapping(
+            windowFrame: CGRect(x: 100, y: 100, width: 986, height: 644),
+            imagePixelSize: CGSize(width: 1972, height: 1288),
+            axContentFrame: CGRect(x: 100, y: 128, width: 986, height: 616),
+            axTitlebarHeight: nil,
+            targetViewport: CGSize(width: 1280, height: 800)
+        )
+        #expect(explicit.cropPixelRect == CGRect(x: 0, y: 56, width: 1972, height: 1232))
+        #expect(explicit.mappedLogicalSize == CGSize(width: 1280, height: 800))
+
+        // Catalyst ~0.77x window without AX permission infers titlebar height from aspect/viewport
+        let inferred = AXAccessibilityEngine.resolveContentViewportMapping(
+            windowFrame: CGRect(x: 0, y: 0, width: 986, height: 644),
+            imagePixelSize: CGSize(width: 986, height: 644),
+            axContentFrame: nil,
+            axTitlebarHeight: nil,
+            targetViewport: CGSize(width: 1280, height: 800)
+        )
+        #expect(inferred.cropPixelRect.minY >= 27 && inferred.cropPixelRect.minY <= 29)
+        #expect(inferred.mappedLogicalSize == CGSize(width: 1280, height: 800))
+
+        // Fullscreen / borderless window (1280x800 vs 1280x800) applies zero crop
+        let borderless = AXAccessibilityEngine.resolveContentViewportMapping(
+            windowFrame: CGRect(x: 0, y: 0, width: 1280, height: 800),
+            imagePixelSize: CGSize(width: 2560, height: 1600),
+            axContentFrame: nil,
+            axTitlebarHeight: nil,
+            targetViewport: CGSize(width: 1280, height: 800)
+        )
+        #expect(borderless.cropPixelRect == CGRect(x: 0, y: 0, width: 2560, height: 1600))
+    }
 }

@@ -918,6 +918,7 @@ final class MCPHostCoordinator {
             }
         }
 
+        let targetViewport = resolvedViewport(for: app, bridgeSession: bridgeHub.sessionInfo(for: bundleID))
         do {
             let options = ScreenshotCaptureOptions(
                 clipRect: resolvedClipRect,
@@ -925,7 +926,8 @@ final class MCPHostCoordinator {
                 format: format,
                 quality: quality,
                 overlayNodes: overlayNodes,
-                drawGrid: drawGrid
+                drawGrid: drawGrid,
+                targetViewport: CGSize(width: targetViewport.width, height: targetViewport.height)
             )
             let shot = try await axEngine.captureWindowScreenshot(pid: pid, options: options)
             let meta = "screenshot px=\(shot.pixelWidth)x\(shot.pixelHeight)"
@@ -1084,7 +1086,13 @@ final class MCPHostCoordinator {
             }
             let overrides = parseReplayOverrides(args["overrides"]?.objectValue)
             do {
-                let replayed = try await mitm.replay(entryID: targetID, for: bundleID, overrides: overrides)
+                let replayed = try await mitm.replay(
+                    entryID: targetID,
+                    for: bundleID,
+                    overrides: overrides,
+                    allowSensitiveHeaders: allowSecrets,
+                    blockLoopbackTargets: true
+                )
                 let safeURL = HeaderRedactor.redactURL(replayed.urlString, allowSensitiveHeaders: allowSecrets)
                 return .json(.object([
                     "id": .string(replayed.id.uuidString),
@@ -2088,8 +2096,11 @@ final class MCPHostCoordinator {
         resolvedViewport(for: app, bridgeSession: bridgeHub.sessionInfo(for: app.info.bundleIdentifier))
     }
 
-    func captureWindowCGImageForInternalUse(pid: pid_t) async throws -> (image: CGImage, logicalSize: CGSize) {
-        try await axEngine.captureWindowCGImage(pid: pid)
+    func captureWindowCGImageForInternalUse(
+        pid: pid_t,
+        targetViewport: CGSize? = nil
+    ) async throws -> (image: CGImage, logicalSize: CGSize) {
+        try await axEngine.captureWindowCGImage(pid: pid, targetViewport: targetViewport)
     }
 
     func captureCompactedSnapshot(
@@ -2099,6 +2110,15 @@ final class MCPHostCoordinator {
     ) async throws -> CompactedUISnapshot {
         let raw = try await captureRawTree(bundleID: bundleID, pid: pid, sourceArg: nil)
         return revisionStore.record(rawSnapshot: raw, query: query).current
+    }
+
+    func captureTransientCompactedSnapshot(
+        bundleID: String,
+        pid: pid_t,
+        query: UISnapshotQuery = UISnapshotQuery(interactiveOnly: false)
+    ) async throws -> CompactedUISnapshot {
+        let raw = try await captureRawTree(bundleID: bundleID, pid: pid, sourceArg: nil)
+        return AXTreeCompactor.compact(snapshot: raw, query: query, revision: 0)
     }
 
     func sendKeyToApp(app: PlayApp, pid: pid_t, key: String, modifiers: [String]) async throws {
@@ -2285,7 +2305,13 @@ final class MCPHostCoordinator {
             }
         }
         let overrides = parseReplayOverrides(overrideRaw)
-        let replayed = try await mitm.replay(entryID: entry.id, for: bundleID, overrides: overrides)
+        let replayed = try await mitm.replay(
+            entryID: entry.id,
+            for: bundleID,
+            overrides: overrides,
+            allowSensitiveHeaders: preferences.allowSensitiveHeaders,
+            blockLoopbackTargets: true
+        )
         return formatNetworkExtract(replayed, filter: filter, args: args)
     }
 
@@ -2354,20 +2380,41 @@ final class MCPHostCoordinator {
         sourceArg: String?
     ) async throws -> RawUITreeSnapshot {
         let preferred = sourceArg ?? "auto"
-        let hasBridge = bridgeHub.sessionInfo(for: bundleID) != nil
+        let bridgeSession = bridgeHub.sessionInfo(for: bundleID)
+        let hasBridge = bridgeSession != nil
+        let targetVP: CGSize? = {
+            if let bridgeSession,
+               bridgeSession.hasLiveViewport,
+               bridgeSession.logicalWidth > 0,
+               bridgeSession.logicalHeight > 0 {
+                return CGSize(width: bridgeSession.logicalWidth, height: bridgeSession.logicalHeight)
+            }
+            if let app = findApp(bundleID: bundleID) {
+                let vp = resolvedViewport(for: app, bridgeSession: bridgeSession)
+                if vp.width > 0 && vp.height > 0 {
+                    return CGSize(width: vp.width, height: vp.height)
+                }
+            }
+            return nil
+        }()
         let axReady = refreshAXTrustStatus(prompt: false)
 
         if preferred == "bridge" {
             return try await fetchBridgeTreeWithWebDOM(bundleID: bundleID)
         }
         if preferred == "ax" {
-            return try await axEngine.captureTree(pid: pid, bundleID: bundleID)
+            return try await axEngine.captureTree(pid: pid, bundleID: bundleID, targetViewport: targetVP)
         }
 
         // Transparent multi-engine cascade for preferred == "auto":
         // 1. Host AX if granted and rich enough
         var bestNativeSnap: RawUITreeSnapshot?
-        if axReady, let axSnap = try? await axEngine.captureTree(pid: pid, bundleID: bundleID) {
+        if axReady,
+           let axSnap = try? await axEngine.captureTree(
+               pid: pid,
+               bundleID: bundleID,
+               targetViewport: targetVP
+           ) {
             bestNativeSnap = axSnap
             if AXTreeCompactor.meaningfulInteractiveCount(in: axSnap.root) >= 2 && !axSnap.isCanvasOnlyHint {
                 return axSnap
@@ -2389,7 +2436,8 @@ final class MCPHostCoordinator {
         }
 
         // 3. Zero-vision-token local Vision OCR fallback for Metal / game / Flutter / sparse screens
-        if let captured = try? await axEngine.captureWindowCGImage(pid: pid),
+        let ocrTargetVP: CGSize? = bestNativeSnap.map { CGSize(width: $0.width, height: $0.height) } ?? targetVP
+        if let captured = try? await axEngine.captureWindowCGImage(pid: pid, targetViewport: ocrTargetVP),
            let ocrNodes = try? await MCPVisualPerceptionEngine.recognizeTextNodes(
                image: captured.image,
                logicalSize: captured.logicalSize
