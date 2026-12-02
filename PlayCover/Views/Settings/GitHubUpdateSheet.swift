@@ -13,10 +13,12 @@ struct GitHubUpdateSheet: View {
 
     var body: some View {
         if let release = updaterViewModel.availableGitHubRelease {
+            let preferredLocale = Locale.preferredLanguages.first ?? Locale.current.identifier
             let notes = GitHubReleaseUpdateParser.localizedNotesSummary(
                 from: release.body,
-                localeIdentifier: Locale.current.identifier
+                localeIdentifier: preferredLocale
             )
+            let displayNotes = notes.isEmpty ? release.title : notes
             VStack(alignment: .leading, spacing: MCSpacing.large) {
                 HStack(alignment: .center, spacing: MCSpacing.medium) {
                     Image(nsImage: NSApplication.shared.applicationIconImage)
@@ -46,13 +48,12 @@ struct GitHubUpdateSheet: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     ScrollView {
-                        Text(verbatim: notes.isEmpty ? release.title : notes)
-                            .font(.callout)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(MCSpacing.medium)
+                        GitHubReleaseNotesMarkdownView(
+                            markdown: displayNotes,
+                            releaseTag: release.tagName
+                        )
                     }
-                    .frame(minHeight: 160, maxHeight: 280)
+                    .frame(minHeight: 180, maxHeight: 320)
                     .background(
                         RoundedRectangle(cornerRadius: MCRadius.card, style: .continuous)
                             .fill(Color.primary.opacity(0.05))
@@ -94,5 +95,120 @@ struct GitHubUpdateSheet: View {
             .padding(MCSpacing.xLarge)
             .frame(width: 560)
         }
+    }
+}
+
+private struct GitHubReleaseNotesMarkdownView: View {
+    let markdown: String
+    let releaseTag: String
+
+    private var blocks: [GitHubReleaseNotesBlock] {
+        GitHubReleaseUpdateParser.parseMarkdownBlocks(from: markdown)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MCSpacing.small) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                blockView(for: block, isFirst: index == 0)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(MCSpacing.medium)
+        .textSelection(.enabled)
+    }
+
+    @ViewBuilder
+    private func blockView(for block: GitHubReleaseNotesBlock, isFirst: Bool) -> some View {
+        switch block {
+        case let .heading(level, text):
+            Text(styledInlineText(text, isCodeFontScaledForHeading: level <= 2))
+                .font(headingFont(for: level))
+                .padding(.top, isFirst ? 0 : MCSpacing.xxSmall)
+                .fixedSize(horizontal: false, vertical: true)
+        case let .paragraph(text):
+            Text(styledInlineText(text))
+                .font(.callout)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+        case let .bulletItem(indent, text):
+            HStack(alignment: .firstTextBaseline, spacing: MCSpacing.xSmall) {
+                Text(verbatim: indent == 0 ? "•" : "◦")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Text(styledInlineText(text))
+                    .font(.callout)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, CGFloat(min(indent, 4)) * 14)
+        case let .orderedItem(indent, ordinal, text):
+            HStack(alignment: .firstTextBaseline, spacing: MCSpacing.xSmall) {
+                Text(verbatim: "\(ordinal).")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Text(styledInlineText(text))
+                    .font(.callout)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, CGFloat(min(indent, 4)) * 14)
+        case let .codeBlock(_, code):
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(verbatim: code)
+                    .font(MCTypography.captionMono)
+                    .fixedSize(horizontal: true, vertical: true)
+            }
+            .padding(MCSpacing.small)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                    .fill(Color.primary.opacity(0.06))
+            )
+        case let .blockquote(text):
+            HStack(alignment: .top, spacing: MCSpacing.small) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.6))
+                    .frame(width: 3)
+                Text(styledInlineText(text))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        case .divider:
+            Divider()
+                .padding(.vertical, MCSpacing.xxSmall)
+        }
+    }
+
+    private func headingFont(for level: Int) -> Font {
+        if level <= 2 {
+            return .headline
+        }
+        if level == 3 {
+            return .subheadline.weight(.semibold)
+        }
+        return .callout.weight(.semibold)
+    }
+
+    private func styledInlineText(
+        _ raw: String,
+        isCodeFontScaledForHeading: Bool = false
+    ) -> AttributedString {
+        var attributed = GitHubReleaseUpdateParser.renderInlineMarkdown(
+            raw,
+            releaseTag: releaseTag
+        )
+        let codeFont = isCodeFontScaledForHeading
+            ? Font.system(.headline, design: .monospaced)
+            : Font.system(.callout, design: .monospaced)
+        let runs = Array(attributed.runs)
+        for run in runs {
+            if let intent = run.inlinePresentationIntent, intent.contains(.code) {
+                attributed[run.range].font = codeFont
+                attributed[run.range].backgroundColor = Color.primary.opacity(0.08)
+            }
+        }
+        return attributed
     }
 }

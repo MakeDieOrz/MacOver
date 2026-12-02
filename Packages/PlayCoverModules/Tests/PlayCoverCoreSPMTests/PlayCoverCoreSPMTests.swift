@@ -1074,6 +1074,146 @@ struct PlayCoverCoreSPMTests {
     }
 
     @Test
+    func gitHubReleaseNotesMarkdownParsingAndInlineRendering() throws {
+        // 1. Multi-language extraction ignores `---` inside code fences and trailing whitespace after `---`
+        let rawNotes = """
+        ## MacOver v1.0.13
+
+        ```bash
+        echo "before"
+        ---
+        echo "after"
+        ```
+
+        English notes.
+
+        ### Full Changelog
+        https://example.com/compare
+        ---\("   ")
+        ## 简体中文
+
+        本次带来**虚拟定位模拟（`PTLocationVirtualizer` / `PTWebKitScripts`）：**
+
+        * 支持 **图片、二维码、循环视频** 喂流
+          * 扩展命令 `macover_ext` 与 [authoring.md](docs/guides/authoring.md)
+
+        1. 第一项说明
+        2. 第二项说明
+
+        > 引用提示 **v1.0.14：**修复若干问题
+
+        ```bash
+        xattr -cr /Applications/MacOver.app
+        ```
+
+        ### 安装与校验
+        shasum -a 256 MacOver.dmg
+        ---
+        ## 日本語
+
+        日本語セクション
+        """
+
+        let zhNotes = GitHubReleaseUpdateParser.localizedNotesSummary(
+            from: rawNotes,
+            localeIdentifier: "zh-Hans-CN"
+        )
+        #expect(zhNotes.contains("## 简体中文"))
+        #expect(zhNotes.contains("虚拟定位模拟"))
+        #expect(!zhNotes.contains("shasum"))
+        #expect(!zhNotes.contains("日本語セクション"))
+
+        let enNotes = GitHubReleaseUpdateParser.localizedNotesSummary(
+            from: rawNotes,
+            localeIdentifier: "en_US"
+        )
+        #expect(enNotes.contains("echo \"after\""))
+        #expect(enNotes.contains("English notes."))
+        #expect(!enNotes.contains("compare"))
+
+        // 2. Truncation respects complete lines and never leaves unclosed fenced code blocks
+        let longBody = (["## 简体中文", "概览说明", "```bash"]
+            + Array(repeating: "echo line_of_command_output_0123456789_0123456789", count: 95)
+            + ["```"]).joined(separator: "\n")
+        let truncated = GitHubReleaseUpdateParser.localizedNotesSummary(
+            from: longBody,
+            localeIdentifier: "zh_CN"
+        )
+        #expect(truncated.hasSuffix("\n..."))
+        #expect(!truncated.contains("```bash"))
+
+        // 3. Block parsing covers headings, bullets, nested bullets, ordered items, code blocks, quotes, dividers
+        let blocksMarkdown = zhNotes + "\n---\n结尾段落"
+        let blocks = GitHubReleaseUpdateParser.parseMarkdownBlocks(from: blocksMarkdown)
+        #expect(blocks.contains(.heading(level: 2, text: "简体中文")))
+        #expect(blocks.contains(.bulletItem(indent: 0, text: "支持 **图片、二维码、循环视频** 喂流")))
+        let expectedSubItem = "扩展命令 `macover_ext` 与 [authoring.md](docs/guides/authoring.md)"
+        #expect(blocks.contains(.bulletItem(indent: 1, text: expectedSubItem)))
+        #expect(blocks.contains(.orderedItem(indent: 0, ordinal: "1", text: "第一项说明")))
+        #expect(blocks.contains(.blockquote("引用提示 **v1.0.14：**修复若干问题")))
+        #expect(blocks.contains(.codeBlock(language: "bash", code: "xattr -cr /Applications/MacOver.app")))
+        #expect(blocks.contains(.divider))
+        #expect(blocks.contains(.paragraph("结尾段落")))
+
+        // 4. Inline rendering handles CJK punctuation next to `**`, nested code spans, and underscores
+        let cjkCases = [
+            "**（测试）**你好",
+            "**v1.0.14：**修复若干问题",
+            "本次**`PlayTools`**更新",
+            "**虚拟定位模拟（`PTLocationVirtualizer` / `PTWebKitScripts`）：**"
+        ]
+        for sample in cjkCases {
+            let attr = GitHubReleaseUpdateParser.renderInlineMarkdown(sample)
+            let plain = String(attr.characters)
+            #expect(!plain.contains("**"))
+            #expect(!plain.contains("`"))
+            let hasBold = attr.runs.contains {
+                $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true
+            }
+            #expect(hasBold)
+        }
+
+        let codeInsideBold = GitHubReleaseUpdateParser.renderInlineMarkdown("本次**`PlayTools`**更新")
+        let playToolsRun = codeInsideBold.runs.first {
+            String(codeInsideBold[$0.range].characters) == "PlayTools"
+        }
+        #expect(playToolsRun?.inlinePresentationIntent?.contains(.stronglyEmphasized) == true)
+        #expect(playToolsRun?.inlinePresentationIntent?.contains(.code) == true)
+
+        // Snake-case identifiers stay literal without emphasis
+        let snakeAttr = GitHubReleaseUpdateParser.renderInlineMarkdown("扩展 `macover_ext` 与 foo_bar_baz 参数")
+        let plainSnake = String(snakeAttr.characters)
+        #expect(plainSnake.contains("macover_ext"))
+        #expect(plainSnake.contains("foo_bar_baz"))
+        #expect(!snakeAttr.runs.contains { $0.inlinePresentationIntent?.contains(.emphasized) == true })
+
+        // 5. Link resolution: relative repo paths, bare autolinks, and unsafe scheme rejection
+        let linkSample = "见 [app-extension-authoring.md](docs/guides/app-extension-authoring.md) "
+            + "与 https://github.com/MakeDieOrz/MacOver。"
+        let linkAttr = GitHubReleaseUpdateParser.renderInlineMarkdown(
+            linkSample,
+            releaseTag: "v1.0.13"
+        )
+        let relRun = linkAttr.runs.first {
+            String(linkAttr[$0.range].characters) == "app-extension-authoring.md"
+        }
+        #expect(
+            relRun?.link?.absoluteString
+                == "https://github.com/MakeDieOrz/MacOver/blob/v1.0.13/docs/guides/app-extension-authoring.md"
+        )
+        let autoRun = linkAttr.runs.first {
+            String(linkAttr[$0.range].characters) == "https://github.com/MakeDieOrz/MacOver"
+        }
+        #expect(autoRun?.link?.absoluteString == "https://github.com/MakeDieOrz/MacOver")
+
+        let unsafeAttr = GitHubReleaseUpdateParser.renderInlineMarkdown(
+            "[bad1](javascript:alert(1)) [bad2](../secret.txt)",
+            releaseTag: "v1.0.13"
+        )
+        #expect(!unsafeAttr.runs.contains { $0.link != nil })
+    }
+
+    @Test
     func coordinateConverterAndVirtualSimulationSettings() throws {
         // Out-of-China coordinates pass through unchanged
         let sfWGS = CoordinateConverter.wgs84ToGcj02(latitude: 37.334606, longitude: -122.009102)
