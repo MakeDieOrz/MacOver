@@ -186,6 +186,27 @@ final class RunningAppsMonitor {
 
     // MARK: - Public Coordination API
 
+    var activeBundleIdentifiers: Set<String> {
+        var ids: Set<String> = []
+        for (bundleURL, tracked) in trackedByBundleURL where !tracked.runningApplication.isTerminated {
+            if let bid = tracked.runningApplication.bundleIdentifier, !bid.isEmpty {
+                ids.insert(bid)
+            } else if let bid = tracked.app?.info.bundleIdentifier, !bid.isEmpty {
+                ids.insert(bid)
+            } else if let bid = Bundle(url: bundleURL)?.bundleIdentifier, !bid.isEmpty {
+                ids.insert(bid)
+            }
+        }
+        for (bundleURL, pending) in pendingHostLaunches {
+            if let bid = pending.app?.info.bundleIdentifier, !bid.isEmpty {
+                ids.insert(bid)
+            } else if let bid = Bundle(url: bundleURL)?.bundleIdentifier, !bid.isEmpty {
+                ids.insert(bid)
+            }
+        }
+        return ids
+    }
+
     func startObservingWorkspace() {
         guard !isStarted else { return }
         isStarted = true

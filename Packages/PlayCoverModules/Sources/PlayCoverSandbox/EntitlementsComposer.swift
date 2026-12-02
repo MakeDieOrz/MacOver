@@ -567,6 +567,10 @@ public enum EntitlementsComposer {
                 let chainOps = "file* file-read* file-write* file-write-data " +
                     "file-read-metadata file-test-existence file-ioctl"
                 sandboxProfile.append("(allow \(chainOps) \(playChainFilters))")
+                // Issue #14: block symlink creation on PlayChain DB / WAL / SHM / journal paths
+                sandboxProfile.append(
+                    "(deny file-write-create (require-all (vnode-type SYMLINK) (require-any \(playChainFilters))))"
+                )
             }
 
             if allowTelemetryShm {

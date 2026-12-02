@@ -429,7 +429,17 @@ nonisolated class Installer {
             throw PlayCoverError.infoPlistNotFound
         }
 
-        return BaseApp(appUrl: url)
+        let app = BaseApp(appUrl: url)
+        let executableName = app.info.executableName
+        guard !executableName.isEmpty,
+              executableName != ".",
+              executableName != "..",
+              !executableName.contains("/"),
+              !executableName.contains("\\"),
+              !executableName.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            throw PlayCoverError.appCorrupted
+        }
+        return app
     }
 
     private static let nonExecutableAssetExtensions: Set<String> = [

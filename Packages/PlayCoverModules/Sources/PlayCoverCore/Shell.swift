@@ -98,25 +98,51 @@ public class Shell {
                 "MetalForceHudEnabled", "-bool", String(enabled))
     }
 
+    public static func posixSingleQuoted(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    static func containsControlCharacters(_ value: String) -> Bool {
+        value.unicodeScalars.contains { scalar in
+            scalar.value < 0x20 || scalar.value == 0x7F
+        }
+    }
+
+    public static func buildLLDBTerminalCommand(for url: URL) throws -> String {
+        let path = url.path
+        guard !path.isEmpty, !containsControlCharacters(path) else {
+            throw PlayCoverError.appCorrupted
+        }
+        return "/usr/bin/lldb -o run \(posixSingleQuoted(path)) -o exit"
+    }
+
+    public static func buildLLDBAppleScript(for url: URL) throws -> String {
+        let command = try buildLLDBTerminalCommand(for: url)
+        let escapedForAppleScript = command
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return """
+            tell app "Terminal"
+                reopen
+                activate
+                do script "\(escapedForAppleScript)"
+            end tell
+        """
+    }
+
     public static func lldb(
         _ url: URL,
         withTerminalWindow: Bool = false,
         onExit: (@Sendable (Bool) -> Void)? = nil
     ) throws {
+        guard !url.path.isEmpty, !containsControlCharacters(url.path) else {
+            throw PlayCoverError.appCorrupted
+        }
+        let osascript = withTerminalWindow ? try buildLLDBAppleScript(for: url) : nil
         Task(priority: .utility) {
             var launchedSuccessfully = false
             do {
-                if withTerminalWindow {
-                    let command = "/usr/bin/lldb -o run \(url.esc) -o exit"
-                        .replacingOccurrences(of: "\\", with: "\\\\")
-                        .replacingOccurrences(of: "\"", with: "\\\"")
-                    let osascript = """
-                        tell app "Terminal"
-                            reopen
-                            activate
-                            do script "\(command)"
-                        end tell
-                    """
+                if let osascript {
                     let appleScript = NSAppleScript(source: osascript)
                     var possibleError: NSDictionary?
                     appleScript?.executeAndReturnError(&possibleError)

@@ -16,7 +16,24 @@ public extension String {
         for char in esc {
             str = str.replacingOccurrences(of: char, with: "\\" + char)
         }
-        return str
+        // Issue #15: escape/neutralize ASCII control characters so newlines/CR/tabs/NUL cannot split shell commands.
+        var sanitized = ""
+        sanitized.reserveCapacity(str.count)
+        for scalar in str.unicodeScalars {
+            switch scalar.value {
+            case 0x0A:
+                sanitized.append("\\n")
+            case 0x0D:
+                sanitized.append("\\r")
+            case 0x09:
+                sanitized.append("\\t")
+            case 0x00..<0x20, 0x7F:
+                sanitized.append(String(format: "\\x%02x", scalar.value))
+            default:
+                sanitized.unicodeScalars.append(scalar)
+            }
+        }
+        return sanitized
     }
 
     func copyToClipBoard() {

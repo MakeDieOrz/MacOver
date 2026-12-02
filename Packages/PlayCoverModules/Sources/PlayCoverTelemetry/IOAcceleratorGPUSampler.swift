@@ -17,8 +17,7 @@ public enum IOAcceleratorGPUSampler {
             let status = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator)
             if status == KERN_SUCCESS {
                 defer { IOObjectRelease(iterator) }
-                var service = IOIteratorNext(iterator)
-                while service != 0 {
+                while case let service = IOIteratorNext(iterator), service != 0 {
                     defer { IOObjectRelease(service) }
                     if let props = copyProperties(for: service) {
                         if let model = (props["Model"] as? String) ?? (props["IOClass"] as? String),
@@ -44,7 +43,6 @@ public enum IOAcceleratorGPUSampler {
                             }
                         }
                     }
-                    service = IOIteratorNext(iterator)
                 }
             }
         }

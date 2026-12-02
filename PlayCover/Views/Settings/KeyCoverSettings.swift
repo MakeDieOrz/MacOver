@@ -58,7 +58,8 @@ struct KeyCoverSettings: View {
                         .foregroundStyle(.secondary)
 
                         Button("keycover.button.lockAll") {
-                            dependencies.keyCover.lockAllChainsAsync()
+                            let runningIDs = dependencies.runningAppsMonitor.activeBundleIdentifiers
+                            dependencies.keyCover.lockAllChainsAsync(excluding: runningIDs)
                         }
                         .disabled(!keyCoverObserved.keyCoverEnabled)
                     }

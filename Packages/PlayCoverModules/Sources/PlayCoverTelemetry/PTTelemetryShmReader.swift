@@ -254,14 +254,26 @@ public enum PTTelemetryShmReader {
         head: UInt32,
         tail: UInt32
     ) -> [TelemetryRingEvent] {
-        guard head > tail else { return [] }
-        let rawCount = head - tail
-        let available = Int(min(UInt32(ringCapacity), rawCount))
-        let startIdx = head - UInt32(available)
+        guard head != tail else { return [] }
+        let startIndex: Int
+        let available: Int
+        if Int(head) < ringCapacity && Int(tail) < ringCapacity {
+            available = head >= tail
+                ? Int(head - tail)
+                : (ringCapacity - Int(tail) + Int(head))
+            startIndex = Int(tail)
+        } else if head > tail {
+            let rawCount = head - tail
+            available = Int(min(UInt32(ringCapacity), rawCount))
+            startIndex = Int((head - UInt32(available)) % UInt32(ringCapacity))
+        } else {
+            return []
+        }
+        guard available > 0 else { return [] }
         var events: [TelemetryRingEvent] = []
         events.reserveCapacity(available)
         for offset in 0..<available {
-            let slot = Int((startIdx + UInt32(offset)) % UInt32(ringCapacity))
+            let slot = (startIndex + offset) % ringCapacity
             let evOffset = 1088 + slot * 32
             let ts = loadLE(base, offset: evOffset, as: UInt64.self)
             let kind = loadLE(base, offset: evOffset + 8, as: UInt32.self)

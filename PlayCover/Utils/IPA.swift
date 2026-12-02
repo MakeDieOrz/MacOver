@@ -109,7 +109,8 @@ nonisolated enum SafeIPAExtractor {
               rawName.utf8.count <= maxEntryPathLength,
               !rawName.contains("\0"),
               !rawName.contains("\\"),
-              !rawName.hasPrefix("/") else {
+              !rawName.hasPrefix("/"),
+              !rawName.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
             throw PlayCoverError.appCorrupted
         }
         let isDir = rawName.hasSuffix("/")

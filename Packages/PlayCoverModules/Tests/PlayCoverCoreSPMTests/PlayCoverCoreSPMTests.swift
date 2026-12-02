@@ -1333,4 +1333,90 @@ struct PlayCoverCoreSPMTests {
         base.virtualLocationEnabled = false
         #expect(decoded.restartRequiredChanges(comparedTo: base).isEmpty)
     }
+
+    @Test
+    func keyCoverVaultRejectsSymlinksOnEncryptAndDecrypt() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KeyCoverSymlink-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let targetSecret = tmpDir.appendingPathComponent("host-secret.txt")
+        try Data("sensitive-host-data".utf8).write(to: targetSecret)
+
+        // Case 1: .db itself is a symlink
+        let symDBKey = KeyCoverKey(appBundleID: "com.example.symdb", playChainDirectory: tmpDir)
+        try FileManager.default.createSymbolicLink(at: symDBKey.decryptedKeyDB, withDestinationURL: targetSecret)
+        var didThrowDB = false
+        do {
+            try symDBKey.encryptKeyDB(plainTextKey: "passphrase-123")
+        } catch {
+            didThrowDB = true
+        }
+        #expect(didThrowDB)
+
+        // Case 2: .db-wal sidecar is a symlink while .db is regular
+        let symWalKey = KeyCoverKey(appBundleID: "com.example.symwal", playChainDirectory: tmpDir)
+        try Data("plain-db-content".utf8).write(to: symWalKey.decryptedKeyDB)
+        let walURL = URL(fileURLWithPath: symWalKey.decryptedKeyDB.path + "-wal")
+        try FileManager.default.createSymbolicLink(at: walURL, withDestinationURL: targetSecret)
+        var didThrowWal = false
+        do {
+            try symWalKey.encryptKeyDB(plainTextKey: "passphrase-123")
+        } catch {
+            didThrowWal = true
+        }
+        #expect(didThrowWal)
+
+        // Case 3: encrypted .keyCover file is a symlink
+        let symEncKey = KeyCoverKey(appBundleID: "com.example.symenc", playChainDirectory: tmpDir)
+        try FileManager.default.createSymbolicLink(at: symEncKey.encryptedKeyDB, withDestinationURL: targetSecret)
+        var didThrowEnc = false
+        do {
+            try symEncKey.decryptKeyDB(plainTextKey: "passphrase-123")
+        } catch {
+            didThrowEnc = true
+        }
+        #expect(didThrowEnc)
+    }
+
+    @Test
+    func shellEscapingAndLLDBCommandSanitization() throws {
+        // Backwards compatibility for space escaping in ConfigInputPane / PlayTools
+        #expect("hello world".esc == "hello\\ world")
+
+        // Issue #15: control characters are neutralized
+        let dirty = "bad\n;id\r\t\u{0007}\u{007F}end"
+        let sanitized = dirty.esc
+        #expect(!sanitized.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F })
+
+        // POSIX single-quote wrapper safely quotes embedded quotes & metacharacters
+        let trickyURL = URL(fileURLWithPath: "/Applications/Test'App\";$(touch /tmp/pwn).app")
+        let cmd = try Shell.buildLLDBTerminalCommand(for: trickyURL)
+        #expect(cmd.hasPrefix("/usr/bin/lldb -o run '"))
+        #expect(cmd.contains("'\\''"))
+        #expect(cmd.hasSuffix("' -o exit"))
+
+        let script = try Shell.buildLLDBAppleScript(for: trickyURL)
+        #expect(script.contains("tell app \"Terminal\""))
+        #expect(script.contains("\\\""))
+
+        // Control characters in URL path are rejected synchronously
+        let newlineURL = URL(fileURLWithPath: "/Applications/Evil\ntouch.app")
+        var didReject = false
+        do {
+            _ = try Shell.buildLLDBTerminalCommand(for: newlineURL)
+        } catch {
+            didReject = true
+        }
+        #expect(didReject)
+
+        var lldbRejected = false
+        do {
+            try Shell.lldb(newlineURL, withTerminalWindow: false)
+        } catch {
+            lldbRejected = true
+        }
+        #expect(lldbRejected)
+    }
 }

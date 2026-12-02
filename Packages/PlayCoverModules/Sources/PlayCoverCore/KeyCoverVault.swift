@@ -117,7 +117,7 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
             throw Self.vaultError("KeyCover encryption requires a non-empty key.")
         }
         try checkpointSQLiteWALIfNeeded(at: decryptedKeyDB)
-        let plaintext = try Data(contentsOf: decryptedKeyDB)
+        let plaintext = try Self.readRegularFileNoFollow(at: decryptedKeyDB)
         guard !plaintext.isEmpty else {
             throw Self.vaultError("Refusing to encrypt empty PlayChain database.")
         }
@@ -171,8 +171,82 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
         }
     }
 
+    private static let maxVaultFileBytes = 256 * 1024 * 1024
+
+    private static func assertRegularNonSymlinkIfPresent(at url: URL) throws {
+        var st = stat()
+        if lstat(url.path, &st) != 0 {
+            let err = errno
+            if err == ENOENT {
+                return
+            }
+            throw vaultError("Failed to inspect PlayChain file at \(url.path) (errno=\(err)).")
+        }
+        let fileType = st.st_mode & S_IFMT
+        guard fileType != S_IFLNK else {
+            throw vaultError("Refusing symlink for PlayChain file at \(url.path).")
+        }
+        guard fileType == S_IFREG else {
+            throw vaultError("Refusing non-regular PlayChain file at \(url.path).")
+        }
+    }
+
+    private static func readRegularFileNoFollow(
+        at url: URL,
+        maxBytes: Int = maxVaultFileBytes
+    ) throws -> Data {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            let err = errno
+            throw vaultError("Failed to safely open file at \(url.path) (errno=\(err)).")
+        }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            let err = errno
+            throw vaultError("Failed to stat file at \(url.path) (errno=\(err)).")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw vaultError("Refusing non-regular file at \(url.path).")
+        }
+        guard st.st_size >= 0 && st.st_size <= Int64(maxBytes) else {
+            throw vaultError("Refusing oversized file at \(url.path) (\(st.st_size) bytes).")
+        }
+
+        var data = Data()
+        if st.st_size > 0 {
+            data.reserveCapacity(Int(st.st_size))
+        }
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        while true {
+            let bytesRead = buffer.withUnsafeMutableBytes { rawBuf in
+                Darwin.read(fd, rawBuf.baseAddress, rawBuf.count)
+            }
+            if bytesRead > 0 {
+                if data.count + bytesRead > maxBytes {
+                    throw vaultError("Refusing oversized file at \(url.path) (exceeded \(maxBytes) bytes).")
+                }
+                data.append(contentsOf: buffer[0..<bytesRead])
+            } else if bytesRead == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                let err = errno
+                throw vaultError("Failed reading file at \(url.path) (errno=\(err)).")
+            }
+        }
+        return data
+    }
+
     private func checkpointSQLiteWALIfNeeded(at dbURL: URL) throws {
         let fm = FileManager.default
+        let sidecarSuffixes = ["", "-wal", "-shm", "-journal"]
+        for suffix in sidecarSuffixes {
+            let candidate = URL(fileURLWithPath: dbURL.path + suffix)
+            try Self.assertRegularNonSymlinkIfPresent(at: candidate)
+        }
         guard fm.fileExists(atPath: dbURL.path) else {
             throw Self.vaultError("PlayChain database not found at \(dbURL.path).")
         }
@@ -218,10 +292,31 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
     }
 
     private static func hasSQLiteHeader(at url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? handle.close() }
-        guard let prefix = try? handle.read(upToCount: sqliteMagic.count) else { return false }
-        return prefix == sqliteMagic
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+        var prefix = [UInt8](repeating: 0, count: sqliteMagic.count)
+        var totalRead = 0
+        while totalRead < sqliteMagic.count {
+            let bytesRead = prefix.withUnsafeMutableBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.read(fd, base.advanced(by: totalRead), sqliteMagic.count - totalRead)
+            }
+            if bytesRead > 0 {
+                totalRead += bytesRead
+            } else if bytesRead == 0 {
+                return false
+            } else if errno == EINTR {
+                continue
+            } else {
+                return false
+            }
+        }
+        return Data(prefix) == sqliteMagic
     }
 
     private static func sealAuthenticated(plaintext: Data, plainTextKey: String) throws -> Data {
@@ -302,7 +397,7 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
     }
 
     private func decryptBytes(from sourceURL: URL, plainTextKey: String) throws -> Data {
-        let raw = try Data(contentsOf: sourceURL)
+        let raw = try Self.readRegularFileNoFollow(at: sourceURL)
         guard !raw.isEmpty else {
             throw Self.vaultError("Encrypted KeyCover file is empty.")
         }

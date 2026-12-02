@@ -597,4 +597,74 @@ struct LaunchGuardsTests {
         #expect(abs(match.rect.centerX - 108.0) <= 6.0)
         #expect(abs(match.rect.centerY - 88.0) <= 6.0)
     }
+
+    @Test func installerFromIPARejectsControlCharactersAndPathSeparatorsInExecutableName() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("InstallerExecGuard-\(UUID().uuidString)", isDirectory: true)
+        let appURL = tmpRoot.appendingPathComponent("Evil.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        for badExec in ["../../evil\nid", "sub/bin", "bad\\bin", ".."] {
+            let plist: [String: Any] = [
+                "CFBundleIdentifier": "com.example.badexec",
+                "CFBundleExecutable": badExec,
+                "CFBundleName": "BadExec"
+            ]
+            let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try plistData.write(to: appURL.appendingPathComponent("Info.plist"))
+
+            var threw = false
+            do {
+                _ = try Installer.fromIPA(detectingAppNameInFolder: tmpRoot)
+            } catch {
+                threw = true
+            }
+            #expect(threw, "Expected Installer.fromIPA to reject executableName '\(badExec)'")
+        }
+    }
+
+    @Test func keyCoverSerializesLockUnlockAndExcludesActiveBundleIDs() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KeyCoverSyncTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let suiteName = "LaunchGuardsKeyCover-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = KeyCoverPreferences(userDefaults: defaults)
+        prefs.keyCoverEnabled = .userProvidedPassword
+        let keyCover = KeyCover(preferences: prefs, playChainDirectory: tmpDir)
+        keyCover.keyCoverPlainTextKey = "test-passphrase-60"
+
+        let activeKey = KeyCoverKey(appBundleID: "com.example.active", playChainDirectory: tmpDir)
+        let idleKey = KeyCoverKey(appBundleID: "com.example.idle", playChainDirectory: tmpDir)
+        let originalIdlePayload = Data("idle-keychain-secret-payload".utf8)
+        try Data("active-keychain-payload".utf8).write(to: activeKey.decryptedKeyDB)
+        try originalIdlePayload.write(to: idleKey.decryptedKeyDB)
+
+        await keyCover.lockAllChainsAsync(excluding: ["com.example.active"]).value
+        #expect(!activeKey.chainEncryptionStatus)
+        #expect(idleKey.chainEncryptionStatus)
+
+        // Concurrent unlock/lock calls on the same bundle ID serialize without corrupting the vault
+        await withTaskGroup(of: Void.self) { group in
+            for idx in 0..<8 {
+                group.addTask {
+                    if idx.isMultiple(of: 2) {
+                        try? await keyCover.unlockChain(idleKey)
+                    } else {
+                        try? keyCover.lockChain(idleKey)
+                    }
+                }
+            }
+        }
+        try await keyCover.unlockChain(idleKey)
+        #expect(!idleKey.chainEncryptionStatus)
+        let restored = try Data(contentsOf: idleKey.decryptedKeyDB)
+        #expect(restored == originalIdlePayload)
+    }
 }

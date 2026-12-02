@@ -5,6 +5,7 @@
 //  Created by Venti on 31/01/2023.
 //
 
+import AppKit
 import Foundation
 import Observation
 import Security
@@ -30,6 +31,7 @@ nonisolated final class KeyCover: Sendable {
     }
 
     private let plainTextKey: Mutex<String?>
+    private let chainLocks = Mutex<[String: NSLock]>([:])
     private let preferences: KeyCoverPreferences
     private let passwordStore: KeyCoverPassword
     private let playChainDirectory: URL
@@ -37,6 +39,33 @@ nonisolated final class KeyCover: Sendable {
 
     private var observable: KeyCoverObservable? {
         observableBox.withLock { $0.value }
+    }
+
+    private func lock(for bundleID: String) -> NSLock {
+        chainLocks.withLock { locks in
+            if let existing = locks[bundleID] {
+                return existing
+            }
+            let newLock = NSLock()
+            locks[bundleID] = newLock
+            return newLock
+        }
+    }
+
+    private func withChainLock<T>(for bundleID: String, _ body: () throws -> T) rethrows -> T {
+        let chainLock = lock(for: bundleID)
+        chainLock.lock()
+        defer { chainLock.unlock() }
+        return try body()
+    }
+
+    @MainActor
+    private static func liveWorkspaceRunningBundleIDs() -> Set<String> {
+        Set(
+            NSWorkspace.shared.runningApplications
+                .filter { !$0.isTerminated }
+                .compactMap(\.bundleIdentifier)
+        )
     }
 
     // This is only exposed at runtime
@@ -114,10 +143,12 @@ nonisolated final class KeyCover: Sendable {
                 break
             }
         }
-        if keychain.chainEncryptionStatus, let key = keyCoverPlainTextKey {
-            try keychain.decryptKeyDB(plainTextKey: key) { [weak obs] in
-                Task { @MainActor in
-                    obs?.update()
+        try withChainLock(for: keychain.appBundleID) {
+            if keychain.chainEncryptionStatus, let key = keyCoverPlainTextKey {
+                try keychain.decryptKeyDB(plainTextKey: key) { [weak obs] in
+                    Task { @MainActor in
+                        obs?.update()
+                    }
                 }
             }
         }
@@ -132,10 +163,12 @@ nonisolated final class KeyCover: Sendable {
             return
         }
         let obs = observable
-        if !keychain.chainEncryptionStatus {
-            try keychain.encryptKeyDB(plainTextKey: key) { [weak obs] in
-                Task { @MainActor in
-                    obs?.update()
+        try withChainLock(for: keychain.appBundleID) {
+            if !keychain.chainEncryptionStatus {
+                try keychain.encryptKeyDB(plainTextKey: key) { [weak obs] in
+                    Task { @MainActor in
+                        obs?.update()
+                    }
                 }
             }
         }
@@ -148,21 +181,32 @@ nonisolated final class KeyCover: Sendable {
             keyCoverPlainTextKey = resolved
         }
         guard let key = keyCoverPlainTextKey else { return }
-        for keychain in listKeychains() where !keychain.chainEncryptionStatus {
+        for keychain in listKeychains() {
             if runningBundleIDs.contains(keychain.appBundleID) {
                 continue
             }
-            try? keychain.encryptKeyDB(plainTextKey: key)
+            try? withChainLock(for: keychain.appBundleID) {
+                guard !keychain.chainEncryptionStatus else { return }
+                try keychain.encryptKeyDB(plainTextKey: key)
+            }
         }
     }
 
-    func lockAllChainsAsync() {
+    @discardableResult
+    func lockAllChainsAsync(excluding runningBundleIDs: Set<String>? = nil) -> Task<Void, Never> {
         Task {
+            let workspaceRunning = await MainActor.run {
+                Self.liveWorkspaceRunningBundleIDs()
+            }
+            let excluded = (runningBundleIDs ?? []).union(workspaceRunning)
             if keyCoverPlainTextKey == nil && preferences.keyCoverEnabled == .selfGeneratedPassword,
                let resolved = passwordStore.resolveSelfGeneratedPassword(allowLegacyKeychainMigration: true) {
                 keyCoverPlainTextKey = resolved
             }
-            for keychain in listKeychains() where !keychain.chainEncryptionStatus {
+            for keychain in listKeychains() {
+                if excluded.contains(keychain.appBundleID) {
+                    continue
+                }
                 try? lockChain(keychain)
             }
         }

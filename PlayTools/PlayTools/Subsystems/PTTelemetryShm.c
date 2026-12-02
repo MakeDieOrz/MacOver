@@ -207,6 +207,22 @@ static void pt_collect_top_k(const _Atomic uint32_t *table, size_t table_len, pt
     }
 }
 
+static uint64_t pt_shm_seqlock_begin(pt_telemetry_shm_v1_t *shm) {
+    uint64_t seq = atomic_load_explicit(&shm->seq, memory_order_relaxed);
+    if ((seq & 1ULL) != 0ULL) {
+        seq++;
+    }
+    atomic_store_explicit(&shm->seq, seq + 1ULL, memory_order_release);
+    /* Full barrier so payload stores cannot hoist before the odd seq becomes visible to readers. */
+    atomic_thread_fence(memory_order_seq_cst);
+    return seq;
+}
+
+static void pt_shm_seqlock_end(pt_telemetry_shm_v1_t *shm, uint64_t seq) {
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&shm->seq, seq + 2ULL, memory_order_release);
+}
+
 static void pt_append_ring_event_locked(pt_telemetry_shm_v1_t *shm, uint32_t kind, uint32_t probe_or_id,
                                         uint32_t duration_us, uint64_t detail_u64, uint64_t now_ns) {
     uint32_t head = shm->event_head;
@@ -238,11 +254,7 @@ static void pt_telemetry_flush_internal(uint64_t now_ns, bool force) {
         return;
     }
 
-    uint64_t seq = atomic_load_explicit(&shm->seq, memory_order_relaxed);
-    if ((seq & 1ULL) != 0ULL) {
-        seq++;
-    }
-    atomic_store_explicit(&shm->seq, seq + 1ULL, memory_order_release);
+    uint64_t seq = pt_shm_seqlock_begin(shm);
 
     shm->magic = PT_TELEMETRY_SHM_MAGIC;
     shm->version = PT_TELEMETRY_SHM_VERSION;
@@ -354,8 +366,7 @@ static void pt_telemetry_flush_internal(uint64_t now_ns, bool force) {
         os_unfair_lock_unlock(&s_net_flow_lock);
     }
 
-    atomic_thread_fence(memory_order_release);
-    atomic_store_explicit(&shm->seq, seq + 2ULL, memory_order_release);
+    pt_shm_seqlock_end(shm, seq);
     atomic_store_explicit(&s_last_flush_ns, now_ns, memory_order_relaxed);
     atomic_store_explicit(&s_flush_busy, false, memory_order_release);
 }
@@ -531,13 +542,9 @@ pt_telemetry_record_frame_present(uint64_t now_continuous_ns, uint32_t drawable_
                 atomic_fetch_add_explicit(&s_hitches_total, 1U, memory_order_relaxed);
                 pt_telemetry_shm_v1_t *shm = atomic_load_explicit(&s_shm_base, memory_order_acquire);
                 if (shm != NULL && !atomic_exchange_explicit(&s_flush_busy, true, memory_order_acq_rel)) {
-                    uint64_t seq = atomic_load_explicit(&shm->seq, memory_order_relaxed);
-                    if ((seq & 1ULL) != 0ULL)
-                        seq++;
-                    atomic_store_explicit(&shm->seq, seq + 1ULL, memory_order_release);
+                    uint64_t seq = pt_shm_seqlock_begin(shm);
                     pt_append_ring_event_locked(shm, 1U, 0U, dt_us, 0ULL, now_ns);
-                    atomic_thread_fence(memory_order_release);
-                    atomic_store_explicit(&shm->seq, seq + 2ULL, memory_order_release);
+                    pt_shm_seqlock_end(shm, seq);
                     atomic_store_explicit(&s_flush_busy, false, memory_order_release);
                 }
             }
@@ -567,13 +574,9 @@ __attribute__((visibility("hidden"))) void pt_telemetry_record_shader_compile_us
     if (duration_us >= 16000U) {
         pt_telemetry_shm_v1_t *shm = atomic_load_explicit(&s_shm_base, memory_order_acquire);
         if (shm != NULL && !atomic_exchange_explicit(&s_flush_busy, true, memory_order_acq_rel)) {
-            uint64_t seq = atomic_load_explicit(&shm->seq, memory_order_relaxed);
-            if ((seq & 1ULL) != 0ULL)
-                seq++;
-            atomic_store_explicit(&shm->seq, seq + 1ULL, memory_order_release);
+            uint64_t seq = pt_shm_seqlock_begin(shm);
             pt_append_ring_event_locked(shm, 2U, 0U, duration_us, 0ULL, pt_continuous_ns_now());
-            atomic_thread_fence(memory_order_release);
-            atomic_store_explicit(&shm->seq, seq + 2ULL, memory_order_release);
+            pt_shm_seqlock_end(shm, seq);
             atomic_store_explicit(&s_flush_busy, false, memory_order_release);
         }
     }

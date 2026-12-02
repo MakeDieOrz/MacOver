@@ -490,6 +490,59 @@ struct PlayCoverTelemetrySPMTests {
         #expect(captureStore.entries().last?.urlString == "udp://game-udp.example.test:9000")
     }
 
+    @Test
+    func shmReaderDecodesWrappedEventRingAndEmptyStates() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PTShmWrapTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let shmURL = tmpDir.appendingPathComponent("com.example.wrap.shm")
+        var bytes = [UInt8](repeating: 0, count: PTTelemetryShmReader.shmSize)
+        writeLE(&bytes, offset: 0, value: PTTelemetryShmReader.expectedMagic)
+        writeLE(&bytes, offset: 4, value: PTTelemetryShmReader.expectedVersion)
+        writeLE(&bytes, offset: 8, value: getpid())
+        writeLE(&bytes, offset: 12, value: Tier1ShmSnapshot.Flags([.shmActive]).rawValue)
+        writeLE(&bytes, offset: 16, value: UInt64(2))
+        writeLE(&bytes, offset: 24, value: UInt64(10_000_000_000))
+
+        // Wrap-around case: tail = 28, head = 3 -> 7 events at slots 28, 29, 30, 31, 0, 1, 2
+        writeLE(&bytes, offset: 1024, value: UInt32(3))
+        writeLE(&bytes, offset: 1028, value: UInt32(28))
+        let expectedSlots = [28, 29, 30, 31, 0, 1, 2]
+        for (idx, slot) in expectedSlots.enumerated() {
+            let evOffset = 1088 + slot * 32
+            writeLE(&bytes, offset: evOffset, value: UInt64(1000 + idx))
+            writeLE(&bytes, offset: evOffset + 8, value: UInt32(1))
+            writeLE(&bytes, offset: evOffset + 12, value: UInt32(slot))
+            writeLE(&bytes, offset: evOffset + 16, value: UInt32(50 + idx))
+            writeLE(&bytes, offset: evOffset + 24, value: UInt64(slot + 100))
+        }
+        try Data(bytes).write(to: shmURL)
+
+        let wrapped = PTTelemetryShmReader.decode(bytes, continuousNowNs: 10_000_000_000)
+        #expect(wrapped != nil)
+        #expect(wrapped?.recentEvents.count == 7)
+        #expect(wrapped?.recentEvents.map(\.probeOrID) == expectedSlots.map(UInt32.init))
+        #expect(wrapped?.recentEvents.map(\.timestampNs) == (0..<7).map { UInt64(1000 + $0) })
+
+        // Empty ring: head == tail -> 0 events
+        writeLE(&bytes, offset: 1024, value: UInt32(5))
+        writeLE(&bytes, offset: 1028, value: UInt32(5))
+
+        let empty = PTTelemetryShmReader.decode(bytes, continuousNowNs: 10_000_000_000)
+        #expect(empty != nil)
+        #expect(empty?.recentEvents.isEmpty == true)
+    }
+
+    @Test
+    func ioAcceleratorGPUSamplerRepeatedSamplingDoesNotLeakOrCrash() {
+        for _ in 0..<8 {
+            let sample = IOAcceleratorGPUSampler.sample()
+            #expect(!sample.acceleratorName.isEmpty)
+        }
+    }
+
     private func writeLE<T>(_ bytes: inout [UInt8], offset: Int, value: T) {
         var copy = value
         withUnsafeBytes(of: &copy) { raw in

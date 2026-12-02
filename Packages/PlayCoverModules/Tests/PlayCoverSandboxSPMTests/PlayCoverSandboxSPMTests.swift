@@ -885,4 +885,81 @@ struct PlayCoverSandboxSPMTests {
             }
         }
     }
+
+    @Test
+    func entitlementsComposerDeniesPlayChainSymlinkCreation() throws {
+        var settings = AppSettingsData()
+        settings.bundleIdentifier = "com.example.symchain"
+
+        let composed = EntitlementsComposer.compose(
+            bundleID: "com.example.symchain",
+            bundleURL: URL(fileURLWithPath: "/Applications/SymChain.app"),
+            settings: settings,
+            rules: PlayRules(),
+            isPlaySignActive: true
+        )
+        let sbpl = ((composed["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? [])
+            .joined(separator: "\n")
+
+        #expect(sbpl.contains("(deny file-write-create (require-all (vnode-type SYMLINK)"))
+        #expect(sbpl.contains("PlayChain/com.example.symchain.db"))
+        #expect(sbpl.contains("PlayChain/com.example.symchain.db-wal"))
+
+        // Verify kernel sandbox enforcement denies symlink creation on PlayChain paths
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlayChainSymlinkSB-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let realDirPath = tmpDir.resolvingSymlinksInPath().path
+        let realDBPath = realDirPath + "/com.example.symchain.db"
+        let realWalPath = realDirPath + "/com.example.symchain.db-wal"
+        let realShmPath = realDirPath + "/com.example.symchain.db-shm"
+        let realJournalPath = realDirPath + "/com.example.symchain.db-journal"
+        let decoyPath = realDirPath + "/decoy.txt"
+        try Data("decoy".utf8).write(to: URL(fileURLWithPath: decoyPath))
+
+        func sbplLiterals(_ paths: [String]) -> String {
+            paths.flatMap { EntitlementsComposer.expandSandboxDenyAliases($0) }
+                .compactMap { EntitlementsComposer.escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
+                .joined(separator: " ")
+        }
+
+        let chainLiterals = sbplLiterals([realDBPath, realWalPath, realShmPath, realJournalPath])
+        let dirLiterals = sbplLiterals([realDirPath])
+        let chainOps = "file* file-read* file-write* file-write-data " +
+            "file-read-metadata file-test-existence file-ioctl"
+        let profile = """
+        (version 1)
+        (allow default)
+        (allow file-read-metadata file-test-existence \(dirLiterals))
+        (allow \(chainOps) \(chainLiterals))
+        (deny file-write-create (require-all (vnode-type SYMLINK) (require-any \(chainLiterals))))
+        """
+        let pyScript = """
+        import errno, os, sys
+        decoy, db_path, wal_path = sys.argv[1:4]
+        for target in (db_path, wal_path):
+            try:
+                os.symlink(decoy, target)
+                raise AssertionError(f"symlink unexpectedly succeeded for {target}")
+            except OSError as e:
+                assert e.errno in (errno.EPERM, errno.EACCES), e.errno
+        with open(db_path, "wb") as f:
+            f.write(b"ok")
+        """
+
+        let proc = Process()
+        let errPipe = Pipe()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        proc.arguments = [
+            "-p", profile, "/usr/bin/python3", "-c", pyScript,
+            decoyPath, realDBPath, realWalPath
+        ]
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+        let errOut = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        #expect(proc.terminationStatus == 0, "sandbox-exec symlink test failed: \(errOut)")
+    }
 }
