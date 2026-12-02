@@ -340,6 +340,52 @@ static BOOL pt_harness_contains_desktop_font(NSArray<NSString *> *names) {
     return NO;
 }
 
+static BOOL s_harness_msgfwd_saw_orig_sel = NO;
+static IMP s_harness_orig_ud_forward_imp = NULL;
+static BOOL s_harness_scheme_swizzle_saw_vfile = NO;
+
+static void pt_harness_ud_forward_invocation(__unsafe_unretained id self, SEL _cmd, NSInvocation *invocation) {
+    if (invocation.selector == @selector(initWithSuiteName:)) {
+        s_harness_msgfwd_saw_orig_sel = YES;
+        invocation.selector = NSSelectorFromString(@"pt_test_alias_initWithSuiteName:");
+        [invocation invoke];
+        return;
+    }
+    if (s_harness_orig_ud_forward_imp != NULL) {
+        ((void (*)(id, SEL, id))s_harness_orig_ud_forward_imp)(self, _cmd, invocation);
+    }
+}
+
+static BOOL pt_harness_scheme_swizzle_handles_url_scheme(__unsafe_unretained id self, SEL _cmd, NSString *scheme) {
+    (void)_cmd;
+    if ([scheme isKindOfClass:[NSString class]] &&
+        [scheme caseInsensitiveCompare:@"pt-vfile"] == NSOrderedSame) {
+        s_harness_scheme_swizzle_saw_vfile = YES;
+        return NO;
+    }
+    if ([scheme isKindOfClass:[NSString class]] &&
+        [scheme caseInsensitiveCompare:@"https"] == NSOrderedSame) {
+        return NO;
+    }
+    return ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(self, NSSelectorFromString(@"pt_test_swizzle_handlesURLScheme:"), scheme);
+}
+
+@interface PTHarnessModelObject : NSObject
+@property (nonatomic, copy) NSString *pb__1__uint64_uins__uint64_t;
+@end
+@implementation PTHarnessModelObject
+@end
+
+static NSBundle *pt_harness_bundle_for_class_swizzle(__unsafe_unretained id self, SEL _cmd, Class cls) {
+    (void)_cmd;
+    NSBundle *b = ((NSBundle *(*)(id, SEL, Class))objc_msgSend)(self, NSSelectorFromString(@"pt_test_swizzle_bundleForClass:"), cls);
+    NSString *p = [b bundlePath];
+    if ([p containsString:@"AppCore.framework"]) {
+        return [NSBundle mainBundle];
+    }
+    return b;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         (void)argc;
@@ -1147,7 +1193,42 @@ int main(int argc, const char *argv[]) {
         BOOL diskHeaderMatchesMemory = (mainMemHdr != nil && mainDiskHdr != nil &&
                                         [mainMemHdr isEqualToData:mainDiskHdr]);
         uint32_t diskHeaderPlatform = 0;
+        uint32_t diskCodeSigSize = 0;
+        uint32_t directMemCodeSigSize = 0;
+        uint32_t (^findCodeSigSize)(const struct mach_header_64 *, size_t) =
+            ^uint32_t(const struct mach_header_64 *hdr, size_t maxBytes) {
+            if (hdr == NULL || maxBytes < sizeof(*hdr) || hdr->magic != MH_MAGIC_64) {
+                return 0;
+            }
+            size_t hdrTotal = sizeof(*hdr) + (size_t)hdr->sizeofcmds;
+            if (hdrTotal > maxBytes) {
+                return 0;
+            }
+            const uint8_t *ptr = (const uint8_t *)hdr + sizeof(*hdr);
+            size_t rem = hdr->sizeofcmds;
+            for (uint32_t ci = 0; ci < hdr->ncmds && rem >= sizeof(struct load_command); ci++) {
+                struct load_command lc;
+                memcpy(&lc, ptr, sizeof(lc));
+                if (lc.cmdsize < sizeof(lc) || lc.cmdsize > rem) {
+                    break;
+                }
+                if (lc.cmd == LC_CODE_SIGNATURE && lc.cmdsize >= sizeof(struct linkedit_data_command)) {
+                    struct linkedit_data_command cs;
+                    memcpy(&cs, ptr, sizeof(cs));
+                    return cs.datasize;
+                }
+                ptr += lc.cmdsize;
+                rem -= lc.cmdsize;
+            }
+            return 0;
+        };
+        if (mh0 != NULL && mh0->magic == MH_MAGIC_64 && mh0->sizeofcmds <= (1U << 20)) {
+            directMemCodeSigSize = findCodeSigSize((const struct mach_header_64 *)mh0,
+                                                   sizeof(struct mach_header_64) + (size_t)mh0->sizeofcmds);
+        }
         if (mainDiskHdr.length >= sizeof(struct mach_header_64)) {
+            diskCodeSigSize = findCodeSigSize((const struct mach_header_64 *)mainDiskHdr.bytes,
+                                              mainDiskHdr.length);
             const struct mach_header_64 *dh = (const struct mach_header_64 *)mainDiskHdr.bytes;
             const uint8_t *dp = (const uint8_t *)mainDiskHdr.bytes + sizeof(*dh);
             size_t drem = (dh->sizeofcmds <= mainDiskHdr.length - sizeof(*dh)) ? dh->sizeofcmds : 0;
@@ -1323,6 +1404,10 @@ int main(int argc, const char *argv[]) {
         BOOL s10PlayChainForeignGroupBlocked = NO;
         BOOL s10PlayChainSEExportBlocked = NO;
         BOOL s10WebKitVFileHidden = NO;
+        BOOL s10MsgForwardSwizzleOK = NO;
+        BOOL s10WKHandlesSchemePoisonOK = NO;
+        BOOL s10AppIvarUinsNotHiddenOK = NO;
+        BOOL s10UIKitBundleForClassOK = NO;
         BOOL s10DesktopFontsHidden = NO;
         BOOL s10DscVersionedHidden = NO;
         BOOL s10FinderHidden = NO;
@@ -1427,6 +1512,163 @@ int main(int argc, const char *argv[]) {
                 WKWebViewConfiguration *wkCfg = [[WKWebViewConfiguration alloc] init];
                 s10WebKitVFileHidden = ([wkCfg urlSchemeHandlerForURLScheme:@"pt-vfile"] == nil &&
                                         [wkCfg urlSchemeHandlerForURLScheme:@"PT-VFILE"] == nil);
+            }
+
+            // 4b. _objc_msgForward forwarding swizzle interop on NSUserDefaults initWithSuiteName:
+            {
+                Class udCls = [NSUserDefaults class];
+                SEL origSel = @selector(initWithSuiteName:);
+                SEL aliasSel = NSSelectorFromString(@"pt_test_alias_initWithSuiteName:");
+                SEL fwdSel = @selector(forwardInvocation:);
+                Method origM = class_getInstanceMethod(udCls, origSel);
+                Method fwdM = class_getInstanceMethod(udCls, fwdSel);
+                IMP origIMP = origM ? method_getImplementation(origM) : NULL;
+                const char *origTypes = origM ? method_getTypeEncoding(origM) : "@24@0:8@16";
+                const char *fwdTypes = fwdM ? method_getTypeEncoding(fwdM) : "v24@0:8@16";
+                s_harness_msgfwd_saw_orig_sel = NO;
+                s_harness_orig_ud_forward_imp = fwdM ? method_getImplementation(fwdM) : NULL;
+                if (origM != NULL && origIMP != NULL) {
+                    class_replaceMethod(udCls, aliasSel, origIMP, origTypes);
+                    class_replaceMethod(udCls, fwdSel, (IMP)pt_harness_ud_forward_invocation, fwdTypes);
+                    @try {
+                        class_replaceMethod(udCls, origSel, (IMP)_objc_msgForward, origTypes);
+                        NSUserDefaults *ud = [[NSUserDefaults alloc] initWithSuiteName:@"com.playtools.harness.msgfwd"];
+                        BOOL restoredLookupOK = NO;
+                        if (ud != nil && s_harness_msgfwd_saw_orig_sel) {
+                            class_replaceMethod(udCls, origSel, origIMP, origTypes);
+                            restoredLookupOK = (method_getImplementation(class_getInstanceMethod(udCls, origSel)) == origIMP);
+                            s10MsgForwardSwizzleOK = restoredLookupOK;
+                        }
+                    } @catch (NSException *ex) {
+                        (void)ex;
+                        s10MsgForwardSwizzleOK = NO;
+                    } @finally {
+                        class_replaceMethod(udCls, origSel, origIMP, origTypes);
+                        if (s_harness_orig_ud_forward_imp != NULL) {
+                            class_replaceMethod(udCls, fwdSel, s_harness_orig_ud_forward_imp, fwdTypes);
+                        }
+                        s_harness_orig_ud_forward_imp = NULL;
+                    }
+                }
+            }
+
+            // 4c. App +[WKWebView handlesURLScheme:] swizzle isolation from pt-vfile
+            {
+                Class wkCls = [WKWebView class];
+                Class wkMeta = object_getClass((id)wkCls);
+                SEL handlesSel = @selector(handlesURLScheme:);
+                SEL swzSchemeSel = NSSelectorFromString(@"pt_test_swizzle_handlesURLScheme:");
+                Method origM = class_getClassMethod(wkCls, handlesSel);
+                const char *types = origM ? method_getTypeEncoding(origM) : "B24@0:8@16";
+                s_harness_scheme_swizzle_saw_vfile = NO;
+                if (wkMeta != Nil && origM != NULL) {
+                    class_replaceMethod(wkMeta, swzSchemeSel, (IMP)pt_harness_scheme_swizzle_handles_url_scheme, types);
+                    Method swzSchemeM = class_getClassMethod(wkCls, swzSchemeSel);
+                    if (swzSchemeM != NULL) {
+                        method_exchangeImplementations(origM, swzSchemeM);
+                        BOOL exchangedOK = NO;
+                        BOOL httpsBlocked = NO;
+                        BOOL vfileStillHidden = NO;
+                        @try {
+                            WKWebViewConfiguration *cfg2 = [[WKWebViewConfiguration alloc] init];
+                            httpsBlocked = ([WKWebView handlesURLScheme:@"https"] == NO);
+                            vfileStillHidden = ([cfg2 urlSchemeHandlerForURLScheme:@"pt-vfile"] == nil);
+                            exchangedOK = (!s_harness_scheme_swizzle_saw_vfile && httpsBlocked && vfileStillHidden);
+                        } @catch (NSException *ex) {
+                            (void)ex;
+                            exchangedOK = NO;
+                        } @finally {
+                            Method curOrigM = class_getClassMethod(wkCls, handlesSel);
+                            Method curSwzSchemeM = class_getClassMethod(wkCls, swzSchemeSel);
+                            if (curOrigM != NULL && curSwzSchemeM != NULL) {
+                                method_exchangeImplementations(curOrigM, curSwzSchemeM);
+                            }
+                        }
+                        BOOL httpsRestored = ([WKWebView handlesURLScheme:@"https"] == YES);
+                        s10WKHandlesSchemePoisonOK = (exchangedOK && httpsRestored);
+                    }
+                }
+            }
+
+            // 4d. App-bundle model ivars containing "_uins" must remain visible to KVC/ivar APIs
+            {
+                unsigned int ivarCount = 0;
+                Ivar *ivars = class_copyIvarList([PTHarnessModelObject class], &ivarCount);
+                BOOL sawIvarInList = NO;
+                if (ivars != NULL) {
+                    for (unsigned int i = 0; i < ivarCount; i++) {
+                        const char *inm = ivars[i] ? ivar_getName(ivars[i]) : NULL;
+                        if (inm != NULL && strcmp(inm, "_pb__1__uint64_uins__uint64_t") == 0) {
+                            sawIvarInList = YES;
+                            break;
+                        }
+                    }
+                    free(ivars);
+                }
+                BOOL directIvarOK = (class_getInstanceVariable([PTHarnessModelObject class],
+                                                               "_pb__1__uint64_uins__uint64_t") != NULL);
+                BOOL kvcOK = NO;
+                @try {
+                    PTHarnessModelObject *m = [PTHarnessModelObject new];
+                    [m setValue:@"10001" forKey:@"pb__1__uint64_uins__uint64_t"];
+                    id got = [m valueForKey:@"pb__1__uint64_uins__uint64_t"];
+                    [m setValue:nil forKey:@"pb__1__uint64_uins__uint64_t"];
+                    kvcOK = ([got isKindOfClass:[NSString class]] && [got isEqualToString:@"10001"]);
+                } @catch (NSException *ex) {
+                    (void)ex;
+                    kvcOK = NO;
+                }
+                s10AppIvarUinsNotHiddenOK = (sawIvarInList && directIvarOK && kvcOK);
+            }
+
+            // 4e. App NSBundle bundleForClass: swizzle + UIKitCore bundle / Artwork manager regression
+            {
+                NSBundle *uiDirect = [NSBundle bundleForClass:[UIView class]];
+                NSBundle *uiById = [NSBundle bundleWithIdentifier:@"com.apple.UIKitCore"];
+                NSBundle *uiByPath = [NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/UIKitCore.framework"];
+                NSBundle *stealthIOSSupport = [NSBundle bundleWithPath:@"/System/iOSSupport/System/Library/PrivateFrameworks/UIKitCore.framework"];
+                NSBundle *stealthAppKit = [NSBundle bundleWithIdentifier:@"com.apple.AppKit"];
+                BOOL directOK = (uiDirect != nil &&
+                                 uiDirect != [NSBundle mainBundle] &&
+                                 [uiDirect.bundleIdentifier isEqualToString:@"com.apple.UIKitCore"] &&
+                                 [uiDirect.bundlePath isEqualToString:@"/System/Library/PrivateFrameworks/UIKitCore.framework"] &&
+                                 uiById != nil &&
+                                 uiByPath != nil &&
+                                 stealthIOSSupport == nil &&
+                                 stealthAppKit == nil);
+
+                Class bundleCls = [NSBundle class];
+                Class bundleMeta = object_getClass((id)bundleCls);
+                SEL bfcSel = @selector(bundleForClass:);
+                SEL swzSel = NSSelectorFromString(@"pt_test_swizzle_bundleForClass:");
+                Method origM = class_getClassMethod(bundleCls, bfcSel);
+                BOOL swizzleOK = NO;
+                if (bundleMeta != Nil && origM != NULL) {
+                    class_replaceMethod(bundleMeta, swzSel, (IMP)pt_harness_bundle_for_class_swizzle, method_getTypeEncoding(origM));
+                    Method swzM = class_getClassMethod(bundleCls, swzSel);
+                    if (swzM != NULL) {
+                        method_exchangeImplementations(origM, swzM);
+                        @try {
+                            NSBundle *uiSwizzled = [NSBundle bundleForClass:[UIView class]];
+                            id (*fn_uiImageWithName)(NSString *) = (id (*)(NSString *))dlsym(RTLD_DEFAULT, "_UIImageWithName");
+                            id artImg = (fn_uiImageWithName != NULL) ? fn_uiImageWithName(@"UITableNext") : [NSNull null];
+                            swizzleOK = (uiSwizzled != nil &&
+                                         uiSwizzled != [NSBundle mainBundle] &&
+                                         [uiSwizzled.bundleIdentifier isEqualToString:@"com.apple.UIKitCore"] &&
+                                         artImg != nil);
+                        } @catch (NSException *ex) {
+                            (void)ex;
+                            swizzleOK = NO;
+                        } @finally {
+                            Method curOrigM = class_getClassMethod(bundleCls, bfcSel);
+                            Method curSwzM = class_getClassMethod(bundleCls, swzSel);
+                            if (curOrigM != NULL && curSwzM != NULL) {
+                                method_exchangeImplementations(curOrigM, curSwzM);
+                            }
+                        }
+                    }
+                }
+                s10UIKitBundleForClassOK = (directOK && swizzleOK);
             }
 
             // 5. A14: macOS desktop fonts hidden from UIKit and CoreText
@@ -3838,6 +4080,67 @@ int main(int argc, const char *argv[]) {
             }
         }
 
+        BOOL arrayContentsHidReceiptsOK = NO;
+        {
+            @autoreleasepool {
+                NSString *receiptsPath = @"/Library/Receipts/InstallHistory.plist";
+                NSURL *receiptsURL = [NSURL fileURLWithPath:receiptsPath];
+                NSError * __strong rawArrErr = nil;
+                NSError * __strong rawStrArrErr = nil;
+                typedef id (*ArrayURLMsgSendFn)(id, SEL, id, void *);
+                NSArray *arrFromFile = [NSArray arrayWithContentsOfFile:receiptsPath];
+                NSArray *arrFromURL = [NSArray arrayWithContentsOfURL:receiptsURL];
+                id arrFromURLErr = ((ArrayURLMsgSendFn)objc_msgSend)(
+                    [NSArray class],
+                    @selector(arrayWithContentsOfURL:error:),
+                    receiptsURL,
+                    (void *)&rawArrErr);
+                id arrFromStrURLErr = ((ArrayURLMsgSendFn)objc_msgSend)(
+                    [NSArray class],
+                    @selector(arrayWithContentsOfURL:error:),
+                    receiptsPath,
+                    (void *)&rawStrArrErr);
+                arrayContentsHidReceiptsOK = (arrFromFile == nil &&
+                                              arrFromURL == nil &&
+                                              arrFromURLErr == nil &&
+                                              rawArrErr == nil &&
+                                              arrFromStrURLErr == nil &&
+                                              rawStrArrErr == nil);
+            }
+        }
+
+        BOOL dictContentsURLErrorOK = NO;
+        {
+            @autoreleasepool {
+                NSError *svErr = nil;
+                NSURL *svURL = [NSURL fileURLWithPath:@"/System/Library/CoreServices/SystemVersion.plist"];
+                NSDictionary *svDict = [NSDictionary dictionaryWithContentsOfURL:svURL error:&svErr];
+                BOOL svOK = ([svDict isKindOfClass:[NSDictionary class]] &&
+                             svDict[@"ProductName"] != nil &&
+                             ![svDict[@"ProductName"] isEqual:@"macOS"] &&
+                             svErr == nil);
+
+                NSString *tmPath = @"/Library/Preferences/com.apple.TimeMachine.plist";
+                NSURL *tmURL = [NSURL fileURLWithPath:tmPath];
+                NSError * __strong rawTmErr = nil;
+                NSError * __strong rawStrTmErr = nil;
+                typedef id (*DictURLMsgSendFn)(id, SEL, id, void *);
+                id tmDict = ((DictURLMsgSendFn)objc_msgSend)(
+                    [NSDictionary class],
+                    @selector(dictionaryWithContentsOfURL:error:),
+                    tmURL,
+                    (void *)&rawTmErr);
+                id tmStrDict = ((DictURLMsgSendFn)objc_msgSend)(
+                    [NSDictionary class],
+                    @selector(dictionaryWithContentsOfURL:error:),
+                    tmPath,
+                    (void *)&rawStrTmErr);
+                BOOL tmOK = (tmDict == nil && rawTmErr == nil &&
+                             tmStrDict == nil && rawStrTmErr == nil);
+                dictContentsURLErrorOK = (svOK && tmOK);
+            }
+        }
+
         double sleepSecs = 0.0;
         const char *sleepEnv = getenv("HARNESS_SLEEP_SECS");
         if (sleepEnv != NULL && sleepEnv[0] != '\0') {
@@ -3915,6 +4218,8 @@ int main(int argc, const char *argv[]) {
             @"vmHiddenMachOCount": @(vmHiddenMachOCount),
             @"diskHeaderMatchesMemory": diskHeaderMatchesMemory ? @YES : @NO,
             @"diskHeaderPlatform": @(diskHeaderPlatform),
+            @"diskCodeSigSize": @(diskCodeSigSize),
+            @"directMemCodeSigSize": @(directMemCodeSigSize),
             @"dlsymCOwnersClean": dlsymCOwnersClean ? @YES : @NO,
             @"ifaddrsClean": ifaddrsClean ? @YES : @NO,
             @"ifaddrsCount": @(ifaddrsCount),
@@ -3928,6 +4233,10 @@ int main(int argc, const char *argv[]) {
             @"s10PlayChainForeignGroupBlocked": s10PlayChainForeignGroupBlocked ? @YES : @NO,
             @"s10PlayChainSEExportBlocked": s10PlayChainSEExportBlocked ? @YES : @NO,
             @"s10WebKitVFileHidden": s10WebKitVFileHidden ? @YES : @NO,
+            @"s10MsgForwardSwizzleOK": s10MsgForwardSwizzleOK ? @YES : @NO,
+            @"s10WKHandlesSchemePoisonOK": s10WKHandlesSchemePoisonOK ? @YES : @NO,
+            @"s10AppIvarUinsNotHiddenOK": s10AppIvarUinsNotHiddenOK ? @YES : @NO,
+            @"s10UIKitBundleForClassOK": s10UIKitBundleForClassOK ? @YES : @NO,
             @"s10DesktopFontsHidden": s10DesktopFontsHidden ? @YES : @NO,
             @"s10DscVersionedHidden": s10DscVersionedHidden ? @YES : @NO,
             @"s10FinderHidden": s10FinderHidden ? @YES : @NO,
@@ -3996,6 +4305,8 @@ int main(int argc, const char *argv[]) {
             @"s12Round1ReflectionParityOK": s12Round1ReflectionParityOK ? @YES : @NO,
             @"s12Round2Compat13EpochOK": s12Round2Compat13EpochOK ? @YES : @NO,
             @"s12Round3IcuSwiftAvailOK": s12Round3IcuSwiftAvailOK ? @YES : @NO,
+            @"arrayContentsHidReceiptsOK": arrayContentsHidReceiptsOK ? @YES : @NO,
+            @"dictContentsURLErrorOK": dictContentsURLErrorOK ? @YES : @NO,
             @"provPath": provPath,
             @"hidPCInstallGen": (hidPCInstallGenNS && hidPCInstallGenCF) ? @YES : @NO,
             @"provURLPath": provURLPath,
@@ -4243,7 +4554,7 @@ def build_mock_app(work_dir: Path, playtools_fw: Path) -> Path:
     return target_bin
 
 
-def parse_scenarios_spec(spec: Optional[str], max_scenario: int = 18) -> set[int]:
+def parse_scenarios_spec(spec: Optional[str], max_scenario: int = 19) -> set[int]:
     if not spec:
         return set(range(1, max_scenario + 1))
     selected: set[int] = set()
@@ -4541,6 +4852,8 @@ def run_scenarios(
             info1["uiColorWellLoaded"] is True,
             info1["uiColorWellInClassList"] is True,
             info1["hidPCInstallGen"] is True,
+            info1["arrayContentsHidReceiptsOK"] is True,
+            info1["dictContentsURLErrorOK"] is True,
             info1["swapUsageBlocked"] is True,
             info1["csopsStringAndBlobOK"] is True,
             0 < int(info1["l2CacheSize"]) <= (16 << 20),
@@ -5104,21 +5417,30 @@ def run_scenarios(
         backup_dir_8 = isolated_home_8 / "Library/Containers/app.makedie.MacOver/AppBackups/app.makedie.harness.mockapp"
         backup_dir_8.mkdir(parents=True, exist_ok=True)
         raw_exec_bytes = bytearray(target_bin.read_bytes())
-        # Patch first LC_BUILD_VERSION platform=6 (Catalyst) -> 2 (iOS) in the synthetic backup binary so it differs from Catalyst disk/mem.
+        # Patch first LC_BUILD_VERSION platform=6 (Catalyst) -> 2 (iOS) and inflate LC_CODE_SIGNATURE.datasize
+        # in the synthetic backup binary so both differ from the Catalyst binary on disk and in memory.
         lc_pos = 32
         magic_val, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", raw_exec_bytes, 0)
         assert magic_val == 0xFEEDFACF
         patched_backup_plat = False
+        patched_backup_cs = False
+        expected_backup_cs_size = 0
         for _ in range(ncmds):
             if lc_pos + 8 > 32 + sizeofcmds:
                 break
             cmd, cmdsize = struct.unpack_from("<II", raw_exec_bytes, lc_pos)
-            if cmd == 0x32 and cmdsize >= 24:  # LC_BUILD_VERSION
+            if cmd == 0x32 and cmdsize >= 24 and not patched_backup_plat:  # LC_BUILD_VERSION
                 struct.pack_into("<I", raw_exec_bytes, lc_pos + 8, 2)  # PLATFORM_IOS
                 patched_backup_plat = True
-                break
+            elif cmd == 0x1D and cmdsize >= 16 and not patched_backup_cs:  # LC_CODE_SIGNATURE
+                _, orig_cs_size = struct.unpack_from("<II", raw_exec_bytes, lc_pos + 8)
+                expected_backup_cs_size = orig_cs_size + 4096
+                struct.pack_into("<I", raw_exec_bytes, lc_pos + 12, expected_backup_cs_size)
+                raw_exec_bytes.extend(b"\x00" * 4096)
+                patched_backup_cs = True
             lc_pos += cmdsize
         assert patched_backup_plat
+        assert patched_backup_cs
         backup_exec_8 = backup_dir_8 / "executable"
         backup_exec_8.write_bytes(bytes(raw_exec_bytes))
         os.chmod(backup_exec_8, 0o755)
@@ -5156,6 +5478,8 @@ def run_scenarios(
             info8a["diskHeaderPlatform"] == 2,
             info8a["machVmMh0Platform"] == 2,
             info8a["diskHeaderMatchesMemory"] is True,
+            info8a["diskCodeSigSize"] == expected_backup_cs_size,
+            info8a["directMemCodeSigSize"] == expected_backup_cs_size,
         ]
         res8 = ScenarioResult(
             name="8. AppBackups Mach-O MemoryHeader vs DiskHeader byte parity",
@@ -5317,6 +5641,10 @@ def run_scenarios(
             info10["s10PlayChainForeignGroupBlocked"] is True,
             info10["s10PlayChainSEExportBlocked"] is True,
             info10["s10WebKitVFileHidden"] is True,
+            info10["s10MsgForwardSwizzleOK"] is True,
+            info10["s10WKHandlesSchemePoisonOK"] is True,
+            info10["s10AppIvarUinsNotHiddenOK"] is True,
+            info10["s10UIKitBundleForClassOK"] is True,
             info10["s10DesktopFontsHidden"] is True,
             info10["s10DscVersionedHidden"] is True,
             info10["s10FinderHidden"] is True,
@@ -8678,6 +9006,447 @@ int main(void) {
         )
         return [(18, res18, [f"  Scenario 18 payload: {payload18}"])]
 
+    def run_s19() -> list[tuple[int, ScenarioResult, list[str]]]:
+        t19 = time.monotonic()
+        tool_env19, sdk_path19, fw_parent19 = resolve_sdk_and_tool_env(playtools_fw)
+        ios_sup_fw19 = f"{sdk_path19}/System/iOSSupport/System/Library/Frameworks"
+        b19_dir = work_dir / "Scenario19Compat"
+        b19_app_dir = b19_dir / "MockFrameworkCompat.app"
+        b19_app_dir.mkdir(parents=True, exist_ok=True)
+        with open(b19_app_dir / "Info.plist", "wb") as fp:
+            plistlib.dump({
+                "CFBundleIdentifier": "app.makedie.harness.compat",
+                "CFBundleName": "MockFrameworkCompat",
+                "CFBundleExecutable": "MockFrameworkCompat",
+                "CFBundlePackageType": "APPL",
+                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": "1",
+            }, fp)
+
+        b19_m = b19_dir / "mock_framework_compat.m"
+        b19_m.write_text(r'''
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <CloudKit/CloudKit.h>
+#import <CoreData/CoreData.h>
+#import <HealthKit/HealthKit.h>
+#import <PushKit/PushKit.h>
+#import <BackgroundTasks/BackgroundTasks.h>
+#import <GameKit/GameKit.h>
+#import <AuthenticationServices/AuthenticationServices.h>
+#import <StoreKit/StoreKit.h>
+#import <PassKit/PassKit.h>
+#import <NetworkExtension/NetworkExtension.h>
+#import <CallKit/CallKit.h>
+#import <AdSupport/AdSupport.h>
+#import <AppTrackingTransparency/AppTrackingTransparency.h>
+#import <UserNotifications/UserNotifications.h>
+#import <Security/Security.h>
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+
+@interface PTCompatAuthDelegate : NSObject <ASAuthorizationControllerDelegate>
+@property (nonatomic, assign) NSInteger errorCode;
+@property (nonatomic, strong) dispatch_semaphore_t sema;
+@end
+
+@implementation PTCompatAuthDelegate
+- (void)authorizationController:(ASAuthorizationController *)controller didCompleteWithError:(NSError *)error {
+    (void)controller;
+    self.errorCode = error ? error.code : -1;
+    if (self.sema) {
+        dispatch_semaphore_signal(self.sema);
+    }
+}
+@end
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        BOOL safeProbeOnly = (argc > 1 && strcmp(argv[1], "--safe-probe") == 0);
+        if (safeProbeOnly) {
+            BOOL canPay = [SKPaymentQueue canMakePayments];
+            id unCenter = [UNUserNotificationCenter currentNotificationCenter];
+            NSDictionary *out = @{
+                @"safeCanPay": @(canPay),
+                @"safeUNCenterNonNil": @((BOOL)(unCenter != nil)),
+            };
+            NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
+            printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+            return 0;
+        }
+
+        // 1. CloudKit (CKContainer + CKDatabase + CKOperation) — verifies #95 SIGTRAP fix
+        CKContainer *ckCustom = [CKContainer containerWithIdentifier:@"iCloud.app.makedie.harness.compat"];
+        CKContainer *ckDef = [CKContainer defaultContainer];
+
+        __block NSInteger ckAccountStatus = -1;
+        __block NSError *ckUserErr = nil;
+        __block NSInteger ckPermStatus = -1;
+        __block NSError *ckDbErr = nil;
+        __block NSError *ckOpErr = nil;
+
+        dispatch_semaphore_t ckSema1 = dispatch_semaphore_create(0);
+        [ckCustom accountStatusWithCompletionHandler:^(CKAccountStatus accountStatus, NSError *error) {
+            (void)error;
+            ckAccountStatus = (NSInteger)accountStatus;
+            dispatch_semaphore_signal(ckSema1);
+        }];
+        dispatch_semaphore_wait(ckSema1, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        dispatch_semaphore_t ckSema2 = dispatch_semaphore_create(0);
+        [ckDef fetchUserRecordIDWithCompletionHandler:^(CKRecordID *recordID, NSError *error) {
+            (void)recordID;
+            ckUserErr = error;
+            dispatch_semaphore_signal(ckSema2);
+        }];
+        dispatch_semaphore_wait(ckSema2, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        dispatch_semaphore_t ckSema3 = dispatch_semaphore_create(0);
+        [ckCustom statusForApplicationPermission:CKApplicationPermissionUserDiscoverability
+                               completionHandler:^(CKApplicationPermissionStatus applicationPermissionStatus, NSError *error) {
+            (void)error;
+            ckPermStatus = (NSInteger)applicationPermissionStatus;
+            dispatch_semaphore_signal(ckSema3);
+        }];
+        dispatch_semaphore_wait(ckSema3, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        dispatch_semaphore_t ckSema4 = dispatch_semaphore_create(0);
+        [ckCustom.privateCloudDatabase fetchAllRecordZonesWithCompletionHandler:^(NSArray<CKRecordZone *> *zones, NSError *error) {
+            (void)zones;
+            ckDbErr = error;
+            dispatch_semaphore_signal(ckSema4);
+        }];
+        dispatch_semaphore_wait(ckSema4, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        dispatch_semaphore_t ckSema5 = dispatch_semaphore_create(0);
+        CKRecordID *rid = [[CKRecordID alloc] initWithRecordName:@"test-id"];
+        CKFetchRecordsOperation *fetchOp = [[CKFetchRecordsOperation alloc] initWithRecordIDs:@[rid]];
+        fetchOp.fetchRecordsCompletionBlock = ^(NSDictionary *recordsByRecordID, NSError *operationError) {
+            (void)recordsByRecordID;
+            ckOpErr = operationError;
+            dispatch_semaphore_signal(ckSema5);
+        };
+        [ckCustom.publicCloudDatabase addOperation:fetchOp];
+        dispatch_semaphore_wait(ckSema5, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        // 2. NSPersistentCloudKitContainer
+        NSManagedObjectModel *model = [[NSManagedObjectModel alloc] init];
+        NSEntityDescription *ent = [[NSEntityDescription alloc] init];
+        ent.name = @"CompatItem";
+        ent.managedObjectClassName = @"NSManagedObject";
+        NSAttributeDescription *attr = [[NSAttributeDescription alloc] init];
+        attr.name = @"title";
+        attr.attributeType = NSStringAttributeType;
+        attr.optional = YES;
+        ent.properties = @[attr];
+        model.entities = @[ent];
+        NSPersistentCloudKitContainer *pc = [[NSPersistentCloudKitContainer alloc] initWithName:@"CompatStore" managedObjectModel:model];
+        NSURL *storeURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"compat_ck_test.sqlite"]];
+        NSPersistentStoreDescription *desc = [NSPersistentStoreDescription persistentStoreDescriptionWithURL:storeURL];
+        desc.cloudKitContainerOptions = [[NSPersistentCloudKitContainerOptions alloc] initWithContainerIdentifier:@"iCloud.app.makedie.harness.compat"];
+        pc.persistentStoreDescriptions = @[desc];
+        __block BOOL cdLoaded = NO;
+        dispatch_semaphore_t cdSema = dispatch_semaphore_create(0);
+        [pc loadPersistentStoresWithCompletionHandler:^(NSPersistentStoreDescription *d, NSError *err) {
+            (void)d;
+            cdLoaded = (err == nil);
+            dispatch_semaphore_signal(cdSema);
+        }];
+        dispatch_semaphore_wait(cdSema, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        // 3. NSUbiquitousKeyValueStore & FileManager Ubiquity
+        NSUbiquitousKeyValueStore *kvs = [NSUbiquitousKeyValueStore defaultStore];
+        [kvs setString:@"hello-1.0.14" forKey:@"compat_test_key"];
+        BOOL kvsSync = [kvs synchronize];
+        NSString *kvsRead = [kvs stringForKey:@"compat_test_key"];
+        NSURL *ubiqURL = [[NSFileManager defaultManager] URLForUbiquityContainerIdentifier:nil];
+
+        // 4. HealthKit
+        BOOL hkAvail = [HKHealthStore isHealthDataAvailable];
+        HKHealthStore *hkStore = [[HKHealthStore alloc] init];
+        __block NSInteger hkErrCode = -1;
+        dispatch_semaphore_t hkSema = dispatch_semaphore_create(0);
+        [hkStore requestAuthorizationToShareTypes:[NSSet set] readTypes:[NSSet set] completion:^(BOOL success, NSError *error) {
+            (void)success;
+            hkErrCode = error ? error.code : -1;
+            dispatch_semaphore_signal(hkSema);
+        }];
+        dispatch_semaphore_wait(hkSema, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        // 5. PushKit & BackgroundTasks & UserNotifications
+        PKPushRegistry *pk = [[PKPushRegistry alloc] initWithQueue:nil];
+        pk.desiredPushTypes = [NSSet setWithObject:PKPushTypeVoIP];
+        NSSet *pkTypes = pk.desiredPushTypes;
+        NSData *pkToken = [pk pushTokenForType:PKPushTypeVoIP];
+        BOOL bgtReg = [[BGTaskScheduler sharedScheduler] registerForTaskWithIdentifier:@"com.example.missing"
+                                                                           usingQueue:nil
+                                                                        launchHandler:^(BGTask *task) { (void)task; }];
+        id unCenter = [UNUserNotificationCenter currentNotificationCenter];
+
+        // 6. GameKit
+        GKLocalPlayer *gkPlayer = [GKLocalPlayer localPlayer];
+        BOOL gkAuth = gkPlayer.isAuthenticated;
+        __block NSInteger gkErrCode = -1;
+        __block BOOL gkDone = NO;
+        gkPlayer.authenticateHandler = ^(UIViewController *vc, NSError *error) {
+            (void)vc;
+            gkErrCode = error ? error.code : -1;
+            gkDone = YES;
+        };
+        NSDate *gkDeadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+        while (!gkDone && [gkDeadline timeIntervalSinceNow] > 0) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+        }
+
+        // 7. AuthenticationServices
+        ASAuthorizationAppleIDProvider *appleIDProv = [[ASAuthorizationAppleIDProvider alloc] init];
+        __block NSInteger asCredState = -1;
+        dispatch_semaphore_t asSema1 = dispatch_semaphore_create(0);
+        [appleIDProv getCredentialStateForUserID:@"test-user" completion:^(ASAuthorizationAppleIDProviderCredentialState credentialState, NSError *error) {
+            (void)error;
+            asCredState = (NSInteger)credentialState;
+            dispatch_semaphore_signal(asSema1);
+        }];
+        dispatch_semaphore_wait(asSema1, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        PTCompatAuthDelegate *authDel = [[PTCompatAuthDelegate alloc] init];
+        authDel.sema = dispatch_semaphore_create(0);
+        ASAuthorizationAppleIDRequest *appleReq = [appleIDProv createRequest];
+        ASAuthorizationController *authCtrl = [[ASAuthorizationController alloc] initWithAuthorizationRequests:@[appleReq]];
+        authCtrl.delegate = authDel;
+        [authCtrl performRequests];
+        NSDate *asDeadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+        while (dispatch_semaphore_wait(authDel.sema, DISPATCH_TIME_NOW) != 0 &&
+               [asDeadline timeIntervalSinceNow] > 0) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+        }
+
+        // 8. StoreKit, PassKit, NetworkExtension, CallKit, AdSupport, ATT
+        BOOL skCanPay = [SKPaymentQueue canMakePayments];
+        BOOL pkCanPay = [PKPaymentAuthorizationController canMakePayments];
+
+        __block NSInteger neErrCode = -1;
+        dispatch_semaphore_t neSema = dispatch_semaphore_create(0);
+        [[NEVPNManager sharedManager] loadFromPreferencesWithCompletionHandler:^(NSError *error) {
+            neErrCode = error ? error.code : -1;
+            dispatch_semaphore_signal(neSema);
+        }];
+        dispatch_semaphore_wait(neSema, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        __block NSInteger cxErrCode = -1;
+        dispatch_semaphore_t cxSema = dispatch_semaphore_create(0);
+        CXCallController *cxCtrl = [[CXCallController alloc] init];
+        [cxCtrl requestTransactionWithAction:[[CXEndCallAction alloc] initWithCallUUID:[NSUUID UUID]] completion:^(NSError *error) {
+            cxErrCode = error ? error.code : -1;
+            dispatch_semaphore_signal(cxSema);
+        }];
+        dispatch_semaphore_wait(cxSema, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        BOOL idfaEnabled = [[ASIdentifierManager sharedManager] isAdvertisingTrackingEnabled];
+        NSString *idfaUUID = [[[ASIdentifierManager sharedManager] advertisingIdentifier] UUIDString];
+        NSUInteger attStatus = [ATTrackingManager trackingAuthorizationStatus];
+
+        BOOL hiddenCKClass = (NSClassFromString(@"PTCompatCKContainer") == Nil &&
+                              NSClassFromString(@"PTCompatCKDatabase") == Nil &&
+                              NSClassFromString(@"PTCompatUbiquitousKVS") == Nil);
+
+        // 9. Keychain primary-key update regression check (PlayKeychainDB.updateMatching recursive dbLock fix)
+        NSData *kcSecret = [@"secret-pk-1014" dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *kcDelQ = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: @"app.makedie.harness.compat.svc",
+        };
+        SecItemDelete((__bridge CFDictionaryRef)kcDelQ);
+        NSDictionary *kcAddAttrs = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: @"app.makedie.harness.compat.svc",
+            (__bridge id)kSecAttrAccount: @"pk-old",
+            (__bridge id)kSecValueData: kcSecret,
+        };
+        OSStatus kcAddSt = SecItemAdd((__bridge CFDictionaryRef)kcAddAttrs, NULL);
+        NSDictionary *kcUpdQ = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: @"app.makedie.harness.compat.svc",
+            (__bridge id)kSecAttrAccount: @"pk-old",
+        };
+        NSDictionary *kcUpdFields = @{
+            (__bridge id)kSecAttrAccount: @"pk-new",
+        };
+        OSStatus kcUpdSt = SecItemUpdate((__bridge CFDictionaryRef)kcUpdQ, (__bridge CFDictionaryRef)kcUpdFields);
+        CFTypeRef kcReadRef = NULL;
+        NSDictionary *kcReadQ = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: @"app.makedie.harness.compat.svc",
+            (__bridge id)kSecAttrAccount: @"pk-new",
+            (__bridge id)kSecReturnData: @YES,
+        };
+        OSStatus kcCopySt = SecItemCopyMatching((__bridge CFDictionaryRef)kcReadQ, &kcReadRef);
+        NSData *kcReadData = (kcCopySt == errSecSuccess && kcReadRef != NULL) ? (__bridge_transfer NSData *)kcReadRef : nil;
+        BOOL kcPKUpdateOK = (kcAddSt == errSecSuccess &&
+                             kcUpdSt == errSecSuccess &&
+                             kcCopySt == errSecSuccess &&
+                             [kcReadData isEqualToData:kcSecret]);
+
+        NSDictionary *out = @{
+            @"ckCustomIsKind": @([ckCustom isKindOfClass:[CKContainer class]]),
+            @"ckIdMatch": @([ckCustom.containerIdentifier isEqualToString:@"iCloud.app.makedie.harness.compat"]),
+            @"ckAccountStatus": @(ckAccountStatus),
+            @"ckUserErrCode": @(ckUserErr ? ckUserErr.code : -1),
+            @"ckPermStatus": @(ckPermStatus),
+            @"ckDbErrCode": @(ckDbErr ? ckDbErr.code : -1),
+            @"ckOpErrCode": @(ckOpErr ? ckOpErr.code : -1),
+            @"cdLoaded": @(cdLoaded),
+            @"kvsSync": @(kvsSync),
+            @"kvsRead": kvsRead ?: @"",
+            @"ubiqNil": @((BOOL)(ubiqURL == nil)),
+            @"hkAvail": @(hkAvail),
+            @"hkErrCode": @(hkErrCode),
+            @"pkHasType": @([pkTypes containsObject:PKPushTypeVoIP]),
+            @"pkTokenNil": @((BOOL)(pkToken == nil)),
+            @"bgtReg": @(bgtReg),
+            @"unCenterNonNil": @((BOOL)(unCenter != nil)),
+            @"gkAuth": @(gkAuth),
+            @"gkErrCode": @(gkErrCode),
+            @"asCredState": @(asCredState),
+            @"asCtrlErrCode": @(authDel.errorCode),
+            @"skCanPay": @(skCanPay),
+            @"pkCanPay": @(pkCanPay),
+            @"neErrCode": @(neErrCode),
+            @"cxErrCode": @(cxErrCode),
+            @"idfaEnabled": @(idfaEnabled),
+            @"idfaUUID": idfaUUID ?: @"",
+            @"attStatus": @(attStatus),
+            @"hiddenCKClass": @(hiddenCKClass),
+            @"kcPKUpdateOK": @(kcPKUpdateOK),
+        };
+        NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
+        printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+    }
+    return 0;
+}
+''', encoding="utf-8")
+
+        b19_bin = b19_app_dir / "MockFrameworkCompat"
+        run_cmd([
+            "xcrun", "clang", "-fobjc-arc", "-arch", "arm64",
+            "-target", "arm64-apple-ios18.0-macabi",
+            "-isysroot", sdk_path19,
+            "-iframework", ios_sup_fw19,
+            "-F", fw_parent19,
+            "-framework", "Foundation",
+            "-framework", "UIKit",
+            "-framework", "CloudKit",
+            "-framework", "CoreData",
+            "-framework", "HealthKit",
+            "-framework", "PushKit",
+            "-framework", "BackgroundTasks",
+            "-framework", "GameKit",
+            "-framework", "AuthenticationServices",
+            "-framework", "StoreKit",
+            "-framework", "PassKit",
+            "-framework", "NetworkExtension",
+            "-framework", "CallKit",
+            "-framework", "AdSupport",
+            "-framework", "AppTrackingTransparency",
+            "-framework", "UserNotifications",
+            "-framework", "Security",
+            "-Wl,-needed_framework,PlayTools",
+            "-Wl,-rpath,@executable_path/Frameworks",
+            f"-Wl,-rpath,{fw_parent19}",
+            str(b19_m),
+            "-o", str(b19_bin),
+        ], env=tool_env19)
+        run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b19_app_dir)], env=tool_env19)
+
+        iso_root_19 = work_dir / "IsolatedHome19"
+        data_home_19 = iso_root_19 / "Library/Containers/app.makedie.harness.compat/Data"
+        data_home_19.mkdir(parents=True, exist_ok=True)
+        plist19_dir = iso_root_19 / "Library/Containers/app.makedie.MacOver/App Settings"
+        plist19_dir.mkdir(parents=True, exist_ok=True)
+
+        plist19_bypass_on = plist19_dir / "app.makedie.harness.compat.plist"
+        with open(plist19_bypass_on, "wb") as fp:
+            plistlib.dump({"bypass": True}, fp)
+
+        env19_live = make_env(
+            data_home_19, plist19_bypass_on, work_dir / "tmp_s19_live", work_dir / "marker_19_live.txt",
+            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.compat",
+            PLAYTOOLS_SAFE_MODE="0",
+        )
+        proc19_live = run_cmd([str(b19_bin)], env=env19_live, check=False)
+        info19_live = parse_harness_json(proc19_live.stdout) if proc19_live.returncode == 0 else {"stderr": proc19_live.stderr, "rc": proc19_live.returncode}
+
+        plist19_bypass_off = work_dir / "app.makedie.harness.compat.nobypass.plist"
+        with open(plist19_bypass_off, "wb") as fp:
+            plistlib.dump({"bypass": False}, fp)
+
+        env19_nobypass = make_env(
+            data_home_19, plist19_bypass_off, work_dir / "tmp_s19_nobypass", work_dir / "marker_19_nobypass.txt",
+            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.compat",
+            PLAYTOOLS_SAFE_MODE="0",
+        )
+        proc19_nobypass = run_cmd([str(b19_bin)], env=env19_nobypass, check=False)
+        info19_nobypass = parse_harness_json(proc19_nobypass.stdout) if proc19_nobypass.returncode == 0 else {"stderr": proc19_nobypass.stderr, "rc": proc19_nobypass.returncode}
+
+        env19_safe = make_env(
+            data_home_19, plist19_bypass_on, work_dir / "tmp_s19_safe", work_dir / "marker_19_safe.txt",
+            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.compat",
+            PLAYTOOLS_SAFE_MODE="1",
+        )
+        proc19_safe = run_cmd([str(b19_bin), "--safe-probe"], env=env19_safe, check=False)
+        info19_safe = parse_harness_json(proc19_safe.stdout) if proc19_safe.returncode == 0 else {"stderr": proc19_safe.stderr, "rc": proc19_safe.returncode}
+
+        def compat_checks(d: dict) -> list[bool]:
+            return [
+                d.get("ckCustomIsKind") is True,
+                d.get("ckIdMatch") is True,
+                d.get("ckAccountStatus") == 3,
+                d.get("ckUserErrCode") == 9,
+                d.get("ckPermStatus") == 2,
+                d.get("ckDbErrCode") == 9,
+                d.get("ckOpErrCode") == 9,
+                d.get("cdLoaded") is True,
+                d.get("kvsSync") is True,
+                d.get("kvsRead") == "hello-1.0.14",
+                d.get("ubiqNil") is True,
+                d.get("hkAvail") is False,
+                d.get("hkErrCode") == 1,
+                d.get("pkHasType") is True,
+                d.get("pkTokenNil") is True,
+                d.get("bgtReg") is False,
+                d.get("gkAuth") is False,
+                d.get("gkErrCode") == 6,
+                d.get("asCredState") == 2,
+                d.get("asCtrlErrCode") == 1003,
+                d.get("skCanPay") is False,
+                d.get("pkCanPay") is False,
+                d.get("neErrCode") == 2,
+                d.get("cxErrCode") == 1,
+                d.get("idfaEnabled") is False,
+                d.get("idfaUUID") == "00000000-0000-0000-0000-000000000000",
+                d.get("attStatus") == 2,
+                d.get("kcPKUpdateOK") is True,
+            ]
+
+        checks19 = [
+            proc19_live.returncode == 0,
+            *compat_checks(info19_live),
+            info19_live.get("hiddenCKClass") is True,
+            proc19_nobypass.returncode == 0,
+            *compat_checks(info19_nobypass),
+            proc19_safe.returncode == 0,
+            info19_safe.get("safeCanPay") is True,
+        ]
+        payload19 = {"live": info19_live, "noBypass": info19_nobypass, "safe": info19_safe}
+        res19 = ScenarioResult(
+            name="19. Entitlement-Stripped iOS Framework Compatibility (CloudKit/CoreData/KVS/Health/Push/BG/GK/Auth/SK/PK/NE/CX/ATT) + Bypass-OFF + Safe Mode",
+            passed=all(checks19),
+            duration_sec=time.monotonic() - t19,
+            details=json.dumps(payload19, sort_keys=True),
+        )
+        return [(19, res19, [f"  Scenario 19 payload: {payload19}"])]
+
     tasks = []
     if selected & {1, 2, 3}:
         tasks.append(run_chain_1_to_3)
@@ -8697,6 +9466,7 @@ int main(void) {
         16: run_s16,
         17: run_s17,
         18: run_s18,
+        19: run_s19,
     }
     for sid in sorted(selected):
         if sid in runners:
