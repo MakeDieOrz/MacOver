@@ -96,7 +96,7 @@ final class UpdaterViewModel {
         if let versionString, !versionString.isEmpty {
             self.currentAppVersion = versionString
         } else {
-            self.currentAppVersion = "1.0.13"
+            self.currentAppVersion = "1.0.14"
         }
 
         let hasPublicEDKey = Self.hasConfiguredPublicEDKey(in: bundle.infoDictionary)
