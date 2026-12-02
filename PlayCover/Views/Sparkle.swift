@@ -12,6 +12,11 @@ import PlayCoverCore
 import Sparkle
 import SwiftUI
 
+enum GitHubUpdatePresentationTarget: Equatable, Sendable {
+    case mainWindow
+    case settingsWindow
+}
+
 // Manages Sparkle updates (when EdDSA-configured) or GitHub Releases update checks for ad-hoc builds.
 @MainActor
 @Observable
@@ -33,10 +38,20 @@ final class UpdaterViewModel {
     // GitHub Releases fallback state for ad-hoc builds without SUPublicEDKey
     var availableGitHubRelease: GitHubReleaseInfo?
     var showGitHubUpdatePrompt = false
+    var githubUpdatePresentationTarget: GitHubUpdatePresentationTarget = .mainWindow
     var isCheckingGitHubUpdates = false
     var githubUpdateStatusMessage: String?
     var githubUpdateStatusIsError = false
     var githubLastCheckedAt: Date?
+
+    static func shouldPresentGitHubUpdateSheet(
+        showPrompt: Bool,
+        target: GitHubUpdatePresentationTarget,
+        host: GitHubUpdatePresentationTarget,
+        hasBlockingSheet: Bool
+    ) -> Bool {
+        showPrompt && target == host && !hasBlockingSheet
+    }
 
     var automaticallyCheckForUpdates: Bool {
         get {
@@ -162,19 +177,51 @@ final class UpdaterViewModel {
     }
 
     func checkForUpdates() {
+        checkForUpdates(presentationTarget: nil)
+    }
+
+    func checkForUpdates(presentationTarget: GitHubUpdatePresentationTarget?) {
         guard !ProcessInfo.isRunningUnitTests else { return }
         if isUpdateVerificationConfigured {
             guard canCheckForUpdates else { return }
             updaterController.checkForUpdates(nil)
         } else {
-            checkForGitHubUpdates(userInitiated: true)
+            checkForGitHubUpdates(userInitiated: true, presentationTarget: presentationTarget)
         }
     }
 
-    func checkForGitHubUpdates(userInitiated: Bool) {
+    private func resolvePresentationTarget(
+        preferred: GitHubUpdatePresentationTarget?
+    ) -> GitHubUpdatePresentationTarget {
+        if let preferred {
+            return preferred
+        }
+        let app = NSApplication.shared
+        if app.keyWindow?.identifier?.rawValue.localizedCaseInsensitiveContains("settings") == true {
+            return .settingsWindow
+        }
+        let hasMainWindow = app.windows.contains { win in
+            let isSettings = win.identifier?.rawValue.localizedCaseInsensitiveContains("settings") == true
+            return win.isVisible && !isSettings && win.canBecomeMain
+        }
+        let hasVisibleSettings = app.windows.contains { win in
+            let isSettings = win.identifier?.rawValue.localizedCaseInsensitiveContains("settings") == true
+            return win.isVisible && isSettings
+        }
+        if !hasMainWindow && hasVisibleSettings {
+            return .settingsWindow
+        }
+        return .mainWindow
+    }
+
+    func checkForGitHubUpdates(
+        userInitiated: Bool,
+        presentationTarget: GitHubUpdatePresentationTarget? = nil
+    ) {
         guard !ProcessInfo.isRunningUnitTests else { return }
         guard currentCheckTask == nil else {
             if userInitiated, availableGitHubRelease != nil {
+                githubUpdatePresentationTarget = resolvePresentationTarget(preferred: presentationTarget)
                 showGitHubUpdatePrompt = true
             }
             return
@@ -227,6 +274,9 @@ final class UpdaterViewModel {
                     )
                     let skippedTag = self.userDefaults.string(forKey: Self.skippedGitHubTagKey)
                     if userInitiated || skippedTag != release.tagName {
+                        self.githubUpdatePresentationTarget = self.resolvePresentationTarget(
+                            preferred: presentationTarget
+                        )
                         self.showGitHubUpdatePrompt = true
                     }
                 } else {
@@ -254,8 +304,9 @@ final class UpdaterViewModel {
         }
     }
 
-    func presentGitHubUpdatePrompt() {
+    func presentGitHubUpdatePrompt(target: GitHubUpdatePresentationTarget = .mainWindow) {
         guard availableGitHubRelease != nil else { return }
+        githubUpdatePresentationTarget = target
         showGitHubUpdatePrompt = true
     }
 

@@ -109,24 +109,9 @@ struct V11ShellChrome: ViewModifier {
                 guard trigger != nil else { return }
                 V11IPAInstaller.selectAndInstall(dependencies)
             }
-            .sheet(isPresented: $navState.isSigningSetupShown) {
-                SigningGuideView(isSigningSetupShown: $navState.isSigningSetupShown)
-            }
-            .sheet(isPresented: $keyCoverObserved.isKeyCoverUnlockingPromptShown) {
-                KeyCoverUnlockingPrompt()
-                    .environment(dependencies)
-                    .environment(keyCoverObserved)
-            }
-            .sheet(
-                isPresented: Binding(
-                    get: { updaterViewModel?.showGitHubUpdatePrompt ?? false },
-                    set: { newValue in updaterViewModel?.showGitHubUpdatePrompt = newValue }
-                )
-            ) {
-                if let updaterViewModel {
-                    GitHubUpdateSheet(updaterViewModel: updaterViewModel)
-                }
-            }
+            .background(signingSheetHost)
+            .background(keyCoverSheetHost)
+            .background(updateSheetHost)
             .background(alertSheetHost)
             .alert("alert.moveAppToApplications.title", isPresented: $integrity.integrityOff) {
                 Button("alert.moveAppToApplications.move", role: .cancel) {
@@ -140,6 +125,49 @@ struct V11ShellChrome: ViewModifier {
                 V11StartupAlertFactory(dependencies: dependencies, startupAlerts: startupAlerts)
                     .alert(for: alertItem)
             }
+    }
+
+    private var signingSheetHost: some View {
+        @Bindable var navState = navState
+        return Color.clear.sheet(isPresented: $navState.isSigningSetupShown) {
+            SigningGuideView(isSigningSetupShown: $navState.isSigningSetupShown)
+        }
+    }
+
+    private var keyCoverSheetHost: some View {
+        @Bindable var keyCoverObserved = keyCoverObserved
+        return Color.clear.sheet(isPresented: $keyCoverObserved.isKeyCoverUnlockingPromptShown) {
+            KeyCoverUnlockingPrompt()
+                .environment(dependencies)
+                .environment(keyCoverObserved)
+        }
+    }
+
+    private var updateSheetHost: some View {
+        let blocked = navState.isSigningSetupShown
+            || keyCoverObserved.isKeyCoverUnlockingPromptShown
+            || alertPresenter.activeRequest != nil
+        return Color.clear.sheet(
+            isPresented: Binding(
+                get: {
+                    UpdaterViewModel.shouldPresentGitHubUpdateSheet(
+                        showPrompt: updaterViewModel?.showGitHubUpdatePrompt ?? false,
+                        target: updaterViewModel?.githubUpdatePresentationTarget ?? .mainWindow,
+                        host: .mainWindow,
+                        hasBlockingSheet: blocked
+                    )
+                },
+                set: { newValue in
+                    if !newValue {
+                        updaterViewModel?.dismissGitHubUpdatePrompt()
+                    }
+                }
+            )
+        ) {
+            if let updaterViewModel {
+                GitHubUpdateSheet(updaterViewModel: updaterViewModel)
+            }
+        }
     }
 
     private var alertSheetHost: some View {

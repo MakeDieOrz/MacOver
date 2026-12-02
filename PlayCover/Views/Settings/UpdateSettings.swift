@@ -28,7 +28,7 @@ struct UpdateSettings: View {
 
                 HStack(spacing: MCSpacing.medium) {
                     Button("preferences.button.checkForUpdates") {
-                        updaterViewModel.checkForUpdates()
+                        updaterViewModel.checkForUpdates(presentationTarget: .settingsWindow)
                     }
                     .disabled(!updaterViewModel.effectiveCanCheckForUpdates)
 
@@ -58,7 +58,7 @@ struct UpdateSettings: View {
                         .font(.callout.weight(.medium))
                         Spacer(minLength: 0)
                         Button("updates.github.viewUpdate") {
-                            updaterViewModel.presentGitHubUpdatePrompt()
+                            updaterViewModel.presentGitHubUpdatePrompt(target: .settingsWindow)
                         }
                         .buttonStyle(.mcProminent)
                     }
@@ -84,5 +84,28 @@ struct UpdateSettings: View {
             }
         }
         .formStyle(.grouped)
+        .background(updateSheetHost)
+    }
+
+    private var updateSheetHost: some View {
+        Color.clear.sheet(
+            isPresented: Binding(
+                get: {
+                    UpdaterViewModel.shouldPresentGitHubUpdateSheet(
+                        showPrompt: updaterViewModel.showGitHubUpdatePrompt,
+                        target: updaterViewModel.githubUpdatePresentationTarget,
+                        host: .settingsWindow,
+                        hasBlockingSheet: false
+                    )
+                },
+                set: { newValue in
+                    if !newValue {
+                        updaterViewModel.dismissGitHubUpdatePrompt()
+                    }
+                }
+            )
+        ) {
+            GitHubUpdateSheet(updaterViewModel: updaterViewModel)
+        }
     }
 }

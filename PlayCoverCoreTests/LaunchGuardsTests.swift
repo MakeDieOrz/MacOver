@@ -701,4 +701,129 @@ struct LaunchGuardsTests {
         )
         #expect(borderless.cropPixelRect == CGRect(x: 0, y: 0, width: 2560, height: 1600))
     }
+
+    @MainActor
+    @Test func v11EditableJSONPatchOpStableRemovalAndConversion() {
+        let first = V11EditableJSONPatchOp(op: .set, path: "a", valueJSON: "1")
+        let second = V11EditableJSONPatchOp(op: .remove, path: "b")
+        let third = V11EditableJSONPatchOp(op: .set, path: "c", valueJSON: "true")
+        let initial = [first, second, third]
+
+        let afterMiddle = V11EditableJSONPatchOp.removing(id: second.id, from: initial)
+        #expect(afterMiddle.map(\.id) == [first.id, third.id])
+
+        let afterLast = V11EditableJSONPatchOp.removing(id: third.id, from: afterMiddle)
+        #expect(afterLast.map(\.id) == [first.id])
+
+        // Deleting the sole remaining row is a safe no-op
+        let afterSole = V11EditableJSONPatchOp.removing(id: first.id, from: afterLast)
+        #expect(afterSole.map(\.id) == [first.id])
+
+        #expect(first.toPatchOp() == JSONBodyPatchOp(op: .set, path: "a", valueJSON: "1"))
+        #expect(second.toPatchOp() == JSONBodyPatchOp(op: .remove, path: "b", valueJSON: nil))
+    }
+
+    @MainActor
+    @Test func updaterViewModelGitHubSheetRoutingAndBlockingIsolation() {
+        #expect(!UpdaterViewModel.shouldPresentGitHubUpdateSheet(
+            showPrompt: false,
+            target: .mainWindow,
+            host: .mainWindow,
+            hasBlockingSheet: false
+        ))
+        // Settings-targeted prompt renders ONLY on the Settings host
+        #expect(UpdaterViewModel.shouldPresentGitHubUpdateSheet(
+            showPrompt: true,
+            target: .settingsWindow,
+            host: .settingsWindow,
+            hasBlockingSheet: false
+        ))
+        #expect(!UpdaterViewModel.shouldPresentGitHubUpdateSheet(
+            showPrompt: true,
+            target: .settingsWindow,
+            host: .mainWindow,
+            hasBlockingSheet: false
+        ))
+        // Startup modal sheets defer the main-window update prompt until dismissed
+        #expect(!UpdaterViewModel.shouldPresentGitHubUpdateSheet(
+            showPrompt: true,
+            target: .mainWindow,
+            host: .mainWindow,
+            hasBlockingSheet: true
+        ))
+        #expect(UpdaterViewModel.shouldPresentGitHubUpdateSheet(
+            showPrompt: true,
+            target: .mainWindow,
+            host: .mainWindow,
+            hasBlockingSheet: false
+        ))
+    }
+
+    @MainActor
+    @Test func storeVMFetchAndValidateSourceBindsModernFeedUUIDToLocalSourceID() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StoreVMSourceBind-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let remoteFeedID = UUID()
+        let modernFeedWithUUID = """
+        {
+          "name": "Modern Feed With ID",
+          "id": "\(remoteFeedID.uuidString)",
+          "data": [
+            {
+              "bundleID": "com.example.modern",
+              "name": "Modern App",
+              "version": "1.0",
+              "itunesLookup": "https://example.test/lookup",
+              "link": "https://example.test/app.ipa",
+              "checksum": "abc"
+            }
+          ]
+        }
+        """
+        let feedURL = tmpDir.appendingPathComponent("feed.json")
+        try Data(modernFeedWithUUID.utf8).write(to: feedURL)
+
+        let noIDFeed = """
+        {
+          "name": "Modern Feed Without ID",
+          "data": []
+        }
+        """
+        let noIDURL = tmpDir.appendingPathComponent("feed-noid.json")
+        try Data(noIDFeed.utf8).write(to: noIDURL)
+
+        let localEnabledID = UUID()
+        let localDisabledID = UUID()
+        let fetchedEnabled = await StoreVM.fetchAndValidateSource(
+            url: feedURL,
+            sourceId: localEnabledID,
+            isConnected: true
+        )
+        #expect(fetchedEnabled.1 == .valid)
+        #expect(fetchedEnabled.0?.id == localEnabledID)
+        #expect(fetchedEnabled.0?.id != remoteFeedID)
+
+        let fetchedNoID = await StoreVM.fetchAndValidateSource(
+            url: noIDURL,
+            sourceId: localDisabledID,
+            isConnected: true
+        )
+        #expect(fetchedNoID.1 == .valid)
+        #expect(fetchedNoID.0?.id == localDisabledID)
+
+        let store = StoreVM(resolveOnInit: false, plistURL: tmpDir.appendingPathComponent("Sources.plist"))
+        store.sourcesList = [
+            SourceData(id: localEnabledID, source: feedURL.absoluteString, status: .valid, isEnabled: true),
+            SourceData(id: localDisabledID, source: noIDURL.absoluteString, status: .valid, isEnabled: false)
+        ]
+        store.sourcesData = try [#require(fetchedEnabled.0), #require(fetchedNoID.0)]
+
+        let enabled = store.getEnabledSources()
+        #expect(enabled.count == 1)
+        #expect(enabled.first?.id == localEnabledID)
+        #expect(store.sourcesApps.map(\.bundleID) == ["com.example.modern"])
+    }
 }

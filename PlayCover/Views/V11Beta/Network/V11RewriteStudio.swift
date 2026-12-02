@@ -278,6 +278,42 @@ private enum V11RewriteActionKind: String, CaseIterable, Identifiable {
     }
 }
 
+struct V11EditableJSONPatchOp: Identifiable, Equatable {
+    let id: UUID
+    var op: JSONBodyPatchOp.Operation
+    var path: String
+    var valueJSON: String
+
+    init(
+        id: UUID = UUID(),
+        op: JSONBodyPatchOp.Operation,
+        path: String,
+        valueJSON: String = ""
+    ) {
+        self.id = id
+        self.op = op
+        self.path = path
+        self.valueJSON = valueJSON
+    }
+
+    init(from patchOp: JSONBodyPatchOp) {
+        self.init(
+            op: patchOp.op,
+            path: patchOp.path,
+            valueJSON: patchOp.valueJSON ?? ""
+        )
+    }
+
+    func toPatchOp() -> JSONBodyPatchOp {
+        JSONBodyPatchOp(op: op, path: path, valueJSON: op == .set ? valueJSON : nil)
+    }
+
+    static func removing(id: UUID, from rows: [V11EditableJSONPatchOp]) -> [V11EditableJSONPatchOp] {
+        guard rows.count > 1 else { return rows }
+        return rows.filter { $0.id != id }
+    }
+}
+
 struct V11RewriteRuleEditorSheet: View {
     let initialRule: NetworkRewriteRule
     let isNew: Bool
@@ -312,8 +348,8 @@ struct V11RewriteRuleEditorSheet: View {
     @State private var replaceWith = ""
     @State private var replaceIsRegex = false
 
-    @State private var jsonOps: [JSONBodyPatchOp] = [
-        JSONBodyPatchOp(op: .set, path: "data.debug", valueJSON: "true")
+    @State private var jsonOps: [V11EditableJSONPatchOp] = [
+        V11EditableJSONPatchOp(op: .set, path: "data.debug", valueJSON: "true")
     ]
 
     @State private var delayMs = 400
@@ -363,7 +399,7 @@ struct V11RewriteRuleEditorSheet: View {
         case .jsonPatchBody(let ph, let ops):
             _phase = State(initialValue: ph)
             if !ops.isEmpty {
-                _jsonOps = State(initialValue: ops)
+                _jsonOps = State(initialValue: ops.map(V11EditableJSONPatchOp.init(from:)))
             }
         case .delay(let ms):
             _delayMs = State(initialValue: ms)
@@ -497,35 +533,34 @@ struct V11RewriteRuleEditorSheet: View {
             Toggle("settings.network.kind.regex", isOn: $replaceIsRegex)
         case .jsonPatchBody:
             phasePicker
-            ForEach(Array(jsonOps.indices), id: \.self) { idx in
+            ForEach($jsonOps) { $row in
                 HStack(spacing: MCSpacing.xSmall) {
-                    Picker("", selection: $jsonOps[idx].op) {
+                    Picker("", selection: $row.op) {
                         Text("SET").tag(JSONBodyPatchOp.Operation.set)
                         Text("REMOVE").tag(JSONBodyPatchOp.Operation.remove)
                     }
                     .labelsHidden()
                     .frame(width: 96)
-                    TextField("path", text: $jsonOps[idx].path)
+                    TextField("path", text: $row.path)
                         .textFieldStyle(.roundedBorder)
                         .font(MCTypography.captionMono)
-                    if jsonOps[idx].op == .set {
-                        TextField("valueJSON", text: Binding(
-                            get: { jsonOps[idx].valueJSON ?? "" },
-                            set: { jsonOps[idx].valueJSON = $0 }
-                        ))
-                        .textFieldStyle(.roundedBorder)
-                        .font(MCTypography.captionMono)
+                    if row.op == .set {
+                        TextField("valueJSON", text: $row.valueJSON)
+                            .textFieldStyle(.roundedBorder)
+                            .font(MCTypography.captionMono)
                     }
                     Button {
-                        if jsonOps.count > 1 { jsonOps.remove(at: idx) }
+                        let rowID = row.id
+                        jsonOps = V11EditableJSONPatchOp.removing(id: rowID, from: jsonOps)
                     } label: {
                         Image(systemName: "minus.circle")
                     }
                     .buttonStyle(.borderless)
+                    .disabled(jsonOps.count <= 1)
                 }
             }
             Button {
-                jsonOps.append(JSONBodyPatchOp(op: .set, path: "", valueJSON: "null"))
+                jsonOps.append(V11EditableJSONPatchOp(op: .set, path: "", valueJSON: "null"))
             } label: {
                 Label("v11.network.rewrites.addPatchOp", systemImage: "plus")
             }
@@ -653,7 +688,9 @@ struct V11RewriteRuleEditorSheet: View {
         case .jsonPatchBody:
             action = .jsonPatchBody(
                 phase: phase,
-                operations: jsonOps.filter { !$0.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                operations: jsonOps
+                    .filter { !$0.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    .map { $0.toPatchOp() }
             )
         case .delay:
             action = .delay(milliseconds: max(0, delayMs))

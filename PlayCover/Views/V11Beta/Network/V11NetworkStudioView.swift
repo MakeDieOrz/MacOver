@@ -225,6 +225,7 @@ struct V11NetworkStudioView: View {
                     case .traffic: EmptyView()
                     }
                 }
+                .id(sourceBundleID ?? app.info.bundleIdentifier)
                 .padding(MCSpacing.xLarge)
                 .frame(maxWidth: 760, alignment: .leading)
             }

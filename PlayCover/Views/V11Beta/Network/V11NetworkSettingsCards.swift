@@ -245,6 +245,7 @@ struct V11CertificateShelf: View {
             }
         }
         .onAppear(perform: reload)
+        .onChange(of: bundleID) { reload() }
         .onChange(of: mitm.certificateRevisions[bundleID] ?? 0) { reload() }
     }
 

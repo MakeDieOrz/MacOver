@@ -75,6 +75,12 @@ struct V11RuleStudio: View {
                 updateRules { $0.blockedURLPatterns.removeAll() }
             }
         }
+        .onChange(of: bundleID) {
+            editingIndex = nil
+            editingText = ""
+            newRule = ""
+            showClearConfirm = false
+        }
     }
 
     private var addBar: some View {

@@ -15,8 +15,11 @@ class StoreVM {
     private var isDecoding = false
     private var suppressEncode = false
 
-    init(resolveOnInit: Bool = !ProcessInfo.isRunningUnitTests) {
-        plistSource = PlayTools.playCoverContainer
+    init(
+        resolveOnInit: Bool = !ProcessInfo.isRunningUnitTests,
+        plistURL: URL? = nil
+    ) {
+        plistSource = plistURL ?? PlayTools.playCoverContainer
             .appendingPathComponent("Sources")
             .appendingPathExtension("plist")
         sourcesList = []
@@ -266,7 +269,8 @@ class StoreVM {
 
         do {
             let decodedData = try JSONDecoder().decode(SourceJSON.self, from: dataToDecode)
-            return (decodedData, .valid)
+            let boundData = SourceJSON(name: decodedData.name, data: decodedData.data, id: sourceId)
+            return (boundData, .valid)
         } catch {
             do {
                 let sourceName = url.isFileURL
@@ -306,6 +310,19 @@ nonisolated struct SourceJSON: Codable, Equatable, Hashable {
     let name: String
     let data: [SourceAppsData]
     let id: UUID
+
+    init(name: String, data: [SourceAppsData], id: UUID) {
+        self.name = name
+        self.data = data
+        self.id = id
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.data = try container.decode([SourceAppsData].self, forKey: .data)
+        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+    }
 }
 
 nonisolated struct SourceAppsData: Codable, Equatable, Hashable {
