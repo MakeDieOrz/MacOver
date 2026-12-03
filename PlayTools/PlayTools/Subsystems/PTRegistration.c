@@ -15,8 +15,9 @@ extern const char *dyld_image_path_containing_address(const void *addr);
 extern const void *dyld_image_header_containing_address(const void *addr);
 #endif
 
-#define PT_REG_MAX_ENTRIES 128U
+#define PT_REG_MAX_ENTRIES 256U
 #define PT_REG_MAX_STRING_LEN 128U
+#define PT_REG_MAX_MODULE_LEN 1024U
 #define PT_REG_MAX_HIDDEN_FDS 32U
 #define PT_REG_MAX_HIDDEN_PORTS 16U
 #define PT_AUTOMATION_TOKEN_CAP 128U
@@ -25,7 +26,7 @@ extern const void *dyld_image_header_containing_address(const void *addr);
 
 static os_unfair_lock s_reg_lock = OS_UNFAIR_LOCK_INIT;
 
-static char s_hidden_modules[PT_REG_MAX_ENTRIES][PT_REG_MAX_STRING_LEN];
+static char s_hidden_modules[PT_REG_MAX_ENTRIES][PT_REG_MAX_MODULE_LEN];
 static _Atomic size_t s_hidden_module_count = 0;
 
 static char s_hidden_classes[PT_REG_MAX_ENTRIES][PT_REG_MAX_STRING_LEN];
@@ -34,6 +35,9 @@ static _Atomic size_t s_hidden_class_count = 0;
 
 static const void *s_hidden_headers[PT_REG_MAX_ENTRIES];
 static _Atomic size_t s_hidden_header_count = 0;
+
+static const void *s_trusted_internal_headers[PT_REG_MAX_ENTRIES];
+static _Atomic size_t s_trusted_internal_header_count = 0;
 
 static _Atomic uint64_t s_registry_generation = 0;
 
@@ -72,12 +76,18 @@ static void pt_ensure_hidden_fds_inited_locked(void) {
     atomic_store_explicit(&s_hidden_fds_inited, true, memory_order_release);
 }
 
+static bool pt_registration_allow_internal_caller(const void *ret_addr);
+static bool pt_registration_allow_plugin_or_internal_caller(const void *ret_addr);
+
 void pt_register_hidden_module(const char *image_name_fragment) {
     if (image_name_fragment == NULL || image_name_fragment[0] == '\0') {
         return;
     }
+    if (!pt_registration_allow_plugin_or_internal_caller(__builtin_return_address(0))) {
+        return;
+    }
 
-    char normalized[PT_REG_MAX_STRING_LEN];
+    char normalized[PT_REG_MAX_MODULE_LEN];
     strlcpy(normalized, image_name_fragment, sizeof(normalized));
     if (normalized[0] == '\0') {
         return;
@@ -92,7 +102,7 @@ void pt_register_hidden_module(const char *image_name_fragment) {
         }
     }
     if (count < PT_REG_MAX_ENTRIES) {
-        strlcpy(s_hidden_modules[count], normalized, PT_REG_MAX_STRING_LEN);
+        strlcpy(s_hidden_modules[count], normalized, PT_REG_MAX_MODULE_LEN);
         atomic_store_explicit(&s_hidden_module_count, count + 1U, memory_order_release);
         atomic_fetch_add_explicit(&s_registry_generation, 1ULL, memory_order_release);
         PT_DEBUG_TRACE("reg", "registered hidden module=%s", normalized);
@@ -136,6 +146,17 @@ void pt_register_hidden_image_header(const void *mach_header) {
     if (mach_header == NULL) {
         return;
     }
+    if (!pt_registration_allow_plugin_or_internal_caller(__builtin_return_address(0))) {
+        return;
+    }
+#ifndef DEBUG
+    if (!pt_registration_allow_internal_caller(__builtin_return_address(0))) {
+        const char *target_path = dyld_image_path_containing_address(mach_header);
+        if (target_path == NULL || pt_classify_caller_image_path(target_path, NULL) != PT_CALLER_PLAYTOOLS) {
+            return;
+        }
+    }
+#endif
 
     os_unfair_lock_lock(&s_reg_lock);
     size_t count = atomic_load_explicit(&s_hidden_header_count, memory_order_relaxed);
@@ -154,6 +175,72 @@ void pt_register_hidden_image_header(const void *mach_header) {
     os_unfair_lock_unlock(&s_reg_lock);
 }
 
+void pt_register_trusted_internal_image_header(const void *mach_header) {
+    if (mach_header == NULL) {
+        return;
+    }
+
+    os_unfair_lock_lock(&s_reg_lock);
+    size_t count = atomic_load_explicit(&s_trusted_internal_header_count, memory_order_relaxed);
+    for (size_t i = 0; i < count; i++) {
+        if (s_trusted_internal_headers[i] == mach_header) {
+            os_unfair_lock_unlock(&s_reg_lock);
+            return;
+        }
+    }
+    if (count < PT_REG_MAX_ENTRIES) {
+        s_trusted_internal_headers[count] = mach_header;
+        atomic_store_explicit(&s_trusted_internal_header_count, count + 1U, memory_order_release);
+        PT_DEBUG_TRACE("reg", "registered trusted internal header=%p", mach_header);
+    }
+    os_unfair_lock_unlock(&s_reg_lock);
+}
+
+bool pt_is_trusted_internal_image_header(const void *mach_header) {
+    if (mach_header == NULL) {
+        return false;
+    }
+    size_t count = atomic_load_explicit(&s_trusted_internal_header_count, memory_order_acquire);
+    for (size_t i = 0; i < count; i++) {
+        if (s_trusted_internal_headers[i] == mach_header) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool pt_match_path_boundary_entry(const char *path, const char *entry) {
+    if (path == NULL || entry == NULL || entry[0] != '/') {
+        return false;
+    }
+    size_t entry_len = strlen(entry);
+    if (entry_len == 0U) {
+        return false;
+    }
+    const char *work_path = path;
+    if (strncmp(work_path, "/private/", 9) == 0 && strncmp(entry, "/private/", 9) != 0) {
+        work_path += 8;
+    }
+    const char *work_entry = entry;
+    if (strncmp(work_entry, "/private/", 9) == 0 && strncmp(work_path, "/private/", 9) != 0) {
+        work_entry += 8;
+        entry_len -= 8U;
+    }
+    const bool is_full_path = (strchr(work_entry + 1, '/') != NULL);
+    if (is_full_path) {
+        return strcmp(work_path, work_entry) == 0;
+    }
+    const char *cursor = work_path;
+    while ((cursor = strstr(cursor, work_entry)) != NULL) {
+        char next_ch = cursor[entry_len];
+        if (next_ch == '\0' || next_ch == '/') {
+            return true;
+        }
+        cursor += 1;
+    }
+    return false;
+}
+
 bool pt_is_registered_hidden_module(const char *name) {
     if (name == NULL || name[0] == '\0') {
         return false;
@@ -161,7 +248,14 @@ bool pt_is_registered_hidden_module(const char *name) {
     size_t count = atomic_load_explicit(&s_hidden_module_count, memory_order_acquire);
     for (size_t i = 0; i < count; i++) {
         const char *entry = s_hidden_modules[i];
-        if (entry[0] != '\0' && strstr(name, entry) != NULL) {
+        if (entry[0] == '\0') {
+            continue;
+        }
+        if (entry[0] == '/') {
+            if (pt_match_path_boundary_entry(name, entry)) {
+                return true;
+            }
+        } else if (strstr(name, entry) != NULL) {
             return true;
         }
     }
@@ -181,6 +275,23 @@ bool pt_is_registered_hidden_class(const char *name) {
         }
     }
     return false;
+}
+
+void pt_copy_hidden_class_firstchar_bitmap(uint64_t out_words[4]) {
+    if (out_words == NULL) {
+        return;
+    }
+    out_words[0] = 0ULL;
+    out_words[1] = 0ULL;
+    out_words[2] = 0ULL;
+    out_words[3] = 0ULL;
+    size_t count = atomic_load_explicit(&s_hidden_class_count, memory_order_acquire);
+    for (size_t i = 0; i < count; i++) {
+        uint8_t c0 = (uint8_t)s_hidden_classes[i][0];
+        if (c0 != 0U) {
+            out_words[c0 >> 6] |= (1ULL << (c0 & 63U));
+        }
+    }
 }
 
 bool pt_is_registered_hidden_image_header(const void *mach_header) {
@@ -232,17 +343,33 @@ static bool pt_registration_allow_internal_caller(const void *ret_addr) {
     if (self_hdr != NULL && caller_hdr == self_hdr) {
         return true;
     }
-    if (caller_hdr != NULL && pt_is_registered_hidden_image_header(caller_hdr)) {
+    if (caller_hdr != NULL && pt_is_trusted_internal_image_header(caller_hdr)) {
         return true;
+    }
+    return false;
+#endif
+}
+
+static bool pt_registration_allow_plugin_or_internal_caller(const void *ret_addr) {
+#ifdef DEBUG
+    (void)ret_addr;
+    return true;
+#else
+    if (pt_registration_allow_internal_caller(ret_addr)) {
+        return true;
+    }
+    if (ret_addr == NULL) {
+        return false;
+    }
+    const void *stripped = pt_strip_return_addr((uintptr_t)ret_addr);
+    if (stripped == NULL) {
+        return false;
     }
     const char *fname = dyld_image_path_containing_address(stripped);
     if (fname == NULL || fname[0] == '\0') {
         return false;
     }
-    if (pt_is_registered_hidden_module(fname)) {
-        return true;
-    }
-    return pt_classify_caller_image_path(fname, NULL) != PT_CALLER_APP;
+    return pt_classify_caller_image_path(fname, NULL) == PT_CALLER_PLAYTOOLS;
 #endif
 }
 
@@ -440,10 +567,12 @@ void pt_reset_hidden_registry_for_testing(void) {
     atomic_store_explicit(&s_hidden_module_count, 0U, memory_order_release);
     atomic_store_explicit(&s_hidden_class_count, 0U, memory_order_release);
     atomic_store_explicit(&s_hidden_header_count, 0U, memory_order_release);
+    atomic_store_explicit(&s_trusted_internal_header_count, 0U, memory_order_release);
     memset(s_hidden_modules, 0, sizeof(s_hidden_modules));
     memset(s_hidden_classes, 0, sizeof(s_hidden_classes));
     memset(s_hidden_class_lens, 0, sizeof(s_hidden_class_lens));
     memset(s_hidden_headers, 0, sizeof(s_hidden_headers));
+    memset(s_trusted_internal_headers, 0, sizeof(s_trusted_internal_headers));
     atomic_fetch_add_explicit(&s_registry_generation, 1ULL, memory_order_release);
     os_unfair_lock_unlock(&s_reg_lock);
 

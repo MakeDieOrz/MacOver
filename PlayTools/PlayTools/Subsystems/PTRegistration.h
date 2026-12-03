@@ -33,6 +33,9 @@ void pt_register_hidden_image_header(const void *mach_header);
 PT_INTERNAL_VISIBILITY bool pt_is_registered_hidden_module(const char *name);
 PT_INTERNAL_VISIBILITY bool pt_is_registered_hidden_class(const char *name);
 PT_INTERNAL_VISIBILITY bool pt_is_registered_hidden_image_header(const void *mach_header);
+PT_INTERNAL_VISIBILITY void pt_register_trusted_internal_image_header(const void *mach_header);
+PT_INTERNAL_VISIBILITY bool pt_is_trusted_internal_image_header(const void *mach_header);
+PT_INTERNAL_VISIBILITY void pt_copy_hidden_class_firstchar_bitmap(uint64_t out_words[4]);
 
 PT_INTERNAL_VISIBILITY uint64_t pt_hidden_registry_generation(void);
 PT_INTERNAL_VISIBILITY size_t pt_registered_hidden_module_count(void);

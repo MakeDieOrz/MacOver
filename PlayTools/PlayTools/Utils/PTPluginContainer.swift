@@ -13,6 +13,7 @@ import Security
 
 private let ptPluginPendingPathsLock = PTUnfairLock()
 nonisolated(unsafe) private var ptPluginPendingPaths = Set<String>()
+nonisolated(unsafe) private var ptPluginTrustedBridgePaths = Set<String>()
 nonisolated(unsafe) private var ptPluginDyldCallbackInstalled = false
 
 private func ptPluginContainerDyldAddImageCallback(
@@ -26,15 +27,18 @@ private func ptPluginContainerDyldAddImageCallback(
           let fname = info.dli_fname else {
         return
     }
-    if pt_is_registered_hidden_module(fname) {
-        pt_register_hidden_image_header(UnsafeRawPointer(header))
-        return
-    }
     let pathStr = String(cString: fname)
-    let matchesPending = ptPluginPendingPathsLock.withLock {
-        ptPluginPendingPaths.contains(pathStr)
+    let resolvedPath = URL(fileURLWithPath: pathStr).resolvingSymlinksInPath().standardizedFileURL.path
+    let (matchesPending, matchesTrusted) = ptPluginPendingPathsLock.withLock {
+        (
+            ptPluginPendingPaths.contains(pathStr) || ptPluginPendingPaths.contains(resolvedPath),
+            ptPluginTrustedBridgePaths.contains(pathStr) || ptPluginTrustedBridgePaths.contains(resolvedPath)
+        )
     }
-    if matchesPending {
+    if matchesTrusted {
+        pt_register_trusted_internal_image_header(UnsafeRawPointer(header))
+    }
+    if pt_is_registered_hidden_module(fname) || matchesPending || matchesTrusted {
         pt_register_hidden_image_header(UnsafeRawPointer(header))
     }
 }
@@ -589,21 +593,35 @@ public final class PTPluginContainer: @unchecked Sendable {
 
             let rawPath = descriptor.dylibURL.path
             let resolvedPath = resolvedURL.path
+            let builtInBridgeDir = Self.defaultBuiltInAutomationBridgeDirectory()
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+            let isTrustedBridge = descriptor.dylibURL.lastPathComponent == "CoverUseBridge.dylib"
+                && (resolvedURL.deletingLastPathComponent().standardizedFileURL == builtInBridgeDir
+                    || pt_has_automation_bootstrap())
             ptPluginPendingPathsLock.withLock {
                 ptPluginPendingPaths.insert(rawPath)
                 ptPluginPendingPaths.insert(resolvedPath)
+                if isTrustedBridge {
+                    ptPluginTrustedBridgePaths.insert(rawPath)
+                    ptPluginTrustedBridgePaths.insert(resolvedPath)
+                }
             }
             defer {
                 ptPluginPendingPathsLock.withLock {
                     ptPluginPendingPaths.remove(rawPath)
                     ptPluginPendingPaths.remove(resolvedPath)
+                    if isTrustedBridge {
+                        ptPluginTrustedBridgePaths.remove(rawPath)
+                        ptPluginTrustedBridgePaths.remove(resolvedPath)
+                    }
                 }
             }
 
             // Drain any stale dlerror before dlopen.
             _ = dlerrorHandler()
             if dlopenHandler(rawPath, RTLD_NOW | RTLD_LOCAL) != nil {
-                registerLoadedHeader(matchingPath: rawPath)
+                registerLoadedHeader(matchingPath: rawPath, registerAsTrustedInternal: isTrustedBridge)
                 records.append(PTPluginLoadRecord(
                     identifier: descriptor.manifest.identifier,
                     dylibPath: rawPath,
@@ -744,6 +762,8 @@ public final class PTPluginContainer: @unchecked Sendable {
         dylibURL: URL,
         isLegacy: Bool
     ) -> [String] {
+        _ = manifest
+        _ = isLegacy
         var result: [String] = []
         var seen = Set<String>()
 
@@ -753,28 +773,30 @@ public final class PTPluginContainer: @unchecked Sendable {
             result.append(trimmed)
         }
 
+        let canonicalPath = dylibURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let rawPath = dylibURL.standardizedFileURL.path
         let filename = dylibURL.lastPathComponent
-        let stem = dylibURL.deletingPathExtension().lastPathComponent
-        appendUnique(filename)
-        appendUnique(stem)
-        if stem.hasPrefix("lib") && stem.count > 3 {
-            appendUnique(String(stem.dropFirst(3)))
-        }
-        if !isLegacy {
-            appendUnique(manifest.identifier)
+        appendUnique(canonicalPath)
+        appendUnique(rawPath)
+        if !filename.isEmpty {
+            appendUnique("/\(filename)")
         }
         return result
     }
 
-    private func registerLoadedHeader(matchingPath path: String) {
-        let resolvedPath = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    private func registerLoadedHeader(matchingPath path: String, registerAsTrustedInternal: Bool = false) {
+        let resolvedPath = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
         let count = _dyld_image_count()
         for idx in 0..<count {
             guard let namePtr = _dyld_get_image_name(idx) else { continue }
             let imagePath = String(cString: namePtr)
-            if imagePath == path || imagePath == resolvedPath {
+            let resolvedImagePath = URL(fileURLWithPath: imagePath).resolvingSymlinksInPath().standardizedFileURL.path
+            if imagePath == path || imagePath == resolvedPath || resolvedImagePath == resolvedPath {
                 if let hdr = _dyld_get_image_header(idx) {
                     pt_register_hidden_image_header(UnsafeRawPointer(hdr))
+                    if registerAsTrustedInternal {
+                        pt_register_trusted_internal_image_header(UnsafeRawPointer(hdr))
+                    }
                 }
                 break
             }

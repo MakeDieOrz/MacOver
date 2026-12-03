@@ -2115,6 +2115,50 @@ static void test_perf_sorted_rules_and_reverse_dlsym_parity(void) {
     assert(pt_dlsym_index_symbol_for_target(&idx, NULL) == NULL);
 }
 
+static void test_v1016_registration_and_security_hardening(void) {
+    /* #85: trusted internal image header tracking is distinct from hidden headers */
+    int dummy_trusted_marker = 0;
+    int dummy_hidden_marker = 0;
+    const void *trusted_hdr = &dummy_trusted_marker;
+    const void *hidden_hdr = &dummy_hidden_marker;
+
+    assert(!pt_is_trusted_internal_image_header(NULL));
+    assert(!pt_is_trusted_internal_image_header(trusted_hdr));
+    pt_register_trusted_internal_image_header(trusted_hdr);
+    assert(pt_is_trusted_internal_image_header(trusted_hdr));
+    pt_register_hidden_image_header(hidden_hdr);
+    assert(pt_is_registered_hidden_image_header(hidden_hdr));
+    assert(!pt_is_trusted_internal_image_header(hidden_hdr));
+
+    /* #122: slash-prefixed module fragments enforce path boundary and support >128-char paths */
+    pt_register_hidden_module("/libui.dylib");
+    assert(pt_is_registered_hidden_module("/libui.dylib"));
+    assert(pt_is_registered_hidden_module("/Users/test/Plugins/libui.dylib"));
+    assert(!pt_is_registered_hidden_module("/Users/test/Plugins/custom_libui.dylib"));
+    assert(!pt_is_registered_hidden_module("/System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore"));
+    assert(!pt_is_registered_hidden_module("/usr/lib/libui.dylib.backup"));
+
+    char long_mod_path[300];
+    memset(long_mod_path, 'a', sizeof(long_mod_path));
+    memcpy(long_mod_path, "/var/containers/Bundle/Plugins/", 31);
+    memcpy(long_mod_path + sizeof(long_mod_path) - 18, "/DeepPlugin.dylib", 18); /* NUL-terminated */
+    pt_register_hidden_module(long_mod_path);
+    assert(pt_is_registered_hidden_module(long_mod_path));
+
+    /* #108: dynamic first-char bitmap reflects registered hidden class names */
+    pt_register_hidden_class("PTTestCloakZebra");
+    pt_register_hidden_class("MediaVolumeLoader");
+    pt_register_hidden_class("11AKInterface");
+    uint64_t bm[4] = {0, 0, 0, 0};
+    pt_copy_hidden_class_firstchar_bitmap(bm);
+    assert((bm[(uint8_t)'P' >> 6U] & (1ULL << ((uint8_t)'P' & 63U))) != 0ULL);
+    assert((bm[(uint8_t)'M' >> 6U] & (1ULL << ((uint8_t)'M' & 63U))) != 0ULL);
+    assert((bm[(uint8_t)'1' >> 6U] & (1ULL << ((uint8_t)'1' & 63U))) != 0ULL);
+    assert(pt_is_registered_hidden_class("PTTestCloakZebra"));
+    assert(pt_is_registered_hidden_class("MediaVolumeLoader"));
+    assert(pt_is_registered_hidden_class("11AKInterface"));
+}
+
 int main(void) {
     test_der_entitlements_encoding_and_superblob_rewrite();
     test_attr_ref_zero_fill();
@@ -2148,6 +2192,7 @@ int main(void) {
     test_v1012_net_rule_core();
     test_v41_metallib_rewriter();
     test_perf_sorted_rules_and_reverse_dlsym_parity();
+    test_v1016_registration_and_security_hardening();
     printf("All compat104 unit tests passed.\n");
     return 0;
 }

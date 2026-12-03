@@ -89,6 +89,118 @@ static BOOL pt_compat_has_vpn_entitlement(void) {
 }
 
 __attribute__((visibility("hidden")))
+@interface PTCompatUNNotificationSettings : NSObject <NSCopying>
+@end
+
+@implementation PTCompatUNNotificationSettings
+
+- (BOOL)isKindOfClass:(Class)aClass {
+    if (aClass == Nil) {
+        return NO;
+    }
+    Class settingsCls = objc_getClass("UNNotificationSettings");
+    return [super isKindOfClass:aClass] || (settingsCls != Nil && [settingsCls isSubclassOfClass:aClass]);
+}
+
+- (BOOL)isMemberOfClass:(Class)aClass {
+    Class settingsCls = objc_getClass("UNNotificationSettings");
+    return [super isMemberOfClass:aClass] || (settingsCls != Nil && aClass == settingsCls);
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    (void)zone;
+    return self;
+}
+
+- (NSInteger)authorizationStatus {
+    return 1; // UNAuthorizationStatusDenied
+}
+
+- (NSInteger)soundSetting {
+    return 1; // UNNotificationSettingDisabled
+}
+
+- (NSInteger)badgeSetting {
+    return 1; // UNNotificationSettingDisabled
+}
+
+- (NSInteger)alertSetting {
+    return 1; // UNNotificationSettingDisabled
+}
+
+- (NSInteger)notificationCenterSetting {
+    return 1; // UNNotificationSettingDisabled
+}
+
+- (NSInteger)lockScreenSetting {
+    return 1; // UNNotificationSettingDisabled
+}
+
+- (NSInteger)carPlaySetting {
+    return 1; // UNNotificationSettingDisabled
+}
+
+- (NSInteger)alertStyle {
+    return 0; // UNAlertStyleNone
+}
+
+- (NSInteger)showPreviewsSetting {
+    return 2; // UNShowPreviewsSettingNever
+}
+
+- (NSInteger)criticalAlertSetting {
+    return 1; // UNNotificationSettingDisabled
+}
+
+- (BOOL)providesAppNotificationSettings {
+    return NO;
+}
+
+- (NSInteger)announcementSetting {
+    return 1; // UNNotificationSettingDisabled
+}
+
+- (NSInteger)timeSensitiveSetting {
+    return 1; // UNNotificationSettingDisabled
+}
+
+- (NSInteger)scheduledDeliverySetting {
+    return 1; // UNNotificationSettingDisabled
+}
+
+- (NSInteger)directMessagesSetting {
+    return 1; // UNNotificationSettingDisabled
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
+    NSMethodSignature *sig = [super methodSignatureForSelector:aSelector];
+    if (sig != nil) {
+        return sig;
+    }
+    Class settingsCls = objc_getClass("UNNotificationSettings");
+    if (settingsCls != Nil) {
+        sig = [settingsCls instanceMethodSignatureForSelector:aSelector];
+        if (sig != nil) {
+            return sig;
+        }
+    }
+    return [NSMethodSignature signatureWithObjCTypes:"v@:"];
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation {
+    NSUInteger retLen = anInvocation.methodSignature.methodReturnLength;
+    if (retLen > 0) {
+        void *zeroBuf = calloc(1, retLen);
+        if (zeroBuf != NULL) {
+            [anInvocation setReturnValue:zeroBuf];
+            free(zeroBuf);
+        }
+    }
+}
+
+@end
+
+__attribute__((visibility("hidden")))
 @interface PTCompatUNUserNotificationCenter : NSObject
 @property (nonatomic, weak) id delegate;
 @property (nonatomic, assign) BOOL supportsContentExtensions;
@@ -100,6 +212,8 @@ __attribute__((visibility("hidden")))
     static PTCompatUNUserNotificationCenter *s_shared = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        pt_register_hidden_class("PTCompatUNUserNotificationCenter");
+        pt_register_hidden_class("PTCompatUNNotificationSettings");
         s_shared = [[PTCompatUNUserNotificationCenter alloc] init];
     });
     return s_shared;
@@ -138,7 +252,7 @@ __attribute__((visibility("hidden")))
     if (completionHandler != nil) {
         void (^blk)(id) = [completionHandler copy];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil);
+            blk([[PTCompatUNNotificationSettings alloc] init]);
         });
     }
 }
@@ -155,6 +269,95 @@ __attribute__((visibility("hidden")))
 
 - (void)setBadgeCount:(NSInteger)newBadgeCount withCompletionHandler:(void (^)(NSError *error))completionHandler {
     (void)newBadgeCount;
+    if (completionHandler != nil) {
+        void (^blk)(NSError *) = [completionHandler copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            blk([[self class] pt_un_unavailableError]);
+        });
+    }
+}
+
+- (void)getBadgeNumberWithCompletionHandler:(void (^)(id badgeNumber, NSError *error))completionHandler {
+    if (completionHandler != nil) {
+        void (^blk)(id, NSError *) = [completionHandler copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            blk(nil, [[self class] pt_un_unavailableError]);
+        });
+    }
+}
+
+- (void)setBadgeNumber:(id)badgeNumber withCompletionHandler:(void (^)(NSError *error))completionHandler {
+    (void)badgeNumber;
+    if (completionHandler != nil) {
+        void (^blk)(NSError *) = [completionHandler copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            blk([[self class] pt_un_unavailableError]);
+        });
+    }
+}
+
+- (void)setBadgeString:(id)badgeString withCompletionHandler:(void (^)(NSError *error))completionHandler {
+    (void)badgeString;
+    if (completionHandler != nil) {
+        void (^blk)(NSError *) = [completionHandler copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            blk([[self class] pt_un_unavailableError]);
+        });
+    }
+}
+
+- (void)getNotificationTopicsWithCompletionHandler:(void (^)(NSSet *topics))completionHandler {
+    if (completionHandler != nil) {
+        void (^blk)(NSSet *) = [completionHandler copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            blk([NSSet set]);
+        });
+    }
+}
+
+- (void)getNotificationSettingsForTopicsWithCompletionHandler:(void (^)(NSDictionary *settingsByTopic))completionHandler {
+    if (completionHandler != nil) {
+        void (^blk)(NSDictionary *) = [completionHandler copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            blk(@{});
+        });
+    }
+}
+
+- (void)requestRemoveAuthorizationWithCompletionHandler:(void (^)(NSError *error))completionHandler {
+    if (completionHandler != nil) {
+        void (^blk)(NSError *) = [completionHandler copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            blk([[self class] pt_un_unavailableError]);
+        });
+    }
+}
+
+- (void)replaceContentForRequestWithIdentifier:(NSString *)requestIdentifier
+                            replacementContent:(id)replacementContent
+                             completionHandler:(void (^)(NSError *error))completionHandler {
+    (void)requestIdentifier;
+    (void)replacementContent;
+    if (completionHandler != nil) {
+        void (^blk)(NSError *) = [completionHandler copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            blk([[self class] pt_un_unavailableError]);
+        });
+    }
+}
+
+- (void)setNotificationRequests:(NSArray *)requests completionHandler:(void (^)(NSError *error))completionHandler {
+    (void)requests;
+    if (completionHandler != nil) {
+        void (^blk)(NSError *) = [completionHandler copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            blk([[self class] pt_un_unavailableError]);
+        });
+    }
+}
+
+- (void)setNotificationTopics:(NSSet *)topics completionHandler:(void (^)(NSError *error))completionHandler {
+    (void)topics;
     if (completionHandler != nil) {
         void (^blk)(NSError *) = [completionHandler copy];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
@@ -224,7 +427,14 @@ __attribute__((visibility("hidden")))
 }
 
 - (void)forwardInvocation:(NSInvocation *)anInvocation {
-    (void)anInvocation;
+    NSUInteger retLen = anInvocation.methodSignature.methodReturnLength;
+    if (retLen > 0) {
+        void *zeroBuf = calloc(1, retLen);
+        if (zeroBuf != NULL) {
+            [anInvocation setReturnValue:zeroBuf];
+            free(zeroBuf);
+        }
+    }
 }
 
 @end
@@ -1080,6 +1290,8 @@ __attribute__((visibility("hidden"))) void ps_install_services_compat_if_loaded(
         if (unCls != Nil) {
             static dispatch_once_t unOnce;
             dispatch_once(&unOnce, ^{
+                pt_register_hidden_class("PTCompatUNUserNotificationCenter");
+                pt_register_hidden_class("PTCompatUNNotificationSettings");
                 pt_compat_swizzle_class_if_defined(unCls,
                                                    sel_registerName("currentNotificationCenter"),
                                                    @selector(pm_ptc_un_currentNotificationCenter));

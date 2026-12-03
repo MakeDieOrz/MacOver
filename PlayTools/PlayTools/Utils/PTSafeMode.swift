@@ -86,6 +86,26 @@ public enum PTDiagnosticLogger {
         }
     }
 
+    private static let maxLogFileBytes: off_t = 5 * 1024 * 1024
+
+    private static func openValidatedLogFD(atPath path: String) -> (fd: Int32, size: off_t)? {
+        let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            return nil
+        }
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == Darwin.geteuid() else {
+            Darwin.close(fd)
+            return nil
+        }
+        if (st.st_mode & 0o777) != 0o600 {
+            _ = Darwin.fchmod(fd, 0o600)
+        }
+        return (fd, st.st_size)
+    }
+
     @discardableResult
     private static func append(_ data: Data, to url: URL) -> Bool {
         let fm = FileManager.default
@@ -93,19 +113,41 @@ public enum PTDiagnosticLogger {
         if !fm.fileExists(atPath: dir.path) {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
-        if !fm.fileExists(atPath: url.path) {
-            return fm.createFile(atPath: url.path, contents: data, attributes: nil)
-        }
-        guard let handle = try? FileHandle(forWritingTo: url) else {
+        guard var opened = openValidatedLogFD(atPath: url.path) else {
             return false
         }
-        defer { try? handle.close() }
-        do {
-            try handle.seekToEnd()
-            try handle.write(contentsOf: data)
+        if opened.size >= maxLogFileBytes || opened.size + off_t(data.count) > maxLogFileBytes {
+            Darwin.close(opened.fd)
+            let rotatedPath = url.path + ".1"
+            _ = Darwin.unlink(rotatedPath)
+            _ = Darwin.rename(url.path, rotatedPath)
+            guard let reopened = openValidatedLogFD(atPath: url.path) else {
+                return false
+            }
+            opened = reopened
+            if opened.size >= maxLogFileBytes {
+                _ = Darwin.ftruncate(opened.fd, 0)
+                _ = Darwin.lseek(opened.fd, 0, SEEK_END)
+            }
+        }
+        let fd = opened.fd
+        defer { Darwin.close(fd) }
+
+        return data.withUnsafeBytes { rawBuf -> Bool in
+            guard let base = rawBuf.baseAddress else { return true }
+            var totalWritten = 0
+            while totalWritten < rawBuf.count {
+                let remaining = rawBuf.count - totalWritten
+                let written = Darwin.write(fd, base.advanced(by: totalWritten), remaining)
+                if written > 0 {
+                    totalWritten += written
+                } else if written < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
             return true
-        } catch {
-            return false
         }
     }
 }
@@ -242,7 +284,7 @@ public enum PTDiagnosticLogger {
                     currentBundleIdentifier: resolvedBundleID
                 )
                 switch assessment {
-                case .liveOtherProcess:
+                case .liveOtherProcess, .liveDifferentBundle:
                     // Another process is actively launching; do not trigger Safe Mode or remove its breadcrumb.
                     lock.withLock {
                         launchGeneration &+= 1
@@ -251,17 +293,8 @@ public enum PTDiagnosticLogger {
                         _isSafeModeActive = false
                     }
                     return false
-                case .differentBundle:
-                    // Shared state dir breadcrumb belongs to a different bundle; do not falsely trip Safe Mode.
-                    lock.withLock {
-                        launchGeneration &+= 1
-                        stabilityWorkItem?.cancel()
-                        stabilityWorkItem = nil
-                        _isSafeModeActive = false
-                    }
-                    return false
-                case .stale:
-                    // Breadcrumb is older than the crash-loop window; discard cleanly and proceed normally.
+                case .staleDifferentBundle, .stale:
+                    // Stale breadcrumb (dead-PID different bundle or expired window); clear and record this launch.
                     try? fm.removeItem(at: crumbURL)
                 case .crashedLaunch:
                     try? fm.removeItem(at: crumbURL)
@@ -321,7 +354,8 @@ public enum PTDiagnosticLogger {
     private enum BreadcrumbAssessment {
         case crashedLaunch
         case liveOtherProcess
-        case differentBundle
+        case liveDifferentBundle
+        case staleDifferentBundle
         case stale
     }
 
@@ -356,18 +390,23 @@ public enum PTDiagnosticLogger {
             }
         }
 
+        let currentPID = getpid()
+        let otherProcessAlive: Bool = {
+            guard let pid = parsedPID, pid > 0, pid != currentPID else {
+                return false
+            }
+            return Darwin.kill(pid, 0) == 0 || errno == EPERM
+        }()
+
         if let crumbBundle = parsedBundleID,
            !crumbBundle.isEmpty,
            !currentBundleIdentifier.isEmpty,
            crumbBundle != currentBundleIdentifier {
-            return .differentBundle
+            return otherProcessAlive ? .liveDifferentBundle : .staleDifferentBundle
         }
 
-        let currentPID = getpid()
-        if let pid = parsedPID, pid > 0, pid != currentPID {
-            if Darwin.kill(pid, 0) == 0 || errno == EPERM {
-                return .liveOtherProcess
-            }
+        if otherProcessAlive {
+            return .liveOtherProcess
         }
 
         if let startedAt = parsedStartedAt {

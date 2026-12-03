@@ -1548,6 +1548,8 @@ static void ps_vcam_add_registered_method(Class cls, Class avCls, SEL sel, IMP h
     }
 }
 
+extern __attribute__((visibility("hidden"))) void pt_register_hidden_runtime_class_ptr(Class cls);
+
 static Class ps_virtual_capture_device_class(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -1559,6 +1561,9 @@ static Class ps_virtual_capture_device_class(void) {
         if (cls == Nil) {
             cls = objc_getClass("PSVirtualCaptureDevice");
             s_virtual_capture_device_cls = cls;
+            if (cls != Nil) {
+                pt_register_hidden_runtime_class_ptr(cls);
+            }
             return;
         }
         IMP nsInitIMP = class_getMethodImplementation([NSObject class], @selector(init));
@@ -1596,6 +1601,7 @@ static Class ps_virtual_capture_device_class(void) {
         ps_vcam_add_registered_method(cls, avCls, @selector(description), (IMP)ps_vcam_description, "@@:");
         objc_registerClassPair(cls);
         pt_register_hidden_class("PSVirtualCaptureDevice");
+        pt_register_hidden_runtime_class_ptr(cls);
         s_virtual_capture_device_cls = cls;
     });
     return s_virtual_capture_device_cls;

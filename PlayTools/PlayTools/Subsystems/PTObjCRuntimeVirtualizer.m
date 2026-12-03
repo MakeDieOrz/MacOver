@@ -24,6 +24,136 @@ extern const void *pt_orig_objc_getRequiredClass(const char *name) __asm__("_obj
 extern const void *pt_orig_NSClassFromString(CFStringRef aClassName) __asm__("_NSClassFromString");
 
 static void pt_try_sanitize_mach_header_page0_in_place(const struct mach_header *mh);
+extern __attribute__((visibility("hidden"))) void pt_dyld_evict_load_notify_image(const struct mach_header *mh);
+
+#define PT_HIDDEN_HEAP_CLS_SLOTS 1024U
+static os_unfair_lock s_hidden_heap_cls_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic(uintptr_t) s_hidden_heap_cls_slots[PT_HIDDEN_HEAP_CLS_SLOTS];
+
+static inline size_t pt_hidden_heap_cls_hash(uintptr_t ptr) {
+    uint64_t h = ((uint64_t)(ptr >> 3) * 11400714819323198485ULL);
+    return (size_t)((h >> 54) & (PT_HIDDEN_HEAP_CLS_SLOTS - 1U));
+}
+
+static void pt_insert_hidden_runtime_class_ptr_one(const void *ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+    uintptr_t val = (uintptr_t)ptr;
+    os_unfair_lock_lock(&s_hidden_heap_cls_lock);
+    size_t slot = pt_hidden_heap_cls_hash(val);
+    for (size_t probe = 0; probe < PT_HIDDEN_HEAP_CLS_SLOTS; probe++) {
+        uintptr_t cur = atomic_load_explicit(&s_hidden_heap_cls_slots[slot], memory_order_relaxed);
+        if (cur == val) {
+            os_unfair_lock_unlock(&s_hidden_heap_cls_lock);
+            return;
+        }
+        if (cur == 0U) {
+            atomic_store_explicit(&s_hidden_heap_cls_slots[slot], val, memory_order_release);
+            os_unfair_lock_unlock(&s_hidden_heap_cls_lock);
+            return;
+        }
+        slot = (slot + 1U) & (PT_HIDDEN_HEAP_CLS_SLOTS - 1U);
+    }
+    os_unfair_lock_unlock(&s_hidden_heap_cls_lock);
+}
+
+__attribute__((visibility("hidden"))) void pt_register_hidden_runtime_class_ptr(Class cls) {
+    if (cls == Nil) {
+        return;
+    }
+    pt_insert_hidden_runtime_class_ptr_one((__bridge const void *)cls);
+    Class meta = object_getClass((__bridge id)(__bridge const void *)cls);
+    if (meta != Nil && meta != cls) {
+        pt_insert_hidden_runtime_class_ptr_one((__bridge const void *)meta);
+    }
+}
+
+static inline BOOL pt_is_hidden_runtime_class_ptr(const void *cls_ptr) {
+    if (cls_ptr == NULL) {
+        return NO;
+    }
+    uintptr_t val = (uintptr_t)cls_ptr;
+    size_t slot = pt_hidden_heap_cls_hash(val);
+    for (size_t probe = 0; probe < PT_HIDDEN_HEAP_CLS_SLOTS; probe++) {
+        uintptr_t cur = atomic_load_explicit(&s_hidden_heap_cls_slots[slot], memory_order_acquire);
+        if (cur == 0U) {
+            return NO;
+        }
+        if (cur == val) {
+            return YES;
+        }
+        slot = (slot + 1U) & (PT_HIDDEN_HEAP_CLS_SLOTS - 1U);
+    }
+    return NO;
+}
+
+static void pt_ensure_internal_hidden_classes_registered(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        static const char *const kInternalHiddenClasses[] = {
+            "PlayLoader",
+            "AKPlugin",
+            "AKInterface.AKPlugin",
+            "_TtC11AKInterface8AKPlugin",
+            "PTFakeMetaTouch",
+            "PTPendingTouchOp",
+            "PTSwizzleHooks",
+            "PTSwizzleLoader",
+            "PlayShadowLoader",
+            "PSSwizzleHooks",
+            "MediaVolumeLoader",
+            "BackgroundControllerLoader",
+            "BatteryLevelLoader",
+            "PSResolvedPreviewItem",
+            "PSQLDataSourceProxy",
+            "PSNetworkRuleSnapshot",
+            "PSTrustCustomState",
+            "PSVirtualMotionState",
+            "PSVirtualAltimeterState",
+            "PSVirtualPedometerState",
+            "PSVirtualAttitudePayload",
+            "PSVirtualMotionSamplePayload",
+            "PSVirtualPedometerPayload",
+            "PSVirtualAttitudeCoder",
+            "PSVirtualCaptureDevice",
+            "PSVirtualCaptureDeviceInput",
+            "PSVirtualMetadataObject",
+            "PSVirtualCapturePhoto",
+            "PSVirtualSessionController",
+            "PSVCamWeakBox",
+            "PSVirtualLocationUpdaterState",
+            "PSVirtualFileSchemeHandler",
+            "PSVirtualFileReadScope",
+            "PSVFileTaskState",
+            "PSNotifFilterProxy",
+            "PTCompatUNUserNotificationCenter",
+            "PTCompatUNNotificationSettings",
+            "PTCompatCKContainer",
+            "PTCompatCKDatabase",
+            "PTCompatUbiquitousKVS",
+            "PTNetworkBlockProtocol",
+            "PTNetworkDirectBlockProtocol",
+            "PTNetworkWKNavigationTrustProxy",
+            "PTNetworkSessionTrustProxy",
+            "PTCustomInputWindow",
+            "PTCustomInputRootViewController",
+            "PTCustomInputHostContainerView",
+            "PTCustomInputViewHost",
+            "PSMTLLibrary32FInfo",
+            "PSMTLFunction32FInfo",
+            "PSMTLPipeline32FInfo",
+            "PSMTLSamplerBindEntry",
+            "PSMTLArgBuffer32FInfo",
+            "PSMTLArgEncoderState",
+            "PSMTLBufferBindEntry",
+            "PSMTLEncoderBindingState",
+        };
+        for (size_t i = 0; i < sizeof(kInternalHiddenClasses) / sizeof(kInternalHiddenClasses[0]); i++) {
+            pt_register_hidden_class(kInternalHiddenClasses[i]);
+        }
+    });
+}
 
 static BOOL pt_is_hidden_playtools_class_name(const char *name) {
     if (name == NULL || name[0] == '\0') {
@@ -37,11 +167,37 @@ static BOOL pt_is_hidden_playtools_class_name(const char *name) {
         strstr(name, "PlayTools") != NULL ||
         strstr(name, "PlayCover") != NULL ||
         strstr(name, "MacOver") != NULL ||
+        strstr(name, "11AKInterface") != NULL ||
         PT_HAS_PREFIX_LIT(name, "AKInterface") ||
+        strcmp(name, "AKPlugin") == 0 ||
+        strcmp(name, "PlayLoader") == 0 ||
+        PT_HAS_PREFIX_LIT(name, "PlaySettings") ||
+        PT_HAS_PREFIX_LIT(name, "PlayScreen") ||
+        PT_HAS_PREFIX_LIT(name, "PlayInput") ||
+        PT_HAS_PREFIX_LIT(name, "PlayKeychain") ||
+        PT_HAS_PREFIX_LIT(name, "PlayInfo") ||
+        PT_HAS_PREFIX_LIT(name, "PTFake") ||
+        PT_HAS_PREFIX_LIT(name, "PTPendingTouch") ||
+        PT_HAS_PREFIX_LIT(name, "PTSwizzle") ||
+        PT_HAS_PREFIX_LIT(name, "PTCustomInput") ||
+        PT_HAS_PREFIX_LIT(name, "PTNetwork") ||
+        PT_HAS_PREFIX_LIT(name, "PTPlugin") ||
+        PT_HAS_PREFIX_LIT(name, "PTSafeMode") ||
         PT_HAS_PREFIX_LIT(name, "PTCompat") ||
         PT_HAS_PREFIX_LIT(name, "PlayShadow") ||
         PT_HAS_PREFIX_LIT(name, "PSSwizzleHooks") ||
-        PT_HAS_PREFIX_LIT(name, "PSNotifFilterProxy")) {
+        PT_HAS_PREFIX_LIT(name, "PSNotifFilterProxy") ||
+        PT_HAS_PREFIX_LIT(name, "PSResolvedPreviewItem") ||
+        PT_HAS_PREFIX_LIT(name, "PSQLDataSourceProxy") ||
+        PT_HAS_PREFIX_LIT(name, "PSNetworkRuleSnapshot") ||
+        PT_HAS_PREFIX_LIT(name, "PSTrustCustomState") ||
+        PT_HAS_PREFIX_LIT(name, "PSVirtual") ||
+        PT_HAS_PREFIX_LIT(name, "PSVCamWeakBox") ||
+        PT_HAS_PREFIX_LIT(name, "PSVFileTaskState") ||
+        PT_HAS_PREFIX_LIT(name, "PSMTL") ||
+        strcmp(name, "MediaVolumeLoader") == 0 ||
+        strcmp(name, "BackgroundControllerLoader") == 0 ||
+        strcmp(name, "BatteryLevelLoader") == 0) {
         return YES;
     }
     return NO;
@@ -288,10 +444,15 @@ static BOOL pt_should_hide_objc_protocol(__unsafe_unretained Protocol *proto, co
     } else {
         const char *img = dyld_image_path_containing_address(paddr);
         if (img != NULL && pt_should_hide_dyld_image(img)) {
-            pt_ensure_bundle_path_map();
-            if (s_real_app_bundle_len == 0 ||
-                pt_match_prefix_modulo_private(img, s_real_app_bundle_dir, s_real_app_bundle_len) == NULL) {
+            if (pt_classify_caller_image_path(img, NULL) == PT_CALLER_PLAYTOOLS ||
+                pt_is_registered_hidden_module(img)) {
                 hide = YES;
+            } else {
+                pt_ensure_bundle_path_map();
+                if (s_real_app_bundle_len == 0 ||
+                    pt_match_prefix_modulo_private(img, s_real_app_bundle_dir, s_real_app_bundle_len) == NULL) {
+                    hide = YES;
+                }
             }
         }
     }
@@ -306,6 +467,9 @@ static BOOL pt_should_hide_resolved_objc_class_with_image(const char *name, Clas
     if (name != NULL && strcmp(name, "NSMenuToolbarItem") == 0) {
         return NO;
     }
+    if (cls != Nil && pt_is_hidden_runtime_class_ptr((__bridge const void *)cls)) {
+        return YES;
+    }
     if (name != NULL && (pt_is_hidden_playtools_class_name(name) ||
                          pt_parse_agx_gpu_class_name(name, NULL, NULL))) {
         return YES;
@@ -314,7 +478,17 @@ static BOOL pt_should_hide_resolved_objc_class_with_image(const char *name, Clas
         if (pt_is_post13_7_hidden_framework_path(preloaded_img)) {
             return YES;
         }
+        if (cls != Nil) {
+            const struct mach_header *cls_mh = dyld_image_header_containing_address((__bridge const void *)cls);
+            if (cls_mh != NULL && pt_is_hidden_dyld_image_header(cls_mh)) {
+                return YES;
+            }
+        }
         if (pt_is_hidden_dyld_image_name(preloaded_img)) {
+            if (pt_classify_caller_image_path(preloaded_img, NULL) == PT_CALLER_PLAYTOOLS ||
+                pt_is_registered_hidden_module(preloaded_img)) {
+                return YES;
+            }
             pt_ensure_bundle_path_map();
             if (s_real_app_bundle_len == 0 ||
                 pt_match_prefix_modulo_private(preloaded_img, s_real_app_bundle_dir, s_real_app_bundle_len) == NULL) {
@@ -780,7 +954,17 @@ static BOOL pt_is_hidden_mtl_device_selector_name(const char *sname, BOOL includ
             strcmp(sname, "supportsQueryTextureLOD") == 0 ||
             strcmp(sname, "supportsCounterSampling:") == 0 ||
             strcmp(sname, "counterSets") == 0 ||
-            strcmp(sname, "sparseTileSizeInBytes") == 0) {
+            strcmp(sname, "sparseTileSizeInBytes") == 0 ||
+            strcmp(sname, "newDynamicLibrary:error:") == 0 ||
+            strcmp(sname, "newDynamicLibraryWithURL:error:") == 0 ||
+            strcmp(sname, "newVisibleFunctionTableWithDescriptor:") == 0 ||
+            strcmp(sname, "newLibraryWithStitchedDescriptor:error:") == 0 ||
+            strcmp(sname, "newLibraryWithStitchedDescriptor:completionHandler:") == 0 ||
+            strcmp(sname, "newAccelerationStructureWithSize:") == 0 ||
+            strcmp(sname, "newAccelerationStructureWithDescriptor:") == 0 ||
+            strcmp(sname, "newBinaryArchiveWithDescriptor:error:") == 0 ||
+            strcmp(sname, "newCounterSampleBufferWithDescriptor:error:") == 0 ||
+            strcmp(sname, "newIntersectionFunctionTableWithDescriptor:") == 0) {
             return YES;
         }
     }
@@ -1949,7 +2133,9 @@ static BOOL pt_is_hidden_macos_only_method(Class cls, SEL sel, BOOL isClassMetho
             strcmp(sname, "disableAutomaticTermination:") == 0 ||
             strcmp(sname, "enableAutomaticTermination:") == 0 ||
             strcmp(sname, "disableSuddenTermination") == 0 ||
-            strcmp(sname, "enableSuddenTermination") == 0) {
+            strcmp(sname, "enableSuddenTermination") == 0 ||
+            strcmp(sname, "userName") == 0 ||
+            strcmp(sname, "fullUserName") == 0) {
             return pt_class_is_or_inherits_from(cls, "NSProcessInfo") ||
                    pt_class_is_or_inherits_from(cls, "_NSSwiftProcessInfo");
         }
@@ -2949,40 +3135,100 @@ static objc_property_t *pt_class_copyPropertyList(Class cls, unsigned int *outCo
     return props;
 }
 
+static os_unfair_lock s_cloak_bitmap_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic uint64_t s_cloak_c0_bitmap[4];
+static _Atomic uint64_t s_cloak_bitmap_reg_gen = UINT64_MAX;
+static _Atomic uint64_t s_cloak_bitmap_dyld_gen = UINT64_MAX;
+static _Atomic uint32_t s_cloak_bitmap_img_count = UINT32_MAX;
+
+static void pt_refresh_cloak_c0_bitmap_if_needed(void) {
+    pt_ensure_internal_hidden_classes_registered();
+    uint64_t reg_gen = pt_hidden_registry_generation();
+    uint64_t dyld_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
+    uint32_t img_count = _dyld_image_count();
+    if (reg_gen == atomic_load_explicit(&s_cloak_bitmap_reg_gen, memory_order_acquire) &&
+        dyld_gen == atomic_load_explicit(&s_cloak_bitmap_dyld_gen, memory_order_acquire) &&
+        img_count == atomic_load_explicit(&s_cloak_bitmap_img_count, memory_order_acquire)) {
+        return;
+    }
+
+    os_unfair_lock_lock(&s_cloak_bitmap_lock);
+    reg_gen = pt_hidden_registry_generation();
+    dyld_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
+    img_count = _dyld_image_count();
+    if (reg_gen == atomic_load_explicit(&s_cloak_bitmap_reg_gen, memory_order_relaxed) &&
+        dyld_gen == atomic_load_explicit(&s_cloak_bitmap_dyld_gen, memory_order_relaxed) &&
+        img_count == atomic_load_explicit(&s_cloak_bitmap_img_count, memory_order_relaxed)) {
+        os_unfair_lock_unlock(&s_cloak_bitmap_lock);
+        return;
+    }
+
+    uint64_t words[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+    pt_copy_hidden_class_firstchar_bitmap(words);
+
+    static const char kStaticPrefixes[] = { '_', 'A', 'B', 'M', 'P' };
+    for (size_t i = 0; i < sizeof(kStaticPrefixes); i++) {
+        uint8_t ch = (uint8_t)kStaticPrefixes[i];
+        words[ch >> 6] |= (1ULL << (ch & 63U));
+    }
+
+    if (pt_registered_hidden_image_header_count() > 0 || pt_registered_hidden_module_count() > 0) {
+        pt_enter_internal_scope();
+        for (uint32_t idx = 0; idx < img_count; idx++) {
+            const struct mach_header *mh = _dyld_get_image_header(idx);
+            const char *img_name = _dyld_get_image_name(idx);
+            if (mh == NULL || mh->magic != MH_MAGIC_64) {
+                continue;
+            }
+            if ((((const struct mach_header_64 *)mh)->flags & MH_DYLIB_IN_CACHE) != 0U) {
+                continue;
+            }
+            if (!pt_is_hidden_dyld_image_header(mh) &&
+                (img_name == NULL || !pt_is_registered_hidden_module(img_name))) {
+                continue;
+            }
+            if (img_name != NULL && img_name[0] != '\0') {
+                unsigned int cls_cnt = 0;
+                const char **cls_names = objc_copyClassNamesForImage(img_name, &cls_cnt);
+                if (cls_names != NULL) {
+                    for (unsigned int k = 0; k < cls_cnt; k++) {
+                        if (cls_names[k] != NULL && cls_names[k][0] != '\0') {
+                            uint8_t c0 = (uint8_t)cls_names[k][0];
+                            words[c0 >> 6] |= (1ULL << (c0 & 63U));
+                        }
+                    }
+                    free(cls_names);
+                }
+            }
+        }
+        pt_leave_internal_scope();
+    }
+
+    for (size_t w = 0; w < 4; w++) {
+        atomic_store_explicit(&s_cloak_c0_bitmap[w], words[w], memory_order_release);
+    }
+    atomic_store_explicit(&s_cloak_bitmap_reg_gen, reg_gen, memory_order_release);
+    atomic_store_explicit(&s_cloak_bitmap_dyld_gen, dyld_gen, memory_order_release);
+    atomic_store_explicit(&s_cloak_bitmap_img_count, img_count, memory_order_release);
+    os_unfair_lock_unlock(&s_cloak_bitmap_lock);
+}
+
 static inline BOOL pt_is_fast_cloakable_class_name(const char *cname) {
     if (cname == NULL || cname[0] == '\0') {
         return NO;
     }
-    char c0 = cname[0];
-    if (c0 == '_') {
-        if (cname[1] == 'N' && strcmp(cname, "_NSSwiftProcessInfo") == 0) {
-            return pt_is_compat13_7_active();
-        }
-        if (cname[1] == 'T' && cname[2] == 't') {
-            return (strstr(cname, "9PlayTools") != NULL ||
-                    strstr(cname, "PlayTools") != NULL ||
-                    strstr(cname, "PlayCover") != NULL);
-        }
-        return NO;
-    }
-    if (c0 == 'A') {
-        return (cname[1] == 'G' && cname[2] == 'X') || PT_HAS_PREFIX_LIT(cname, "AKInterface");
-    }
-    if (c0 == 'P') {
-        return (PT_HAS_PREFIX_LIT(cname, "PlayTools") ||
-                PT_HAS_PREFIX_LIT(cname, "PlayCover") ||
-                PT_HAS_PREFIX_LIT(cname, "PlayShadow") ||
-                PT_HAS_PREFIX_LIT(cname, "PS") ||
-                PT_HAS_PREFIX_LIT(cname, "PT"));
-    }
-    if (c0 == 'M') {
-        return PT_HAS_PREFIX_LIT(cname, "MacOver");
-    }
-    return NO;
+    pt_refresh_cloak_c0_bitmap_if_needed();
+    uint8_t c0 = (uint8_t)cname[0];
+    uint64_t word = atomic_load_explicit(&s_cloak_c0_bitmap[c0 >> 6], memory_order_acquire);
+    return ((word >> (c0 & 63U)) & 1ULL) != 0ULL;
 }
 
 static const char *pt_cloak_class_name_for_app(Class cls, const char *orig) {
-    if (orig == NULL || !pt_is_fast_cloakable_class_name(orig)) {
+    if (orig == NULL) {
+        return orig;
+    }
+    BOOL is_heap_hidden = (cls != Nil && pt_is_hidden_runtime_class_ptr((__bridge const void *)cls));
+    if (!is_heap_hidden && !pt_is_fast_cloakable_class_name(orig)) {
         return orig;
     }
     if (orig[0] == '_' && orig[1] == 'N' &&
@@ -2994,7 +3240,8 @@ static const char *pt_cloak_class_name_for_app(Class cls, const char *orig) {
         pt_parse_agx_gpu_class_name(orig, NULL, NULL)) {
         return pt_virtualize_agx_class_name(orig, cls);
     }
-    if (pt_is_hidden_playtools_class_name(orig) ||
+    if (is_heap_hidden ||
+        pt_is_hidden_playtools_class_name(orig) ||
         pt_is_registered_hidden_class(orig) ||
         (cls != Nil && pt_is_class_in_hidden_image(cls))) {
         Class vis = pt_visible_superclass_for_hidden_class(cls);
@@ -3010,7 +3257,8 @@ static _Atomic(const void *) s_cached_ns_pi_cls_ptr = NULL;
 static Class pt_visible_superclass_without_name_lookup(Class cls) {
     Class cur = (cls != Nil) ? class_getSuperclass(cls) : Nil;
     for (int hops = 0; hops < 16 && cur != Nil; hops++) {
-        if (!pt_is_address_in_playtools((__bridge const void *)cur)) {
+        const void *cur_ptr = (__bridge const void *)cur;
+        if (!pt_is_address_in_playtools(cur_ptr) && !pt_is_hidden_runtime_class_ptr(cur_ptr)) {
             return cur;
         }
         cur = class_getSuperclass(cur);
@@ -3039,7 +3287,8 @@ static const void *pt_object_getClass(__unsafe_unretained id obj) {
         const void *cls_ptr = (__bridge const void *)cls;
         const void *swift_pi = atomic_load_explicit(&s_cached_swift_pi_cls_ptr, memory_order_acquire);
         BOOL is_swift_pi = (swift_pi != NULL && cls_ptr == swift_pi && pt_is_compat13_7_active());
-        BOOL is_pt_cls = (!is_swift_pi && pt_is_address_in_playtools(cls_ptr));
+        BOOL is_pt_cls = (!is_swift_pi &&
+                          (pt_is_address_in_playtools(cls_ptr) || pt_is_hidden_runtime_class_ptr(cls_ptr)));
         if (is_swift_pi || is_pt_cls) {
             if (!pt_is_effective_system_or_playtools_caller(caller)) {
                 if (is_swift_pi) {
@@ -3054,6 +3303,13 @@ static const void *pt_object_getClass(__unsafe_unretained id obj) {
             }
         }
         return cls_ptr;
+    }
+    if (pt_is_hidden_runtime_class_ptr((__bridge const void *)cls)) {
+        if (class_isMetaClass(cls)) {
+            Class vis = pt_visible_superclass_for_hidden_class((__bridge Class)(__bridge const void *)obj);
+            return (__bridge const void *)((vis != Nil) ? object_getClass((__bridge id)(__bridge const void *)vis) : cls);
+        }
+        return (__bridge const void *)pt_visible_superclass_for_hidden_class(cls);
     }
     const char *cname = class_getName(cls);
     if (cname == NULL || !pt_is_fast_cloakable_class_name(cname)) {
@@ -4035,9 +4291,23 @@ __attribute__((visibility("hidden"))) void pt_sanitize_main_image_header_early(v
     if (!pt_is_bypass_enabled()) {
         return;
     }
-    const struct mach_header *main_mh = _dyld_get_image_header(0);
-    if (main_mh != NULL) {
-        pt_try_sanitize_mach_header_page0_impl(main_mh, YES);
+    uint32_t img_count = _dyld_image_count();
+    for (uint32_t i = 0; i < img_count; i++) {
+        const struct mach_header *mh = _dyld_get_image_header(i);
+        if (mh == NULL || mh->magic != MH_MAGIC_64) {
+            continue;
+        }
+        if ((((const struct mach_header_64 *)mh)->flags & MH_DYLIB_IN_CACHE) != 0U) {
+            continue;
+        }
+        if (pt_is_hidden_dyld_image_header(mh)) {
+            continue;
+        }
+        const char *img = _dyld_get_image_name(i);
+        if (img != NULL && pt_should_hide_dyld_image(img)) {
+            continue;
+        }
+        pt_try_sanitize_mach_header_page0_impl(mh, YES);
     }
 }
 
@@ -4402,8 +4672,70 @@ static void pt_master_dyld_add_image_callback(const struct mach_header *mh, intp
     }
 }
 
+static void pt_evict_mach_header_caches_on_unload(const struct mach_header *mh) {
+    if (mh == NULL) {
+        return;
+    }
+    vm_address_t dealloc_addrs[PT_MAX_SHADOW_MACH_HEADERS];
+    vm_size_t dealloc_sizes[PT_MAX_SHADOW_MACH_HEADERS];
+    uint32_t dealloc_count = 0;
+
+    os_unfair_lock_lock(&s_shadow_mh_lock);
+    for (uint32_t i = 0; i < s_shadow_mh_count;) {
+        if (s_shadow_mh_entries[i].real_mh == mh || s_shadow_mh_entries[i].shadow_mh == mh) {
+            if (s_shadow_mh_entries[i].shadow_mh != NULL &&
+                s_shadow_mh_entries[i].alloc_size > 0 &&
+                dealloc_count < PT_MAX_SHADOW_MACH_HEADERS) {
+                dealloc_addrs[dealloc_count] = (vm_address_t)(uintptr_t)s_shadow_mh_entries[i].shadow_mh;
+                dealloc_sizes[dealloc_count] = s_shadow_mh_entries[i].alloc_size;
+                dealloc_count++;
+            }
+            s_shadow_mh_entries[i] = s_shadow_mh_entries[--s_shadow_mh_count];
+            atomic_store_explicit(&s_shadow_mh_count_atomic, s_shadow_mh_count, memory_order_release);
+        } else {
+            i++;
+        }
+    }
+    for (size_t i = 0; i < PT_NO_SHADOW_MH_SLOTS; i++) {
+        if (atomic_load_explicit(&s_no_shadow_mh_cache[i].mh, memory_order_relaxed) == (uintptr_t)mh) {
+            atomic_store_explicit(&s_no_shadow_mh_cache[i].tag, 0ULL, memory_order_release);
+            atomic_store_explicit(&s_no_shadow_mh_cache[i].mh, 0U, memory_order_release);
+        }
+    }
+    os_unfair_lock_unlock(&s_shadow_mh_lock);
+
+    for (uint32_t i = 0; i < dealloc_count; i++) {
+        (void)vm_deallocate(mach_task_self(), dealloc_addrs[i], dealloc_sizes[i]);
+    }
+
+    os_unfair_lock_lock(&s_inplace_mh_lock);
+    for (size_t i = 0; i < s_inplace_mh_checked_count;) {
+        if (s_inplace_mh_checked[i] == mh) {
+            s_inplace_mh_checked[i] = s_inplace_mh_checked[--s_inplace_mh_checked_count];
+        } else {
+            i++;
+        }
+    }
+    os_unfair_lock_unlock(&s_inplace_mh_lock);
+
+    os_unfair_lock_lock(&s_sanitized_cow_ranges_lock);
+    for (size_t i = 0; i < s_sanitized_cow_range_count;) {
+        if (s_sanitized_cow_ranges[i].start == (uintptr_t)mh) {
+            s_sanitized_cow_ranges[i] = s_sanitized_cow_ranges[--s_sanitized_cow_range_count];
+        } else {
+            i++;
+        }
+    }
+    atomic_store_explicit(&s_sanitized_cow_range_count_atomic,
+                          s_sanitized_cow_range_count,
+                          memory_order_release);
+    os_unfair_lock_unlock(&s_sanitized_cow_ranges_lock);
+}
+
 static void pt_master_dyld_remove_image_callback(const struct mach_header *mh, intptr_t vmaddr_slide) {
     atomic_fetch_add_explicit(&s_dyld_generation, 1, memory_order_release);
+    pt_evict_mach_header_caches_on_unload(mh);
+    pt_dyld_evict_load_notify_image(mh);
     const char *name = pt_dyld_lookup_image_name_for_mh(mh);
     BOOL is_hidden = ((name != NULL && pt_should_hide_dyld_image(name)) || pt_is_hidden_dyld_image_header(mh));
     pthread_mutex_lock(&s_app_dyld_mutex);
@@ -4551,17 +4883,18 @@ static const char *pt_dyld_image_path_containing_address(const void *addr) {
                  !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
     if (hide) {
         addr = pt_resolve_interposed_target(addr);
+        if (pt_is_address_in_playtools(addr)) {
+            return NULL;
+        }
     }
     const char *path = dyld_image_path_containing_address(addr);
     if (hide) {
         if (path != NULL && pt_should_hide_dyld_image(path)) {
-            return pt_fallback_system_image_path();
+            return NULL;
         }
-        if (pt_registered_hidden_image_header_count() > 0) {
-            const struct mach_header *hdr = dyld_image_header_containing_address(addr);
-            if (hdr != NULL && pt_is_hidden_dyld_image_header(hdr)) {
-                return pt_fallback_system_image_path();
-            }
+        const struct mach_header *hdr = dyld_image_header_containing_address(addr);
+        if (hdr != NULL && pt_is_hidden_dyld_image_header(hdr)) {
+            return NULL;
         }
         if (path != NULL) {
             return pt_sanitize_image_path_for_app(path);
@@ -4576,21 +4909,16 @@ static const struct mach_header *pt_dyld_image_header_containing_address(const v
                  !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
     if (hide) {
         addr = pt_resolve_interposed_target(addr);
+        if (pt_is_address_in_playtools(addr)) {
+            return NULL;
+        }
     }
     const struct mach_header *hdr = dyld_image_header_containing_address(addr);
     if (hdr != NULL && hide) {
         const char *path = dyld_image_path_containing_address(addr);
         if (pt_is_hidden_dyld_image_header(hdr) ||
             (path != NULL && pt_should_hide_dyld_image(path))) {
-            const struct mach_header *fb_hdr = _dyld_get_image_header(pt_fallback_system_image_index());
-            uintptr_t stripped_addr = (uintptr_t)pt_strip_code_ptr(addr);
-            if (fb_hdr != NULL && (uintptr_t)fb_hdr > stripped_addr) {
-                const struct mach_header *mh0 = _dyld_get_image_header(0);
-                if (mh0 != NULL && (uintptr_t)mh0 <= stripped_addr) {
-                    fb_hdr = mh0;
-                }
-            }
-            return fb_hdr;
+            return NULL;
         }
         pt_try_sanitize_mach_header_page0_in_place(hdr);
     }
@@ -4602,62 +4930,43 @@ static int pt_dladdr(const void *addr, Dl_info *info) {
                  !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
     const void *orig_addr = addr;
     if (hide) {
-        // C-interposed / PT_DLSYM functions and cloaked PlayTools code reside in
-        // hidden VM ranges outside the dyld shared cache. Returning 0 keeps
-        // dladdr consistent with vm_region_64 and write(EFAULT), while ObjC
-        // swizzled IMPs still resolve to their original framework symbols.
-        if (!pt_is_swizzled_hook_imp(orig_addr) &&
-            (pt_is_c_interposed_replacement(orig_addr) || pt_is_address_in_playtools(orig_addr))) {
+        // Resolve swizzled IMPs and C interpose replacements back to their original
+        // system/app target BEFORE any hidden-image check so dladdr agrees with
+        // dyld_image_path_containing_address and dyld_image_header_containing_address.
+        addr = pt_resolve_interposed_target(addr);
+        if (pt_is_address_in_playtools(addr)) {
             if (info != NULL) {
                 memset(info, 0, sizeof(*info));
             }
             return 0;
         }
-        addr = pt_resolve_interposed_target(addr);
     }
     int ret = dladdr(addr, info);
-    if (ret != 0 && info != NULL && info->dli_fname != NULL && hide) {
-        if (pt_should_hide_dyld_image(info->dli_fname) ||
+    if (ret != 0 && info != NULL && hide) {
+        if ((info->dli_fname != NULL && pt_should_hide_dyld_image(info->dli_fname)) ||
             (info->dli_fbase != NULL &&
              pt_is_hidden_dyld_image_header((const struct mach_header *)info->dli_fbase))) {
-            PT_DEBUG_TRACE("dyld", "cloaked dladdr fname=%s", info->dli_fname);
-            uint32_t fb_idx = pt_fallback_system_image_index();
-            const struct mach_header *fb_hdr = _dyld_get_image_header(fb_idx);
-            const char *fb_path = pt_fallback_system_image_path();
-            uintptr_t stripped_addr = (uintptr_t)pt_strip_code_ptr(addr);
-            if (fb_hdr != NULL && (uintptr_t)fb_hdr > stripped_addr) {
-                const struct mach_header *mh0 = _dyld_get_image_header(0);
-                const char *name0 = _dyld_get_image_name(0);
-                if (mh0 != NULL && (uintptr_t)mh0 <= stripped_addr && name0 != NULL) {
-                    fb_hdr = mh0;
-                    fb_path = pt_sanitize_image_path_for_app(name0);
-                }
-            }
-            if (fb_hdr == NULL || fb_path == NULL || (uintptr_t)fb_hdr > stripped_addr) {
-                memset(info, 0, sizeof(*info));
-                return 0;
-            }
-            info->dli_fname = fb_path;
-            info->dli_fbase = (void *)fb_hdr;
+            PT_DEBUG_TRACE("dyld", "cloaked dladdr fname=%s", info->dli_fname ?: "(null)");
+            memset(info, 0, sizeof(*info));
+            return 0;
+        }
+        if (info->dli_fname != NULL) {
+            info->dli_fname = pt_sanitize_image_path_for_app(info->dli_fname);
+        }
+        if (info->dli_sname != NULL &&
+            (strstr(info->dli_sname, "isiOSAppOnVision") != NULL ||
+             strstr(info->dli_sname, "macCatalystVersion") != NULL ||
+             (pt_is_compat13_7_active() &&
+              (strstr(info->dli_sname, "isiOSAppOnMac") != NULL ||
+               strstr(info->dli_sname, "_NSSwiftProcessInfo") != NULL)))) {
             info->dli_sname = NULL;
             info->dli_saddr = NULL;
-        } else {
-            info->dli_fname = pt_sanitize_image_path_for_app(info->dli_fname);
-            if (info->dli_sname != NULL &&
-                (strstr(info->dli_sname, "isiOSAppOnVision") != NULL ||
-                 strstr(info->dli_sname, "macCatalystVersion") != NULL ||
-                 (pt_is_compat13_7_active() &&
-                  (strstr(info->dli_sname, "isiOSAppOnMac") != NULL ||
-                   strstr(info->dli_sname, "_NSSwiftProcessInfo") != NULL)))) {
-                info->dli_sname = NULL;
-                info->dli_saddr = NULL;
-            } else if (addr != orig_addr &&
-                       info->dli_saddr != NULL &&
-                       pt_strip_code_ptr(info->dli_saddr) == pt_strip_code_ptr(addr)) {
-                const void *stripped_orig = pt_strip_code_ptr(orig_addr);
-                if (info->dli_fbase == NULL || (uintptr_t)stripped_orig >= (uintptr_t)info->dli_fbase) {
-                    info->dli_saddr = (void *)stripped_orig;
-                }
+        } else if (addr != orig_addr &&
+                   info->dli_saddr != NULL &&
+                   pt_strip_code_ptr(info->dli_saddr) == pt_strip_code_ptr(addr)) {
+            const void *stripped_orig = pt_strip_code_ptr(orig_addr);
+            if (info->dli_fbase == NULL || (uintptr_t)stripped_orig >= (uintptr_t)info->dli_fbase) {
+                info->dli_saddr = (void *)stripped_orig;
             }
         }
     }
@@ -4731,6 +5040,16 @@ static void pt_init_hidden_static_sel_set(void) {
         "supportsCounterSampling:",
         "counterSets",
         "sparseTileSizeInBytes",
+        "newDynamicLibrary:error:",
+        "newDynamicLibraryWithURL:error:",
+        "newVisibleFunctionTableWithDescriptor:",
+        "newLibraryWithStitchedDescriptor:error:",
+        "newLibraryWithStitchedDescriptor:completionHandler:",
+        "newAccelerationStructureWithSize:",
+        "newAccelerationStructureWithDescriptor:",
+        "newBinaryArchiveWithDescriptor:error:",
+        "newCounterSampleBufferWithDescriptor:error:",
+        "newIntersectionFunctionTableWithDescriptor:",
         // pt_is_hidden_macos_only_method exact selectors
         "macCatalystVersionIsAtLeastVersion:",
         "macCatalystVersion",
@@ -4740,6 +5059,8 @@ static void pt_init_hidden_static_sel_set(void) {
         "enableAutomaticTermination:",
         "disableSuddenTermination",
         "enableSuddenTermination",
+        "userName",
+        "fullUserName",
         "titlebar",
         "toggleKeymapEditor:",
         "rotateView:",
@@ -4927,6 +5248,8 @@ static IMP ps_hook_nsobject_instanceMethodForSelector(__unsafe_unretained id sel
 __attribute__((visibility("hidden"))) void ps_install_nsobject_reflection_hooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        pt_ensure_internal_hidden_classes_registered();
+        pt_refresh_cloak_c0_bitmap_if_needed();
         const void *swiftPICls = pt_orig_objc_lookUpClass("_NSSwiftProcessInfo");
         if (swiftPICls != NULL) {
             atomic_store_explicit(&s_cached_swift_pi_cls_ptr, swiftPICls, memory_order_release);

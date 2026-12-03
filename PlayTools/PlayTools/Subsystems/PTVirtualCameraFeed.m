@@ -705,10 +705,15 @@ static NSArray *ps_vcam_input_ports(id self, SEL _cmd) {
     return @[];
 }
 
+extern __attribute__((visibility("hidden"))) void pt_register_hidden_runtime_class_ptr(Class cls);
+
 static Class ps_vcam_input_class(id self, SEL _cmd) {
-    (void)_cmd;
+    (void)self; (void)_cmd;
     Class inputCls = objc_getClass("AVCaptureDeviceInput");
-    return (inputCls != Nil) ? inputCls : object_getClass(self);
+    if (inputCls == Nil) {
+        inputCls = objc_getClass("AVCaptureInput");
+    }
+    return (inputCls != Nil) ? inputCls : [NSObject class];
 }
 
 static Class ps_vcam_get_input_class(void) {
@@ -721,6 +726,9 @@ static Class ps_vcam_get_input_class(void) {
         Class cls = objc_allocateClassPair(baseCls, "PSVirtualCaptureDeviceInput", 0);
         if (cls == Nil) {
             s_ps_vcam_input_cls = objc_getClass("PSVirtualCaptureDeviceInput");
+            if (s_ps_vcam_input_cls != Nil) {
+                pt_register_hidden_runtime_class_ptr(s_ps_vcam_input_cls);
+            }
             return;
         }
         IMP initIMP = class_getMethodImplementation([NSObject class], @selector(init));
@@ -732,6 +740,7 @@ static Class ps_vcam_get_input_class(void) {
         class_addMethod(cls, sel_registerName("ports"), (IMP)ps_vcam_input_ports, "@@:");
         objc_registerClassPair(cls);
         pt_register_hidden_class("PSVirtualCaptureDeviceInput");
+        pt_register_hidden_runtime_class_ptr(cls);
         s_ps_vcam_input_cls = cls;
     });
     return s_ps_vcam_input_cls;
@@ -782,6 +791,15 @@ static pt_cm_time_t ps_vcam_meta_time(id self, SEL _cmd) {
     return t;
 }
 
+static Class ps_vcam_meta_class(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    Class metaCls = objc_getClass("AVMetadataMachineReadableCodeObject");
+    if (metaCls == Nil) {
+        metaCls = objc_getClass("AVMetadataObject");
+    }
+    return (metaCls != Nil) ? metaCls : [NSObject class];
+}
+
 static Class ps_vcam_get_meta_class(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -795,12 +813,16 @@ static Class ps_vcam_get_meta_class(void) {
         Class cls = objc_allocateClassPair(baseCls, "PSVirtualMetadataObject", 0);
         if (cls == Nil) {
             s_ps_vcam_meta_cls = objc_getClass("PSVirtualMetadataObject");
+            if (s_ps_vcam_meta_cls != Nil) {
+                pt_register_hidden_runtime_class_ptr(s_ps_vcam_meta_cls);
+            }
             return;
         }
         IMP initIMP = class_getMethodImplementation([NSObject class], @selector(init));
         if (initIMP != NULL) {
             class_addMethod(cls, @selector(init), initIMP, "@@:");
         }
+        class_addMethod(cls, @selector(class), (IMP)ps_vcam_meta_class, "#@:");
         class_addMethod(cls, sel_registerName("type"), (IMP)ps_vcam_meta_type, "@@:");
         class_addMethod(cls, sel_registerName("stringValue"), (IMP)ps_vcam_meta_stringValue, "@@:");
         class_addMethod(cls, sel_registerName("bounds"), (IMP)ps_vcam_meta_bounds, "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
@@ -809,6 +831,7 @@ static Class ps_vcam_get_meta_class(void) {
         class_addMethod(cls, sel_registerName("duration"), (IMP)ps_vcam_meta_time, "{CMTime=qiIq}@:");
         objc_registerClassPair(cls);
         pt_register_hidden_class("PSVirtualMetadataObject");
+        pt_register_hidden_runtime_class_ptr(cls);
         s_ps_vcam_meta_cls = cls;
     });
     return s_ps_vcam_meta_cls;
@@ -865,14 +888,32 @@ static pt_cm_time_t ps_vcam_photo_timestamp(id self, SEL _cmd) {
     return t;
 }
 
+static Class ps_vcam_photo_class(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    Class photoCls = objc_getClass("AVCapturePhoto");
+    return (photoCls != Nil) ? photoCls : [NSObject class];
+}
+
 static Class ps_vcam_get_photo_class(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        Class cls = objc_allocateClassPair([NSObject class], "PSVirtualCapturePhoto", 0);
+        Class baseCls = objc_getClass("AVCapturePhoto");
+        if (baseCls == Nil) {
+            baseCls = [NSObject class];
+        }
+        Class cls = objc_allocateClassPair(baseCls, "PSVirtualCapturePhoto", 0);
         if (cls == Nil) {
             s_ps_vcam_photo_cls = objc_getClass("PSVirtualCapturePhoto");
+            if (s_ps_vcam_photo_cls != Nil) {
+                pt_register_hidden_runtime_class_ptr(s_ps_vcam_photo_cls);
+            }
             return;
         }
+        IMP initIMP = class_getMethodImplementation([NSObject class], @selector(init));
+        if (initIMP != NULL) {
+            class_addMethod(cls, @selector(init), initIMP, "@@:");
+        }
+        class_addMethod(cls, @selector(class), (IMP)ps_vcam_photo_class, "#@:");
         class_addMethod(cls, sel_registerName("fileDataRepresentation"), (IMP)ps_vcam_photo_fileData, "@@:");
         class_addMethod(cls, sel_registerName("CGImageRepresentation"), (IMP)ps_vcam_photo_cgImage, "^{CGImage=}@:");
         class_addMethod(cls, sel_registerName("previewCGImageRepresentation"), (IMP)ps_vcam_photo_cgImage, "^{CGImage=}@:");
@@ -884,6 +925,7 @@ static Class ps_vcam_get_photo_class(void) {
         class_addMethod(cls, sel_registerName("timestamp"), (IMP)ps_vcam_photo_timestamp, "{CMTime=qiIq}@:");
         objc_registerClassPair(cls);
         pt_register_hidden_class("PSVirtualCapturePhoto");
+        pt_register_hidden_runtime_class_ptr(cls);
         s_ps_vcam_photo_cls = cls;
     });
     return s_ps_vcam_photo_cls;
@@ -1327,9 +1369,6 @@ static void ps_vcam_emit_tick(id session, PSVirtualSessionController *ctrl) {
                     }
                     dispatch_async(q, ^{
                         ((void (*)(id, SEL, id, void *, id))objc_msgSend)(del, didOutSel, output, sampleBuf, conn);
-                        if (s_cm_cv_api.sbInvalidate != NULL) {
-                            (void)s_cm_cv_api.sbInvalidate(sampleBuf);
-                        }
                         CFRelease((CFTypeRef)sampleBuf);
                     });
                 }

@@ -46,10 +46,6 @@ public enum PTPasteboardTextSanitizer {
         return scalar.properties.canonicalCombiningClass == .notReordered
     }
 
-    private static func isASCIISafeBreak(_ value: UInt32) -> Bool {
-        value == 0x09 || value == 0x0A || (value >= 0x20 && value <= 0x7E)
-    }
-
     public static func sanitize(_ input: String, options: Options = .default) -> String {
         if let maxUnits = options.maxUTF16Units, maxUnits <= 0 {
             return ""
@@ -93,8 +89,7 @@ public enum PTPasteboardTextSanitizer {
             if let maxUnits = options.maxUTF16Units,
                chunkCount == 0,
                resultUTF16Count > maxUnits,
-               lastAppendedValue == 0x0A ||
-                (isASCIISafeBreak(lastAppendedValue) && isASCIISafeBreak(scalar.value)) {
+               lastAppendedValue == 0x0A || isSafeNFCBoundary(scalar) {
                 return false
             }
             if let maxUnits = options.maxUTF16Units,

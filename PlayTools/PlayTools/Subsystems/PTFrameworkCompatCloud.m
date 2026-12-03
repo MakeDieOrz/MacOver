@@ -228,23 +228,71 @@ static void pt_compat_complete_ck_operation(id operation) {
     if (operation == nil) {
         return;
     }
-    id modRecBlk = pt_compat_copy_block_for_selector(operation, @selector(modifyRecordsCompletionBlock));
-    id fetchRecBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchRecordsCompletionBlock));
-    id queryBlk = pt_compat_copy_block_for_selector(operation, @selector(queryCompletionBlock));
-    id fetchZonesBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchRecordZonesCompletionBlock));
-    id modZonesBlk = pt_compat_copy_block_for_selector(operation, @selector(modifyRecordZonesCompletionBlock));
-    id modSubsBlk = pt_compat_copy_block_for_selector(operation, @selector(modifySubscriptionsCompletionBlock));
-    id fetchSubsBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchSubscriptionCompletionBlock));
-    id dbChangesBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchDatabaseChangesCompletionBlock));
-    id zoneChangesBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchRecordZoneChangesCompletionBlock));
-    id acceptSharesBlk = pt_compat_copy_block_for_selector(operation, @selector(acceptSharesCompletionBlock));
-    id fetchShareMetaBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchShareMetadataCompletionBlock));
-    id fetchSharePartBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchShareParticipantsCompletionBlock));
-    id discoverUsersBlk = pt_compat_copy_block_for_selector(operation, @selector(discoverUserIdentitiesCompletionBlock));
-    id discoverAllBlk = pt_compat_copy_block_for_selector(operation, @selector(discoverAllUserIdentitiesCompletionBlock));
-    id fetchTokenBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchWebAuthTokenCompletionBlock));
-    id fetchRecChangesBlk = pt_compat_copy_block_for_selector(operation, @selector(fetchRecordChangesCompletionBlock));
-    id shareAccessBlk = pt_compat_copy_block_for_selector(operation, @selector(shareRequestAccessCompletionBlock));
+    id modRecBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("modifyRecordsCompletionBlock"));
+    id fetchRecBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordsCompletionBlock"));
+    id queryBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("queryCompletionBlock"));
+    id fetchZonesBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordZonesCompletionBlock"));
+    id modZonesBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("modifyRecordZonesCompletionBlock"));
+    id modSubsBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("modifySubscriptionsCompletionBlock"));
+    id fetchSubsBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchSubscriptionCompletionBlock"));
+    if (fetchSubsBlk == nil) {
+        fetchSubsBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchSubscriptionsCompletionBlock"));
+    }
+    id dbChangesBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchDatabaseChangesCompletionBlock"));
+    id zoneChangesBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordZoneChangesCompletionBlock"));
+    id acceptSharesBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("acceptSharesCompletionBlock"));
+    id fetchShareMetaBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchShareMetadataCompletionBlock"));
+    id fetchSharePartBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchShareParticipantsCompletionBlock"));
+    id discoverUsersBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("discoverUserIdentitiesCompletionBlock"));
+    id discoverAllBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("discoverAllUserIdentitiesCompletionBlock"));
+    id fetchTokenBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchWebAuthTokenCompletionBlock"));
+    id fetchRecChangesBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordChangesCompletionBlock"));
+    id shareAccessBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("shareRequestAccessCompletionBlock"));
+    id leaveSharesBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("leaveSharesCompletionBlock"));
+
+    // iOS 15+ *ResultBlock fallbacks for operations or mock objects exposing ResultBlock selectors directly
+    id modRecResBlk = (modRecBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("modifyRecordsResultBlock")) : nil;
+    id fetchRecResBlk = (fetchRecBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordsResultBlock")) : nil;
+    id queryResBlk = (queryBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("queryResultBlock")) : nil;
+    id fetchZonesResBlk = (fetchZonesBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordZonesResultBlock")) : nil;
+    id modZonesResBlk = (modZonesBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("modifyRecordZonesResultBlock")) : nil;
+    id modSubsResBlk = (modSubsBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("modifySubscriptionsResultBlock")) : nil;
+    id fetchSubsResBlk = nil;
+    if (fetchSubsBlk == nil) {
+        fetchSubsResBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchSubscriptionsResultBlock"));
+        if (fetchSubsResBlk == nil) {
+            fetchSubsResBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchSubscriptionResultBlock"));
+        }
+    }
+    id dbChangesResBlk = (dbChangesBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchDatabaseChangesResultBlock")) : nil;
+    id zoneChangesResBlk = (zoneChangesBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordZoneChangesResultBlock")) : nil;
+    id acceptSharesResBlk = (acceptSharesBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("acceptSharesResultBlock")) : nil;
+    id fetchShareMetaResBlk = (fetchShareMetaBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchShareMetadataResultBlock")) : nil;
+    id fetchSharePartResBlk = (fetchSharePartBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchShareParticipantsResultBlock")) : nil;
+    id discoverUsersResBlk = (discoverUsersBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("discoverUserIdentitiesResultBlock")) : nil;
+    id discoverAllResBlk = (discoverAllBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("discoverAllUserIdentitiesResultBlock")) : nil;
+    id fetchTokenResBlk = (fetchTokenBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchWebAuthTokenResultBlock")) : nil;
+    id fetchRecChangesResBlk = (fetchRecChangesBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordChangesResultBlock")) : nil;
+    id shareAccessResBlk = (shareAccessBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("shareRequestAccessResultBlock")) : nil;
+    id leaveSharesResBlk = (leaveSharesBlk == nil)
+        ? pt_compat_copy_block_for_selector(operation, sel_registerName("leaveSharesResultBlock")) : nil;
+
     void (^baseCompletion)(void) = [operation respondsToSelector:@selector(completionBlock)]
         ? [[operation completionBlock] copy]
         : nil;
@@ -253,54 +301,93 @@ static void pt_compat_complete_ck_operation(id operation) {
         NSError *err = pt_compat_ck_not_authenticated_error();
         if (modRecBlk != nil) {
             ((void (^)(id, id, NSError *))modRecBlk)(nil, nil, err);
+        } else if (modRecResBlk != nil) {
+            ((void (^)(NSError *))modRecResBlk)(err);
         }
         if (fetchRecBlk != nil) {
             ((void (^)(id, NSError *))fetchRecBlk)(nil, err);
+        } else if (fetchRecResBlk != nil) {
+            ((void (^)(NSError *))fetchRecResBlk)(err);
         }
         if (queryBlk != nil) {
             ((void (^)(id, NSError *))queryBlk)(nil, err);
+        } else if (queryResBlk != nil) {
+            ((void (^)(id, NSError *))queryResBlk)(nil, err);
         }
         if (fetchZonesBlk != nil) {
             ((void (^)(id, NSError *))fetchZonesBlk)(nil, err);
+        } else if (fetchZonesResBlk != nil) {
+            ((void (^)(NSError *))fetchZonesResBlk)(err);
         }
         if (modZonesBlk != nil) {
             ((void (^)(id, id, NSError *))modZonesBlk)(nil, nil, err);
+        } else if (modZonesResBlk != nil) {
+            ((void (^)(NSError *))modZonesResBlk)(err);
         }
         if (modSubsBlk != nil) {
             ((void (^)(id, id, NSError *))modSubsBlk)(nil, nil, err);
+        } else if (modSubsResBlk != nil) {
+            ((void (^)(NSError *))modSubsResBlk)(err);
         }
         if (fetchSubsBlk != nil) {
             ((void (^)(id, NSError *))fetchSubsBlk)(nil, err);
+        } else if (fetchSubsResBlk != nil) {
+            ((void (^)(NSError *))fetchSubsResBlk)(err);
         }
         if (dbChangesBlk != nil) {
             ((void (^)(id, BOOL, NSError *))dbChangesBlk)(nil, NO, err);
+        } else if (dbChangesResBlk != nil) {
+            ((void (^)(id, NSError *))dbChangesResBlk)(nil, err);
         }
         if (zoneChangesBlk != nil) {
             ((void (^)(NSError *))zoneChangesBlk)(err);
+        } else if (zoneChangesResBlk != nil) {
+            ((void (^)(NSError *))zoneChangesResBlk)(err);
         }
         if (acceptSharesBlk != nil) {
             ((void (^)(NSError *))acceptSharesBlk)(err);
+        } else if (acceptSharesResBlk != nil) {
+            ((void (^)(NSError *))acceptSharesResBlk)(err);
         }
         if (fetchShareMetaBlk != nil) {
             ((void (^)(NSError *))fetchShareMetaBlk)(err);
+        } else if (fetchShareMetaResBlk != nil) {
+            ((void (^)(NSError *))fetchShareMetaResBlk)(err);
         }
         if (fetchSharePartBlk != nil) {
             ((void (^)(NSError *))fetchSharePartBlk)(err);
+        } else if (fetchSharePartResBlk != nil) {
+            ((void (^)(NSError *))fetchSharePartResBlk)(err);
         }
         if (discoverUsersBlk != nil) {
             ((void (^)(NSError *))discoverUsersBlk)(err);
+        } else if (discoverUsersResBlk != nil) {
+            ((void (^)(NSError *))discoverUsersResBlk)(err);
         }
         if (discoverAllBlk != nil) {
             ((void (^)(NSError *))discoverAllBlk)(err);
+        } else if (discoverAllResBlk != nil) {
+            ((void (^)(NSError *))discoverAllResBlk)(err);
         }
         if (fetchTokenBlk != nil) {
             ((void (^)(NSString *, NSError *))fetchTokenBlk)(nil, err);
+        } else if (fetchTokenResBlk != nil) {
+            ((void (^)(NSString *, NSError *))fetchTokenResBlk)(nil, err);
         }
         if (fetchRecChangesBlk != nil) {
             ((void (^)(id, NSData *, NSError *))fetchRecChangesBlk)(nil, nil, err);
+        } else if (fetchRecChangesResBlk != nil) {
+            ((void (^)(id, NSError *))fetchRecChangesResBlk)(nil, err);
         }
         if (shareAccessBlk != nil) {
             ((void (^)(NSError *))shareAccessBlk)(err);
+        } else if (shareAccessResBlk != nil) {
+            ((void (^)(NSError *))shareAccessResBlk)(err);
+        }
+        if (leaveSharesBlk != nil) {
+            ((void (^)(NSError *))leaveSharesBlk)(err);
+        } else if (leaveSharesResBlk != nil) {
+            ((void (^)(NSError *))leaveSharesResBlk)(err);
         }
         if (baseCompletion != nil) {
             baseCompletion();
@@ -744,6 +831,7 @@ __attribute__((visibility("hidden")))
 @implementation PTCompatUbiquitousKVS {
     os_unfair_lock _lock;
     NSMutableDictionary<NSString *, id> *_storage;
+    NSMutableDictionary<NSString *, id> *_defaults;
     NSString *_plistPath;
 }
 
@@ -761,6 +849,7 @@ __attribute__((visibility("hidden")))
     if (self != nil) {
         _lock = OS_UNFAIR_LOCK_INIT;
         _storage = [NSMutableDictionary dictionary];
+        _defaults = [NSMutableDictionary dictionary];
         pt_enter_internal_scope();
         NSString *libDir = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
         if (libDir.length > 0) {
@@ -808,7 +897,7 @@ __attribute__((visibility("hidden")))
         return nil;
     }
     os_unfair_lock_lock(&_lock);
-    id val = _storage[aKey];
+    id val = _storage[aKey] ?: _defaults[aKey];
     os_unfair_lock_unlock(&_lock);
     return val;
 }
@@ -922,6 +1011,99 @@ __attribute__((visibility("hidden")))
     BOOL ok = [data writeToFile:_plistPath atomically:YES];
     pt_leave_internal_scope();
     return ok;
+}
+
+- (void)synchronizeWithCompletionHandler:(void (^)(NSError *error))completionHandler {
+    BOOL ok = [self synchronize];
+    if (completionHandler != nil) {
+        void (^blk)(NSError *) = [completionHandler copy];
+        NSError *err = ok ? nil : [NSError errorWithDomain:NSCocoaErrorDomain code:512 userInfo:nil];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            blk(err);
+        });
+    }
+}
+
+- (void)registerDefaultValues:(NSDictionary<NSString *, id> *)defaultValues {
+    if (![defaultValues isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    os_unfair_lock_lock(&_lock);
+    [defaultValues enumerateKeysAndObjectsUsingBlock:^(NSString *key, id obj, BOOL *stop) {
+        (void)stop;
+        if ([key isKindOfClass:[NSString class]] && obj != nil) {
+            self->_defaults[key] = ([obj conformsToProtocol:@protocol(NSCopying)]) ? [obj copy] : obj;
+        }
+    }];
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (NSUInteger)maximumKeyCount {
+    return 1024U;
+}
+
+- (NSUInteger)maximumKeyLength {
+    return 64U;
+}
+
+- (NSUInteger)maximumDataLengthPerKey {
+    return 1024U * 1024U;
+}
+
+- (NSUInteger)maximumTotalDataLength {
+    return 1024U * 1024U;
+}
+
+- (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier {
+    (void)bundleIdentifier;
+    return [self init];
+}
+
+- (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier storeIdentifier:(NSString *)storeIdentifier {
+    (void)bundleIdentifier;
+    (void)storeIdentifier;
+    return [self init];
+}
+
+- (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier
+                         storeIdentifier:(NSString *)storeIdentifier
+                         additionalStore:(BOOL)additionalStore {
+    (void)bundleIdentifier;
+    (void)storeIdentifier;
+    (void)additionalStore;
+    return [self init];
+}
+
+- (instancetype)initWithStoreIdentifier:(NSString *)storeIdentifier type:(NSInteger)type {
+    (void)storeIdentifier;
+    (void)type;
+    return [self init];
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
+    NSMethodSignature *sig = [super methodSignatureForSelector:aSelector];
+    if (sig != nil) {
+        return sig;
+    }
+    Class kvsCls = objc_getClass("NSUbiquitousKeyValueStore");
+    if (kvsCls != Nil) {
+        sig = [kvsCls instanceMethodSignatureForSelector:aSelector];
+        if (sig != nil) {
+            return sig;
+        }
+    }
+    return [NSMethodSignature signatureWithObjCTypes:"v@:"];
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation {
+    NSUInteger retLen = anInvocation.methodSignature.methodReturnLength;
+    if (retLen > 0) {
+        void *zeroBuf = calloc(1, retLen);
+        if (zeroBuf != NULL) {
+            [anInvocation setReturnValue:zeroBuf];
+            free(zeroBuf);
+        }
+    }
 }
 
 @end

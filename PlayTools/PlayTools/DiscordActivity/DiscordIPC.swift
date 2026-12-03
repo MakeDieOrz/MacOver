@@ -281,7 +281,7 @@ final class DiscordIPCClient: Sendable {
 
     private static func isUnixSocket(at path: String) -> Bool {
         var st = Darwin.stat()
-        guard Darwin.lstat(path, &st) == 0 else {
+        guard stat(path, &st) == 0 else {
             return false
         }
         guard (st.st_mode & S_IFMT) == S_IFSOCK else {

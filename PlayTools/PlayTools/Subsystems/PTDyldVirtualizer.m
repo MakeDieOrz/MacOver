@@ -292,7 +292,8 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_objc_protocol_name(const
         }
     }
     if (strstr(name, "PlayTools") != NULL ||
-        strstr(name, "AKInterface") != NULL) {
+        strstr(name, "AKInterface") != NULL ||
+        strstr(name, "11AKInterface") != NULL) {
         return YES;
     }
     return NO;
@@ -383,6 +384,17 @@ __attribute__((visibility("hidden"))) BOOL pt_should_hide_dyld_image(const char 
 }
 
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_dyld_image_header(const struct mach_header *mh) {
+    if (mh == NULL) {
+        return NO;
+    }
+    static const struct mach_header *s_self_mh = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_self_mh = dyld_image_header_containing_address((const void *)&pt_is_hidden_dyld_image_header);
+    });
+    if (s_self_mh != NULL && mh == s_self_mh) {
+        return YES;
+    }
     return pt_is_registered_hidden_image_header((const void *)mh) ? YES : NO;
 }
 
@@ -2494,11 +2506,19 @@ __attribute__((visibility("hidden"))) BOOL pt_is_class_in_hidden_image(Class cls
     if (in_dsc) {
         return NO;
     }
+    const struct mach_header *mh = dyld_image_header_containing_address((__bridge const void *)cls);
+    if (mh != NULL && pt_is_hidden_dyld_image_header(mh)) {
+        return YES;
+    }
     pt_enter_internal_scope();
     const char *img = class_getImageName(cls);
     pt_leave_internal_scope();
     if (img == NULL) {
         return NO;
+    }
+    if (pt_classify_caller_image_path(img, NULL) == PT_CALLER_PLAYTOOLS ||
+        pt_is_registered_hidden_module(img)) {
+        return YES;
     }
     pt_ensure_bundle_path_map();
     if (s_real_app_bundle_len > 0 &&
@@ -2681,11 +2701,16 @@ static pthread_mutex_t s_load_notify_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pt_dyld_load_rec_t *s_visible_load_recs = NULL;
 static size_t s_visible_load_count = 0;
 static size_t s_visible_load_cap = 0;
+static const struct mach_header **s_visible_bulk_mhs = NULL;
+static const char **s_visible_bulk_paths = NULL;
+static size_t s_visible_bulk_count = 0;
+static size_t s_visible_bulk_cap = 0;
 static pt_dyld_load_notify_fn s_app_load_cbs[64];
 static uint32_t s_app_load_cb_count = 0;
 static pt_dyld_bulk_notify_fn s_app_bulk_cbs[64];
 static uint32_t s_app_bulk_cb_count = 0;
 static _Atomic BOOL s_load_master_replaying = NO;
+static _Atomic BOOL s_bulk_master_replaying = NO;
 static dispatch_once_t s_load_master_once;
 static dispatch_once_t s_bulk_master_once;
 
@@ -2709,6 +2734,64 @@ static void pt_append_visible_load_rec_locked(const struct mach_header *mh, cons
         .path = path,
         .unloadable = unloadable
     };
+}
+
+static BOOL pt_append_visible_bulk_rec_locked(const struct mach_header *mh, const char *path) {
+    for (size_t i = 0; i < s_visible_bulk_count; i++) {
+        if (s_visible_bulk_mhs[i] == mh) {
+            return NO;
+        }
+    }
+    if (s_visible_bulk_count >= s_visible_bulk_cap) {
+        size_t new_cap = (s_visible_bulk_cap == 0) ? 128U : (s_visible_bulk_cap * 2U);
+        const struct mach_header **grown_mhs = (const struct mach_header **)realloc(
+            s_visible_bulk_mhs, new_cap * sizeof(const struct mach_header *));
+        if (grown_mhs == NULL) {
+            return NO;
+        }
+        s_visible_bulk_mhs = grown_mhs;
+        const char **grown_paths = (const char **)realloc(
+            s_visible_bulk_paths, new_cap * sizeof(const char *));
+        if (grown_paths == NULL) {
+            return NO;
+        }
+        s_visible_bulk_paths = grown_paths;
+        s_visible_bulk_cap = new_cap;
+    }
+    s_visible_bulk_mhs[s_visible_bulk_count] = mh;
+    s_visible_bulk_paths[s_visible_bulk_count] = path;
+    s_visible_bulk_count++;
+    return YES;
+}
+
+__attribute__((visibility("hidden"))) void pt_dyld_evict_load_notify_image(const struct mach_header *mh) {
+    if (mh == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&s_load_notify_mutex);
+    for (size_t i = 0; i < s_visible_load_count; i++) {
+        if (s_visible_load_recs[i].mh == mh) {
+            if (i + 1U < s_visible_load_count) {
+                memmove(&s_visible_load_recs[i], &s_visible_load_recs[i + 1U],
+                        (s_visible_load_count - i - 1U) * sizeof(pt_dyld_load_rec_t));
+            }
+            s_visible_load_count--;
+            break;
+        }
+    }
+    for (size_t i = 0; i < s_visible_bulk_count; i++) {
+        if (s_visible_bulk_mhs[i] == mh) {
+            if (i + 1U < s_visible_bulk_count) {
+                memmove(&s_visible_bulk_mhs[i], &s_visible_bulk_mhs[i + 1U],
+                        (s_visible_bulk_count - i - 1U) * sizeof(const struct mach_header *));
+                memmove(&s_visible_bulk_paths[i], &s_visible_bulk_paths[i + 1U],
+                        (s_visible_bulk_count - i - 1U) * sizeof(const char *));
+            }
+            s_visible_bulk_count--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&s_load_notify_mutex);
 }
 
 static void pt_master_dyld_load_cb(const struct mach_header *mh, const char *path, bool unloadable) {
@@ -2750,29 +2833,30 @@ static void pt_master_dyld_bulk_cb(unsigned count, const struct mach_header *mhs
         return;
     }
     unsigned kept = 0;
+    pthread_mutex_lock(&s_load_notify_mutex);
     for (unsigned i = 0; i < count; i++) {
         const struct mach_header *mh = mhs[i];
         const char *raw_p = (paths != NULL && paths[i] != NULL) ? paths[i] : pt_dyld_lookup_image_name_for_mh(mh);
         if (mh == NULL || pt_is_hidden_dyld_image_header(mh) || (raw_p != NULL && pt_should_hide_dyld_image(raw_p))) {
             continue;
         }
-        clean_mhs[kept] = mh;
-        clean_paths[kept] = (raw_p != NULL) ? pt_sanitize_image_path_for_app(raw_p) : NULL;
-        kept++;
-    }
-    if (kept > 0) {
-        pt_dyld_bulk_notify_fn cbs[64];
-        uint32_t cb_n = 0;
-        pthread_mutex_lock(&s_load_notify_mutex);
-        cb_n = s_app_bulk_cb_count;
-        if (cb_n > 0) {
-            memcpy(cbs, s_app_bulk_cbs, cb_n * sizeof(pt_dyld_bulk_notify_fn));
+        const char *clean_p = (raw_p != NULL) ? pt_sanitize_image_path_for_app(raw_p) : NULL;
+        if (pt_append_visible_bulk_rec_locked(mh, clean_p)) {
+            clean_mhs[kept] = mh;
+            clean_paths[kept] = clean_p;
+            kept++;
         }
-        pthread_mutex_unlock(&s_load_notify_mutex);
-        for (uint32_t i = 0; i < cb_n; i++) {
-            if (cbs[i] != NULL) {
-                cbs[i](kept, clean_mhs, clean_paths);
-            }
+    }
+    BOOL replaying = atomic_load_explicit(&s_bulk_master_replaying, memory_order_acquire);
+    pt_dyld_bulk_notify_fn cbs[64];
+    uint32_t cb_n = (!replaying && kept > 0) ? s_app_bulk_cb_count : 0;
+    if (cb_n > 0) {
+        memcpy(cbs, s_app_bulk_cbs, cb_n * sizeof(pt_dyld_bulk_notify_fn));
+    }
+    pthread_mutex_unlock(&s_load_notify_mutex);
+    for (uint32_t i = 0; i < cb_n; i++) {
+        if (cbs[i] != NULL) {
+            cbs[i](kept, clean_mhs, clean_paths);
         }
     }
     free(clean_mhs);
@@ -2785,6 +2869,16 @@ static void pt_ensure_load_notify_master(void) {
             atomic_store_explicit(&s_load_master_replaying, YES, memory_order_release);
             pt_orig_dyld_register_for_image_loads(pt_master_dyld_load_cb);
             atomic_store_explicit(&s_load_master_replaying, NO, memory_order_release);
+        }
+    });
+}
+
+static void pt_ensure_bulk_notify_master(void) {
+    dispatch_once(&s_bulk_master_once, ^{
+        if (pt_orig_dyld_register_for_bulk_image_loads != NULL) {
+            atomic_store_explicit(&s_bulk_master_replaying, YES, memory_order_release);
+            pt_orig_dyld_register_for_bulk_image_loads(pt_master_dyld_bulk_cb);
+            atomic_store_explicit(&s_bulk_master_replaying, NO, memory_order_release);
         }
     });
 }
@@ -2824,14 +2918,28 @@ static void pt_dyld_register_for_bulk_image_loads(pt_dyld_bulk_notify_fn func) {
         pt_orig_dyld_register_for_bulk_image_loads(func);
         return;
     }
+    pt_ensure_bulk_notify_master();
     pthread_mutex_lock(&s_load_notify_mutex);
+    size_t count = s_visible_bulk_count;
+    const struct mach_header **snap_mhs =
+        (count > 0) ? (const struct mach_header **)malloc(count * sizeof(const struct mach_header *)) : NULL;
+    const char **snap_paths =
+        (count > 0) ? (const char **)malloc(count * sizeof(const char *)) : NULL;
+    if (snap_mhs != NULL && snap_paths != NULL) {
+        memcpy(snap_mhs, s_visible_bulk_mhs, count * sizeof(const struct mach_header *));
+        memcpy(snap_paths, s_visible_bulk_paths, count * sizeof(const char *));
+    } else {
+        count = 0;
+    }
     if (s_app_bulk_cb_count < 64) {
         s_app_bulk_cbs[s_app_bulk_cb_count++] = func;
     }
     pthread_mutex_unlock(&s_load_notify_mutex);
-    dispatch_once(&s_bulk_master_once, ^{
-        pt_orig_dyld_register_for_bulk_image_loads(pt_master_dyld_bulk_cb);
-    });
+    if (count > 0) {
+        func((unsigned)count, snap_mhs, snap_paths);
+    }
+    free(snap_mhs);
+    free(snap_paths);
 }
 
 extern void pt_orig_dyld_process_info_for_each_segment(
