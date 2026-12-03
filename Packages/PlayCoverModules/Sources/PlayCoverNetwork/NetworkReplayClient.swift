@@ -9,11 +9,18 @@ struct ReplayOrigin: Equatable, Sendable {
     let port: Int
 }
 
-private final class ReplayTrustDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+private final class ReplayTrustDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private static let maxBufferedResponseBytes = 32 * 1024 * 1024
+
     private let customAnchors: [SecCertificate]
     private let initialOrigin: ReplayOrigin?
     private let blockLoopbackTargets: Bool
     private let blockedRedirectError = Mutex<String?>(nil)
+    private let stateLock = NSLock()
+    private var responseData = Data()
+    private var capturedResponse: URLResponse?
+    private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+    private var hasCompleted = false
 
     var blockedRedirectReason: String? {
         blockedRedirectError.withLock { $0 }
@@ -29,6 +36,97 @@ private final class ReplayTrustDelegate: NSObject, URLSessionDelegate, URLSessio
         }
         self.initialOrigin = initialOrigin
         self.blockLoopbackTargets = blockLoopbackTargets
+    }
+
+    func execute(_ task: URLSessionDataTask) async throws -> (Data, URLResponse) {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                stateLock.lock()
+                if hasCompleted {
+                    stateLock.unlock()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                self.continuation = cont
+                stateLock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        stateLock.lock()
+        capturedResponse = response
+        stateLock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        stateLock.lock()
+        let overflowed = responseData.count + data.count > Self.maxBufferedResponseBytes
+        if !overflowed {
+            responseData.append(data)
+        }
+        stateLock.unlock()
+        if overflowed {
+            blockedRedirectError.withLock {
+                $0 = "Replay response exceeded \(Self.maxBufferedResponseBytes) byte safety cap"
+            }
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        let addrs = metrics.transactionMetrics.compactMap(\.remoteAddress)
+        if let reason = NetworkReplayClient.validateConnectedRemoteAddresses(
+            addrs,
+            blockLoopbackTargets: blockLoopbackTargets
+        ) {
+            blockedRedirectError.withLock { current in
+                if current == nil {
+                    current = reason
+                }
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        stateLock.lock()
+        guard !hasCompleted else {
+            stateLock.unlock()
+            return
+        }
+        hasCompleted = true
+        let cont = continuation
+        continuation = nil
+        let data = responseData
+        let resp = capturedResponse ?? task.response
+        stateLock.unlock()
+
+        if let blocked = blockedRedirectReason {
+            cont?.resume(throwing: NetworkReplayError.blockedTarget(blocked))
+            return
+        }
+        if let error {
+            cont?.resume(throwing: error)
+            return
+        }
+        guard let resp else {
+            cont?.resume(throwing: NetworkReplayError.nonHTTPResponse)
+            return
+        }
+        cont?.resume(returning: (data, resp))
     }
 
     func urlSession(
@@ -47,7 +145,7 @@ private final class ReplayTrustDelegate: NSObject, URLSessionDelegate, URLSessio
         }
         if blockLoopbackTargets && NetworkReplayClient.isBlockedTargetHost(newOrigin.host) {
             blockedRedirectError.withLock {
-                $0 = "Blocked redirect to loopback/link-local target: \(newOrigin.host)"
+                $0 = "Blocked redirect to loopback/private target: \(newOrigin.host)"
             }
             task.cancel()
             completionHandler(nil)
@@ -165,23 +263,45 @@ public enum NetworkReplayClient {
             || lower.contains("api-key")
     }
 
-    public static func isBlockedTargetHost(_ host: String) -> Bool {
-        if LocalMITMProxyServer.isLoopbackHost(host) {
-            return true
+    private static let dnsOperationQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "app.makedie.MacOver.NetworkReplayClient.dns"
+        queue.qualityOfService = .utility
+        queue.maxConcurrentOperationCount = 4
+        return queue
+    }()
+
+    public static func validateConnectedRemoteAddresses(
+        _ addresses: [String],
+        blockLoopbackTargets: Bool
+    ) -> String? {
+        guard blockLoopbackTargets else { return nil }
+        for addr in addresses where !addr.isEmpty {
+            if LocalMITMProxyServer.isBlockedSSRFTargetIP(addr) {
+                return "Blocked SSRF connection to resolved private/loopback IP: \(addr)"
+            }
         }
+        return nil
+    }
+
+    public static func resolveHostAddressesSync(_ host: String) -> [String] {
         var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
             cleanHost = String(cleanHost.dropFirst().dropLast())
         }
-        guard !cleanHost.isEmpty else { return true }
+        guard !cleanHost.isEmpty else { return [] }
+        if LocalMITMProxyServer.isIPLiteral(cleanHost) {
+            return [cleanHost]
+        }
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
         var res: UnsafeMutablePointer<addrinfo>?
         guard getaddrinfo(cleanHost, nil, &hints, &res) == 0, let first = res else {
-            return false
+            return []
         }
         defer { freeaddrinfo(res) }
+        var resolved: [String] = []
         var cursor: UnsafeMutablePointer<addrinfo>? = first
         while let entry = cursor {
             defer { cursor = entry.pointee.ai_next }
@@ -193,9 +313,8 @@ public enum NetworkReplayClient {
                    let ip = String(
                        bytes: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) },
                        encoding: .utf8
-                   ),
-                   LocalMITMProxyServer.isLoopbackHost(ip) {
-                    return true
+                   ) {
+                    resolved.append(ip)
                 }
             } else if addr.pointee.sa_family == sa_family_t(AF_INET6) {
                 var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
@@ -204,13 +323,72 @@ public enum NetworkReplayClient {
                    let ip = String(
                        bytes: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) },
                        encoding: .utf8
-                   ),
-                   LocalMITMProxyServer.isLoopbackHost(ip) {
-                    return true
+                   ) {
+                    resolved.append(ip)
                 }
             }
         }
-        return false
+        return resolved
+    }
+
+    /// Resolves host addresses off the Swift cooperative thread pool on a bounded queue with timeout.
+    public static func resolveHostAddressesAsync(
+        _ host: String,
+        timeoutSeconds: Double = 3.0
+    ) async -> [String] {
+        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        guard !cleanHost.isEmpty else { return [] }
+        if LocalMITMProxyServer.isIPLiteral(cleanHost) {
+            return [cleanHost]
+        }
+        let hostToResolve = cleanHost
+        return await withCheckedContinuation { continuation in
+            let settled = Mutex(false)
+            let timeout = max(0.25, timeoutSeconds)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
+                if settled.withLock({ done -> Bool in
+                    guard !done else { return false }
+                    done = true
+                    return true
+                }) {
+                    continuation.resume(returning: [])
+                }
+            }
+            dnsOperationQueue.addOperation {
+                let addrs = resolveHostAddressesSync(hostToResolve)
+                if settled.withLock({ done -> Bool in
+                    guard !done else { return false }
+                    done = true
+                    return true
+                }) {
+                    continuation.resume(returning: addrs)
+                }
+            }
+        }
+    }
+
+    public static func isBlockedTargetHost(_ host: String) -> Bool {
+        if LocalMITMProxyServer.isBlockedSSRFTargetIP(host) {
+            return true
+        }
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty else { return true }
+        return resolveHostAddressesSync(cleanHost).contains {
+            LocalMITMProxyServer.isBlockedSSRFTargetIP($0)
+        }
+    }
+
+    public static func isBlockedTargetHostAsync(_ host: String) async -> Bool {
+        if LocalMITMProxyServer.isBlockedSSRFTargetIP(host) {
+            return true
+        }
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty else { return true }
+        let addrs = await resolveHostAddressesAsync(cleanHost)
+        return addrs.contains { LocalMITMProxyServer.isBlockedSSRFTargetIP($0) }
     }
 
     public static func replay(
@@ -232,8 +410,11 @@ public enum NetworkReplayClient {
             throw NetworkReplayError.invalidURL(targetURLString)
         }
 
-        if blockLoopbackTargets && isBlockedTargetHost(host) {
-            throw NetworkReplayError.blockedTarget("Blocked loopback/link-local replay target: \(host)")
+        if blockLoopbackTargets {
+            let blocked = await isBlockedTargetHostAsync(host)
+            if blocked {
+                throw NetworkReplayError.blockedTarget("Blocked loopback/private replay target: \(host)")
+            }
         }
 
         let entryOrigin = URL(string: entry.urlString).flatMap(normalizedOrigin(of:))
@@ -297,11 +478,15 @@ public enum NetworkReplayClient {
             initialOrigin: targetOrigin,
             blockLoopbackTargets: blockLoopbackTargets
         )
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let delegateQueue = OperationQueue()
+        delegateQueue.name = "app.makedie.MacOver.NetworkReplayClient.session"
+        delegateQueue.maxConcurrentOperationCount = 1
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: delegateQueue)
         defer { session.finishTasksAndInvalidate() }
 
         do {
-            let (data, urlResponse) = try await session.data(for: request)
+            let task = session.dataTask(with: request)
+            let (data, urlResponse) = try await delegate.execute(task)
             guard let httpResp = urlResponse as? HTTPURLResponse else {
                 throw NetworkReplayError.nonHTTPResponse
             }

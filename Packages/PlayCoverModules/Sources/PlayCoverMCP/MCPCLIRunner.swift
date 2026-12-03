@@ -1,6 +1,7 @@
 import Compression
 import Darwin
 import Foundation
+import MachO
 import PlayCoverCore
 import PlayCoverMachO
 
@@ -53,7 +54,13 @@ public enum MCPSettingsPatchPolicy {
         "externalProxyPort",
         "externalProxyProtocol",
         "mitmAllowPinningBypass",
-        "playChainDebugging"
+        "playChainDebugging",
+        "bypass",
+        "enableCustomCertificates",
+        "hideProxyFromApp",
+        "interceptInlineSyscalls",
+        "enableAutomationBridge",
+        "networkRewriteRules"
     ]
 
     public static let allowedProxyModes: Set<String> = [
@@ -61,9 +68,62 @@ public enum MCPSettingsPatchPolicy {
         "builtInMITM"
     ]
 
+    private enum ExpectedFieldKind {
+        case bool
+        case int
+        case number
+        case string
+        case stringArray
+        case object
+        case objectArray
+    }
+
+    private static let schemaFieldKinds: [String: ExpectedFieldKind] = {
+        var kinds: [String: ExpectedFieldKind] = [:]
+        for child in Mirror(reflecting: AppSettingsData()).children {
+            guard let label = child.label else { continue }
+            switch child.value {
+            case is Bool:
+                kinds[label] = .bool
+            case is Int:
+                kinds[label] = .int
+            case is Float, is Double:
+                kinds[label] = .number
+            case is String, is StrictViewportOrientation, is StrictViewportScaleMode:
+                kinds[label] = .string
+            case is [String]:
+                kinds[label] = .stringArray
+            case is DiscordActivity:
+                kinds[label] = .object
+            case is [VirtualLocationPreset], is [NetworkRewriteRule]:
+                kinds[label] = .objectArray
+            default:
+                break
+            }
+        }
+        return kinds
+    }()
+
+    public static func defaultSettingsDictionary() -> [String: MCPJSONValue] {
+        guard let data = try? JSONEncoder().encode(AppSettingsData()),
+              let val = try? JSONDecoder().decode(MCPJSONValue.self, from: data),
+              let dict = val.objectValue else {
+            return [:]
+        }
+        return dict
+    }
+
     public static func validate(
         patch: [String: MCPJSONValue],
         knownKeys: Set<String>
+    ) -> String? {
+        validate(patch: patch, knownKeys: knownKeys, schemaDefaults: defaultSettingsDictionary())
+    }
+
+    public static func validate(
+        patch: [String: MCPJSONValue],
+        knownKeys: Set<String>,
+        schemaDefaults: [String: MCPJSONValue]
     ) -> String? {
         for (key, value) in patch {
             if immutableKeys.contains(key) {
@@ -75,11 +135,95 @@ public enum MCPSettingsPatchPolicy {
             if !knownKeys.contains(key) {
                 return "Unknown setting key '\(key)'."
             }
+            if let typeError = validateValueType(key: key, value: value, schemaDefaults: schemaDefaults) {
+                return typeError
+            }
             if key == "networkProxyMode" {
                 guard let mode = value.stringValue, allowedProxyModes.contains(mode) else {
                     return "Setting 'networkProxyMode' only permits 'direct' or 'builtInMITM' via MCP."
                 }
             }
+        }
+        return nil
+    }
+
+    private static func validateValueType(
+        key: String,
+        value: MCPJSONValue,
+        schemaDefaults: [String: MCPJSONValue]
+    ) -> String? {
+        if let expectedKind = schemaFieldKinds[key] {
+            switch expectedKind {
+            case .bool:
+                guard value.boolValue != nil else {
+                    return "Setting '\(key)' expects a boolean value."
+                }
+            case .int:
+                guard value.intValue != nil else {
+                    return "Setting '\(key)' expects an integer value."
+                }
+            case .number:
+                guard let num = value.doubleValue, num.isFinite else {
+                    return "Setting '\(key)' expects a finite numeric value."
+                }
+            case .string:
+                guard value.stringValue != nil else {
+                    return "Setting '\(key)' expects a string value."
+                }
+            case .stringArray:
+                guard let arr = value.arrayValue, arr.allSatisfy({ $0.stringValue != nil }) else {
+                    return "Setting '\(key)' expects an array of strings."
+                }
+            case .object:
+                guard value.objectValue != nil else {
+                    return "Setting '\(key)' expects a JSON object."
+                }
+                if key == "discordActivity",
+                   let data = try? JSONEncoder().encode(value),
+                   let rawObj = value.objectValue {
+                    if let enableVal = rawObj["enable"], enableVal.boolValue == nil {
+                        return "Setting 'discordActivity.enable' expects a boolean value."
+                    }
+                    for strKey in ["applicationID", "details", "state", "largeImageKey"] {
+                        if let fieldVal = rawObj[strKey], fieldVal.stringValue == nil {
+                            return "Setting 'discordActivity.\(strKey)' expects a string value."
+                        }
+                    }
+                    if (try? JSONDecoder().decode(DiscordActivity.self, from: data)) == nil {
+                        return "Setting 'discordActivity' does not match expected schema."
+                    }
+                }
+            case .objectArray:
+                guard let arr = value.arrayValue, arr.allSatisfy({ $0.objectValue != nil }) else {
+                    return "Setting '\(key)' expects an array of objects."
+                }
+                if key == "virtualLocationFavorites",
+                   let data = try? JSONEncoder().encode(value),
+                   (try? JSONDecoder().decode([VirtualLocationPreset].self, from: data)) == nil {
+                    return "Setting 'virtualLocationFavorites' does not match expected schema."
+                }
+            }
+            return nil
+        }
+
+        guard let defaultVal = schemaDefaults[key] else { return nil }
+        switch defaultVal {
+        case .bool:
+            guard value.boolValue != nil else { return "Setting '\(key)' expects a boolean value." }
+        case .int:
+            guard value.intValue != nil else { return "Setting '\(key)' expects an integer value." }
+        case .double:
+            guard let num = value.doubleValue, num.isFinite else {
+                return "Setting '\(key)' expects a finite numeric value."
+            }
+        case .string:
+            guard value.stringValue != nil else { return "Setting '\(key)' expects a string value." }
+        case .array:
+            guard value.arrayValue != nil else { return "Setting '\(key)' expects an array value." }
+        case .object:
+            guard value.objectValue != nil else { return "Setting '\(key)' expects an object value." }
+        case .null:
+            break
         }
         return nil
     }
@@ -729,14 +873,14 @@ public final class MCPCLIRunner: Sendable {
     }
 
     public static func inspectBinaryOrIPA(atPath rawPath: String) -> MCPToolCallResult {
-        let url = URL(fileURLWithPath: rawPath)
-        let ext = url.pathExtension.lowercased()
-        guard ext == "ipa" || ext == "app" else {
+        guard let url = validateInspectionPath(rawPath) else {
+            let label = URL(fileURLWithPath: rawPath).lastPathComponent
             return .text(
-                "Unsupported inspection target '\(url.lastPathComponent)': only .ipa and .app are allowed",
+                "Rejected inspection target '\(label)': must be a non-symlink .ipa or .app inside home or temp",
                 isError: true
             )
         }
+        let ext = url.pathExtension.lowercased()
         guard FileManager.default.fileExists(atPath: url.path) else {
             return .text("File not found: \(url.path)", isError: true)
         }
@@ -748,6 +892,48 @@ public final class MCPCLIRunner: Sendable {
             return try inspectAppBundle(at: url)
         } catch {
             return .text("Failed to inspect '\(url.path)': \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private static func validateInspectionPath(_ rawPath: String) -> URL? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else { return nil }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let rawURL = URL(fileURLWithPath: expanded)
+        if rawURL.pathComponents.contains("..") {
+            return nil
+        }
+        let ext = rawURL.pathExtension.lowercased()
+        guard ext == "ipa" || ext == "app" else { return nil }
+
+        var st = stat()
+        guard lstat(rawURL.path, &st) == 0 else {
+            // Preserve "File not found" behavior when target does not exist inside allowed roots.
+            let resolved = rawURL.standardizedFileURL.resolvingSymlinksInPath()
+            return isInsideAllowedInspectionRoots(resolved) ? rawURL : nil
+        }
+        let fileType = st.st_mode & S_IFMT
+        if ext == "ipa" && fileType != S_IFREG {
+            return nil
+        }
+        if ext == "app" && fileType != S_IFDIR {
+            return nil
+        }
+        let resolved = rawURL.standardizedFileURL.resolvingSymlinksInPath()
+        guard isInsideAllowedInspectionRoots(resolved) else {
+            return nil
+        }
+        return resolved
+    }
+
+    private static func isInsideAllowedInspectionRoots(_ resolved: URL) -> Bool {
+        let allowedRoots = [
+            FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.resolvingSymlinksInPath().path,
+            FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        ]
+        return allowedRoots.contains { root in
+            let prefix = root.hasSuffix("/") ? root : root + "/"
+            return resolved.path == root || resolved.path.hasPrefix(prefix)
         }
     }
 
@@ -833,12 +1019,9 @@ public final class MCPCLIRunner: Sendable {
         guard let execEntry = entries.first(where: { $0.name == expectedExecEntryName }) else {
             return .text("Invalid IPA: missing executable '\(expectedExecEntryName)'", isError: true)
         }
-        let execData = try reader.extractEntry(execEntry, maxBytes: SafeZIPArchiveReader.maxExecutableBytes)
-        let tempExec = scratch.appendingPathComponent("binary")
-        try execData.write(to: tempExec, options: [.atomic])
-
-        let inspection = try Macho.inspectBinary(atURL: tempExec, playToolsPath: PlayTools.playToolsPath.path)
-        let encrypted = (try? Macho.isMachoEncrypted(atURL: tempExec)) ?? false
+        let sliceHeaderData = try reader.extractMachOHeaderSlice(execEntry)
+        let inspection = try Self.inspectMachOHeaderData(sliceHeaderData, playToolsPath: PlayTools.playToolsPath.path)
+        let encrypted = (try? Self.isMachOHeaderDataEncrypted(sliceHeaderData)) ?? false
         return .json(.object([
             "path": .string(url.path),
             "bundleID": .string(info.bundleIdentifier),
@@ -850,6 +1033,80 @@ public final class MCPCLIRunner: Sendable {
             "isCatalyst": .bool(inspection.isCatalyst),
             "isEncrypted": .bool(encrypted)
         ]))
+    }
+
+    private static func inspectMachOHeaderData(
+        _ sliceData: Data,
+        playToolsPath: String
+    ) throws -> (hasPlayTools: Bool, isCatalyst: Bool) {
+        var hasPlayTools = false
+        var isCatalyst = false
+        _ = try Macho.iterateLoadCommands(binary: sliceData) { offset, shouldSwap in
+            let cmd = try extractAligned(load_command.self, from: sliceData, offset: offset)
+            let cmdID = shouldSwap ? cmd.cmd.byteSwapped : cmd.cmd
+            let cmdSize = Int(shouldSwap ? cmd.cmdsize.byteSwapped : cmd.cmdsize)
+            if cmdID == UInt32(LC_LOAD_DYLIB) {
+                guard cmdSize >= MemoryLayout<dylib_command>.size,
+                      offset + cmdSize <= sliceData.count else {
+                    throw MCPCLIError.zipArchiveError("Corrupt LC_LOAD_DYLIB command")
+                }
+                let dylib = try extractAligned(dylib_command.self, from: sliceData, offset: offset)
+                let nameOffset = Int(shouldSwap ? dylib.dylib.name.offset.byteSwapped : dylib.dylib.name.offset)
+                if nameOffset >= MemoryLayout<dylib_command>.size, nameOffset < cmdSize {
+                    let nameSlice = sliceData[(offset + nameOffset)..<(offset + cmdSize)]
+                    let trimmed = nameSlice.prefix { $0 != 0 }
+                    if let dylibName = String(bytes: trimmed, encoding: .utf8),
+                       dylibName == playToolsPath {
+                        hasPlayTools = true
+                    }
+                }
+            } else if cmdID == UInt32(LC_BUILD_VERSION) {
+                guard cmdSize >= MemoryLayout<build_version_command>.size,
+                      offset + cmdSize <= sliceData.count else {
+                    throw MCPCLIError.zipArchiveError("Corrupt LC_BUILD_VERSION command")
+                }
+                let ver = try extractAligned(build_version_command.self, from: sliceData, offset: offset)
+                let platform = shouldSwap ? ver.platform.byteSwapped : ver.platform
+                isCatalyst = platform == UInt32(PLATFORM_MACCATALYST)
+            }
+            return false
+        }
+        return (hasPlayTools, isCatalyst)
+    }
+
+    private static func isMachOHeaderDataEncrypted(_ sliceData: Data) throws -> Bool {
+        var encrypted = false
+        _ = try Macho.iterateLoadCommands(binary: sliceData) { offset, shouldSwap in
+            let cmd = try extractAligned(load_command.self, from: sliceData, offset: offset)
+            let cmdID = shouldSwap ? cmd.cmd.byteSwapped : cmd.cmd
+            let cmdSize = Int(shouldSwap ? cmd.cmdsize.byteSwapped : cmd.cmdsize)
+            if cmdID == UInt32(LC_ENCRYPTION_INFO_64) {
+                guard cmdSize >= MemoryLayout<encryption_info_command_64>.size,
+                      offset + cmdSize <= sliceData.count else {
+                    throw MCPCLIError.zipArchiveError("Corrupt LC_ENCRYPTION_INFO_64 command")
+                }
+                let enc = try extractAligned(encryption_info_command_64.self, from: sliceData, offset: offset)
+                let cryptid = shouldSwap ? enc.cryptid.byteSwapped : enc.cryptid
+                encrypted = cryptid != 0
+                return true
+            }
+            return false
+        }
+        return encrypted
+    }
+
+    private static func extractAligned<T>(_ type: T.Type, from data: Data, offset: Int) throws -> T {
+        let size = MemoryLayout<T>.size
+        guard offset >= 0, offset + size <= data.count else {
+            throw MCPCLIError.zipArchiveError("Mach-O header out of bounds")
+        }
+        let value = UnsafeMutablePointer<T>.allocate(capacity: 1)
+        defer { value.deallocate() }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            memcpy(value, base.advanced(by: offset), size)
+        }
+        return value.pointee
     }
 }
 
@@ -1022,19 +1279,7 @@ final class SafeZIPArchiveReader {
         return entries
     }
 
-    func extractEntry(_ entry: Entry, maxBytes: Int) throws -> Data {
-        guard maxBytes > 0, entry.uncompressedSize <= UInt64(maxBytes) else {
-            throw zipError("Entry '\(entry.name)' exceeds maximum allowed size (\(maxBytes) bytes)")
-        }
-        let (doubledMax, mulOv) = UInt64(maxBytes).multipliedReportingOverflow(by: 2)
-        let (maxCompressedBytes, addOv) = mulOv
-            ? (UInt64.max, true)
-            : doubledMax.addingReportingOverflow(65_536)
-        let effectiveCompCap = addOv ? UInt64(maxBytes) : maxCompressedBytes
-        guard entry.compressedSize <= effectiveCompCap else {
-            throw zipError("Compressed entry '\(entry.name)' exceeds maximum allowed size (\(effectiveCompCap) bytes)")
-        }
-
+    private func seekToEntryPayload(_ entry: Entry) throws {
         let (localHeaderEnd, localOv) = entry.localHeaderOffset.addingReportingOverflow(30)
         guard !localOv, localHeaderEnd <= fileSize else {
             throw zipError("Entry local header offset out of bounds")
@@ -1059,6 +1304,22 @@ final class SafeZIPArchiveReader {
             throw zipError("Compressed payload out of bounds for '\(entry.name)'")
         }
         try handle.seek(toOffset: dataOffset)
+    }
+
+    func extractEntry(_ entry: Entry, maxBytes: Int) throws -> Data {
+        guard maxBytes > 0, entry.uncompressedSize <= UInt64(maxBytes) else {
+            throw zipError("Entry '\(entry.name)' exceeds maximum allowed size (\(maxBytes) bytes)")
+        }
+        let (doubledMax, mulOv) = UInt64(maxBytes).multipliedReportingOverflow(by: 2)
+        let (maxCompressedBytes, addOv) = mulOv
+            ? (UInt64.max, true)
+            : doubledMax.addingReportingOverflow(65_536)
+        let effectiveCompCap = addOv ? UInt64(maxBytes) : maxCompressedBytes
+        guard entry.compressedSize <= effectiveCompCap else {
+            throw zipError("Compressed entry '\(entry.name)' exceeds maximum allowed size (\(effectiveCompCap) bytes)")
+        }
+
+        try seekToEntryPayload(entry)
 
         switch entry.compressionMethod {
         case 0:
@@ -1070,6 +1331,125 @@ final class SafeZIPArchiveReader {
             return try inflateBounded(compressedSize: entry.compressedSize, maxOutputBytes: maxBytes)
         default:
             throw zipError("Unsupported ZIP compression method \(entry.compressionMethod)")
+        }
+    }
+
+    func extractMachOHeaderSlice(
+        _ entry: Entry,
+        maxSliceHeaderBytes: Int = 2 * 1024 * 1024
+    ) throws -> Data {
+        guard entry.uncompressedSize <= UInt64(Self.maxExecutableBytes) else {
+            throw zipError("Executable '\(entry.name)' exceeds maximum allowed size")
+        }
+        let maxAllowedComp = UInt64(Self.maxExecutableBytes) * 2 + 65_536
+        guard entry.compressedSize <= maxAllowedComp else {
+            throw zipError("Compressed executable '\(entry.name)' exceeds maximum allowed size")
+        }
+        try seekToEntryPayload(entry)
+
+        var extractor = MachOStreamSliceExtractor(
+            totalUncompressedSize: entry.uncompressedSize,
+            maxSliceHeaderBytes: maxSliceHeaderBytes
+        )
+        switch entry.compressionMethod {
+        case 0:
+            var remaining = entry.compressedSize
+            while remaining > 0 {
+                let toRead = Int(min(remaining, 64 * 1024))
+                let chunk = try handle.read(upToCount: toRead) ?? Data()
+                guard !chunk.isEmpty else {
+                    throw zipError("Unexpected EOF reading stored executable in IPA")
+                }
+                remaining -= UInt64(chunk.count)
+                if let slice = try extractor.feed(chunk) {
+                    return slice
+                }
+            }
+            throw zipError("Truncated Mach-O header in stored executable")
+        case 8:
+            return try inflateStreaming(compressedSize: entry.compressedSize) { chunk in
+                try extractor.feed(chunk)
+            }
+        default:
+            throw zipError("Unsupported ZIP compression method \(entry.compressionMethod)")
+        }
+    }
+
+    private enum StreamingStepOutcome<T> {
+        case result(T)
+        case needMoreInput
+        case endOfStream
+    }
+
+    private func inflateStreaming<T>(
+        compressedSize: UInt64,
+        onChunk: (ArraySlice<UInt8>) throws -> T?
+    ) throws -> T {
+        let dummyDst = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        defer { dummyDst.deallocate() }
+        var stream = compression_stream(
+            dst_ptr: dummyDst,
+            dst_size: 0,
+            src_ptr: UnsafePointer<UInt8>(dummyDst),
+            src_size: 0,
+            state: nil
+        )
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB)
+            == COMPRESSION_STATUS_OK else {
+            throw zipError("Failed to initialize DEFLATE decoder")
+        }
+        defer { compression_stream_destroy(&stream) }
+
+        var dstBuffer = [UInt8](repeating: 0, count: 64 * 1024)
+        var remaining = compressedSize
+
+        while true {
+            let chunkSize = Int(min(remaining, 64 * 1024))
+            let srcChunk = chunkSize > 0 ? (try handle.read(upToCount: chunkSize) ?? Data()) : Data()
+            if chunkSize > 0 && srcChunk.isEmpty {
+                throw zipError("Unexpected EOF reading compressed ZIP entry")
+            }
+            remaining -= UInt64(srcChunk.count)
+            let flags: Int32 = remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+
+            let step = try srcChunk.withUnsafeBytes { rawSrc -> StreamingStepOutcome<T> in
+                let srcBase = rawSrc.bindMemory(to: UInt8.self).baseAddress
+                stream.src_ptr = srcBase ?? UnsafePointer<UInt8>(dummyDst)
+                stream.src_size = srcChunk.count
+
+                while true {
+                    let status: compression_status = dstBuffer.withUnsafeMutableBufferPointer { dstBuf in
+                        guard let dstBase = dstBuf.baseAddress else { return COMPRESSION_STATUS_ERROR }
+                        stream.dst_ptr = dstBase
+                        stream.dst_size = dstBuf.count
+                        return compression_stream_process(&stream, flags)
+                    }
+                    let produced = dstBuffer.count - stream.dst_size
+                    if produced > 0, let finished = try onChunk(dstBuffer[0..<produced]) {
+                        return .result(finished)
+                    }
+                    switch status {
+                    case COMPRESSION_STATUS_OK:
+                        if stream.src_size == 0 && (produced == 0 || flags == 0) {
+                            return .needMoreInput
+                        }
+                    case COMPRESSION_STATUS_END:
+                        return .endOfStream
+                    default:
+                        throw zipError("Corrupt DEFLATE stream in IPA")
+                    }
+                }
+            }
+            switch step {
+            case let .result(value):
+                return value
+            case .needMoreInput:
+                if remaining == 0 && srcChunk.isEmpty {
+                    throw zipError("Truncated DEFLATE stream in IPA")
+                }
+            case .endOfStream:
+                throw zipError("Truncated Mach-O header before end of compressed executable")
+            }
         }
     }
 
@@ -1227,5 +1607,152 @@ final class SafeZIPArchiveReader {
 
     private func zipError(_ message: String) -> MCPCLIError {
         MCPCLIError.zipArchiveError(message)
+    }
+}
+
+private struct MachOStreamSliceExtractor {
+    let totalUncompressedSize: UInt64
+    let maxSliceHeaderBytes: Int
+
+    private var streamOffset: UInt64 = 0
+    private var buffer = Data()
+    private var targetSliceOffset: UInt64?
+    private var targetSliceSize: UInt64?
+    private var neededTotalBytes: Int?
+
+    init(totalUncompressedSize: UInt64, maxSliceHeaderBytes: Int) {
+        self.totalUncompressedSize = totalUncompressedSize
+        self.maxSliceHeaderBytes = max(4096, maxSliceHeaderBytes)
+    }
+
+    mutating func feed<C: Collection>(_ chunk: C) throws -> Data? where C.Element == UInt8 {
+        guard !chunk.isEmpty else { return nil }
+        let chunkCount = UInt64(chunk.count)
+        let chunkStart = streamOffset
+        let chunkEnd = chunkStart + chunkCount
+        defer { streamOffset = chunkEnd }
+
+        if targetSliceOffset == nil {
+            buffer.append(contentsOf: chunk)
+            try parseHeaderPrefixIfReady()
+        } else if let sliceOff = targetSliceOffset, chunkEnd > sliceOff {
+            if chunkStart >= sliceOff {
+                buffer.append(contentsOf: chunk)
+            } else {
+                let skip = Int(sliceOff - chunkStart)
+                let startIdx = chunk.index(chunk.startIndex, offsetBy: skip)
+                buffer.append(contentsOf: chunk[startIdx...])
+            }
+        }
+
+        guard targetSliceOffset != nil else {
+            return nil
+        }
+
+        if neededTotalBytes == nil, buffer.count >= MemoryLayout<mach_header_64>.size {
+            let magicLE = readLE32(buffer, at: 0)
+            let isSwapped = magicLE == MH_CIGAM_64
+            guard magicLE == MH_MAGIC_64 || isSwapped else {
+                throw MCPCLIError.zipArchiveError("Unsupported Mach-O executable magic")
+            }
+            let rawSizeOfCmds = readLE32(buffer, at: 20)
+            let sizeOfCmds = isSwapped ? rawSizeOfCmds.byteSwapped : rawSizeOfCmds
+            let totalNeeded = MemoryLayout<mach_header_64>.size + Int(sizeOfCmds)
+            guard sizeOfCmds > 0,
+                  totalNeeded <= maxSliceHeaderBytes,
+                  UInt64(totalNeeded) <= (targetSliceSize ?? totalUncompressedSize) else {
+                throw MCPCLIError.zipArchiveError("Mach-O load commands exceed safe header bounds")
+            }
+            neededTotalBytes = totalNeeded
+        }
+
+        if let neededTotalBytes, buffer.count >= neededTotalBytes {
+            return Data(buffer.prefix(neededTotalBytes))
+        }
+        return nil
+    }
+
+    private mutating func parseHeaderPrefixIfReady() throws {
+        guard buffer.count >= 8 else { return }
+        let magicBE = readBE32(buffer, at: 0)
+        if magicBE == 0xCAFE_BABE || magicBE == 0xCAFE_BABF {
+            let isFat64 = magicBE == 0xCAFE_BABF
+            let nfat = readBE32(buffer, at: 4)
+            guard nfat > 0, nfat <= 256 else {
+                throw MCPCLIError.zipArchiveError("Invalid Fat Mach-O architecture count")
+            }
+            let archSize = isFat64 ? 32 : 20
+            let neededFat = 8 + Int(nfat) * archSize
+            guard UInt64(neededFat) <= totalUncompressedSize else {
+                throw MCPCLIError.zipArchiveError("Fat Mach-O table exceeds binary size")
+            }
+            guard buffer.count >= neededFat else {
+                return
+            }
+            var candidates: [(offset: UInt64, size: UInt64, subtype: cpu_subtype_t)] = []
+            var cursor = 8
+            for _ in 0..<nfat {
+                let cputype = Int32(bitPattern: readBE32(buffer, at: cursor))
+                let cpusubtype = Int32(bitPattern: readBE32(buffer, at: cursor + 4))
+                let off: UInt64
+                let sz: UInt64
+                if isFat64 {
+                    off = readBE64(buffer, at: cursor + 8)
+                    sz = readBE64(buffer, at: cursor + 16)
+                } else {
+                    off = UInt64(readBE32(buffer, at: cursor + 8))
+                    sz = UInt64(readBE32(buffer, at: cursor + 12))
+                }
+                if cputype == CPU_TYPE_ARM64 {
+                    candidates.append((off, sz, cpusubtype))
+                }
+                cursor += archSize
+            }
+            let selected = candidates.first(where: { ($0.subtype & 0x00FF_FFFF) == CPU_SUBTYPE_ARM64_ALL })
+                ?? candidates.first(where: { ($0.subtype & 0x00FF_FFFF) != CPU_SUBTYPE_ARM64E })
+                ?? candidates.first
+            guard let slice = selected,
+                  slice.offset >= UInt64(neededFat),
+                  slice.size >= UInt64(MemoryLayout<mach_header_64>.size),
+                  slice.offset <= totalUncompressedSize,
+                  slice.size <= totalUncompressedSize - slice.offset else {
+                throw MCPCLIError.zipArchiveError("Missing valid arm64 Mach-O slice in IPA")
+            }
+            targetSliceOffset = slice.offset
+            targetSliceSize = slice.size
+            if UInt64(buffer.count) > slice.offset {
+                buffer = Data(buffer.dropFirst(Int(slice.offset)))
+            } else {
+                buffer.removeAll(keepingCapacity: true)
+            }
+            return
+        }
+
+        let magicLE = readLE32(buffer, at: 0)
+        guard magicLE == MH_MAGIC_64 || magicLE == MH_CIGAM_64 else {
+            throw MCPCLIError.zipArchiveError("Unsupported Mach-O header magic in IPA executable")
+        }
+        targetSliceOffset = 0
+        targetSliceSize = totalUncompressedSize
+    }
+
+    private func readLE32(_ data: Data, at offset: Int) -> UInt32 {
+        let base = data.startIndex + offset
+        return UInt32(data[base])
+            | (UInt32(data[base + 1]) << 8)
+            | (UInt32(data[base + 2]) << 16)
+            | (UInt32(data[base + 3]) << 24)
+    }
+
+    private func readBE32(_ data: Data, at offset: Int) -> UInt32 {
+        let base = data.startIndex + offset
+        return (UInt32(data[base]) << 24)
+            | (UInt32(data[base + 1]) << 16)
+            | (UInt32(data[base + 2]) << 8)
+            | UInt32(data[base + 3])
+    }
+
+    private func readBE64(_ data: Data, at offset: Int) -> UInt64 {
+        (UInt64(readBE32(data, at: offset)) << 32) | UInt64(readBE32(data, at: offset + 4))
     }
 }

@@ -533,12 +533,34 @@ public enum MCPExtensionValidator {
 
     public static func interpolate(_ raw: String, args: [String: MCPJSONValue]) -> String {
         guard raw.contains("{{") else { return raw }
-        var result = raw
-        for (key, value) in args {
-            let replacement = stringify(value)
-            result = result.replacingOccurrences(of: "{{\(key)}}", with: replacement)
+        var output = ""
+        output.reserveCapacity(raw.count)
+        var cursor = raw.startIndex
+        while cursor < raw.endIndex {
+            guard let openRange = raw.range(of: "{{", range: cursor..<raw.endIndex) else {
+                output.append(contentsOf: raw[cursor..<raw.endIndex])
+                break
+            }
+            output.append(contentsOf: raw[cursor..<openRange.lowerBound])
+            let keyStart = openRange.upperBound
+            guard let closeRange = raw.range(of: "}}", range: keyStart..<raw.endIndex) else {
+                output.append(contentsOf: raw[openRange.lowerBound..<raw.endIndex])
+                break
+            }
+            if let nestedOpen = raw.range(of: "{{", range: keyStart..<closeRange.lowerBound) {
+                output.append(contentsOf: raw[openRange.lowerBound..<nestedOpen.lowerBound])
+                cursor = nestedOpen.lowerBound
+                continue
+            }
+            let key = String(raw[keyStart..<closeRange.lowerBound])
+            if let value = args[key] {
+                output.append(stringify(value))
+            } else {
+                output.append(contentsOf: raw[openRange.lowerBound..<closeRange.upperBound])
+            }
+            cursor = closeRange.upperBound
         }
-        return result
+        return output
     }
 
     public static func stringify(_ value: MCPJSONValue) -> String {

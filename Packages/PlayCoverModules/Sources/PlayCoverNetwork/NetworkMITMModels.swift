@@ -613,8 +613,11 @@ public enum HARExporter {
     private static let sensitiveHeaderExactNames: Set<String> = [
         "authorization",
         "proxy-authorization",
+        "www-authenticate",
+        "proxy-authenticate",
         "cookie",
         "set-cookie",
+        "set-cookie2",
         "x-api-key",
         "api-key",
         "x-auth-token",
@@ -622,7 +625,9 @@ public enum HARExporter {
         "x-xsrf-token",
         "x-session-token",
         "x-access-token",
-        "x-secret"
+        "x-secret",
+        "x-token",
+        "token"
     ]
 
     private static let sensitiveKeySubstrings: [String] = [
@@ -630,6 +635,7 @@ public enum HARExporter {
         "secret",
         "password",
         "passwd",
+        "passphrase",
         "apikey",
         "api_key",
         "api-key",
@@ -637,8 +643,15 @@ public enum HARExporter {
         "credential",
         "session",
         "cookie",
+        "jwt",
+        "signature",
+        "subscription-key",
+        "subscription_key",
         "private_key",
-        "private-key"
+        "private-key",
+        "access-key",
+        "access_key",
+        "bearer"
     ]
 
     private static let sensitiveQueryExactNames: Set<String> = [
@@ -647,15 +660,32 @@ public enum HARExporter {
         "signature",
         "code",
         "otp",
+        "totp",
+        "mfa",
         "pwd",
+        "pass",
+        "pin",
+        "cvv",
+        "ssn",
         "sid",
+        "ssid",
         "jwt",
         "bearer",
-        "ticket"
+        "ticket",
+        "assertion",
+        "oauth_verifier",
+        "client_secret",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "api_key",
+        "apikey",
+        "api-key"
     ]
 
     private static func isSensitiveHeaderName(_ name: String) -> Bool {
         let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
         if sensitiveHeaderExactNames.contains(lower) {
             return true
         }
@@ -664,10 +694,67 @@ public enum HARExporter {
 
     private static func isSensitiveKeyName(_ name: String) -> Bool {
         let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if sensitiveQueryExactNames.contains(lower) {
+        guard !lower.isEmpty else { return false }
+        if sensitiveQueryExactNames.contains(lower) || sensitiveHeaderExactNames.contains(lower) {
             return true
         }
         return sensitiveKeySubstrings.contains { lower.contains($0) }
+    }
+
+    private static func looksLikeInlineSecretToken(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 16 else { return false }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("bearer ") || lower.hasPrefix("basic ") {
+            return true
+        }
+        if trimmed.hasPrefix("eyJ") {
+            let segs = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+            if segs.count == 3 && segs.allSatisfy({ $0.count >= 4 }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func redactInlineTokens(in line: String) -> String {
+        var output = line
+        let patterns = [
+            #"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"#,
+            #"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b"#
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(output.startIndex..<output.endIndex, in: output)
+                output = regex.stringByReplacingMatches(
+                    in: output,
+                    range: range,
+                    withTemplate: redactedPlaceholder
+                )
+            }
+        }
+        return output
+    }
+
+    private static func redactKeyValueDelimitedString(_ input: String, separator: Character) -> String {
+        let parts = input.split(separator: separator, omittingEmptySubsequences: false)
+        var modified = false
+        let rewritten = parts.map { part -> String in
+            let str = String(part)
+            guard let eqIdx = str.firstIndex(of: "=") else {
+                return str
+            }
+            let rawKey = String(str[..<eqIdx])
+            let decodedKey = rawKey.removingPercentEncoding ?? rawKey
+            let rawVal = String(str[str.index(after: eqIdx)...])
+            let decodedVal = rawVal.removingPercentEncoding ?? rawVal
+            if isSensitiveKeyName(decodedKey) || looksLikeInlineSecretToken(decodedVal) {
+                modified = true
+                return "\(rawKey)=\(redactedPlaceholder)"
+            }
+            return str
+        }
+        return modified ? rewritten.joined(separator: String(separator)) : input
     }
 
     private static func redactURLString(_ urlString: String) -> String {
@@ -685,35 +772,75 @@ public enum HARExporter {
                 if isSensitiveKeyName(item.name) {
                     return URLQueryItem(name: item.name, value: redactedPlaceholder)
                 }
+                if let val = item.value, looksLikeInlineSecretToken(val) {
+                    return URLQueryItem(name: item.name, value: redactedPlaceholder)
+                }
                 return item
             }
         }
-        if let frag = comps.fragment, frag.contains("=") {
-            comps.fragment = redactedPlaceholder
+        if let frag = comps.fragment, !frag.isEmpty {
+            if frag.contains("=") {
+                comps.fragment = redactInlineTokens(in: redactKeyValueDelimitedString(frag, separator: "&"))
+            } else {
+                comps.fragment = redactInlineTokens(in: frag)
+            }
         }
-        return comps.string ?? urlString
+        return comps.string ?? redactMalformedURL(urlString)
     }
 
     private static func redactMalformedURL(_ raw: String) -> String {
-        guard let qIdx = raw.firstIndex(of: "?") else { return raw }
-        let prefix = String(raw[..<qIdx])
-        let queryAndFrag = String(raw[raw.index(after: qIdx)...])
-        let parts = queryAndFrag.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
-        let query = String(parts[0])
-        let redactedParams = query.split(separator: "&", omittingEmptySubsequences: false).map { pair -> String in
-            let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard kv.count == 2 else { return String(pair) }
-            let key = String(kv[0])
-            if isSensitiveKeyName(key) {
-                return "\(key)=\(redactedPlaceholder)"
+        let baseAndQuery: String
+        let fragmentPart: String?
+        if let hashIdx = raw.firstIndex(of: "#") {
+            baseAndQuery = String(raw[..<hashIdx])
+            let rawFrag = String(raw[raw.index(after: hashIdx)...])
+            if rawFrag.contains("=") {
+                fragmentPart = redactInlineTokens(in: redactKeyValueDelimitedString(rawFrag, separator: "&"))
+            } else {
+                fragmentPart = redactInlineTokens(in: rawFrag)
             }
-            return String(pair)
-        }.joined(separator: "&")
-        if parts.count == 2 {
-            let frag = String(parts[1])
-            return "\(prefix)?\(redactedParams)#\(frag.contains("=") ? redactedPlaceholder : frag)"
+        } else {
+            baseAndQuery = raw
+            fragmentPart = nil
         }
-        return "\(prefix)?\(redactedParams)"
+
+        let basePart: String
+        let queryPart: String?
+        if let qIdx = baseAndQuery.firstIndex(of: "?") {
+            basePart = redactMalformedUserInfo(String(baseAndQuery[..<qIdx]))
+            let rawQuery = String(baseAndQuery[baseAndQuery.index(after: qIdx)...])
+            queryPart = redactInlineTokens(in: redactKeyValueDelimitedString(rawQuery, separator: "&"))
+        } else {
+            basePart = redactMalformedUserInfo(baseAndQuery)
+            queryPart = nil
+        }
+
+        var rebuilt = basePart
+        if let queryPart {
+            rebuilt += "?" + queryPart
+        }
+        if let fragmentPart {
+            rebuilt += "#" + fragmentPart
+        }
+        return rebuilt
+    }
+
+    private static func redactMalformedUserInfo(_ base: String) -> String {
+        guard let schemeRange = base.range(of: "://") else {
+            return base
+        }
+        let afterScheme = base[schemeRange.upperBound...]
+        let authorityEnd = afterScheme.firstIndex(of: "/") ?? afterScheme.endIndex
+        let authority = afterScheme[..<authorityEnd]
+        guard let atIdx = authority.lastIndex(of: "@") else {
+            return base
+        }
+        let userInfo = authority[..<atIdx]
+        let hostAndRest = base[atIdx...]
+        if userInfo.contains(":") {
+            return "\(base[..<schemeRange.upperBound])\(redactedPlaceholder):\(redactedPlaceholder)\(hostAndRest)"
+        }
+        return "\(base[..<schemeRange.upperBound])\(redactedPlaceholder)\(hostAndRest)"
     }
 
     private static func redactJSONValue(_ value: Any) -> Any {
@@ -733,18 +860,42 @@ public enum HARExporter {
             return arr.map { redactJSONValue($0) }
         }
         if let str = value as? String {
-            if str.contains("://") && (str.contains("?") || str.contains("@") || str.contains("#")) {
-                return redactURLString(str)
+            if looksLikeInlineSecretToken(str) {
+                return redactedPlaceholder
             }
-            return str
+            var sanitized = str
+            if sanitized.contains("://") {
+                sanitized = redactURLsInText(sanitized)
+            } else if sanitized.contains("?") && sanitized.contains("=") {
+                sanitized = redactURLString(sanitized)
+            }
+            return redactInlineTokens(in: sanitized)
         }
         return value
     }
 
+    private static func redactURLsInText(_ input: String) -> String {
+        guard input.contains("://"),
+              let urlRegex = try? NSRegularExpression(
+                  pattern: #"[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>()\[\]{}]+"#
+              ) else {
+            return input
+        }
+        let nsText = input as NSString
+        let matches = urlRegex.matches(in: input, range: NSRange(location: 0, length: nsText.length))
+        guard !matches.isEmpty else { return input }
+        let mutable = NSMutableString(string: input)
+        for match in matches.reversed() {
+            let candidate = nsText.substring(with: match.range)
+            if candidate.contains("?") || candidate.contains("@") || candidate.contains("#") {
+                mutable.replaceCharacters(in: match.range, with: redactURLString(candidate))
+            }
+        }
+        return mutable as String
+    }
+
     private static func redactBodyText(_ text: String, mimeType: String) -> String {
-        let lowerMime = mimeType.lowercased()
-        if lowerMime.contains("json"),
-           let data = text.data(using: .utf8),
+        if let data = text.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
             let sanitized = redactJSONValue(obj)
             if JSONSerialization.isValidJSONObject(sanitized),
@@ -753,48 +904,44 @@ public enum HARExporter {
                 return redactedStr
             }
         }
-        if lowerMime.contains("x-www-form-urlencoded") {
-            return text.split(separator: "&", omittingEmptySubsequences: false).map { pair -> String in
-                let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-                guard kv.count == 2 else { return String(pair) }
-                let key = String(kv[0])
-                let decodedKey = key.removingPercentEncoding ?? key
-                if isSensitiveKeyName(decodedKey) {
-                    return "\(key)=\(redactedPlaceholder)"
-                }
-                return String(pair)
-            }.joined(separator: "&")
+
+        var result = text
+        let lowerMime = mimeType.lowercased()
+        if lowerMime.contains("x-www-form-urlencoded")
+            || (!result.contains("\n") && !result.contains("://") && result.contains("=") && result.contains("&")) {
+            result = redactKeyValueDelimitedString(result, separator: "&")
         }
-        if text.contains("://"),
-           let urlRegex = try? NSRegularExpression(
-               pattern: #"[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>()\[\]{}]+"#
-           ) {
-            let nsText = text as NSString
-            let matches = urlRegex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
-            if !matches.isEmpty {
-                let mutable = NSMutableString(string: text)
-                for match in matches.reversed() {
-                    let candidate = nsText.substring(with: match.range)
-                    if candidate.contains("?") || candidate.contains("@") || candidate.contains("#") {
-                        mutable.replaceCharacters(in: match.range, with: redactURLString(candidate))
-                    }
-                }
-                return mutable as String
+
+        let lines = result.split(separator: "\n", omittingEmptySubsequences: false).map { rawLine -> String in
+            var line = String(rawLine)
+            if line.contains("://") {
+                line = redactURLsInText(line)
+            } else if line.contains("=") {
+                line = redactKeyValueDelimitedString(line, separator: "&")
             }
+            if let colonIdx = line.firstIndex(of: ":") {
+                let key = String(line[..<colonIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let lowerKey = key.lowercased()
+                let isScheme = lowerKey == "http" || lowerKey == "https" || lowerKey == "ws" || lowerKey == "wss"
+                if !isScheme, !key.contains(" "), isSensitiveKeyName(key) {
+                    line = "\(line[..<colonIdx]): \(redactedPlaceholder)"
+                }
+            }
+            return redactInlineTokens(in: line)
         }
-        return text
+        return lines.joined(separator: "\n")
     }
 
     private static func redactHeaderValue(name: String, value: String) -> String {
-        if isSensitiveHeaderName(name) {
+        if isSensitiveHeaderName(name) || looksLikeInlineSecretToken(value) {
             return redactedPlaceholder
         }
         let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower == "location" || lower == "referer" || lower == "referrer"
             || (value.contains("://") && (value.contains("?") || value.contains("@") || value.contains("#"))) {
-            return redactURLString(value)
+            return redactInlineTokens(in: redactURLString(value))
         }
-        return value
+        return redactInlineTokens(in: value)
     }
 
     public static func export(
@@ -832,9 +979,11 @@ public enum HARExporter {
                     return []
                 }
                 return items.map { item in
-                    let val = (redactSensitive && isSensitiveKeyName(item.name))
-                        ? redactedPlaceholder
-                        : (item.value ?? "")
+                    let isSecretParam = redactSensitive && (
+                        isSensitiveKeyName(item.name)
+                            || (item.value.map(looksLikeInlineSecretToken) == true)
+                    )
+                    let val = isSecretParam ? redactedPlaceholder : (item.value ?? "")
                     return HARQueryParam(name: item.name, value: val)
                 }
             }()

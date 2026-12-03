@@ -17,6 +17,8 @@ final class MITMProxyCoordinator {
     private var servers: [String: LocalMITMProxyServer] = [:]
     private var captureStores: [String: TrafficCaptureStore] = [:]
     private var observerTasks: [String: Task<Void, Never>] = [:]
+    private var launchGenerations: [String: UInt64] = [:]
+    private var activeClientPIDs: [String: Set<pid_t>] = [:]
 
     init(
         certificatesBaseURL: URL = PlayTools.playCoverContainer.appendingPathComponent("Certificates"),
@@ -124,12 +126,36 @@ final class MITMProxyCoordinator {
         }
     }
 
+    func updateAllowedClientPID(_ pid: pid_t?, for bundleID: String) async {
+        guard !bundleID.isEmpty else { return }
+        if let pid, pid > 0 {
+            let pids: Set<pid_t> = [pid]
+            activeClientPIDs[bundleID] = pids
+            if let server = servers[bundleID] {
+                await server.updateAllowedClientPIDs(pids)
+            }
+        } else {
+            activeClientPIDs.removeValue(forKey: bundleID)
+            if let server = servers[bundleID] {
+                await server.updateAllowedClientPIDs(nil)
+            }
+        }
+    }
+
+    private func bumpLaunchGeneration(for bundleID: String) -> UInt64 {
+        let next = (launchGenerations[bundleID] ?? 0) &+ 1
+        launchGenerations[bundleID] = next
+        return next
+    }
+
     func prepareForLaunch(app: PlayApp, safeModeOneShot: Bool) async throws {
         let bundleID = app.info.bundleIdentifier
         guard !bundleID.isEmpty else { return }
+        let generation = bumpLaunchGeneration(for: bundleID)
 
         if safeModeOneShot {
             await stopServer(for: bundleID)
+            guard launchGenerations[bundleID] == generation else { return }
             try? certificateStore.syncRuntimeCertificates(for: bundleID, enabled: false)
             if app.settings.settings.mitmRuntimePort != 0 {
                 app.settings.update { $0.mitmRuntimePort = 0 }
@@ -141,6 +167,7 @@ final class MITMProxyCoordinator {
         let currentSettings = app.settings.settings
         if currentSettings.networkProxyMode != "builtInMITM" {
             await stopServer(for: bundleID)
+            guard launchGenerations[bundleID] == generation else { return }
             _ = ensureFlowObserver(for: bundleID)
             try? certificateStore.syncRuntimeCertificates(
                 for: bundleID,
@@ -154,6 +181,8 @@ final class MITMProxyCoordinator {
         }
 
         await stopServer(for: bundleID)
+        guard launchGenerations[bundleID] == generation else { return }
+
         let rootCA = try certificateStore.ensureBuiltInRootCA(for: bundleID)
         try certificateStore.syncRuntimeCertificates(for: bundleID, enabled: true)
         bumpCertificateRevision(for: bundleID)
@@ -167,10 +196,15 @@ final class MITMProxyCoordinator {
             configuration: serverConfig,
             captureStore: store,
             upstreamCustomAnchorDERs: customAnchors,
+            allowedClientPIDs: activeClientPIDs[bundleID],
             allowedClientAppBundleURL: app.url
         )
 
         let boundPort = try await server.start()
+        guard launchGenerations[bundleID] == generation else {
+            await server.stop()
+            return
+        }
         servers[bundleID] = server
         activePorts[bundleID] = boundPort
         attachCaptureObserver(for: bundleID, store: store)
@@ -180,6 +214,8 @@ final class MITMProxyCoordinator {
     }
 
     func handleAppTermination(bundleID: String, settings: AppSettings) async {
+        _ = bumpLaunchGeneration(for: bundleID)
+        activeClientPIDs.removeValue(forKey: bundleID)
         await stopServer(for: bundleID)
         if settings.settings.mitmRuntimePort != 0 {
             settings.update { $0.mitmRuntimePort = 0 }
@@ -188,8 +224,10 @@ final class MITMProxyCoordinator {
     }
 
     func stopAllServers(apps: [PlayApp]) async {
-        let bundleIDs = Set(Array(servers.keys) + apps.map(\.info.bundleIdentifier))
+        let bundleIDs = Set(Array(servers.keys) + Array(launchGenerations.keys) + apps.map(\.info.bundleIdentifier))
         for bundleID in bundleIDs where !bundleID.isEmpty {
+            _ = bumpLaunchGeneration(for: bundleID)
+            activeClientPIDs.removeValue(forKey: bundleID)
             await stopServer(for: bundleID)
         }
         for app in apps where app.settings.settings.mitmRuntimePort != 0 {
@@ -199,6 +237,10 @@ final class MITMProxyCoordinator {
     }
 
     func prepareForHostTermination(apps: [PlayApp]) {
+        for bundleID in launchGenerations.keys {
+            _ = bumpLaunchGeneration(for: bundleID)
+        }
+        activeClientPIDs.removeAll()
         for app in apps where app.settings.settings.mitmRuntimePort != 0 {
             app.settings.update { $0.mitmRuntimePort = 0 }
             _ = app.settings.flush()

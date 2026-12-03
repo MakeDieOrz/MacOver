@@ -1,5 +1,6 @@
 import Foundation
 import PlayCoverCore
+import Synchronization
 
 public struct NetworkQueryParam: Codable, Equatable, Identifiable, Sendable {
     public let id: Int
@@ -189,7 +190,14 @@ public struct NetworkRewriteEngine: Sendable {
                     } else {
                         bodyData = Data(body.utf8)
                     }
-                    plan.mockResponse = (statusCode, respHeaders, bodyData, rule.id, rule.name)
+                    var safeHeaders: [String: String] = [:]
+                    safeHeaders.reserveCapacity(respHeaders.count)
+                    for (k, v) in respHeaders {
+                        let trimmedKey = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard Self.isValidHeaderName(trimmedKey) else { continue }
+                        safeHeaders[trimmedKey] = Self.sanitizeHeaderValue(v)
+                    }
+                    plan.mockResponse = (statusCode, safeHeaders, bodyData, rule.id, rule.name)
                     plan.mutations.append(MITMMutationRecord(
                         ruleID: rule.id,
                         ruleName: rule.name,
@@ -200,25 +208,40 @@ public struct NetworkRewriteEngine: Sendable {
                 }
             case let .redirect(targetURL, statusCode):
                 if plan.redirect == nil {
-                    plan.redirect = (targetURL, statusCode, rule.id, rule.name)
+                    let safeURL = Self.sanitizeHeaderValue(targetURL).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !safeURL.isEmpty, !Self.containsControlNewlineOrNull(targetURL) else {
+                        continue
+                    }
+                    plan.redirect = (safeURL, statusCode, rule.id, rule.name)
                     plan.mutations.append(MITMMutationRecord(
                         ruleID: rule.id,
                         ruleName: rule.name,
                         phase: "request",
                         actionType: rule.action.actionTypeTag,
-                        summary: "Redirect \(statusCode) -> \(targetURL)"
+                        summary: "Redirect \(statusCode) -> \(safeURL)"
                     ))
                 }
             case let .mapRemote(targetScheme, targetHost, targetPort, targetPathPrefix):
-                let nextScheme = (targetScheme?.isEmpty == false) ? (targetScheme ?? scheme) : scheme
-                let nextPort = targetPort ?? (nextScheme.lowercased() == "https" ? 443 : 80)
-                plan.mapRemoteTarget = (nextScheme, targetHost, nextPort, targetPathPrefix, rule.id, rule.name)
+                let rawScheme = targetScheme ?? scheme
+                guard !Self.containsControlNewlineOrNull(rawScheme),
+                      !Self.containsControlNewlineOrNull(targetHost),
+                      !(targetPathPrefix.map(Self.containsControlNewlineOrNull) ?? false) else {
+                    continue
+                }
+                let cleanHost = targetHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleanHost.isEmpty else { continue }
+                let nextScheme = !rawScheme.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? rawScheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    : scheme
+                let nextPort = targetPort ?? (nextScheme == "https" ? 443 : 80)
+                let cleanPrefix = targetPathPrefix.map { Self.sanitizeHeaderValue($0) }
+                plan.mapRemoteTarget = (nextScheme, cleanHost, nextPort, cleanPrefix, rule.id, rule.name)
                 plan.mutations.append(MITMMutationRecord(
                     ruleID: rule.id,
                     ruleName: rule.name,
                     phase: "request",
                     actionType: rule.action.actionTypeTag,
-                    summary: "Map remote -> \(nextScheme)://\(targetHost):\(nextPort)"
+                    summary: "Map remote -> \(nextScheme)://\(cleanHost):\(nextPort)"
                 ))
             case let .modifyHeaders(phase, set, remove) where phase == .request:
                 workingHeaders = Self.applyHeaderMutations(workingHeaders, set: set, remove: remove)
@@ -346,7 +369,7 @@ public struct NetworkRewriteEngine: Sendable {
         }
         let headerMap = Self.headerMap(from: headers)
         let decoded = HTTPBodyDecoder.decode(rawBody, headers: headerMap)
-        guard !decoded.decodingFailed else {
+        guard !decoded.decodingFailed, !decoded.outputTruncated else {
             return (rawBody, headers, [], false)
         }
         var currentData = decoded.data
@@ -358,7 +381,8 @@ public struct NetworkRewriteEngine: Sendable {
             case let .replaceBody(rPhase, find, replace, isRegex) where rPhase == phase:
                 guard !find.isEmpty, var text = String(data: currentData, encoding: .utf8) else { continue }
                 let updated: String
-                if isRegex, let regex = try? NSRegularExpression(pattern: find, options: []) {
+                if isRegex {
+                    guard let regex = Self.compiledRegex(pattern: find, options: []) else { continue }
                     let range = NSRange(text.startIndex..<text.endIndex, in: text)
                     updated = regex.stringByReplacingMatches(in: text, range: range, withTemplate: replace)
                 } else {
@@ -404,6 +428,199 @@ public struct NetworkRewriteEngine: Sendable {
         return (currentData, cleanHeaders, mutations, true)
     }
 
+    private struct RegexCacheKey: Hashable, Sendable {
+        let pattern: String
+        let optionsRawValue: UInt
+    }
+
+    private struct RegexCacheState: @unchecked Sendable {
+        var entries: [RegexCacheKey: NSRegularExpression] = [:]
+        var insertionOrder: [RegexCacheKey] = []
+    }
+
+    private static let maxRegexPatternLength = 1024
+    private static let maxRegexGroupDepth = 16
+    private static let maxCachedRegexes = 256
+    private static let regexCache = Mutex<RegexCacheState>(RegexCacheState())
+
+    /// Validates a user-supplied regex pattern against excessive length, deep nesting,
+    /// and catastrophic backtracking (nested quantifiers / quantified alternations).
+    public static func isSafeRegexPattern(_ pattern: String) -> Bool {
+        guard !pattern.isEmpty, pattern.count <= maxRegexPatternLength else {
+            return false
+        }
+        struct GroupFrame {
+            var hasQuantifier = false
+            var hasAlternation = false
+            var hasRepeatingSubexpr = false
+        }
+        var stack: [GroupFrame] = [GroupFrame()]
+        let chars = Array(pattern)
+        var i = 0
+        var lastTokenWasQuantifiable = false
+        var lastTokenWasGroup = false
+        var poppedGroupFrame: GroupFrame?
+
+        func isQuantifierAt(_ idx: Int) -> Int? {
+            guard idx < chars.count else { return nil }
+            let ch = chars[idx]
+            if ch == "*" || ch == "+" || ch == "?" {
+                var end = idx + 1
+                if end < chars.count && (chars[end] == "?" || chars[end] == "+") {
+                    end += 1
+                }
+                return end
+            }
+            if ch == "{" {
+                var j = idx + 1
+                var hasDigit = false
+                while j < chars.count && chars[j].isASCII && chars[j].isNumber {
+                    hasDigit = true
+                    j += 1
+                }
+                guard hasDigit, j < chars.count else { return nil }
+                if chars[j] == "," {
+                    j += 1
+                    while j < chars.count && chars[j].isASCII && chars[j].isNumber {
+                        j += 1
+                    }
+                }
+                guard j < chars.count, chars[j] == "}" else { return nil }
+                var end = j + 1
+                if end < chars.count && (chars[end] == "?" || chars[end] == "+") {
+                    end += 1
+                }
+                return end
+            }
+            return nil
+        }
+
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "\\" {
+                i += 2
+                lastTokenWasQuantifiable = true
+                lastTokenWasGroup = false
+                poppedGroupFrame = nil
+                continue
+            }
+            if ch == "[" {
+                i += 1
+                if i < chars.count && chars[i] == "^" { i += 1 }
+                if i < chars.count && chars[i] == "]" { i += 1 }
+                while i < chars.count && chars[i] != "]" {
+                    if chars[i] == "\\" {
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                guard i < chars.count else { return false }
+                i += 1
+                lastTokenWasQuantifiable = true
+                lastTokenWasGroup = false
+                poppedGroupFrame = nil
+                continue
+            }
+            if ch == "(" {
+                if stack.count > maxRegexGroupDepth {
+                    return false
+                }
+                stack.append(GroupFrame())
+                i += 1
+                lastTokenWasQuantifiable = false
+                lastTokenWasGroup = false
+                poppedGroupFrame = nil
+                continue
+            }
+            if ch == ")" {
+                guard stack.count > 1 else { return false }
+                let popped = stack.removeLast()
+                if popped.hasQuantifier || popped.hasRepeatingSubexpr || popped.hasAlternation {
+                    stack[stack.count - 1].hasRepeatingSubexpr = true
+                }
+                poppedGroupFrame = popped
+                lastTokenWasQuantifiable = true
+                lastTokenWasGroup = true
+                i += 1
+                continue
+            }
+            if ch == "|" {
+                stack[stack.count - 1].hasAlternation = true
+                lastTokenWasQuantifiable = false
+                lastTokenWasGroup = false
+                poppedGroupFrame = nil
+                i += 1
+                continue
+            }
+            if lastTokenWasQuantifiable, let quantEnd = isQuantifierAt(i) {
+                let quantSlice = String(chars[i..<quantEnd])
+                let isRepeating = !quantSlice.hasPrefix("?") && quantSlice != "{0}" && quantSlice != "{1}"
+                if lastTokenWasGroup, let group = poppedGroupFrame, isRepeating {
+                    if group.hasQuantifier || group.hasRepeatingSubexpr || group.hasAlternation {
+                        return false
+                    }
+                }
+                if isRepeating {
+                    stack[stack.count - 1].hasQuantifier = true
+                    stack[stack.count - 1].hasRepeatingSubexpr = true
+                }
+                lastTokenWasQuantifiable = false
+                lastTokenWasGroup = false
+                poppedGroupFrame = nil
+                i = quantEnd
+                continue
+            }
+            lastTokenWasQuantifiable = ch != "^" && ch != "$"
+            lastTokenWasGroup = false
+            poppedGroupFrame = nil
+            i += 1
+        }
+        return stack.count == 1
+    }
+
+    public static func compiledRegex(
+        pattern: String,
+        options: NSRegularExpression.Options = []
+    ) -> NSRegularExpression? {
+        guard isSafeRegexPattern(pattern) else { return nil }
+        let key = RegexCacheKey(pattern: pattern, optionsRawValue: options.rawValue)
+        if let cached = regexCache.withLock({ $0.entries[key] }) {
+            return cached
+        }
+        guard let compiled = try? NSRegularExpression(pattern: pattern, options: options) else {
+            return nil
+        }
+        regexCache.withLock { state in
+            if state.entries[key] == nil {
+                state.entries[key] = compiled
+                state.insertionOrder.append(key)
+                if state.insertionOrder.count > maxCachedRegexes {
+                    let evicted = state.insertionOrder.removeFirst()
+                    state.entries.removeValue(forKey: evicted)
+                }
+            }
+        }
+        return compiled
+    }
+
+    public static func containsControlNewlineOrNull(_ value: String) -> Bool {
+        value.unicodeScalars.contains { $0.value == 0x0A || $0.value == 0x0D || $0.value == 0x00 }
+    }
+
+    public static func sanitizeHeaderValue(_ value: String) -> String {
+        guard containsControlNewlineOrNull(value) else { return value }
+        return String(value.unicodeScalars.filter { $0.value != 0x0A && $0.value != 0x0D && $0.value != 0x00 })
+    }
+
+    public static func isValidHeaderName(_ name: String) -> Bool {
+        guard !name.isEmpty else { return false }
+        return name.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return v > 0x20 && v < 0x7F && v != 0x3A
+        }
+    }
+
     public static func applyHeaderMutations(
         _ headers: [(name: String, value: String)],
         set: [String: String],
@@ -413,8 +630,8 @@ public struct NetworkRewriteEngine: Sendable {
         var setByLower: [String: (name: String, value: String)] = [:]
         for (k, v) in set {
             let trimmed = k.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            setByLower[trimmed.lowercased()] = (trimmed, v)
+            guard isValidHeaderName(trimmed) else { continue }
+            setByLower[trimmed.lowercased()] = (trimmed, sanitizeHeaderValue(v))
         }
 
         var result: [(name: String, value: String)] = []

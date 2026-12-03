@@ -266,10 +266,14 @@ public enum MCPStdioFramer {
 
         let separatorCRLF = Data("\r\n\r\n".utf8)
         let separatorLF = Data("\n\n".utf8)
+        let crlfRange = buffer.range(of: separatorCRLF)
+        let lfRange = buffer.range(of: separatorLF)
         let headerRange: Range<Data.Index>
-        if let crlfRange = buffer.range(of: separatorCRLF) {
+        if let crlfRange, let lfRange {
+            headerRange = crlfRange.lowerBound <= lfRange.lowerBound ? crlfRange : lfRange
+        } else if let crlfRange {
             headerRange = crlfRange
-        } else if let lfRange = buffer.range(of: separatorLF) {
+        } else if let lfRange {
             headerRange = lfRange
         } else if let nlIndex = buffer.firstIndex(of: 0x0A) {
             let lineSlice = buffer[buffer.startIndex..<nlIndex]

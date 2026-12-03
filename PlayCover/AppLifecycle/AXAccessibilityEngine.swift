@@ -154,7 +154,8 @@ actor AXAccessibilityEngine {
         bundleID: String,
         maxDepth: Int = 12,
         maxNodes: Int = 500,
-        targetViewport: CGSize? = nil
+        targetViewport: CGSize? = nil,
+        cacheElements: Bool = true
     ) throws -> RawUITreeSnapshot {
         guard Self.isProcessTrusted(prompt: false) else {
             throw AXBridgeError.permissionDenied
@@ -215,7 +216,9 @@ actor AXAccessibilityEngine {
                 rootChildren.append(built)
             }
         }
-        elementCache[bundleID] = context.nodeMap
+        if cacheElements {
+            elementCache[bundleID] = context.nodeMap
+        }
 
         let rootNode: UITreeNode
         if rootChildren.count == 1, let single = rootChildren.first {

@@ -2421,6 +2421,524 @@ struct PlayCoverNetworkSPMTests {
         }
         #expect(redirectBlocked)
     }
+
+    @Test("v1.0.16 #26 #27 #70 #71 #124: Trailers, truncated decompression, HAR, CRLF, and ReDoS")
+    func testRewriteSafetyHARRedactionAndReDoSGuards() throws {
+        // #27: Decompression > 4 MB budget sets outputTruncated and skips body rewrite
+        let zeros = Data(repeating: 0x41, count: 4 * 1024 * 1024 + 4096)
+        let compressedZeros = try (zeros as NSData).compressed(using: .zlib) as Data
+        let truncEngine = NetworkRewriteEngine(rules: [
+            NetworkRewriteRule(
+                name: "Replace A",
+                matcher: NetworkRewriteMatcher(urlPattern: "example.test"),
+                action: .replaceBody(phase: .response, find: "A", replace: "B", isRegex: false)
+            )
+        ])
+        let truncOut = truncEngine.applyResponseMutations(
+            method: "GET",
+            host: "example.test",
+            urlString: "https://example.test/big",
+            statusCode: 200,
+            headers: [("Content-Encoding", "deflate"), ("Content-Type", "text/plain")],
+            rawBody: compressedZeros
+        )
+        #expect(!truncOut.bodyModified)
+        #expect(truncOut.body == compressedZeros)
+        #expect(truncOut.headers.contains {
+            $0.name.lowercased() == "content-encoding" && $0.value == "deflate"
+        })
+
+        // #71: CR/LF/NUL stripped from headers, redirect targetURL, and mapRemote
+        let crlfEngine = NetworkRewriteEngine(rules: [
+            NetworkRewriteRule(
+                name: "Header Inj",
+                matcher: NetworkRewriteMatcher(urlPattern: "inj.example.test"),
+                action: .modifyHeaders(
+                    phase: .request,
+                    set: ["X-Good": "val\r\nX-Injected: evil", "Bad\r\nName": "x"],
+                    remove: []
+                )
+            ),
+            NetworkRewriteRule(
+                name: "Redirect Inj",
+                matcher: NetworkRewriteMatcher(urlPattern: "redir-inj.example.test"),
+                action: .redirect(targetURL: "https://safe.example.test/ok\r\nSet-Cookie: a=b", statusCode: 302)
+            ),
+            NetworkRewriteRule(
+                name: "Map Inj",
+                matcher: NetworkRewriteMatcher(urlPattern: "map-inj.example.test"),
+                action: .mapRemote(
+                    targetScheme: "https",
+                    targetHost: "good.example.test\r\nEvil: 1",
+                    targetPort: 443,
+                    targetPathPrefix: "/v1"
+                )
+            )
+        ])
+        let injPlan = crlfEngine.planRequest(
+            method: "GET",
+            scheme: "https",
+            host: "inj.example.test",
+            port: 443,
+            urlString: "https://inj.example.test/",
+            headers: []
+        )
+        #expect(!injPlan.requestHeaders.contains { $0.name.contains("\r") || $0.name.contains("\n") })
+        #expect(injPlan.requestHeaders.allSatisfy { !$0.value.contains("\r") && !$0.value.contains("\n") })
+        let redirPlan = crlfEngine.planRequest(
+            method: "GET",
+            scheme: "https",
+            host: "redir-inj.example.test",
+            port: 443,
+            urlString: "https://redir-inj.example.test/",
+            headers: []
+        )
+        #expect(redirPlan.redirect == nil)
+        let mapPlan = crlfEngine.planRequest(
+            method: "GET",
+            scheme: "https",
+            host: "map-inj.example.test",
+            port: 443,
+            urlString: "https://map-inj.example.test/",
+            headers: []
+        )
+        #expect(mapPlan.mapRemoteTarget == nil)
+
+        // #124: Regex cache hit and ReDoS rejection
+        let re1 = NetworkRewriteEngine.compiledRegex(pattern: "user_[0-9]+")
+        let re2 = NetworkRewriteEngine.compiledRegex(pattern: "user_[0-9]+")
+        #expect(re1 != nil)
+        #expect(re1 === re2)
+        #expect(!NetworkRewriteEngine.isSafeRegexPattern("(a+)+$"))
+        #expect(!NetworkRewriteEngine.isSafeRegexPattern("(a|a)+b"))
+        #expect(!NetworkRewriteEngine.isSafeRegexPattern("([0-9]+)*"))
+        #expect(!NetworkRewriteEngine.isSafeRegexPattern(String(repeating: "a", count: 1025)))
+        #expect(NetworkRewriteEngine.compiledRegex(pattern: "(a+)+$") == nil)
+
+        // #70: HARExporter MIME-independent JSON, inline tokens, expanded keys, malformed URL
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart1234"
+        let harEntry = MITMCaptureEntry(
+            bundleID: "com.example.har",
+            method: "POST",
+            scheme: "https",
+            host: "api.example.test",
+            port: 443,
+            path: "/login",
+            urlString: "https://user:s3cr3t@api.example.test/login?pin=1234&id_token=\(jwt)&extra=Bearer%20tok12345678",
+            requestHeaders: [
+                "Content-Type": "text/plain",
+                "WWW-Authenticate": "Bearer realm=\"x\"",
+                "X-Custom-Auth-Note": "Bearer secretToken12345"
+            ],
+            requestBody: Data(#"{"pass":"hunter2","jwt":"\#(jwt)","note":"Bearer inlineSecret999"}"#.utf8),
+            statusCode: 200,
+            responseHeaders: [
+                "Content-Type": "application/octet-stream",
+                "Proxy-Authenticate": "Basic realm=\"p\""
+            ],
+            responseBody: Data(#"{"totp":"654321","nested":{"signature":"sig999"}}"#.utf8),
+            disposition: .decrypted
+        )
+        let malformedURL = "https://u:p@bad host.example/path?mfa=9988&tok=\(jwt)#access_token=fragsec"
+        let malformedEntry = MITMCaptureEntry(
+            bundleID: "com.example.har",
+            method: "GET",
+            scheme: "https",
+            host: "bad.example",
+            port: 443,
+            path: "/path",
+            urlString: malformedURL,
+            statusCode: 200,
+            disposition: .forwarded
+        )
+        let harData = try HARExporter.export(entries: [harEntry, malformedEntry], redactSensitive: true)
+        let harText = try #require(String(data: harData, encoding: .utf8))
+        for leaked in ["s3cr3t", "1234", jwt, "tok12345678", "hunter2", "inlineSecret999",
+                       "654321", "sig999", "9988", "fragsec", "secretToken12345"] {
+            #expect(!harText.contains(leaked), "HAR output leaked secret: \(leaked)")
+        }
+    }
+
+    @Test("v1.0.16 #106 #113 #124: SSRF isolation, helper PID cache, and async DNS")
+    func testSSRFHelperPIDCacheAndAsyncDNS() async throws {
+        // #106: isLoopbackHost MUST NOT match RFC1918 / CGNAT / ULA
+        #expect(!LocalMITMProxyServer.isLoopbackHost("10.0.0.1"))
+        #expect(!LocalMITMProxyServer.isLoopbackHost("172.16.5.4"))
+        #expect(!LocalMITMProxyServer.isLoopbackHost("192.168.1.1"))
+        #expect(!LocalMITMProxyServer.isLoopbackHost("100.64.0.1"))
+        #expect(!LocalMITMProxyServer.isLoopbackHost("fc00::1"))
+
+        // isBlockedSSRFTargetIP blocks loopback + link-local + RFC1918 + CGNAT + ULA
+        for blocked in [
+            "127.0.0.1", "169.254.169.254", "10.0.0.1", "172.16.0.1", "172.31.255.254",
+            "192.168.1.1", "100.64.0.1", "100.127.255.254", "fc00::1", "fd12:3456::1",
+            "::ffff:10.0.0.1", "::ffff:192.168.1.1", "::ffff:100.64.0.1"
+        ] {
+            #expect(LocalMITMProxyServer.isBlockedSSRFTargetIP(blocked), "Expected SSRF block for \(blocked)")
+        }
+        for allowed in ["8.8.8.8", "1.1.1.1", "172.15.255.254", "172.32.0.1", "100.128.0.1", "2001:4860:4860::8888"] {
+            #expect(!LocalMITMProxyServer.isBlockedSSRFTargetIP(allowed), "Unexpected SSRF block for \(allowed)")
+        }
+
+        // #106: NetworkReplayClient blocks RFC1918 / CGNAT / ULA + transactionMetrics IP check
+        let baseEntry = MITMCaptureEntry(
+            bundleID: "com.example.ssrf",
+            method: "GET",
+            scheme: "http",
+            host: "api.example.test",
+            port: 80,
+            path: "/",
+            urlString: "http://api.example.test/",
+            disposition: .forwarded
+        )
+        for target in ["http://10.0.0.1/x", "http://192.168.1.10/x", "http://100.64.0.5/x", "http://[fc00::1]/x"] {
+            var blocked = false
+            do {
+                _ = try await NetworkReplayClient.replay(
+                    entry: baseEntry,
+                    overrides: MITMReplayOverrides(urlString: target),
+                    blockLoopbackTargets: true
+                )
+            } catch NetworkReplayError.blockedTarget {
+                blocked = true
+            }
+            #expect(blocked, "Expected replay SSRF block for \(target)")
+        }
+        #expect(NetworkReplayClient.validateConnectedRemoteAddresses(["10.0.0.1"], blockLoopbackTargets: true) != nil)
+        #expect(NetworkReplayClient.validateConnectedRemoteAddresses(["127.0.0.1"], blockLoopbackTargets: true) != nil)
+        #expect(
+            NetworkReplayClient.validateConnectedRemoteAddresses(["93.184.216.34"], blockLoopbackTargets: true) == nil
+        )
+
+        // #124: Async DNS resolution off cooperative pool
+        let literalAddrs = await NetworkReplayClient.resolveHostAddressesAsync("93.184.216.34")
+        #expect(literalAddrs == ["93.184.216.34"])
+
+        // #113: Bounded dynamic helper PID cache still enforces shouldAdmitDynamicPeer
+        let mitmCA = try X509CertificateGenerator.generateRootCA(commonName: "HelperCache CA")
+        let server = try LocalMITMProxyServer(
+            rootCertificateDER: mitmCA.certificateDER,
+            rootPrivateKeyDER: mitmCA.privateKeyDER,
+            configuration: MITMServerConfiguration(bundleID: "com.example.cache"),
+            allowedClientPIDs: [111]
+        )
+        let bundlePrefixes = ["/Applications/MyGame.app/"]
+        let nsurlPID: pid_t = 9001
+        let otherAppPID: pid_t = 222
+        let scanCount = Mutex(0)
+        let currentRespPID = Mutex<pid_t>(111)
+
+        let execLookup: @Sendable (pid_t) -> String? = { pid in
+            switch pid {
+            case 111: return "/Applications/MyGame.app/Wrapper/MyGame.app/MyGame"
+            case 222: return "/Applications/OtherApp.app/OtherApp"
+            case nsurlPID: return "/usr/libexec/nsurlsessiond"
+            default: return nil
+            }
+        }
+        let respLookup: @Sendable (pid_t) -> pid_t? = { pid in
+            pid == nsurlPID ? currentRespPID.withLock { $0 } : nil
+        }
+
+        // First call misses cache -> scans once and caches nsurlPID
+        let hit1 = await server.admitDynamicPeer(
+            peerPort: 50_001,
+            bundlePrefixes: bundlePrefixes,
+            portOwnerLookup: { pid, port, _ in pid == nsurlPID && port == 50_002 },
+            findSameUIDLookup: { _, _ in
+                scanCount.withLock { $0 += 1 }
+                return nsurlPID
+            },
+            executablePathLookup: execLookup,
+            responsiblePIDLookup: respLookup
+        )
+        #expect(hit1)
+        #expect(scanCount.withLock { $0 } == 1)
+        #expect(await server.currentCachedDynamicHelperPIDs == [nsurlPID])
+        // NEVER put nsurlsessiond into static allowedClientPIDs!
+        #expect(await server.currentStaticAllowedClientPIDs == [111])
+
+        // Second call hits cache -> zero proc_listpids scans
+        let hit2 = await server.admitDynamicPeer(
+            peerPort: 50_002,
+            bundlePrefixes: bundlePrefixes,
+            portOwnerLookup: { pid, port, _ in pid == nsurlPID && port == 50_002 },
+            findSameUIDLookup: { _, _ in
+                scanCount.withLock { $0 += 1 }
+                return nsurlPID
+            },
+            executablePathLookup: execLookup,
+            responsiblePIDLookup: respLookup
+        )
+        #expect(hit2)
+        #expect(scanCount.withLock { $0 } == 1)
+
+        // Third call with different responsiblePID (otherAppPID) MUST be rejected and evicted!
+        currentRespPID.withLock { $0 = otherAppPID }
+        let hit3 = await server.admitDynamicPeer(
+            peerPort: 50_002,
+            bundlePrefixes: bundlePrefixes,
+            portOwnerLookup: { pid, port, _ in pid == nsurlPID && port == 50_002 },
+            findSameUIDLookup: { _, _ in
+                scanCount.withLock { $0 += 1 }
+                return nsurlPID
+            },
+            executablePathLookup: execLookup,
+            responsiblePIDLookup: respLookup
+        )
+        #expect(!hit3)
+        #expect(await server.currentCachedDynamicHelperPIDs.isEmpty)
+    }
+
+    @Test("v1.0.16 #26 #28 #106 #129: Non-UTF8 trailers, half-close FIN, mapRemote SSRF, HTTP/1.0")
+    func testProxyFramingHalfCloseMapRemoteSSRFAndHTTP10() async throws {
+        // #129 unit check for shouldKeepAlive
+        #expect(!LocalMITMProxyServer.shouldKeepAlive(version: "HTTP/1.0", headers: []))
+        #expect(LocalMITMProxyServer.shouldKeepAlive(
+            version: "HTTP/1.0",
+            headers: [("Connection", "keep-alive")]
+        ))
+        #expect(!LocalMITMProxyServer.shouldKeepAlive(
+            version: "HTTP/1.1",
+            headers: [("Connection", "keep-alive, close")]
+        ))
+        #expect(!LocalMITMProxyServer.shouldKeepAlive(
+            version: "HTTP/1.1",
+            headers: [("Connection", "close, upgrade")]
+        ))
+
+        // Upstream server: handles chunked response with non-UTF-8 trailer (#26) + half-close tunnel (#28)
+        let upstreamParams = NWParameters.tcp
+        upstreamParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+        let upstreamListener = try NWListener(using: upstreamParams)
+        let upstreamQueue = DispatchQueue(label: "test.v1016.upstream")
+        upstreamListener.newConnectionHandler = { conn in
+            conn.start(queue: upstreamQueue)
+            @Sendable func loop() {
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, isComplete, _ in
+                    guard let data, !data.isEmpty else {
+                        conn.cancel()
+                        return
+                    }
+                    let text = String(data: data, encoding: .utf8) ?? ""
+                    if text.contains("HALFCLOSE") {
+                        // Wait for client FIN (isComplete) or send delayed response after half-close
+                        if isComplete {
+                            let reply = Data("TUNNEL_DRAINED_OK".utf8)
+                            conn.send(content: reply, contentContext: .finalMessage, isComplete: true,
+                                      completion: .contentProcessed { _ in conn.cancel() })
+                        } else {
+                            conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { _, _, fin, _ in
+                                if fin {
+                                    let reply = Data("TUNNEL_DRAINED_OK".utf8)
+                                    conn.send(content: reply, contentContext: .finalMessage, isComplete: true,
+                                              completion: .contentProcessed { _ in conn.cancel() })
+                                }
+                            }
+                        }
+                        return
+                    }
+                    if text.contains("/trailer") {
+                        var payload = Data(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Obs: ".utf8
+                        )
+                        payload.append(contentsOf: [0xFF, 0xFE, 0x0D, 0x0A, 0x0D, 0x0A])
+                        conn.send(content: payload, completion: .contentProcessed { _ in loop() })
+                        return
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in loop() })
+                }
+            }
+            loop()
+        }
+        let upstreamPort: UInt16 = try await withCheckedThrowingContinuation { cont in
+            let settled = Mutex(false)
+            upstreamListener.stateUpdateHandler = { state in
+                guard !settled.withLock({ $0 }) else { return }
+                if case .ready = state, let p = upstreamListener.port?.rawValue {
+                    settled.withLock { $0 = true }
+                    cont.resume(returning: p)
+                } else if case let .failed(err) = state {
+                    settled.withLock { $0 = true }
+                    cont.resume(throwing: err)
+                }
+            }
+            upstreamListener.start(queue: upstreamQueue)
+        }
+        defer { upstreamListener.cancel() }
+
+        let mitmCA = try X509CertificateGenerator.generateRootCA(commonName: "MacOver v1016 CA")
+        let captureStore = TrafficCaptureStore(bundleID: "com.example.v1016")
+        let proxy = try LocalMITMProxyServer(
+            rootCertificateDER: mitmCA.certificateDER,
+            rootPrivateKeyDER: mitmCA.privateKeyDER,
+            configuration: MITMServerConfiguration(
+                bundleID: "com.example.v1016",
+                listenPort: 0,
+                mitmAllHosts: false,
+                rewriteRules: [
+                    NetworkRewriteRule(
+                        name: "SSRF MapRemote",
+                        matcher: NetworkRewriteMatcher(urlPattern: "ssrf-map.example.test"),
+                        action: .mapRemote(
+                            targetScheme: "http",
+                            targetHost: "10.0.0.1",
+                            targetPort: 80,
+                            targetPathPrefix: nil
+                        )
+                    )
+                ],
+                hostOverrides: ["trailer.example.test": "127.0.0.1", "tunnel.example.test": "127.0.0.1"],
+                blockLoopbackTargets: true
+            ),
+            captureStore: captureStore
+        )
+        let proxyPort = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        // 1. #26: Chunked response with 0xFF 0xFE trailer keeps HTTP/1.1 connection synchronized
+        let c1 = NWConnection(host: "127.0.0.1", port: try #require(NWEndpoint.Port(rawValue: proxyPort)), using: .tcp)
+        let q1 = DispatchQueue(label: "test.v1016.c1")
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let settled = Mutex(false)
+            c1.stateUpdateHandler = { st in
+                guard !settled.withLock({ $0 }) else { return }
+                if case .ready = st {
+                    settled.withLock { $0 = true }
+                    cont.resume()
+                } else if case let .failed(e) = st {
+                    settled.withLock { $0 = true }
+                    cont.resume(throwing: e)
+                }
+            }
+            c1.start(queue: q1)
+        }
+        defer { c1.cancel() }
+
+        @Sendable func receiveUntil(_ conn: NWConnection, contains marker: String? = nil) async throws -> Data {
+            var collected = Data()
+            while true {
+                let (chunk, isComplete): (Data, Bool) = try await withCheckedThrowingContinuation { cont in
+                    conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { d, _, done, e in
+                        if let e {
+                            cont.resume(throwing: e)
+                        } else {
+                            cont.resume(returning: (d ?? Data(), done))
+                        }
+                    }
+                }
+                collected.append(chunk)
+                if let marker, (String(data: collected, encoding: .utf8) ?? "").contains(marker) {
+                    return collected
+                }
+                if isComplete || chunk.isEmpty {
+                    return collected
+                }
+            }
+        }
+
+        let req1 = "GET http://trailer.example.test:\(upstreamPort)/trailer HTTP/1.1\r\n" +
+            "Host: trailer.example.test:\(upstreamPort)\r\n\r\n"
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            c1.send(content: Data(req1.utf8), completion: .contentProcessed { e in
+                if let e { cont.resume(throwing: e) } else { cont.resume() }
+            })
+        }
+        let r1 = try await receiveUntil(c1, contains: "0\r\n\r\n")
+        #expect((String(data: r1, encoding: .utf8) ?? "").contains("hello"))
+
+        // Second request on same keep-alive socket with Connection: keep-alive, close (#129)
+        let req2 = "GET http://trailer.example.test:\(upstreamPort)/ok HTTP/1.1\r\n" +
+            "Host: trailer.example.test:\(upstreamPort)\r\nConnection: keep-alive, close\r\n\r\n"
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            c1.send(content: Data(req2.utf8), completion: .contentProcessed { e in
+                if let e { cont.resume(throwing: e) } else { cont.resume() }
+            })
+        }
+        let r2 = try await receiveUntil(c1, contains: "\r\n\r\nok")
+        let r2Text = String(data: r2, encoding: .utf8) ?? ""
+        #expect(r2Text.contains("200 OK"))
+        #expect(r2Text.lowercased().contains("connection: close"))
+
+        // 2. #106: mapRemote to RFC1918 (10.0.0.1) is blocked with 403 Forbidden
+        let c2 = NWConnection(host: "127.0.0.1", port: try #require(NWEndpoint.Port(rawValue: proxyPort)), using: .tcp)
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let settled = Mutex(false)
+            c2.stateUpdateHandler = { st in
+                guard !settled.withLock({ $0 }) else { return }
+                if case .ready = st {
+                    settled.withLock { $0 = true }
+                    cont.resume()
+                } else if case let .failed(e) = st {
+                    settled.withLock { $0 = true }
+                    cont.resume(throwing: e)
+                }
+            }
+            c2.start(queue: q1)
+        }
+        defer { c2.cancel() }
+        let ssrfReq = "GET http://ssrf-map.example.test/api HTTP/1.1\r\nHost: ssrf-map.example.test\r\n\r\n"
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            c2.send(content: Data(ssrfReq.utf8), completion: .contentProcessed { e in
+                if let e { cont.resume(throwing: e) } else { cont.resume() }
+            })
+        }
+        let ssrfResp: Data = try await withCheckedThrowingContinuation { cont in
+            c2.receive(minimumIncompleteLength: 1, maximumLength: 4096) { d, _, _, e in
+                if let e { cont.resume(throwing: e) } else { cont.resume(returning: d ?? Data()) }
+            }
+        }
+        #expect((String(data: ssrfResp, encoding: .utf8) ?? "").contains("403 Forbidden"))
+
+        // 3. #28: CONNECT tunnel half-close (FIN) lets upstream drain response completely
+        let c3 = NWConnection(host: "127.0.0.1", port: try #require(NWEndpoint.Port(rawValue: proxyPort)), using: .tcp)
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let settled = Mutex(false)
+            c3.stateUpdateHandler = { st in
+                guard !settled.withLock({ $0 }) else { return }
+                if case .ready = st {
+                    settled.withLock { $0 = true }
+                    cont.resume()
+                } else if case let .failed(e) = st {
+                    settled.withLock { $0 = true }
+                    cont.resume(throwing: e)
+                }
+            }
+            c3.start(queue: q1)
+        }
+        defer { c3.cancel() }
+        let connectReq = "CONNECT tunnel.example.test:\(upstreamPort) HTTP/1.1\r\n" +
+            "Host: tunnel.example.test:\(upstreamPort)\r\n\r\n"
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            c3.send(content: Data(connectReq.utf8), completion: .contentProcessed { e in
+                if let e { cont.resume(throwing: e) } else { cont.resume() }
+            })
+        }
+        let connResp: Data = try await withCheckedThrowingContinuation { cont in
+            c3.receive(minimumIncompleteLength: 1, maximumLength: 4096) { d, _, _, e in
+                if let e { cont.resume(throwing: e) } else { cont.resume(returning: d ?? Data()) }
+            }
+        }
+        #expect((String(data: connResp, encoding: .utf8) ?? "").contains("200 Connection Established"))
+        // Send payload + TCP half-close FIN (.finalMessage, isComplete: true)
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            c3.send(
+                content: Data("HALFCLOSE".utf8),
+                contentContext: .finalMessage,
+                isComplete: true,
+                completion: .contentProcessed { e in
+                    if let e { cont.resume(throwing: e) } else { cont.resume() }
+                }
+            )
+        }
+        let drained: Data = try await withCheckedThrowingContinuation { cont in
+            c3.receive(minimumIncompleteLength: 1, maximumLength: 4096) { d, _, _, e in
+                if let e { cont.resume(throwing: e) } else { cont.resume(returning: d ?? Data()) }
+            }
+        }
+        #expect(String(data: drained, encoding: .utf8) == "TUNNEL_DRAINED_OK")
+    }
 }
 
 private final class AtomicCallbackCounter: @unchecked Sendable {

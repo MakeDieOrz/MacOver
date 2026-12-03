@@ -543,13 +543,17 @@ final class RunningAppsMonitor {
             if adoptedPendingContext {
                 linkDiscordIfNeeded(for: app)
             }
+            if pid > 0, let mitmCoordinator = dependencies?.mitmCoordinator {
+                let bid = app.info.bundleIdentifier
+                Task { await mitmCoordinator.updateAllowedClientPID(pid, for: bid) }
+            }
             return
         }
 
         if let previous = trackedByBundleURL[app.url] {
             previous.terminationObservation?.invalidate()
             if let settingsObserverID = previous.settingsObserverID {
-                app.settings.removeChangeObserver(settingsObserverID)
+                previous.app?.settings.removeChangeObserver(settingsObserverID)
             }
         }
 
@@ -593,6 +597,10 @@ final class RunningAppsMonitor {
         syncDisplaySleepPolicy(for: app, runningApplication: runningApplication)
         if adoptedPendingContext {
             linkDiscordIfNeeded(for: app)
+        }
+        if pid > 0, let mitmCoordinator = dependencies?.mitmCoordinator {
+            let bid = app.info.bundleIdentifier
+            Task { await mitmCoordinator.updateAllowedClientPID(pid, for: bid) }
         }
         syncTrackedProcessesToTelemetry()
     }
@@ -638,6 +646,10 @@ final class RunningAppsMonitor {
             app.launchSnapshot = nil
         }
         dependencies?.mcpCoordinator.handleAppTerminated(bundleID: app.info.bundleIdentifier)
+        if tracked.hostContext == nil, let mitmCoordinator = dependencies?.mitmCoordinator {
+            let bid = app.info.bundleIdentifier
+            Task { await mitmCoordinator.updateAllowedClientPID(nil, for: bid) }
+        }
         syncTrackedProcessesToTelemetry()
 
         app.enableTimeOut()

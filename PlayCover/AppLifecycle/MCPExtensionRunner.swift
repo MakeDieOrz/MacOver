@@ -57,7 +57,7 @@ final class MCPExtensionRunner {
                 pid: pid,
                 targetViewport: viewportSize
             )
-            if let hit = MCPVisualPerceptionEngine.matchTemplateAsset(
+            if let hit = await MCPVisualPerceptionEngine.matchTemplateAsset(
                 assetImage: assetCG,
                 in: captured.image,
                 logicalSize: captured.logicalSize,
@@ -198,6 +198,17 @@ final class MCPExtensionRunner {
         var skippedOptionalCount = 0
 
         for (idx, step) in command.steps.enumerated() {
+            if Task.isCancelled {
+                return .json(.object([
+                    "ok": .bool(false),
+                    "command": .string(command.name),
+                    "failedStep": .int(idx),
+                    "action": .string(step.action.rawValue),
+                    "error": .string("Extension execution cancelled"),
+                    "cancelled": .bool(true),
+                    "data": .object(variables)
+                ]), isError: true)
+            }
             do {
                 try await executeStep(
                     step,
@@ -207,7 +218,28 @@ final class MCPExtensionRunner {
                     variables: &variables
                 )
                 executedCount += 1
+            } catch is CancellationError {
+                return .json(.object([
+                    "ok": .bool(false),
+                    "command": .string(command.name),
+                    "failedStep": .int(idx),
+                    "action": .string(step.action.rawValue),
+                    "error": .string("Extension execution cancelled"),
+                    "cancelled": .bool(true),
+                    "data": .object(variables)
+                ]), isError: true)
             } catch {
+                if Task.isCancelled {
+                    return .json(.object([
+                        "ok": .bool(false),
+                        "command": .string(command.name),
+                        "failedStep": .int(idx),
+                        "action": .string(step.action.rawValue),
+                        "error": .string("Extension execution cancelled"),
+                        "cancelled": .bool(true),
+                        "data": .object(variables)
+                    ]), isError: true)
+                }
                 if step.optional == true {
                     skippedOptionalCount += 1
                     continue
@@ -383,6 +415,7 @@ final class MCPExtensionRunner {
         var stableSince: Date?
 
         while true {
+            try Task.checkCancellation()
             if let net = step.until?.network {
                 if coordinator.hasMatchingNetworkEntry(bundleID: bundleID, filter: net, args: args) {
                     return
@@ -403,14 +436,24 @@ final class MCPExtensionRunner {
                     stableSince = now
                 }
             } else if let target = step.target {
-                if (try? await resolveTarget(target, app: app, pid: pid, args: args)) != nil {
+                do {
+                    _ = try await resolveTarget(target, app: app, pid: pid, args: args)
                     return
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    try Task.checkCancellation()
                 }
             } else if let waitTextRaw = step.until?.text {
                 let needle = MCPExtensionValidator.interpolate(waitTextRaw, args: args)
                 let target = MCPExtensionTarget(text: needle)
-                if (try? await resolveTarget(target, app: app, pid: pid, args: args)) != nil {
+                do {
+                    _ = try await resolveTarget(target, app: app, pid: pid, args: args)
                     return
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    try Task.checkCancellation()
                 }
             } else if let goneRaw = step.until?.gone {
                 let needle = MCPExtensionValidator.interpolate(goneRaw, args: args)

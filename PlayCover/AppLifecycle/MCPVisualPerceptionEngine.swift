@@ -143,6 +143,24 @@ nonisolated enum MCPVisualPerceptionEngine {
         logicalSize: CGSize,
         searchRegionNorm: MCPExtensionNormRect? = nil,
         minScore: Double = 0.72
+    ) async -> (rect: UITreeRect, score: Double)? {
+        await Task.detached(priority: .userInitiated) {
+            matchTemplateAssetSynchronously(
+                assetImage: assetImage,
+                in: windowImage,
+                logicalSize: logicalSize,
+                searchRegionNorm: searchRegionNorm,
+                minScore: minScore
+            )
+        }.value
+    }
+
+    private static func matchTemplateAssetSynchronously(
+        assetImage: CGImage,
+        in windowImage: CGImage,
+        logicalSize: CGSize,
+        searchRegionNorm: MCPExtensionNormRect? = nil,
+        minScore: Double = 0.72
     ) -> (rect: UITreeRect, score: Double)? {
         let cropNorm = searchRegionNorm ?? MCPExtensionNormRect(x: 0.0, y: 0.0, w: 1.0, h: 1.0)
         let searchCG: CGImage

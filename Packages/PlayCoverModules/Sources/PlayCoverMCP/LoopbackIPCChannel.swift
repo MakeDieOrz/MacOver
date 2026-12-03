@@ -50,6 +50,96 @@ public enum MCPTokenAuth {
 }
 
 public enum MCPProcessIdentity {
+    public static func socketPeerPort(fd: Int32) -> (peerPort: UInt16, listenPort: UInt16)? {
+        var peerAddr = sockaddr_in()
+        var peerLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let peerRc = withUnsafeMutablePointer(to: &peerAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getpeername(fd, saPtr, &peerLen)
+            }
+        }
+        guard peerRc == 0, peerAddr.sin_family == sa_family_t(AF_INET) else { return nil }
+        let peerPort = UInt16(bigEndian: peerAddr.sin_port)
+        guard peerPort > 0 else { return nil }
+
+        var localAddr = sockaddr_in()
+        var localLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let localRc = withUnsafeMutablePointer(to: &localAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getsockname(fd, saPtr, &localLen)
+            }
+        }
+        let listenPort = (localRc == 0 && localAddr.sin_family == sa_family_t(AF_INET))
+            ? UInt16(bigEndian: localAddr.sin_port)
+            : 0
+        return (peerPort, listenPort)
+    }
+
+    public static func process(
+        _ pid: Int32,
+        ownsLocalTCPPort port: UInt16,
+        connectedToPort remotePort: UInt16
+    ) -> Bool {
+        guard pid > 0, port > 0 else { return false }
+        let estimatedSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard estimatedSize > 0 else { return false }
+        let fdInfoSize = MemoryLayout<proc_fdinfo>.stride
+        let count = Int(estimatedSize) / fdInfoSize + 16
+        var fdInfos = [proc_fdinfo](repeating: proc_fdinfo(), count: count)
+        let actualSize = fdInfos.withUnsafeMutableBytes { raw -> Int32 in
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, raw.baseAddress, Int32(raw.count))
+        }
+        guard actualSize > 0 else { return false }
+        let fdCount = Int(actualSize) / fdInfoSize
+        let targetNetPort = Int32(port.bigEndian)
+        let expectedRemoteNetPort = Int32(remotePort.bigEndian)
+        for idx in 0..<fdCount {
+            let info = fdInfos[idx]
+            guard info.proc_fdtype == PROX_FDTYPE_SOCKET else { continue }
+            var sockInfo = socket_fdinfo()
+            let sockSize = proc_pidfdinfo(
+                pid,
+                info.proc_fd,
+                PROC_PIDFDSOCKETINFO,
+                &sockInfo,
+                Int32(MemoryLayout<socket_fdinfo>.size)
+            )
+            guard sockSize == Int32(MemoryLayout<socket_fdinfo>.size) else { continue }
+            let family = sockInfo.psi.soi_family
+            guard family == AF_INET || family == AF_INET6 else { continue }
+            guard sockInfo.psi.soi_kind == SOCKINFO_TCP else { continue }
+            let ini = sockInfo.psi.soi_proto.pri_tcp.tcpsi_ini
+            if ini.insi_lport == targetNetPort {
+                if remotePort == 0 || ini.insi_fport == expectedRemoteNetPort {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    public static func findSameUIDPeerPID(forAcceptedFD fd: Int32) -> Int32? {
+        guard let (peerPort, listenPort) = socketPeerPort(fd: fd) else { return nil }
+        let uid = Darwin.getuid()
+        let estimatedBytes = proc_listpids(UInt32(PROC_UID_ONLY), uid, nil, 0)
+        guard estimatedBytes > 0 else { return nil }
+        let count = Int(estimatedBytes) / MemoryLayout<pid_t>.stride + 32
+        var pids = [pid_t](repeating: 0, count: count)
+        let actualBytes = pids.withUnsafeMutableBytes { raw -> Int32 in
+            proc_listpids(UInt32(PROC_UID_ONLY), uid, raw.baseAddress, Int32(raw.count))
+        }
+        guard actualBytes > 0 else { return nil }
+        let pidCount = Int(actualBytes) / MemoryLayout<pid_t>.stride
+        for idx in 0..<pidCount {
+            let pid = pids[idx]
+            guard pid > 0 else { continue }
+            if process(pid, ownsLocalTCPPort: peerPort, connectedToPort: listenPort) {
+                return pid
+            }
+        }
+        return nil
+    }
+
     public static func bsdInfo(for pid: Int32) -> proc_bsdinfo? {
         guard pid > 0 else { return nil }
         var info = proc_bsdinfo()
@@ -1332,10 +1422,30 @@ public final class MCPBridgeHub: Sendable {
                 return
             }
 
-            guard let rawPID = obj.int("pid"),
-                  let pid = Int32(exactly: rawPID),
-                  pid > 0 else {
-                sendFailureAck(fd: clientFD, error: "Invalid peer PID")
+            let pid: Int32
+            if let ports = MCPProcessIdentity.socketPeerPort(fd: clientFD) {
+                if let rawPID = obj.int("pid") {
+                    guard let claimedPID = Int32(exactly: rawPID), claimedPID > 0 else {
+                        sendFailureAck(fd: clientFD, error: "Invalid peer PID")
+                        return
+                    }
+                    guard MCPProcessIdentity.process(
+                        claimedPID,
+                        ownsLocalTCPPort: ports.peerPort,
+                        connectedToPort: ports.listenPort
+                    ) else {
+                        sendFailureAck(fd: clientFD, error: "Kernel peer PID verification failed")
+                        return
+                    }
+                    pid = claimedPID
+                } else if let kernelPID = MCPProcessIdentity.findSameUIDPeerPID(forAcceptedFD: clientFD) {
+                    pid = kernelPID
+                } else {
+                    sendFailureAck(fd: clientFD, error: "Kernel peer PID verification failed")
+                    return
+                }
+            } else {
+                sendFailureAck(fd: clientFD, error: "Unable to inspect peer socket identity")
                 return
             }
 

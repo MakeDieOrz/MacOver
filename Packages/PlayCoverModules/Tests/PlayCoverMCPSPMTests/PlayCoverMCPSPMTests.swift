@@ -1571,4 +1571,122 @@ struct PlayCoverMCPSPMTests {
         #expect(poll1.text == poll2.text)
         #expect(store.latestSnapshot(for: "com.example.wait") == nil)
     }
+
+    @Test("v1.0.16 #31 #45 #72 #119 #126: Patch types, LF framing, single-pass interp, peer PID, streaming IPA")
+    func testV1016SecurityAndStreamingRegressionSuite() async throws {
+        // #31 & #119: Settings patch type checks and newly blocked security keys
+        let defaults = MCPSettingsPatchPolicy.defaultSettingsDictionary()
+        let allKnown = Set(defaults.keys)
+        #expect(MCPSettingsPatchPolicy.validate(patch: ["windowWidth": .string("1920")], knownKeys: allKnown) != nil)
+        #expect(MCPSettingsPatchPolicy.validate(patch: ["windowWidth": .double(1920.5)], knownKeys: allKnown) != nil)
+        #expect(MCPSettingsPatchPolicy.validate(
+            patch: ["strictEmulationMode": .string("true")],
+            knownKeys: allKnown
+        ) != nil)
+        #expect(MCPSettingsPatchPolicy.validate(
+            patch: ["blockedURLPatterns": .string("evil.com")],
+            knownKeys: allKnown
+        ) != nil)
+        #expect(MCPSettingsPatchPolicy.validate(patch: ["sensitivity": .string("high")], knownKeys: allKnown) != nil)
+        #expect(MCPSettingsPatchPolicy.validate(
+            patch: ["discordActivity": .object(["enable": .string("yes")])],
+            knownKeys: allKnown
+        ) != nil)
+        #expect(MCPSettingsPatchPolicy.validate(
+            patch: ["sensitivity": .double(42.5), "windowWidth": .int(1280)],
+            knownKeys: allKnown
+        ) == nil)
+        for blockedKey in ["bypass", "enableCustomCertificates", "hideProxyFromApp",
+                           "interceptInlineSyscalls", "enableAutomationBridge", "networkRewriteRules"] {
+            let sampleVal: MCPJSONValue = blockedKey == "networkRewriteRules" ? .array([]) : .bool(true)
+            #expect(
+                MCPSettingsPatchPolicy.validate(patch: [blockedKey: sampleVal], knownKeys: allKnown) != nil,
+                "Expected \(blockedKey) to be blocked"
+            )
+        }
+
+        // #45: LF-delimited Content-Length header when payload contains \r\n\r\n
+        let bodyPayload = "{\"text\":\"line1\r\n\r\nline2\"}"
+        let bodyBytes = Data(bodyPayload.utf8)
+        var framedBytes = Data("Content-Length: \(bodyBytes.count)\n\n".utf8)
+        framedBytes.append(bodyBytes)
+        let pipeLF = Pipe()
+        pipeLF.fileHandleForWriting.write(framedBytes)
+        pipeLF.fileHandleForWriting.closeFile()
+        var bufLF = Data()
+        let extracted = try MCPStdioFramer.readNextFrame(from: pipeLF.fileHandleForReading, buffer: &bufLF)
+        #expect(extracted?.mode == .contentLength)
+        #expect(extracted?.payload == bodyBytes)
+
+        // #72: Single-pass interpolation prevents second-order template injection
+        let injectedArgs: [String: MCPJSONValue] = [
+            "a": .string("{{b}}"),
+            "b": .string("SECOND_PASS_EXPLOIT")
+        ]
+        #expect(MCPExtensionValidator.interpolate("{{a}}", args: injectedArgs) == "{{b}}")
+        #expect(MCPExtensionValidator.interpolate("{{prefix {{b}}", args: injectedArgs)
+            == "{{prefix SECOND_PASS_EXPLOIT")
+
+        // #119: MCPBridgeHub rejects spoofed PID during handshake
+        let hub = MCPBridgeHub()
+        let port = try hub.start()
+        defer { hub.stop() }
+        let token = hub.issueLaunchToken(for: "com.example.spoof", ttlSeconds: 10)
+        let spoofFD = try MCPFramedSocketIO.connectLoopback(port: port, timeoutSeconds: 5)
+        defer { Darwin.close(spoofFD) }
+        let spoofHello = try JSONEncoder().encode(MCPJSONValue.object([
+            "type": .string("hello"),
+            "token": .string(token),
+            "bundleID": .string("com.example.spoof"),
+            "pid": .int(1)
+        ]))
+        try MCPFramedSocketIO.writeFrame(spoofHello, to: spoofFD)
+        let spoofAck = (try MCPFramedSocketIO.readFrame(from: spoofFD))
+            .flatMap { try? JSONDecoder().decode(MCPJSONValue.self, from: $0) }
+        #expect(spoofAck?.objectValue?.bool("ok") == false)
+
+        // #126: Streaming Mach-O prefix inspection on a large compressed IPA (>16 MB) & host path restriction
+        #expect(MCPCLIRunner.inspectBinaryOrIPA(atPath: "/Applications/Safari.app").isError == true)
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macover-stream-ipa-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let work = tmpDir.appendingPathComponent("pkg", isDirectory: true)
+        let appDir = work.appendingPathComponent("Payload/Large.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        let plistDict: [String: Any] = [
+            "CFBundleIdentifier": "com.example.largeipa",
+            "CFBundleDisplayName": "Large App",
+            "CFBundleShortVersionString": "2.0",
+            "MinimumOSVersion": "15.0",
+            "CFBundleExecutable": "LargeBin"
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .xml, options: 0)
+        try plistData.write(to: appDir.appendingPathComponent("Info.plist"))
+
+        // Take /usr/bin/true Mach-O and pad to 8 MB so full extraction would be huge,
+        // while streaming prefix inspection reads only Mach-O header (<32 KB).
+        var paddedExec = try Data(contentsOf: URL(fileURLWithPath: "/usr/bin/true"))
+        paddedExec.append(Data(repeating: 0, count: 8 * 1024 * 1024))
+        try paddedExec.write(to: appDir.appendingPathComponent("LargeBin"))
+
+        let largeIPA = tmpDir.appendingPathComponent("large.ipa")
+        let zipProc = Process()
+        zipProc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        zipProc.currentDirectoryURL = work
+        zipProc.arguments = ["-qr", largeIPA.path, "Payload"]
+        try zipProc.run()
+        zipProc.waitUntilExit()
+        #expect(zipProc.terminationStatus == 0)
+
+        let inspectRes = await MCPCLIRunner.inspectBinaryOrIPAAsync(atPath: largeIPA.path)
+        #expect(inspectRes.isError == nil)
+        if case let .text(json)? = inspectRes.content.first {
+            #expect(json.contains("com.example.largeipa"))
+            #expect(json.contains("LargeBin"))
+        } else {
+            Issue.record("Expected JSON inspection output")
+        }
+    }
 }

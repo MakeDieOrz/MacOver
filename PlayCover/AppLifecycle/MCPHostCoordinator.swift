@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import Observation
@@ -404,7 +405,8 @@ final class MCPHostCoordinator {
             }
             if let policyViolation = MCPSettingsPatchPolicy.validate(
                 patch: patch,
-                knownKeys: Set(defaultDict.keys)
+                knownKeys: Set(defaultDict.keys),
+                schemaDefaults: defaultDict
             ) {
                 return .text(policyViolation, isError: true)
             }
@@ -590,6 +592,11 @@ final class MCPHostCoordinator {
                 pasteboard.setString(text, forType: .string)
                 return "clipboard:set(\(text.count) chars)"
             }
+            guard preferences.allowSensitiveHeaders else {
+                throw AXBridgeError.actionFailed(
+                    "Reading host clipboard requires enabling 'Allow Sensitive Headers' in Settings -> MCP."
+                )
+            }
             let content = pasteboard.string(forType: .string) ?? ""
             return "clipboard:\(String(content.prefix(4_096)))"
         }
@@ -727,8 +734,12 @@ final class MCPHostCoordinator {
             : nil
         var lastStableText: String?
         var stableSince: Date?
+        var lastBridgeRaw: RawUITreeSnapshot?
 
         while true {
+            if Task.isCancelled {
+                return .text("Wait cancelled for \(condition)", isError: true)
+            }
             if condition == "networkMatch" {
                 let allowSecrets = preferences.allowSensitiveHeaders
                 let entries = dependencies?.mitmCoordinator.entries(for: bundleID) ?? []
@@ -766,8 +777,16 @@ final class MCPHostCoordinator {
                     }
                 }
             } else if let pid = resolvedPID(for: app), pid > 0,
-                      let raw = try? await captureRawTree(bundleID: bundleID, pid: pid, sourceArg: nil) {
-                // Compact transiently for polling without overwriting revisionStore ref history (H-15).
+                      let raw = try? await captureRawTree(
+                          bundleID: bundleID,
+                          pid: pid,
+                          sourceArg: nil,
+                          transient: true
+                      ) {
+                if raw.source == .bridge || raw.source == .hybrid {
+                    lastBridgeRaw = raw
+                }
+                // Compact transiently for polling without overwriting AX elementCache (H-15 / #29).
                 let polled = AXTreeCompactor.compact(
                     snapshot: raw,
                     query: UISnapshotQuery(interactiveOnly: false),
@@ -806,6 +825,9 @@ final class MCPHostCoordinator {
                 }
                 if satisfied {
                     if observe == "none" {
+                        if let bridgeRaw = lastBridgeRaw {
+                            _ = revisionStore.record(rawSnapshot: bridgeRaw, query: UISnapshotQuery())
+                        }
                         return .text("wait satisfied: \(condition)")
                     }
                     let recorded = revisionStore.record(rawSnapshot: raw, query: UISnapshotQuery())
@@ -820,6 +842,9 @@ final class MCPHostCoordinator {
             }
 
             if Date() >= deadline {
+                if let bridgeRaw = lastBridgeRaw {
+                    _ = revisionStore.record(rawSnapshot: bridgeRaw, query: UISnapshotQuery())
+                }
                 return .text("Timed out after \(timeoutMs)ms waiting for \(condition)", isError: true)
             }
             try? await Task.sleep(nanoseconds: UInt64(pollMs) * 1_000_000)
@@ -1123,15 +1148,11 @@ final class MCPHostCoordinator {
                 if let rawPath = args.string("exportPath"), !rawPath.isEmpty {
                     guard let destURL = validateExportPath(rawPath) else {
                         return .text(
-                            "Invalid exportPath: must reside inside home or temporary directory without '..'",
+                            "Invalid exportPath: must be a non-hidden .har file inside ~/Downloads/MacOver Exports/",
                             isError: true
                         )
                     }
-                    try FileManager.default.createDirectory(
-                        at: destURL.deletingLastPathComponent(),
-                        withIntermediateDirectories: true
-                    )
-                    try harData.write(to: destURL, options: .atomic)
+                    try writeExclusiveHARFile(harData, to: destURL)
                     return .json(.object([
                         "bundleID": .string(bundleID),
                         "path": .string(destURL.path),
@@ -1142,9 +1163,9 @@ final class MCPHostCoordinator {
                 if harData.count <= 262_144, let text = String(data: harData, encoding: .utf8) {
                     return .text(text)
                 }
-                let fallbackURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("\(bundleID)-\(Int(Date().timeIntervalSince1970)).har")
-                try harData.write(to: fallbackURL, options: .atomic)
+                let stamp = "\(bundleID)-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).har"
+                let fallbackURL = Self.harExportRootDirectory().appendingPathComponent(stamp)
+                try writeExclusiveHARFile(harData, to: fallbackURL)
                 return .json(.object([
                     "bundleID": .string(bundleID),
                     "path": .string(fallbackURL.path),
@@ -1165,8 +1186,17 @@ final class MCPHostCoordinator {
             let formatter = ISO8601DateFormatter()
             let frameItems: [MCPJSONValue] = slice.map { frame in
                 var textPreview = frame.previewText
-                if !allowSecrets, let rawText = textPreview {
-                    textPreview = HeaderRedactor.redactKeyValueDelimitedString(rawText, separator: "&")
+                if !allowSecrets, let rawText = textPreview, !rawText.isEmpty {
+                    if let extracted = BodyExtractor.extract(
+                        rawData: Data(rawText.utf8),
+                        headers: [:],
+                        maxBodyBytes: 8_192,
+                        redactSensitive: true
+                    ) {
+                        textPreview = extracted.text
+                    } else {
+                        textPreview = HeaderRedactor.redactKeyValueDelimitedString(rawText, separator: "&")
+                    }
                 }
                 return .object([
                     "id": .string(frame.id.uuidString),
@@ -1279,23 +1309,202 @@ final class MCPHostCoordinator {
         )
     }
 
+    private func validateRewriteRules(_ rules: [NetworkRewriteRule]) async -> String? {
+        for rule in rules {
+            let trimmedPattern = rule.matcher.urlPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            switch rule.action {
+            case let .mapRemote(targetScheme, targetHost, targetPort, targetPathPrefix):
+                let unrestrictedPatterns: Set<String> = ["*", "*://*", "http://*", "https://*", "/"]
+                guard !trimmedPattern.isEmpty, !unrestrictedPatterns.contains(trimmedPattern.lowercased()) else {
+                    return "Rewrite rule '\(rule.name)' with mapRemote requires an origin/host-scoped urlPattern."
+                }
+                if let scheme = targetScheme?.trimmingCharacters(in: .whitespacesAndNewlines), !scheme.isEmpty {
+                    guard !NetworkRewriteEngine.containsControlNewlineOrNull(scheme),
+                          scheme.lowercased() == "http" || scheme.lowercased() == "https" else {
+                        return "Rewrite rule '\(rule.name)' has invalid mapRemote targetScheme '\(scheme)'."
+                    }
+                }
+                let cleanHost = targetHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleanHost.isEmpty, !NetworkRewriteEngine.containsControlNewlineOrNull(cleanHost) else {
+                    return "Rewrite rule '\(rule.name)' has invalid mapRemote targetHost."
+                }
+                if await NetworkReplayClient.isBlockedTargetHostAsync(cleanHost) {
+                    return "Rewrite rule '\(rule.name)' mapRemote targetHost '\(cleanHost)' is blocked by SSRF policy."
+                }
+                if let port = targetPort, port <= 0 || port > 65_535 {
+                    return "Rewrite rule '\(rule.name)' has out-of-range mapRemote targetPort \(port)."
+                }
+                if let prefix = targetPathPrefix, NetworkRewriteEngine.containsControlNewlineOrNull(prefix) {
+                    return "Rewrite rule '\(rule.name)' has illegal CR/LF/NUL characters in targetPathPrefix."
+                }
+            case let .redirect(targetURL, _):
+                guard !NetworkRewriteEngine.containsControlNewlineOrNull(targetURL),
+                      let parsed = URL(string: targetURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      let scheme = parsed.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https",
+                      let host = parsed.host, !host.isEmpty else {
+                    return "Rewrite rule '\(rule.name)' has invalid redirect targetURL."
+                }
+                if await NetworkReplayClient.isBlockedTargetHostAsync(host) {
+                    return "Rewrite rule '\(rule.name)' redirect target '\(host)' is blocked by SSRF policy."
+                }
+            case let .modifyHeaders(_, set, _):
+                for (name, value) in set {
+                    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard NetworkRewriteEngine.isValidHeaderName(trimmedName) else {
+                        return "Rewrite rule '\(rule.name)' contains invalid HTTP header name '\(name)'."
+                    }
+                    guard !NetworkRewriteEngine.containsControlNewlineOrNull(value) else {
+                        return "Rewrite rule '\(rule.name)' contains illegal CR/LF/NUL characters in header value."
+                    }
+                }
+            case let .mockResponse(_, headers, _, _, _):
+                for (name, value) in headers {
+                    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard NetworkRewriteEngine.isValidHeaderName(trimmedName) else {
+                        return "Rewrite rule '\(rule.name)' contains invalid mock header name '\(name)'."
+                    }
+                    guard !NetworkRewriteEngine.containsControlNewlineOrNull(value) else {
+                        return "Rewrite rule '\(rule.name)' contains illegal CR/LF/NUL characters in mock header."
+                    }
+                }
+            case let .replaceBody(_, find, _, isRegex):
+                if isRegex && !find.isEmpty {
+                    guard NetworkRewriteEngine.isSafeRegexPattern(find),
+                          NetworkRewriteEngine.compiledRegex(pattern: find) != nil else {
+                        return "Rewrite rule '\(rule.name)' has invalid or unsafe regex pattern."
+                    }
+                }
+            case .delay, .fault, .jsonPatchBody:
+                break
+            }
+        }
+        return nil
+    }
+
+    private static func harExportRootDirectory() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Downloads", isDirectory: true)
+            .appendingPathComponent("MacOver Exports", isDirectory: true)
+    }
+
     private func validateExportPath(_ rawPath: String) -> URL? {
-        let expanded = (rawPath as NSString).expandingTildeInPath
-        let rawURL = URL(fileURLWithPath: expanded)
-        if rawURL.pathComponents.contains("..") {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else { return nil }
+
+        let rootURL = Self.harExportRootDirectory()
+        let canonicalRoot = rootURL.standardizedFileURL.resolvingSymlinksInPath()
+        let rootPrefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
+
+        let candidateURL: URL
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            candidateURL = URL(fileURLWithPath: expanded)
+        } else {
+            candidateURL = canonicalRoot.appendingPathComponent(trimmed)
+        }
+
+        if candidateURL.pathComponents.contains("..") {
             return nil
         }
-        let resolved = rawURL.standardizedFileURL.resolvingSymlinksInPath()
-        let allowedRoots = [
-            FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.resolvingSymlinksInPath().path,
-            FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().path
-        ]
-        guard allowedRoots.contains(where: { root in
-            resolved.path == root || resolved.path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
-        }) else {
+
+        let standardized = candidateURL.standardizedFileURL
+        guard standardized.pathExtension.lowercased() == "har" else {
+            return nil
+        }
+        let fileName = standardized.lastPathComponent
+        guard !fileName.isEmpty, !fileName.hasPrefix("."), fileName.count > 4 else {
+            return nil
+        }
+
+        let parentResolved = standardized.deletingLastPathComponent().resolvingSymlinksInPath()
+        let resolved = parentResolved.appendingPathComponent(fileName)
+        guard resolved.path.hasPrefix(rootPrefix) else {
+            return nil
+        }
+
+        let relativePath = String(resolved.path.dropFirst(rootPrefix.count))
+        let relComponents = relativePath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard !relComponents.isEmpty else { return nil }
+        for comp in relComponents where comp.hasPrefix(".") || comp == ".." {
             return nil
         }
         return resolved
+    }
+
+    private func writeExclusiveHARFile(_ data: Data, to destURL: URL) throws {
+        let rootURL = Self.harExportRootDirectory()
+        try FileManager.default.createDirectory(
+            at: rootURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let canonicalRoot = rootURL.standardizedFileURL.resolvingSymlinksInPath()
+        let rootPrefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
+        guard destURL.path.hasPrefix(rootPrefix) else {
+            throw AXBridgeError.actionFailed("Export path escapes dedicated HAR export directory")
+        }
+
+        let relComponents = String(destURL.path.dropFirst(rootPrefix.count))
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map(String.init)
+        guard let fileName = relComponents.last, !fileName.isEmpty else {
+            throw AXBridgeError.actionFailed("Missing HAR export filename")
+        }
+
+        var currentFD = Darwin.open(canonicalRoot.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard currentFD >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { Darwin.close(currentFD) }
+
+        for dirName in relComponents.dropLast() {
+            if Darwin.mkdirat(currentFD, dirName, 0o700) != 0 && errno != EEXIST {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            let nextFD = Darwin.openat(currentFD, dirName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard nextFD >= 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            Darwin.close(currentFD)
+            currentFD = nextFD
+        }
+
+        let fileFD = Darwin.openat(
+            currentFD,
+            fileName,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            0o600
+        )
+        guard fileFD >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { Darwin.close(fileFD) }
+
+        var writeErr: Int32 = 0
+        let wroteAll = data.withUnsafeBytes { rawBuf -> Bool in
+            guard let base = rawBuf.baseAddress else { return true }
+            var offset = 0
+            while offset < rawBuf.count {
+                let n = Darwin.write(fileFD, base.advanced(by: offset), rawBuf.count - offset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    writeErr = errno
+                    return false
+                }
+                if n == 0 {
+                    writeErr = EIO
+                    return false
+                }
+                offset += n
+            }
+            return true
+        }
+        if !wroteAll {
+            Darwin.unlinkat(currentFD, fileName, 0)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(writeErr))
+        }
+        _ = Darwin.fsync(fileFD)
     }
 
     // MARK: - 8. macover_network_rules
@@ -1362,6 +1571,9 @@ final class MCPHostCoordinator {
             guard let rawRewrites = args["rewrites"],
                   let decodedRules = decodeJSONValue([NetworkRewriteRule].self, from: rawRewrites) else {
                 return .text("Invalid or missing 'rewrites' array", isError: true)
+            }
+            if let ruleError = await validateRewriteRules(decodedRules) {
+                return .text(ruleError, isError: true)
             }
             app.settings.update { s in
                 if op == "rewrites_set" {
@@ -2117,8 +2329,18 @@ final class MCPHostCoordinator {
         pid: pid_t,
         query: UISnapshotQuery = UISnapshotQuery(interactiveOnly: false)
     ) async throws -> CompactedUISnapshot {
-        let raw = try await captureRawTree(bundleID: bundleID, pid: pid, sourceArg: nil)
-        return AXTreeCompactor.compact(snapshot: raw, query: query, revision: 0)
+        let result = try await captureRawTreeWithBridgeFlag(
+            bundleID: bundleID,
+            pid: pid,
+            sourceArg: nil,
+            transient: true
+        )
+        if result.mutatedBridgeCache,
+           let latest = revisionStore.latestSnapshot(for: bundleID),
+           latest.nodes.contains(where: { $0.source == .bridge }) {
+            _ = revisionStore.record(rawSnapshot: result.snapshot, query: UISnapshotQuery())
+        }
+        return AXTreeCompactor.compact(snapshot: result.snapshot, query: query, revision: 0)
     }
 
     func sendKeyToApp(app: PlayApp, pid: pid_t, key: String, modifiers: [String]) async throws {
@@ -2257,12 +2479,36 @@ final class MCPHostCoordinator {
 
     func performFocusedTextEntry(app: PlayApp, pid: pid_t, text: String) async throws {
         let pasteboard = NSPasteboard.general
+        let savedItems: [NSPasteboardItem] = (pasteboard.pasteboardItems ?? []).compactMap { item in
+            let copy = NSPasteboardItem()
+            var hasData = false
+            for type in item.types {
+                if let data = item.data(forType: type) {
+                    copy.setData(data, forType: type)
+                    hasData = true
+                }
+            }
+            return hasData ? copy : nil
+        }
+        let savedChangeCount = pasteboard.changeCount
+        var didModifyPasteboard = false
+        defer {
+            if didModifyPasteboard && pasteboard.changeCount == savedChangeCount + 1 {
+                pasteboard.clearContents()
+                if !savedItems.isEmpty {
+                    pasteboard.writeObjects(savedItems)
+                }
+            }
+        }
+
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
+        didModifyPasteboard = true
         resolvedRunningApp(for: app)?.activate(options: [])
         try await axEngine.sendKeyboardEvent(pid: pid, key: "a", modifiers: ["cmd"])
         try? await Task.sleep(nanoseconds: 50_000_000)
         try await axEngine.sendKeyboardEvent(pid: pid, key: "v", modifiers: ["cmd"])
+        try? await Task.sleep(nanoseconds: 60_000_000)
     }
 
     func hasMatchingNetworkEntry(
@@ -2297,12 +2543,7 @@ final class MCPHostCoordinator {
         }
         var overrideRaw: [String: MCPJSONValue]?
         if let rawOverrides = filter.overrides {
-            overrideRaw = rawOverrides.mapValues { val -> MCPJSONValue in
-                if case .string(let s) = val {
-                    return .string(MCPExtensionValidator.interpolate(s, args: args))
-                }
-                return val
-            }
+            overrideRaw = rawOverrides.mapValues { Self.interpolateJSONValue($0, args: args) }
         }
         let overrides = parseReplayOverrides(overrideRaw)
         let replayed = try await mitm.replay(
@@ -2374,11 +2615,42 @@ final class MCPHostCoordinator {
 
     // MARK: - Helpers
 
+    private static func interpolateJSONValue(
+        _ value: MCPJSONValue,
+        args: [String: MCPJSONValue]
+    ) -> MCPJSONValue {
+        switch value {
+        case .string(let s):
+            return .string(MCPExtensionValidator.interpolate(s, args: args))
+        case .array(let items):
+            return .array(items.map { interpolateJSONValue($0, args: args) })
+        case .object(let dict):
+            return .object(dict.mapValues { interpolateJSONValue($0, args: args) })
+        case .null, .bool, .int, .double:
+            return value
+        }
+    }
+
     private func captureRawTree(
         bundleID: String,
         pid: pid_t,
-        sourceArg: String?
+        sourceArg: String?,
+        transient: Bool = false
     ) async throws -> RawUITreeSnapshot {
+        try await captureRawTreeWithBridgeFlag(
+            bundleID: bundleID,
+            pid: pid,
+            sourceArg: sourceArg,
+            transient: transient
+        ).snapshot
+    }
+
+    private func captureRawTreeWithBridgeFlag(
+        bundleID: String,
+        pid: pid_t,
+        sourceArg: String?,
+        transient: Bool = false
+    ) async throws -> (snapshot: RawUITreeSnapshot, mutatedBridgeCache: Bool) {
         let preferred = sourceArg ?? "auto"
         let bridgeSession = bridgeHub.sessionInfo(for: bundleID)
         let hasBridge = bridgeSession != nil
@@ -2400,38 +2672,49 @@ final class MCPHostCoordinator {
         let axReady = refreshAXTrustStatus(prompt: false)
 
         if preferred == "bridge" {
-            return try await fetchBridgeTreeWithWebDOM(bundleID: bundleID)
+            return (try await fetchBridgeTreeWithWebDOM(bundleID: bundleID), true)
         }
         if preferred == "ax" {
-            return try await axEngine.captureTree(pid: pid, bundleID: bundleID, targetViewport: targetVP)
+            let snap = try await axEngine.captureTree(
+                pid: pid,
+                bundleID: bundleID,
+                targetViewport: targetVP,
+                cacheElements: !transient
+            )
+            return (snap, false)
         }
 
         // Transparent multi-engine cascade for preferred == "auto":
         // 1. Host AX if granted and rich enough
         var bestNativeSnap: RawUITreeSnapshot?
+        var bestFromBridge = false
         if axReady,
            let axSnap = try? await axEngine.captureTree(
                pid: pid,
                bundleID: bundleID,
-               targetViewport: targetVP
+               targetViewport: targetVP,
+               cacheElements: !transient
            ) {
             bestNativeSnap = axSnap
             if AXTreeCompactor.meaningfulInteractiveCount(in: axSnap.root) >= 2 && !axSnap.isCanvasOnlyHint {
-                return axSnap
+                return (axSnap, false)
             }
         }
 
         // 2. Guest CoverUseBridge UIKit + optional WKWebView DOM if bridge is connected
+        var mutatedBridgeCache = false
         if hasBridge, let bridgeSnap = try? await fetchBridgeTreeWithWebDOM(bundleID: bundleID) {
+            mutatedBridgeCache = true
             let bridgeCount = AXTreeCompactor.meaningfulInteractiveCount(in: bridgeSnap.root)
             if bridgeCount >= 2 && !bridgeSnap.isCanvasOnlyHint {
-                return bridgeSnap
+                return (bridgeSnap, true)
             }
             let currentBestCount = bestNativeSnap.map {
                 AXTreeCompactor.meaningfulInteractiveCount(in: $0.root)
             } ?? -1
             if bestNativeSnap == nil || bridgeCount > currentBestCount {
                 bestNativeSnap = bridgeSnap
+                bestFromBridge = true
             }
         }
 
@@ -2468,14 +2751,17 @@ final class MCPHostCoordinator {
                     isCanvas: native.root.isCanvas,
                     children: mergedChildren
                 )
-                return RawUITreeSnapshot(
-                    bundleID: bundleID,
-                    pid: pid,
-                    width: vpW,
-                    height: vpH,
-                    source: .hybrid,
-                    isCanvasOnlyHint: native.isCanvasOnlyHint,
-                    root: mergedRoot
+                return (
+                    RawUITreeSnapshot(
+                        bundleID: bundleID,
+                        pid: pid,
+                        width: vpW,
+                        height: vpH,
+                        source: .hybrid,
+                        isCanvasOnlyHint: native.isCanvasOnlyHint,
+                        root: mergedRoot
+                    ),
+                    mutatedBridgeCache || bestFromBridge
                 )
             }
             let ocrRoot = UITreeNode(
@@ -2485,25 +2771,33 @@ final class MCPHostCoordinator {
                 frame: UITreeRect(x: 0, y: 0, width: vpW, height: vpH),
                 children: ocrNodes
             )
-            return RawUITreeSnapshot(
-                bundleID: bundleID,
-                pid: pid,
-                width: vpW,
-                height: vpH,
-                source: .ocr,
-                isCanvasOnlyHint: false,
-                root: ocrRoot
+            return (
+                RawUITreeSnapshot(
+                    bundleID: bundleID,
+                    pid: pid,
+                    width: vpW,
+                    height: vpH,
+                    source: .ocr,
+                    isCanvasOnlyHint: false,
+                    root: ocrRoot
+                ),
+                mutatedBridgeCache
             )
         }
 
         if let bestNativeSnap {
-            return bestNativeSnap
+            return (bestNativeSnap, mutatedBridgeCache)
         }
         if hasBridge {
-            return try await fetchBridgeTreeWithWebDOM(bundleID: bundleID)
+            return (try await fetchBridgeTreeWithWebDOM(bundleID: bundleID), true)
         }
         if axReady {
-            return try await axEngine.captureTree(pid: pid, bundleID: bundleID)
+            let snap = try await axEngine.captureTree(
+                pid: pid,
+                bundleID: bundleID,
+                cacheElements: !transient
+            )
+            return (snap, false)
         }
         throw AXBridgeError.permissionDenied
     }
