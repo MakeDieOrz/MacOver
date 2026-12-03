@@ -86,15 +86,6 @@ jobs:
           restore-keys: |
             xcode-spm-xcode27-
 
-      - name: Cache Xcode compilation cache (CAS)
-        uses: actions/cache@v5
-        with:
-          path: ${{ runner.temp }}/xcode-cas
-          key: xcode-cas-xcode27-tests-${{ hashFiles('Config/*.xcconfig', '**/Package.resolved', 'PlayCover/**', 'PlayCoverTests/**', 'PlayTools/**', 'Packages/PlayCoverModules/**') }}
-          restore-keys: |
-            xcode-cas-xcode27-tests-
-            xcode-cas-xcode27-
-
       - name: Run PlayCoverTests suite
         run: |
           xcodebuild \
@@ -104,13 +95,11 @@ jobs:
             -destination 'platform=macOS,arch=arm64' \
             -derivedDataPath "${RUNNER_TEMP}/dd-tests" \
             -clonedSourcePackagesDirPath "${RUNNER_TEMP}/spm-packages" \
-            COMPILATION_CACHE_CAS_PATH="${RUNNER_TEMP}/xcode-cas" \
-            COMPILATION_CACHE_ENABLE_CACHING=YES \
-            COMPILATION_CACHE_KEEP_CAS_DIRECTORY=YES \
-            CLANG_ENABLE_PREFIX_MAPPING=YES \
-            CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES \
-            SWIFT_ENABLE_PREFIX_MAPPING=YES \
-            SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=NO \
+            COMPILATION_CACHE_ENABLE_CACHING=NO \
+            CLANG_ENABLE_COMPILE_CACHE=NO \
+            SWIFT_ENABLE_COMPILE_CACHE=NO \
+            CLANG_ENABLE_PREFIX_MAPPING=NO \
+            SWIFT_ENABLE_PREFIX_MAPPING=NO \
             COMPILER_INDEX_STORE_ENABLE=NO \
             CODE_SIGN_IDENTITY=- \
             CODE_SIGNING_REQUIRED=NO \

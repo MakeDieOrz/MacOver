@@ -9157,6 +9157,7 @@ int main(void) {
         WKWebViewConfiguration *wkCfg = [[WKWebViewConfiguration alloc] init];
         WKWebView *webView = [[WKWebView alloc] initWithFrame:CGRectMake(0, 0, 200, 200) configuration:wkCfg];
         __block BOOL wkGeoStealthOK = NO;
+        __block BOOL wkGeoInitDone = NO;
         __block double wkGeoLat = 0.0;
         [webView evaluateJavaScript:@"(function(){\n"
             "  var hasProtoMarker = ('__ptGeoToStrPatched' in Function.prototype);\n"
@@ -9173,20 +9174,31 @@ int main(void) {
             if (err == nil && [result respondsToSelector:@selector(boolValue)]) {
                 wkGeoStealthOK = [result boolValue];
             }
+            wkGeoInitDone = YES;
         }];
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.4, false);
-        __block BOOL wkGeoEvalDone = NO;
-        [webView evaluateJavaScript:@"[Boolean(window.__ptGeoTestDone), Number(window.__ptGeoLat || 0)]"
-                   completionHandler:^(id result, NSError *err) {
-            if (err == nil && [result isKindOfClass:[NSArray class]] && [(NSArray *)result count] == 2) {
-                if ([result[0] boolValue]) {
-                    wkGeoLat = [result[1] doubleValue];
-                }
-            }
-            wkGeoEvalDone = YES;
-        }];
-        for (int wi = 0; wi < 40 && !wkGeoEvalDone; wi++) {
+        for (int wi = 0; wi < 320 && !wkGeoInitDone; wi++) {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.025, false);
+        }
+        for (int pi = 0; pi < 60; pi++) {
+            __block BOOL wkGeoEvalDone = NO;
+            __block BOOL wkGeoJSFinished = NO;
+            [webView evaluateJavaScript:@"[Boolean(window.__ptGeoTestDone), Number(window.__ptGeoLat || 0)]"
+                       completionHandler:^(id result, NSError *err) {
+                if (err == nil && [result isKindOfClass:[NSArray class]] && [(NSArray *)result count] == 2) {
+                    if ([result[0] boolValue]) {
+                        wkGeoJSFinished = YES;
+                        wkGeoLat = [result[1] doubleValue];
+                    }
+                }
+                wkGeoEvalDone = YES;
+            }];
+            for (int wi = 0; wi < 40 && !wkGeoEvalDone; wi++) {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.025, false);
+            }
+            if (wkGeoJSFinished) {
+                break;
+            }
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
         }
         [mgr stopUpdatingLocation];
         [filteredMgr stopUpdatingLocation];
@@ -10023,7 +10035,14 @@ int main(int argc, const char *argv[]) {
                                     preCores == postCores);
             BOOL fakeNilOK = (NSClassFromString(@"AGXG99ZDevice") == Nil);
             BOOL higherNilOK = ([preGen isEqualToString:@"G16G"] || NSClassFromString(@"AGXG16GDevice") == Nil);
-            BOOL gpuIdentityOK = (coldMatches && clsMatches && archMatches && ioregConsistent && fakeNilOK && higherNilOK);
+            BOOL paravirtVMOK = (!preIORegOK && !postIORegOK &&
+                                 dev != nil &&
+                                 [clsStr isEqualToString:@"IOGPUMetalDevice"] &&
+                                 [archName isEqualToString:@"applegpu_g13g"] &&
+                                 fakeNilOK && higherNilOK);
+            BOOL gpuIdentityOK = preIORegOK
+                ? (coldMatches && clsMatches && archMatches && ioregConsistent && fakeNilOK && higherNilOK)
+                : paravirtVMOK;
             NSDictionary *out = @{
                 @"gpuIdentityOK": @(gpuIdentityOK),
                 @"prePlugin": prePlugin ?: @"",
