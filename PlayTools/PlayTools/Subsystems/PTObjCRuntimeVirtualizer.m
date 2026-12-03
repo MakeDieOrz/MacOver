@@ -3694,6 +3694,77 @@ static BOOL pt_extract_backup_main_code_signature(uint32_t *out_dataoff, uint32_
     return NO;
 }
 
+static BOOL pt_mach_header_64_extract_linkedit_mapped_bounds(const struct mach_header_64 *mh,
+                                                             uint64_t *out_fileoff,
+                                                             uint64_t *out_mapped_span) {
+    if (mh == NULL || mh->magic != MH_MAGIC_64 ||
+        mh->sizeofcmds == 0U || mh->sizeofcmds > (1U << 20)) {
+        return NO;
+    }
+    const uint8_t *base = (const uint8_t *)mh;
+    size_t total = sizeof(struct mach_header_64) + (size_t)mh->sizeofcmds;
+    size_t off = sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < mh->ncmds && off + sizeof(struct load_command) <= total; i++) {
+        const struct load_command *lc = (const struct load_command *)(base + off);
+        if (lc->cmdsize < sizeof(struct load_command) || off + lc->cmdsize > total) {
+            break;
+        }
+        if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (strncmp(seg->segname, "__LINKEDIT", 16) == 0) {
+                if (seg->vmsize == 0ULL || seg->filesize == 0ULL) {
+                    return NO;
+                }
+                uint64_t page_sz = (vm_page_size > 0) ? (uint64_t)vm_page_size : 16384ULL;
+                uint64_t rounded_file = (seg->filesize <= UINT64_MAX - (page_sz - 1ULL))
+                    ? ((seg->filesize + (page_sz - 1ULL)) & ~(page_sz - 1ULL))
+                    : seg->filesize;
+                uint64_t mapped_span = (seg->vmsize < rounded_file) ? seg->vmsize : rounded_file;
+                if (mapped_span == 0ULL) {
+                    return NO;
+                }
+                if (out_fileoff != NULL) {
+                    *out_fileoff = seg->fileoff;
+                }
+                if (out_mapped_span != NULL) {
+                    *out_mapped_span = mapped_span;
+                }
+                return YES;
+            }
+        }
+        off += lc->cmdsize;
+    }
+    return NO;
+}
+
+static BOOL pt_can_safely_apply_backup_code_signature(const struct mach_header_64 *mh,
+                                                      const struct linkedit_data_command *live_cs,
+                                                      uint32_t backup_dataoff,
+                                                      uint32_t backup_datasize) {
+    if (mh == NULL || live_cs == NULL || backup_datasize == 0U) {
+        return NO;
+    }
+    // Keep dataoff aligned with the live mapped code signature so in-memory readers
+    // still land on CSMAGIC_EMBEDDED_SIGNATURE instead of arbitrary __LINKEDIT data.
+    if (backup_dataoff != live_cs->dataoff) {
+        return NO;
+    }
+    uint64_t linkedit_fileoff = 0ULL;
+    uint64_t linkedit_mapped_span = 0ULL;
+    if (!pt_mach_header_64_extract_linkedit_mapped_bounds(mh, &linkedit_fileoff, &linkedit_mapped_span)) {
+        return NO;
+    }
+    if ((uint64_t)backup_dataoff < linkedit_fileoff) {
+        return NO;
+    }
+    uint64_t rel_off = (uint64_t)backup_dataoff - linkedit_fileoff;
+    if (rel_off > linkedit_mapped_span ||
+        (uint64_t)backup_datasize > linkedit_mapped_span - rel_off) {
+        return NO;
+    }
+    return YES;
+}
+
 static BOOL pt_mach_header_64_needs_shadow(const struct mach_header_64 *mh) {
     if (mh == NULL || mh->magic != MH_MAGIC_64 || (mh->flags & MH_DYLIB_IN_CACHE) != 0) {
         return NO;
@@ -3725,7 +3796,8 @@ static BOOL pt_mach_header_64_needs_shadow(const struct mach_header_64 *mh) {
                    lc->cmd == LC_CODE_SIGNATURE &&
                    lc->cmdsize >= sizeof(struct linkedit_data_command)) {
             const struct linkedit_data_command *cs = (const struct linkedit_data_command *)lc;
-            if (cs->dataoff != backup_cs_dataoff || cs->datasize != backup_cs_datasize) {
+            if ((cs->dataoff != backup_cs_dataoff || cs->datasize != backup_cs_datasize) &&
+                pt_can_safely_apply_backup_code_signature(mh, cs, backup_cs_dataoff, backup_cs_datasize)) {
                 return YES;
             }
         } else if (lc->cmd == LC_VERSION_MIN_MACOSX) {
@@ -3831,7 +3903,11 @@ BOOL pt_build_sanitized_mach_header_copy(const struct mach_header_64 *src_mh,
 
         if (has_backup_cs &&
             cmd == LC_CODE_SIGNATURE &&
-            cmdsize >= sizeof(struct linkedit_data_command)) {
+            cmdsize >= sizeof(struct linkedit_data_command) &&
+            pt_can_safely_apply_backup_code_signature(src_mh,
+                                                      (const struct linkedit_data_command *)lc,
+                                                      backup_cs_dataoff,
+                                                      backup_cs_datasize)) {
             if (write_off + cmdsize > total) {
                 return NO;
             }
