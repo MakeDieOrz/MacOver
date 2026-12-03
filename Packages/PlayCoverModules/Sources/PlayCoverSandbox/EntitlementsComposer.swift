@@ -410,6 +410,9 @@ public enum EntitlementsComposer {
 
         setBaseEntitlements(&base)
         applyOptInEntitlements(&base, settings: settings)
+        if allowBuiltInAutomationBridge || settings.enableAutomationBridge {
+            base["com.apple.security.network.server"] = true
+        }
 
         if isPlaySignActive {
             if settings.effectiveAllowPlaySignTCCBypass {

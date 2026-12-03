@@ -132,6 +132,18 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
             throw Self.vaultError("KeyCover decryption requires a non-empty key.")
         }
         let plaintext = try decryptBytes(from: encryptedKeyDB, plainTextKey: plainTextKey)
+        if FileManager.default.fileExists(atPath: decryptedKeyDB.path) {
+            let checkpointed = (try? checkpointSQLiteWALIfNeeded(at: decryptedKeyDB)) != nil
+            if Self.sqliteHasUserTables(at: decryptedKeyDB) &&
+                !Self.sqliteHasUserTables(inPlaintextBytes: plaintext) {
+                if checkpointed {
+                    removeSQLiteSidecars()
+                }
+                try deleteEncryptedKeyDB()
+                onUpdate?()
+                return
+            }
+        }
         // Clear any stale SQLite sidecars before replacing .db to avoid SQLITE_CORRUPT WAL replay.
         removeSQLiteSidecars()
         try SecureFileWriter.writeSecretFileAtomically(plaintext, to: decryptedKeyDB)
@@ -274,21 +286,78 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
         defer { sqlite3_close(db) }
 
         _ = sqlite3_busy_timeout(db, 2000)
+        // Force SQLite pager initialization & WAL attachment before checkpointing;
+        // otherwise sqlite3_wal_checkpoint_v2 on a lazily opened connection returns
+        // SQLITE_OK with logFrames = -1 and skips merging .db-wal into the main file.
+        let warmRc = sqlite3_exec(db, "SELECT count(*) FROM sqlite_master;", nil, nil, nil)
+        if warmRc != SQLITE_OK && walHasData {
+            throw Self.vaultError(
+                "Failed to initialize PlayChain SQLite schema before WAL checkpoint (rc=\(warmRc))."
+            )
+        }
         var logFrames: Int32 = 0
         var checkpointedFrames: Int32 = 0
         let cpRc = sqlite3_wal_checkpoint_v2(
             db,
-            nil,
+            "main",
             SQLITE_CHECKPOINT_TRUNCATE,
             &logFrames,
             &checkpointedFrames
         )
-        if cpRc != SQLITE_OK || (logFrames > 0 && checkpointedFrames < logFrames) {
+        if cpRc != SQLITE_OK || (walHasData && logFrames < 0) || (logFrames > 0 && checkpointedFrames < logFrames) {
             throw Self.vaultError(
                 "Failed to checkpoint PlayChain SQLite WAL before encryption " +
                     "(rc=\(cpRc), log=\(logFrames), checkpointed=\(checkpointedFrames))."
             )
         }
+    }
+
+    private static func sqliteHasUserTables(at url: URL, immutable: Bool = false) -> Bool {
+        guard hasSQLiteHeader(at: url) else { return false }
+        var db: OpaquePointer?
+        let openRc: Int32
+        if immutable {
+            var comps = URLComponents()
+            comps.scheme = "file"
+            comps.path = url.path
+            comps.queryItems = [URLQueryItem(name: "immutable", value: "1")]
+            let uri = comps.string ?? url.absoluteString
+            openRc = sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
+        } else {
+            openRc = sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil)
+        }
+        guard openRc == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return false
+        }
+        defer { sqlite3_close(db) }
+
+        var stmt: OpaquePointer?
+        let sql = "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return false
+        }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            return false
+        }
+        return sqlite3_column_int64(stmt, 0) > 0
+    }
+
+    private static func sqliteHasUserTables(inPlaintextBytes data: Data) -> Bool {
+        guard data.count >= sqliteMagic.count,
+              data.prefix(sqliteMagic.count) == sqliteMagic else {
+            return false
+        }
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(".keycover-probe-\(UUID().uuidString).db")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+        do {
+            try SecureFileWriter.writeSecretFileAtomically(data, to: tmpURL)
+        } catch {
+            return false
+        }
+        return sqliteHasUserTables(at: tmpURL, immutable: true)
     }
 
     private static func hasSQLiteHeader(at url: URL) -> Bool {
@@ -482,11 +551,18 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
         plainTextKey: String
     ) throws -> Data {
         let saltedPrefix = Data("Salted__".utf8)
-        guard raw.count > 16, raw.prefix(saltedPrefix.count) == saltedPrefix else {
+        let saltedPayload: Data
+        if raw.count > 16 && raw.prefix(saltedPrefix.count) == saltedPrefix {
+            saltedPayload = raw
+        } else if let decoded = Data(base64Encoded: raw, options: [.ignoreUnknownCharacters]),
+                  decoded.count > 16,
+                  decoded.prefix(saltedPrefix.count) == saltedPrefix {
+            saltedPayload = decoded
+        } else {
             throw vaultError("Unsupported legacy KeyCover ciphertext format.")
         }
-        let salt = Data(raw[8..<16])
-        let ciphertext = Data(raw[16...])
+        let salt = Data(saltedPayload[8..<16])
+        let ciphertext = Data(saltedPayload[16...])
         let passwordData = Data(plainTextKey.utf8)
 
         for digest in [LegacyKDFDigest.sha256, LegacyKDFDigest.md5] {

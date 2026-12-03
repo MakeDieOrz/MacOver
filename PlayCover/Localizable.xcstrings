@@ -61334,6 +61334,227 @@
           }
         }
       }
+    },
+    "restart.field.sandboxPermissions": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sandbox Permissions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沙盒权限设置"
+          }
+        }
+      }
+    },
+    "settings.sandboxPermissions.section": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sandbox Permissions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沙盒权限"
+          }
+        }
+      }
+    },
+    "settings.toggle.allowHostUserFolders": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow Host Downloads & Media Folders"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许访问宿主机下载与媒体目录"
+          }
+        }
+      }
+    },
+    "settings.toggle.allowHostUserFolders.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Grant sandbox read/write access to your Mac Downloads, Pictures, Movies, and Music folders."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "授予应用读写 Mac 宿主机下载、图片、影片和音乐文件夹的权限。"
+          }
+        }
+      }
+    },
+    "settings.toggle.allowNetworkServer": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow Incoming Network & UDP Sockets"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许监听端口与绑定 UDP 套接字"
+          }
+        }
+      }
+    },
+    "settings.toggle.allowNetworkServer.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Required by QUIC/UDP networking, login services, and automation bridge listeners."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "许多应用的 QUIC/UDP 网络通信、登录组件以及自动化桥接服务需要此权限。"
+          }
+        }
+      }
+    },
+    "settings.toggle.allowDeviceMedia": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow Camera & Microphone Access"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许摄像头与麦克风权限"
+          }
+        }
+      }
+    },
+    "settings.toggle.allowDeviceMedia.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Grant sandbox entitlements for camera capture, microphone, and audio input."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为应用授予沙盒内的摄像头采集、麦克风及音频输入权限。"
+          }
+        }
+      }
+    },
+    "settings.toggle.allowPersonalInfo": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow Location & Personal Info Entitlements"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许定位与个人信息权限"
+          }
+        }
+      }
+    },
+    "settings.toggle.allowPersonalInfo.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Grant sandbox entitlements for location services, contacts, and calendars."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为应用授予沙盒内的定位服务、通讯录与日历权限声明。"
+          }
+        }
+      }
+    },
+    "settings.toggle.allowPlaySignTCC": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow PlaySign TCC Entitlements"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许 PlaySign TCC 隐私授权声明"
+          }
+        }
+      }
+    },
+    "settings.toggle.allowPlaySignTCC.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Include com.apple.private.tcc.allow services when signing with PlaySign."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 PlaySign 签名时附加 com.apple.private.tcc.allow 隐私权限服务列表。"
+          }
+        }
+      }
+    },
+    "strict.lockedByMode.sandboxPermissions": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Host folder access and PlaySign TCC bypass are locked OFF by Strict Emulation Mode."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "严格仿真模式已强制关闭宿主机目录访问与 PlaySign TCC 跳过选项。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

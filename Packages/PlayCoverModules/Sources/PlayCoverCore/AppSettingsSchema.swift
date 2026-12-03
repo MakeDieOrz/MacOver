@@ -103,10 +103,10 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
     public var openWithLLDB = false
     public var openLLDBWithTerminal = true
     public var allowHostUserFolders = false
-    public var allowDeviceMediaEntitlements = false
-    public var allowPersonalInfoEntitlements = false
-    public var allowNetworkServerEntitlement = false
-    public var allowPlaySignTCCBypass = false
+    public var allowDeviceMediaEntitlements = true
+    public var allowPersonalInfoEntitlements = true
+    public var allowNetworkServerEntitlement = true
+    public var allowPlaySignTCCBypass = true
 
     public init() {}
 
@@ -270,16 +270,16 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         allowHostUserFolders = (try? container.decodeIfPresent(Bool.self, forKey: .allowHostUserFolders)) ?? false
         allowDeviceMediaEntitlements = (try? container.decodeIfPresent(
             Bool.self, forKey: .allowDeviceMediaEntitlements
-        )) ?? false
+        )) ?? true
         allowPersonalInfoEntitlements = (try? container.decodeIfPresent(
             Bool.self, forKey: .allowPersonalInfoEntitlements
-        )) ?? false
+        )) ?? true
         allowNetworkServerEntitlement = (try? container.decodeIfPresent(
             Bool.self, forKey: .allowNetworkServerEntitlement
-        )) ?? false
+        )) ?? true
         allowPlaySignTCCBypass = (try? container.decodeIfPresent(
             Bool.self, forKey: .allowPlaySignTCCBypass
-        )) ?? false
+        )) ?? true
     }
 
     private static func decodeFloat<K: CodingKey>(
@@ -393,15 +393,15 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
     }
 
     public var effectiveAllowDeviceMediaEntitlements: Bool {
-        strictEmulationMode ? false : allowDeviceMediaEntitlements
+        allowDeviceMediaEntitlements
     }
 
     public var effectiveAllowPersonalInfoEntitlements: Bool {
-        strictEmulationMode ? false : allowPersonalInfoEntitlements
+        allowPersonalInfoEntitlements
     }
 
     public var effectiveAllowNetworkServerEntitlement: Bool {
-        strictEmulationMode ? false : allowNetworkServerEntitlement
+        allowNetworkServerEntitlement
     }
 
     public var effectiveAllowPlaySignTCCBypass: Bool {
@@ -642,6 +642,13 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         }
         if enableAutomationBridge != snapshot.enableAutomationBridge {
             changed.append(.enableAutomationBridge)
+        }
+        if effectiveAllowHostUserFolders != snapshot.effectiveAllowHostUserFolders ||
+            effectiveAllowDeviceMediaEntitlements != snapshot.effectiveAllowDeviceMediaEntitlements ||
+            effectiveAllowPersonalInfoEntitlements != snapshot.effectiveAllowPersonalInfoEntitlements ||
+            effectiveAllowNetworkServerEntitlement != snapshot.effectiveAllowNetworkServerEntitlement ||
+            effectiveAllowPlaySignTCCBypass != snapshot.effectiveAllowPlaySignTCCBypass {
+            changed.append(.sandboxPermissions)
         }
         return changed
     }

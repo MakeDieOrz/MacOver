@@ -332,8 +332,9 @@ struct PlayCoverCoreSPMTests {
         #expect(!ReportedIOSVersionMode.isMinimumOSVersion("12.4", higherThan: 13, minor: 7))
         #expect(!ReportedIOSVersionMode.isMinimumOSVersion("", higherThan: 13, minor: 7))
 
-        #expect(PlayCoverRestartField.allCases.count == 34)
+        #expect(PlayCoverRestartField.allCases.count == 35)
         #expect(PlayCoverRestartField.allCases.contains(.networkProxy))
+        #expect(PlayCoverRestartField.allCases.contains(.sandboxPermissions))
         #expect(PlayCoverRestartField.allCases.contains(.windowCompatibility))
         #expect(PlayCoverRestartField.allCases.contains(.frameRateTarget))
         #expect(PlayCoverRestartField.allCases.contains(.reportedIOSVersion))
@@ -1564,5 +1565,136 @@ struct PlayCoverCoreSPMTests {
         let decoded = try PropertyListDecoder().decode(AppSettingsData.self, from: data)
         #expect(decoded.openWithLLDB == true)
         #expect(decoded.openLLDBWithTerminal == false)
+        #expect(decoded.allowNetworkServerEntitlement == true)
+        #expect(decoded.allowDeviceMediaEntitlements == true)
+        #expect(decoded.allowPersonalInfoEntitlements == true)
+        #expect(decoded.allowPlaySignTCCBypass == true)
+        #expect(decoded.allowHostUserFolders == false)
+
+        var changed = decoded
+        changed.allowNetworkServerEntitlement = false
+        #expect(changed.restartRequiredChanges(comparedTo: decoded).contains(.sandboxPermissions))
+    }
+
+    @Test
+    func keyCoverVaultCheckpointsUnclosedWALAndPreservesSplitBrainAndBase64Legacy() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+            .appendingPathComponent("KeyCoverWAL-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let key = "wal-regression-key"
+        let kcKey = KeyCoverKey(appBundleID: "com.example.wal", playChainDirectory: tmpDir)
+
+        // 1. Simulate app process exiting without sqlite3_close so tables+rows exist ONLY in .db-wal.
+        let writerProc = Process()
+        writerProc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        writerProc.arguments = [
+            "-c",
+            """
+            import os, sqlite3, sys
+            c = sqlite3.connect(sys.argv[1], isolation_level=None)
+            c.execute("PRAGMA journal_mode=WAL;")
+            c.execute("CREATE TABLE genp (acct TEXT PRIMARY KEY, val TEXT);")
+            c.execute("INSERT INTO genp VALUES ('session', 'secret_token_v16');")
+            os._exit(0)
+            """,
+            kcKey.decryptedKeyDB.path
+        ]
+        try writerProc.run()
+        writerProc.waitUntilExit()
+        #expect(writerProc.terminationStatus == 0)
+
+        let mainBytesBefore = try Data(contentsOf: kcKey.decryptedKeyDB)
+        #expect(mainBytesBefore.count == 4096)
+        #expect(fm.fileExists(atPath: kcKey.decryptedKeyDB.path + "-wal"))
+
+        try kcKey.encryptKeyDB(plainTextKey: key)
+        #expect(kcKey.chainEncryptionStatus)
+        #expect(!fm.fileExists(atPath: kcKey.decryptedKeyDB.path))
+
+        try kcKey.decryptKeyDB(plainTextKey: key)
+        #expect(!kcKey.chainEncryptionStatus)
+
+        var db: OpaquePointer?
+        #expect(sqlite3_open_v2(kcKey.decryptedKeyDB.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        defer { if let db { sqlite3_close(db) } }
+        var stmt: OpaquePointer?
+        #expect(sqlite3_prepare_v2(db, "SELECT val FROM genp WHERE acct='session';", -1, &stmt, nil) == SQLITE_OK)
+        defer { if let stmt { sqlite3_finalize(stmt) } }
+        #expect(sqlite3_step(stmt) == SQLITE_ROW)
+        let recovered = try #require(sqlite3_column_text(stmt, 0)).withMemoryRebound(
+            to: CChar.self,
+            capacity: 1
+        ) { String(cString: $0) }
+        #expect(recovered == "secret_token_v16")
+
+        // 2. Split-brain protection: empty .keyCover must NOT overwrite a populated live .db + .db-wal.
+        let splitKey = KeyCoverKey(appBundleID: "com.example.split", playChainDirectory: tmpDir)
+        let emptySQLiteProc = Process()
+        emptySQLiteProc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        emptySQLiteProc.arguments = [
+            "-c",
+            """
+            import sqlite3, sys
+            c = sqlite3.connect(sys.argv[1])
+            c.execute('PRAGMA page_size=4096')
+            c.execute('VACUUM')
+            c.close()
+            """,
+            splitKey.decryptedKeyDB.path
+        ]
+        try emptySQLiteProc.run()
+        emptySQLiteProc.waitUntilExit()
+        #expect(emptySQLiteProc.terminationStatus == 0)
+        try splitKey.encryptKeyDB(plainTextKey: key)
+
+        let liveProc = Process()
+        liveProc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        liveProc.arguments = [
+            "-c",
+            """
+            import os, sqlite3, sys
+            c = sqlite3.connect(sys.argv[1], isolation_level=None)
+            c.execute("PRAGMA journal_mode=WAL;")
+            c.execute("CREATE TABLE genp (acct TEXT PRIMARY KEY);")
+            c.execute("INSERT INTO genp VALUES ('kept_account');")
+            os._exit(0)
+            """,
+            splitKey.decryptedKeyDB.path
+        ]
+        try liveProc.run()
+        liveProc.waitUntilExit()
+        #expect(liveProc.terminationStatus == 0)
+
+        try splitKey.decryptKeyDB(plainTextKey: key)
+        #expect(!splitKey.chainEncryptionStatus)
+        var splitDB: OpaquePointer?
+        #expect(sqlite3_open_v2(splitKey.decryptedKeyDB.path, &splitDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        defer { if let splitDB { sqlite3_close(splitDB) } }
+        var splitStmt: OpaquePointer?
+        #expect(sqlite3_prepare_v2(splitDB, "SELECT count(*) FROM genp;", -1, &splitStmt, nil) == SQLITE_OK)
+        defer { if let splitStmt { sqlite3_finalize(splitStmt) } }
+        #expect(sqlite3_step(splitStmt) == SQLITE_ROW)
+        #expect(sqlite3_column_int64(splitStmt, 0) == 1)
+
+        // 3. Legacy Base64-encoded OpenSSL (-a -A) ciphertext decryption
+        let b64Key = KeyCoverKey(appBundleID: "com.example.legacyb64", playChainDirectory: tmpDir)
+        let plainB64DB = tmpDir.appendingPathComponent("legacy_b64_src.db")
+        let sqliteHeader = Data("SQLite format 3\0".utf8) + Data(repeating: 0x5A, count: 64)
+        try sqliteHeader.write(to: plainB64DB)
+        let b64Proc = Process()
+        b64Proc.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        b64Proc.arguments = [
+            "enc", "-aes-256-cbc", "-a", "-A",
+            "-in", plainB64DB.path, "-out", b64Key.encryptedKeyDB.path, "-pass", "pass:legacy-b64-pw"
+        ]
+        try b64Proc.run()
+        b64Proc.waitUntilExit()
+        #expect(b64Proc.terminationStatus == 0)
+        #expect(b64Key.canDecrypt(plainTextKey: "legacy-b64-pw"))
+        try b64Key.decryptKeyDB(plainTextKey: "legacy-b64-pw")
+        #expect(try Data(contentsOf: b64Key.decryptedKeyDB) == sqliteHeader)
     }
 }

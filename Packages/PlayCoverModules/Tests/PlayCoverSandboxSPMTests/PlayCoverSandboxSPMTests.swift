@@ -974,15 +974,16 @@ struct PlayCoverSandboxSPMTests {
             isPlaySignActive: true,
             declaredGroups: ["group.com.example.shared"]
         )
+        // Host user folders remain isolated by default, while runtime compatibility entitlements stay on.
         #expect(composedDefault["com.apple.security.files.downloads.read-write"] == nil)
         #expect(composedDefault["com.apple.security.assets.movies.read-write"] == nil)
         #expect(composedDefault["com.apple.security.assets.music.read-write"] == nil)
         #expect(composedDefault["com.apple.security.assets.pictures.read-write"] == nil)
-        #expect(composedDefault["com.apple.security.device.camera"] == nil)
-        #expect(composedDefault["com.apple.security.device.microphone"] == nil)
-        #expect(composedDefault["com.apple.security.personal-information.location"] == nil)
-        #expect(composedDefault["com.apple.security.network.server"] == nil)
-        #expect(composedDefault["com.apple.private.tcc.allow"] == nil)
+        #expect(composedDefault["com.apple.security.device.camera"] as? Bool == true)
+        #expect(composedDefault["com.apple.security.device.microphone"] as? Bool == true)
+        #expect(composedDefault["com.apple.security.personal-information.location"] as? Bool == true)
+        #expect(composedDefault["com.apple.security.network.server"] as? Bool == true)
+        #expect((composedDefault["com.apple.private.tcc.allow"] as? [String])?.isEmpty == false)
 
         let sbpl = ((composedDefault["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? [])
             .joined(separator: "\n")
@@ -992,12 +993,54 @@ struct PlayCoverSandboxSPMTests {
         #expect(sbpl.contains("Telemetry/com.example.leastpriv.shm"))
         #expect(sbpl.contains("AppGroups/com.example.leastpriv/group.com.example.shared"))
 
+        var optOutSettings = AppSettingsData()
+        optOutSettings.allowHostUserFolders = false
+        optOutSettings.allowDeviceMediaEntitlements = false
+        optOutSettings.allowPersonalInfoEntitlements = false
+        optOutSettings.allowNetworkServerEntitlement = false
+        optOutSettings.allowPlaySignTCCBypass = false
+        let composedOptOut = EntitlementsComposer.compose(
+            bundleID: "com.example.optout",
+            bundleURL: URL(fileURLWithPath: "/Applications/OptOut.app"),
+            settings: optOutSettings,
+            rules: PlayRules(),
+            isPlaySignActive: true
+        )
+        #expect(composedOptOut["com.apple.security.files.downloads.read-write"] == nil)
+        #expect(composedOptOut["com.apple.security.device.camera"] == nil)
+        #expect(composedOptOut["com.apple.security.personal-information.location"] == nil)
+        #expect(composedOptOut["com.apple.security.network.server"] == nil)
+        #expect(composedOptOut["com.apple.private.tcc.allow"] == nil)
+
+        var bridgeSettings = optOutSettings
+        bridgeSettings.enableAutomationBridge = true
+        let composedBridge = EntitlementsComposer.compose(
+            bundleID: "com.example.bridge",
+            bundleURL: URL(fileURLWithPath: "/Applications/Bridge.app"),
+            settings: bridgeSettings,
+            rules: PlayRules(),
+            isPlaySignActive: true,
+            allowBuiltInAutomationBridge: true
+        )
+        #expect(composedBridge["com.apple.security.network.server"] as? Bool == true)
+
+        var strictSettings = AppSettingsData()
+        strictSettings.strictEmulationMode = true
+        strictSettings.allowHostUserFolders = true
+        strictSettings.allowPlaySignTCCBypass = true
+        let composedStrict = EntitlementsComposer.compose(
+            bundleID: "com.example.strict",
+            bundleURL: URL(fileURLWithPath: "/Applications/Strict.app"),
+            settings: strictSettings,
+            rules: PlayRules(),
+            isPlaySignActive: true
+        )
+        #expect(composedStrict["com.apple.security.files.downloads.read-write"] == nil)
+        #expect(composedStrict["com.apple.private.tcc.allow"] == nil)
+        #expect(composedStrict["com.apple.security.network.server"] as? Bool == true)
+
         var optInSettings = AppSettingsData()
         optInSettings.allowHostUserFolders = true
-        optInSettings.allowDeviceMediaEntitlements = true
-        optInSettings.allowPersonalInfoEntitlements = true
-        optInSettings.allowNetworkServerEntitlement = true
-        optInSettings.allowPlaySignTCCBypass = true
         let composedOptIn = EntitlementsComposer.compose(
             bundleID: "com.example.optin",
             bundleURL: URL(fileURLWithPath: "/Applications/OptIn.app"),
@@ -1006,10 +1049,7 @@ struct PlayCoverSandboxSPMTests {
             isPlaySignActive: true
         )
         #expect(composedOptIn["com.apple.security.files.downloads.read-write"] as? Bool == true)
-        #expect(composedOptIn["com.apple.security.device.camera"] as? Bool == true)
-        #expect(composedOptIn["com.apple.security.personal-information.location"] as? Bool == true)
-        #expect(composedOptIn["com.apple.security.network.server"] as? Bool == true)
-        #expect((composedOptIn["com.apple.private.tcc.allow"] as? [String])?.isEmpty == false)
+        #expect(composedOptIn["com.apple.security.assets.movies.read-write"] as? Bool == true)
     }
 
     @Test

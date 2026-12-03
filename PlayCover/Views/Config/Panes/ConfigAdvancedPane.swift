@@ -94,6 +94,52 @@ struct ConfigAdvancedPane: View {
                 }
             }
 
+            Section("settings.sandboxPermissions.section") {
+                Toggle(
+                    isOn: effectiveLockedBinding(
+                        effective: settings.settings.effectiveAllowHostUserFolders,
+                        stored: $settings.settings.allowHostUserFolders
+                    )
+                ) {
+                    restartLabel("settings.toggle.allowHostUserFolders")
+                }
+                .help("settings.toggle.allowHostUserFolders.help")
+                .disabled(!hasPlayTools || isStrictMode)
+
+                Toggle(isOn: $settings.settings.allowNetworkServerEntitlement) {
+                    restartLabel("settings.toggle.allowNetworkServer")
+                }
+                .help("settings.toggle.allowNetworkServer.help")
+                .disabled(!hasPlayTools)
+
+                Toggle(isOn: $settings.settings.allowDeviceMediaEntitlements) {
+                    restartLabel("settings.toggle.allowDeviceMedia")
+                }
+                .help("settings.toggle.allowDeviceMedia.help")
+                .disabled(!hasPlayTools)
+
+                Toggle(isOn: $settings.settings.allowPersonalInfoEntitlements) {
+                    restartLabel("settings.toggle.allowPersonalInfo")
+                }
+                .help("settings.toggle.allowPersonalInfo.help")
+                .disabled(!hasPlayTools)
+
+                Toggle(
+                    isOn: effectiveLockedBinding(
+                        effective: settings.settings.effectiveAllowPlaySignTCCBypass,
+                        stored: $settings.settings.allowPlaySignTCCBypass
+                    )
+                ) {
+                    restartLabel("settings.toggle.allowPlaySignTCC")
+                }
+                .help("settings.toggle.allowPlaySignTCC.help")
+                .disabled(!hasPlayTools || isStrictMode)
+
+                if isStrictMode {
+                    StrictLockedNote(textKey: "strict.lockedByMode.sandboxPermissions")
+                }
+            }
+
             Section("settings.button.discord") {
                 Toggle("settings.toggle.discord", isOn: $settings.settings.discordActivity.enable)
                     .disabled(!hasPlayTools)

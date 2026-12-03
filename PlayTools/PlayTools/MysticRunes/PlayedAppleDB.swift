@@ -11,6 +11,12 @@ import Foundation
 import Security
 import SQLite3
 
+@_silgen_name("pt_enter_internal_scope")
+private func pt_PlayChainEnterInternalScope()
+
+@_silgen_name("pt_leave_internal_scope")
+private func pt_PlayChainLeaveInternalScope()
+
 final class PlayKeychainDB: NSObject, @unchecked Sendable {
     public static let shared = PlayKeychainDB()
 
@@ -2507,6 +2513,8 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
 
     private func withDatabase(_ callback: (OpaquePointer, String, SymmetricKey) -> Bool) -> Bool {
         dbLock.withLock {
+            pt_PlayChainEnterInternalScope()
+            defer { pt_PlayChainLeaveInternalScope() }
             let dbPath = databasePathLocked()
             let encKey = encryptionKeyLocked(forDBPath: dbPath)
             let prevActivePath = activeDBPathForDecryption

@@ -4879,8 +4879,10 @@ static void pt_dyld_register_func_for_remove_image(void (*func)(const struct mac
 
 extern const char *dyld_image_path_containing_address(const void *addr);
 static const char *pt_dyld_image_path_containing_address(const void *addr) {
+    const void *caller = __builtin_return_address(0);
     BOOL hide = (pt_is_bypass_enabled() &&
-                 !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
+                 !pt_is_in_internal_scope() &&
+                 !pt_is_system_or_playtools_caller(caller));
     if (hide) {
         addr = pt_resolve_interposed_target(addr);
         if (pt_is_address_in_playtools(addr)) {
@@ -4905,8 +4907,10 @@ static const char *pt_dyld_image_path_containing_address(const void *addr) {
 
 extern const struct mach_header *dyld_image_header_containing_address(const void *addr);
 static const struct mach_header *pt_dyld_image_header_containing_address(const void *addr) {
+    const void *caller = __builtin_return_address(0);
     BOOL hide = (pt_is_bypass_enabled() &&
-                 !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
+                 !pt_is_in_internal_scope() &&
+                 !pt_is_system_or_playtools_caller(caller));
     if (hide) {
         addr = pt_resolve_interposed_target(addr);
         if (pt_is_address_in_playtools(addr)) {

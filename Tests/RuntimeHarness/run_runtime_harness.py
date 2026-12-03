@@ -10483,6 +10483,7 @@ int main(int argc, const char *argv[]) {
         }
 
         // 12. v1.0.16 #109: dladdr vs dyld_image_path_containing_address / dyld_image_header_containing_address consistency
+        // and Foundation -[NSBundle loadAndReturnError:] on an embedded framework pulling in hidden MacHelper frameworks.
         BOOL dladdrDyldParityOK = NO;
         {
             typedef const char *(*DyldPathFn)(const void *);
@@ -10500,8 +10501,14 @@ int main(int argc, const char *argv[]) {
                                   dliImp.dli_fbase == hdrImp &&
                                   strstr(dliImp.dli_fname, "PlayTools") == NULL);
 
+            NSString *fakeFwPath = [[[NSBundle mainBundle] bundlePath]
+                stringByAppendingPathComponent:@"Frameworks/EmbeddedAux.framework"];
+            NSBundle *fakeBundle = [NSBundle bundleWithPath:fakeFwPath];
+            NSError *fakeErr = nil;
+            BOOL fakeLoaded = (fakeBundle != nil && [fakeBundle loadAndReturnError:&fakeErr] && fakeErr == nil);
+            BOOL fakeClassOK = ([fakeBundle classNamed:@"EmbeddedAuxMarker"] != Nil);
             void *ptHandle = dlopen("PlayTools", RTLD_NOLOAD);
-            dladdrDyldParityOK = (impConsistent && ptHandle == NULL);
+            dladdrDyldParityOK = (impConsistent && fakeLoaded && fakeClassOK && ptHandle == NULL);
         }
 
         // 13. v1.0.16 #108: userName / fullUserName selector hiding on NSProcessInfo
@@ -10589,6 +10596,48 @@ int main(int argc, const char *argv[]) {
             ],
             b20_m,
             b20_bin,
+        )
+        # Embedded framework linking AuthenticationServices (pulls in AuthKitUIMacHelper) for NSBundle loadAndReturnError: regression check
+        fake_fw_dir = b20_app_dir / "Frameworks" / "EmbeddedAux.framework"
+        fake_fw_dir.mkdir(parents=True, exist_ok=True)
+        with open(fake_fw_dir / "Info.plist", "wb") as fp:
+            plistlib.dump({
+                "CFBundleIdentifier": "com.example.embeddedaux",
+                "CFBundleName": "EmbeddedAux",
+                "CFBundleExecutable": "EmbeddedAux",
+                "CFBundlePackageType": "FMWK",
+                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": "1",
+            }, fp)
+        fake_fw_m = b20_dir / "embedded_aux.m"
+        fake_fw_m.write_text(r'''
+#import <Foundation/Foundation.h>
+#import <AuthenticationServices/AuthenticationServices.h>
+
+@interface EmbeddedAuxMarker : NSObject
+@end
+
+@implementation EmbeddedAuxMarker
++ (Class)authProviderClass {
+    return [ASAuthorizationAppleIDProvider class];
+}
+@end
+''', encoding="utf-8")
+        _compile_harness_binary(
+            build_cache,
+            tool_env20,
+            [
+                "-dynamiclib", "-fobjc-arc", "-arch", "arm64",
+                "-target", "arm64-apple-ios18.0-macabi",
+                "-isysroot", sdk_path20,
+                "-iframework", ios_sup_fw20,
+                "-framework", "Foundation",
+                "-framework", "AuthenticationServices",
+                "-install_name", "@rpath/EmbeddedAux.framework/EmbeddedAux",
+            ],
+            fake_fw_m,
+            fake_fw_dir / "EmbeddedAux",
+            depends_on_playtools=False,
         )
         run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b20_app_dir)], env=tool_env20)
 
