@@ -3,8 +3,51 @@
 //  PlayCover
 //
 
+import Darwin
 import SwiftUI
 import UniformTypeIdentifiers
+
+enum LaunchBreadcrumbCleaner {
+    /// Unlinks `.launching_in_progress` only after verifying `containerRoot` and every
+    /// container subdirectory (`Data/Library/Caches/app.makedie.PlayTools`) are real
+    /// non-symlink directories at the kernel descriptor level.
+    static func removeLaunchingBreadcrumb(atPath path: String) {
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        let fileName = url.lastPathComponent
+        guard fileName == ".launching_in_progress" else { return }
+
+        let expectedSuffix = ["Data", "Library", "Caches", "app.makedie.PlayTools", ".launching_in_progress"]
+        let components = url.pathComponents
+        guard components.count > expectedSuffix.count,
+              Array(components.suffix(expectedSuffix.count)) == expectedSuffix else {
+            return
+        }
+
+        let containerRootURL = url
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        var currentFD = open(containerRootURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard currentFD >= 0 else { return }
+        defer {
+            if currentFD >= 0 {
+                close(currentFD)
+            }
+        }
+
+        for dirName in ["Data", "Library", "Caches", "app.makedie.PlayTools"] {
+            let nextFD = openat(currentFD, dirName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            close(currentFD)
+            currentFD = nextFD
+            guard currentFD >= 0 else { return }
+        }
+
+        _ = unlinkat(currentFD, fileName, 0)
+    }
+}
 
 struct RootSplitView: View {
     @Environment(PlayCoverDependencies.self) var dependencies
@@ -77,6 +120,10 @@ struct RootSplitView: View {
             dropTargeted = targeted
         }
         .onAppear {
+            navState.isDrawerAvailable = true
+            if !ProcessInfo.isRunningUnitTests {
+                Task { await dependencies.telemetryEngine.setUIVisible(true) }
+            }
             if urlObserved.type == .source {
                 navState.sidebarDestination = .storeAll
             }
@@ -234,7 +281,7 @@ struct RootSplitView: View {
                     startupAlerts.dismissCurrent()
                 },
                 secondaryButton: .destructive(Text("safeMode.alert.clear")) {
-                    try? FileManager.default.removeItem(atPath: breadcrumbPath)
+                    LaunchBreadcrumbCleaner.removeLaunchingBreadcrumb(atPath: breadcrumbPath)
                     startupAlerts.dismissCurrent()
                 }
             )

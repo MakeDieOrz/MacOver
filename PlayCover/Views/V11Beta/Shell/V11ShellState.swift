@@ -107,6 +107,8 @@ final class V11ShellState {
     var stageTabID: String = V11StageTabID.run
     /// Section scrolled to inside the Configure tab.
     var configureSection: String = V11ConfigureSection.display.rawValue
+    /// Monotonic trigger incremented whenever a caller explicitly jumps to a Configure section.
+    var configureSectionNonce: Int = 0
     /// ⌘K command palette visibility.
     var isPaletteShown = false
     /// Live Dock mini-console expansion.
@@ -177,14 +179,20 @@ final class V11ShellState {
     /// navigation state in sync so a live switch to Classic lands on the matching pane.
     func openStage(for app: PlayApp, tab: String, section: String? = nil, navState: AppNavigationState) {
         stageTabID = tab
-        if let section { configureSection = section }
+        if let section {
+            configureSection = section
+            configureSectionNonce &+= 1
+        }
         navState.openConfiguration(for: app, pane: Self.classicPane(tab: tab, section: configureSection))
     }
 
     /// Selects a tab inside the already-open stage.
     func selectStageTab(_ tab: String, section: String? = nil, navState: AppNavigationState) {
         stageTabID = tab
-        if let section { configureSection = section }
+        if let section {
+            configureSection = section
+            configureSectionNonce &+= 1
+        }
         navState.activeConfigPane = Self.classicPane(tab: tab, section: configureSection)
     }
 

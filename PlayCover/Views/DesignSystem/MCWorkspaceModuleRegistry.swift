@@ -66,6 +66,8 @@ struct MCStageContext {
     let blockingTask: Binding<V11BlockingTask>
     /// Configure section currently in focus.
     let currentSection: String
+    /// Monotonic jump nonce so repeated links to the same section still scroll.
+    var sectionNonce: Int = 0
     let selectTab: (String, String?) -> Void
     let requestReset: () -> Void
 }

@@ -181,7 +181,9 @@ struct AppLibraryDetailView: View {
         )) {
             Button("button.Proceed", role: .destructive) {
                 if let target = clearPrefsApp, !target.isRunning, !target.isBusy {
-                    target.deletePreferences()
+                    Task.detached(priority: .userInitiated) {
+                        target.deletePreferences()
+                    }
                 }
                 clearPrefsApp = nil
             }
@@ -193,8 +195,11 @@ struct AppLibraryDetailView: View {
         )) {
             Button("button.Proceed", role: .destructive) {
                 if let target = clearPlayChainApp, !target.isRunning, !target.isBusy {
-                    target.clearPlayChain()
-                    ConfigInfoPane.removeResidualPlayChainArtifacts(for: target.info.bundleIdentifier)
+                    let targetBundleID = target.info.bundleIdentifier
+                    Task.detached(priority: .userInitiated) {
+                        target.clearPlayChain()
+                        ConfigInfoPane.removeResidualPlayChainArtifacts(for: targetBundleID)
+                    }
                 }
                 clearPlayChainApp = nil
             }

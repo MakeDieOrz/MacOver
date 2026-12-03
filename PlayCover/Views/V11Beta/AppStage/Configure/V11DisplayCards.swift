@@ -49,11 +49,31 @@ struct V11DisplayCards: View {
             windowCard
         }
         .onAppear(perform: loadCustomValues)
+        .onChange(of: settings.settings.windowWidth) { _, newWidth in
+            if settings.settings.resolution == 5, customWidth != newWidth, newWidth > 0 {
+                customWidth = newWidth
+            }
+        }
+        .onChange(of: settings.settings.windowHeight) { _, newHeight in
+            if settings.settings.resolution == 5, customHeight != newHeight, newHeight > 0 {
+                customHeight = newHeight
+            }
+        }
         .onChange(of: settings.settings.resolution) { applyDimensions() }
         .onChange(of: settings.settings.aspectRatio) { applyDimensions() }
         .onChange(of: customWidth) { applyDimensions() }
         .onChange(of: customHeight) { applyDimensions() }
         .onChange(of: settings.settings.resizableAspectRatioType) { applyResizableRatio() }
+        .onChange(of: settings.settings.resizableAspectRatioWidth) { _, newValue in
+            if settings.settings.resizableAspectRatioType == 1, customAspectWidth != newValue, newValue > 0 {
+                customAspectWidth = newValue
+            }
+        }
+        .onChange(of: settings.settings.resizableAspectRatioHeight) { _, newValue in
+            if settings.settings.resizableAspectRatioType == 1, customAspectHeight != newValue, newValue > 0 {
+                customAspectHeight = newValue
+            }
+        }
         .onChange(of: customAspectWidth) { applyCustomRatio() }
         .onChange(of: customAspectHeight) { applyCustomRatio() }
     }

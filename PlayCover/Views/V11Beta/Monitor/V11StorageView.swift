@@ -139,7 +139,10 @@ struct V11StorageView: View {
             HStack(spacing: MCSpacing.small) {
                 Button { app.openAppCache() } label: { Label("playapp.openCache", systemImage: "folder") }
                 Button("playapp.clearCache") {
-                    Task { await Uninstaller.clearCachePopup(app, dependencies: dependencies) }
+                    Task {
+                        await Uninstaller.clearCachePopup(app, dependencies: dependencies)
+                        await refresh(force: true)
+                    }
                 }
                 .disabled(app.isRunning || app.isBusy)
             }

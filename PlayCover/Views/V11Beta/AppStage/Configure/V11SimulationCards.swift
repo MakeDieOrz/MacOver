@@ -15,6 +15,7 @@ import UniformTypeIdentifiers
 // MARK: - Virtual Location Cards
 
 struct V11VirtualLocationCards: View {
+    @Environment(\.locale) private var locale
     @Bindable var settings: AppSettings
 
     @State private var cameraPosition: MapCameraPosition = .automatic
@@ -26,6 +27,7 @@ struct V11VirtualLocationCards: View {
     @State private var isSearching = false
     @State private var favoriteName = ""
     @State private var showSaveFavorite = false
+    @State private var suppressNextMapRecenter = false
 
     private var currentWGS84: CLLocationCoordinate2D {
         VirtualLocationUIHelper.currentWGS84(settings)
@@ -40,6 +42,19 @@ struct V11VirtualLocationCards: View {
             coordSystem = VirtualLocationCoordSystem(rawSetting: settings.settings.virtualLocationCoordSystem)
             syncCoordinateFields()
             centerMapOnCurrent(animated: false)
+        }
+        .onChange(of: settings.settings.virtualLocationCoordSystem) { _, newValue in
+            let next = VirtualLocationCoordSystem(rawSetting: newValue)
+            if coordSystem != next {
+                coordSystem = next
+            }
+            syncCoordinateFields()
+        }
+        .onChange(of: settings.settings.virtualLocationLatitude) { _, _ in
+            syncCoordinateChange()
+        }
+        .onChange(of: settings.settings.virtualLocationLongitude) { _, _ in
+            syncCoordinateChange()
         }
     }
 
@@ -82,8 +97,10 @@ struct V11VirtualLocationCards: View {
                 .pickerStyle(.segmented)
                 .fixedSize()
                 .onChange(of: coordSystem) { _, newValue in
-                    settings.update { $0.virtualLocationCoordSystem = newValue.rawValue }
-                    _ = settings.flush()
+                    if settings.settings.virtualLocationCoordSystem != newValue.rawValue {
+                        settings.update { $0.virtualLocationCoordSystem = newValue.rawValue }
+                        _ = settings.flush()
+                    }
                     syncCoordinateFields()
                 }
             }
@@ -161,7 +178,11 @@ struct V11VirtualLocationCards: View {
                             Button {
                                 applyMapItem(item)
                             } label: {
-                                Text(verbatim: item.name ?? item.placemark.title ?? "Result")
+                                Text(
+                                    verbatim: item.name
+                                        ?? item.placemark.title
+                                        ?? MCLocalizer.localized("sim.location.searchResultFallback", locale: locale)
+                                )
                                     .font(.caption)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 4)
@@ -197,7 +218,7 @@ struct V11VirtualLocationCards: View {
         } else {
             MapReader { proxy in
                 Map(position: $cameraPosition) {
-                    Marker("Pinned", coordinate: currentWGS84)
+                    Marker("sim.location.pinned", coordinate: currentWGS84)
                         .tint(Color.accentColor)
                 }
                 .mapStyle(.standard)
@@ -322,12 +343,22 @@ struct V11VirtualLocationCards: View {
         }
     }
 
+    private func syncCoordinateChange() {
+        syncCoordinateFields()
+        if suppressNextMapRecenter {
+            suppressNextMapRecenter = false
+        } else {
+            centerMapOnCurrent(animated: false)
+        }
+    }
+
     private func applyWGS84(
         latitude: Double,
         longitude: Double,
         altitude: Double? = nil,
         recenter: Bool
     ) {
+        suppressNextMapRecenter = !recenter
         VirtualLocationUIHelper.applyWGS84(settings, latitude: latitude, longitude: longitude, altitude: altitude)
         syncCoordinateFields()
         if recenter {
@@ -450,6 +481,14 @@ struct V11VirtualCameraCards: View {
         .onAppear {
             previewImage = VirtualCameraMediaStore.loadPreviewImage(for: bundleID)
             qrDraft = settings.settings.virtualCameraQRText
+        }
+        .onChange(of: settings.settings.virtualCameraQRText) { _, newText in
+            if qrDraft != newText {
+                qrDraft = newText
+            }
+        }
+        .onChange(of: settings.settings.virtualCameraMediaRevision) { _, _ in
+            previewImage = VirtualCameraMediaStore.loadPreviewImage(for: bundleID)
         }
     }
 

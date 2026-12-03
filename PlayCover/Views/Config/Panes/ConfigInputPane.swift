@@ -30,11 +30,11 @@ struct ConfigInputPane: View {
     }
 
     private func validateKeymapName(_ candidate: String) -> KeymapNameValidation {
-        if candidate.esc != candidate {
-            return .malformed
-        }
         if candidate.isEmpty {
             return .empty
+        }
+        if !Keymapping.isValidKeymapName(candidate) {
+            return .malformed
         }
         if app.keymapping.hasKeymap(name: candidate) {
             return .duplicate

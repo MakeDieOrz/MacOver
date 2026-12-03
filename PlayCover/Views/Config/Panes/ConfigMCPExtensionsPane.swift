@@ -97,7 +97,9 @@ struct ConfigMCPExtensionsPane: View {
                                 .disabled(!app.isRunning || runningCommandName != nil || !cmd.enabled)
 
                                 Button(role: .destructive) {
-                                    try? extensionStore.deleteCommand(name: cmd.name, bundleID: bundleID)
+                                    performExtensionMutation {
+                                        try extensionStore.deleteCommand(name: cmd.name, bundleID: bundleID)
+                                    }
                                 } label: {
                                     Image(systemName: "trash")
                                 }
@@ -114,11 +116,13 @@ struct ConfigMCPExtensionsPane: View {
                                     isOn: Binding(
                                         get: { cmd.enabled },
                                         set: { val in
-                                            try? extensionStore.setCommandEnabled(
-                                                val,
-                                                name: cmd.name,
-                                                bundleID: bundleID
-                                            )
+                                            performExtensionMutation {
+                                                try extensionStore.setCommandEnabled(
+                                                    val,
+                                                    name: cmd.name,
+                                                    bundleID: bundleID
+                                                )
+                                            }
                                         }
                                     )
                                 )
@@ -127,11 +131,13 @@ struct ConfigMCPExtensionsPane: View {
                                     isOn: Binding(
                                         get: { cmd.requiresConfirmation },
                                         set: { val in
-                                            try? extensionStore.setCommandRequiresConfirmation(
-                                                val,
-                                                name: cmd.name,
-                                                bundleID: bundleID
-                                            )
+                                            performExtensionMutation {
+                                                try extensionStore.setCommandRequiresConfirmation(
+                                                    val,
+                                                    name: cmd.name,
+                                                    bundleID: bundleID
+                                                )
+                                            }
                                         }
                                     )
                                 )
@@ -146,6 +152,16 @@ struct ConfigMCPExtensionsPane: View {
         .formStyle(.grouped)
         .sheet(isPresented: $showEditorSheet) {
             MCPExtensionEditorSheet(bundleID: bundleID, appName: app.name, store: extensionStore)
+        }
+    }
+
+    private func performExtensionMutation(_ operation: () throws -> Void) {
+        do {
+            try operation()
+        } catch {
+            statusIsError = true
+            statusMessage = error.localizedDescription
+            PlayCoverDiagnostics.reportError(error)
         }
     }
 

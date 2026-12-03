@@ -10,6 +10,7 @@ import PlayCoverCore
 import SwiftUI
 
 struct ConfigLocationPane: View {
+    @Environment(\.locale) private var locale
     @Bindable var settings: AppSettings
 
     @State private var cameraPosition: MapCameraPosition = .automatic
@@ -21,6 +22,7 @@ struct ConfigLocationPane: View {
     @State private var isSearching = false
     @State private var favoriteName = ""
     @State private var showSaveFavorite = false
+    @State private var suppressNextMapRecenter = false
 
     private var currentWGS84: CLLocationCoordinate2D {
         VirtualLocationUIHelper.currentWGS84(settings)
@@ -47,8 +49,10 @@ struct ConfigLocationPane: View {
                     Text(verbatim: "GCJ-02").tag(VirtualLocationCoordSystem.gcj02)
                 }
                 .onChange(of: coordSystem) { _, newVal in
-                    settings.update { $0.virtualLocationCoordSystem = newVal.rawValue }
-                    _ = settings.flush()
+                    if settings.settings.virtualLocationCoordSystem != newVal.rawValue {
+                        settings.update { $0.virtualLocationCoordSystem = newVal.rawValue }
+                        _ = settings.flush()
+                    }
                     syncFields()
                 }
             }
@@ -64,7 +68,11 @@ struct ConfigLocationPane: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(Array(searchResults.prefix(5).enumerated()), id: \.offset) { _, item in
-                                Button(item.name ?? item.placemark.title ?? "Result") {
+                                Button(
+                                    item.name
+                                        ?? item.placemark.title
+                                        ?? MCLocalizer.localized("sim.location.searchResultFallback", locale: locale)
+                                ) {
                                     applyMapItem(item)
                                 }
                                 .controlSize(.small)
@@ -187,6 +195,19 @@ struct ConfigLocationPane: View {
             syncFields()
             centerMap(animated: false)
         }
+        .onChange(of: settings.settings.virtualLocationCoordSystem) { _, newVal in
+            let next = VirtualLocationCoordSystem(rawSetting: newVal)
+            if coordSystem != next {
+                coordSystem = next
+            }
+            syncFields()
+        }
+        .onChange(of: settings.settings.virtualLocationLatitude) { _, _ in
+            syncCoordinateChange()
+        }
+        .onChange(of: settings.settings.virtualLocationLongitude) { _, _ in
+            syncCoordinateChange()
+        }
         .alert("sim.location.saveFavoriteTitle", isPresented: $showSaveFavorite) {
             TextField("sim.location.favoriteNamePlaceholder", text: $favoriteName)
             Button("button.Cancel", role: .cancel) {}
@@ -205,7 +226,7 @@ struct ConfigLocationPane: View {
         } else {
             MapReader { proxy in
                 Map(position: $cameraPosition) {
-                    Marker("Pinned", coordinate: currentWGS84)
+                    Marker("sim.location.pinned", coordinate: currentWGS84)
                         .tint(Color.accentColor)
                 }
                 .mapStyle(.standard)
@@ -240,7 +261,17 @@ struct ConfigLocationPane: View {
         }
     }
 
+    private func syncCoordinateChange() {
+        syncFields()
+        if suppressNextMapRecenter {
+            suppressNextMapRecenter = false
+        } else {
+            centerMap(animated: false)
+        }
+    }
+
     private func applyWGS84(latitude: Double, longitude: Double, altitude: Double? = nil, recenter: Bool) {
+        suppressNextMapRecenter = !recenter
         VirtualLocationUIHelper.applyWGS84(settings, latitude: latitude, longitude: longitude, altitude: altitude)
         syncFields()
         if recenter {

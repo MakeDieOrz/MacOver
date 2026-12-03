@@ -65,7 +65,9 @@ struct V11CrashAttributionView: View {
                     if proxy.size.width >= 720 {
                         HStack(alignment: .top, spacing: MCSpacing.medium) {
                             list(crashes, selected: selected).frame(width: min(320, proxy.size.width * 0.4))
-                            detail(selected)
+                            ScrollView {
+                                detail(selected)
+                            }
                         }
                         .padding(MCSpacing.xLarge)
                     } else {

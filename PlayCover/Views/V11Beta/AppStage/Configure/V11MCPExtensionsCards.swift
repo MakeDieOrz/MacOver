@@ -134,7 +134,13 @@ struct V11MCPExtensionsCards: View {
                                 isOn: Binding(
                                     get: { cmd.enabled },
                                     set: { val in
-                                        try? extensionStore.setCommandEnabled(val, name: cmd.name, bundleID: bundleID)
+                                        performMutation {
+                                            try extensionStore.setCommandEnabled(
+                                                val,
+                                                name: cmd.name,
+                                                bundleID: bundleID
+                                            )
+                                        }
                                     }
                                 )
                             )
@@ -143,11 +149,13 @@ struct V11MCPExtensionsCards: View {
                                 isOn: Binding(
                                     get: { cmd.requiresConfirmation },
                                     set: { val in
-                                        try? extensionStore.setCommandRequiresConfirmation(
-                                            val,
-                                            name: cmd.name,
-                                            bundleID: bundleID
-                                        )
+                                        performMutation {
+                                            try extensionStore.setCommandRequiresConfirmation(
+                                                val,
+                                                name: cmd.name,
+                                                bundleID: bundleID
+                                            )
+                                        }
                                     }
                                 )
                             )
@@ -206,11 +214,18 @@ struct V11MCPExtensionsCards: View {
     }
 
     private func deleteCommand(_ commandName: String) {
-        do {
+        performMutation {
             try extensionStore.deleteCommand(name: commandName, bundleID: bundleID)
+        }
+    }
+
+    private func performMutation(_ operation: () throws -> Void) {
+        do {
+            try operation()
         } catch {
             statusIsError = true
             statusMessage = error.localizedDescription
+            PlayCoverDiagnostics.reportError(error)
         }
     }
 }

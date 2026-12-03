@@ -64,6 +64,7 @@ final class AppNavigationState {
     var selectedAppID: PlayApp.ID?
     var selectedStoreApp: SourceAppsData?
     var showInspector: Bool = true
+    var isDrawerAvailable: Bool = true
     var isSigningSetupShown: Bool = false
     var isActivityPopoverShown: Bool = false
     var searchText: String = ""

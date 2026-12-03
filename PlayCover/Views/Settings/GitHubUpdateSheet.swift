@@ -9,14 +9,14 @@ import PlayCoverCore
 import SwiftUI
 
 struct GitHubUpdateSheet: View {
+    @Environment(\.locale) private var locale
     var updaterViewModel: UpdaterViewModel
 
     var body: some View {
         if let release = updaterViewModel.availableGitHubRelease {
-            let preferredLocale = Locale.preferredLanguages.first ?? Locale.current.identifier
             let notes = GitHubReleaseUpdateParser.localizedNotesSummary(
                 from: release.body,
-                localeIdentifier: preferredLocale
+                localeIdentifier: locale.identifier
             )
             let displayNotes = notes.isEmpty ? release.title : notes
             VStack(alignment: .leading, spacing: MCSpacing.large) {
@@ -26,13 +26,11 @@ struct GitHubUpdateSheet: View {
                         .frame(width: 52, height: 52)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(String(
-                            format: NSLocalizedString("updates.github.sheetTitle", comment: ""),
-                            release.version
-                        ))
-                        .font(.title3.weight(.semibold))
-                        Text(String(
-                            format: NSLocalizedString("updates.github.sheetSubtitle", comment: ""),
+                        Text(MCLocalizer.format("updates.github.sheetTitle", locale: locale, release.version))
+                            .font(.title3.weight(.semibold))
+                        Text(MCLocalizer.format(
+                            "updates.github.sheetSubtitle",
+                            locale: locale,
                             updaterViewModel.currentAppVersion,
                             release.tagName
                         ))

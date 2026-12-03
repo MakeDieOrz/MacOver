@@ -164,9 +164,13 @@ struct V11RuleStudio: View {
                             }
                         }
                         if !result.matchedRewriteRuleNames.isEmpty {
-                            Text(verbatim: "Rewrites: \(result.matchedRewriteRuleNames.joined(separator: ", "))")
-                                .font(MCTypography.captionMono)
-                                .foregroundStyle(MCTone.info.color)
+                            Text(verbatim: MCLocalizer.format(
+                                "v11.network.rules.rewritesMatched",
+                                locale: locale,
+                                result.matchedRewriteRuleNames.joined(separator: ", ")
+                            ))
+                            .font(MCTypography.captionMono)
+                            .foregroundStyle(MCTone.info.color)
                         }
                     }
                 }
@@ -358,13 +362,15 @@ struct V11RuleStudio: View {
         }
         panel.allowedContentTypes = types
         panel.begin { response in
-            guard response == .OK, let url = panel.url, let content = try? String(
-                contentsOf: url,
-                encoding: .utf8
-            ) else {
-                return
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                do {
+                    let content = try String(contentsOf: url, encoding: .utf8)
+                    addRaw(content)
+                } catch {
+                    PlayCoverDiagnostics.reportError(error)
+                }
             }
-            Task { @MainActor in addRaw(content) }
         }
     }
 
@@ -376,7 +382,11 @@ struct V11RuleStudio: View {
         panel.allowedContentTypes = [UTType(filenameExtension: "conf") ?? .plainText, .plainText]
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            try? content.write(to: url, atomically: true, encoding: .utf8)
+            do {
+                try content.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                PlayCoverDiagnostics.reportError(error)
+            }
         }
     }
 }

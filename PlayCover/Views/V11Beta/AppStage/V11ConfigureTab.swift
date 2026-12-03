@@ -79,6 +79,14 @@ struct V11ConfigureTab: View {
                         suppressScrollSpyUntil = Date().addingTimeInterval(0.35)
                         reader.scrollTo(initial.rawValue, anchor: .top)
                     }
+                    .onChange(of: context.sectionNonce) { _, _ in
+                        let target = currentSection
+                        suppressScrollSpyUntil = Date().addingTimeInterval(0.45)
+                        highlightedSection = target
+                        withAnimation(.snappy(duration: 0.25)) {
+                            reader.scrollTo(target.rawValue, anchor: .top)
+                        }
+                    }
                     .onChange(of: currentSection) { _, newValue in
                         suppressScrollSpyUntil = Date().addingTimeInterval(0.45)
                         highlightedSection = newValue

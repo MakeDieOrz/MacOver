@@ -105,16 +105,22 @@ enum V11CoreCommands: MCWorkspaceModuleProvider {
         let navState = context.navState
         let locale = context.locale
         let paused = deps.telemetryStore.isStreamingPaused
-        return [
+        var commands: [MCCommand] = [
             MCCommand(
                 id: "action.import", title: localized("playapp.importIPA", locale: locale), systemImage: "plus.app",
                 keywords: ["install", "ipa", "add"], shortcut: "⌘O"
-            ) { navState.pendingImportIPATrigger = UUID() },
-            MCCommand(
-                id: "action.drawer", title: localized("v11.drawer.toggle", locale: locale),
-                systemImage: "sidebar.right",
-                keywords: ["inspector", "drawer"], shortcut: "⌘I"
-            ) { navState.showInspector.toggle() },
+            ) { navState.pendingImportIPATrigger = UUID() }
+        ]
+        if navState.isDrawerAvailable {
+            commands.append(
+                MCCommand(
+                    id: "action.drawer", title: localized("v11.drawer.toggle", locale: locale),
+                    systemImage: "sidebar.right",
+                    keywords: ["inspector", "drawer"], shortcut: "⌘I"
+                ) { navState.showInspector.toggle() }
+            )
+        }
+        commands.append(contentsOf: [
             MCCommand(
                 id: "action.signing", title: localized("menubar.configSigning", locale: locale),
                 systemImage: "signature",
@@ -167,6 +173,7 @@ enum V11CoreCommands: MCWorkspaceModuleProvider {
                 id: "action.settings", title: localized("v11.rail.settings", locale: locale), systemImage: "gearshape",
                 keywords: ["preferences", "settings"], shortcut: "⌘,"
             ) { context.openSettings() }
-        ]
+        ])
+        return commands
     }
 }

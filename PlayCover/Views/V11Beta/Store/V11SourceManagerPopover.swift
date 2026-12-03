@@ -195,7 +195,9 @@ struct V11SourceManagerPopover: View {
             MCStatusPill("preferences.popover.valid", tone: .positive, compact: true)
         case .checking:
             MCStatusPill("v11.readiness.checking", tone: .neutral, compact: true)
-        case .badurl, .badjson:
+        case .badurl:
+            MCStatusPill("preferences.popover.badurl", tone: .critical, compact: true)
+        case .badjson:
             MCStatusPill("preferences.popover.badjson", tone: .critical, compact: true)
         case .duplicate:
             MCStatusPill("preferences.popover.duplicate", tone: .caution, compact: true)

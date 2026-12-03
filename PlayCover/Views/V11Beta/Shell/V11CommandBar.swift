@@ -19,14 +19,21 @@ struct V11CommandBar: ToolbarContent {
             V11PaletteTrigger(shell: shell)
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            V11ToolbarActions()
+            V11ToolbarActions(shell: shell)
         }
     }
 }
 
 private struct V11ToolbarActions: View {
+    @Environment(AppsVM.self) private var appsVM
     @Environment(AppNavigationState.self) private var navState
     @Environment(UpdaterViewModel.self) private var updaterViewModel: UpdaterViewModel?
+
+    let shell: V11ShellState
+
+    private var drawerAvailable: Bool {
+        V11DrawerSubject.resolve(shell: shell, navState: navState, apps: appsVM.apps) != .none
+    }
 
     var body: some View {
         if let updaterViewModel,
@@ -53,6 +60,7 @@ private struct V11ToolbarActions: View {
         } label: {
             Label("v11.drawer.toggle", systemImage: "sidebar.right")
         }
+        .disabled(!drawerAvailable)
         .help("v11.drawer.toggle")
     }
 }

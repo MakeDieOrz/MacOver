@@ -61,7 +61,16 @@ struct V11ProxySettingsCard: View {
             }
             if interceptActive {
                 MCRowDivider()
-                MCToggleRow(titleKey: "settings.network.mitmAllHosts", isOn: $settings.settings.mitmAllHosts)
+                MCToggleRow(
+                    titleKey: "settings.network.mitmAllHosts",
+                    isOn: Binding(
+                        get: { settings.settings.mitmAllHosts },
+                        set: { newValue in
+                            settings.update { $0.mitmAllHosts = newValue }
+                            syncLiveMITM()
+                        }
+                    )
+                )
                 if !settings.settings.mitmAllHosts {
                     hostsEditor
                 }
@@ -144,7 +153,16 @@ struct V11ProxySettingsCard: View {
             }
         }
         MCRowDivider()
-        MCToggleRow(titleKey: "settings.network.captureBodies", isOn: $settings.settings.mitmCaptureBodies)
+        MCToggleRow(
+            titleKey: "settings.network.captureBodies",
+            isOn: Binding(
+                get: { settings.settings.mitmCaptureBodies },
+                set: { newValue in
+                    settings.update { $0.mitmCaptureBodies = newValue }
+                    syncLiveMITM()
+                }
+            )
+        )
     }
 
     private var hostsEditor: some View {
@@ -167,6 +185,7 @@ struct V11ProxySettingsCard: View {
                         Spacer()
                         Button(role: .destructive) {
                             settings.update { $0.mitmHostPatterns.removeAll { $0 == pattern } }
+                            syncLiveMITM()
                         } label: {
                             Image(systemName: "trash")
                         }
@@ -186,6 +205,15 @@ struct V11ProxySettingsCard: View {
             if !data.mitmHostPatterns.contains(trimmed) { data.mitmHostPatterns.append(trimmed) }
         }
         newHost = ""
+        syncLiveMITM()
+    }
+
+    private func syncLiveMITM() {
+        _ = settings.flush()
+        let snapshot = settings.settings
+        Task { @MainActor in
+            await mitm.updateLiveConfiguration(for: bundleID, settings: snapshot)
+        }
     }
 }
 
@@ -343,14 +371,24 @@ struct V11CertificateShelf: View {
     }
 
     private func export(_ certificate: AppCertificateRecord) {
-        guard let der = try? mitm.certificateStore.certificateDER(id: certificate.id, for: bundleID) else { return }
+        let der: Data
+        do {
+            der = try mitm.certificateStore.certificateDER(id: certificate.id, for: bundleID)
+        } catch {
+            PlayCoverDiagnostics.reportError(error)
+            return
+        }
         let pem = X509CertificateInspector.exportPEM(der: der)
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(bundleID)-\(certificate.id.prefix(8)).pem"
         panel.allowedContentTypes = [UTType(filenameExtension: "pem") ?? .plainText, .plainText]
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            try? pem.write(to: url, atomically: true, encoding: .utf8)
+            do {
+                try pem.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                PlayCoverDiagnostics.reportError(error)
+            }
         }
     }
 }

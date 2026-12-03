@@ -103,10 +103,10 @@ enum V11KeymapNameValidation: Equatable {
 }
 
 enum V11KeymapController {
-    /// Same rules as the 1.0.x keymap editor: escaped-safe, non-empty and unique.
+    /// Same rules as the 1.0.x keymap editor: valid keymap filename, non-empty and unique.
     static func validate(_ candidate: String, exists: (String) -> Bool) -> V11KeymapNameValidation {
-        if candidate.esc != candidate { return .malformed }
         if candidate.isEmpty { return .empty }
+        if !Keymapping.isValidKeymapName(candidate) { return .malformed }
         if exists(candidate) { return .duplicate }
         return .valid
     }
@@ -266,7 +266,7 @@ enum V11RuleListController {
     }
 }
 
-enum V11MaintenanceController {
+nonisolated enum V11MaintenanceController {
     /// PlayChain files belonging to `bundleID` that "Clear PlayChain" must also remove.
     static func residualPlayChainFiles(for bundleID: String, in names: [String]) -> [String] {
         guard !bundleID.isEmpty else { return [] }

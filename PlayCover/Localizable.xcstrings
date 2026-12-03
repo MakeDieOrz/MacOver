@@ -21,6 +21,12 @@
             "state": "translated",
             "value": "最前面に表示"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前置視窗"
+          }
         }
       }
     },
@@ -72,6 +78,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "コピー"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "複製"
           }
         }
       }
@@ -153,6 +165,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "キーマップを管理…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理鍵位映射…"
           }
         }
       }
@@ -1828,7 +1846,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Install Anyway"
+            "value": "このままインストール"
           }
         },
         "ko": {
@@ -2294,6 +2312,18 @@
             "state": "translated",
             "value": "MacOver 收到安装以下路径 IPA 安装包的请求：\n%@\n\n仅安装来自可信来源的安装包。"
           }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MacOver は以下のパスから IPA パッケージのインストールを要求されました：\n%@\n\n信頼できるソースからのパッケージのみをインストールしてください。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MacOver 收到安裝以下路徑 IPA 安裝套件的請求：\n%@\n\n僅安裝來自可信來源的安裝套件。"
+          }
         }
       }
     },
@@ -2310,6 +2340,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "是否安装 %@？"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ をインストールしますか？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "是否安裝 %@？"
           }
         }
       }
@@ -3201,7 +3243,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open Mac App Store"
+            "value": "Mac App Store を開く"
           }
         },
         "ko": {
@@ -4307,6 +4349,18 @@
             "state": "translated",
             "value": "应用尚未生成数据目录，请先启动一次应用。"
           }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アプリのデータディレクトリがまだ作成されていません。先に一度アプリを起動してください。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "應用程式尚未生成資料目錄，請先啓動一次應用程式。"
+          }
         }
       }
     },
@@ -4330,6 +4384,12 @@
             "state": "translated",
             "value": "起動中..."
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "啓動中..."
+          }
         }
       }
     },
@@ -4346,6 +4406,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "拉起中..."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "起動中..."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "啟動中..."
           }
         }
       }
@@ -4364,6 +4436,18 @@
             "state": "translated",
             "value": "解锁中..."
           }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ロック解除中..."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解鎖中..."
+          }
         }
       }
     },
@@ -4380,6 +4464,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "校验中..."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "検証中..."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "驗證中..."
           }
         }
       }
@@ -4404,6 +4500,12 @@
             "state": "translated",
             "value": "アクティブ"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "執行中（前台）"
+          }
         }
       }
     },
@@ -4426,6 +4528,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "終了中..."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在退出..."
           }
         }
       }
@@ -5225,6 +5333,18 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完成"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完了"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "完成"
@@ -6693,6 +6813,12 @@
             "state": "translated",
             "value": "次回の起動セッションにのみ適用され、起動後に自動でリセットされます。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "僅對下一次啓動會話生效，啓動後將自動關閉。"
+          }
         }
       }
     },
@@ -6716,6 +6842,12 @@
             "state": "translated",
             "value": "ルール形式が無効です。有効なホスト、URL パターン、または AdGuard 形式のルールを入力してください。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "規則格式無效，請輸入有效的域名、URL 模式或 AdGuard 風格規則。"
+          }
         }
       }
     },
@@ -6738,6 +6870,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "MITM ホストパターンがまだ追加されていません。HTTPS トラフィックを検査するドメインパターンを追加してください。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未添加 MITM 域名規則，請添加需要封包擷取分析的域名模式。"
           }
         }
       }
@@ -7081,6 +7219,12 @@
             "state": "translated",
             "value": "PlayTools を更新中… 起動やプラグイン編集の前にしばらくお待ちください。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在更新 PlayTools… 請等待操作完成後再啓動或修改外掛程式。"
+          }
         }
       }
     },
@@ -7278,6 +7422,12 @@
             "state": "translated",
             "value": "在应用运行时低开销记录帧率、着色器编译、输入延迟和环境防护拦截次数。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在應用程式執行階段低開銷記錄影格率、著色器編譯、輸入延遲和環境防護封鎖次數。"
+          }
         }
       }
     },
@@ -7300,6 +7450,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "启用应用内运行数据采集"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "啓用應用程式內執行資料採集"
           }
         }
       }
@@ -7324,6 +7480,12 @@
             "state": "translated",
             "value": "实时向 MacOver 上报帧率、GPU 和环境检测统计，供性能与防护页面展示。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "實時向 MacOver 上報影格率、GPU 和環境檢測統計，供性能與防護頁面展示。"
+          }
         }
       }
     },
@@ -7346,6 +7508,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "运行数据采集"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "執行資料採集"
           }
         }
       }
@@ -7370,6 +7538,12 @@
             "state": "translated",
             "value": "严格模式下仍采集运行数据"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "嚴格模式下仍採集執行資料"
+          }
         }
       }
     },
@@ -7392,6 +7566,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "开启严格模式时仍通过隐蔽共享内存采集数据，不创建后台线程，也不保留打开的文件句柄。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啓嚴格模式時仍通過隱蔽共享記憶體採集資料，不建立後台執行緒，也不保留開啟的檔案控制代碼。"
           }
         }
       }
@@ -7416,6 +7596,12 @@
             "state": "translated",
             "value": "严格模式默认关闭应用内数据采集；如需观察防护拦截统计，可开启上方开关。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "嚴格模式預設關閉應用程式內資料採集；如需觀察防護封鎖統計，可開啓上方開關。"
+          }
         }
       }
     },
@@ -7432,6 +7618,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "自动配置"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動で設定"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動設定"
           }
         }
       }
@@ -9421,6 +9619,12 @@
             "state": "translated",
             "value": "キャプチャ済みトラフィックを消去しますか？"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除已擷取的流量記錄？"
+          }
         }
       }
     },
@@ -9443,6 +9647,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "すべてのネットワークルールを消去しますか？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除所有網路規則？"
           }
         }
       }
@@ -9467,6 +9677,12 @@
             "state": "translated",
             "value": "選択したキーマップを削除しますか？"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刪除所選鍵位映射？"
+          }
         }
       }
     },
@@ -9490,6 +9706,12 @@
             "state": "translated",
             "value": "アプリから PlayTools を削除しますか？"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "從此應用程式移除 PlayTools？"
+          }
         }
       }
     },
@@ -9512,6 +9734,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "キーマップをデフォルトにリセットしますか？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "將鍵位映射重設為預設？"
           }
         }
       }
@@ -11854,7 +12082,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sort source apps alphabetically"
+            "value": "ソースアプリをアルファベット順に並べ替え"
           }
         },
         "ko": {
@@ -12640,7 +12868,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ITunes Lookup:"
+            "value": "iTunes ルックアップ："
           }
         },
         "ko": {
@@ -14212,7 +14440,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Keychain access has been disabled for the current session"
+            "value": "現在のセッションではキーチェーンアクセスが無効になっています"
           }
         },
         "ko": {
@@ -14343,7 +14571,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Keychain was not unlocked"
+            "value": "キーチェーンのロックが解除されていません"
           }
         },
         "ko": {
@@ -14736,7 +14964,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enter your old master password and a new one to update your KeyCover encryption key"
+            "value": "KeyCover の暗号化キーを更新するには、古いマスターパスワードと新しいパスワードを入力してください"
           }
         },
         "ko": {
@@ -15362,6 +15590,18 @@
             "state": "translated",
             "value": "强制重置 KeyCover"
           }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "KeyCover を強制リセット"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "強制重設 KeyCover"
+          }
         }
       }
     },
@@ -15379,6 +15619,18 @@
             "state": "translated",
             "value": "此操作将立即清除已保存的 KeyCover 主密码，且不会解密现有的 PlayChain 数据库。无法解锁的已加密 PlayChain 凭据将会丢失。"
           }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "既存の PlayChain データベースを復号せずに、保存されている KeyCover マスターパスワードを直ちに削除します。ロック解除できない暗号化済み PlayChain 認証情報は失われます。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此操作將立即清除已儲存的 KeyCover 主密碼，且不會解密現有的 PlayChain 資料庫。無法解鎖的已加密 PlayChain 憑證將會丟失。"
+          }
         }
       }
     },
@@ -15395,6 +15647,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "强制重置 KeyCover？"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "KeyCover を強制リセットしますか？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "強制重設 KeyCover？"
           }
         }
       }
@@ -15733,7 +15997,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enter your master password to remove KeyCover encryption"
+            "value": "KeyCover 暗号化を削除するにはマスターパスワードを入力してください"
           }
         },
         "ko": {
@@ -15864,7 +16128,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Encryption Key: "
+            "value": "暗号化キー："
           }
         },
         "ko": {
@@ -15995,7 +16259,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Managed Automatically"
+            "value": "自動管理"
           }
         },
         "ko": {
@@ -16126,7 +16390,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Use my own key"
+            "value": "独自のキーを使用"
           }
         },
         "ko": {
@@ -16257,7 +16521,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enter a master password to use for KeyCover"
+            "value": "KeyCover で使用するマスターパスワードを入力してください"
           }
         },
         "ko": {
@@ -16519,7 +16783,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enabled with Managed Password"
+            "value": "自動管理パスワードで有効"
           }
         },
         "ko": {
@@ -16781,7 +17045,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ unlocked chains in %@ total"
+            "value": "合計 %2$@ 個中 %1$@ 個のチェーンをロック解除済み"
           }
         },
         "ko": {
@@ -16912,7 +17176,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enabled with User Password"
+            "value": "ユーザーパスワードで有効"
           }
         },
         "ko": {
@@ -17043,7 +17307,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Prompt for KeyCover at startup"
+            "value": "起動時に KeyCover の入力を求める"
           }
         },
         "ko": {
@@ -17174,7 +17438,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "KeyCover will prompt for your master password when you launch the application. If this is disabled, it will be prompted when you launch an app that uses PlayChain."
+            "value": "アプリ起動時に KeyCover のマスターパスワードの入力を求めます。無効にすると、PlayChain を使用するアプリを起動した際に入力を求めます。"
           }
         },
         "ko": {
@@ -17305,7 +17569,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enter your master password to unlock KeyCover"
+            "value": "KeyCover のロックを解除するにはマスターパスワードを入力してください"
           }
         },
         "ko": {
@@ -17610,6 +17874,18 @@
             "state": "translated",
             "value": "将 .ipa 文件拖放到窗口任意位置即可开始安装。"
           }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": ".ipa ファイルをこのウィンドウの任意の場所にドラッグ＆ドロップしてインストールします。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "將 .ipa 檔案拖放到視窗任意位置即可開始安裝。"
+          }
         }
       }
     },
@@ -17888,7 +18164,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "This app can be installed from Mac App Store"
+            "value": "このアプリは Mac App Store からインストールできます"
           }
         },
         "ko": {
@@ -19283,7 +19559,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Raw Hex"
+            "value": "生データ (Hex)"
           }
         },
         "zh-Hans": {
@@ -19639,6 +19915,12 @@
             "state": "translated",
             "value": "已重写"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已改寫"
+          }
         }
       }
     },
@@ -19687,6 +19969,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WebSocket"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "WebSocket"
@@ -20260,6 +20548,18 @@
             "state": "translated",
             "value": "请先在应用中选择目标游戏，并在按键映射设置中导入 %@。"
           }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アプリを選択し、キーマッピング設定から %@ をインポートしてください。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請先在應用程式中選擇目標遊戲，並在按鍵映射設定中匯入 %@。"
+          }
         }
       }
     },
@@ -20282,6 +20582,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "推奨倍率:"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "建議倍率："
           }
         }
       }
@@ -31739,6 +32045,12 @@
             "state": "translated",
             "value": "アクセシビリティ（ゼロ注入 Tier 0）"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "輔助使用權限"
+          }
         }
       }
     },
@@ -31761,6 +32073,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "機密 MITM ヘッダー（Authorization / Cookie）を公開"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允許返回 MITM 敏感請求標頭（Authorization / Cookie）"
           }
         }
       }
@@ -31785,6 +32103,12 @@
             "state": "translated",
             "value": "許可済み"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已授權"
+          }
         }
       }
     },
@@ -31807,6 +32131,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "未許可"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未授權"
           }
         }
       }
@@ -31831,6 +32161,12 @@
             "state": "translated",
             "value": "アプリに dylib を注入せず、MCP が Catalyst UI ツリーを読み取り AX アクションを実行できるようにします。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "授權後，MCP 可直接讀取應用程式界面並執行按一下、輸入等操作，無需向應用程式注入外掛程式。"
+          }
         }
       }
     },
@@ -31854,6 +32190,12 @@
             "state": "translated",
             "value": "アクセシビリティ権限"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "輔助使用權限"
+          }
         }
       }
     },
@@ -31870,6 +32212,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "若系统设置中已打开 MacOver 开关但仍显示未授权（本地重新编译签名后常见），请在“辅助功能”中先关闭再重新打开，或选中 MacOver 点击“-”移除后重新添加 /Applications/MacOver.app。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アクセシビリティ設定で MacOver がすでにオンになっている場合（アドホック署名されたアプリを再ビルドした後などによく発生します）、一度オフにしてから再度オンにするか、「-」で削除して /Applications/MacOver.app を再追加してください。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "若系統設定中已開啟 MacOver 開關但仍顯示未授權（本機重新編譯簽章後常見），請在“輔助使用”中先關閉再重新開啟，或選取 MacOver 按一下“-”移除後重新添加 /Applications/MacOver.app。"
           }
         }
       }
@@ -31894,6 +32248,12 @@
             "state": "translated",
             "value": "接続中のブリッジ"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已連接執行橋"
+          }
         }
       }
     },
@@ -31916,6 +32276,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "コピー済み"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已複製"
           }
         }
       }
@@ -31940,6 +32306,12 @@
             "state": "translated",
             "value": "MCP クライアント設定をコピー"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "複製 MCP 使用者端設定"
+          }
         }
       }
     },
@@ -31963,6 +32335,12 @@
             "state": "translated",
             "value": "ローカル MCP サーバーを有効にする"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "啓用本機 MCP 伺服器"
+          }
         }
       }
     },
@@ -31985,6 +32363,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "cover-use プラグインを書き出す…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "匯出 cover-use 外掛程式包…"
           }
         }
       }
@@ -32038,6 +32422,12 @@
             "state": "translated",
             "value": "許可をリクエスト"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請求授權"
+          }
         }
       }
     },
@@ -32060,6 +32450,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "エージェントと IDE の連携"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 與使用者端集成"
           }
         }
       }
@@ -32084,6 +32480,12 @@
             "state": "translated",
             "value": "アクセシビリティ設定を開く…"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟系統輔助使用設定…"
+          }
         }
       }
     },
@@ -32106,6 +32508,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "更新"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新整理"
           }
         }
       }
@@ -32130,6 +32538,12 @@
             "state": "translated",
             "value": "トークンや Cookie が AI コンテキストに誤って漏洩するのを防ぐため、デフォルトではオフにしてください。特権ヘルパーや KeyCover の秘密情報は一切公開されません。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "預設關閉以防令牌和 Cookie 洩露給 AI 上下文；提權 Helper 與 KeyCover 金鑰庫永遠不通過 MCP 暴露。"
+          }
         }
       }
     },
@@ -32152,6 +32566,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "セキュリティ境界"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全邊界"
           }
         }
       }
@@ -32176,6 +32596,12 @@
             "state": "translated",
             "value": "127.0.0.1 のみにバインドし、MacOver コンテナ内に 0600 権限のセッショントークンを作成します。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "僅綁定 127.0.0.1，並在 MacOver 容器內寫入 0600 權限會話令牌。"
+          }
         }
       }
     },
@@ -32198,6 +32624,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "MCP サーバー"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP 伺服器"
           }
         }
       }
@@ -32222,6 +32654,12 @@
             "state": "translated",
             "value": "リスナー状態"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "監聽狀態"
+          }
         }
       }
     },
@@ -32244,6 +32682,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "停止中"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已停止"
           }
         }
       }
@@ -32529,6 +32973,12 @@
             "state": "translated",
             "value": "解密"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解密"
+          }
         }
       }
     },
@@ -32551,6 +33001,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "直连"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直連"
           }
         }
       }
@@ -35460,7 +35916,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Normal"
+            "value": "標準"
           }
         },
         "ko": {
@@ -36092,6 +36548,12 @@
             "state": "translated",
             "value": "自動化ブリッジ（CoverUseBridge）"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動化執行橋（CoverUseBridge）"
+          }
         }
       }
     },
@@ -36115,6 +36577,12 @@
             "state": "translated",
             "value": "MacOver/MCP からの起動時に 60Hz タッチジェスチャと遮蔽のないウインドウスクリーンショットを提供するオプトインプラグインです。オフの場合、プラグインコードは一切配置されません。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按需啓用，用於在無系統輔助使用權限或需要 60Hz 觸控手勢與無遮擋截圖時加載。關閉時不會寫入目標應用程式目錄。"
+          }
         }
       }
     },
@@ -36137,6 +36605,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "プロセス内自動化ブリッジを有効にする"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "啓用程序內自動化橋"
           }
         }
       }
@@ -37693,6 +38167,18 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "MCP"
@@ -43561,6 +44047,18 @@
             "state": "translated",
             "value": "正在检测签名状态…"
           }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "署名ステータスを確認中…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在檢測簽章狀態…"
+          }
         }
       }
     },
@@ -46699,6 +47197,18 @@
             "state": "translated",
             "value": "应用缓存已清除"
           }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アプリキャッシュを消去しました"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "應用程式快取已清除"
+          }
         }
       }
     },
@@ -46721,6 +47231,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "診断ログをクリップボードにコピーしました"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "診斷日誌已複製到剪貼簿"
           }
         }
       }
@@ -46745,6 +47261,12 @@
             "state": "translated",
             "value": "クラシック"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "經典"
+          }
         }
       }
     },
@@ -46767,6 +47289,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "使い慣れた安定したインターフェースです。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "熟悉且穩定的界面。"
           }
         }
       }
@@ -46791,6 +47319,12 @@
             "state": "translated",
             "value": "クラシック（1.0.x）"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "經典界面（1.0.x）"
+          }
         }
       }
     },
@@ -46810,6 +47344,12 @@
           }
         },
         "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1.1 Beta"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "1.1 Beta"
@@ -46837,6 +47377,12 @@
             "state": "translated",
             "value": "コマンドセンター、ライブテレメトリ、拡張可能なアプリワークベンチ。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全新總覽、實時性能監控與模塊化應用程式詳情頁。"
+          }
         }
       }
     },
@@ -46859,6 +47405,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "MacOver 1.1 Beta プレビュー"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MacOver 1.1 Beta 預覽"
           }
         }
       }
@@ -46883,6 +47435,12 @@
             "state": "translated",
             "value": "クラシックインターフェースと 1.1 Beta プレビューを切り替えます"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在經典界面與 1.1 Beta 預覽之間切換"
+          }
         }
       }
     },
@@ -46905,6 +47463,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "インターフェース"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "界面"
           }
         }
       }
@@ -46929,6 +47493,12 @@
             "state": "translated",
             "value": "切り替えは即座に反映され、アプリ・設定・選択状態が維持されます。表示メニュー（⌃⌘U）からいつでも戻せます。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切換即時生效，並保留您的應用程式、設定與目前選擇。可隨時通過“顯示”選單（⌃⌘U）切換回來。"
+          }
         }
       }
     },
@@ -46951,6 +47521,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "インターフェース"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "界面"
           }
         }
       }
@@ -46975,6 +47551,12 @@
             "state": "translated",
             "value": "クラシックインターフェースに切り替え"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切換到經典界面"
+          }
         }
       }
     },
@@ -46998,6 +47580,12 @@
             "state": "translated",
             "value": "1.1 Beta プレビューに切り替え"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切換到 1.1 Beta 預覽"
+          }
         }
       }
     },
@@ -47014,6 +47602,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "macOS 阻止了 MacOver 访问该应用的沙盒容器目录（%@）。\n\n这通常是因为 MacOver 重新编译签名后，macOS 原有的隐私授权记录失效。请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选（或先关闭再重新开启）MacOver，或在终端执行以下命令重置授权后重试：\ntccutil reset All app.makedie.MacOver"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "macOS により、MacOver がこのアプリのサンドボックスコンテナ（%@）へアクセスできませんでした。\n\nこれは通常、MacOver の再署名後に macOS のプライバシー権限が無効になった場合に発生します。「システム設定」→「プライバシーとセキュリティ」→「フルディスクアクセス」で MacOver を有効化（または一度オフにして再度オン）にするか、ターミナルで次を実行してください：\ntccutil reset All app.makedie.MacOver"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "macOS 阻止了 MacOver 取用該應用程式的沙箱容器目錄（%@）。\n\n這通常是因為 MacOver 重新編譯簽章後，macOS 原有的隱私授權記錄失效。請在「系統設定 → 隱私與安全性 → 完全磁碟取用權限」中勾選（或先關閉再重新開啓）MacOver，或在終端機執行以下命令重設授權後重試：\ntccutil reset All app.makedie.MacOver"
           }
         }
       }
@@ -47032,6 +47632,18 @@
             "state": "translated",
             "value": "打开系统设置"
           }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "システム設定を開く"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟系統設定"
+          }
         }
       }
     },
@@ -47048,6 +47660,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "无法清除应用数据（系统权限受限）"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アプリデータを消去できません（権限が制限されています）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法清除應用程式資料（系統權限受限）"
           }
         }
       }
@@ -47420,6 +48044,12 @@
             "state": "translated",
             "value": "故障排查"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "疑難排解"
+          }
         }
       }
     },
@@ -47439,6 +48069,12 @@
           }
         },
         "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1.1 Beta"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "1.1 Beta"
@@ -47466,6 +48102,12 @@
             "state": "translated",
             "value": "正在采集样本…"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在採集樣本…"
+          }
         }
       }
     },
@@ -47488,6 +48130,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "遥测图表"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "遙測圖表"
           }
         }
       }
@@ -47512,6 +48160,12 @@
             "state": "translated",
             "value": "清空全部抓包记录"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空全部封包擷取記錄"
+          }
         }
       }
     },
@@ -47535,6 +48189,12 @@
             "state": "translated",
             "value": "清空 MCP 调用审计记录"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空 MCP 調用審計記錄"
+          }
         }
       }
     },
@@ -47554,6 +48214,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往 %@"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "前往 %@"
@@ -47581,6 +48247,12 @@
             "state": "translated",
             "value": "启动 %@"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "啓動 %@"
+          }
         }
       }
     },
@@ -47603,6 +48275,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "启动 MCP 服务器"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "啓動 MCP 伺服器"
           }
         }
       }
@@ -47627,6 +48305,12 @@
             "state": "translated",
             "value": "停止 MCP 服务器"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止 MCP 伺服器"
+          }
         }
       }
     },
@@ -47650,6 +48334,12 @@
             "state": "translated",
             "value": "打开 %@"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟 %@"
+          }
         }
       }
     },
@@ -47669,6 +48359,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出 %@"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "退出 %@"
@@ -47696,6 +48392,12 @@
             "state": "translated",
             "value": "安全模式：%@"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全模式：%@"
+          }
         }
       }
     },
@@ -47718,6 +48420,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "暂停实时遥测"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暫停實時遙測"
           }
         }
       }
@@ -47742,6 +48450,12 @@
             "state": "translated",
             "value": "恢复实时遥测"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢復實時遙測"
+          }
         }
       }
     },
@@ -47764,6 +48478,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "高级与严格模式"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "高級與嚴格模式"
           }
         }
       }
@@ -47788,6 +48508,12 @@
             "state": "translated",
             "value": "严格仿真、绕过、Discord 与故障排查"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "嚴格模擬、繞過、Discord 與疑難排解"
+          }
         }
       }
     },
@@ -47810,6 +48536,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "机型"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "機型"
           }
         }
       }
@@ -47834,6 +48566,12 @@
             "state": "translated",
             "value": "设备型号与向应用报告的 iOS 版本"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設備型號與向應用程式報告的 iOS 版本"
+          }
         }
       }
     },
@@ -47856,6 +48594,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "显示"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "顯示"
           }
         }
       }
@@ -47880,6 +48624,12 @@
             "state": "translated",
             "value": "分辨率、缩放、帧率与窗口行为"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解析度、縮放、影格率與視窗行為"
+          }
         }
       }
     },
@@ -47902,6 +48652,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "输入与键位"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "輸入與鍵位"
           }
         }
       }
@@ -47926,6 +48682,12 @@
             "state": "translated",
             "value": "键盘、鼠标与键位管理"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "鍵盤、滑鼠與鍵位管理"
+          }
         }
       }
     },
@@ -47949,6 +48711,12 @@
             "state": "translated",
             "value": "插件与 PlayTools"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外掛程式與 PlayTools"
+          }
         }
       }
     },
@@ -47971,6 +48739,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "PlayTools 注入、自定义插件与自动化桥接"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PlayTools 注入、自訂外掛程式與自動化橋接"
           }
         }
       }
@@ -48111,6 +48885,12 @@
             "state": "translated",
             "value": "运行数据采集"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "執行資料採集"
+          }
         }
       }
     },
@@ -48133,6 +48913,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "在应用内低开销采集帧率、GPU 与防护统计"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在應用程式內低開銷採集影格率、GPU 與防護統計"
           }
         }
       }
@@ -48157,6 +48943,12 @@
             "state": "translated",
             "value": "归因模块"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "歸因模塊"
+          }
         }
       }
     },
@@ -48179,6 +48971,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "代码签名"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代碼簽章"
           }
         }
       }
@@ -48203,6 +49001,12 @@
             "state": "translated",
             "value": "应用自身"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "應用程式自身"
+          }
         }
       }
     },
@@ -48225,6 +49029,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "Jetsam 内存终止"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jetsam 記憶體終止"
           }
         }
       }
@@ -48249,6 +49059,12 @@
             "state": "translated",
             "value": "PlayTools 挂钩"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PlayTools Hook"
+          }
         }
       }
     },
@@ -48271,6 +49087,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "未归类"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未歸類"
           }
         }
       }
@@ -48295,6 +49117,12 @@
             "state": "translated",
             "value": "用户插件"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用者外掛程式"
+          }
         }
       }
     },
@@ -48317,6 +49145,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "已复制"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已複製"
           }
         }
       }
@@ -48341,6 +49175,12 @@
             "state": "translated",
             "value": "复制摘要"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "複製摘要"
+          }
         }
       }
     },
@@ -48363,6 +49203,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "异常类型"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "異常類型"
           }
         }
       }
@@ -48387,6 +49233,12 @@
             "state": "translated",
             "value": "因代码签名或权限不匹配，macOS 终止了该进程。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "因代碼簽章或權限不匹配，macOS 終止了該程序。"
+          }
         }
       }
     },
@@ -48409,6 +49261,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "崩溃线程位于 iOS 应用主二进制或其自带框架内部。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "崩潰執行緒位於 iOS 應用程式主二進位或其自帶框架內部。"
           }
         }
       }
@@ -48433,6 +49291,12 @@
             "state": "translated",
             "value": "进程超出内存配额，被 Jetsam 终止。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "程序超出記憶體配額，被 Jetsam 終止。"
+          }
         }
       }
     },
@@ -48455,6 +49319,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "崩溃栈涉及 PlayTools 运行时，建议尝试安全模式或反馈此堆栈。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "崩潰棧涉及 PlayTools 執行階段，建議嘗試安全模式或反饋此堆棧。"
           }
         }
       }
@@ -48479,6 +49349,12 @@
             "state": "translated",
             "value": "未能匹配已知归因类别，请查看下方堆栈帧。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能匹配已知歸因類別，請查看下方堆棧影格。"
+          }
         }
       }
     },
@@ -48501,6 +49377,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "用户注入的动态库或插件可能是本次崩溃的原因。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用者注入的動態函式庫或外掛程式可能是本次崩潰的原因。"
           }
         }
       }
@@ -48525,6 +49407,12 @@
             "state": "translated",
             "value": "顶部堆栈帧"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "頂部堆棧影格"
+          }
         }
       }
     },
@@ -48547,6 +49435,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "进程"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "程序"
           }
         }
       }
@@ -48571,6 +49465,12 @@
             "state": "translated",
             "value": "终止原因"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "終止原因"
+          }
         }
       }
     },
@@ -48593,6 +49493,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "暂无近期 .ips 崩溃报告。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暫無近期 .ips 崩潰報告。"
           }
         }
       }
@@ -48617,6 +49523,12 @@
             "state": "translated",
             "value": "近期无崩溃报告"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "近期無崩潰報告"
+          }
         }
       }
     },
@@ -48640,6 +49552,12 @@
             "state": "translated",
             "value": "设备型号"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設備型號"
+          }
         }
       }
     },
@@ -48659,6 +49577,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "全部"
@@ -48686,6 +49610,12 @@
             "state": "translated",
             "value": "错误"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "錯誤"
+          }
         }
       }
     },
@@ -48705,6 +49635,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "警告"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "警告"
@@ -48732,6 +49668,12 @@
             "state": "translated",
             "value": "没有匹配的日志行"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沒有匹配的日誌行"
+          }
         }
       }
     },
@@ -48754,6 +49696,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "筛选会话日志…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "篩選會話日誌…"
           }
         }
       }
@@ -48778,6 +49726,12 @@
             "state": "translated",
             "value": "セッションログ"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "會話日誌"
+          }
         }
       }
     },
@@ -48797,6 +49751,12 @@
           }
         },
         "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "macOS"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "macOS"
@@ -48824,6 +49784,12 @@
             "state": "translated",
             "value": "诊断视图"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "診斷檢視"
+          }
         }
       }
     },
@@ -48846,6 +49812,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "崩溃归因"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "崩潰歸因"
           }
         }
       }
@@ -48870,6 +49842,12 @@
             "state": "translated",
             "value": "会话日志"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "會話日誌"
+          }
         }
       }
     },
@@ -48892,6 +49870,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "更新"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新整理"
           }
         }
       }
@@ -48916,6 +49900,12 @@
             "state": "translated",
             "value": "MacOver バージョン"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MacOver 版本"
+          }
         }
       }
     },
@@ -48938,6 +49928,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "帧率与兼容性"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "影格率與相容性"
           }
         }
       }
@@ -48962,6 +49958,12 @@
             "state": "translated",
             "value": "分辨率"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解析度"
+          }
         }
       }
     },
@@ -48984,6 +49986,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "缩放与 GPU 预算"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "縮放與 GPU 預算"
           }
         }
       }
@@ -49008,6 +50016,12 @@
             "state": "translated",
             "value": "窗口行为"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "視窗行為"
+          }
         }
       }
     },
@@ -49030,6 +50044,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "收起实时控制台"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收起實時控制台"
           }
         }
       }
@@ -49054,6 +50074,12 @@
             "state": "translated",
             "value": "展开实时控制台"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "展開實時控制台"
+          }
         }
       }
     },
@@ -49077,6 +50103,12 @@
             "state": "translated",
             "value": "没有正在运行的应用 · 拖入 .ipa 即可安装"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沒有正在執行的應用程式 · 拖入 .ipa 即可安裝"
+          }
         }
       }
     },
@@ -49096,6 +50128,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MITM"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "MITM"
@@ -49123,6 +50161,12 @@
             "state": "translated",
             "value": "关闭抽屉"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關閉抽屜"
+          }
         }
       }
     },
@@ -49145,6 +50189,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "打开应用详情"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟應用程式詳情"
           }
         }
       }
@@ -49169,6 +50219,12 @@
             "state": "translated",
             "value": "固定抽屉"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定抽屜"
+          }
         }
       }
     },
@@ -49188,6 +50244,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "快速查看"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "快速查看"
@@ -49215,6 +50277,12 @@
             "state": "translated",
             "value": "目录条目"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目錄條目"
+          }
         }
       }
     },
@@ -49237,6 +50305,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "显示 / 隐藏抽屉"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "顯示 / 隱藏抽屜"
           }
         }
       }
@@ -49261,6 +50335,12 @@
             "state": "translated",
             "value": "取消固定抽屉"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消固定抽屜"
+          }
         }
       }
     },
@@ -49283,6 +50363,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "MacOver 将签名并安装该 .ipa"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MacOver 將簽章並安裝該 .ipa"
           }
         }
       }
@@ -49307,6 +50393,12 @@
             "state": "translated",
             "value": "松开以安装"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "松開以安裝"
+          }
         }
       }
     },
@@ -49329,6 +50421,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "更改类别会重新签名应用包。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更改類別會重新簽章應用程式套件。"
           }
         }
       }
@@ -49353,6 +50451,12 @@
             "state": "translated",
             "value": "危险操作"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "危險操作"
+          }
         }
       }
     },
@@ -49375,6 +50479,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "卸载将移除应用及你选择清除的数据。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "卸載將移除應用程式及你選擇清除的資料。"
           }
         }
       }
@@ -49399,6 +50509,12 @@
             "state": "translated",
             "value": "文件与维护"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "檔案與維護"
+          }
         }
       }
     },
@@ -49421,6 +50537,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "崩溃报告 (.ips)"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "崩潰報告 (.ips)"
           }
         }
       }
@@ -49445,6 +50567,12 @@
             "state": "translated",
             "value": "控制与配置"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "控制與設定"
+          }
         }
       }
     },
@@ -49467,6 +50595,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "遥测与诊断"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "遙測與診斷"
           }
         }
       }
@@ -49491,6 +50625,12 @@
             "state": "translated",
             "value": "环境防护"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "環境防護"
+          }
         }
       }
     },
@@ -49513,6 +50653,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "空间占用"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "空間佔用"
           }
         }
       }
@@ -49537,6 +50683,12 @@
             "state": "translated",
             "value": "运行数据"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "執行資料"
+          }
         }
       }
     },
@@ -49559,6 +50711,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "キャプチャ数"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已擷取"
           }
         }
       }
@@ -49583,6 +50741,12 @@
             "state": "translated",
             "value": "ライブ"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "實時"
+          }
         }
       }
     },
@@ -49605,6 +50769,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "トラフィックモニターを開く"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟流量監視器"
           }
         }
       }
@@ -49629,6 +50799,12 @@
             "state": "translated",
             "value": "ポート"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "連接埠"
+          }
         }
       }
     },
@@ -49651,6 +50827,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "ライブトラフィック"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "實時流量"
           }
         }
       }
@@ -49675,6 +50857,12 @@
             "state": "translated",
             "value": "このウインドウのどこかに .ipa をドロップするか、読み込んで開始してください。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "將 .ipa 拖放到視窗任意位置，或匯入一個以開始使用。"
+          }
         }
       }
     },
@@ -49697,6 +50885,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "カード"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "卡片"
           }
         }
       }
@@ -49721,6 +50915,12 @@
             "state": "translated",
             "value": "テレメトリ表"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "遙測表"
+          }
         }
       }
     },
@@ -49743,6 +50943,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "別の検索語またはフィルタを試してください。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請嘗試其他搜尋詞或篩選條件。"
           }
         }
       }
@@ -49767,6 +50973,12 @@
             "state": "translated",
             "value": "一致する項目はありません"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無匹配結果"
+          }
         }
       }
     },
@@ -49789,6 +51001,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "ピン留め · 実行中"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "置頂 · 執行中"
           }
         }
       }
@@ -49813,6 +51031,12 @@
             "state": "translated",
             "value": "すべて"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部"
+          }
         }
       }
     },
@@ -49835,6 +51059,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "要注意"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需留意"
           }
         }
       }
@@ -49859,6 +51089,12 @@
             "state": "translated",
             "value": "実行中"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "執行中"
+          }
         }
       }
     },
@@ -49881,6 +51117,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "厳格"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "嚴格模式"
           }
         }
       }
@@ -49905,6 +51147,12 @@
             "state": "translated",
             "value": "アプリを検索"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜尋應用程式"
+          }
         }
       }
     },
@@ -49927,6 +51175,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "最近工具调用"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近工具調用"
           }
         }
       }
@@ -49951,6 +51205,12 @@
             "state": "translated",
             "value": "最近 MCP 工具调用记录（仅记录工具名与耗时，不含敏感内容）"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近 MCP 工具調用記錄（僅記錄工具名與耗時，不含敏感內容）"
+          }
         }
       }
     },
@@ -49973,6 +51233,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "自动化桥接端口"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動化橋接連接埠"
           }
         }
       }
@@ -49997,6 +51263,12 @@
             "state": "translated",
             "value": "本次会话尚未收到 MCP 工具调用。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本次會話尚未收到 MCP 工具調用。"
+          }
         }
       }
     },
@@ -50019,6 +51291,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "当前没有应用连接到自动化桥接。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目前沒有應用程式連接到自動化橋接。"
           }
         }
       }
@@ -50043,6 +51321,12 @@
             "state": "translated",
             "value": "要注意"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需留意"
+          }
         }
       }
     },
@@ -50065,6 +51349,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "PlayTools 未導入またはピクセル予算超過"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缺少 PlayTools 或超出像素預算"
           }
         }
       }
@@ -50089,6 +51379,12 @@
             "state": "translated",
             "value": "すべて正常です"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一切正常"
+          }
         }
       }
     },
@@ -50111,6 +51407,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "IPA カタログ"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "IPA 目錄"
           }
         }
       }
@@ -50135,6 +51437,12 @@
             "state": "translated",
             "value": "ソース"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "源"
+          }
         }
       }
     },
@@ -50157,6 +51465,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "实时帧率"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "實時影格率"
           }
         }
       }
@@ -50181,6 +51495,12 @@
             "state": "translated",
             "value": "インストール済み"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安裝"
+          }
         }
       }
     },
@@ -50203,6 +51523,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "ライブラリ内のアプリ"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "應用程式庫中的應用程式"
           }
         }
       }
@@ -50227,6 +51553,12 @@
             "state": "translated",
             "value": "平均ピクセル負荷"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "平均像素負載"
+          }
         }
       }
     },
@@ -50249,6 +51581,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "全アプリの平均"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所有應用程式的平均值"
           }
         }
       }
@@ -50273,6 +51611,12 @@
             "state": "translated",
             "value": "トラフィックセッション"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "流量會話"
+          }
         }
       }
     },
@@ -50295,6 +51639,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "キャプチャ済み"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已擷取"
           }
         }
       }
@@ -50319,6 +51669,12 @@
             "state": "translated",
             "value": "実行中"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "執行中"
+          }
         }
       }
     },
@@ -50341,6 +51697,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "アクティブセッション"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活躍會話"
           }
         }
       }
@@ -50365,6 +51727,12 @@
             "state": "translated",
             "value": "防护命中"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "防護命中"
+          }
         }
       }
     },
@@ -50387,6 +51755,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "内存占用"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "記憶體佔用"
           }
         }
       }
@@ -50411,6 +51785,12 @@
             "state": "translated",
             "value": "ショートカット、スクリプト、スケジュール実行"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "快捷指令、腳本與定時操作"
+          }
         }
       }
     },
@@ -50433,6 +51813,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "自動化ブリッジ"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動化橋接"
           }
         }
       }
@@ -50457,6 +51843,12 @@
             "state": "translated",
             "value": "利用可能"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可用"
+          }
         }
       }
     },
@@ -50479,6 +51871,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "予定"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "規劃中"
           }
         }
       }
@@ -50503,6 +51901,12 @@
             "state": "translated",
             "value": "プレビュー"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "預覽"
+          }
         }
       }
     },
@@ -50525,6 +51929,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "ホスト情報とライブセッションログ"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主機資訊與實時會話日誌"
           }
         }
       }
@@ -50549,6 +51959,12 @@
             "state": "translated",
             "value": "診断コンソール"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "診斷控制台"
+          }
         }
       }
     },
@@ -50571,6 +51987,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "ビジュアルキーマップ作成と共有"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可視化鍵位編輯與分享"
           }
         }
       }
@@ -50595,6 +52017,12 @@
             "state": "translated",
             "value": "キーマップスタジオ"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "鍵位編輯器"
+          }
         }
       }
     },
@@ -50617,6 +52045,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "AI エージェントによるアプリ操作と検査"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允許外部 AI 工具（如 Claude、Cursor）連接並操作應用程式"
           }
         }
       }
@@ -50641,6 +52075,12 @@
             "state": "translated",
             "value": "MCP サーバー"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP 伺服器"
+          }
         }
       }
     },
@@ -50663,6 +52103,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "查看运行中应用的帧率、CPU、内存、网络与防护状态"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看執行中應用程式的影格率、CPU、記憶體、網路與防護狀態"
           }
         }
       }
@@ -50687,6 +52133,12 @@
             "state": "translated",
             "value": "性能监控"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "性能監控"
+          }
         }
       }
     },
@@ -50709,6 +52161,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "アプリ別プロキシ、ルール、ライブ MITM セッション"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按應用程式管理代理、規則與實時 MITM 會話"
           }
         }
       }
@@ -50733,6 +52191,12 @@
             "state": "translated",
             "value": "ネットワークワークベンチ"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "網路與封包擷取"
+          }
         }
       }
     },
@@ -50755,6 +52219,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "PlayTools プラグインの検索と管理"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "發現並管理 PlayTools 外掛程式"
           }
         }
       }
@@ -50779,6 +52249,12 @@
             "state": "translated",
             "value": "プラグインハブ"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外掛程式中心"
+          }
         }
       }
     },
@@ -50801,6 +52277,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "このモジュールは MacOver 1.1 ロードマップに含まれており、ワークスペース内の位置が予約されています。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "該模塊已列入 MacOver 1.1 路線圖，其在工作區中的位置已預留。"
           }
         }
       }
@@ -50825,6 +52307,12 @@
             "state": "translated",
             "value": "今後の 1.1 ビルドで登場予定"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "將在後續 1.1 版本中推出"
+          }
         }
       }
     },
@@ -50844,6 +52332,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "健康告警"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "健康告警"
@@ -50871,6 +52365,12 @@
             "state": "translated",
             "value": "启动已安装的应用后，实时性能、GPU 与防护指标将在此持续展示。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "啓動已安裝的應用程式後，實時性能、GPU 與防護指標將在此持續展示。"
+          }
         }
       }
     },
@@ -50893,6 +52393,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "暂无活跃遥测会话"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暫無活躍遙測會話"
           }
         }
       }
@@ -50917,6 +52423,12 @@
             "state": "translated",
             "value": "活跃会话"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活躍會話"
+          }
         }
       }
     },
@@ -50939,6 +52451,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "点击运行中的应用查看详细性能数据"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按一下執行中的應用程式查看詳細性能資料"
           }
         }
       }
@@ -50963,6 +52481,12 @@
             "state": "translated",
             "value": "运行中应用"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "執行中應用程式"
+          }
         }
       }
     },
@@ -50985,6 +52509,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "实时采集中"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "實時採集中"
           }
         }
       }
@@ -51009,6 +52539,12 @@
             "state": "translated",
             "value": "全部会话"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部會話"
+          }
         }
       }
     },
@@ -51031,6 +52567,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "各アプリのルール、プロキシモード、MITM ポート"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每個應用程式的規則、代理模式與 MITM 連接埠"
           }
         }
       }
@@ -51055,6 +52597,12 @@
             "state": "translated",
             "value": "ネットワーク状態マトリクス"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "各應用程式網路狀態"
+          }
         }
       }
     },
@@ -51077,6 +52625,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "已拦截"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已封鎖"
           }
         }
       }
@@ -51101,6 +52655,12 @@
             "state": "translated",
             "value": "キャプチャ済み"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已擷取"
+          }
         }
       }
     },
@@ -51123,6 +52683,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "活跃连接"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活躍連接"
           }
         }
       }
@@ -51147,6 +52713,12 @@
             "state": "translated",
             "value": "プロキシ経由"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "經代理"
+          }
         }
       }
     },
@@ -51169,6 +52741,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "已改写"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已改寫"
           }
         }
       }
@@ -51193,6 +52771,12 @@
             "state": "translated",
             "value": "启用规则"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "啓用規則"
+          }
         }
       }
     },
@@ -51215,6 +52799,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "ライブセッション"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "實時會話"
           }
         }
       }
@@ -51239,6 +52829,12 @@
             "state": "translated",
             "value": "总流量"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "總流量"
+          }
         }
       }
     },
@@ -51261,6 +52857,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "网络视图"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "網路檢視"
           }
         }
       }
@@ -51285,6 +52887,12 @@
             "state": "translated",
             "value": "证书"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "憑證"
+          }
         }
       }
     },
@@ -51304,6 +52912,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代理"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "代理"
@@ -51331,6 +52945,12 @@
             "state": "translated",
             "value": "重写与 Mock"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改寫與 Mock"
+          }
         }
       }
     },
@@ -51353,6 +52973,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "规则"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "規則"
           }
         }
       }
@@ -51377,6 +53003,12 @@
             "state": "translated",
             "value": "实时流量"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "實時流量"
+          }
         }
       }
     },
@@ -51399,6 +53031,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "发送重放"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "發送重送"
           }
         }
       }
@@ -51423,6 +53061,12 @@
             "state": "translated",
             "value": "编辑并重放请求"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "編輯並重送請求"
+          }
         }
       }
     },
@@ -51445,6 +53089,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "动作类型"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "動作類型"
           }
         }
       }
@@ -51469,6 +53119,12 @@
             "state": "translated",
             "value": "新建重写规则"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建改寫規則"
+          }
         }
       }
     },
@@ -51488,6 +53144,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加字段修改"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "添加字段修改"
@@ -51515,6 +53177,12 @@
             "state": "translated",
             "value": "确认清空所有重写规则？"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認清空所有改寫規則？"
+          }
         }
       }
     },
@@ -51537,6 +53205,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "延迟 (毫秒)"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "延遲 (毫秒)"
           }
         }
       }
@@ -51561,6 +53235,12 @@
             "state": "translated",
             "value": "直接断开连接"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接斷開連接"
+          }
         }
       }
     },
@@ -51583,6 +53263,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "复制规则"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "複製規則"
           }
         }
       }
@@ -51607,6 +53293,12 @@
             "state": "translated",
             "value": "编辑重写规则"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "編輯改寫規則"
+          }
         }
       }
     },
@@ -51629,6 +53321,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "暂无结构化重写、Mock、重定向或故障注入规则。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暫無結構化改寫、Mock、重定向或故障注入規則。"
           }
         }
       }
@@ -51653,6 +53351,12 @@
             "state": "translated",
             "value": "启用"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "啓用"
+          }
         }
       }
     },
@@ -51675,6 +53379,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "查找内容"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尋找內容"
           }
         }
       }
@@ -51699,6 +53409,12 @@
             "state": "translated",
             "value": "网络延迟注入"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "網路延遲注入"
+          }
         }
       }
     },
@@ -51721,6 +53437,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "故障与断连注入"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "故障與斷連注入"
           }
         }
       }
@@ -51745,6 +53467,12 @@
             "state": "translated",
             "value": "JSON 路径补丁"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JSON 路徑補丁"
+          }
         }
       }
     },
@@ -51767,6 +53495,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "远程映射 (Map Remote)"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "遠端映射 (Map Remote)"
           }
         }
       }
@@ -51791,6 +53525,12 @@
             "state": "translated",
             "value": "自定义 Mock 响应"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自訂 Mock 回應"
+          }
         }
       }
     },
@@ -51814,6 +53554,12 @@
             "state": "translated",
             "value": "修改请求/响应头"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修改請求/回應標頭"
+          }
         }
       }
     },
@@ -51833,6 +53579,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTTP 重定向"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "HTTP 重定向"
@@ -51860,6 +53612,12 @@
             "state": "translated",
             "value": "Body 文本/正则替换"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Body 文本/正規替換"
+          }
         }
       }
     },
@@ -51882,6 +53640,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "规则名称"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "規則名稱"
           }
         }
       }
@@ -51906,6 +53670,12 @@
             "state": "translated",
             "value": "目标路径前缀"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目標路徑前綴"
+          }
         }
       }
     },
@@ -51928,6 +53698,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "生效阶段"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "生效階段"
           }
         }
       }
@@ -51952,6 +53728,12 @@
             "state": "translated",
             "value": "移除 Header (逗号分隔)"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除 Header (逗號分隔)"
+          }
         }
       }
     },
@@ -51974,6 +53756,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "替换为"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "替換為"
           }
         }
       }
@@ -51998,6 +53786,12 @@
             "state": "translated",
             "value": "设置 Header (每行 Name: Value)"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定 Header (每行 Name: Value)"
+          }
         }
       }
     },
@@ -52020,6 +53814,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "修改请求、响应或模拟接口返回，保存后立即对内置代理生效。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修改請求、回應或模擬接口返回，儲存後立即對內置代理生效。"
           }
         }
       }
@@ -52044,6 +53844,12 @@
             "state": "translated",
             "value": "目标 URL"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目標 URL"
+          }
         }
       }
     },
@@ -52066,6 +53872,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "重写与故障注入"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改寫與故障注入"
           }
         }
       }
@@ -52090,6 +53902,12 @@
             "state": "translated",
             "value": "URL 匹配模式（支持统一规则语法或子串）"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "URL 匹配模式（支持統一規則語法或子字串）"
+          }
         }
       }
     },
@@ -52113,6 +53931,12 @@
             "state": "translated",
             "value": "规则模拟测试 (Dry-Run)"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "規則模擬測試 (Dry-Run)"
+          }
         }
       }
     },
@@ -52132,6 +53956,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下移"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "下移"
@@ -52159,6 +53989,12 @@
             "state": "translated",
             "value": "上移"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上移"
+          }
         }
       }
     },
@@ -52181,6 +54017,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "ルール無効"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "規則關閉"
           }
         }
       }
@@ -52205,6 +54047,12 @@
             "state": "translated",
             "value": "ルール有効"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "規則開啓"
+          }
         }
       }
     },
@@ -52227,6 +54075,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "网络规则"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "網路規則"
           }
         }
       }
@@ -52251,6 +54105,12 @@
             "state": "translated",
             "value": "应用会话"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "應用程式會話"
+          }
         }
       }
     },
@@ -52273,6 +54133,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "1.1 ワークスペースに統合される拡張モジュール"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "內置工具與擴展功能"
           }
         }
       }
@@ -52297,6 +54163,12 @@
             "state": "translated",
             "value": "モジュール"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模塊"
+          }
         }
       }
     },
@@ -52319,6 +54191,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "MacOver から起動したライブセッション"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目前通過 MacOver 啓動的應用程式"
           }
         }
       }
@@ -52343,6 +54221,12 @@
             "state": "translated",
             "value": "実行中"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在執行"
+          }
         }
       }
     },
@@ -52365,6 +54249,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "テレメトリ"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "執行概覽"
           }
         }
       }
@@ -52389,6 +54279,12 @@
             "state": "translated",
             "value": "コマンドセンター"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "總覽"
+          }
         }
       }
     },
@@ -52408,6 +54304,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "操作"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "操作"
@@ -52435,6 +54337,12 @@
             "state": "translated",
             "value": "应用"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "應用程式"
+          }
         }
       }
     },
@@ -52458,6 +54366,12 @@
             "state": "translated",
             "value": "模块"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模塊"
+          }
         }
       }
     },
@@ -52477,6 +54391,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "前往"
@@ -52504,6 +54424,12 @@
             "state": "translated",
             "value": "移动"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移動"
+          }
         }
       }
     },
@@ -52526,6 +54452,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "执行"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "執行"
           }
         }
       }
@@ -52550,6 +54482,12 @@
             "state": "translated",
             "value": "打开 / 关闭"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟 / 關閉"
+          }
         }
       }
     },
@@ -52572,6 +54510,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "没有匹配的命令"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沒有匹配的命令"
           }
         }
       }
@@ -52596,6 +54540,12 @@
             "state": "translated",
             "value": "搜索应用、操作和模块…"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜尋應用程式、操作和模塊…"
+          }
         }
       }
     },
@@ -52618,6 +54568,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "搜索应用、操作、模块"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜尋應用程式、操作、模塊"
           }
         }
       }
@@ -52642,6 +54598,12 @@
             "state": "translated",
             "value": "模拟设备"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模擬設備"
+          }
         }
       }
     },
@@ -52664,6 +54626,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "CPU 与 I/O"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CPU 與 I/O"
           }
         }
       }
@@ -52688,6 +54656,12 @@
             "state": "translated",
             "value": "磁盘读取"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "磁碟讀取"
+          }
         }
       }
     },
@@ -52710,6 +54684,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "磁盘写入"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "磁碟寫入"
           }
         }
       }
@@ -52734,6 +54714,12 @@
             "state": "translated",
             "value": "渲染分辨率"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "渲染解析度"
+          }
         }
       }
     },
@@ -52757,6 +54743,12 @@
             "state": "translated",
             "value": "内存占用"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "記憶體佔用"
+          }
         }
       }
     },
@@ -52776,6 +54768,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "FPS 分布"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "FPS 分布"
@@ -52803,6 +54801,12 @@
             "state": "translated",
             "value": "当前会话中的帧率区间分布"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目前會話中的影格率區間分布"
+          }
         }
       }
     },
@@ -52825,6 +54829,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "帧时间 P99"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "影格時間 P99"
           }
         }
       }
@@ -52849,6 +54859,12 @@
             "state": "translated",
             "value": "帧率与帧时间"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "影格率與影格時間"
+          }
         }
       }
     },
@@ -52871,6 +54887,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "GPU 与着色器"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPU 與著色器"
           }
         }
       }
@@ -52895,6 +54917,12 @@
             "state": "translated",
             "value": "GPU 帧耗时"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPU 影格耗時"
+          }
         }
       }
     },
@@ -52918,6 +54946,12 @@
             "state": "translated",
             "value": "卡顿次数"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "卡頓次數"
+          }
         }
       }
     },
@@ -52937,6 +54971,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "宿主 CPU"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "宿主 CPU"
@@ -52964,6 +55004,12 @@
             "state": "translated",
             "value": "启动应用后即可查看实时帧率、GPU、内存与输入延迟。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "啓動應用程式後即可查看實時影格率、GPU、記憶體與輸入延遲。"
+          }
         }
       }
     },
@@ -52986,6 +55032,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "应用未运行"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "應用程式未執行"
           }
         }
       }
@@ -53010,6 +55062,12 @@
             "state": "translated",
             "value": "输入延迟 P95"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "輸入延遲 P95"
+          }
         }
       }
     },
@@ -53032,6 +55090,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "输入速率"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "輸入速率"
           }
         }
       }
@@ -53056,6 +55120,12 @@
             "state": "translated",
             "value": "输入与渲染表面"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "輸入與渲染表面"
+          }
         }
       }
     },
@@ -53078,6 +55148,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "Jetsam 压力"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jetsam 壓力"
           }
         }
       }
@@ -53102,6 +55178,12 @@
             "state": "translated",
             "value": "内核等待"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "內核等待"
+          }
         }
       }
     },
@@ -53124,6 +55206,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "逻辑尺寸"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "邏輯尺寸"
           }
         }
       }
@@ -53148,6 +55236,12 @@
             "state": "translated",
             "value": "逻辑写入"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "邏輯寫入"
+          }
         }
       }
     },
@@ -53170,6 +55264,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "最长编译耗时"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最長編譯耗時"
           }
         }
       }
@@ -53194,6 +55294,12 @@
             "state": "translated",
             "value": "内存与 Jetsam"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "記憶體與 Jetsam"
+          }
         }
       }
     },
@@ -53217,6 +55323,12 @@
             "state": "translated",
             "value": "当前应用未上报进程内数据（请确认已开启“运行数据采集”，并在更新 MacOver 后重启该应用）。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目前應用程式未上報程序內資料（請確認已開啓“執行資料採集”，並在更新 MacOver 後重啓該應用程式）。"
+          }
         }
       }
     },
@@ -53233,6 +55345,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "当前应用未使用 Metal 直接渲染画面，帧率显示为“—”属正常现象，CPU、内存与防护数据仍会正常采集。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このアプリは Metal 経由で直接描画していないため、FPS は「—」と表示されます。CPU、メモリ、および保護統計の更新は継続されます。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目前應用程式未使用 Metal 直接渲染畫面，影格率顯示為“—”屬正常現象，CPU、記憶體與防護資料仍會正常採集。"
           }
         }
       }
@@ -53253,6 +55377,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "峰值"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "峰值"
@@ -53280,6 +55410,12 @@
             "state": "translated",
             "value": "GPU 渲染负载"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPU 渲染負載"
+          }
         }
       }
     },
@@ -53302,6 +55438,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "已编译着色器"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已編譯著色器"
           }
         }
       }
@@ -53326,6 +55468,12 @@
             "state": "translated",
             "value": "模拟内存上限"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模擬記憶體上限"
+          }
         }
       }
     },
@@ -53348,6 +55496,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "目标 FPS"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目標 FPS"
           }
         }
       }
@@ -53372,6 +55526,12 @@
             "state": "translated",
             "value": "目标 %d FPS"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目標 %d FPS"
+          }
         }
       }
     },
@@ -53394,6 +55554,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "温控状态"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "溫控狀態"
           }
         }
       }
@@ -53418,6 +55584,12 @@
             "state": "translated",
             "value": "线程数"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "執行緒數"
+          }
         }
       }
     },
@@ -53440,6 +55612,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "GPU 几何负载"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPU 幾何負載"
           }
         }
       }
@@ -53464,6 +55642,12 @@
             "state": "translated",
             "value": "空闲唤醒"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "閒置喚醒"
+          }
         }
       }
     },
@@ -53486,6 +55670,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "PlayTools 运行时"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PlayTools 執行階段"
           }
         }
       }
@@ -53510,6 +55700,12 @@
             "state": "translated",
             "value": "诊断"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "診斷"
+          }
         }
       }
     },
@@ -53533,6 +55729,12 @@
             "state": "translated",
             "value": "应用库"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "應用程式庫"
+          }
         }
       }
     },
@@ -53552,6 +55754,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "MCP"
@@ -53579,6 +55787,12 @@
             "state": "translated",
             "value": "网络"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "網路"
+          }
         }
       }
     },
@@ -53601,6 +55815,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "总览"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "總覽"
           }
         }
       }
@@ -53625,6 +55845,12 @@
             "state": "translated",
             "value": "设置"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定"
+          }
         }
       }
     },
@@ -53644,6 +55870,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "商店"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "商店"
@@ -53671,6 +55903,12 @@
             "state": "translated",
             "value": "监控"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "監控"
+          }
         }
       }
     },
@@ -53693,6 +55931,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "インストールまたはダウンロード中"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在安裝或下載"
           }
         }
       }
@@ -53717,6 +55961,12 @@
             "state": "translated",
             "value": "確認中…"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在檢查…"
+          }
         }
       }
     },
@@ -53739,6 +55989,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "アプリ互換性"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "應用程式相容性"
           }
         }
       }
@@ -53763,6 +56019,12 @@
             "state": "translated",
             "value": "アプリはまだインストールされていません"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未安裝應用程式"
+          }
         }
       }
     },
@@ -53785,6 +56047,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld 個のアプリに確認が必要です"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 個應用程式需要留意"
           }
         }
       }
@@ -53809,6 +56077,12 @@
             "state": "translated",
             "value": "全 %lld 個のアプリは正常です"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部 %lld 個應用程式狀態良好"
+          }
         }
       }
     },
@@ -53831,6 +56105,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "システム準備状況"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系統就緒度"
           }
         }
       }
@@ -53855,6 +56135,12 @@
             "state": "translated",
             "value": "いくつかの項目に確認が必要です"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有幾項需要留意"
+          }
         }
       }
     },
@@ -53877,6 +56163,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "対応が必要です"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要處理"
           }
         }
       }
@@ -53901,6 +56193,12 @@
             "state": "translated",
             "value": "MacOver の準備が整いました"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MacOver 已就緒"
+          }
         }
       }
     },
@@ -53923,6 +56221,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "アプリの配置場所"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "應用程式位置"
           }
         }
       }
@@ -53947,6 +56251,12 @@
             "state": "translated",
             "value": "アプリケーションフォルダに移動"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請移至“應用程式”"
+          }
         }
       }
     },
@@ -53969,6 +56279,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "アプリケーションフォルダ内"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "位於“應用程式”"
           }
         }
       }
@@ -53993,6 +56309,12 @@
             "state": "translated",
             "value": "PlayTools ランタイム"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PlayTools 執行階段"
+          }
         }
       }
     },
@@ -54015,6 +56337,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "インストール済み"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安裝"
           }
         }
       }
@@ -54039,6 +56367,12 @@
             "state": "translated",
             "value": "未インストール"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未安裝"
+          }
         }
       }
     },
@@ -54061,6 +56395,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "署名モード"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "簽章模式"
           }
         }
       }
@@ -54085,6 +56425,12 @@
             "state": "translated",
             "value": "IPA ソース"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "IPA 源"
+          }
         }
       }
     },
@@ -54107,6 +56453,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld 個のソースを読み込めませんでした"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 個源加載失敗"
           }
         }
       }
@@ -54131,6 +56483,12 @@
             "state": "translated",
             "value": "有効なソースはありません"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未啓用任何源"
+          }
         }
       }
     },
@@ -54153,6 +56511,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld 個のソースが有効"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已啓用 %lld 個源"
           }
         }
       }
@@ -54177,6 +56541,12 @@
             "state": "translated",
             "value": "%2$lld 項目中 %1$lld 項目が正常"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%2$lld 項檢查中 %1$lld 項正常"
+          }
         }
       }
     },
@@ -54199,6 +56569,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "システム準備状況"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系統就緒度"
           }
         }
       }
@@ -54223,6 +56599,12 @@
             "state": "translated",
             "value": "打开性能"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟性能"
+          }
         }
       }
     },
@@ -54245,6 +56627,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "会话"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "會話"
           }
         }
       }
@@ -54269,6 +56657,12 @@
             "state": "translated",
             "value": "状态"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "狀態"
+          }
         }
       }
     },
@@ -54291,6 +56685,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "現在実行中のアプリはありません。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目前沒有正在執行的應用程式。"
           }
         }
       }
@@ -54315,6 +56715,12 @@
             "state": "translated",
             "value": "検索を消去"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除搜尋"
+          }
         }
       }
     },
@@ -54337,6 +56743,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "検索にフォーカス"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "聚焦搜尋"
           }
         }
       }
@@ -54361,6 +56773,12 @@
             "state": "translated",
             "value": "空闲时隐藏实时 Dock"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "閒置時隱藏實時 Dock"
+          }
         }
       }
     },
@@ -54383,6 +56801,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "已被严格仿真锁定"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已被嚴格模擬鎖定"
           }
         }
       }
@@ -54407,6 +56831,12 @@
             "state": "translated",
             "value": "コマンドセンターに予定モジュールを表示"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在總覽頁顯示規劃中的功能"
+          }
         }
       }
     },
@@ -54429,6 +56859,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "1.1 Beta プレビュー"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1.1 Beta 預覽"
           }
         }
       }
@@ -54453,6 +56889,12 @@
             "state": "translated",
             "value": "已拦截系统调用"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已封鎖系統調用"
+          }
         }
       }
     },
@@ -54475,6 +56917,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "dyld 与 ObjC"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "dyld 與 ObjC"
           }
         }
       }
@@ -54499,6 +56947,12 @@
             "state": "translated",
             "value": "代码签名与权限"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代碼簽章與權限"
+          }
         }
       }
     },
@@ -54521,6 +56975,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "文件与进程"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "檔案與程序"
           }
         }
       }
@@ -54545,6 +57005,12 @@
             "state": "translated",
             "value": "IOKit 与设备属性"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "IOKit 與設備屬性"
+          }
         }
       }
     },
@@ -54567,6 +57033,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "Metal 与显示"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metal 與顯示"
           }
         }
       }
@@ -54591,6 +57063,12 @@
             "state": "translated",
             "value": "Mach 与虚拟内存"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mach 與虛擬記憶體"
+          }
         }
       }
     },
@@ -54613,6 +57091,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "网络伪装"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "網路偽裝"
           }
         }
       }
@@ -54637,6 +57121,12 @@
             "state": "translated",
             "value": "传感器与输入"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "傳感器與輸入"
+          }
         }
       }
     },
@@ -54660,6 +57150,12 @@
             "state": "translated",
             "value": "内联 SVC"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "內聯 SVC"
+          }
         }
       }
     },
@@ -54679,6 +57175,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "sysctl"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "sysctl"
@@ -54706,6 +57208,12 @@
             "state": "translated",
             "value": "WebKit 与 JSC"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WebKit 與 JSC"
+          }
         }
       }
     },
@@ -54728,6 +57236,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "已丢弃 %d 条"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已丟棄 %d 條"
           }
         }
       }
@@ -54752,6 +57266,12 @@
             "state": "translated",
             "value": "最近拦截事件"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近封鎖事件"
+          }
         }
       }
     },
@@ -54774,6 +57294,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "检测到高频环境与完整性检查，防护层正在自动处理。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "檢測到高頻環境與完整性檢查，防護層正在自動處理。"
           }
         }
       }
@@ -54798,6 +57324,12 @@
             "state": "translated",
             "value": "本次会话仅检测到极少量环境查询。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本次會話僅檢測到極少量環境查詢。"
+          }
         }
       }
     },
@@ -54820,6 +57352,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "常规框架与 SDK 的环境检查均已正常处理。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "常規框架與 SDK 的環境檢查均已正常處理。"
           }
         }
       }
@@ -54844,6 +57382,12 @@
             "state": "translated",
             "value": "启动应用后可查看各类环境检测、系统调用拦截与 sysctl 查询统计。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "啓動應用程式後可查看各類環境檢測、系統調用封鎖與 sysctl 查詢統計。"
+          }
         }
       }
     },
@@ -54866,6 +57410,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "防护未运行"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "防護未執行"
           }
         }
       }
@@ -54890,6 +57440,12 @@
             "state": "translated",
             "value": "高频探测"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "高頻探測"
+          }
         }
       }
     },
@@ -54912,6 +57468,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "静默"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "靜默"
           }
         }
       }
@@ -54936,6 +57498,12 @@
             "state": "translated",
             "value": "常规 SDK"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "常規 SDK"
+          }
         }
       }
     },
@@ -54958,6 +57526,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "环境防护分类"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "環境防護分類"
           }
         }
       }
@@ -54982,6 +57556,12 @@
             "state": "translated",
             "value": "点击分类可展开查看各项检测的拦截次数"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按一下分類可展開查看各項檢測的封鎖次數"
+          }
         }
       }
     },
@@ -55004,6 +57584,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "暂未记录到事件。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暫未記錄到事件。"
           }
         }
       }
@@ -55028,6 +57614,12 @@
             "state": "translated",
             "value": "常规"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "常規"
+          }
         }
       }
     },
@@ -55047,6 +57639,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "安全"
@@ -55074,6 +57672,12 @@
             "state": "translated",
             "value": "%.1f 次/秒 安全检测"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%.1f 次/秒 安全檢測"
+          }
         }
       }
     },
@@ -55096,6 +57700,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "SVC 防护"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SVC 防護"
           }
         }
       }
@@ -55120,6 +57730,12 @@
             "state": "translated",
             "value": "SVC 累计"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SVC 累計"
+          }
         }
       }
     },
@@ -55142,6 +57758,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "SVC 拦截速率"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SVC 封鎖速率"
           }
         }
       }
@@ -55166,6 +57788,12 @@
             "state": "translated",
             "value": "高频 SVC 系统调用"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "高頻 SVC 系統調用"
+          }
         }
       }
     },
@@ -55188,6 +57816,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "高频 sysctl 查询"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "高頻 sysctl 查詢"
           }
         }
       }
@@ -55212,6 +57846,12 @@
             "state": "translated",
             "value": "累计拦截"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "累計封鎖"
+          }
         }
       }
     },
@@ -55234,6 +57874,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "コマンドセンター"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "總覽"
           }
         }
       }
@@ -55258,6 +57904,12 @@
             "state": "translated",
             "value": "モジュール"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模塊"
+          }
         }
       }
     },
@@ -55280,6 +57932,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "実行中"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "執行中"
           }
         }
       }
@@ -55304,6 +57962,12 @@
             "state": "translated",
             "value": "ソース"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "源"
+          }
         }
       }
     },
@@ -55326,6 +57990,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "ワークスペース"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作區"
           }
         }
       }
@@ -55350,6 +58020,12 @@
             "state": "translated",
             "value": "配置"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定"
+          }
         }
       }
     },
@@ -55373,6 +58049,12 @@
             "state": "translated",
             "value": "崩溃"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "崩潰"
+          }
         }
       }
     },
@@ -55392,6 +58074,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "健康"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "健康"
@@ -55419,6 +58107,12 @@
             "state": "translated",
             "value": "信息"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "資訊"
+          }
         }
       }
     },
@@ -55442,6 +58136,12 @@
             "state": "translated",
             "value": "网络"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "網路"
+          }
         }
       }
     },
@@ -55461,6 +58161,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "性能"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "性能"
@@ -55488,6 +58194,12 @@
             "state": "translated",
             "value": "运行"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "執行"
+          }
         }
       }
     },
@@ -55510,6 +58222,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "防护"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "防護"
           }
         }
       }
@@ -55534,6 +58252,12 @@
             "state": "translated",
             "value": "存储"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "存儲"
+          }
         }
       }
     },
@@ -55556,6 +58280,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "应用包"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "應用程式套件"
           }
         }
       }
@@ -55580,6 +58310,12 @@
             "state": "translated",
             "value": "二进制备份"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "二進位備份"
+          }
         }
       }
     },
@@ -55602,6 +58338,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "磁盘空间分布"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "磁碟空間分布"
           }
         }
       }
@@ -55626,6 +58368,12 @@
             "state": "translated",
             "value": "缓存"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "快取"
+          }
         }
       }
     },
@@ -55648,6 +58396,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "扫描应用包、容器数据、缓存与着色器以查看磁盘占用。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "掃描應用程式套件、容器資料、快取與著色器以查看磁碟佔用。"
           }
         }
       }
@@ -55672,6 +58426,12 @@
             "state": "translated",
             "value": "尚未扫描存储"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未掃描存儲"
+          }
         }
       }
     },
@@ -55694,6 +58454,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "沙盒数据"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沙箱資料"
           }
         }
       }
@@ -55718,6 +58484,12 @@
             "state": "translated",
             "value": "配置元数据"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定元資料"
+          }
         }
       }
     },
@@ -55740,6 +58512,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "Metal 着色器缓存"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metal 著色器快取"
           }
         }
       }
@@ -55764,6 +58542,12 @@
             "state": "translated",
             "value": "总计"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "總計"
+          }
         }
       }
     },
@@ -55786,6 +58570,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "カタログ"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目錄"
           }
         }
       }
@@ -55810,6 +58600,12 @@
             "state": "translated",
             "value": "インストール済み"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安裝"
+          }
         }
       }
     },
@@ -55832,6 +58628,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "ソース"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "源"
           }
         }
       }
@@ -55856,6 +58658,12 @@
             "state": "translated",
             "value": "アップデート"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可更新"
+          }
         }
       }
     },
@@ -55878,6 +58686,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "すべて"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部"
           }
         }
       }
@@ -55902,6 +58716,12 @@
             "state": "translated",
             "value": "インストール済み"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安裝"
+          }
         }
       }
     },
@@ -55924,6 +58744,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "未インストール"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未安裝"
           }
         }
       }
@@ -55948,6 +58774,12 @@
             "state": "translated",
             "value": "アップデート"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可更新"
+          }
         }
       }
     },
@@ -55971,6 +58803,12 @@
             "state": "translated",
             "value": "カタログを検索"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜尋目錄"
+          }
         }
       }
     },
@@ -55990,6 +58828,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加源"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "添加源"
@@ -56017,6 +58861,12 @@
             "state": "translated",
             "value": "管理源"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理源"
+          }
         }
       }
     },
@@ -56036,6 +58886,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除源"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "移除源"
@@ -56063,6 +58919,12 @@
             "state": "translated",
             "value": "添加、启用或移除 IPA 目录源"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加、啓用或移除 IPA 目錄源"
+          }
         }
       }
     },
@@ -56085,6 +58947,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "未インストール"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未安裝"
           }
         }
       }
@@ -56109,6 +58977,12 @@
             "state": "translated",
             "value": "实时性能"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "實時性能"
+          }
         }
       }
     },
@@ -56131,6 +59005,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "防护 / 流量"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "防護 / 流量"
           }
         }
       }
@@ -56155,6 +59035,12 @@
             "state": "translated",
             "value": "CPU 占用"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CPU 佔用"
+          }
         }
       }
     },
@@ -56177,6 +59063,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "渲染帧率"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "渲染影格率"
           }
         }
       }
@@ -56201,6 +59093,12 @@
             "state": "translated",
             "value": "帧时间 P95"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "影格時間 P95"
+          }
         }
       }
     },
@@ -56224,6 +59122,12 @@
             "state": "translated",
             "value": "GPU / 着色器"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPU / 著色器"
+          }
         }
       }
     },
@@ -56243,6 +59147,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "宿主 GPU"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "宿主 GPU"
@@ -56270,6 +59180,12 @@
             "state": "translated",
             "value": "启动应用后可查看实时帧率、CPU、内存与环境防护数据。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "啓動應用程式後可查看實時影格率、CPU、記憶體與環境防護資料。"
+          }
         }
       }
     },
@@ -56293,6 +59209,12 @@
             "state": "translated",
             "value": "输入延迟"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "輸入延遲"
+          }
         }
       }
     },
@@ -56312,6 +59234,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jetsam %d%%"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "Jetsam %d%%"
@@ -56339,6 +59267,12 @@
             "state": "translated",
             "value": "上次启动耗时"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上次啓動耗時"
+          }
         }
       }
     },
@@ -56361,6 +59295,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "快速路径"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "快速路徑"
           }
         }
       }
@@ -56385,6 +59325,12 @@
             "state": "translated",
             "value": "已校验"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已驗證"
+          }
         }
       }
     },
@@ -56407,6 +59353,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "内存占用"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "記憶體佔用"
           }
         }
       }
@@ -56431,6 +59383,12 @@
             "state": "translated",
             "value": "进程 ID"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "程序 ID"
+          }
         }
       }
     },
@@ -56454,6 +59412,12 @@
             "state": "translated",
             "value": "放行该主机"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允許該主機"
+          }
         }
       }
     },
@@ -56473,6 +59437,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已生效修改"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "已生效修改"
@@ -56500,6 +59470,12 @@
             "state": "translated",
             "value": "拦截该主机"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "封鎖該主機"
+          }
         }
       }
     },
@@ -56522,6 +59498,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "复制为 cURL"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "複製為 cURL"
           }
         }
       }
@@ -56546,6 +59528,12 @@
             "state": "translated",
             "value": "复制 URL"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "複製 URL"
+          }
         }
       }
     },
@@ -56568,6 +59556,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "耗时"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "耗時"
           }
         }
       }
@@ -56592,6 +59586,12 @@
             "state": "translated",
             "value": "编辑并重放…"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "編輯並重送…"
+          }
         }
       }
     },
@@ -56614,6 +59614,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "主机"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主機"
           }
         }
       }
@@ -56638,6 +59644,12 @@
             "state": "translated",
             "value": "图片预览"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "圖片預覽"
+          }
         }
       }
     },
@@ -56660,6 +59672,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "加入 MITM 解密主机"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加入 MITM 解密主機"
           }
         }
       }
@@ -56713,6 +59731,12 @@
             "state": "translated",
             "value": "方法"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方法"
+          }
         }
       }
     },
@@ -56735,6 +59759,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "加入 MITM 解密名单"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加入 MITM 解密名單"
           }
         }
       }
@@ -56759,6 +59789,12 @@
             "state": "translated",
             "value": "从响应创建 Mock 规则"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "從回應建立 Mock 規則"
+          }
         }
       }
     },
@@ -56781,6 +59817,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "绕过 MITM（直连透传）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "繞過 MITM（直連透傳）"
           }
         }
       }
@@ -56805,6 +59847,12 @@
             "state": "translated",
             "value": "原始请求头"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原始請求標頭"
+          }
         }
       }
     },
@@ -56827,6 +59875,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "原始响应头"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原始回應標頭"
           }
         }
       }
@@ -56851,6 +59905,12 @@
             "state": "translated",
             "value": "路径"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "路徑"
+          }
         }
       }
     },
@@ -56874,6 +59934,12 @@
             "state": "translated",
             "value": "重放请求"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重送請求"
+          }
         }
       }
     },
@@ -56893,6 +59959,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "大小"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "大小"
@@ -56920,6 +59992,12 @@
             "state": "translated",
             "value": "状态"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "狀態"
+          }
         }
       }
     },
@@ -56942,6 +60020,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "改写对比"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改寫對比"
           }
         }
       }
@@ -56966,6 +60050,12 @@
             "state": "translated",
             "value": "Query 参数"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Query 參數"
+          }
         }
       }
     },
@@ -56988,6 +60078,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "WS 帧"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WS 影格"
           }
         }
       }
@@ -57012,6 +60108,12 @@
             "state": "translated",
             "value": "时间"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "時間"
+          }
         }
       }
     },
@@ -57034,6 +60136,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "该连接暂未捕获到 WebSocket 数据帧。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "該連接暫未擷取到 WebSocket 資料影格。"
           }
         }
       }
@@ -57875,6 +60983,354 @@
           "stringUnit": {
             "state": "translated",
             "value": "拡張フォルダを開く"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.defaultName": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Rewrite Rule"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建重写规则"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新增改寫規則"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新規リライトルール"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.copyFormat": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ Copy"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 副本"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 複本"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ コピー"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.quickMockName": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mock %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模拟 %@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模擬 %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モック %@"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.jsonOp.set": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SET"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设置"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.jsonOp.remove": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "REMOVE"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "削除"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.jsonPath": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JSON Path"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JSON 路径"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JSON 路徑"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JSON パス"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.jsonValue": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Value (JSON)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "值 (JSON)"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "值 (JSON)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "値 (JSON)"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.scheme": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scheme"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "协议"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通訊協定"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキーム"
+          }
+        }
+      }
+    },
+    "v11.network.rewrites.port": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Port"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "端口"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "連接埠"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ポート"
+          }
+        }
+      }
+    },
+    "v11.network.rules.rewritesMatched": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rewrites: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "匹配重写：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "符合改寫：%@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リライト：%@"
+          }
+        }
+      }
+    },
+    "sim.location.searchResultFallback": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Result"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索结果"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜尋結果"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "検索結果"
+          }
+        }
+      }
+    },
+    "sim.location.pinned": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pinned"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已标记"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已釘選"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ピン留め"
           }
         }
       }

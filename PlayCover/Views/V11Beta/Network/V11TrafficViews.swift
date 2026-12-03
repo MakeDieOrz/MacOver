@@ -93,6 +93,7 @@ enum V11TrafficModel {
 struct V11TrafficBrowser: View {
     @Environment(AppsVM.self) private var appsVM
     @Environment(MITMProxyCoordinator.self) private var mitm
+    @Environment(\.locale) private var locale
     @Environment(PlayCoverDependencies.self) private var dependencies
 
     let entries: [MITMCaptureEntry]
@@ -280,7 +281,7 @@ struct V11TrafficBrowser: View {
         }
         Button("v11.traffic.mockFromResponse", systemImage: "wand.and.stars") {
             guard let app else { return }
-            let rule = V11RewriteStudio.makeQuickMockRule(from: entry)
+            let rule = V11RewriteStudio.makeQuickMockRule(from: entry, locale: locale)
             updateAppSettings(app) { data in
                 data.networkRewriteRules.append(rule)
             }
@@ -354,11 +355,15 @@ struct V11TrafficBrowser: View {
         panel.allowedContentTypes = [UTType(filenameExtension: "har") ?? .json, .json]
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            Task { @MainActor in
+            let store = mitm.captureStore(for: bundleID)
+            Task.detached(priority: .userInitiated) {
                 do {
-                    try mitm.exportHAR(for: bundleID).write(to: url, options: .atomic)
+                    let data = try store.exportHAR()
+                    try data.write(to: url, options: .atomic)
                 } catch {
-                    PlayCoverDiagnostics.reportError(error)
+                    await MainActor.run {
+                        PlayCoverDiagnostics.reportError(error)
+                    }
                 }
             }
         }

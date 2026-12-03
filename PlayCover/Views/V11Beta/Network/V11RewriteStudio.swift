@@ -12,6 +12,7 @@ import SwiftUI
 
 struct V11RewriteStudio: View {
     @Environment(MITMProxyCoordinator.self) private var mitm
+    @Environment(\.locale) private var locale
 
     var app: PlayApp
     @Bindable var settings: AppSettings
@@ -74,7 +75,7 @@ struct V11RewriteStudio: View {
             Button {
                 isCreatingNew = true
                 editingRule = NetworkRewriteRule(
-                    name: "New Rewrite Rule",
+                    name: MCLocalizer.localized("v11.network.rewrites.defaultName", locale: locale),
                     enabled: true,
                     matcher: NetworkRewriteMatcher(urlPattern: "", methods: [], statusCodes: []),
                     action: .modifyHeaders(phase: .response, set: ["X-MacOver": "1"], remove: [])
@@ -144,7 +145,7 @@ struct V11RewriteStudio: View {
             Button {
                 var clone = rule
                 clone.id = UUID()
-                clone.name += " Copy"
+                clone.name = MCLocalizer.format("v11.network.rewrites.copyFormat", locale: locale, clone.name)
                 saveRule(clone)
             } label: {
                 Image(systemName: "plus.square.on.square")
@@ -218,7 +219,10 @@ struct V11RewriteStudio: View {
         return parts.joined(separator: " ")
     }
 
-    static func makeQuickMockRule(from entry: MITMCaptureEntry) -> NetworkRewriteRule {
+    static func makeQuickMockRule(
+        from entry: MITMCaptureEntry,
+        locale: Locale = .current
+    ) -> NetworkRewriteRule {
         let decodedBody: String
         if let raw = entry.responseBody, !raw.isEmpty {
             let decoded = HTTPBodyDecoder.decode(raw, headers: entry.responseHeaders)
@@ -236,7 +240,11 @@ struct V11RewriteStudio: View {
         let cleanPath = entry.path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? entry.path
         let pattern = "||\(entry.host)\(cleanPath)"
         return NetworkRewriteRule(
-            name: "Mock \(entry.method) \(entry.host)\(cleanPath)",
+            name: MCLocalizer.format(
+                "v11.network.rewrites.quickMockName",
+                locale: locale,
+                "\(entry.method) \(entry.host)\(cleanPath)"
+            ),
             enabled: true,
             matcher: NetworkRewriteMatcher(urlPattern: pattern, methods: [entry.method], statusCodes: []),
             action: .mockResponse(
@@ -536,16 +544,16 @@ struct V11RewriteRuleEditorSheet: View {
             ForEach($jsonOps) { $row in
                 HStack(spacing: MCSpacing.xSmall) {
                     Picker("", selection: $row.op) {
-                        Text("SET").tag(JSONBodyPatchOp.Operation.set)
-                        Text("REMOVE").tag(JSONBodyPatchOp.Operation.remove)
+                        Text("v11.network.rewrites.jsonOp.set").tag(JSONBodyPatchOp.Operation.set)
+                        Text("v11.network.rewrites.jsonOp.remove").tag(JSONBodyPatchOp.Operation.remove)
                     }
                     .labelsHidden()
                     .frame(width: 96)
-                    TextField("path", text: $row.path)
+                    TextField("v11.network.rewrites.jsonPath", text: $row.path)
                         .textFieldStyle(.roundedBorder)
                         .font(MCTypography.captionMono)
                     if row.op == .set {
-                        TextField("valueJSON", text: $row.valueJSON)
+                        TextField("v11.network.rewrites.jsonValue", text: $row.valueJSON)
                             .textFieldStyle(.roundedBorder)
                             .font(MCTypography.captionMono)
                     }
@@ -577,7 +585,7 @@ struct V11RewriteRuleEditorSheet: View {
             }
         case .mapRemote:
             HStack(spacing: MCSpacing.small) {
-                labeledField("Scheme") {
+                labeledField("v11.network.rewrites.scheme") {
                     TextField("", text: $mapScheme, prompt: Text(verbatim: "http"))
                         .textFieldStyle(.roundedBorder)
                 }
@@ -585,7 +593,7 @@ struct V11RewriteRuleEditorSheet: View {
                     TextField("", text: $mapHost, prompt: Text(verbatim: "127.0.0.1"))
                         .textFieldStyle(.roundedBorder)
                 }
-                labeledField("Port") {
+                labeledField("v11.network.rewrites.port") {
                     TextField("", text: $mapPortText, prompt: Text(verbatim: "8080"))
                         .textFieldStyle(.roundedBorder)
                 }

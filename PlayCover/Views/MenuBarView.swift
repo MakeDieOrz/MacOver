@@ -100,6 +100,7 @@ struct PlayCoverViewMenuView: Commands {
                 navState.showInspector.toggle()
             }
             .keyboardShortcut("I", modifiers: .command)
+            .disabled(dependencies.uiPreferences.uiMode.isNextGen && !navState.isDrawerAvailable)
 
             if navState.configTargetID != nil {
                 Button("sidebar.backToLibrary", systemImage: "chevron.left") {
@@ -117,15 +118,20 @@ struct PlayCoverViewMenuView: Commands {
                 LocalDataCache.shared.cleanAll()
                 dependencies.cacher.removeImageCache()
 
-                if let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
-                   let bundleID = Bundle.main.bundleIdentifier {
-                    FileManager.default.delete(at: cacheDir.appendingPathComponent(bundleID)
-                        .appendingPathComponent("Image Cache"))
+                let deps = dependencies
+                Task.detached(priority: .utility) {
+                    if let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
+                       let bundleID = Bundle.main.bundleIdentifier {
+                        FileManager.default.delete(at: cacheDir.appendingPathComponent(bundleID)
+                            .appendingPathComponent("Image Cache"))
+                    }
+                    await MainActor.run {
+                        deps.toastVM.showToast(
+                            toastType: .notice,
+                            toastDetails: NSLocalizedString("toast.cacheCleared", comment: "")
+                        )
+                    }
                 }
-                dependencies.toastVM.showToast(
-                    toastType: .notice,
-                    toastDetails: NSLocalizedString("toast.cacheCleared", comment: "")
-                )
             }
             .keyboardShortcut("R", modifiers: [.command, .shift])
             Divider()

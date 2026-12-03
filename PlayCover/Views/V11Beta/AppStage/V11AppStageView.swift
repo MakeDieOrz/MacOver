@@ -70,6 +70,7 @@ struct V11AppStageView: View {
             hasPlayTools: $hasPlayTools,
             blockingTask: $blockingTask,
             currentSection: shell.configureSection,
+            sectionNonce: shell.configureSectionNonce,
             selectTab: { tab, section in
                 withAnimation(.snappy(duration: 0.18)) {
                     shell.selectStageTab(tab, section: section, navState: navState)

@@ -29,6 +29,9 @@ struct ConfigNetworkPane: View {
     @State private var editingText = ""
     @State private var certificates: [AppCertificateRecord] = []
     @State private var showClearRulesConfirm = false
+    @State private var editingRewriteRule: NetworkRewriteRule?
+    @State private var isCreatingRewriteRule = false
+    @State private var showClearRewritesConfirm = false
 
     private var bundleID: String {
         app.info.bundleIdentifier
@@ -122,6 +125,7 @@ struct ConfigNetworkPane: View {
         Form {
             proxyAndMITMSection
             customCertificatesSection
+            rewriteRulesSection
             rulesToggleSection(stats: stats)
 
             Section {
@@ -151,7 +155,7 @@ struct ConfigNetworkPane: View {
                 }
                 .onMove { src, dst in
                     guard trimmedQuery.isEmpty else { return }
-                    settings.update { $0.blockedURLPatterns.move(fromOffsets: src, toOffset: dst) }
+                    updateAndSyncLive { $0.blockedURLPatterns.move(fromOffsets: src, toOffset: dst) }
                 }
             }
         }
@@ -161,12 +165,31 @@ struct ConfigNetworkPane: View {
         .onChange(of: mitmCoordinator.certificateRevisions[bundleID] ?? 0) { _, _ in
             reloadCertificates()
         }
+        .sheet(item: $editingRewriteRule) { draft in
+            V11RewriteRuleEditorSheet(
+                initialRule: draft,
+                isNew: isCreatingRewriteRule,
+                onSave: { saved in
+                    saveRewriteRule(saved)
+                    editingRewriteRule = nil
+                },
+                onCancel: {
+                    editingRewriteRule = nil
+                }
+            )
+        }
         .alert("confirm.clearNetworkRules.title", isPresented: $showClearRulesConfirm) {
             Button("button.Cancel", role: .cancel) {}
             Button("settings.network.clear", role: .destructive) {
                 editingIndex = nil
                 editingText = ""
-                settings.update { $0.blockedURLPatterns.removeAll() }
+                updateAndSyncLive { $0.blockedURLPatterns.removeAll() }
+            }
+        }
+        .alert("v11.network.rewrites.clearConfirm", isPresented: $showClearRewritesConfirm) {
+            Button("button.Cancel", role: .cancel) {}
+            Button("settings.network.clear", role: .destructive) {
+                updateAndSyncLive { $0.networkRewriteRules.removeAll() }
             }
         }
     }
@@ -237,11 +260,27 @@ struct ConfigNetworkPane: View {
                     }
                 }
 
-                Toggle("settings.network.captureBodies", isOn: $settings.settings.mitmCaptureBodies)
+                Toggle(
+                    "settings.network.captureBodies",
+                    isOn: Binding(
+                        get: { settings.settings.mitmCaptureBodies },
+                        set: { newValue in
+                            updateAndSyncLive { $0.mitmCaptureBodies = newValue }
+                        }
+                    )
+                )
             }
 
             if certsOrMITMActive {
-                Toggle("settings.network.mitmAllHosts", isOn: $settings.settings.mitmAllHosts)
+                Toggle(
+                    "settings.network.mitmAllHosts",
+                    isOn: Binding(
+                        get: { settings.settings.mitmAllHosts },
+                        set: { newValue in
+                            updateAndSyncLive { $0.mitmAllHosts = newValue }
+                        }
+                    )
+                )
 
                 if !settings.settings.mitmAllHosts {
                     mitmHostsEditor
@@ -307,7 +346,7 @@ struct ConfigNetworkPane: View {
                             .font(.system(.caption, design: .monospaced))
                         Spacer()
                         Button(role: .destructive) {
-                            settings.update { updated in
+                            updateAndSyncLive { updated in
                                 updated.mitmHostPatterns.removeAll { $0 == hostPattern }
                             }
                         } label: {
@@ -434,11 +473,26 @@ struct ConfigNetworkPane: View {
 
     private func rulesToggleSection(stats: NetworkRuleStats) -> some View {
         Section {
-            Toggle(isOn: $settings.settings.enableNetworkRules) {
+            Toggle(
+                isOn: Binding(
+                    get: { settings.settings.enableNetworkRules },
+                    set: { newValue in
+                        updateAndSyncLive { $0.enableNetworkRules = newValue }
+                    }
+                )
+            ) {
                 restartLabel("settings.network.enable")
             }
-            Toggle("settings.network.mock200", isOn: $settings.settings.networkBlockMock200)
-                .disabled(!settings.settings.enableNetworkRules)
+            Toggle(
+                "settings.network.mock200",
+                isOn: Binding(
+                    get: { settings.settings.networkBlockMock200 },
+                    set: { newValue in
+                        updateAndSyncLive { $0.networkBlockMock200 = newValue }
+                    }
+                )
+            )
+            .disabled(!settings.settings.enableNetworkRules)
             LabeledContent("config.pane.network") {
                 Text(String(
                     format: ConfigLabelFormatter.localized("settings.network.stats", locale: locale),
@@ -450,6 +504,143 @@ struct ConfigNetworkPane: View {
                 .foregroundStyle(.secondary)
             }
         }
+    }
+
+    private var rewriteRulesSection: some View {
+        let rewriteRules = settings.settings.networkRewriteRules
+        let enabledCount = rewriteRules.filter(\.enabled).count
+
+        return Section {
+            HStack(spacing: 8) {
+                Text("\(enabledCount)/\(rewriteRules.count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    isCreatingRewriteRule = true
+                    editingRewriteRule = NetworkRewriteRule(
+                        name: MCLocalizer.localized("v11.network.rewrites.defaultName", locale: locale),
+                        enabled: true,
+                        matcher: NetworkRewriteMatcher(urlPattern: "", methods: [], statusCodes: []),
+                        action: .modifyHeaders(phase: .response, set: ["X-MacOver": "1"], remove: [])
+                    )
+                } label: {
+                    Label("v11.network.rewrites.add", systemImage: "plus")
+                }
+                if !rewriteRules.isEmpty {
+                    Button(role: .destructive) {
+                        showClearRewritesConfirm = true
+                    } label: {
+                        Label("settings.network.clear", systemImage: "trash")
+                    }
+                }
+            }
+
+            if rewriteRules.isEmpty {
+                Text("v11.network.rewrites.empty")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(rewriteRules) { rule in
+                    rewriteRuleRow(rule)
+                }
+            }
+        } header: {
+            Text("v11.network.rewrites.title")
+        } footer: {
+            Text("v11.network.rewrites.subtitle")
+        }
+    }
+
+    private func rewriteRuleRow(_ rule: NetworkRewriteRule) -> some View {
+        HStack(spacing: 8) {
+            Toggle("", isOn: Binding(
+                get: { rule.enabled },
+                set: { isOn in
+                    updateAndSyncLive { data in
+                        if let idx = data.networkRewriteRules.firstIndex(where: { $0.id == rule.id }) {
+                            data.networkRewriteRules[idx].enabled = isOn
+                        }
+                    }
+                }
+            ))
+            .toggleStyle(.checkbox)
+            .labelsHidden()
+            .accessibilityLabel(rule.name)
+
+            Text(V11RewriteStudio.badgeLabel(for: rule.action))
+                .font(.caption2.monospaced().weight(.semibold))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Color.secondary.opacity(0.14)))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(rule.name)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(rule.enabled ? .primary : .secondary)
+                    .lineLimit(1)
+                Text(V11RewriteStudio.matcherSummary(rule.matcher))
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                isCreatingRewriteRule = false
+                editingRewriteRule = rule
+            } label: {
+                Image(systemName: "pencil")
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(rule.name)
+
+            Button {
+                var clone = rule
+                clone.id = UUID()
+                clone.name = MCLocalizer.format("v11.network.rewrites.copyFormat", locale: locale, clone.name)
+                saveRewriteRule(clone)
+            } label: {
+                Image(systemName: "plus.square.on.square")
+            }
+            .buttonStyle(.borderless)
+            .help("v11.network.rewrites.duplicate")
+
+            Button(role: .destructive) {
+                updateAndSyncLive { data in
+                    data.networkRewriteRules.removeAll { $0.id == rule.id }
+                }
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(rule.name)
+        }
+    }
+
+    private func saveRewriteRule(_ rule: NetworkRewriteRule) {
+        updateAndSyncLive { data in
+            if let idx = data.networkRewriteRules.firstIndex(where: { $0.id == rule.id }) {
+                data.networkRewriteRules[idx] = rule
+            } else {
+                data.networkRewriteRules.append(rule)
+            }
+        }
+    }
+
+    private func syncLiveConfiguration() {
+        _ = settings.flush()
+        let snapshot = settings.settings
+        Task { @MainActor in
+            await mitmCoordinator.updateLiveConfiguration(for: bundleID, settings: snapshot)
+        }
+    }
+
+    private func updateAndSyncLive(_ mutate: (inout AppSettingsData) -> Void) {
+        settings.update(mutate)
+        syncLiveConfiguration()
     }
 
     private func restartLabel(_ titleKey: LocalizedStringKey) -> some View {
@@ -466,7 +657,7 @@ struct ConfigNetworkPane: View {
     private func addMITMHostPattern() {
         let trimmed = newMitmHost.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        settings.update { updated in
+        updateAndSyncLive { updated in
             if !updated.mitmHostPatterns.contains(trimmed) {
                 updated.mitmHostPatterns.append(trimmed)
             }
@@ -535,7 +726,11 @@ struct ConfigNetworkPane: View {
     }
 
     private func exportCertificatePEM(_ cert: AppCertificateRecord) {
-        guard let der = try? mitmCoordinator.certificateStore.certificateDER(id: cert.id, for: bundleID) else {
+        let der: Data
+        do {
+            der = try mitmCoordinator.certificateStore.certificateDER(id: cert.id, for: bundleID)
+        } catch {
+            PlayCoverDiagnostics.reportError(error)
             return
         }
         let pem = X509CertificateInspector.exportPEM(der: der)
@@ -548,7 +743,11 @@ struct ConfigNetworkPane: View {
         }
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            try? pem.write(to: url, atomically: true, encoding: .utf8)
+            do {
+                try pem.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                PlayCoverDiagnostics.reportError(error)
+            }
         }
     }
 
@@ -666,7 +865,7 @@ struct ConfigNetworkPane: View {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { NetworkRuleParser.isImportableRuleLine($0) }
         guard !lines.isEmpty else { return }
-        settings.update { updated in
+        updateAndSyncLive { updated in
             var existingActive = Set(updated.blockedURLPatterns.map { NetworkRuleParser.activeBody($0) })
             for rawLine in lines {
                 let line = forceAllow ? NetworkRuleParser.normalizedAllowRule(rawLine) : rawLine
@@ -680,7 +879,7 @@ struct ConfigNetworkPane: View {
     }
 
     private func setRuleEnabled(at idx: Int, enabled: Bool) {
-        settings.update { updated in
+        updateAndSyncLive { updated in
             guard idx >= 0 && idx < updated.blockedURLPatterns.count else { return }
             let body = NetworkRuleParser.activeBody(updated.blockedURLPatterns[idx])
             guard !body.isEmpty else { return }
@@ -693,7 +892,7 @@ struct ConfigNetworkPane: View {
             editingIndex = nil
             editingText = ""
         }
-        settings.update { updated in
+        updateAndSyncLive { updated in
             if idx >= 0 && idx < updated.blockedURLPatterns.count {
                 updated.blockedURLPatterns.remove(at: idx)
             }
@@ -703,7 +902,7 @@ struct ConfigNetworkPane: View {
     private func commitEdit(at idx: Int) {
         let trimmed = editingText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, NetworkRuleParser.isImportableRuleLine(trimmed) else { return }
-        settings.update { updated in
+        updateAndSyncLive { updated in
             guard idx >= 0 && idx < updated.blockedURLPatterns.count else { return }
             updated.blockedURLPatterns[idx] = trimmed
         }
@@ -721,10 +920,14 @@ struct ConfigNetworkPane: View {
         if let listType = UTType(filenameExtension: "list") { types.append(listType) }
         panel.allowedContentTypes = types
         panel.begin { response in
-            guard response == .OK, let url = panel.url,
-                  let content = try? String(contentsOf: url, encoding: .utf8) else { return }
+            guard response == .OK, let url = panel.url else { return }
             Task { @MainActor in
-                addPatterns(from: content)
+                do {
+                    let content = try String(contentsOf: url, encoding: .utf8)
+                    addPatterns(from: content)
+                } catch {
+                    PlayCoverDiagnostics.reportError(error)
+                }
             }
         }
     }
@@ -741,7 +944,11 @@ struct ConfigNetworkPane: View {
             guard response == .OK, let url = panel.url else { return }
             let header = "# MacOver Network Rules for \(bundleID)\n"
             let content = header + patterns.joined(separator: "\n") + "\n"
-            try? content.write(to: url, atomically: true, encoding: .utf8)
+            do {
+                try content.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                PlayCoverDiagnostics.reportError(error)
+            }
         }
     }
 }

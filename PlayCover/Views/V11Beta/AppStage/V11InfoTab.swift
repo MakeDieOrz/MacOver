@@ -51,15 +51,22 @@ struct V11InfoTab: View {
         .alert("alert.app.preferences", isPresented: $showClearPreferences) {
             Button("button.Proceed", role: .destructive) {
                 guard !isActiveOrBusy else { return }
-                app.deletePreferences()
+                let targetApp = app
+                Task.detached(priority: .userInitiated) {
+                    targetApp.deletePreferences()
+                }
             }
             Button("button.Cancel", role: .cancel) {}
         }
         .alert("alert.app.clearPlayChain", isPresented: $showClearPlayChain) {
             Button("button.Proceed", role: .destructive) {
                 guard !isActiveOrBusy else { return }
-                app.clearPlayChain()
-                V11MaintenanceController.removeResidualPlayChainArtifacts(for: app.info.bundleIdentifier)
+                let targetApp = app
+                let targetBundleID = app.info.bundleIdentifier
+                Task.detached(priority: .userInitiated) {
+                    targetApp.clearPlayChain()
+                    V11MaintenanceController.removeResidualPlayChainArtifacts(for: targetBundleID)
+                }
             }
             Button("button.Cancel", role: .cancel) {}
         }

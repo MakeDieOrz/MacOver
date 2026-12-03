@@ -221,7 +221,7 @@ struct V11StartupAlertFactory {
                 message: Text(String(format: NSLocalizedString("safeMode.alert.message", comment: ""), appName)),
                 primaryButton: .default(Text("button.OK")) { startupAlerts.dismissCurrent() },
                 secondaryButton: .destructive(Text("safeMode.alert.clear")) {
-                    try? FileManager.default.removeItem(atPath: breadcrumbPath)
+                    LaunchBreadcrumbCleaner.removeLaunchingBreadcrumb(atPath: breadcrumbPath)
                     startupAlerts.dismissCurrent()
                 }
             )

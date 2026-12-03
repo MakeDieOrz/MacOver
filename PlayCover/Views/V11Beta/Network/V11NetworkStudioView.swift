@@ -30,6 +30,188 @@ enum V11NetworkStudioPane: String, CaseIterable, Hashable {
     }
 }
 
+struct V11NetworkStudioAggregate: Sendable {
+    let entries: [MITMCaptureEntry]
+    let capturedCount: Int
+    let mutatedCount: Int
+    let nonEmptyBundleIDs: Set<String>
+}
+
+actor V11NetworkStudioAggregator {
+    private struct BundleBucket {
+        let sourceRows: [MITMCaptureEntry]
+        let descendingRows: [MITMCaptureEntry]
+        let mutatedCount: Int
+    }
+
+    private var cache: [String: BundleBucket] = [:]
+
+    func process(
+        capturedEntries: [String: [MITMCaptureEntry]],
+        sourceBundleID: String?
+    ) -> V11NetworkStudioAggregate {
+        var nextCache: [String: BundleBucket] = [:]
+        nextCache.reserveCapacity(capturedEntries.count)
+
+        var totalCaptured = 0
+        var totalMutated = 0
+        var nonEmptyIDs: Set<String> = []
+
+        for (bundleID, rows) in capturedEntries {
+            let bucket: BundleBucket
+            if let existing = cache[bundleID], existing.sourceRows == rows {
+                bucket = existing
+            } else {
+                let descending = Self.makeDescending(rows)
+                let mutated = rows.reduce(0) { count, entry in
+                    count + ((!entry.appliedMutations.isEmpty || entry.disposition == .mocked) ? 1 : 0)
+                }
+                bucket = BundleBucket(sourceRows: rows, descendingRows: descending, mutatedCount: mutated)
+            }
+            nextCache[bundleID] = bucket
+            totalCaptured += bucket.descendingRows.count
+            totalMutated += bucket.mutatedCount
+            if !bucket.descendingRows.isEmpty {
+                nonEmptyIDs.insert(bundleID)
+            }
+        }
+        cache = nextCache
+
+        let entries: [MITMCaptureEntry]
+        if let sourceBundleID {
+            entries = cache[sourceBundleID]?.descendingRows ?? []
+        } else {
+            let nonEmptyLists = cache.values.map(\.descendingRows).filter { !$0.isEmpty }
+            entries = Self.mergeDescending(nonEmptyLists, totalCount: totalCaptured)
+        }
+
+        return V11NetworkStudioAggregate(
+            entries: entries,
+            capturedCount: totalCaptured,
+            mutatedCount: totalMutated,
+            nonEmptyBundleIDs: nonEmptyIDs
+        )
+    }
+
+    private static func makeDescending(_ rows: [MITMCaptureEntry]) -> [MITMCaptureEntry] {
+        guard rows.count > 1 else { return rows }
+        var isAscending = true
+        for idx in 1..<rows.count where rows[idx].timestamp < rows[idx - 1].timestamp {
+            isAscending = false
+            break
+        }
+        if isAscending {
+            return Array(rows.reversed())
+        }
+        return rows.sorted { $0.timestamp > $1.timestamp }
+    }
+
+    private static func mergeDescending(
+        _ lists: [[MITMCaptureEntry]],
+        totalCount: Int
+    ) -> [MITMCaptureEntry] {
+        if lists.isEmpty { return [] }
+        if lists.count == 1 { return lists[0] }
+
+        var cursors = Array(repeating: 0, count: lists.count)
+        var merged: [MITMCaptureEntry] = []
+        merged.reserveCapacity(totalCount)
+
+        while true {
+            var bestList = -1
+            var bestTimestamp = Date.distantPast
+            for idx in lists.indices {
+                let pos = cursors[idx]
+                guard pos < lists[idx].count else { continue }
+                let candidateTime = lists[idx][pos].timestamp
+                if bestList < 0 || candidateTime > bestTimestamp {
+                    bestList = idx
+                    bestTimestamp = candidateTime
+                }
+            }
+            guard bestList >= 0 else { break }
+            merged.append(lists[bestList][cursors[bestList]])
+            cursors[bestList] += 1
+        }
+        return merged
+    }
+}
+
+@MainActor
+@Observable
+final class V11NetworkStudioFeedModel {
+    private(set) var displayedEntries: [MITMCaptureEntry] = []
+    private(set) var capturedCount: Int = 0
+    private(set) var mutatedCount: Int = 0
+    private(set) var nonEmptyCaptureBundleIDs: Set<String> = []
+
+    @ObservationIgnored private let aggregator = V11NetworkStudioAggregator()
+    @ObservationIgnored private var pendingSnapshot: [String: [MITMCaptureEntry]]?
+    @ObservationIgnored private var pendingSourceBundleID: String?
+    @ObservationIgnored private var throttleTask: Task<Void, Never>?
+    @ObservationIgnored private var immediateTask: Task<Void, Never>?
+    @ObservationIgnored private var lastDispatchInstant: ContinuousClock.Instant?
+
+    private static let coalesceInterval: Duration = .milliseconds(150)
+
+    func updateImmediately(capturedEntries: [String: [MITMCaptureEntry]], sourceBundleID: String?) {
+        throttleTask?.cancel()
+        throttleTask = nil
+        pendingSnapshot = nil
+        immediateTask?.cancel()
+        lastDispatchInstant = .now
+        immediateTask = Task { [weak self] in
+            guard let self else { return }
+            let result = await aggregator.process(capturedEntries: capturedEntries, sourceBundleID: sourceBundleID)
+            guard !Task.isCancelled else { return }
+            apply(result)
+        }
+    }
+
+    func scheduleCoalescedUpdate(capturedEntries: [String: [MITMCaptureEntry]], sourceBundleID: String?) {
+        pendingSnapshot = capturedEntries
+        pendingSourceBundleID = sourceBundleID
+        guard throttleTask == nil else { return }
+
+        throttleTask = Task { [weak self] in
+            guard let self else { return }
+            if let last = lastDispatchInstant {
+                let elapsed = last.duration(to: .now)
+                if elapsed < Self.coalesceInterval {
+                    try? await Task.sleep(for: Self.coalesceInterval - elapsed)
+                }
+            }
+            while !Task.isCancelled, let snapshot = pendingSnapshot {
+                pendingSnapshot = nil
+                let targetBundleID = pendingSourceBundleID
+                lastDispatchInstant = .now
+                let result = await aggregator.process(capturedEntries: snapshot, sourceBundleID: targetBundleID)
+                guard !Task.isCancelled else { break }
+                apply(result)
+                if pendingSnapshot != nil {
+                    try? await Task.sleep(for: Self.coalesceInterval)
+                }
+            }
+            throttleTask = nil
+        }
+    }
+
+    func cancel() {
+        throttleTask?.cancel()
+        throttleTask = nil
+        immediateTask?.cancel()
+        immediateTask = nil
+        pendingSnapshot = nil
+    }
+
+    private func apply(_ result: V11NetworkStudioAggregate) {
+        displayedEntries = result.entries
+        capturedCount = result.capturedCount
+        mutatedCount = result.mutatedCount
+        nonEmptyCaptureBundleIDs = result.nonEmptyBundleIDs
+    }
+}
+
 struct V11NetworkStudioView: View {
     @Environment(PlayCoverDependencies.self) private var dependencies
     @Environment(AppsVM.self) private var appsVM
@@ -39,6 +221,7 @@ struct V11NetworkStudioView: View {
 
     @State private var sourceBundleID: String?
     @State private var pane: V11NetworkStudioPane = .traffic
+    @State private var feedModel = V11NetworkStudioFeedModel()
 
     private var sourceApp: PlayApp? {
         guard let sourceBundleID else { return nil }
@@ -51,18 +234,13 @@ struct V11NetworkStudioView: View {
             let rhsID = rhs.info.bundleIdentifier
             let lhsLive = mitm.activePorts[lhsID] != nil
                 || dependencies.telemetryStore.snapshots[lhsID] != nil
-                || !mitm.entries(for: lhsID).isEmpty
+                || feedModel.nonEmptyCaptureBundleIDs.contains(lhsID)
             let rhsLive = mitm.activePorts[rhsID] != nil
                 || dependencies.telemetryStore.snapshots[rhsID] != nil
-                || !mitm.entries(for: rhsID).isEmpty
+                || feedModel.nonEmptyCaptureBundleIDs.contains(rhsID)
             if lhsLive != rhsLive { return lhsLive }
             return lhs.sortName < rhs.sortName
         }
-    }
-
-    private var entries: [MITMCaptureEntry] {
-        if let sourceBundleID { return mitm.entries(for: sourceBundleID).reversed() }
-        return mitm.capturedEntries.values.flatMap { $0 }.sorted { $0.timestamp > $1.timestamp }
     }
 
     var body: some View {
@@ -87,6 +265,18 @@ struct V11NetworkStudioView: View {
             }
         }
         .background { MCCanvasBackdrop(tone: .positive) }
+        .onAppear {
+            feedModel.updateImmediately(capturedEntries: mitm.capturedEntries, sourceBundleID: sourceBundleID)
+        }
+        .onChange(of: sourceBundleID) { _, newBundleID in
+            feedModel.updateImmediately(capturedEntries: mitm.capturedEntries, sourceBundleID: newBundleID)
+        }
+        .onChange(of: mitm.capturedEntries) { _, newEntries in
+            feedModel.scheduleCoalescedUpdate(capturedEntries: newEntries, sourceBundleID: sourceBundleID)
+        }
+        .onDisappear {
+            feedModel.cancel()
+        }
         .accessibilityIdentifier("studio.network")
     }
 
@@ -97,10 +287,6 @@ struct V11NetworkStudioView: View {
         let blocked = networks.reduce(0 as UInt64) {
             $0 + $1.counters.blockedCount + $1.counters.mock200Count + $1.inprocUrlBlocked + $1.inprocDnsBlocked
         }
-        let captured = mitm.capturedEntries.values.reduce(0) { $0 + $1.count }
-        let mutated = mitm.capturedEntries.values.reduce(0) { total, rows in
-            total + rows.filter { !$0.appliedMutations.isEmpty || $0.disposition == .mocked }.count
-        }
         let activeSessions = Set(mitm.activePorts.keys)
             .union(dependencies.telemetryStore.snapshots.keys)
             .count
@@ -108,9 +294,9 @@ struct V11NetworkStudioView: View {
             V11MetricCell(titleKey: "v11.network.metric.sessions", value: "\(activeSessions)")
             V11MetricCell(titleKey: "v11.network.metric.connections", value: "\(connections)")
             V11MetricCell(titleKey: "v11.network.metric.throughput", value: MCTelemetryFormatter.rate(rate))
-            V11MetricCell(titleKey: "v11.network.metric.captured", value: "\(captured)")
+            V11MetricCell(titleKey: "v11.network.metric.captured", value: "\(feedModel.capturedCount)")
             V11MetricCell(titleKey: "v11.network.metric.blocked", value: MCTelemetryFormatter.compactCount(blocked))
-            V11MetricCell(titleKey: "v11.network.metric.rewritten", value: "\(mutated)")
+            V11MetricCell(titleKey: "v11.network.metric.rewritten", value: "\(feedModel.mutatedCount)")
         }
     }
 
@@ -127,7 +313,7 @@ struct V11NetworkStudioView: View {
                     let bundleID = app.info.bundleIdentifier
                     let mitmPort = mitm.activePorts[bundleID]
                     let isDirectLive = dependencies.telemetryStore.snapshots[bundleID] != nil
-                        || !mitm.entries(for: bundleID).isEmpty
+                        || feedModel.nonEmptyCaptureBundleIDs.contains(bundleID)
                     let badge = mitmPort.map { ":\($0)" } ?? (isDirectLive ? "DIRECT" : nil)
                     let badgeTone: MCTone = mitmPort != nil ? .positive : .info
                     sourceRow(
@@ -230,7 +416,7 @@ struct V11NetworkStudioView: View {
                 .frame(maxWidth: 760, alignment: .leading)
             }
         } else {
-            V11TrafficBrowser(entries: entries, bundleID: sourceBundleID, compact: isCompact)
+            V11TrafficBrowser(entries: feedModel.displayedEntries, bundleID: sourceBundleID, compact: isCompact)
                 .id(sourceBundleID ?? "all")
         }
     }

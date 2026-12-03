@@ -74,7 +74,11 @@ struct V11LibraryView: View {
             set: { if !$0 { clearPrefsApp = nil } }
         )) {
             Button("button.Proceed", role: .destructive) {
-                clearPrefsApp?.deletePreferences()
+                if let target = clearPrefsApp, !target.isRunning, !target.isBusy {
+                    Task.detached(priority: .userInitiated) {
+                        target.deletePreferences()
+                    }
+                }
                 clearPrefsApp = nil
             }
             Button("button.Cancel", role: .cancel) { clearPrefsApp = nil }
@@ -84,7 +88,13 @@ struct V11LibraryView: View {
             set: { if !$0 { clearPlayChainApp = nil } }
         )) {
             Button("button.Proceed", role: .destructive) {
-                clearPlayChainApp?.clearPlayChain()
+                if let target = clearPlayChainApp, !target.isRunning, !target.isBusy {
+                    let bundleID = target.info.bundleIdentifier
+                    Task.detached(priority: .userInitiated) {
+                        target.clearPlayChain()
+                        V11MaintenanceController.removeResidualPlayChainArtifacts(for: bundleID)
+                    }
+                }
                 clearPlayChainApp = nil
             }
             Button("button.Cancel", role: .cancel) { clearPlayChainApp = nil }

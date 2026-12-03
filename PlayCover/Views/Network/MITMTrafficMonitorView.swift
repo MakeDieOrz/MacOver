@@ -471,11 +471,16 @@ struct MITMTrafficMonitorView: View {
         }
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            do {
-                let data = try mitmCoordinator.exportHAR(for: bundleID)
-                try data.write(to: url, options: .atomic)
-            } catch {
-                PlayCoverDiagnostics.reportError(error)
+            let store = mitmCoordinator.captureStore(for: bundleID)
+            Task.detached(priority: .userInitiated) {
+                do {
+                    let data = try store.exportHAR()
+                    try data.write(to: url, options: .atomic)
+                } catch {
+                    await MainActor.run {
+                        PlayCoverDiagnostics.reportError(error)
+                    }
+                }
             }
         }
     }

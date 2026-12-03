@@ -132,6 +132,14 @@ struct ConfigCameraPane: View {
             previewImage = VirtualCameraMediaStore.loadPreviewImage(for: bundleID)
             qrDraft = settings.settings.virtualCameraQRText
         }
+        .onChange(of: settings.settings.virtualCameraQRText) { _, newText in
+            if qrDraft != newText {
+                qrDraft = newText
+            }
+        }
+        .onChange(of: settings.settings.virtualCameraMediaRevision) { _, _ in
+            previewImage = VirtualCameraMediaStore.loadPreviewImage(for: bundleID)
+        }
     }
 
     private var previewView: some View {

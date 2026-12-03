@@ -86,6 +86,24 @@ struct V11StoreView: View {
         activeSource?.data ?? storeVM.sourcesApps
     }
 
+    private var hasEnabledConfiguredSources: Bool {
+        storeVM.sourcesList.contains(where: \.isEnabled)
+    }
+
+    private var isResolvingSources: Bool {
+        if let sourceID {
+            return storeVM.sourcesList.contains { $0.id == sourceID && $0.isEnabled && $0.status == .checking }
+        }
+        return storeVM.sourcesList.contains { $0.isEnabled && $0.status == .checking }
+    }
+
+    private var isInitialLoading: Bool {
+        if isConnected == nil {
+            return true
+        }
+        return isConnected == true && hasEnabledConfiguredSources && baseApps.isEmpty && isResolvingSources
+    }
+
     private func installedApp(for entry: SourceAppsData) -> PlayApp? {
         appsVM.apps.first(where: { $0.info.bundleIdentifier == entry.bundleID })
     }
@@ -186,7 +204,7 @@ struct V11StoreView: View {
 
     @ViewBuilder
     private var content: some View {
-        if isConnected == nil {
+        if isInitialLoading {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if isConnected == false {
             MCEmptyState(
@@ -198,7 +216,7 @@ struct V11StoreView: View {
                 Button("button.Reload") { Task { await checkConnectivity(resolveSources: true) } }
                     .buttonStyle(.mcProminent)
             }
-        } else if storeVM.sourcesList.isEmpty {
+        } else if !hasEnabledConfiguredSources && storeVM.getEnabledSources().isEmpty {
             MCEmptyState(
                 systemImage: "tray",
                 titleKey: "ipaLibrary.noSources.title",
@@ -206,6 +224,19 @@ struct V11StoreView: View {
             ) {
                 Button("ipaLibrary.noSources.button") { addSourcePresented = true }
                     .buttonStyle(.mcProminent)
+            }
+        } else if baseApps.isEmpty {
+            MCEmptyState(
+                systemImage: "tray",
+                titleKey: "ipaLibrary.noSources.title",
+                messageKey: "ipaLibrary.noSources.subtitle"
+            ) {
+                HStack(spacing: MCSpacing.small) {
+                    Button("button.Reload") { Task { await checkConnectivity(resolveSources: true) } }
+                        .buttonStyle(.mcProminent)
+                    Button("v11.store.sources.manage") { addSourcePresented = true }
+                        .buttonStyle(.mcSecondary)
+                }
             }
         } else if visibleApps.isEmpty {
             MCEmptyState(
@@ -342,7 +373,8 @@ private struct V11CatalogRow: View {
                 }
             }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text(entry.name))
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 }

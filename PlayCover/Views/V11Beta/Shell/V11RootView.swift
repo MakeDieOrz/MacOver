@@ -116,6 +116,12 @@ struct V11StudioCanvas: View {
         .animation(.snappy(duration: 0.24), value: isDrawerPinned)
         .overlay(alignment: .top) { paletteOverlay }
         .background { escapeHandler }
+        .onAppear {
+            navState.isDrawerAvailable = drawerSubject != .none
+        }
+        .onChange(of: drawerSubject) { _, newSubject in
+            navState.isDrawerAvailable = newSubject != .none
+        }
         .onChange(of: navState.selectedAppID) { _, newValue in
             if newValue != nil { navState.showInspector = true }
         }
