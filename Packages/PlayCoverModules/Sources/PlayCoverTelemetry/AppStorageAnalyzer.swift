@@ -26,7 +26,15 @@ public actor AppStorageAnalyzer {
         let cachedAt: Date
     }
 
+    private struct InFlightEntry {
+        let token: UUID
+        let task: Task<AppStorageBreakdown, Never>
+    }
+
     private var cache: [String: CacheEntry] = [:]
+    private var inFlight: [String: InFlightEntry] = [:]
+    private var bundleGenerations: [String: UInt64] = [:]
+    private var globalGeneration: UInt64 = 0
     private let ttlSeconds: TimeInterval
 
     public init(ttlSeconds: TimeInterval = 300) {
@@ -43,9 +51,13 @@ public actor AppStorageAnalyzer {
 
     public func invalidate(bundleID: String? = nil) {
         if let bundleID {
+            bundleGenerations[bundleID, default: 0] &+= 1
             cache.removeValue(forKey: bundleID)
+            inFlight.removeValue(forKey: bundleID)
         } else {
+            globalGeneration &+= 1
             cache.removeAll()
+            inFlight.removeAll()
         }
     }
 
@@ -61,11 +73,31 @@ public actor AppStorageAnalyzer {
             return entry.breakdown
         }
 
-        let breakdown = await Task.detached(priority: .utility) {
-            Self.computeBreakdown(bundleID: bundleID, targets: targets, sampledAt: now)
-        }.value
+        if !forceRefresh, let existing = inFlight[bundleID] {
+            return await existing.task.value
+        }
 
-        cache[bundleID] = CacheEntry(breakdown: breakdown, cachedAt: now)
+        if forceRefresh {
+            bundleGenerations[bundleID, default: 0] &+= 1
+        }
+        let startGlobalGen = globalGeneration
+        let startBundleGen = bundleGenerations[bundleID, default: 0]
+        let token = UUID()
+
+        let task = Task.detached(priority: .utility) {
+            Self.computeBreakdown(bundleID: bundleID, targets: targets, sampledAt: now)
+        }
+        inFlight[bundleID] = InFlightEntry(token: token, task: task)
+
+        let breakdown = await task.value
+
+        if inFlight[bundleID]?.token == token {
+            inFlight.removeValue(forKey: bundleID)
+        }
+        if globalGeneration == startGlobalGen,
+           bundleGenerations[bundleID, default: 0] == startBundleGen {
+            cache[bundleID] = CacheEntry(breakdown: breakdown, cachedAt: now)
+        }
         return breakdown
     }
 

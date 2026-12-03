@@ -368,8 +368,8 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
 
         let iterStart = envelope.startIndex + envelopeMagic.count
         let iterBytes = envelope[iterStart..<(iterStart + 4)]
-        let iterations = iterBytes.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        guard iterations >= minPBKDF2Iterations, iterations <= maxPBKDF2Iterations else {
+        let iterationsRaw = iterBytes.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        guard let iterations = KeyCoverVaultStore.validatePBKDF2Iterations(Int(iterationsRaw)) else {
             throw vaultError("Invalid KeyCover KDF iteration count.")
         }
 
@@ -404,7 +404,7 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
         if raw.count >= Self.envelopeMagic.count && raw.prefix(Self.envelopeMagic.count) == Self.envelopeMagic {
             return try Self.openAuthenticated(envelope: raw, plainTextKey: plainTextKey)
         }
-        let legacyPlaintext = try runLegacyOpenSSLDecrypt(sourceURL: sourceURL, plainTextKey: plainTextKey)
+        let legacyPlaintext = try Self.decryptLegacyOpenSSLSaltedData(raw, plainTextKey: plainTextKey)
         guard legacyPlaintext.count >= Self.sqliteMagic.count,
               legacyPlaintext.prefix(Self.sqliteMagic.count) == Self.sqliteMagic else {
             throw Self.vaultError("Legacy KeyCover decryption did not produce a valid SQLite database.")
@@ -412,86 +412,93 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
         return legacyPlaintext
     }
 
-    private func runLegacyOpenSSLDecrypt(
-        sourceURL: URL,
-        plainTextKey: String
-    ) throws -> Data {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
-        task.arguments = [
-            "enc", "-aes-256-cbc", "-A", "-d",
-            "-in", sourceURL.path,
-            "-pass", "stdin"
-        ]
+    private enum LegacyKDFDigest {
+        case sha256
+        case md5
+    }
 
-        let stdinPipe = Pipe()
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        task.standardInput = stdinPipe
-        task.standardOutput = stdoutPipe
-        task.standardError = stderrPipe
+    private static func evpBytesToKey(
+        passwordData: Data,
+        salt: Data,
+        digest: LegacyKDFDigest
+    ) -> (key: [UInt8], iv: [UInt8]) {
+        let neededBytes = 32 + 16
+        var derived = Data()
+        var block = Data()
 
-        defer {
-            try? stdinPipe.fileHandleForReading.close()
-            try? stdinPipe.fileHandleForWriting.close()
-            try? stdoutPipe.fileHandleForReading.close()
-            try? stdoutPipe.fileHandleForWriting.close()
-            try? stderrPipe.fileHandleForReading.close()
-            try? stderrPipe.fileHandleForWriting.close()
-        }
+        while derived.count < neededBytes {
+            var material = Data()
+            material.append(block)
+            material.append(passwordData)
+            material.append(salt)
 
-        try task.run()
-
-        try? stdinPipe.fileHandleForReading.close()
-        try? stdoutPipe.fileHandleForWriting.close()
-        try? stderrPipe.fileHandleForWriting.close()
-
-        if let keyData = (plainTextKey + "\n").data(using: .utf8) {
-            try? stdinPipe.fileHandleForWriting.write(contentsOf: keyData)
-        }
-        try? stdinPipe.fileHandleForWriting.close()
-
-        let group = DispatchGroup()
-        let stdoutBox = Mutex<Data>(Data())
-        let stderrBox = Mutex<Data>(Data())
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            let data = (try? stdoutPipe.fileHandleForReading.readToEnd()) ?? Data()
-            stdoutBox.withLock { $0 = data }
-            group.leave()
-        }
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            let data = (try? stderrPipe.fileHandleForReading.readToEnd()) ?? Data()
-            stderrBox.withLock { $0 = data }
-            group.leave()
-        }
-        group.wait()
-        task.waitUntilExit()
-
-        let stdoutData = stdoutBox.withLock { $0 }
-        let stderrData = stderrBox.withLock { $0 }
-
-        let stderrOutput = String(data: stderrData, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let stderrSuffix = stderrOutput.isEmpty ? "" : ": \(stderrOutput)"
-        let exitCode = task.terminationStatus
-
-        guard exitCode == 0, !stdoutData.isEmpty else {
-            let reason: String
-            if exitCode != 0 {
-                reason = "OpenSSL decrypt failed with exit code \(exitCode)\(stderrSuffix)"
-            } else {
-                reason = "OpenSSL decrypt produced an empty output (exit code \(exitCode))\(stderrSuffix)"
+            switch digest {
+            case .sha256:
+                block = Data(SHA256.hash(data: material))
+            case .md5:
+                block = Data(Insecure.MD5.hash(data: material))
             }
-            throw NSError(
-                domain: "app.makedie.KeyCover",
-                code: Int(exitCode != 0 ? exitCode : -1),
-                userInfo: [NSLocalizedDescriptionKey: reason]
+            derived.append(block)
+        }
+
+        let key = Array(derived.prefix(32))
+        let iv = Array(derived.dropFirst(32).prefix(16))
+        return (key, iv)
+    }
+
+    private static func decryptLegacyAES256CBC(
+        ciphertext: Data,
+        key: [UInt8],
+        iv: [UInt8]
+    ) -> Data? {
+        let outputCapacity = ciphertext.count + kCCBlockSizeAES128
+        var output = [UInt8](repeating: 0, count: outputCapacity)
+        var decryptedLength = 0
+
+        let status = ciphertext.withUnsafeBytes { ctRaw -> CCCryptorStatus in
+            guard let ctBase = ctRaw.baseAddress else { return CCCryptorStatus(kCCParamError) }
+            return CCCrypt(
+                CCOperation(kCCDecrypt),
+                CCAlgorithm(kCCAlgorithmAES),
+                CCOptions(kCCOptionPKCS7Padding),
+                key,
+                key.count,
+                iv,
+                ctBase,
+                ciphertext.count,
+                &output,
+                outputCapacity,
+                &decryptedLength
             )
         }
+        guard status == kCCSuccess, decryptedLength >= 0, decryptedLength <= output.count else {
+            return nil
+        }
+        return Data(output.prefix(decryptedLength))
+    }
 
-        return stdoutData
+    private static func decryptLegacyOpenSSLSaltedData(
+        _ raw: Data,
+        plainTextKey: String
+    ) throws -> Data {
+        let saltedPrefix = Data("Salted__".utf8)
+        guard raw.count > 16, raw.prefix(saltedPrefix.count) == saltedPrefix else {
+            throw vaultError("Unsupported legacy KeyCover ciphertext format.")
+        }
+        let salt = Data(raw[8..<16])
+        let ciphertext = Data(raw[16...])
+        let passwordData = Data(plainTextKey.utf8)
+
+        for digest in [LegacyKDFDigest.sha256, LegacyKDFDigest.md5] {
+            let (key, iv) = evpBytesToKey(passwordData: passwordData, salt: salt, digest: digest)
+            if let plaintext = decryptLegacyAES256CBC(ciphertext: ciphertext, key: key, iv: iv),
+               plaintext.count >= sqliteMagic.count,
+               plaintext.prefix(sqliteMagic.count) == sqliteMagic {
+                return plaintext
+            }
+        }
+
+        throw vaultError("Legacy KeyCover decryption failed.")
     }
 
     private static func vaultError(_ message: String) -> NSError {
@@ -536,8 +543,17 @@ public struct KeyCoverVaultRecord: Codable, Equatable, Sendable {
 public struct KeyCoverVaultStore: Sendable {
     public static let storeFileName = "keycover.json"
     public static let pbkdf2Iterations = 100_000
+    public static let minPBKDF2Iterations = 1_000
+    public static let maxPBKDF2Iterations = 5_000_000
     public static let saltByteCount = 16
     public static let verifierByteCount = 32
+
+    public static func validatePBKDF2Iterations(_ iterations: Int) -> UInt32? {
+        guard iterations >= minPBKDF2Iterations, iterations <= maxPBKDF2Iterations else {
+            return nil
+        }
+        return UInt32(iterations)
+    }
 
     public let storeDirectory: URL
 
@@ -614,12 +630,13 @@ public struct KeyCoverVaultStore: Sendable {
                 return false
             }
             let iterations = record.iterations ?? Self.pbkdf2Iterations
-            guard let derived = Self.derivePBKDF2(
-                password: password,
-                salt: salt,
-                iterations: iterations,
-                byteCount: expected.count
-            ) else {
+            guard Self.validatePBKDF2Iterations(iterations) != nil,
+                  let derived = Self.derivePBKDF2(
+                    password: password,
+                    salt: salt,
+                    iterations: iterations,
+                    byteCount: expected.count
+                  ) else {
                 return false
             }
             return Self.constantTimeEqual(derived, expected)
@@ -632,6 +649,10 @@ public struct KeyCoverVaultStore: Sendable {
         iterations: Int,
         byteCount: Int
     ) -> Data? {
+        guard let validatedIterations = validatePBKDF2Iterations(iterations),
+              byteCount > 0 else {
+            return nil
+        }
         var derived = Data(count: byteCount)
         let passwordLength = password.utf8.count
         let status: Int32 = password.withCString { passwordPtr in
@@ -646,7 +667,7 @@ public struct KeyCoverVaultStore: Sendable {
                         saltPtr,
                         salt.count,
                         CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
-                        UInt32(iterations),
+                        validatedIterations,
                         derivedPtr,
                         byteCount
                     )

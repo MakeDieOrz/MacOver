@@ -50,7 +50,8 @@ private final class PlayCoverHelperClientSession: NSObject, PlayCoverHelperProto
                 userHomeRoot: identity.homeDirectory,
                 ownerUID: identity.uid,
                 ownerGID: identity.gid,
-                managedAppsDirectory: managedAppsDirectory
+                managedAppsDirectory: managedAppsDirectory,
+                requireContainerRoot: true
             )
             completion(nil)
         } catch {

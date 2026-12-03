@@ -102,6 +102,21 @@ public class Macho {
     }
 
     private static let verifiedStampsLock = Mutex<[String: VerifiedBinaryStamp]>([:])
+    private static let proxyDylibLocks = Mutex<[String: NSLock]>([:])
+
+    private static func withProxyDylibLock<T>(for path: String, _ body: () throws -> T) rethrows -> T {
+        let lock = proxyDylibLocks.withLock { locks -> NSLock in
+            if let existing = locks[path] {
+                return existing
+            }
+            let created = NSLock()
+            locks[path] = created
+            return created
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
 
     private static func currentStamp(for url: URL) -> VerifiedBinaryStamp? {
         var st = stat()
@@ -378,10 +393,8 @@ public class Macho {
     private static func swapTempFile(_ tempURL: URL, into targetURL: URL, permissions: Int) throws {
         let fm = FileManager.default
         try fm.setAttributes([.posixPermissions: NSNumber(value: permissions)], ofItemAtPath: tempURL.path)
-        if fm.fileExists(atPath: targetURL.path) {
-            _ = try fm.replaceItemAt(targetURL, withItemAt: tempURL)
-        } else {
-            try fm.moveItem(at: tempURL, to: targetURL)
+        if Darwin.rename(tempURL.path, targetURL.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
         }
         try fm.setAttributes([.posixPermissions: NSNumber(value: permissions)], ofItemAtPath: targetURL.path)
         invalidateStamp(for: targetURL)
@@ -430,6 +443,10 @@ public class Macho {
             if Darwin.clonefile(macho.path, tempURL.path, 0) != 0 {
                 try fm.copyItem(at: macho, to: tempURL)
             }
+            try fm.setAttributes(
+                [.posixPermissions: NSNumber(value: targetPerms | 0o600)],
+                ofItemAtPath: tempURL.path
+            )
             let outHandle = try FileHandle(forUpdating: tempURL)
             do {
                 try outHandle.seek(toOffset: 0)
@@ -446,7 +463,7 @@ public class Macho {
             guard fm.createFile(
                 atPath: tempURL.path,
                 contents: nil,
-                attributes: [.posixPermissions: NSNumber(value: targetPerms)]
+                attributes: [.posixPermissions: NSNumber(value: targetPerms | 0o600)]
             ) else {
                 throw PlayCoverError.failedToStripBinary
             }
@@ -687,18 +704,29 @@ public class Macho {
         let frameworksDir = appBundle.appendingPathComponent("Frameworks", isDirectory: true)
         try fm.createDirectory(at: frameworksDir, withIntermediateDirectories: true)
         let proxyURL = frameworksDir.appendingPathComponent("\(dylib).dylib")
-        if fm.fileExists(atPath: proxyURL.path) {
-            if (try? isMachoValidArch(proxyURL)) == true,
-               (try? MachoCodeSigner.verifySignature(proxyURL)) != nil {
-                return true
+        return try withProxyDylibLock(for: proxyURL.standardizedFileURL.path) {
+            if fm.fileExists(atPath: proxyURL.path) {
+                if (try? isMachoValidArch(proxyURL)) == true,
+                   (try? MachoCodeSigner.verifySignature(proxyURL)) != nil {
+                    return true
+                }
+                try? fm.removeItem(at: proxyURL)
             }
-            try? fm.removeItem(at: proxyURL)
+            let proxyData = makeCatalystReexportDylib(installName: "@rpath/\(dylib).dylib",
+                                                      reexportPath: targetPath)
+            let tempURL = frameworksDir.appendingPathComponent(".\(dylib).dylib.tmp-\(UUID().uuidString)")
+            defer {
+                if fm.fileExists(atPath: tempURL.path) {
+                    try? fm.removeItem(at: tempURL)
+                }
+            }
+            let targetPerms = targetPermissions(for: proxyURL)
+            try proxyData.write(to: tempURL)
+            try fm.setAttributes([.posixPermissions: NSNumber(value: targetPerms)], ofItemAtPath: tempURL.path)
+            try MachoCodeSigner.signBinary(tempURL)
+            try swapTempFile(tempURL, into: proxyURL, permissions: targetPerms)
+            return true
         }
-        let proxyData = makeCatalystReexportDylib(installName: "@rpath/\(dylib).dylib",
-                                                  reexportPath: targetPath)
-        try writeMachoAtomically(proxyData, to: proxyURL)
-        try MachoCodeSigner.signBinary(proxyURL)
-        return true
     }
 
     public static func stripBinary(_ binary: inout Data) throws {

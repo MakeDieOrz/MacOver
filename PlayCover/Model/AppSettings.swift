@@ -31,14 +31,16 @@ nonisolated final class AppSettings: @unchecked Sendable {
 
     let info: AppInfo
     let settingsUrl: URL
-    var openWithLLDB: Bool = false {
-        didSet { fireChangeObservers() }
+    var openWithLLDB: Bool {
+        get { settings.openWithLLDB }
+        set { update { $0.openWithLLDB = newValue } }
     }
-    var openLLDBWithTerminal: Bool = true {
-        didSet { fireChangeObservers() }
+    var openLLDBWithTerminal: Bool {
+        get { settings.openLLDBWithTerminal }
+        set { update { $0.openLLDBWithTerminal = newValue } }
     }
     var effectiveOpenWithLLDB: Bool {
-        settings.effectiveOpenWithLLDB(openWithLLDB)
+        settings.effectiveOpenWithLLDB(settings.openWithLLDB)
     }
     private static let metalHUDQueue = DispatchQueue(
         label: "app.makedie.MacOver.AppSettings.metalHUD",

@@ -100,6 +100,13 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
     public var virtualCameraMirror = false
     public var virtualCameraRotation: Int = 0
     public var virtualCameraPosition: String = VirtualCameraPositionScope.both.rawValue
+    public var openWithLLDB = false
+    public var openLLDBWithTerminal = true
+    public var allowHostUserFolders = false
+    public var allowDeviceMediaEntitlements = false
+    public var allowPersonalInfoEntitlements = false
+    public var allowNetworkServerEntitlement = false
+    public var allowPlaySignTCCBypass = false
 
     public init() {}
 
@@ -258,6 +265,21 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         virtualCameraPosition = VirtualCameraPositionScope(
             rawSetting: try? container.decodeIfPresent(String.self, forKey: .virtualCameraPosition)
         ).rawValue
+        openWithLLDB = (try? container.decodeIfPresent(Bool.self, forKey: .openWithLLDB)) ?? false
+        openLLDBWithTerminal = (try? container.decodeIfPresent(Bool.self, forKey: .openLLDBWithTerminal)) ?? true
+        allowHostUserFolders = (try? container.decodeIfPresent(Bool.self, forKey: .allowHostUserFolders)) ?? false
+        allowDeviceMediaEntitlements = (try? container.decodeIfPresent(
+            Bool.self, forKey: .allowDeviceMediaEntitlements
+        )) ?? false
+        allowPersonalInfoEntitlements = (try? container.decodeIfPresent(
+            Bool.self, forKey: .allowPersonalInfoEntitlements
+        )) ?? false
+        allowNetworkServerEntitlement = (try? container.decodeIfPresent(
+            Bool.self, forKey: .allowNetworkServerEntitlement
+        )) ?? false
+        allowPlaySignTCCBypass = (try? container.decodeIfPresent(
+            Bool.self, forKey: .allowPlaySignTCCBypass
+        )) ?? false
     }
 
     private static func decodeFloat<K: CodingKey>(
@@ -364,6 +386,26 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
 
     public func effectiveOpenWithLLDB(_ storedOpenWithLLDB: Bool) -> Bool {
         strictEmulationMode ? false : storedOpenWithLLDB
+    }
+
+    public var effectiveAllowHostUserFolders: Bool {
+        strictEmulationMode ? false : allowHostUserFolders
+    }
+
+    public var effectiveAllowDeviceMediaEntitlements: Bool {
+        strictEmulationMode ? false : allowDeviceMediaEntitlements
+    }
+
+    public var effectiveAllowPersonalInfoEntitlements: Bool {
+        strictEmulationMode ? false : allowPersonalInfoEntitlements
+    }
+
+    public var effectiveAllowNetworkServerEntitlement: Bool {
+        strictEmulationMode ? false : allowNetworkServerEntitlement
+    }
+
+    public var effectiveAllowPlaySignTCCBypass: Bool {
+        strictEmulationMode ? false : allowPlaySignTCCBypass
     }
 
     public var effectiveCustomScaler: Double {

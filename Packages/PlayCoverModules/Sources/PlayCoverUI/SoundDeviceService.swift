@@ -49,13 +49,13 @@ public final class SoundDeviceService: Sendable {
 
     private func getSoundDevice() -> AudioDeviceID? {
         var address = getAudioPropertyAddress(selector: kAudioHardwarePropertyDefaultOutputDevice)
-        var deviceID = AudioDeviceID()
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
         let objectID = AudioObjectID(kAudioObjectSystemObject)
-        if getAudioPropertyData(objectID, address: &address, result: &deviceID) != noErr {
+        guard getAudioPropertyData(objectID, address: &address, result: &deviceID) == noErr,
+              deviceID != AudioDeviceID(kAudioObjectUnknown) else {
             return nil
-        } else {
-            return deviceID
         }
+        return deviceID
     }
 
     private func getSampleRate(_ deviceID: AudioObjectID) -> Float64? {
@@ -78,14 +78,15 @@ public final class SoundDeviceService: Sendable {
     public func prepareSoundDevice() {
         guard !ProcessInfo.isRunningUnitTests else { return }
         Task.detached(priority: .utility) { [weak self] in
-            guard let self, let device = self.getSoundDevice() else { return }
-            let sampleRate = self.getSampleRate(device)
-            if let sampleRate, sampleRate == 48000.0 || sampleRate == 44100.0 {
+            guard let self,
+                  let device = self.getSoundDevice(),
+                  let sampleRate = self.getSampleRate(device) else { return }
+            if sampleRate == 48000.0 || sampleRate == 44100.0 {
                 return
             }
             await MainActor.run {
                 self.startupAlerts.enqueue(
-                    .audioSampleRate(deviceID: device, currentSampleRate: sampleRate ?? 0.0)
+                    .audioSampleRate(deviceID: device, currentSampleRate: sampleRate)
                 )
             }
         }

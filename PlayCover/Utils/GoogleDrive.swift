@@ -32,7 +32,7 @@ nonisolated final class RedirectHandler: NSObject, URLSessionDataDelegate {
         let lowerHost = url.host?.lowercased()
         if lowerHost == "drive.google.com" && url.scheme?.lowercased() == "https" {
             if let converted = convertGoogleDriveLink(url.absoluteString) {
-                return await scrapeDownloadLink(from: converted, session: session, timeout: timeout) ?? url
+                return await scrapeDownloadLink(from: converted, session: session, timeout: timeout) ?? converted
             }
             return url
         }
@@ -61,7 +61,7 @@ nonisolated final class RedirectHandler: NSObject, URLSessionDataDelegate {
         _ = try? await activeSession.data(for: request)
 
         if let redirected = handler.takeRedirectedGoogleDriveURL() {
-            return await scrapeDownloadLink(from: redirected, session: session, timeout: timeout) ?? url
+            return await scrapeDownloadLink(from: redirected, session: session, timeout: timeout) ?? redirected
         }
         return url
     }

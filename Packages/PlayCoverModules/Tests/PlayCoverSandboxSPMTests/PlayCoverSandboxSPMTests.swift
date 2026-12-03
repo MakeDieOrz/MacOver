@@ -962,4 +962,108 @@ struct PlayCoverSandboxSPMTests {
         let errOut = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         #expect(proc.terminationStatus == 0, "sandbox-exec symlink test failed: \(errOut)")
     }
+
+    @Test
+    func entitlementsComposerGatesHostFoldersTCCAndAddsTelemetryAppGroupSymlinkDenies() {
+        let defaultSettings = AppSettingsData()
+        let composedDefault = EntitlementsComposer.compose(
+            bundleID: "com.example.leastpriv",
+            bundleURL: URL(fileURLWithPath: "/Applications/LeastPriv.app"),
+            settings: defaultSettings,
+            rules: PlayRules(),
+            isPlaySignActive: true,
+            declaredGroups: ["group.com.example.shared"]
+        )
+        #expect(composedDefault["com.apple.security.files.downloads.read-write"] == nil)
+        #expect(composedDefault["com.apple.security.assets.movies.read-write"] == nil)
+        #expect(composedDefault["com.apple.security.assets.music.read-write"] == nil)
+        #expect(composedDefault["com.apple.security.assets.pictures.read-write"] == nil)
+        #expect(composedDefault["com.apple.security.device.camera"] == nil)
+        #expect(composedDefault["com.apple.security.device.microphone"] == nil)
+        #expect(composedDefault["com.apple.security.personal-information.location"] == nil)
+        #expect(composedDefault["com.apple.security.network.server"] == nil)
+        #expect(composedDefault["com.apple.private.tcc.allow"] == nil)
+
+        let sbpl = ((composedDefault["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? [])
+            .joined(separator: "\n")
+        #expect(sbpl.contains(
+            "(deny file-write-create (require-all (vnode-type SYMLINK) (require-any"
+        ))
+        #expect(sbpl.contains("Telemetry/com.example.leastpriv.shm"))
+        #expect(sbpl.contains("AppGroups/com.example.leastpriv/group.com.example.shared"))
+
+        var optInSettings = AppSettingsData()
+        optInSettings.allowHostUserFolders = true
+        optInSettings.allowDeviceMediaEntitlements = true
+        optInSettings.allowPersonalInfoEntitlements = true
+        optInSettings.allowNetworkServerEntitlement = true
+        optInSettings.allowPlaySignTCCBypass = true
+        let composedOptIn = EntitlementsComposer.compose(
+            bundleID: "com.example.optin",
+            bundleURL: URL(fileURLWithPath: "/Applications/OptIn.app"),
+            settings: optInSettings,
+            rules: PlayRules(),
+            isPlaySignActive: true
+        )
+        #expect(composedOptIn["com.apple.security.files.downloads.read-write"] as? Bool == true)
+        #expect(composedOptIn["com.apple.security.device.camera"] as? Bool == true)
+        #expect(composedOptIn["com.apple.security.personal-information.location"] as? Bool == true)
+        #expect(composedOptIn["com.apple.security.network.server"] as? Bool == true)
+        #expect((composedOptIn["com.apple.private.tcc.allow"] as? [String])?.isEmpty == false)
+    }
+
+    @Test
+    func repairDirectoryTreeThrowsOnUnreadableSubdirectoryAndEnforcesContainerRoot() async throws {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.standardizedFileURL.path
+        guard home.hasPrefix("/Users/") else { return }
+
+        let tempAppsDir = fm.temporaryDirectory.appendingPathComponent("managed-apps-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempAppsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempAppsDir) }
+
+        let managedBundleID = "com.example.unreadable-\(UUID().uuidString.lowercased())"
+        let managedAppURL = tempAppsDir.appendingPathComponent("\(managedBundleID).app", isDirectory: true)
+        try fm.createDirectory(at: managedAppURL, withIntermediateDirectories: true)
+        let plistData = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": managedBundleID],
+            format: .xml,
+            options: 0
+        )
+        try plistData.write(to: managedAppURL.appendingPathComponent("Info.plist"))
+
+        let containersRoot = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Containers", isDirectory: true)
+        try fm.createDirectory(at: containersRoot, withIntermediateDirectories: true)
+        let containerURL = containersRoot.appendingPathComponent(managedBundleID, isDirectory: true)
+        let unreadableDir = containerURL.appendingPathComponent("Data/LockedSub", isDirectory: true)
+        try fm.createDirectory(at: unreadableDir, withIntermediateDirectories: true)
+        defer {
+            _ = Darwin.chmod(unreadableDir.path, 0o755)
+            try? fm.removeItem(at: containerURL)
+        }
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadableDir.path)
+
+        var threwPOSIX = false
+        do {
+            try HelperSecurityValidator.repairContainerPermissionsSecurely(
+                at: containerURL.path,
+                userHomeRoot: home,
+                managedAppsDirectory: tempAppsDir,
+                requireContainerRoot: true
+            )
+        } catch is POSIXError {
+            threwPOSIX = true
+        }
+        #expect(threwPOSIX)
+
+        // Subpath under container must be rejected when requireContainerRoot == true
+        #expect(HelperSecurityValidator.validateContainerPath(
+            containerURL.appendingPathComponent("Data").path,
+            userHomeRoot: home,
+            requireExisting: true,
+            managedAppsDirectory: tempAppsDir,
+            requireContainerRoot: true
+        ) == nil)
+    }
 }

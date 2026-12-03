@@ -854,7 +854,8 @@ public enum InlineSyscallPatcher {
 
                         let fileStart = sliceOffset + UInt64(sec.offset)
                         guard fileStart <= sliceEnd,
-                              sec.size <= sliceEnd - fileStart else {
+                              sec.size <= sliceEnd - fileStart,
+                              !sec.addr.addingReportingOverflow(sec.size).overflow else {
                             continue
                         }
                         sections.append(InstructionSection(
@@ -959,8 +960,8 @@ public enum InlineSyscallPatcher {
                 )
                 if shouldPatch {
                     let deltaInSection = cursor - section.fileStart
-                    let vmAddr = section.vmAddress + deltaInSection
-                    if vmAddr >= baseTextVMAddr {
+                    let (vmAddr, vmOverflow) = section.vmAddress.addingReportingOverflow(deltaInSection)
+                    if !vmOverflow, vmAddr >= baseTextVMAddr {
                         let vmOffset = vmAddr - baseTextVMAddr
                         if vmOffset <= baseTextVMSize - 4 {
                             sites.append(SVCPatchSite(

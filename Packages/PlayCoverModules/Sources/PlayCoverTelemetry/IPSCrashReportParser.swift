@@ -1,7 +1,36 @@
 import Foundation
+import Synchronization
 
 /// Parses Apple 2-part JSON `.ips` crash reports from DiagnosticReports and attributes fault blame.
 public enum IPSCrashReportParser {
+    private final class TimestampFormatters: @unchecked Sendable {
+        let isoFractional: ISO8601DateFormatter
+        let isoStandard: ISO8601DateFormatter
+        let appleFractional: DateFormatter
+        let appleStandard: DateFormatter
+
+        init() {
+            let isoFrac = ISO8601DateFormatter()
+            isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            self.isoFractional = isoFrac
+
+            let isoStd = ISO8601DateFormatter()
+            isoStd.formatOptions = [.withInternetDateTime]
+            self.isoStandard = isoStd
+
+            let appleFrac = DateFormatter()
+            appleFrac.locale = Locale(identifier: "en_US_POSIX")
+            appleFrac.dateFormat = "yyyy-MM-dd HH:mm:ss.SSSS ZZZZZ"
+            self.appleFractional = appleFrac
+
+            let appleStd = DateFormatter()
+            appleStd.locale = Locale(identifier: "en_US_POSIX")
+            appleStd.dateFormat = "yyyy-MM-dd HH:mm:ss ZZZZZ"
+            self.appleStandard = appleStd
+        }
+    }
+
+    private static let formatterLock = Mutex<TimestampFormatters>(TimestampFormatters())
     public static func defaultReportsDirectory() -> URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
@@ -34,6 +63,11 @@ public enum IPSCrashReportParser {
         var results: [IPSCrashSummary] = []
         let scanCap = max(limit * 4, 40)
         for url in ipsFiles.prefix(scanCap) {
+            if let bundleID, !bundleID.isEmpty,
+               let headerBundleID = readHeaderBundleID(at: url),
+               headerBundleID != bundleID {
+                continue
+            }
             guard let summary = parseReport(at: url) else { continue }
             if let bundleID, !bundleID.isEmpty, summary.bundleID != bundleID {
                 continue
@@ -44,6 +78,34 @@ public enum IPSCrashReportParser {
             }
         }
         return results
+    }
+
+    private static func readHeaderBundleID(at url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { try? handle.close() }
+
+        let maxHeaderBytes = 64 * 1024
+        var headerData = Data()
+        var foundNewline = false
+        while headerData.count < maxHeaderBytes {
+            guard let chunk = try? handle.read(upToCount: 4096), !chunk.isEmpty else {
+                break
+            }
+            if let newlineIndex = chunk.firstIndex(of: 0x0A) {
+                headerData.append(chunk[..<newlineIndex])
+                foundNewline = true
+                break
+            }
+            headerData.append(chunk)
+        }
+        guard foundNewline,
+              !headerData.isEmpty,
+              let headerObj = try? JSONSerialization.jsonObject(with: headerData) as? [String: Any] else {
+            return nil
+        }
+        return headerObj["bundleID"] as? String
     }
 
     public static func parseReport(at url: URL) -> IPSCrashSummary? {
@@ -216,17 +278,11 @@ public enum IPSCrashReportParser {
 
     private static func parseTimestamp(_ raw: String?) -> Date? {
         guard let raw, !raw.isEmpty else { return nil }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = iso.date(from: raw) { return date }
-        iso.formatOptions = [.withInternetDateTime]
-        if let date = iso.date(from: raw) { return date }
-
-        let appleFormatter = DateFormatter()
-        appleFormatter.locale = Locale(identifier: "en_US_POSIX")
-        appleFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSSS ZZZZZ"
-        if let date = appleFormatter.date(from: raw) { return date }
-        appleFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss ZZZZZ"
-        return appleFormatter.date(from: raw)
+        return formatterLock.withLock { fmt in
+            if let date = fmt.isoFractional.date(from: raw) { return date }
+            if let date = fmt.isoStandard.date(from: raw) { return date }
+            if let date = fmt.appleFractional.date(from: raw) { return date }
+            return fmt.appleStandard.date(from: raw)
+        }
     }
 }

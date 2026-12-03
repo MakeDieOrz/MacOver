@@ -112,29 +112,29 @@ nonisolated final class AppLaunchFingerprintStore: Sendable {
 
     func record(_ stamp: LaunchFastPathStamp, for bundlePath: String) {
         ensureLoaded()
-        let snapshot = state.withLock { current -> [String: LaunchFastPathStamp] in
+        state.withLock { current in
             current.entries[bundlePath] = stamp
-            return current.entries
         }
-        persistAsync(snapshot)
+        persistAsync()
     }
 
     func invalidate(for bundlePath: String) {
         ensureLoaded()
-        let snapshot = state.withLock { current -> [String: LaunchFastPathStamp]? in
-            guard current.entries.removeValue(forKey: bundlePath) != nil else { return nil }
-            return current.entries
+        let removed = state.withLock { current -> Bool in
+            current.entries.removeValue(forKey: bundlePath) != nil
         }
-        if let snapshot {
-            persistAsync(snapshot)
+        if removed {
+            persistAsync()
         }
     }
 
     @discardableResult
     func flushSynchronously() -> Bool {
         ensureLoaded()
-        let snapshot = state.withLock { $0.entries }
-        return persistNow(snapshot)
+        return writeQueue.sync {
+            let latest = state.withLock { $0.entries }
+            return persistNow(latest)
+        }
     }
 
     private func ensureLoaded() {
@@ -156,9 +156,11 @@ nonisolated final class AppLaunchFingerprintStore: Sendable {
         }
     }
 
-    private func persistAsync(_ entries: [String: LaunchFastPathStamp]) {
+    private func persistAsync() {
         writeQueue.async { [weak self] in
-            _ = self?.persistNow(entries)
+            guard let self else { return }
+            let latest = self.state.withLock { $0.entries }
+            _ = self.persistNow(latest)
         }
     }
 
@@ -269,6 +271,11 @@ nonisolated final class AppLaunchFingerprintStore: Sendable {
         feed(bundlePath)
         feed("effectiveBypass=\(settings.effectiveBypass)")
         feed("effectiveTelemetry=\(settings.effectiveRuntimeTelemetry ? 1 : 0)")
+        feed("allowHostUserFolders=\(settings.effectiveAllowHostUserFolders ? 1 : 0)")
+        feed("allowDeviceMedia=\(settings.effectiveAllowDeviceMediaEntitlements ? 1 : 0)")
+        feed("allowPersonalInfo=\(settings.effectiveAllowPersonalInfoEntitlements ? 1 : 0)")
+        feed("allowNetworkServer=\(settings.effectiveAllowNetworkServerEntitlement ? 1 : 0)")
+        feed("allowPlaySignTCC=\(settings.effectiveAllowPlaySignTCCBypass ? 1 : 0)")
         feed("builtInBridge=\(allowBuiltInAutomationBridge ? 1 : 0)")
         feed("discordEnable=\(settings.discordActivity.enable)")
         if settings.discordActivity.enable {

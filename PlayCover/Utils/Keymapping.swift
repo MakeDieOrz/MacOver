@@ -524,9 +524,7 @@ nonisolated final class Keymapping: @unchecked Sendable {
                 openPanel.close()
                 guard let selectedPath else { return }
                 Task { @MainActor in
-                    do {
-                        let data = try Data(contentsOf: selectedPath)
-                        let importedKeymap = try PropertyListDecoder().decode(Keymap.self, from: data)
+                    if let importedKeymap = Self.loadImportedKeymap(from: selectedPath) {
                         if importedKeymap.bundleIdentifier == self.info.bundleIdentifier {
                             self.saveKeymap(name: name, map: importedKeymap)
                             success(true)
@@ -536,23 +534,30 @@ nonisolated final class Keymapping: @unchecked Sendable {
                         } else {
                             success(false)
                         }
-                    } catch {
-                        if let keymap = LegacySettings.convertLegacyKeymapFile(selectedPath) {
-                            if keymap.bundleIdentifier == self.info.bundleIdentifier {
-                                self.saveKeymap(name: name, map: keymap)
-                                success(true)
-                            } else if await self.differentBundleIdKeymapAlert() {
-                                self.saveKeymap(name: name, map: keymap)
-                                success(true)
-                            } else {
-                                success(false)
-                            }
-                        } else {
-                            success(false)
-                        }
+                    } else {
+                        success(false)
                     }
                 }
             }
+        }
+    }
+
+    static func loadImportedKeymap(from url: URL) -> Keymap? {
+        do {
+            let data = try Data(contentsOf: url)
+            if let dict = try? PropertyListSerialization.propertyList(
+                from: data,
+                options: [],
+                format: nil
+            ) as? [String: Any],
+               dict["pc.layout"] != nil,
+               dict["bundleIdentifier"] == nil,
+               dict["buttonModels"] == nil {
+                return LegacySettings.convertLegacyKeymapFile(url)
+            }
+            return try PropertyListDecoder().decode(Keymap.self, from: data)
+        } catch {
+            return LegacySettings.convertLegacyKeymapFile(url)
         }
     }
 

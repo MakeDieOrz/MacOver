@@ -13,6 +13,7 @@ import Foundation
 import MapKit
 import PlayCoverCore
 import PlayCoverTelemetry
+import Synchronization
 import UniformTypeIdentifiers
 import Vision
 
@@ -23,9 +24,13 @@ struct VirtualCameraImportResult: Sendable {
     let detectedBarcodeType: String
 }
 
-enum VirtualCameraMediaStore {
+nonisolated enum VirtualCameraMediaStore {
     static func mediaDirectory(for bundleID: String) -> URL {
-        let sanitized = PTTelemetryShmReader.sanitizeBundleIDForFilename(bundleID)
+        var sanitized = PTTelemetryShmReader.sanitizeBundleIDForFilename(bundleID)
+        if sanitized.isEmpty || sanitized == "." || sanitized == ".."
+            || sanitized.hasPrefix(".") || sanitized.contains("..") || sanitized.contains("/") {
+            sanitized = "unknown"
+        }
         return PlayTools.playCoverContainer
             .appendingPathComponent("VirtualMedia", isDirectory: true)
             .appendingPathComponent(sanitized, isDirectory: true)
@@ -147,42 +152,71 @@ enum VirtualCameraMediaStore {
         )
     }
 
-    static func importVideo(from url: URL, for bundleID: String) throws -> VirtualCameraImportResult {
-        let destDir = mediaDirectory(for: bundleID)
-        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-        let dstVideo = videoFileURL(for: bundleID)
-        if FileManager.default.fileExists(atPath: dstVideo.path) {
-            try FileManager.default.removeItem(at: dstVideo)
-        }
-        try FileManager.default.copyItem(at: url, to: dstVideo)
+    nonisolated static func importVideo(from url: URL, for bundleID: String) async throws -> VirtualCameraImportResult {
+        try await Task.detached(priority: .userInitiated) {
+            let destDir = mediaDirectory(for: bundleID)
+            try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let dstVideo = videoFileURL(for: bundleID)
+            if FileManager.default.fileExists(atPath: dstVideo.path) {
+                try FileManager.default.removeItem(at: dstVideo)
+            }
+            try FileManager.default.copyItem(at: url, to: dstVideo)
 
-        let asset = AVURLAsset(url: dstVideo)
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 1280, height: 1280)
-        var frameCG: CGImage?
-        let sem = DispatchSemaphore(value: 0)
-        generator.generateCGImageAsynchronously(for: .zero) { image, _, _ in
-            frameCG = image
-            sem.signal()
-        }
-        _ = sem.wait(timeout: .now() + 3.0)
+            let imgURL = imageFileURL(for: bundleID)
+            try? FileManager.default.removeItem(at: imgURL)
 
-        let imgURL = imageFileURL(for: bundleID)
-        var detectedPayload = ""
-        var detectedType = "org.iso.QRCode"
-        if let frameCG {
-            try writePNG(frameCG, to: imgURL)
-            let det = detectBarcode(in: frameCG)
-            detectedPayload = det.payload
-            detectedType = det.symbology
+            let asset = AVURLAsset(url: dstVideo)
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 1280, height: 1280)
+            let frameCG = await generateThumbnailWithTimeout(generator: generator, seconds: 3.0)
+
+            var detectedPayload = ""
+            var detectedType = "org.iso.QRCode"
+            if let frameCG {
+                try writePNG(frameCG, to: imgURL)
+                let det = detectBarcode(in: frameCG)
+                detectedPayload = det.payload
+                detectedType = det.symbology
+            }
+            return VirtualCameraImportResult(
+                imageURL: imgURL,
+                videoURL: dstVideo,
+                detectedQRPayload: detectedPayload,
+                detectedBarcodeType: detectedType
+            )
+        }.value
+    }
+
+    private nonisolated static func generateThumbnailWithTimeout(
+        generator: AVAssetImageGenerator,
+        seconds: TimeInterval
+    ) async -> CGImage? {
+        await withCheckedContinuation { continuation in
+            let pending = Mutex<CheckedContinuation<CGImage?, Never>?>(continuation)
+            let timeoutItem = DispatchWorkItem {
+                if let cont = pending.withLock({ box -> CheckedContinuation<CGImage?, Never>? in
+                    let current = box
+                    box = nil
+                    return current
+                }) {
+                    generator.cancelAllCGImageGeneration()
+                    cont.resume(returning: nil)
+                }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds, execute: timeoutItem)
+
+            generator.generateCGImageAsynchronously(for: .zero) { image, _, _ in
+                timeoutItem.cancel()
+                if let cont = pending.withLock({ box -> CheckedContinuation<CGImage?, Never>? in
+                    let current = box
+                    box = nil
+                    return current
+                }) {
+                    cont.resume(returning: image)
+                }
+            }
         }
-        return VirtualCameraImportResult(
-            imageURL: imgURL,
-            videoURL: dstVideo,
-            detectedQRPayload: detectedPayload,
-            detectedBarcodeType: detectedType
-        )
     }
 
     private static func normalizedCGImage(from image: NSImage, maxDimension: CGFloat) -> CGImage? {
@@ -426,7 +460,7 @@ enum VirtualCameraUIHelper {
             guard response == .OK, let url = panel.url else { return }
             Task { @MainActor in
                 do {
-                    let result = try VirtualCameraMediaStore.importVideo(from: url, for: bundleID)
+                    let result = try await VirtualCameraMediaStore.importVideo(from: url, for: bundleID)
                     applyImportResult(result, source: .video, settings: settings)
                     onComplete(nil)
                 } catch {
@@ -495,7 +529,7 @@ enum VirtualCameraUIHelper {
             Task { @MainActor in
                 do {
                     if isVideo {
-                        let result = try VirtualCameraMediaStore.importVideo(from: url, for: bundleID)
+                        let result = try await VirtualCameraMediaStore.importVideo(from: url, for: bundleID)
                         applyImportResult(result, source: .video, settings: settings)
                     } else {
                         let result = try VirtualCameraMediaStore.importImage(from: url, for: bundleID)

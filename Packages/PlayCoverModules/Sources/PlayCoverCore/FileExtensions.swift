@@ -4,12 +4,14 @@
 //
 
 import AppKit
+import Darwin
 import Foundation
 import UniformTypeIdentifiers
 
 public extension FileManager {
     func delete(at url: URL) {
-        if FileManager.default.fileExists(atPath: url.path) {
+        var st = Darwin.stat()
+        if Darwin.lstat(url.path, &st) == 0 {
             do {
                 try FileManager.default.removeItem(atPath: url.path)
             } catch {

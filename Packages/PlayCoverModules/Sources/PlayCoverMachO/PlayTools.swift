@@ -868,6 +868,10 @@ public class PlayTools {
             try FileManager.default.removeItem(at: canonical)
         }
         try FileManager.default.copyItem(at: sourceURL, to: canonical)
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: 0o755)],
+            ofItemAtPath: canonical.path
+        )
 
         do {
             // Validate & convert the plugin

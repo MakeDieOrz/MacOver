@@ -642,18 +642,35 @@ nonisolated public class IPA {
         return try Installer.fromIPA(detectingAppNameInFolder: workDir.appendingPathComponent("Payload"))
     }
 
+    static func uniqueExportedIPAURL(baseName: String, in directory: URL) -> URL {
+        let fm = FileManager.default
+        let primary = directory
+            .appendingEscapedPathComponent(baseName)
+            .appendingPathExtension("ipa")
+        var st = Darwin.stat()
+        if !fm.fileExists(atPath: primary.path) && Darwin.lstat(primary.path, &st) != 0 {
+            return primary
+        }
+        var suffix = 2
+        while true {
+            let candidate = directory
+                .appendingEscapedPathComponent("\(baseName) (\(suffix))")
+                .appendingPathExtension("ipa")
+            if !fm.fileExists(atPath: candidate.path) && Darwin.lstat(candidate.path, &st) != 0 {
+                return candidate
+            }
+            suffix += 1
+        }
+    }
+
     func packIPABack(app: URL) throws -> URL {
         let payload = app.deletingLastPathComponent()
         let workDir = payload.deletingLastPathComponent()
         let name = app.deletingPathExtension().lastPathComponent
 
-        let newIpa = getDocumentsDirectory()
-            .appendingEscapedPathComponent(name)
-            .appendingPathExtension("ipa")
-
-        if FileManager.default.fileExists(atPath: newIpa.path) {
-            try FileManager.default.removeItem(at: newIpa)
-        }
+        let documentsDir = getDocumentsDirectory()
+        try FileManager.default.createDirectory(at: documentsDir, withIntermediateDirectories: true)
+        let newIpa = Self.uniqueExportedIPAURL(baseName: name, in: documentsDir)
 
         let process = Process()
         let pipe = Pipe()

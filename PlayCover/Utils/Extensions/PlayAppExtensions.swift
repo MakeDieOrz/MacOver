@@ -7,6 +7,7 @@
 
 import Darwin
 import Foundation
+import PlayCoverCore
 
 nonisolated extension PlayApp {
     private static func isUnixSocketAcceptingConnections(at path: String) -> Bool {
@@ -56,35 +57,32 @@ nonisolated extension PlayApp {
             return
         }
 
-        let appTmp = self.container.containerUrl
-            .appendingPathComponent("Data")
-            .appendingPathComponent("tmp")
-
-        do {
-            try FileManager.default.createDirectory(at: appTmp, withIntermediateDirectories: true)
-        } catch {
-            print("failed to create discord ipc directory: \(error)")
-            return
-        }
-
         let userTmpURL = FileManager.default.temporaryDirectory
         var linkedCount = 0
 
-        for ipcPort in 0..<10 {
-            let socketPath = userTmpURL.appendingPathComponent("discord-ipc-\(ipcPort)").path
-            guard Self.isUnixSocketAcceptingConnections(at: socketPath) else {
-                continue
+        do {
+            try SecureContainerFS.withDirectoryNoFollow(
+                under: self.container.containerUrl,
+                relativeDirectories: ["Data", "tmp"],
+                createMissing: true
+            ) { tmpFD in
+                for ipcPort in 0..<10 {
+                    let socketPath = userTmpURL.appendingPathComponent("discord-ipc-\(ipcPort)").path
+                    guard Self.isUnixSocketAcceptingConnections(at: socketPath) else {
+                        continue
+                    }
+                    let linkName = "discord-ipc-\(ipcPort)"
+                    if Darwin.symlinkat(socketPath, tmpFD, linkName) == 0 {
+                        linkedCount += 1
+                    } else {
+                        let posixErr = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        print("failed to link discord ipc \(linkName): \(posixErr)")
+                    }
+                }
             }
-            let targetPath = appTmp.appendingPathComponent("discord-ipc-\(ipcPort)").path
-            do {
-                try FileManager.default.createSymbolicLink(
-                    atPath: targetPath,
-                    withDestinationPath: socketPath
-                )
-                linkedCount += 1
-            } catch {
-                print(error)
-            }
+        } catch {
+            print("failed to create discord ipc directory: \(error)")
+            return
         }
 
         if linkedCount > 0 {
@@ -97,26 +95,28 @@ nonisolated extension PlayApp {
     func releaseDiscordIPC() {
         guard self.container.doesExist() else { return }
 
-        let appTmp = self.container.containerUrl
-            .appendingPathComponent("Data")
-            .appendingPathComponent("tmp")
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: appTmp,
-            includingPropertiesForKeys: nil,
-            options: []
-        ) else {
-            return
-        }
-
-        for url in entries where url.lastPathComponent.range(
-            of: "^discord-ipc-[0-9]+$",
-            options: .regularExpression
-        ) != nil {
-            do {
-                try FileManager.default.removeItem(at: url)
-            } catch {
-                print("failed to remove discord ipc: \(error)")
+        do {
+            try SecureContainerFS.withDirectoryNoFollow(
+                under: self.container.containerUrl,
+                relativeDirectories: ["Data", "tmp"],
+                createMissing: false
+            ) { tmpFD in
+                let names = try SecureContainerFS.listEntryNames(dirFD: tmpFD)
+                for name in names where name.range(
+                    of: "^discord-ipc-[0-9]+$",
+                    options: .regularExpression
+                ) != nil {
+                    guard let st = SecureContainerFS.lstatEntry(inDirFD: tmpFD, name: name),
+                          (st.st_mode & S_IFMT) != S_IFDIR else {
+                        continue
+                    }
+                    if Darwin.unlinkat(tmpFD, name, 0) != 0 && errno != ENOENT {
+                        print("failed to remove discord ipc \(name): errno=\(errno)")
+                    }
+                }
             }
+        } catch {
+            print("failed to release discord ipc: \(error)")
         }
     }
 
@@ -134,8 +134,9 @@ nonisolated extension PlayApp {
             try FileManager.default.createDirectory(atPath: PlayApp.aliasDirectory.path,
                                                     withIntermediateDirectories: true,
                                                     attributes: nil)
-            if FileManager.default.fileExists(atPath: aliasURL.path) {
-                try? FileManager.default.removeItem(at: aliasURL)
+            var st = Darwin.stat()
+            if Darwin.lstat(aliasURL.path, &st) == 0 {
+                try FileManager.default.removeItem(at: aliasURL)
             }
             try FileManager.default.createSymbolicLink(at: aliasURL, withDestinationURL: url)
         } catch {

@@ -139,7 +139,8 @@ public enum HelperSecurityValidator {
         _ path: String,
         userHomeRoot: String? = nil,
         requireExisting: Bool = false,
-        managedAppsDirectory: URL? = nil
+        managedAppsDirectory: URL? = nil,
+        requireContainerRoot: Bool = false
     ) -> String? {
         guard !path.isEmpty, path.hasPrefix("/") else {
             return nil
@@ -157,6 +158,7 @@ public enum HelperSecurityValidator {
         let components = URL(fileURLWithPath: standardized).pathComponents
         // Expected shape: ["/", "Users", "<username>", "Library", "Containers", "<bundleID>", ...]
         guard components.count >= 6,
+              !requireContainerRoot || components.count == 6,
               components[0] == "/",
               components[1] == "Users",
               !components[2].isEmpty,
@@ -228,13 +230,15 @@ public enum HelperSecurityValidator {
         userHomeRoot: String,
         ownerUID: uid_t? = nil,
         ownerGID: gid_t? = nil,
-        managedAppsDirectory: URL? = nil
+        managedAppsDirectory: URL? = nil,
+        requireContainerRoot: Bool = false
     ) throws {
         guard let validatedPath = validateContainerPath(
             path,
             userHomeRoot: userHomeRoot,
             requireExisting: true,
-            managedAppsDirectory: managedAppsDirectory
+            managedAppsDirectory: managedAppsDirectory,
+            requireContainerRoot: requireContainerRoot
         ) else {
             throw PlayCoverError.privilegeEscalationFailed("Rejected invalid container path for permission repair.")
         }
@@ -409,7 +413,13 @@ public enum HelperSecurityValidator {
                 name,
                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
             )
-            guard childFD >= 0 else { continue }
+            guard childFD >= 0 else {
+                let err = errno
+                if err == ENOENT || err == ELOOP || err == ENOTDIR {
+                    continue
+                }
+                throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EPERM)
+            }
             defer { _ = Darwin.close(childFD) }
             var openedStat = Darwin.stat()
             guard Darwin.fstat(childFD, &openedStat) == 0,

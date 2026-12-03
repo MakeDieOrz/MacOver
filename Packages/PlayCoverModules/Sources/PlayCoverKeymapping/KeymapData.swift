@@ -166,6 +166,20 @@ public struct Keymap: Codable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let hasKnownV2Key = container.contains(.bundleIdentifier)
+            || container.contains(.version)
+            || container.contains(.buttonModels)
+            || container.contains(.draggableButtonModels)
+            || container.contains(.joystickModel)
+            || container.contains(.mouseAreaModel)
+        guard hasKnownV2Key else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Plist does not contain any v2 Keymap keys."
+                )
+            )
+        }
         buttonModels = (try? container.decodeIfPresent(
             [FailableDecodable<ButtonModel>].self, forKey: .buttonModels
         ))?.compactMap(\.value) ?? []

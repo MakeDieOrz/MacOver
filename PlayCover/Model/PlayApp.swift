@@ -168,6 +168,10 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
         }
     }
 
+    deinit {
+        enableTimeOut()
+    }
+
     private func attachInitialSettings(_ initialSettings: AppSettings) {
         settingsLock.withLock { cached in
             cached = initialSettings
@@ -530,7 +534,27 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                     )
                 }
                 settings.flush()
+                ensureAliasUpToDate()
+
+                var mergedExtraEnv = extraEnvironment
+                if captureDebugLog && mergedExtraEnv["PLAYTOOLS_DEBUG_LOG"] == nil {
+                    mergedExtraEnv["PLAYTOOLS_DEBUG_LOG"] = "1"
+                }
+                if usesPlayTools && wantsAutomationEnv {
+                    if mergedExtraEnv["MACOVER_AUTOMATION_TOKEN"] == nil,
+                       let bridgeEnv = await dependencies?.mcpCoordinator.prepareAutomationEnvironment(
+                           for: svcBundleID
+                       ) {
+                        for (envKey, envValue) in bridgeEnv where mergedExtraEnv[envKey] == nil {
+                            mergedExtraEnv[envKey] = envValue
+                        }
+                    }
+                }
+
                 if !safeModeOneShot && settings.effectiveOpenWithLLDB {
+                    if let mitmCoordinator = dependencies?.mitmCoordinator {
+                        try await mitmCoordinator.prepareForLaunch(app: self, safeModeOneShot: safeModeOneShot)
+                    }
                     let launchDate = Date()
                     let launchedSettings = settings.settings
                     let discordAlreadyLinked = hadContainer && launchedSettings.discordActivity.enable
@@ -544,24 +568,41 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                             discordAlreadyLinked: discordAlreadyLinked
                         )
                     }
-                    try Shell.lldb(
-                        executable,
-                        withTerminalWindow: openWithTerminal,
-                        onExit: { [weak self] launchedSuccessfully in
-                            guard let self else { return }
-                            // For non-terminal LLDB, onExit fires when the debugger process exits;
-                            // for Terminal AppleScript, onExit fires immediately, so only clean up on error.
-                            guard !openWithTerminal || !launchedSuccessfully else { return }
-                            Task { @MainActor [weak self] in
+                    do {
+                        try Shell.lldb(
+                            executable,
+                            withTerminalWindow: openWithTerminal,
+                            environment: mergedExtraEnv,
+                            onExit: { [weak self] launchedSuccessfully in
                                 guard let self else { return }
-                                let clearedPending = monitor?.clearPendingHostLaunchIfNotRunning(for: self) ?? true
-                                if clearedPending && !self.runState.isRunning {
-                                    self.releaseDiscordIPC()
-                                    self.lockKeyCover()
+                                // For non-terminal LLDB, onExit fires when the debugger process exits;
+                                // for Terminal AppleScript, onExit fires immediately, so only clean up on error.
+                                guard !openWithTerminal || !launchedSuccessfully else { return }
+                                Task { @MainActor [weak self] in
+                                    guard let self else { return }
+                                    let clearedPending = monitor?.clearPendingHostLaunchIfNotRunning(for: self) ?? true
+                                    if clearedPending && !self.runState.isRunning {
+                                        self.releaseDiscordIPC()
+                                        self.lockKeyCover()
+                                        if let mitmCoordinator = self.dependencies?.mitmCoordinator {
+                                            await mitmCoordinator.handleAppTermination(
+                                                bundleID: self.info.bundleIdentifier,
+                                                settings: self.settings
+                                            )
+                                        }
+                                    }
                                 }
                             }
+                        )
+                    } catch {
+                        if let mitmCoordinator = dependencies?.mitmCoordinator {
+                            await mitmCoordinator.handleAppTermination(
+                                bundleID: info.bundleIdentifier,
+                                settings: settings
+                            )
                         }
-                    )
+                        throw error
+                    }
                     let dur = launchClockStart.duration(to: .now)
                     let elapsedMs = Double(dur.components.seconds) * 1000.0
                         + Double(dur.components.attoseconds) / 1e15
@@ -575,23 +616,6 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                         }
                     }
                 } else {
-                    ensureAliasUpToDate()
-
-                    var mergedExtraEnv = extraEnvironment
-                    if captureDebugLog && mergedExtraEnv["PLAYTOOLS_DEBUG_LOG"] == nil {
-                        mergedExtraEnv["PLAYTOOLS_DEBUG_LOG"] = "1"
-                    }
-                    if usesPlayTools && wantsAutomationEnv {
-                        if mergedExtraEnv["MACOVER_AUTOMATION_TOKEN"] == nil,
-                           let bridgeEnv = await dependencies?.mcpCoordinator.prepareAutomationEnvironment(
-                               for: svcBundleID
-                           ) {
-                            for (envKey, envValue) in bridgeEnv where mergedExtraEnv[envKey] == nil {
-                                mergedExtraEnv[envKey] = envValue
-                            }
-                        }
-                    }
-
                     try await runAppExec(
                         discordAlreadyLinked: hadContainer && settings.settings.discordActivity.enable,
                         safeModeOneShot: safeModeOneShot,
@@ -857,16 +881,13 @@ nonisolated extension PlayApp {
         let plistURL = AppContainer(bundleId: appID).userPrefsUrl
 
         _ = try? Shell.run(print: false, "/usr/bin/defaults", "delete", appID)
-        guard FileManager.default.fileExists(atPath: plistURL.path) else {
-            PlayCoverDiagnostics.showToast(
-                toastType: .notice,
-                toastDetails: NSLocalizedString("playapp.clearPreferences", comment: "")
-            )
-            return
-        }
 
         do {
-            try FileManager.default.removeItem(atPath: plistURL.path)
+            _ = try SecureContainerFS.unlinkRelativeFile(
+                under: container.containerUrl,
+                relativeDirectories: ["Data", "Library", "Preferences"],
+                fileName: plistURL.lastPathComponent
+            )
             PlayCoverDiagnostics.showToast(
                 toastType: .notice,
                 toastDetails: NSLocalizedString("playapp.clearPreferences", comment: "")

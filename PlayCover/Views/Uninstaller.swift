@@ -6,6 +6,7 @@
 //
 
 import Darwin
+import PlayCoverCore
 import Synchronization
 import SwiftUI
 
@@ -26,6 +27,7 @@ nonisolated class Uninstaller {
         PlayTools.playCoverContainer.appendingPathComponent("PlayChain"),
         PlayTools.playCoverContainer.appendingPathComponent("SVCPatches"),
         PlayTools.playCoverContainer.appendingPathComponent("Telemetry"),
+        PlayTools.playCoverContainer.appendingPathComponent("VirtualMedia"),
         PlayTools.playCoverContainer.appendingPathComponent("PlayTools").appendingPathComponent("UserPlugins")
     ]
     private static let cacheURLs: [URL] = [
@@ -160,7 +162,6 @@ nonisolated class Uninstaller {
                 prefs.removePlayChain
             )
         }
-        var uninstallNum = 0
         var clearError: Error?
 
         // Always terminate running app instances before deleting the bundle or host metadata.
@@ -171,17 +172,16 @@ nonisolated class Uninstaller {
 
         if clearAppData {
             clearError = await app.clearAllCache()
-            uninstallNum += 1
         }
 
         if removeAppKeymap {
             FileManager.default.delete(at: app.keymapping.baseKeymapURL)
-            uninstallNum += 1
         }
 
         let savedEnableNet = app.settings.settings.enableNetworkRules
         let savedMock200 = app.settings.settings.networkBlockMock200
         let savedPatterns = app.settings.settings.blockedURLPatterns
+        let savedRewriteRules = app.settings.settings.networkRewriteRules
         let savedProxyMode = app.settings.settings.networkProxyMode
         let savedExtProto = app.settings.settings.externalProxyProtocol
         let savedExtHost = app.settings.settings.externalProxyHost
@@ -194,6 +194,7 @@ nonisolated class Uninstaller {
         let savedHideProxy = app.settings.settings.hideProxyFromApp
         let savedMitmCaptureBodies = app.settings.settings.mitmCaptureBodies
         let hasConfiguredNetRules = savedEnableNet || !savedPatterns.isEmpty ||
+            !savedRewriteRules.isEmpty ||
             savedProxyMode != "direct" || savedCustomCerts || !savedMitmHostPatterns.isEmpty
 
         if removeNetRules {
@@ -206,7 +207,6 @@ nonisolated class Uninstaller {
 
         if removeSettings && removeNetRules {
             FileManager.default.delete(at: app.settings.settingsUrl)
-            uninstallNum += 2
         } else if removeSettings && !removeNetRules {
             FileManager.default.delete(at: app.settings.settingsUrl)
             if hasConfiguredNetRules {
@@ -215,6 +215,7 @@ nonisolated class Uninstaller {
                     $0.enableNetworkRules = savedEnableNet
                     $0.networkBlockMock200 = savedMock200
                     $0.blockedURLPatterns = savedPatterns
+                    $0.networkRewriteRules = savedRewriteRules
                     $0.networkProxyMode = savedProxyMode
                     $0.externalProxyProtocol = savedExtProto
                     $0.externalProxyHost = savedExtHost
@@ -229,12 +230,12 @@ nonisolated class Uninstaller {
                 }
                 _ = app.settings.flush()
             }
-            uninstallNum += 1
         } else if !removeSettings && removeNetRules {
             app.settings.update {
                 $0.enableNetworkRules = false
                 $0.networkBlockMock200 = true
                 $0.blockedURLPatterns = []
+                $0.networkRewriteRules = []
                 $0.networkProxyMode = "direct"
                 $0.externalProxyProtocol = "http"
                 $0.externalProxyHost = "127.0.0.1"
@@ -249,17 +250,14 @@ nonisolated class Uninstaller {
                 $0.mitmCaptureBodies = true
             }
             _ = app.settings.flush()
-            uninstallNum += 1
         }
 
         if removeAppEntitlements {
             FileManager.default.delete(at: app.entitlements)
-            uninstallNum += 1
         }
 
         if removePlayChain {
             app.clearPlayChain()
-            uninstallNum += 1
         }
 
         app.removeAlias()
@@ -273,11 +271,19 @@ nonisolated class Uninstaller {
             FileManager.default.delete(at: app.svcPatchManifestURL)
             if Shell.isValidBundleIdentifier(bundleID) {
                 FileManager.default.delete(at: PlayTools.userPluginsStoreURL(bundleIdentifier: bundleID))
+                FileManager.default.delete(at: VirtualCameraMediaStore.mediaDirectory(for: bundleID))
             }
         }
         app.deleteApp()
 
-        if uninstallNum >= 5 || FileManager.default.fileExists(atPath: PlayApp.bundleIDCacheURL.path) {
+        let removedAllArtifacts = clearAppData
+            && removeAppKeymap
+            && removeSettings
+            && removeNetRules
+            && removeAppEntitlements
+            && removePlayChain
+        if removedAllArtifacts,
+           FileManager.default.fileExists(atPath: PlayApp.bundleIDCacheURL.path) {
             do {
                 let apps = (try PlayApp.bundleIDCache).filter { $0 != app.info.bundleIdentifier }
                 let output = apps.isEmpty ? "" : "\(apps.joined(separator: "\n"))\n"
@@ -402,127 +408,9 @@ nonisolated class Uninstaller {
         }
     }
 
-    private static func isExternalContainerSymlink(_ url: URL, containerDataPath: String) -> Bool {
-        guard let vals = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]),
-              vals.isSymbolicLink == true else {
-            return false
-        }
-        guard let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: url.path) else {
-            return true
-        }
-        let resolved: String
-        if dest.hasPrefix("/") {
-            resolved = (dest as NSString).standardizingPath
-        } else {
-            let parent = url.deletingLastPathComponent().path as NSString
-            resolved = (parent.appendingPathComponent(dest) as NSString).standardizingPath
-        }
-        let normData = (containerDataPath as NSString).standardizingPath
-        return !(resolved == normData || resolved.hasPrefix(normData + "/"))
-    }
-
-    private static func clearDirectoryChildren(_ dirURL: URL, containerDataPath: String) throws {
-        guard FileManager.default.fileExists(atPath: dirURL.path) else { return }
-        let items = try FileManager.default.contentsOfDirectory(
-            at: dirURL,
-            includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey],
-            options: []
-        )
-        var firstError: Error?
-        for item in items {
-            let name = item.lastPathComponent
-            if name == ".DS_Store" || name.hasPrefix(".com.apple.containermanager") {
-                continue
-            }
-            if isExternalContainerSymlink(item, containerDataPath: containerDataPath) {
-                continue
-            }
-            let isSym = (try? item.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
-            do {
-                if isSym {
-                    try FileManager.default.removeItem(at: item)
-                } else {
-                    try removeOrTrashItem(item)
-                }
-            } catch {
-                if firstError == nil { firstError = error }
-            }
-        }
-        if let err = firstError {
-            throw err
-        }
-    }
-
     private static func clearAppContainer(_ containerRoot: URL, bundleId: String) throws {
-        guard FileManager.default.fileExists(atPath: containerRoot.path) else { return }
-        let dataURL = containerRoot.appendingPathComponent("Data", isDirectory: true)
-        let dataPath = dataURL.path
-        let topItems: [URL]
-        do {
-            topItems = try FileManager.default.contentsOfDirectory(
-                at: dataURL,
-                includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey],
-                options: []
-            )
-        } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
-            error.code == NSFileReadNoSuchFileError {
-            return
-        }
-        var firstError: Error?
-        let preservedShells: Set<String> = ["Documents", "tmp", "SystemData"]
-        let libShells: Set<String> = ["Caches", "Application Support", "Preferences"]
-
-        for item in topItems {
-            let name = item.lastPathComponent
-            if name == ".DS_Store" || name.hasPrefix(".com.apple.containermanager") {
-                continue
-            }
-            if isExternalContainerSymlink(item, containerDataPath: dataPath) {
-                continue
-            }
-            do {
-                if preservedShells.contains(name) {
-                    try clearDirectoryChildren(item, containerDataPath: dataPath)
-                } else if name == "Library" {
-                    let libItems = try FileManager.default.contentsOfDirectory(
-                        at: item,
-                        includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey],
-                        options: []
-                    )
-                    for libItem in libItems {
-                        let libName = libItem.lastPathComponent
-                        if libName == ".DS_Store" ||
-                            isExternalContainerSymlink(libItem, containerDataPath: dataPath) {
-                            continue
-                        }
-                        if libShells.contains(libName) {
-                            try clearDirectoryChildren(libItem, containerDataPath: dataPath)
-                        } else {
-                            let isSym = (try? libItem.resourceValues(
-                                forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
-                            if isSym {
-                                try FileManager.default.removeItem(at: libItem)
-                            } else {
-                                try removeOrTrashItem(libItem)
-                            }
-                        }
-                    }
-                } else {
-                    let isSym = (try? item.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
-                    if isSym {
-                        try FileManager.default.removeItem(at: item)
-                    } else {
-                        try removeOrTrashItem(item)
-                    }
-                }
-            } catch {
-                if firstError == nil { firstError = error }
-            }
-        }
-
-        if let err = firstError {
-            throw err
-        }
+        _ = bundleId
+        try SecureContainerFS.clearAppContainer(at: containerRoot)
     }
 
     private static func hasExternalNativeApp(
@@ -715,6 +603,9 @@ nonisolated class Uninstaller {
                     var activeIds = diskScan.ids
                     activeIds.formUnion(knownAppIds)
 
+                    guard FileManager.default.fileExists(atPath: PlayApp.bundleIDCacheURL.path) else {
+                        return
+                    }
                     let cachedIds = try PlayApp.bundleIDCache
                     let danglingItems = Set(cachedIds.filter { !$0.isEmpty && !activeIds.contains($0) })
 

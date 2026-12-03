@@ -11,11 +11,28 @@ public class Shell {
 
     @discardableResult
     public static func run(print: Bool = true, _ binary: String, _ args: String...) throws -> String {
+        try runProcess(print: print, environment: [:], binary: binary, args: args)
+    }
+
+    @discardableResult
+    private static func runProcess(
+        print: Bool = true,
+        environment: [String: String],
+        binary: String,
+        args: [String]
+    ) throws -> String {
         let process = Process()
         let pipe = Pipe()
 
         process.executableURL = URL(fileURLWithPath: binary)
         process.arguments = args
+        if !environment.isEmpty {
+            var merged = ProcessInfo.processInfo.environment
+            for (key, value) in environment {
+                merged[key] = value
+            }
+            process.environment = merged
+        }
         process.standardOutput = pipe
         process.standardError = pipe
 
@@ -108,16 +125,51 @@ public class Shell {
         }
     }
 
-    public static func buildLLDBTerminalCommand(for url: URL) throws -> String {
+    private static func isValidEnvKey(_ key: String) -> Bool {
+        guard let first = key.unicodeScalars.first else { return false }
+        let isValidFirst = (first.value >= 0x41 && first.value <= 0x5A)
+            || (first.value >= 0x61 && first.value <= 0x7A)
+            || first.value == 0x5F
+        guard isValidFirst else { return false }
+        return key.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || v == 0x5F
+        }
+    }
+
+    public static func buildLLDBTerminalCommand(
+        for url: URL,
+        environment: [String: String] = [:]
+    ) throws -> String {
         let path = url.path
         guard !path.isEmpty, !containsControlCharacters(path) else {
             throw PlayCoverError.appCorrupted
         }
-        return "/usr/bin/lldb -o run \(posixSingleQuoted(path)) -o exit"
+        let lldbInvocation = "/usr/bin/lldb -o run \(posixSingleQuoted(path)) -o exit"
+        guard !environment.isEmpty else {
+            return lldbInvocation
+        }
+        var assignments: [String] = []
+        for key in environment.keys.sorted() {
+            guard isValidEnvKey(key), let value = environment[key], !containsControlCharacters(value) else {
+                continue
+            }
+            assignments.append("\(key)=\(posixSingleQuoted(value))")
+        }
+        if assignments.isEmpty {
+            return lldbInvocation
+        }
+        return "env \(assignments.joined(separator: " ")) \(lldbInvocation)"
     }
 
-    public static func buildLLDBAppleScript(for url: URL) throws -> String {
-        let command = try buildLLDBTerminalCommand(for: url)
+    public static func buildLLDBAppleScript(
+        for url: URL,
+        environment: [String: String] = [:]
+    ) throws -> String {
+        let command = try buildLLDBTerminalCommand(for: url, environment: environment)
         let escapedForAppleScript = command
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
@@ -133,12 +185,18 @@ public class Shell {
     public static func lldb(
         _ url: URL,
         withTerminalWindow: Bool = false,
+        environment: [String: String] = [:],
         onExit: (@Sendable (Bool) -> Void)? = nil
     ) throws {
         guard !url.path.isEmpty, !containsControlCharacters(url.path) else {
             throw PlayCoverError.appCorrupted
         }
-        let osascript = withTerminalWindow ? try buildLLDBAppleScript(for: url) : nil
+        let sanitizedEnv = environment.filter { key, value in
+            isValidEnvKey(key) && !containsControlCharacters(value)
+        }
+        let osascript = withTerminalWindow
+            ? try buildLLDBAppleScript(for: url, environment: sanitizedEnv)
+            : nil
         Task(priority: .utility) {
             var launchedSuccessfully = false
             do {
@@ -155,7 +213,11 @@ public class Shell {
                     }
                     launchedSuccessfully = true
                 } else {
-                    try run("/usr/bin/lldb", "-o", "run", url.path, "-o", "exit")
+                    try runProcess(
+                        environment: sanitizedEnv,
+                        binary: "/usr/bin/lldb",
+                        args: ["-o", "run", url.path, "-o", "exit"]
+                    )
                     launchedSuccessfully = true
                 }
             } catch {

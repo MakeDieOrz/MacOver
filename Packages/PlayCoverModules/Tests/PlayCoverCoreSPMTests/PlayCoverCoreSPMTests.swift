@@ -1418,5 +1418,151 @@ struct PlayCoverCoreSPMTests {
             lldbRejected = true
         }
         #expect(lldbRejected)
+
+        // #43: Shell.buildLLDBTerminalCommand preserves sanitized env vars
+        let envCmd = try Shell.buildLLDBTerminalCommand(
+            for: URL(fileURLWithPath: "/Applications/Sample.app"),
+            environment: [
+                "MACOVER_AUTOMATION_TOKEN": "tok-123",
+                "BAD-KEY": "skip",
+                "BAD_VAL": "a\nb"
+            ]
+        )
+        #expect(envCmd.contains("MACOVER_AUTOMATION_TOKEN='tok-123'"))
+        #expect(!envCmd.contains("BAD-KEY"))
+        #expect(!envCmd.contains("BAD_VAL"))
+    }
+
+    @Test
+    func secureContainerFSBlocksMultiHopAndRootSymlinks() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+            .appendingPathComponent("SecureContainerFS-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let outsideDir = tmpDir.appendingPathComponent("outside", isDirectory: true)
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        let outsideSentinel = outsideDir.appendingPathComponent("keep.txt")
+        try Data("do-not-delete".utf8).write(to: outsideSentinel)
+
+        // Multi-hop symlink inside container Data/Documents -> ../hop -> outsideDir
+        let containerURL = tmpDir.appendingPathComponent("com.example.container", isDirectory: true)
+        let dataURL = containerURL.appendingPathComponent("Data", isDirectory: true)
+        let docsURL = dataURL.appendingPathComponent("Documents", isDirectory: true)
+        let prefsURL = dataURL.appendingPathComponent("Library/Preferences", isDirectory: true)
+        try fm.createDirectory(at: docsURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: prefsURL, withIntermediateDirectories: true)
+
+        let hopURL = dataURL.appendingPathComponent("hop")
+        try fm.createSymbolicLink(at: hopURL, withDestinationURL: outsideDir)
+        let multiHopEscape = docsURL.appendingPathComponent("escape")
+        try fm.createSymbolicLink(at: multiHopEscape, withDestinationURL: hopURL)
+
+        let realInsideFile = docsURL.appendingPathComponent("save.dat")
+        try Data("game-save".utf8).write(to: realInsideFile)
+
+        // Symlinked Preferences directory must be rejected by unlinkRelativeFile
+        let symPrefsContainer = tmpDir.appendingPathComponent("com.example.symprefs", isDirectory: true)
+        let symPrefsLib = symPrefsContainer.appendingPathComponent("Data/Library", isDirectory: true)
+        try fm.createDirectory(at: symPrefsLib, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            at: symPrefsLib.appendingPathComponent("Preferences"),
+            withDestinationURL: outsideDir
+        )
+
+        #expect(throws: Error.self) {
+            try SecureContainerFS.unlinkRelativeFile(
+                under: symPrefsContainer,
+                relativeDirectories: ["Data", "Library", "Preferences"],
+                fileName: "keep.txt"
+            )
+        }
+        #expect(fm.fileExists(atPath: outsideSentinel.path))
+
+        // Clear container must delete realInsideFile without touching outsideSentinel
+        try SecureContainerFS.clearAppContainer(at: containerURL)
+        #expect(!fm.fileExists(atPath: realInsideFile.path))
+        #expect(fm.fileExists(atPath: outsideSentinel.path))
+        #expect(fm.fileExists(atPath: docsURL.path))
+
+        // Root container symlink must never be traversed
+        let rootSymlink = tmpDir.appendingPathComponent("com.example.rootlink")
+        try fm.createSymbolicLink(at: rootSymlink, withDestinationURL: outsideDir)
+        try SecureContainerFS.clearAppContainer(at: rootSymlink)
+        #expect(fm.fileExists(atPath: outsideSentinel.path))
+    }
+
+    @Test
+    func keyCoverVaultRejectsOutOfRangeIterationsAndDecryptsLegacySaltedInProcess() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+            .appendingPathComponent("KeyCoverHardening-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let store = KeyCoverVaultStore(storeDirectory: tmpDir)
+        let validRecord = try #require(store.makePasswordVerifierRecord(password: "correct-horse", iterations: 1_000))
+        #expect(store.verify(password: "correct-horse", against: validRecord))
+
+        var zeroIter = validRecord
+        zeroIter.iterations = 0
+        #expect(!store.verify(password: "correct-horse", against: zeroIter))
+
+        var negativeIter = validRecord
+        negativeIter.iterations = -5
+        #expect(!store.verify(password: "correct-horse", against: negativeIter))
+
+        var hugeIter = validRecord
+        hugeIter.iterations = 50_000_000
+        #expect(!store.verify(password: "correct-horse", against: hugeIter))
+
+        #expect(KeyCoverVaultStore.derivePBKDF2(
+            password: "pw",
+            salt: Data(repeating: 1, count: 16),
+            iterations: -1,
+            byteCount: 32
+        ) == nil)
+        #expect(KeyCoverVaultStore.derivePBKDF2(
+            password: "pw",
+            salt: Data(repeating: 1, count: 16),
+            iterations: Int(UInt32.max) + 10,
+            byteCount: 32
+        ) == nil)
+
+        // Legacy LibreSSL AES-256-CBC Salted__ format with embedded newline in password
+        let plainDB = tmpDir.appendingPathComponent("legacy.db")
+        let encURL = tmpDir.appendingPathComponent("com.example.legacy.keyCover")
+        let sqliteHeader = Data("SQLite format 3\0".utf8) + Data(repeating: 0x2A, count: 64)
+        try sqliteHeader.write(to: plainDB)
+
+        let legacyPass = "pass\nwith-newline"
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        proc.arguments = ["enc", "-aes-256-cbc", "-A", "-in", plainDB.path, "-out", encURL.path, "-pass", "env:KC_PW"]
+        var env = ProcessInfo.processInfo.environment
+        env["KC_PW"] = legacyPass
+        proc.environment = env
+        try proc.run()
+        proc.waitUntilExit()
+        #expect(proc.terminationStatus == 0)
+
+        let kcKey = KeyCoverKey(appBundleID: "com.example.legacy", playChainDirectory: tmpDir)
+        #expect(kcKey.canDecrypt(plainTextKey: legacyPass))
+        try kcKey.decryptKeyDB(plainTextKey: legacyPass)
+        #expect(try Data(contentsOf: kcKey.decryptedKeyDB) == sqliteHeader)
+    }
+
+    @Test
+    func appSettingsDataPersistsLLDBFlags() throws {
+        var settings = AppSettingsData()
+        settings.bundleIdentifier = "com.example.lldb"
+        settings.openWithLLDB = true
+        settings.openLLDBWithTerminal = false
+
+        let data = try PropertyListEncoder().encode(settings)
+        let decoded = try PropertyListDecoder().decode(AppSettingsData.self, from: data)
+        #expect(decoded.openWithLLDB == true)
+        #expect(decoded.openLLDBWithTerminal == false)
     }
 }

@@ -1535,4 +1535,114 @@ struct PlayCoverMachOSPMTests {
         )
         #expect(signCount.withLock { $0 } == 2)
     }
+
+    @Test
+    func writePatchedHeaderAtomicallySucceedsOnReadOnlyMachO() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MachOReadOnly-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let thinURL = tmpDir.appendingPathComponent("ReadOnlyThin.dylib")
+        let thinData = makeSyntheticArm64MachO(platform: UInt32(PLATFORM_IOS))
+        try thinData.write(to: thinURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: thinURL.path)
+
+        let thinSlice = try Macho.inspectArm64Slice(at: thinURL)
+        var patchedThin = thinSlice.headerWindow
+        try Macho.replaceVersionCommand(&patchedThin, totalSize: Int(thinSlice.sliceSize))
+        try Macho.writePatchedHeaderAtomically(patchedHeader: patchedThin, sliceContext: thinSlice, to: thinURL)
+        #expect(try Macho.isMachoValidArch(thinURL))
+
+        let fatURL = tmpDir.appendingPathComponent("ReadOnlyFat.dylib")
+        let fat = buildFatBinaryWithArm64EAndArm64(
+            arm64eSlice: makeSyntheticArm64MachO(platform: UInt32(PLATFORM_IOS)),
+            arm64Slice: makeSyntheticArm64MachO(platform: UInt32(PLATFORM_IOS))
+        )
+        try fat.data.write(to: fatURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: fatURL.path)
+
+        let fatSlice = try Macho.inspectArm64Slice(at: fatURL)
+        var patchedFat = fatSlice.headerWindow
+        try Macho.replaceVersionCommand(&patchedFat, totalSize: Int(fatSlice.sliceSize))
+        try Macho.writePatchedHeaderAtomically(patchedHeader: patchedFat, sliceContext: fatSlice, to: fatURL)
+        #expect(try Macho.isMachoValidArch(fatURL))
+    }
+
+    @Test
+    func inlineSyscallPatcherSkipsOverflowingSectionAddressSafely() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MachOOverflowAddr-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let appURL = tmpDir.appendingPathComponent("Overflow.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
+        let execURL = appURL.appendingPathComponent("Overflow")
+        let manifestURL = tmpDir.appendingPathComponent("manifest.json")
+
+        let textFileStart = 0x1000
+        let totalSize = 0x5000
+        var textSeg = segment_command_64(
+            cmd: UInt32(LC_SEGMENT_64),
+            cmdsize: UInt32(MemoryLayout<segment_command_64>.size + MemoryLayout<section_64>.size),
+            segname: appendFixed16String("__TEXT"),
+            vmaddr: 0x1_0000_0000,
+            vmsize: 0x4000,
+            fileoff: 0,
+            filesize: 0x4000,
+            maxprot: VM_PROT_READ | VM_PROT_EXECUTE,
+            initprot: VM_PROT_READ | VM_PROT_EXECUTE,
+            nsects: 1,
+            flags: 0
+        )
+        var textSect = section_64(
+            sectname: appendFixed16String("__text"),
+            segname: appendFixed16String("__TEXT"),
+            addr: UInt64.max - 8,
+            size: 64,
+            offset: UInt32(textFileStart),
+            align: 2,
+            reloff: 0,
+            nreloc: 0,
+            flags: UInt32(S_ATTR_PURE_INSTRUCTIONS) | UInt32(S_ATTR_SOME_INSTRUCTIONS),
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0
+        )
+        var mh = mach_header_64(
+            magic: MH_MAGIC_64,
+            cputype: CPU_TYPE_ARM64,
+            cpusubtype: CPU_SUBTYPE_ARM64_ALL,
+            filetype: UInt32(MH_EXECUTE),
+            ncmds: 1,
+            sizeofcmds: textSeg.cmdsize,
+            flags: 0,
+            reserved: 0
+        )
+        var bin = Data(count: totalSize)
+        var cursor = 0
+        for item in [
+            withUnsafeBytes(of: &mh) { Data($0) },
+            withUnsafeBytes(of: &textSeg) { Data($0) },
+            withUnsafeBytes(of: &textSect) { Data($0) }
+        ] {
+            bin.replaceSubrange(cursor..<(cursor + item.count), with: item)
+            cursor += item.count
+        }
+        var svcWord = UInt32(0xD400_1001).littleEndian
+        withUnsafeBytes(of: &svcWord) {
+            bin.replaceSubrange((textFileStart + 16)..<(textFileStart + 20), with: $0)
+        }
+        try bin.write(to: execURL)
+
+        let res = try InlineSyscallPatcher.reconcile(
+            appBundleURL: appURL,
+            bundleIdentifier: "com.example.overflow",
+            manifestURL: manifestURL,
+            enabled: true
+        )
+        #expect(!res.modified)
+        #expect(res.patchedSiteCount == 0)
+    }
 }

@@ -106,21 +106,32 @@ public enum EntitlementsComposer {
     }
 
     public static func setBaseEntitlements(_ base: inout [String: Any]) {
-        base["com.apple.security.assets.movies.read-write"] = true
-        base["com.apple.security.assets.music.read-write"] = true
-        base["com.apple.security.assets.pictures.read-write"] = true
-        base["com.apple.security.device.audio-input"] = true
         base["com.apple.security.device.bluetooth"] = true
-        base["com.apple.security.device.camera"] = true
-        base["com.apple.security.device.microphone"] = true
-        base["com.apple.security.files.downloads.read-write"] = true
         base["com.apple.security.files.user-selected.read-write"] = true
         base["com.apple.security.network.client"] = true
-        base["com.apple.security.network.server"] = true
-        base["com.apple.security.personal-information.addressbook"] = true
-        base["com.apple.security.personal-information.calendars"] = true
-        base["com.apple.security.personal-information.location"] = true
         base["com.apple.security.print"] = true
+    }
+
+    public static func applyOptInEntitlements(_ base: inout [String: Any], settings: AppSettingsData) {
+        if settings.effectiveAllowHostUserFolders {
+            base["com.apple.security.assets.movies.read-write"] = true
+            base["com.apple.security.assets.music.read-write"] = true
+            base["com.apple.security.assets.pictures.read-write"] = true
+            base["com.apple.security.files.downloads.read-write"] = true
+        }
+        if settings.effectiveAllowDeviceMediaEntitlements {
+            base["com.apple.security.device.audio-input"] = true
+            base["com.apple.security.device.camera"] = true
+            base["com.apple.security.device.microphone"] = true
+        }
+        if settings.effectiveAllowPersonalInfoEntitlements {
+            base["com.apple.security.personal-information.addressbook"] = true
+            base["com.apple.security.personal-information.calendars"] = true
+            base["com.apple.security.personal-information.location"] = true
+        }
+        if settings.effectiveAllowNetworkServerEntitlement {
+            base["com.apple.security.network.server"] = true
+        }
     }
 
     public static func isSafeKeychainAccessGroup(_ rawGroup: String) -> Bool {
@@ -398,9 +409,12 @@ public enum EntitlementsComposer {
         base["com.apple.security.app-sandbox"] = true
 
         setBaseEntitlements(&base)
+        applyOptInEntitlements(&base, settings: settings)
 
         if isPlaySignActive {
-            base["com.apple.private.tcc.allow"] = tccServices
+            if settings.effectiveAllowPlaySignTCCBypass {
+                base["com.apple.private.tcc.allow"] = tccServices
+            }
             if let specific = specificEntitlements {
                 for (key, value) in specific where allowedSpecificEntitlementKeys.contains(key) {
                     if key == "keychain-access-groups" {
@@ -445,6 +459,21 @@ public enum EntitlementsComposer {
             }
             let groupRule = "(allow file* file-read* file-read-metadata file-ioctl \(groupDirs.joined(separator: " ")))"
             sandboxProfile.append(contentsOf: PlayRules.buildRules(rules: [groupRule], bundleID: bundleID))
+            let groupRenderedPaths = PlayRules.buildRules(
+                rules: escapedGroups.map { "\(appGroupsRoot)/${BundleID}/\($0)" },
+                bundleID: bundleID
+            )
+            let groupSymlinkFilters = groupRenderedPaths
+                .flatMap { expandSandboxDenyAliases($0) }
+                .compactMap { escapeSBPLPath($0).map { "(subpath \"\($0)\")" } }
+            if !groupSymlinkFilters.isEmpty {
+                let pathFilter = groupSymlinkFilters.count == 1
+                    ? groupSymlinkFilters[0]
+                    : "(require-any \(groupSymlinkFilters.joined(separator: " ")))"
+                sandboxProfile.append(
+                    "(deny file-write-create (require-all (vnode-type SYMLINK) \(pathFilter)))"
+                )
+            }
             for escapedGroup in escapedGroups {
                 let domain = "app.makedie.MacOver.AppGroups.\(escapedBundle).\(escapedGroup)"
                 sandboxProfile.append(
@@ -581,6 +610,9 @@ public enum EntitlementsComposer {
                     let telemetryOps = "file-read* file-write* file-write-data " +
                         "file-read-metadata file-test-existence"
                     sandboxProfile.append("(allow \(telemetryOps) \(telemetryFilters))")
+                    sandboxProfile.append(
+                        "(deny file-write-create (require-all (vnode-type SYMLINK) (require-any \(telemetryFilters))))"
+                    )
                 }
             }
 

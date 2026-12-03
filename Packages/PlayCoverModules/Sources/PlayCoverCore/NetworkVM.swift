@@ -100,7 +100,7 @@ public class NetworkVM {
             return (nil, false)
         }
 
-        let validStatusCodes = [200, 301, 302, 303, 307, 308]
+        let validStatusCodes: Set<Int> = [200, 206, 301, 302, 303, 307, 308]
         var request = URLRequest(url: url)
         request.httpMethod = "HEAD"
 
@@ -109,6 +109,24 @@ public class NetworkVM {
             if let httpResponse = response as? HTTPURLResponse {
                 if validStatusCodes.contains(httpResponse.statusCode) {
                     return (httpResponse.url, true)
+                }
+                // Presigned S3/R2 GET URLs often reject HEAD with 403 or 405; probe 1 byte via GET.
+                if httpResponse.statusCode == 403 || httpResponse.statusCode == 405 {
+                    var rangeRequest = URLRequest(url: url)
+                    rangeRequest.httpMethod = "GET"
+                    rangeRequest.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+                    let (_, getResponse) = try await URLSession.shared.bytes(for: rangeRequest)
+                    if let getHTTP = getResponse as? HTTPURLResponse {
+                        if validStatusCodes.contains(getHTTP.statusCode) {
+                            return (getHTTP.url, true)
+                        } else if popup {
+                            PlayCoverDiagnostics.reportError(
+                                "Unable to download: \(getHTTP.statusCode) " +
+                                "\(HTTPURLResponse.localizedString(forStatusCode: getHTTP.statusCode))"
+                            )
+                        }
+                    }
+                    return (nil, false)
                 } else if popup {
                     PlayCoverDiagnostics.reportError(
                         "Unable to download: \(httpResponse.statusCode) " +

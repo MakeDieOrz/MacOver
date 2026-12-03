@@ -517,21 +517,29 @@ nonisolated final class Cacher: @unchecked Sendable {
             chosenCG = Self.downsampleCGImage(from: rawData, maxPixelSize: 256)
         }
 
-        if chosenCG == nil {
-            let bestDeep = Mutex<(url: URL?, dim: Int)>((nil, 0))
-            url.enumerateContents(blocking: true) { file, _ in
-                guard !primaryIconName.isEmpty && file.lastPathComponent.contains(primaryIconName) else {
-                    return
-                }
-                let dim = Self.probeImageMaxDimension(at: file)
-                guard dim > 0 else { return }
-                bestDeep.withLock { current in
-                    if dim > current.dim {
-                        current = (file, dim)
+        if chosenCG == nil, !primaryIconName.isEmpty {
+            var bestDeepURL: URL?
+            var bestDeepDim = 0
+            if let enumerator = FileManager.default.enumerator(
+                at: url,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) {
+                for case let fileURL as URL in enumerator {
+                    guard fileURL.lastPathComponent.contains(primaryIconName) else {
+                        continue
+                    }
+                    guard (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                        continue
+                    }
+                    let dim = Self.probeImageMaxDimension(at: fileURL)
+                    if dim > bestDeepDim {
+                        bestDeepDim = dim
+                        bestDeepURL = fileURL
                     }
                 }
             }
-            if let deepURL = bestDeep.withLock({ $0.url }),
+            if let deepURL = bestDeepURL,
                let rawData = try? Data(contentsOf: deepURL, options: .mappedIfSafe) {
                 chosenCG = Self.downsampleCGImage(from: rawData, maxPixelSize: 256)
             }

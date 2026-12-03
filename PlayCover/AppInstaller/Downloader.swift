@@ -52,13 +52,14 @@ nonisolated final class NativeDownloadManager: NSObject, URLSessionDownloadDeleg
     }
 
     func cancelAllDownloads() {
-        let tasks = activeDownloads.withLock { state -> [URLSessionDownloadTask] in
-            let current = state.values.map(\.task)
+        let entries = activeDownloads.withLock { state -> [ActiveDownload] in
+            let current = Array(state.values)
             state.removeAll()
             return current
         }
-        for task in tasks {
-            task.cancel()
+        for entry in entries {
+            entry.task.cancel()
+            FileManager.default.delete(at: entry.destinationDirectory)
         }
     }
 
@@ -84,6 +85,21 @@ nonisolated final class NativeDownloadManager: NSObject, URLSessionDownloadDeleg
         // Atomically claim and remove the entry before returning, since URLSession removes `location` on return.
         let entry = activeDownloads.withLock { $0.removeValue(forKey: downloadTask.taskIdentifier) }
         guard let entry else { return }
+
+        if let httpResponse = downloadTask.response as? HTTPURLResponse,
+           !(200..<300).contains(httpResponse.statusCode) {
+            FileManager.default.delete(at: entry.destinationDirectory)
+            let statusDesc = HTTPURLResponse.localizedString(forStatusCode: httpResponse.statusCode)
+            let err = NSError(
+                domain: NSURLErrorDomain,
+                code: NSURLErrorBadServerResponse,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Unable to download: \(httpResponse.statusCode) \(statusDesc)"
+                ]
+            )
+            entry.onCompletion(err, nil)
+            return
+        }
 
         do {
             let fileManager = FileManager.default
@@ -116,6 +132,7 @@ nonisolated final class NativeDownloadManager: NSObject, URLSessionDownloadDeleg
         guard let entry, let error else { return }
         if (error as NSError).domain == NSURLErrorDomain,
            (error as NSError).code == NSURLErrorCancelled {
+            FileManager.default.delete(at: entry.destinationDirectory)
             return
         }
         entry.onCompletion(error, nil)
@@ -179,14 +196,23 @@ nonisolated final class DownloadApp: Sendable {
 
     @MainActor
     func start() {
-        if installVM.inProgress {
+        if installVM.inProgress || downloadVM.inProgress {
             PlayCoverDiagnostics.reportError(PlayCoverError.waitInstallation)
             return
         }
+        guard let url, let app else { return }
+        if url.isFileURL {
+            proceedInstall(url, deleteIPA: false)
+            return
+        }
+
+        downloadVM.storeAppData = app
+        downloadVM.next(.downloading, 0.0, 0.85)
+
         let presenter = dependencies?.alertPresenter ?? AlertPresenter()
         let installPrefs = dependencies?.installPreferences
         Task { @MainActor in
-            if let warningMessage = warning, let app = app {
+            if let warningMessage = warning {
                 let response = await presenter.present(
                     PlayCoverAlertRequest(
                         title: NSLocalizedString(warningMessage, comment: ""),
@@ -203,26 +229,25 @@ nonisolated final class DownloadApp: Sendable {
                     )
                 )
                 if response.buttonIndex == 1 {
+                    downloadVM.next(.canceled, 0.95, 1.0)
+                    downloadVM.storeAppData = nil
                     return
                 }
             }
-            if let url = url, let app = app {
-                let ipa = IPA(url: url)
-                if await ipa.checkOfficialMacOS(
-                    app: IPA.Application.store(app),
-                    alertPresenter: presenter,
-                    installPreferences: installPrefs
-                ) {
-                    cancel()
+            let ipa = IPA(url: url)
+            if await ipa.checkOfficialMacOS(
+                app: IPA.Application.store(app),
+                alertPresenter: presenter,
+                installPreferences: installPrefs
+            ) {
+                cancel()
+            } else {
+                let (finalURL, urlIsValid) = await NetworkVM.isURLAccessible(url: url, popup: true)
+                if urlIsValid, let newWrappedURL = finalURL {
+                    proceedDownload(newWrappedURL)
                 } else {
-                    if url.isFileURL {
-                        proceedInstall(url, deleteIPA: false)
-                    } else {
-                        let (finalURL, urlIsValid) = await NetworkVM.isURLAccessible(url: url, popup: true)
-                        if urlIsValid, let newWrappedURL = finalURL {
-                            proceedDownload(newWrappedURL)
-                        }
-                    }
+                    downloadVM.next(.failed, 0.95, 1.0)
+                    downloadVM.storeAppData = nil
                 }
             }
         }
@@ -257,6 +282,7 @@ nonisolated final class DownloadApp: Sendable {
                                                  create: true)
             activeDownloadDirLock.withLock { $0 = tmpDir }
 
+            let capturedChecksum = self.app?.checksum
             if let tmpDir = tmpDir {
                 downloader.addDownload(url: finalURL,
                                        destinationURL: tmpDir,
@@ -274,7 +300,7 @@ nonisolated final class DownloadApp: Sendable {
                             return
                         }
 
-                        self.verifyChecksum(checksum: self.downloadVM.storeAppData?.checksum,
+                        self.verifyChecksum(checksum: capturedChecksum,
                                             file: fileURL) { completing in
                             Task { @MainActor in
                                 self.downloadVM.next(completing ? .finish : .failed, 0.95, 1.0)
@@ -301,8 +327,18 @@ nonisolated final class DownloadApp: Sendable {
 
     private func verifyChecksum(checksum: String?, file: URL?, completion: @escaping @Sendable (Bool) -> Void) {
         Task.detached(priority: .userInitiated) {
-            if let originalSum = checksum, !originalSum.isEmpty, let fileURL = file {
-                if let sha256 = fileURL.sha256, originalSum != sha256 {
+            guard let fileURL = file else {
+                completion(false)
+                return
+            }
+            if let rawOriginalSum = checksum?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawOriginalSum.isEmpty {
+                let originalSum = rawOriginalSum.lowercased()
+                guard let sha256 = fileURL.sha256?.lowercased() else {
+                    self.checksumAlert(originalSum: originalSum, givenSum: "unavailable", completion: completion)
+                    return
+                }
+                if originalSum != sha256 {
                     self.checksumAlert(originalSum: originalSum, givenSum: sha256, completion: completion)
                     return
                 }

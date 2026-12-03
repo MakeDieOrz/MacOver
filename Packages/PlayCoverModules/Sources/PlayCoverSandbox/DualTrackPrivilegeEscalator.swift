@@ -212,17 +212,35 @@ public enum DualTrackPrivilegeEscalator {
         }
     }
 
-    public static func repairContainerPermissions(at path: String) async throws {
+    public static func defaultManagedAppsDirectory(userHomeRoot: String) -> URL {
+        URL(fileURLWithPath: userHomeRoot)
+            .appendingPathComponent("Library/Containers/app.makedie.MacOver/Applications", isDirectory: true)
+    }
+
+    public static func helperToolURL(bundle: Bundle = .main) -> URL {
+        bundle.bundleURL
+            .appendingPathComponent("Contents/Library/HelperTools/PlayCoverHelper")
+    }
+
+    public static func repairContainerPermissions(
+        at path: String,
+        managedAppsDirectory: URL? = nil,
+        bundle: Bundle = .main
+    ) async throws {
         let userHomeRoot = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        let effectiveManagedApps = (managedAppsDirectory ?? defaultManagedAppsDirectory(userHomeRoot: userHomeRoot))
+            .standardizedFileURL
         guard let validatedPath = HelperSecurityValidator.validateContainerPath(
             path,
             userHomeRoot: userHomeRoot,
-            requireExisting: true
+            requireExisting: true,
+            managedAppsDirectory: effectiveManagedApps,
+            requireContainerRoot: true
         ) else {
             throw PlayCoverError.privilegeEscalationFailed("Refused permission repair for invalid container path.")
         }
 
-        switch activeTrack() {
+        switch activeTrack(bundle: bundle) {
         case .xpcHelper:
             try await callXPCHelper { proxy, done in
                 proxy.repairContainerPermissions(at: validatedPath, completion: done)
@@ -233,16 +251,37 @@ public enum DualTrackPrivilegeEscalator {
             do {
                 try HelperSecurityValidator.repairContainerPermissionsSecurely(
                     at: validatedPath,
-                    userHomeRoot: userHomeRoot
+                    userHomeRoot: userHomeRoot,
+                    managedAppsDirectory: effectiveManagedApps,
+                    requireContainerRoot: true
                 )
             } catch let error as PlayCoverError {
                 // Never escalate security rejections (symlinks, hardlinks, depth limits, invalid paths)
-                // to a root-privileged chmod command.
+                // to a root-privileged helper command.
                 throw error
             } catch {
+                let toolURL = helperToolURL(bundle: bundle)
+                guard FileManager.default.isExecutableFile(atPath: toolURL.path) else {
+                    throw PlayCoverError.privilegeEscalationFailed(
+                        "Privileged container repair helper is unavailable."
+                    )
+                }
+                let uid = Darwin.getuid()
+                let gid = Darwin.getgid()
                 try await executeAppleScriptAdminCommand(
-                    binary: "/bin/chmod",
-                    arguments: ["-RP", "u+rwX", validatedPath]
+                    binary: toolURL.path,
+                    arguments: [
+                        "--repair-container",
+                        validatedPath,
+                        "--user-home",
+                        userHomeRoot,
+                        "--uid",
+                        String(uid),
+                        "--gid",
+                        String(gid),
+                        "--managed-apps",
+                        effectiveManagedApps.path
+                    ]
                 )
             }
         }

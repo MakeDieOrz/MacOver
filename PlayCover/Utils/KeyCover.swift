@@ -60,7 +60,7 @@ nonisolated final class KeyCover: Sendable {
     }
 
     @MainActor
-    private static func liveWorkspaceRunningBundleIDs() -> Set<String> {
+    static func liveWorkspaceRunningBundleIDs() -> Set<String> {
         Set(
             NSWorkspace.shared.runningApplications
                 .filter { !$0.isTerminated }
@@ -563,16 +563,32 @@ nonisolated final class KeyCoverPassword: Sendable {
     }
 
     func forceResetKeyCoverPassword() {
-        if keyCover?.keyCoverPlainTextKey != nil {
+        let runningBundleIDs: Set<String> = if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                KeyCover.liveWorkspaceRunningBundleIDs()
+            }
+        } else {
+            DispatchQueue.main.sync {
+                KeyCover.liveWorkspaceRunningBundleIDs()
+            }
+        }
+        let chains = KeyCover.listKeychains(in: playChainDirectory)
+        if chains.contains(where: { runningBundleIDs.contains($0.appBundleID) }) {
+            PlayCoverDiagnostics.reportError(
+                PlayCoverError.playToolsError(
+                    "Cannot force reset KeyCover while managed apps are running."
+                )
+            )
             return
         }
+
         vaultStore.removeRecord()
         legacyKeychainDeleter()
 
         preferences.keyCoverEnabled = .disabled
         keyCover?.keyCoverPlainTextKey = nil
 
-        for chain in KeyCover.listKeychains(in: playChainDirectory) {
+        for chain in chains {
             try? chain.deleteEncryptedKeyDB()
         }
 

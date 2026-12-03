@@ -1,6 +1,5 @@
 import Foundation
 import Darwin
-import CPlayCoverTelemetryShm
 
 /// Reads PlayTools Tier 1 telemetry from zero-FD Seqlock-protected 16 KB shared memory pages.
 public enum PTTelemetryShmReader {
@@ -40,12 +39,22 @@ public enum PTTelemetryShmReader {
     public static func sanitizeBundleIDForFilename(_ bundleID: String) -> String {
         let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "unknown" }
-        return String(trimmed.map { ch in
+        var sanitized = String(trimmed.map { ch in
             if ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "_" || ch == "-") {
                 return ch
             }
             return "_"
         })
+        while sanitized.hasPrefix(".") {
+            sanitized.replaceSubrange(sanitized.startIndex...sanitized.startIndex, with: "_")
+        }
+        while sanitized.contains("..") {
+            sanitized = sanitized.replacingOccurrences(of: "..", with: "__")
+        }
+        if sanitized.isEmpty || sanitized == "." || sanitized == ".." {
+            return "unknown"
+        }
+        return sanitized
     }
 
     public static func read(
@@ -64,12 +73,7 @@ public enum PTTelemetryShmReader {
     ) -> Tier1ShmSnapshot? {
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
-        var closedFD = false
-        defer {
-            if !closedFD {
-                _ = Darwin.close(fd)
-            }
-        }
+        defer { _ = Darwin.close(fd) }
 
         var st = stat()
         guard fstat(fd, &st) == 0,
@@ -78,24 +82,87 @@ public enum PTTelemetryShmReader {
             return nil
         }
 
-        guard let mapped = mmap(nil, shmSize, PROT_READ, MAP_SHARED, fd, 0),
-              mapped != MAP_FAILED else {
-            return nil
-        }
-        _ = Darwin.close(fd)
-        closedFD = true
-        defer {
-            _ = munmap(mapped, shmSize)
-        }
-
+        // Use pread(2) into a user-space buffer instead of mmap(2) so concurrent
+        // ftruncate() in a sandboxed guest cannot trigger SIGBUS in the host.
         var snapshotBytes = [UInt8](repeating: 0, count: shmSize)
-        let ok = snapshotBytes.withUnsafeMutableBytes { outBuf -> Bool in
-            guard let baseAddress = outBuf.baseAddress else { return false }
-            return pc_telemetry_seqlock_snapshot(mapped, shmSize, baseAddress, shmSize, 5)
-        }
-        guard ok else { return nil }
+        var captured = false
+        let maxAttempts = 5
 
+        for _ in 0..<maxAttempts {
+            guard let seq1 = preadUInt64LE(fd: fd, offset: 16) else {
+                return nil
+            }
+            if (seq1 & 1) != 0 || seq1 == 0 {
+                continue
+            }
+
+            let readFull = snapshotBytes.withUnsafeMutableBytes { outBuf -> Bool in
+                guard let baseAddress = outBuf.baseAddress else { return false }
+                return preadExact(fd: fd, buffer: baseAddress, count: shmSize, offset: 0)
+            }
+            guard readFull else {
+                return nil
+            }
+
+            guard let seq2 = preadUInt64LE(fd: fd, offset: 16) else {
+                return nil
+            }
+
+            let headerValid = snapshotBytes.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                let bufSeq = loadLE(base, offset: 16, as: UInt64.self)
+                guard seq1 == seq2, bufSeq == seq1 else {
+                    return false
+                }
+                let magic = loadLE(base, offset: 0, as: UInt32.self)
+                let version = loadLE(base, offset: 4, as: UInt32.self)
+                return magic == expectedMagic && version == expectedVersion
+            }
+
+            if headerValid {
+                captured = true
+                break
+            }
+        }
+
+        guard captured else { return nil }
         return decode(snapshotBytes, expectedPID: expectedPID, continuousNowNs: continuousNowNs)
+    }
+
+    private static func preadExact(
+        fd: Int32,
+        buffer: UnsafeMutableRawPointer,
+        count: Int,
+        offset: off_t
+    ) -> Bool {
+        var totalRead = 0
+        while totalRead < count {
+            let n = Darwin.pread(
+                fd,
+                buffer.advanced(by: totalRead),
+                count - totalRead,
+                offset + off_t(totalRead)
+            )
+            if n > 0 {
+                totalRead += n
+            } else if n == 0 {
+                return false
+            } else if errno == EINTR {
+                continue
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func preadUInt64LE(fd: Int32, offset: off_t) -> UInt64? {
+        var raw = UInt64(0)
+        let ok = withUnsafeMutableBytes(of: &raw) { buf -> Bool in
+            guard let base = buf.baseAddress else { return false }
+            return preadExact(fd: fd, buffer: base, count: MemoryLayout<UInt64>.size, offset: offset)
+        }
+        return ok ? UInt64(littleEndian: raw) : nil
     }
 
     public static func decode(

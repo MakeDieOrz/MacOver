@@ -543,6 +543,82 @@ struct PlayCoverTelemetrySPMTests {
         }
     }
 
+    @Test
+    func shmReaderHandlesTruncationAndSanitizesDotTraversal() throws {
+        #expect(PTTelemetryShmReader.sanitizeBundleIDForFilename(".") != ".")
+        #expect(PTTelemetryShmReader.sanitizeBundleIDForFilename("..") != "..")
+        #expect(!PTTelemetryShmReader.sanitizeBundleIDForFilename("..").contains(".."))
+        #expect(!PTTelemetryShmReader.sanitizeBundleIDForFilename(".hidden").hasPrefix("."))
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PTShmTruncate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let shmURL = tmpDir.appendingPathComponent("com.example.trunc.shm")
+        var bytes = [UInt8](repeating: 0, count: PTTelemetryShmReader.shmSize)
+        writeLE(&bytes, offset: 0, value: PTTelemetryShmReader.expectedMagic)
+        writeLE(&bytes, offset: 4, value: PTTelemetryShmReader.expectedVersion)
+        writeLE(&bytes, offset: 8, value: getpid())
+        writeLE(&bytes, offset: 16, value: UInt64(2))
+        try Data(bytes).write(to: shmURL)
+
+        // Truncated shm file must safely return nil via pread without SIGBUS
+        try Data(bytes.prefix(512)).write(to: shmURL)
+        #expect(PTTelemetryShmReader.read(atPath: shmURL.path) == nil)
+    }
+
+    @Test
+    func appStorageAnalyzerInvalidatePreventsStaleCacheWrite() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StorageAnalyzerRace-\(UUID().uuidString)", isDirectory: true)
+        let dataDir = tmpDir.appendingPathComponent("Data/Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        for idx in 0..<400 {
+            try Data(repeating: 0xAA, count: 64).write(to: dataDir.appendingPathComponent("f\(idx).bin"))
+        }
+        let analyzer = AppStorageAnalyzer(ttlSeconds: 300)
+        let targets = AppStorageAnalyzer.Targets(containerURL: tmpDir)
+
+        let firstTask = Task {
+            await analyzer.analyze(bundleID: "com.example.race", targets: targets)
+        }
+        // Yield so firstTask enters analyze() and suspends on the detached scan before invalidating
+        await Task.yield()
+        try await Task.sleep(for: .milliseconds(1))
+        await analyzer.invalidate(bundleID: "com.example.race")
+        _ = await firstTask.value
+
+        #expect(await analyzer.cachedBreakdown(for: "com.example.race") == nil)
+    }
+
+    @Test
+    func ipsCrashScannerFiltersHeaderBundleIDBeforeParsingLargeBody() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("IPSScanFilter-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Report with matching bundleID in header and another with non-matching bundleID
+        let headerOther = "{\"bundleID\":\"com.other.app\",\"timestamp\":\"2026-12-01 10:00:00 +0000\"}\n"
+        let invalidBody = "{not-json"
+        try Data((headerOther + invalidBody).utf8)
+            .write(to: tmpDir.appendingPathComponent("other.ips"))
+
+        let headerTarget = "{\"bundleID\":\"com.target.app\",\"timestamp\":\"2026-12-01 11:00:00 +0000\"}\n"
+        let bodyTarget = "{\"procName\":\"Target\",\"exception\":{\"type\":\"EXC_CRASH\"},"
+            + "\"faultingThread\":0,\"threads\":[{\"frames\":[]}],"
+            + "\"usedImages\":[{\"name\":\"Target\",\"path\":\"/Applications/Target.app/Target\"}]}"
+        try Data((headerTarget + bodyTarget).utf8)
+            .write(to: tmpDir.appendingPathComponent("target.ips"))
+
+        let results = IPSCrashReportParser.scanRecentReports(for: "com.target.app", in: tmpDir, limit: 10)
+        #expect(results.count == 1)
+        #expect(results.first?.bundleID == "com.target.app")
+    }
+
     private func writeLE<T>(_ bytes: inout [UInt8], offset: Int, value: T) {
         var copy = value
         withUnsafeBytes(of: &copy) { raw in
