@@ -559,7 +559,7 @@ struct LaunchGuardsTests {
         #expect(store.manifest(for: "com.example.rebound")?.commands.count == 1)
     }
 
-    @Test func mcpVisualPerceptionTemplateMatchLocatesDistinctFeature() throws {
+    @Test func mcpVisualPerceptionTemplateMatchLocatesDistinctFeature() async throws {
         let width = 160
         let height = 120
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -587,7 +587,7 @@ struct LaunchGuardsTests {
         let windowImage = try #require(ctx.makeImage())
         let templateImage = try #require(windowImage.cropping(to: CGRect(x: 96, y: 76, width: 24, height: 24)))
 
-        let hit = MCPVisualPerceptionEngine.matchTemplateAsset(
+        let hit = await MCPVisualPerceptionEngine.matchTemplateAsset(
             assetImage: templateImage,
             in: windowImage,
             logicalSize: CGSize(width: 160, height: 120),

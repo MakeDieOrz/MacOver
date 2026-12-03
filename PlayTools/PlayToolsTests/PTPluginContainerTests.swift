@@ -205,11 +205,14 @@ final class PTPluginContainerTests {
         ])
         #expect(openedModes.allSatisfy { $0 == (RTLD_NOW | RTLD_LOCAL) })
 
-        // Dynamic anti-detection registration includes lib-stripped "SampleFastPlugin" & synthesized legacy module
-        #expect(pt_is_registered_hidden_module("SampleFastPlugin"))
-        #expect(pt_is_registered_hidden_module("libSampleFastPlugin.dylib"))
-        #expect(pt_is_registered_hidden_module("SampleLegacyPlugin.dylib"))
-        #expect(pt_is_registered_hidden_module("com.example.fast"))
+        // Dynamic anti-detection registration uses path-boundary "/<filename>" & full paths (no bare stems/bundle IDs)
+        #expect(pt_is_registered_hidden_module("/tmp/Plugins/libSampleFastPlugin.dylib"))
+        #expect(pt_is_registered_hidden_module("/libSampleFastPlugin.dylib"))
+        #expect(pt_is_registered_hidden_module("/tmp/Plugins/SampleLegacyPlugin.dylib"))
+        #expect(pt_is_registered_hidden_module("/SampleLegacyPlugin.dylib"))
+        #expect(!pt_is_registered_hidden_module("SampleFastPlugin"))
+        #expect(!pt_is_registered_hidden_module("com.example.fast"))
+        #expect(!pt_is_registered_hidden_module("/tmp/OtherSampleFastPlugin.dylib"))
 
         // SlowHelper failure captured dlerror and wrote diagnostic log
         #expect(records.contains {
@@ -411,7 +414,9 @@ final class PTPluginContainerTests {
             .path
         #expect(openedPath == resolvedBridgePath)
         #expect(openedMode == (RTLD_NOW | RTLD_LOCAL))
-        #expect(pt_is_registered_hidden_module("CoverUseBridge.dylib"))
+        #expect(pt_is_registered_hidden_module(resolvedBridgePath))
+        #expect(pt_is_registered_hidden_module("/CoverUseBridge.dylib"))
+        #expect(!pt_is_registered_hidden_module("CoverUseBridge"))
     }
 
     @Test

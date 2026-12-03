@@ -603,6 +603,17 @@ __attribute__((visibility("hidden")))
 
 + (id)pm_ptc_un_currentNotificationCenter {
     if (pt_compat_is_enabled()) {
+        if ([NSBundle mainBundle].bundleIdentifier.length == 0) {
+            return [PTCompatUNUserNotificationCenter sharedInstance];
+        }
+        Class proxyCls = objc_getClass("LSBundleProxy");
+        SEL curProxySel = sel_registerName("bundleProxyForCurrentProcess");
+        if (proxyCls != Nil && [proxyCls respondsToSelector:curProxySel]) {
+            id proxy = ((id (*)(id, SEL))objc_msgSend)(proxyCls, curProxySel);
+            if (proxy == nil) {
+                return [PTCompatUNUserNotificationCenter sharedInstance];
+            }
+        }
         @try {
             id center = [self pm_ptc_un_currentNotificationCenter];
             return center ?: [PTCompatUNUserNotificationCenter sharedInstance];

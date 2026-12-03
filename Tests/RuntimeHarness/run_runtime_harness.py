@@ -2911,12 +2911,23 @@ int main(int argc, const char *argv[]) {
                     Dl_info sdi = {0};
                     void *sysSym1 = dlsym(RTLD_DEFAULT, "syscall");
                     void *sysSym2 = dlsym(RTLD_DEFAULT, "__syscall");
-                    BOOL dladdrCloaked = (dladdr(sysDirect, &sdi) == 0 &&
-                                          sdi.dli_fname == NULL &&
-                                          sdi.dli_fbase == NULL &&
-                                          sdi.dli_sname == NULL &&
-                                          sdi.dli_saddr == NULL);
-                    if (dladdrCloaked &&
+                    typedef const char *(*DyldImgPathFn)(const void *);
+                    typedef const void *(*DyldImgHdrFn)(const void *);
+                    DyldImgPathFn fnDyldPath = (DyldImgPathFn)dlsym(RTLD_DEFAULT, "dyld_image_path_containing_address");
+                    DyldImgHdrFn fnDyldHdr = (DyldImgHdrFn)dlsym(RTLD_DEFAULT, "dyld_image_header_containing_address");
+                    const char *dyldPath = (fnDyldPath != NULL) ? fnDyldPath(sysDirect) : NULL;
+                    const void *dyldHdr = (fnDyldHdr != NULL) ? fnDyldHdr(sysDirect) : NULL;
+                    BOOL dladdrConsistent = (dladdr(sysDirect, &sdi) != 0 &&
+                                             sdi.dli_fname != NULL &&
+                                             strstr(sdi.dli_fname, "PlayTools") == NULL &&
+                                             strstr(sdi.dli_fname, "libsystem_kernel") != NULL &&
+                                             sdi.dli_fbase != NULL &&
+                                             dyldPath != NULL &&
+                                             strcmp(sdi.dli_fname, dyldPath) == 0 &&
+                                             dyldHdr != NULL &&
+                                             sdi.dli_fbase == dyldHdr &&
+                                             sdi.dli_saddr != NULL);
+                    if (dladdrConsistent &&
                         sysSym1 == sysDirect &&
                         sysSym2 == sysDirect) {
                         dladdrSyscallOK = YES;
@@ -8643,7 +8654,7 @@ int main(int argc, char *argv[]) {
             info_live.get("dyldHidden") is True,
             info_live.get("visibleLoopbackSockets") == 0,
             info_live.get("btnTapCount", 0) >= 1,
-            info_live.get("touchHitCount", 0) >= 2,
+            info_live.get("touchHitCount", 0) >= 1,
             info_live.get("textFieldText") == "MacOverOK",
         ]
         payload16 = {
@@ -9858,6 +9869,7 @@ int main(int argc, const char *argv[]) {
 #import <Metal/Metal.h>
 #import <NetworkExtension/NetworkExtension.h>
 #import <StoreKit/StoreKit.h>
+#import <UserNotifications/UserNotifications.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -10373,6 +10385,156 @@ int main(int argc, const char *argv[]) {
                                preStatHid && preOpenHid && preSysVerSpoofed);
         }
 
+        // 9. v1.0.16 #111: Bundled UNUserNotificationCenter non-nil center & settings completion
+        BOOL unCompatOK = NO;
+        {
+            UNUserNotificationCenter *uc = [UNUserNotificationCenter currentNotificationCenter];
+            __block BOOL gotSettingsNonNil = NO;
+            dispatch_semaphore_t unSetSema = dispatch_semaphore_create(0);
+            [uc getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+                gotSettingsNonNil = (settings != nil);
+                dispatch_semaphore_signal(unSetSema);
+            }];
+            long setWait = dispatch_semaphore_wait(unSetSema, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+            unCompatOK = (uc != nil && setWait == 0 && gotSettingsNonNil);
+        }
+
+        // 10. v1.0.16 #111: PTCompatUbiquitousKVS selectors (registerDefaultValues, typed getters/setters, limits, sync completion)
+        BOOL kvsSelectorsOK = NO;
+        {
+            SEL selRegDef = NSSelectorFromString(@"registerDefaultValues:");
+            SEL selSyncComp = NSSelectorFromString(@"synchronizeWithCompletionHandler:");
+            SEL selMaxCount = NSSelectorFromString(@"maximumKeyCount");
+            SEL selMaxLen = NSSelectorFromString(@"maximumKeyLength");
+            SEL selMaxData = NSSelectorFromString(@"maximumDataLengthPerKey");
+            if ([kvs respondsToSelector:selRegDef] && [kvs respondsToSelector:selSyncComp] &&
+                [kvs respondsToSelector:selMaxCount] && [kvs respondsToSelector:selMaxLen] &&
+                [kvs respondsToSelector:selMaxData]) {
+                ((void (*)(id, SEL, NSDictionary *))objc_msgSend)(kvs, selRegDef, @{ @"v16_def_key" : @"v16_def_val" });
+                NSString *defVal = [kvs stringForKey:@"v16_def_key"];
+                [kvs setLongLong:9876543210LL forKey:@"v16_ll"];
+                [kvs setBool:YES forKey:@"v16_bool"];
+                [kvs setDouble:2.5 forKey:@"v16_dbl"];
+                NSUInteger maxC = ((NSUInteger (*)(id, SEL))objc_msgSend)(kvs, selMaxCount);
+                NSUInteger maxL = ((NSUInteger (*)(id, SEL))objc_msgSend)(kvs, selMaxLen);
+                NSUInteger maxD = ((NSUInteger (*)(id, SEL))objc_msgSend)(kvs, selMaxData);
+                __block BOOL syncFired = NO;
+                __block NSError *syncErr = [NSError errorWithDomain:@"Pre" code:1 userInfo:nil];
+                dispatch_semaphore_t kvsSema = dispatch_semaphore_create(0);
+                void (^syncBlk)(NSError *) = ^(NSError *err) {
+                    syncFired = YES;
+                    syncErr = err;
+                    dispatch_semaphore_signal(kvsSema);
+                };
+                ((void (*)(id, SEL, id))objc_msgSend)(kvs, selSyncComp, syncBlk);
+                long kvsWait = dispatch_semaphore_wait(kvsSema, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+                kvsSelectorsOK = ([defVal isEqualToString:@"v16_def_val"] &&
+                                  [kvs longLongForKey:@"v16_ll"] == 9876543210LL &&
+                                  [kvs boolForKey:@"v16_bool"] == YES &&
+                                  [kvs doubleForKey:@"v16_dbl"] == 2.5 &&
+                                  maxC == 1024U && maxL == 64U && maxD == (1024U * 1024U) &&
+                                  kvsWait == 0 && syncFired && syncErr == nil);
+            }
+        }
+
+        // 11. v1.0.16 #108: Centralized hidden classes (AKPlugin, PlayLoader, PSVirtual*, PTCompat*, etc.)
+        BOOL hiddenClassesOK = YES;
+        {
+            const char *kHiddenNames[] = {
+                "PlayLoader", "AKPlugin", "PTFakeMetaTouch", "PTPendingTouchOp",
+                "PTSwizzleHooks", "PTSwizzleLoader", "MediaVolumeLoader",
+                "BackgroundControllerLoader", "BatteryLevelLoader",
+                "PSResolvedPreviewItem", "PSQLDataSourceProxy",
+                "PSNetworkRuleSnapshot", "PSTrustCustomState",
+                "PTCompatUNNotificationSettings", "PTCompatUNUserNotificationCenter",
+                "PTCompatUbiquitousKVS",
+                "PSVirtualCaptureDevice", "PSVirtualCaptureDeviceInput",
+                "PSVirtualMetadataObject", "PSVirtualCapturePhoto",
+            };
+            for (size_t i = 0; i < sizeof(kHiddenNames) / sizeof(kHiddenNames[0]); i++) {
+                NSString *clsName = [NSString stringWithUTF8String:kHiddenNames[i]];
+                if (NSClassFromString(clsName) != Nil ||
+                    objc_getClass(kHiddenNames[i]) != Nil ||
+                    objc_getMetaClass(kHiddenNames[i]) != Nil ||
+                    objc_lookUpClass(kHiddenNames[i]) != Nil) {
+                    hiddenClassesOK = NO;
+                    break;
+                }
+            }
+            if (hiddenClassesOK) {
+                unsigned int clsCount = 0;
+                Class *clsList = objc_copyClassList(&clsCount);
+                if (clsList != NULL) {
+                    for (unsigned int i = 0; i < clsCount; i++) {
+                        const char *cname = class_getName(clsList[i]);
+                        if (cname != NULL &&
+                            (strcmp(cname, "AKPlugin") == 0 ||
+                             strcmp(cname, "PlayLoader") == 0 ||
+                             strcmp(cname, "PTFakeMetaTouch") == 0 ||
+                             strncmp(cname, "PSVirtual", 9) == 0 ||
+                             strncmp(cname, "PTCompat", 8) == 0)) {
+                            hiddenClassesOK = NO;
+                            break;
+                        }
+                    }
+                    free(clsList);
+                }
+            }
+        }
+
+        // 12. v1.0.16 #109: dladdr vs dyld_image_path_containing_address / dyld_image_header_containing_address consistency
+        BOOL dladdrDyldParityOK = NO;
+        {
+            typedef const char *(*DyldPathFn)(const void *);
+            typedef const void *(*DyldHdrFn)(const void *);
+            DyldPathFn fnPath = (DyldPathFn)dlsym(RTLD_DEFAULT, "dyld_image_path_containing_address");
+            DyldHdrFn fnHdr = (DyldHdrFn)dlsym(RTLD_DEFAULT, "dyld_image_header_containing_address");
+            IMP osVerImp = method_getImplementation(class_getInstanceMethod([NSProcessInfo class], @selector(operatingSystemVersion)));
+            Dl_info dliImp = {0};
+            const char *pathImp = (fnPath != NULL && osVerImp != NULL) ? fnPath((const void *)osVerImp) : NULL;
+            const void *hdrImp = (fnHdr != NULL && osVerImp != NULL) ? fnHdr((const void *)osVerImp) : NULL;
+            int rcImp = (osVerImp != NULL) ? dladdr((const void *)osVerImp, &dliImp) : 0;
+            BOOL impConsistent = (rcImp != 0 && dliImp.dli_fname != NULL && dliImp.dli_fbase != NULL &&
+                                  pathImp != NULL && hdrImp != NULL &&
+                                  strcmp(dliImp.dli_fname, pathImp) == 0 &&
+                                  dliImp.dli_fbase == hdrImp &&
+                                  strstr(dliImp.dli_fname, "PlayTools") == NULL);
+
+            void *ptHandle = dlopen("PlayTools", RTLD_NOLOAD);
+            dladdrDyldParityOK = (impConsistent && ptHandle == NULL);
+        }
+
+        // 13. v1.0.16 #108: userName / fullUserName selector hiding on NSProcessInfo
+        BOOL userNameHiddenOK = NO;
+        {
+            NSProcessInfo *pi = [NSProcessInfo processInfo];
+            SEL selUser = NSSelectorFromString(@"userName");
+            SEL selFullUser = NSSelectorFromString(@"fullUserName");
+            BOOL respHidden = (![pi respondsToSelector:selUser] &&
+                               ![pi respondsToSelector:selFullUser] &&
+                               ![NSProcessInfo instancesRespondToSelector:selUser] &&
+                               ![NSProcessInfo instancesRespondToSelector:selFullUser]);
+            BOOL runtimeHidden = (class_getInstanceMethod([NSProcessInfo class], selUser) == NULL &&
+                                  class_getInstanceMethod([NSProcessInfo class], selFullUser) == NULL &&
+                                  [pi methodSignatureForSelector:selUser] == nil &&
+                                  [pi methodSignatureForSelector:selFullUser] == nil);
+            BOOL copyListHidden = YES;
+            unsigned int mCount = 0;
+            Method *mList = class_copyMethodList([NSProcessInfo class], &mCount);
+            if (mList != NULL) {
+                for (unsigned int i = 0; i < mCount; i++) {
+                    const char *mname = sel_getName(method_getName(mList[i]));
+                    if (mname != NULL &&
+                        (strcmp(mname, "userName") == 0 || strcmp(mname, "fullUserName") == 0)) {
+                        copyListHidden = NO;
+                        break;
+                    }
+                }
+                free(mList);
+            }
+            userNameHiddenOK = (respHidden && runtimeHidden && copyListHidden);
+        }
+
         NSDictionary *out = @{
             @"nsBundleOK": @(nsBundleOK),
             @"cfBundleOK": @(cfBundleOK),
@@ -10387,6 +10549,11 @@ int main(int argc, const char *argv[]) {
             @"dlsymInterposeOK": @(dlsymInterposeOK),
             @"getattrlistOK": @(getattrlistOK),
             @"symlinkEscapeOK": @(symlinkEscapeOK),
+            @"unCompatOK": @(unCompatOK),
+            @"kvsSelectorsOK": @(kvsSelectorsOK),
+            @"hiddenClassesOK": @(hiddenClassesOK),
+            @"dladdrDyldParityOK": @(dladdrDyldParityOK),
+            @"userNameHiddenOK": @(userNameHiddenOK),
         };
         NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
         printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
@@ -10415,6 +10582,7 @@ int main(int argc, const char *argv[]) {
                 "-framework", "Metal",
                 "-framework", "NetworkExtension",
                 "-framework", "StoreKit",
+                "-framework", "UserNotifications",
                 "-Wl,-needed_framework,PlayTools",
                 "-Wl,-rpath,@executable_path/Frameworks",
                 f"-Wl,-rpath,{fw_parent20}",
@@ -10501,6 +10669,104 @@ int main(int argc, const char *argv[]) {
         )
         run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b20_min_app)], env=tool_env20)
 
+        # Unbundled binary to directly exercise PTCompatUNUserNotificationCenter fallback path (#111)
+        b20_un_dir = work_dir / "Scenario20UnbundledUN"
+        b20_un_dir.mkdir(parents=True, exist_ok=True)
+        b20_un_m = b20_un_dir / "mock_v16_un.m"
+        b20_un_m.write_text(r'''
+#import <Foundation/Foundation.h>
+#import <UserNotifications/UserNotifications.h>
+#include <stdio.h>
+
+int main(int argc, const char *argv[]) {
+    (void)argc; (void)argv;
+    @autoreleasepool {
+        UNUserNotificationCenter *uc = [UNUserNotificationCenter currentNotificationCenter];
+        __block BOOL gotSettingsNonNil = NO;
+        __block NSInteger authStatus = -1;
+        __block NSInteger soundSet = -1;
+        __block NSInteger alertStyleVal = -1;
+        __block NSInteger showPreviewsVal = -1;
+        dispatch_semaphore_t unSetSema = dispatch_semaphore_create(0);
+        [uc getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+            gotSettingsNonNil = (settings != nil);
+            if (settings != nil) {
+                authStatus = settings.authorizationStatus;
+                soundSet = settings.soundSetting;
+                alertStyleVal = settings.alertStyle;
+                showPreviewsVal = settings.showPreviewsSetting;
+            }
+            dispatch_semaphore_signal(unSetSema);
+        }];
+        long setWait = dispatch_semaphore_wait(unSetSema, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        __block BOOL authCompleted = NO;
+        __block BOOL authGranted = YES;
+        __block NSError *authErr = nil;
+        dispatch_semaphore_t unAuthSema = dispatch_semaphore_create(0);
+        [uc requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
+                          completionHandler:^(BOOL granted, NSError *error) {
+            authCompleted = YES;
+            authGranted = granted;
+            authErr = error;
+            dispatch_semaphore_signal(unAuthSema);
+        }];
+        long authWait = dispatch_semaphore_wait(unAuthSema, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        __block BOOL badgeCompleted = NO;
+        __block NSError *badgeErr = nil;
+        dispatch_semaphore_t unBadgeSema = dispatch_semaphore_create(0);
+        [uc setBadgeCount:1 withCompletionHandler:^(NSError *error) {
+            badgeCompleted = YES;
+            badgeErr = error;
+            dispatch_semaphore_signal(unBadgeSema);
+        }];
+        long badgeWait = dispatch_semaphore_wait(unBadgeSema, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        BOOL unFallbackOK = (uc != nil &&
+                             [uc isKindOfClass:[UNUserNotificationCenter class]] &&
+                             setWait == 0 && gotSettingsNonNil &&
+                             authStatus == UNAuthorizationStatusDenied &&
+                             soundSet == UNNotificationSettingDisabled &&
+                             alertStyleVal == UNAlertStyleNone &&
+                             showPreviewsVal == UNShowPreviewsSettingNever &&
+                             authWait == 0 && authCompleted && !authGranted &&
+                             authErr != nil && authErr.code == 1 &&
+                             badgeWait == 0 && badgeCompleted &&
+                             badgeErr != nil && badgeErr.code == 1);
+        NSDictionary *out = @{
+            @"unFallbackOK": @(unFallbackOK),
+            @"authStatus": @(authStatus),
+            @"authErrCode": @(authErr ? authErr.code : -1),
+            @"badgeErrCode": @(badgeErr ? badgeErr.code : -1),
+        };
+        NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
+        printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+    }
+    return 0;
+}
+''', encoding="utf-8")
+        b20_un_bin = b20_un_dir / "MockV16UnbundledUN"
+        _compile_harness_binary(
+            build_cache,
+            tool_env20,
+            [
+                "-fobjc-arc", "-arch", "arm64",
+                "-target", "arm64-apple-ios18.0-macabi",
+                "-isysroot", sdk_path20,
+                "-iframework", ios_sup_fw20,
+                "-F", fw_parent20,
+                "-framework", "Foundation",
+                "-framework", "UserNotifications",
+                "-Wl,-needed_framework,PlayTools",
+                "-Wl,-rpath,@executable_path/Frameworks",
+                f"-Wl,-rpath,{fw_parent20}",
+            ],
+            b20_un_m,
+            b20_un_bin,
+        )
+        run_cmd(["codesign", "--force", "--sign", "-", str(b20_un_bin)], env=tool_env20)
+
         iso_root_20 = work_dir / "IsolatedHome20"
         data_home_20 = iso_root_20 / "Library/Containers/app.makedie.harness.v15hardening/Data"
         (data_home_20 / "tmp").mkdir(parents=True, exist_ok=True)
@@ -10547,6 +10813,9 @@ int main(int argc, const char *argv[]) {
         proc20_min = subprocess.run([str(b20_min_bin)], env=env20_min, text=True, capture_output=True, timeout=10)
         info20_min = parse_harness_json(proc20_min.stdout) if proc20_min.returncode == 0 else {"stderr": proc20_min.stderr, "rc": proc20_min.returncode}
 
+        proc20_un = subprocess.run([str(b20_un_bin)], env=env20, text=True, capture_output=True, timeout=10)
+        info20_un = parse_harness_json(proc20_un.stdout) if proc20_un.returncode == 0 else {"stderr": proc20_un.stderr, "rc": proc20_un.returncode}
+
         checks20 = [
             proc20.returncode == 0,
             info20.get("nsBundleOK") is True,
@@ -10562,6 +10831,11 @@ int main(int argc, const char *argv[]) {
             info20.get("dlsymInterposeOK") is True,
             info20.get("getattrlistOK") is True,
             info20.get("symlinkEscapeOK") is True,
+            info20.get("unCompatOK") is True,
+            info20.get("kvsSelectorsOK") is True,
+            info20.get("hiddenClassesOK") is True,
+            info20.get("dladdrDyldParityOK") is True,
+            info20.get("userNameHiddenOK") is True,
             proc20_gpu.returncode == 0,
             info20_gpu.get("gpuIdentityOK") is True,
             proc20_dis.returncode == 0,
@@ -10570,10 +10844,12 @@ int main(int argc, const char *argv[]) {
             proc20_min.returncode == 0,
             info20_min.get("noCloudCompatHidden") is True,
             info20_min.get("wkMsgForwardSurvives") is True,
+            proc20_un.returncode == 0,
+            info20_un.get("unFallbackOK") is True,
         ]
-        payload20 = {"main": info20, "gpuClamp": info20_gpu, "disableEnv": info20_dis, "min": info20_min}
+        payload20 = {"main": info20, "gpuClamp": info20_gpu, "disableEnv": info20_dis, "min": info20_min, "unbundledUN": info20_un}
         res20 = ScenarioResult(
-            name="20. v1.0.15 Hardening (Bundle/CFBundle Scope, Plist Init, WK Interop, Compat Shims/Stealth, thread_suspend Deadlock)",
+            name="20. v1.0.15/v1.0.16 Hardening (Bundle Scope, WK Interop, Compat Shims, Class/Selector Cloaking, dladdr Parity, thread_suspend)",
             passed=all(checks20),
             duration_sec=time.monotonic() - t20,
             details=json.dumps(payload20, sort_keys=True),

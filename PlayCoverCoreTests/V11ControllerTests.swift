@@ -59,8 +59,11 @@ struct V11ControllerTests {
         #expect(validate("") == .empty)
         #expect(validate("racing") == .duplicate)
         #expect(validate("drift") == .valid)
-        let odd = "a/b"
-        #expect(validate(odd) == (odd.esc != odd ? .malformed : .valid))
+        #expect(validate("a/b") == .malformed)
+        #expect(validate("../escape") == .malformed)
+        #expect(validate(".hidden") == .malformed)
+        #expect(validate("racing_v2") == .valid)
+        #expect(validate("drift") == (Keymapping.isValidKeymapName("drift") ? .valid : .malformed))
         #expect(V11KeymapController.displayName(for: URL(fileURLWithPath: "/tmp/racing.plist")) == "racing")
     }
 
