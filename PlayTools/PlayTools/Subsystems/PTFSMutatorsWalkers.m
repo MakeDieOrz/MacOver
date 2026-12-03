@@ -514,10 +514,42 @@ static int pt_utime(const char *path, const struct utimbuf *times) {
     return utime(path, times);
 }
 
-static BOOL pt_is_hidden_traversed_entry(const char *path,
-                                         const char *d_name_hint,
-                                         const void *caller,
-                                         int *inout_is_sys_caller) {
+extern int pt_orig_open_nocancel(const char *, int, ...) __asm("_open$NOCANCEL");
+
+static BOOL pt_capture_raw_cwd(char *buf, size_t bufsize) {
+    if (buf == NULL || bufsize < 2) {
+        return NO;
+    }
+    buf[0] = '\0';
+    int saved_errno = errno;
+    pt_enter_internal_scope();
+    int cfd = pt_orig_open_nocancel(".", O_RDONLY | O_DIRECTORY);
+    if (cfd < 0) {
+        cfd = pt_orig_open_nocancel(".", O_RDONLY);
+    }
+    if (cfd >= 0) {
+        if (fcntl(cfd, F_GETPATH, buf) == -1) {
+            buf[0] = '\0';
+        }
+        close(cfd);
+    }
+    if (buf[0] != '/' && getcwd(buf, bufsize) == NULL) {
+        buf[0] = '\0';
+    }
+    pt_leave_internal_scope();
+    errno = saved_errno;
+    if (buf[0] == '/' && strncasecmp(buf, "/System/Volumes/Data/", 21) == 0) {
+        size_t rem = strlen(buf + 20);
+        memmove(buf, buf + 20, rem + 1U);
+    }
+    return (buf[0] == '/');
+}
+
+static BOOL pt_is_hidden_traversed_entry_with_base(const char *path,
+                                                   const char *d_name_hint,
+                                                   const char *base_cwd,
+                                                   const void *caller,
+                                                   int *inout_is_sys_caller) {
     if (path == NULL || path[0] == '\0' || !pt_is_bypass_enabled()) {
         return NO;
     }
@@ -530,11 +562,34 @@ static BOOL pt_is_hidden_traversed_entry(const char *path,
 
     char lex_buf[PATH_MAX];
     const char *norm = path;
-    if (norm[0] == '/' && pt_needs_lexical_norm(norm)) {
+    if (norm[0] != '/') {
+        char cwd_buf[PATH_MAX];
+        const char *base_dir = (base_cwd != NULL && base_cwd[0] == '/') ? base_cwd : NULL;
+        if (base_dir == NULL && pt_capture_raw_cwd(cwd_buf, sizeof(cwd_buf))) {
+            base_dir = cwd_buf;
+        }
+        if (base_dir != NULL) {
+            char joined_buf[2 * PATH_MAX];
+            int jn = snprintf(joined_buf, sizeof(joined_buf), "%s/%s",
+                              (strcmp(base_dir, "/") == 0) ? "" : base_dir, path);
+            if (jn > 0 && (size_t)jn < sizeof(joined_buf)) {
+                const char *collapsed = pt_normalize_lexical_path(joined_buf, lex_buf, sizeof(lex_buf));
+                if (collapsed != NULL) {
+                    norm = collapsed;
+                } else if ((size_t)jn < sizeof(lex_buf)) {
+                    memcpy(lex_buf, joined_buf, (size_t)jn + 1U);
+                    norm = lex_buf;
+                }
+            }
+        }
+    } else if (pt_needs_lexical_norm(norm)) {
         const char *collapsed = pt_normalize_lexical_path(norm, lex_buf, sizeof(lex_buf));
         if (collapsed != NULL) {
             norm = collapsed;
         }
+    }
+    if (norm[0] == '/' && strncasecmp(norm, "/System/Volumes/Data/", 21) == 0) {
+        norm += 20;
     }
     if (pt_is_hidden_normalized_path_cached_caller(norm, caller, inout_is_sys_caller)) {
         return YES;
@@ -580,6 +635,7 @@ typedef struct pt_ftw_tls_ctx {
     int (*nftw_fn)(const char *, const struct stat *, int, struct FTW *);
     const void *caller;
     int is_sys_caller;
+    char start_cwd[PATH_MAX];
     struct pt_ftw_tls_ctx *prev;
 } pt_ftw_tls_ctx_t;
 
@@ -590,7 +646,8 @@ static int pt_ftw_trampoline(const char *fpath, const struct stat *sb, int typef
     if (ctx == NULL || ctx->ftw_fn == NULL) {
         return 0;
     }
-    if (fpath != NULL && pt_is_hidden_traversed_entry(fpath, NULL, ctx->caller, &ctx->is_sys_caller)) {
+    if (fpath != NULL &&
+        pt_is_hidden_traversed_entry_with_base(fpath, NULL, ctx->start_cwd, ctx->caller, &ctx->is_sys_caller)) {
         return 0;
     }
     char vout[PATH_MAX];
@@ -613,7 +670,8 @@ static int pt_nftw_trampoline(const char *fpath, const struct stat *sb, int type
     if (ctx == NULL || ctx->nftw_fn == NULL) {
         return 0;
     }
-    if (fpath != NULL && pt_is_hidden_traversed_entry(fpath, NULL, ctx->caller, &ctx->is_sys_caller)) {
+    if (fpath != NULL &&
+        pt_is_hidden_traversed_entry_with_base(fpath, NULL, ctx->start_cwd, ctx->caller, &ctx->is_sys_caller)) {
         return 0;
     }
     char vout[PATH_MAX];
@@ -663,6 +721,7 @@ static int pt_ftw(const char *dirpath, int (*fn)(const char *, const struct stat
         .is_sys_caller = 0,
         .prev = tls_pt_ftw_ctx,
     };
+    (void)pt_capture_raw_cwd(ctx.start_cwd, sizeof(ctx.start_cwd));
     tls_pt_ftw_ctx = &ctx;
     int ret = ftw(dirpath, pt_ftw_trampoline, nopenfd);
     tls_pt_ftw_ctx = ctx.prev;
@@ -693,6 +752,7 @@ static int pt_nftw(const char *dirpath, int (*fn)(const char *, const struct sta
         .is_sys_caller = 0,
         .prev = tls_pt_ftw_ctx,
     };
+    (void)pt_capture_raw_cwd(ctx.start_cwd, sizeof(ctx.start_cwd));
     tls_pt_ftw_ctx = &ctx;
     int ret = nftw(dirpath, pt_nftw_trampoline, nopenfd, flags);
     tls_pt_ftw_ctx = ctx.prev;
@@ -724,6 +784,7 @@ typedef struct {
     char *orig_cur_accpath;
     __typeof__(((FTSENT *)0)->fts_pathlen) orig_cur_pathlen;
     pt_fts_child_record_t *children;
+    char start_cwd[PATH_MAX];
     char cur_virt_path[PATH_MAX];
 } pt_fts_state_t;
 
@@ -926,6 +987,8 @@ static FTS *pt_fts_open_common(char * const *path_argv,
         return NULL;
     }
 
+    char start_cwd[PATH_MAX];
+    (void)pt_capture_raw_cwd(start_cwd, sizeof(start_cwd));
     BOOL use_priv = (strncmp(path_argv[0], "/private/", 9) == 0);
     pt_fts_compar_tls_ctx_t cctx = {
         .caller = caller,
@@ -964,6 +1027,7 @@ static FTS *pt_fts_open_common(char * const *path_argv,
             state->is_sys_caller = 0;
             state->use_private_prefix = use_priv;
             state->orig_compar = compar;
+            strlcpy(state->start_cwd, start_cwd, sizeof(state->start_cwd));
 #ifdef __BLOCKS__
             if (use_block && compar_b != nil) {
                 state->orig_compar_b = [compar_b copy];
@@ -1026,7 +1090,8 @@ static FTSENT *pt_fts_read(FTS *ftsp) {
             return NULL;
         }
         if (ent->fts_path != NULL &&
-            pt_is_hidden_traversed_entry(ent->fts_path, ent->fts_name, state->caller, &state->is_sys_caller)) {
+            pt_is_hidden_traversed_entry_with_base(ent->fts_path, ent->fts_name, state->start_cwd, state->caller,
+                                                   &state->is_sys_caller)) {
             if (ent->fts_info == FTS_D) {
                 fts_set(ftsp, ent, FTS_SKIP);
             }
@@ -1113,8 +1178,10 @@ static FTSENT *pt_fts_children(FTS *ftsp, int instr) {
 
         char fullbuf[PATH_MAX];
         const char *full = pt_fts_build_child_fullpath(curr, fullbuf, sizeof(fullbuf));
+        const char *child_base_cwd = (curr->fts_path != NULL && curr->fts_path[0] != '\0') ? state->start_cwd : NULL;
         BOOL hidden = (full != NULL &&
-                       pt_is_hidden_traversed_entry(full, curr->fts_name, state->caller, &state->is_sys_caller));
+                       pt_is_hidden_traversed_entry_with_base(full, curr->fts_name, child_base_cwd, state->caller,
+                                                              &state->is_sys_caller));
         if (hidden) {
             if (prev_visible != NULL) {
                 prev_visible->fts_link = next;
@@ -1221,6 +1288,7 @@ static int pt_fts_close(FTS *ftsp) {
 static int pt_filter_and_virtualize_glob(glob_t *pglob,
                                          int flags,
                                          size_t start_match_idx,
+                                         const char *start_cwd,
                                          const void *caller,
                                          int *inout_is_sys_caller) {
     if (pglob == NULL || pglob->gl_pathv == NULL || pglob->gl_pathc <= start_match_idx) {
@@ -1234,7 +1302,7 @@ static int pt_filter_and_virtualize_glob(glob_t *pglob,
         if (entry == NULL) {
             continue;
         }
-        if (pt_is_hidden_traversed_entry(entry, NULL, caller, inout_is_sys_caller)) {
+        if (pt_is_hidden_traversed_entry_with_base(entry, NULL, start_cwd, caller, inout_is_sys_caller)) {
             free(entry);
             continue;
         }
@@ -1269,6 +1337,7 @@ typedef struct pt_glob_err_ctx {
     int (*errfunc)(const char *, int);
     const void *caller;
     int is_sys_caller;
+    char start_cwd[PATH_MAX];
     struct pt_glob_err_ctx *prev;
 } pt_glob_err_ctx_t;
 
@@ -1279,7 +1348,8 @@ static int pt_glob_err_trampoline(const char *epath, int eerrno) {
     if (ctx == NULL || ctx->errfunc == NULL) {
         return 0;
     }
-    if (epath != NULL && pt_is_hidden_traversed_entry(epath, NULL, ctx->caller, &ctx->is_sys_caller)) {
+    if (epath != NULL &&
+        pt_is_hidden_traversed_entry_with_base(epath, NULL, ctx->start_cwd, ctx->caller, &ctx->is_sys_caller)) {
         return 0;
     }
     char vout[PATH_MAX];
@@ -1310,6 +1380,11 @@ static int pt_glob(const char * __restrict pattern,
         is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
     }
     size_t start_idx = ((flags & GLOB_APPEND) != 0 && pglob != NULL) ? pglob->gl_pathc : 0U;
+    char start_cwd[PATH_MAX];
+    start_cwd[0] = '\0';
+    if (pt_is_bypass_enabled() && is_sys_caller == 0) {
+        (void)pt_capture_raw_cwd(start_cwd, sizeof(start_cwd));
+    }
     int rc = 0;
     if (errfunc != NULL && pt_is_bypass_enabled() && is_sys_caller == 0) {
         pt_glob_err_ctx_t ctx = {
@@ -1318,6 +1393,7 @@ static int pt_glob(const char * __restrict pattern,
             .is_sys_caller = 0,
             .prev = tls_pt_glob_err_ctx,
         };
+        strlcpy(ctx.start_cwd, start_cwd, sizeof(ctx.start_cwd));
         tls_pt_glob_err_ctx = &ctx;
         rc = glob(resolved_pattern, flags, pt_glob_err_trampoline, pglob);
         tls_pt_glob_err_ctx = ctx.prev;
@@ -1325,7 +1401,7 @@ static int pt_glob(const char * __restrict pattern,
         rc = glob(resolved_pattern, flags, errfunc, pglob);
     }
     if ((rc == 0 || rc == GLOB_ABORTED) && pt_is_bypass_enabled() && is_sys_caller == 0) {
-        int frc = pt_filter_and_virtualize_glob(pglob, flags, start_idx, caller, &is_sys_caller);
+        int frc = pt_filter_and_virtualize_glob(pglob, flags, start_idx, start_cwd, caller, &is_sys_caller);
         if (rc == 0 && frc != 0) {
             return frc;
         }
@@ -1353,10 +1429,17 @@ static int pt_glob_b(const char * __restrict pattern,
         is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
     }
     size_t start_idx = ((flags & GLOB_APPEND) != 0 && pglob != NULL) ? pglob->gl_pathc : 0U;
+    char start_cwd[PATH_MAX];
+    start_cwd[0] = '\0';
+    if (pt_is_bypass_enabled() && is_sys_caller == 0) {
+        (void)pt_capture_raw_cwd(start_cwd, sizeof(start_cwd));
+    }
     __block int sys_flag = is_sys_caller;
+    NSString *cwdStr = (start_cwd[0] == '/') ? [NSString stringWithUTF8String:start_cwd] : nil;
     int (^wrapped_blk)(const char *, int) = (errblk != nil && pt_is_bypass_enabled() && is_sys_caller == 0)
         ? ^int(const char *epath, int eerrno) {
-              if (epath != NULL && pt_is_hidden_traversed_entry(epath, NULL, caller, &sys_flag)) {
+              if (epath != NULL &&
+                  pt_is_hidden_traversed_entry_with_base(epath, NULL, cwdStr.UTF8String, caller, &sys_flag)) {
                   return 0;
               }
               char vout[PATH_MAX];
@@ -1366,7 +1449,7 @@ static int pt_glob_b(const char * __restrict pattern,
         : errblk;
     int rc = glob_b(resolved_pattern, flags, wrapped_blk, pglob);
     if ((rc == 0 || rc == GLOB_ABORTED) && pt_is_bypass_enabled() && is_sys_caller == 0) {
-        int frc = pt_filter_and_virtualize_glob(pglob, flags, start_idx, caller, &is_sys_caller);
+        int frc = pt_filter_and_virtualize_glob(pglob, flags, start_idx, start_cwd, caller, &is_sys_caller);
         if (rc == 0 && frc != 0) {
             return frc;
         }

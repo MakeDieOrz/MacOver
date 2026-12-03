@@ -1238,6 +1238,8 @@ static id ps_create_wk_user_script(NSString *source) {
 }
 
 static const char kPSWKUCCInjectedWorldsKey = 0;
+static const char kPSWKUCCGeoStateKey = 0;
+static const char kPSWKUCCGeoWorldsKey = 0;
 
 static BOOL ps_is_wk_page_content_world(id contentWorld) {
     if (contentWorld == nil) {
@@ -1252,6 +1254,128 @@ static BOOL ps_is_wk_page_content_world(id contentWorld) {
         }
     }
     return NO;
+}
+
+static id ps_wk_user_script_content_world(id script) {
+    if (script == nil) {
+        return nil;
+    }
+    SEL cwSel = NSSelectorFromString(@"contentWorld");
+    if (![script respondsToSelector:cwSel]) {
+        cwSel = NSSelectorFromString(@"_contentWorld");
+    }
+    if ([script respondsToSelector:cwSel]) {
+        return ((id (*)(id, SEL))objc_msgSend)(script, cwSel);
+    }
+    return nil;
+}
+
+static NSString *ps_build_current_wk_geo_js(NSString **outKey) {
+    if ([PTSafeMode isActive]) {
+        return nil;
+    }
+    double lat = 0, lon = 0, alt = 0, acc = 6.5, vAcc = 9.8, speed = -1, course = -1;
+    if (!pt_virtual_location_get_current_with_vacc(&lat, &lon, &alt, &acc, &vAcc, &speed, &course)) {
+        return nil;
+    }
+    if (outKey != NULL) {
+        *outKey = [NSString stringWithFormat:@"%.8f|%.8f|%.3f|%.3f|%.3f|%.4f|%.4f",
+                   lat, lon, alt, acc, vAcc, speed, course];
+    }
+    return ps_build_wk_geolocation_override_js(lat, lon, alt, acc, vAcc, speed, course);
+}
+
+static void ps_sync_wk_geo_script_to_ucc(id ucc, id contentWorld) {
+    if (ucc == nil || [PTSafeMode isActive]) {
+        return;
+    }
+    SEL addSel = NSSelectorFromString(@"addUserScript:");
+    if (![ucc respondsToSelector:addSel]) {
+        return;
+    }
+    NSString *geoKey = nil;
+    NSString *geoSource = ps_build_current_wk_geo_js(&geoKey);
+    if (geoSource.length == 0 || geoKey.length == 0) {
+        return;
+    }
+    BOOL targetIsPage = ps_is_wk_page_content_world(contentWorld);
+    SEL scriptsSel = [ucc respondsToSelector:@selector(pm_wk_userScripts)]
+        ? @selector(pm_wk_userScripts)
+        : NSSelectorFromString(@"userScripts");
+    SEL srcSel = NSSelectorFromString(@"source");
+    SEL origRemoveSel = @selector(pm_wk_removeAllUserScripts);
+
+    @synchronized (ucc) {
+        NSArray *existing = [ucc respondsToSelector:scriptsSel]
+            ? [((NSArray *(*)(id, SEL))objc_msgSend)(ucc, scriptsSel) copy]
+            : nil;
+        BOOL hasGeoInTargetWorld = NO;
+        for (id s in existing) {
+            if ([s respondsToSelector:srcSel]) {
+                NSString *src = ((NSString *(*)(id, SEL))objc_msgSend)(s, srcSel);
+                if ([src isKindOfClass:[NSString class]] && [src hasPrefix:kPSWKGeoScriptMarker]) {
+                    id sw = ps_wk_user_script_content_world(s);
+                    if (targetIsPage ? ps_is_wk_page_content_world(sw) : (sw == contentWorld)) {
+                        hasGeoInTargetWorld = YES;
+                        break;
+                    }
+                }
+            }
+        }
+        NSString *prevKey = nil;
+        if (targetIsPage) {
+            prevKey = objc_getAssociatedObject(ucc, &kPSWKUCCGeoStateKey);
+        } else {
+            NSMutableDictionary *worldKeys = objc_getAssociatedObject(ucc, &kPSWKUCCGeoWorldsKey);
+            prevKey = worldKeys[[NSValue valueWithNonretainedObject:contentWorld]];
+        }
+        if (hasGeoInTargetWorld && [prevKey isEqualToString:geoKey]) {
+            return;
+        }
+        id geoScript = targetIsPage
+            ? ps_create_wk_user_script(geoSource)
+            : ps_create_wk_user_script_in_world(geoSource, contentWorld);
+        if (geoScript == nil) {
+            return;
+        }
+        if (!hasGeoInTargetWorld || existing.count == 0 || ![ucc respondsToSelector:origRemoveSel]) {
+            ps_wk_ucc_add_user_script_internal(ucc, geoScript);
+        } else {
+            ((void (*)(id, SEL))objc_msgSend)(ucc, origRemoveSel);
+            BOOL replaced = NO;
+            for (id s in existing) {
+                BOOL matchTargetGeo = NO;
+                if ([s respondsToSelector:srcSel]) {
+                    NSString *src = ((NSString *(*)(id, SEL))objc_msgSend)(s, srcSel);
+                    if ([src isKindOfClass:[NSString class]] && [src hasPrefix:kPSWKGeoScriptMarker]) {
+                        id sw = ps_wk_user_script_content_world(s);
+                        matchTargetGeo = targetIsPage ? ps_is_wk_page_content_world(sw) : (sw == contentWorld);
+                    }
+                }
+                if (matchTargetGeo) {
+                    if (!replaced) {
+                        ps_wk_ucc_add_user_script_internal(ucc, geoScript);
+                        replaced = YES;
+                    }
+                } else {
+                    ps_wk_ucc_add_user_script_internal(ucc, s);
+                }
+            }
+            if (!replaced) {
+                ps_wk_ucc_add_user_script_internal(ucc, geoScript);
+            }
+        }
+        if (targetIsPage) {
+            objc_setAssociatedObject(ucc, &kPSWKUCCGeoStateKey, geoKey, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        } else {
+            NSMutableDictionary *worldKeys = objc_getAssociatedObject(ucc, &kPSWKUCCGeoWorldsKey);
+            if (worldKeys == nil) {
+                worldKeys = [NSMutableDictionary dictionaryWithCapacity:2];
+                objc_setAssociatedObject(ucc, &kPSWKUCCGeoWorldsKey, worldKeys, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            worldKeys[[NSValue valueWithNonretainedObject:contentWorld]] = geoKey;
+        }
+    }
 }
 
 static void ps_ensure_playtools_env_in_world(id ucc, id contentWorld) {
@@ -1303,6 +1427,7 @@ static void ps_apply_playtools_scripts_to_ucc_ex(id ucc, BOOL enableVFile, BOOL 
     NSNumber *cachedMode = objc_getAssociatedObject(ucc, &kPSWKUCCManagedModeKey);
     NSInteger wantState = enableVFile ? 2 : 1;
     if (cachedMode != nil && [cachedMode integerValue] >= wantState) {
+        ps_sync_wk_geo_script_to_ucc(ucc, nil);
         return;
     }
     SEL addSel = NSSelectorFromString(@"addUserScript:");
@@ -1348,6 +1473,7 @@ static void ps_apply_playtools_scripts_to_ucc_ex(id ucc, BOOL enableVFile, BOOL 
         }
     }
     objc_setAssociatedObject(ucc, &kPSWKUCCManagedModeKey, @((enableVFile || hasVFile) ? 2 : 1), OBJC_ASSOCIATION_RETAIN);
+    ps_sync_wk_geo_script_to_ucc(ucc, nil);
 }
 
 static void ps_apply_playtools_scripts_to_ucc(id ucc, BOOL enableVFile) {
@@ -1570,11 +1696,15 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
     if (webView == nil) {
         return;
     }
-    if (!ps_wk_spoofing_active()) {
+    BOOL spoofingActive = ps_wk_spoofing_active();
+    if (!spoofingActive) {
         ps_set_wkwebview_read_scope(webView, nil);
-        return;
+        if ([PTSafeMode isActive]) {
+            return;
+        }
+    } else {
+        ps_set_wkwebview_read_scope(webView, scope);
     }
-    ps_set_wkwebview_read_scope(webView, scope);
     SEL cfgSel = @selector(configuration);
     if (![webView respondsToSelector:cfgSel]) {
         return;
@@ -1583,13 +1713,17 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
     SEL uccSel = NSSelectorFromString(@"userContentController");
     if (cfg != nil && [cfg respondsToSelector:uccSel]) {
         id ucc = ((id (*)(id, SEL))objc_msgSend)(cfg, uccSel);
-        BOOL hasVFileHandler = NO;
-        SEL handlerSel = @selector(urlSchemeHandlerForURLScheme:);
-        if ([cfg respondsToSelector:handlerSel]) {
-            hasVFileHandler = (((id (*)(id, SEL, NSString *))objc_msgSend)(cfg, handlerSel, @"pt-vfile") != nil);
+        if (spoofingActive) {
+            BOOL hasVFileHandler = NO;
+            SEL handlerSel = @selector(urlSchemeHandlerForURLScheme:);
+            if ([cfg respondsToSelector:handlerSel]) {
+                hasVFileHandler = (((id (*)(id, SEL, NSString *))objc_msgSend)(cfg, handlerSel, @"pt-vfile") != nil);
+            }
+            BOOL enableVFile = (scope != nil) && hasVFileHandler && !ps_wk_config_has_custom_file_interception(cfg);
+            ps_apply_playtools_scripts_to_ucc(ucc, enableVFile);
+        } else {
+            ps_sync_wk_geo_script_to_ucc(ucc, nil);
         }
-        BOOL enableVFile = (scope != nil) && hasVFileHandler && !ps_wk_config_has_custom_file_interception(cfg);
-        ps_apply_playtools_scripts_to_ucc(ucc, enableVFile);
     }
 }
 
@@ -1631,7 +1765,7 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
 
 - (void) pm_wk_addUserScript:(id)userScript {
     if (userScript != nil &&
-        ps_wk_spoofing_active() &&
+        ![PTSafeMode isActive] &&
         !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         SEL cwSel = NSSelectorFromString(@"contentWorld");
         if (![userScript respondsToSelector:cwSel]) {
@@ -1639,7 +1773,10 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
         }
         if ([userScript respondsToSelector:cwSel]) {
             id world = ((id (*)(id, SEL))objc_msgSend)(userScript, cwSel);
-            ps_ensure_playtools_env_in_world(self, world);
+            if (ps_wk_spoofing_active()) {
+                ps_ensure_playtools_env_in_world(self, world);
+            }
+            ps_sync_wk_geo_script_to_ucc(self, world);
         }
     }
     [self pm_wk_addUserScript:userScript];
@@ -1648,6 +1785,8 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
 - (void) pm_wk_removeAllUserScripts {
     [self pm_wk_removeAllUserScripts];
     objc_setAssociatedObject(self, &kPSWKUCCInjectedWorldsKey, nil, OBJC_ASSOCIATION_RETAIN);
+    objc_setAssociatedObject(self, &kPSWKUCCGeoStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, &kPSWKUCCGeoWorldsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSNumber *mode = objc_getAssociatedObject(self, &kPSWKUCCManagedModeKey);
     if (mode != nil) {
         objc_setAssociatedObject(self, &kPSWKUCCManagedModeKey, nil, OBJC_ASSOCIATION_RETAIN);
@@ -1655,7 +1794,11 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
             BOOL wantVFile = ([mode integerValue] == 2) &&
                              !atomic_load_explicit(&s_wk_custom_protocol_handles_file, memory_order_relaxed);
             ps_apply_playtools_scripts_to_ucc_ex(self, wantVFile, YES);
+        } else {
+            ps_sync_wk_geo_script_to_ucc(self, nil);
         }
+    } else if (![PTSafeMode isActive]) {
+        ps_sync_wk_geo_script_to_ucc(self, nil);
     }
 }
 
@@ -1669,10 +1812,9 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
             [self pm_wk_evaluateJavaScript:ps_build_wk_env_user_script_source()
                          completionHandler:nil];
         }
-        double lat = 0, lon = 0, alt = 0, acc = 6.5, vAcc = 9.8, speed = -1, course = -1;
-        if (pt_virtual_location_get_current_with_vacc(&lat, &lon, &alt, &acc, &vAcc, &speed, &course)) {
-            [self pm_wk_evaluateJavaScript:ps_build_wk_geolocation_override_js(lat, lon, alt, acc, vAcc, speed, course)
-                         completionHandler:nil];
+        NSString *geoJS = ps_build_current_wk_geo_js(NULL);
+        if (geoJS.length > 0) {
+            [self pm_wk_evaluateJavaScript:geoJS completionHandler:nil];
         }
     }
     [self pm_wk_evaluateJavaScript:javaScriptString
@@ -1683,22 +1825,34 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
                           inFrame:(id)frame
                    inContentWorld:(id)contentWorld
                 completionHandler:(void (^)(id, NSError *))completionHandler {
-    if (ps_wk_spoofing_active() &&
+    if (![PTSafeMode isActive] &&
         !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         BOOL isPageWorld = ps_is_wk_page_content_world(contentWorld);
-        if (!isPageWorld && [self respondsToSelector:@selector(configuration)]) {
+        if ([self respondsToSelector:@selector(configuration)]) {
             id cfg = ((id (*)(id, SEL))objc_msgSend)(self, @selector(configuration));
             SEL uccSel = NSSelectorFromString(@"userContentController");
             if (cfg != nil && [cfg respondsToSelector:uccSel]) {
                 id ucc = ((id (*)(id, SEL))objc_msgSend)(cfg, uccSel);
-                ps_ensure_playtools_env_in_world(ucc, contentWorld);
+                if (!isPageWorld && ps_wk_spoofing_active()) {
+                    ps_ensure_playtools_env_in_world(ucc, contentWorld);
+                }
+                ps_sync_wk_geo_script_to_ucc(ucc, isPageWorld ? nil : contentWorld);
             }
         }
         if (ps_should_inject_bootstrap_for_world(self, frame, contentWorld, isPageWorld)) {
-            [self pm_wk_evaluateJavaScript:ps_build_wk_env_user_script_source()
-                                   inFrame:frame
-                            inContentWorld:contentWorld
-                         completionHandler:nil];
+            if (ps_wk_spoofing_active()) {
+                [self pm_wk_evaluateJavaScript:ps_build_wk_env_user_script_source()
+                                       inFrame:frame
+                                inContentWorld:contentWorld
+                             completionHandler:nil];
+            }
+            NSString *geoJS = ps_build_current_wk_geo_js(NULL);
+            if (geoJS.length > 0) {
+                [self pm_wk_evaluateJavaScript:geoJS
+                                       inFrame:frame
+                                inContentWorld:contentWorld
+                             completionHandler:nil];
+            }
         }
     }
     [self pm_wk_evaluateJavaScript:javaScriptString
@@ -1712,24 +1866,36 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
                            inFrame:(id)frame
                     inContentWorld:(id)contentWorld
                  completionHandler:(void (^)(id, NSError *))completionHandler {
-    if (ps_wk_spoofing_active() &&
+    if (![PTSafeMode isActive] &&
         !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         BOOL isPageWorld = ps_is_wk_page_content_world(contentWorld);
-        if (!isPageWorld && [self respondsToSelector:@selector(configuration)]) {
+        if ([self respondsToSelector:@selector(configuration)]) {
             id cfg = ((id (*)(id, SEL))objc_msgSend)(self, @selector(configuration));
             SEL uccSel = NSSelectorFromString(@"userContentController");
             if (cfg != nil && [cfg respondsToSelector:uccSel]) {
                 id ucc = ((id (*)(id, SEL))objc_msgSend)(cfg, uccSel);
-                ps_ensure_playtools_env_in_world(ucc, contentWorld);
+                if (!isPageWorld && ps_wk_spoofing_active()) {
+                    ps_ensure_playtools_env_in_world(ucc, contentWorld);
+                }
+                ps_sync_wk_geo_script_to_ucc(ucc, isPageWorld ? nil : contentWorld);
             }
         }
         if (ps_should_inject_bootstrap_for_world(self, frame, contentWorld, isPageWorld)) {
             SEL origEvalSel = @selector(pm_wk_evaluateJavaScript:inFrame:inContentWorld:completionHandler:);
             if ([self respondsToSelector:origEvalSel]) {
-                [self pm_wk_evaluateJavaScript:ps_build_wk_env_user_script_source()
-                                       inFrame:frame
-                                inContentWorld:contentWorld
-                             completionHandler:nil];
+                if (ps_wk_spoofing_active()) {
+                    [self pm_wk_evaluateJavaScript:ps_build_wk_env_user_script_source()
+                                           inFrame:frame
+                                    inContentWorld:contentWorld
+                                 completionHandler:nil];
+                }
+                NSString *geoJS = ps_build_current_wk_geo_js(NULL);
+                if (geoJS.length > 0) {
+                    [self pm_wk_evaluateJavaScript:geoJS
+                                           inFrame:frame
+                                    inContentWorld:contentWorld
+                                 completionHandler:nil];
+                }
             }
         }
     }
@@ -1804,6 +1970,12 @@ static void ps_prepare_wk_configuration(id cfg) {
         if ([cfg respondsToSelector:uccSel]) {
             id ucc = ((id (*)(id, SEL))objc_msgSend)(cfg, uccSel);
             ps_apply_playtools_scripts_to_ucc(ucc, NO);
+        }
+    } else if (![PTSafeMode isActive]) {
+        SEL uccSel = NSSelectorFromString(@"userContentController");
+        if ([cfg respondsToSelector:uccSel]) {
+            id ucc = ((id (*)(id, SEL))objc_msgSend)(cfg, uccSel);
+            ps_sync_wk_geo_script_to_ucc(ucc, nil);
         }
     }
     ps_apply_proxy_to_wk_configuration(cfg);
@@ -2133,24 +2305,6 @@ static PSVirtualFileReadScope *ps_make_read_scope_for_base_url_or_nil(NSURL *bas
         return [self pm_wk_loadRequest:request];
     }
     ps_sync_wkwebview_for_scope(self, nil);
-    double lat = 0, lon = 0, alt = 0, acc = 6.5, vAcc = 9.8, speed = -1, course = -1;
-    if (pt_virtual_location_get_current_with_vacc(&lat, &lon, &alt, &acc, &vAcc, &speed, &course)) {
-        id geoScript = ps_create_wk_user_script(
-            ps_build_wk_geolocation_override_js(lat, lon, alt, acc, vAcc, speed, course)
-        );
-        if (geoScript != nil && [self respondsToSelector:@selector(configuration)]) {
-            id cfg = ((id (*)(id, SEL))objc_msgSend)(self, @selector(configuration));
-            SEL uccSel = NSSelectorFromString(@"userContentController");
-            if (cfg != nil && [cfg respondsToSelector:uccSel]) {
-                id ucc = ((id (*)(id, SEL))objc_msgSend)(cfg, uccSel);
-                SEL addSel = NSSelectorFromString(@"addUserScript:");
-                if (ucc != nil && [ucc respondsToSelector:addSel] &&
-                    !ps_ucc_has_script_with_marker(ucc, kPSWKGeoScriptMarker)) {
-                    ps_wk_ucc_add_user_script_internal(ucc, geoScript);
-                }
-            }
-        }
-    }
     return [self pm_wk_loadRequest:request];
 }
 

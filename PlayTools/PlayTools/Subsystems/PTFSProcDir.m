@@ -1599,6 +1599,84 @@ static int pt_finish_scandir_results(struct dirent ***namelist,
     return dst;
 }
 
+extern int pt_orig_open_nocancel(const char *, int, ...) __asm("_open$NOCANCEL");
+
+static const char *pt_resolve_scandir_target_path(int dirfd,
+                                                  const char *dirname,
+                                                  char *out_buf,
+                                                  size_t out_cap) {
+    if (dirname == NULL || dirname[0] == '\0' || out_buf == NULL || out_cap < 2) {
+        return NULL;
+    }
+    if (dirname[0] == '/') {
+        const char *src = dirname;
+        if (pt_needs_lexical_norm(src)) {
+            const char *collapsed = pt_normalize_lexical_path(src, out_buf, out_cap);
+            if (collapsed == NULL) {
+                return NULL;
+            }
+        } else if (strlcpy(out_buf, src, out_cap) >= out_cap) {
+            return NULL;
+        }
+        if (strncasecmp(out_buf, "/System/Volumes/Data/", 21) == 0) {
+            size_t rem = strlen(out_buf + 20);
+            memmove(out_buf, out_buf + 20, rem + 1U);
+        }
+        return out_buf;
+    }
+
+    char base_dir[PATH_MAX];
+    base_dir[0] = '\0';
+    int saved_errno = errno;
+    if (dirfd >= 0 && dirfd != AT_FDCWD) {
+        if (fcntl(dirfd, F_GETPATH, base_dir) == -1) {
+            base_dir[0] = '\0';
+        }
+    } else {
+        pt_enter_internal_scope();
+        int cfd = pt_orig_open_nocancel(".", O_RDONLY | O_DIRECTORY);
+        if (cfd < 0) {
+            cfd = pt_orig_open_nocancel(".", O_RDONLY);
+        }
+        if (cfd >= 0) {
+            if (fcntl(cfd, F_GETPATH, base_dir) == -1) {
+                base_dir[0] = '\0';
+            }
+            close(cfd);
+        }
+        if (base_dir[0] != '/' && getcwd(base_dir, sizeof(base_dir)) == NULL) {
+            base_dir[0] = '\0';
+        }
+        pt_leave_internal_scope();
+    }
+    errno = saved_errno;
+    if (base_dir[0] != '/') {
+        return NULL;
+    }
+    const char *base_use = base_dir;
+    if (strncasecmp(base_use, "/System/Volumes/Data/", 21) == 0) {
+        base_use += 20;
+    }
+    char joined[2 * PATH_MAX];
+    int jn = snprintf(joined, sizeof(joined), "%s/%s",
+                      (strcmp(base_use, "/") == 0) ? "" : base_use, dirname);
+    if (jn <= 0 || (size_t)jn >= sizeof(joined)) {
+        return NULL;
+    }
+    const char *collapsed = pt_normalize_lexical_path(joined, out_buf, out_cap);
+    if (collapsed == NULL) {
+        if ((size_t)jn >= out_cap) {
+            return NULL;
+        }
+        memcpy(out_buf, joined, (size_t)jn + 1U);
+    }
+    if (strncasecmp(out_buf, "/System/Volumes/Data/", 21) == 0) {
+        size_t rem = strlen(out_buf + 20);
+        memmove(out_buf, out_buf + 20, rem + 1U);
+    }
+    return out_buf;
+}
+
 static int pt_scandir(const char *dirname,
                       struct dirent ***namelist,
                       int (*select_fn)(const struct dirent *),
@@ -1623,7 +1701,12 @@ static int pt_scandir(const char *dirname,
     if (!app_bypass) {
         return count;
     }
-    return pt_finish_scandir_results(namelist, count, dirname, -1, select_fn, compar_fn, nil, nil, caller, is_sys_caller);
+    char resolved_dir_buf[PATH_MAX];
+    const char *resolved_dir = (count >= 0)
+        ? pt_resolve_scandir_target_path(AT_FDCWD, dirname, resolved_dir_buf, sizeof(resolved_dir_buf))
+        : NULL;
+    return pt_finish_scandir_results(namelist, count, resolved_dir != NULL ? resolved_dir : dirname, -1,
+                                     select_fn, compar_fn, nil, nil, caller, is_sys_caller);
 }
 
 static int pt_scandir_b(const char *dirname,
@@ -1650,7 +1733,12 @@ static int pt_scandir_b(const char *dirname,
     if (!app_bypass) {
         return count;
     }
-    return pt_finish_scandir_results(namelist, count, dirname, -1, NULL, NULL, select_blk, compar_blk, caller, is_sys_caller);
+    char resolved_dir_buf[PATH_MAX];
+    const char *resolved_dir = (count >= 0)
+        ? pt_resolve_scandir_target_path(AT_FDCWD, dirname, resolved_dir_buf, sizeof(resolved_dir_buf))
+        : NULL;
+    return pt_finish_scandir_results(namelist, count, resolved_dir != NULL ? resolved_dir : dirname, -1,
+                                     NULL, NULL, select_blk, compar_blk, caller, is_sys_caller);
 }
 
 extern int pt_orig_scandirat(int, const char *, struct dirent ***, int (*)(const struct dirent *),
@@ -1704,7 +1792,11 @@ static int pt_scandirat(int dirfd,
     if (!app_bypass) {
         return count;
     }
-    return pt_finish_scandir_results(namelist, count, (dirname != NULL && dirname[0] == '/') ? dirname : NULL, dirfd,
+    char resolved_dir_buf[PATH_MAX];
+    const char *resolved_dir = (count >= 0)
+        ? pt_resolve_scandir_target_path(dirfd, dirname, resolved_dir_buf, sizeof(resolved_dir_buf))
+        : NULL;
+    return pt_finish_scandir_results(namelist, count, resolved_dir, (resolved_dir != NULL) ? -1 : dirfd,
                                      select_fn, compar_fn, nil, nil, caller, is_sys_caller);
 }
 
@@ -1746,7 +1838,11 @@ static int pt_scandirat_b(int dirfd,
     if (!app_bypass) {
         return count;
     }
-    return pt_finish_scandir_results(namelist, count, (dirname != NULL && dirname[0] == '/') ? dirname : NULL, dirfd,
+    char resolved_dir_buf[PATH_MAX];
+    const char *resolved_dir = (count >= 0)
+        ? pt_resolve_scandir_target_path(dirfd, dirname, resolved_dir_buf, sizeof(resolved_dir_buf))
+        : NULL;
+    return pt_finish_scandir_results(namelist, count, resolved_dir, (resolved_dir != NULL) ? -1 : dirfd,
                                      NULL, NULL, select_blk, compar_blk, caller, is_sys_caller);
 }
 

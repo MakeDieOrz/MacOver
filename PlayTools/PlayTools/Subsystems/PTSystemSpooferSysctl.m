@@ -391,6 +391,12 @@ static BOOL pt_handle_sysctl_name_inner(const char *name,
             *out_ret = pt_write_sysctl_int((int)phys32, oldp, oldlenp);
             return YES;
         }
+        if (strcmp(sub, "usermem") == 0) {
+            uint64_t usable = profile->ram_bytes - (profile->ram_bytes / 16ULL);
+            uint32_t user32 = (uint32_t)(usable > 0x80000000ULL ? 0x80000000U : usable);
+            *out_ret = pt_write_sysctl_int((int)user32, oldp, oldlenp);
+            return YES;
+        }
         if (strcmp(sub, "cpufamily") == 0) {
             *out_ret = pt_write_sysctl_int((int)profile->cpufamily, oldp, oldlenp);
             return YES;
@@ -1715,10 +1721,21 @@ int pt_sysctl_with_caller(int *name,
                         break;
                     case HW_PHYSMEM:
                         if (!pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
+                            pt_shield_hit(PT_SHIELD_SYSCTL_HW_CPU);
                             if (arg0 != NULL && arg1 > 0) { errno = EPERM; return -1; }
                             uint64_t ram = pt_get_active_device_profile()->ram_bytes;
                             uint32_t phys32 = (uint32_t)(ram > 0x80000000ULL ? 0x80000000U : ram);
                             return pt_write_sysctl_int((int)phys32, buf, size);
+                        }
+                        break;
+                    case HW_USERMEM:
+                        if (!pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
+                            pt_shield_hit(PT_SHIELD_SYSCTL_HW_CPU);
+                            if (arg0 != NULL && arg1 > 0) { errno = EPERM; return -1; }
+                            uint64_t ram = pt_get_active_device_profile()->ram_bytes;
+                            uint64_t usable = ram - (ram / 16ULL);
+                            uint32_t user32 = (uint32_t)(usable > 0x80000000ULL ? 0x80000000U : usable);
+                            return pt_write_sysctl_int((int)user32, buf, size);
                         }
                         break;
                     case HW_PAGESIZE:

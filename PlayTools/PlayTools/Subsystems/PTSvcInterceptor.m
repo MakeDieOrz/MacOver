@@ -1430,6 +1430,17 @@ static BOOL pt_svc_bsd_syscall_may_block(int sys_num) {
     }
 }
 
+typedef struct {
+    mach_vm_address_t msgv_data;
+    mach_vm_address_t msgv_rcv_addr;
+    mach_msg_size_t msgv_send_size;
+    mach_msg_size_t msgv_rcv_size;
+} pt_svc_mach_msg_vector_t;
+
+#ifndef MACH64_MSG_VECTOR
+#define MACH64_MSG_VECTOR 0x0000000100000000ULL
+#endif
+
 static BOOL pt_svc_mach_trap_needs_mig_interception(int64_t x16, const uint64_t in_x[8]) {
     if ((x16 != -31 && x16 != -32 && x16 != -47) ||
         in_x[0] == 0 ||
@@ -1451,18 +1462,33 @@ static BOOL pt_svc_mach_trap_needs_mig_interception(int64_t x16, const uint64_t 
         return NO;
     }
     uint64_t option64 = in_x[1];
-    bool is_vector = (option64 & 0x0000000100000000ULL) != 0;
-    if (is_vector) {
-        return NO;
-    }
+    bool is_vector = (option64 & MACH64_MSG_VECTOR) != 0;
     BOOL sending = (option64 & MACH_SEND_MSG) != 0;
     BOOL receiving = (option64 & MACH_RCV_MSG) != 0;
+    if (is_vector) {
+        uint32_t vec_count = (uint32_t)(in_x[2] >> 32);
+        if (vec_count == 0U) {
+            return NO;
+        }
+        const pt_svc_mach_msg_vector_t *vec = (const pt_svc_mach_msg_vector_t *)(uintptr_t)in_x[0];
+        uint64_t send_addr = vec[0].msgv_data;
+        uint64_t rcv_addr = (vec[0].msgv_rcv_addr != 0) ? vec[0].msgv_rcv_addr : vec[0].msgv_data;
+        if (sending && (send_addr == 0 || !pt_is_valid_user_pointer((const void *)(uintptr_t)send_addr))) {
+            sending = NO;
+        }
+        if (receiving && (rcv_addr == 0 || !pt_is_valid_user_pointer((const void *)(uintptr_t)rcv_addr))) {
+            receiving = NO;
+        }
+        hdr = (send_addr != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)send_addr))
+            ? (const mach_msg_header_t *)(uintptr_t)send_addr
+            : NULL;
+    }
     int parsed_id = (int)(in_x[4] >> 32);
-    if (parsed_id == 0 && sending) {
+    if (parsed_id == 0 && sending && hdr != NULL) {
         parsed_id = hdr->msgh_id;
     }
     mach_port_t rcv_name = (mach_port_t)(in_x[5] >> 32);
-    if (sending && pt_mig_is_tracked_req_id(parsed_id)) {
+    if (sending && hdr != NULL && pt_mig_is_tracked_req_id(parsed_id)) {
         return YES;
     }
     if (receiving && pt_mig_has_pending_reply_port(rcv_name)) {
@@ -2064,16 +2090,45 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
                     // mach_msg2_trap(data, option64, bits_and_send_sz, remote_and_local, voucher_and_id, desc_and_rcv_name, rcv_size, prio_timeout)
                     void *data = (void *)(uintptr_t)in_x[0];
                     uint64_t option64 = in_x[1];
-                    bool is_vector = (option64 & 0x0000000100000000ULL) != 0;
-                    mig_sending = !is_vector && ((option64 & MACH_SEND_MSG) != 0);
-                    mig_receiving = !is_vector && ((option64 & MACH_RCV_MSG) != 0);
+                    bool is_vector = (option64 & MACH64_MSG_VECTOR) != 0;
+                    mig_sending = (option64 & MACH_SEND_MSG) != 0;
+                    mig_receiving = (option64 & MACH_RCV_MSG) != 0;
+                    void *send_buf = data;
+                    mach_msg_size_t send_size = (mach_msg_size_t)(in_x[2] >> 32);
                     mig_rcv_buf = data;
                     mig_rcv_cap = (size_t)(uint32_t)(in_x[6] & 0xFFFFFFFFULL);
                     mig_rcv_name = (mach_port_t)(in_x[5] >> 32);
-                    if (mig_sending) {
-                        const mach_msg_header_t *hdr = (const mach_msg_header_t *)data;
+                    if (is_vector) {
+                        uint32_t vec_count = (uint32_t)(in_x[2] >> 32);
+                        if (vec_count == 0U) {
+                            mig_sending = false;
+                            mig_receiving = false;
+                            send_buf = NULL;
+                            mig_rcv_buf = NULL;
+                            mig_rcv_cap = 0;
+                        } else {
+                            const pt_svc_mach_msg_vector_t *vec = (const pt_svc_mach_msg_vector_t *)data;
+                            uint64_t send_addr = vec[0].msgv_data;
+                            uint64_t rcv_addr = (vec[0].msgv_rcv_addr != 0) ? vec[0].msgv_rcv_addr : vec[0].msgv_data;
+                            send_buf = (send_addr != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)send_addr))
+                                ? (void *)(uintptr_t)send_addr
+                                : NULL;
+                            send_size = vec[0].msgv_send_size;
+                            mig_rcv_buf = (rcv_addr != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)rcv_addr))
+                                ? (void *)(uintptr_t)rcv_addr
+                                : NULL;
+                            mig_rcv_cap = (size_t)vec[0].msgv_rcv_size;
+                            if (send_buf == NULL) {
+                                mig_sending = false;
+                            }
+                            if (mig_rcv_buf == NULL) {
+                                mig_receiving = false;
+                            }
+                        }
+                    }
+                    if (mig_sending && send_buf != NULL) {
+                        const mach_msg_header_t *hdr = (const mach_msg_header_t *)send_buf;
                         mach_msg_bits_t bits = (mach_msg_bits_t)(in_x[2] & 0xFFFFFFFFU);
-                        mach_msg_size_t send_size = (mach_msg_size_t)(in_x[2] >> 32);
                         if (send_size == 0) {
                             send_size = hdr->msgh_size;
                         }
@@ -2088,7 +2143,7 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
                         }
                         mig_req_id = parsed_id;
                         mig_reply_port = local_port;
-                        mig_had_req = pt_mig_prepare_trap_request(data,
+                        mig_had_req = pt_mig_prepare_trap_request(send_buf,
                                                                   bits,
                                                                   send_size,
                                                                   remote_port,

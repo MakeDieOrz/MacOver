@@ -2331,14 +2331,18 @@ __attribute__((visibility("hidden"))) const char *pt_virtualize_app_backup_path(
 }
 
 
-static ssize_t pt_fs_fsgetpath_impl(char *buf, size_t bufsize, fsid_t *fsid, uint64_t objid, const void *caller) {
-    ssize_t ret = fsgetpath(buf, bufsize, fsid, objid);
+static ssize_t pt_fs_finalize_fsgetpath_buf(char *buf, size_t bufsize, ssize_t ret, const void *caller) {
     if (ret <= 0 || buf == NULL || bufsize == 0 ||
         !pt_is_bypass_enabled() ||
         pt_is_effective_system_or_playtools_caller(caller)) {
         return ret;
     }
     buf[bufsize - 1] = '\0';
+    if (pt_is_sensitive_host_fd_path(buf, caller)) {
+        buf[0] = '\0';
+        errno = ENOENT;
+        return -1;
+    }
     char vout[PATH_MAX];
     const char *virt = pt_virtualize_path_for_app(buf, vout, sizeof(vout), YES);
     if (virt != buf) {
@@ -2349,12 +2353,12 @@ static ssize_t pt_fs_fsgetpath_impl(char *buf, size_t bufsize, fsid_t *fsid, uin
         }
         ret = (ssize_t)(n + 1);
     }
-    if (pt_is_sensitive_host_fd_path(buf, caller)) {
-        buf[0] = '\0';
-        errno = ENOENT;
-        return -1;
-    }
     return ret;
+}
+
+static ssize_t pt_fs_fsgetpath_impl(char *buf, size_t bufsize, fsid_t *fsid, uint64_t objid, const void *caller) {
+    ssize_t ret = fsgetpath(buf, bufsize, fsid, objid);
+    return pt_fs_finalize_fsgetpath_buf(buf, bufsize, ret, caller);
 }
 
 __attribute__((visibility("hidden")))
@@ -2382,28 +2386,7 @@ ssize_t pt_fs_fsgetpath_ext_with_caller(char *buf,
         return -1;
     }
     ssize_t ret = pt_orig_fsgetpath_ext(buf, bufsize, fsid, objid, flags);
-    if (ret <= 0 || buf == NULL || bufsize == 0 ||
-        !pt_is_bypass_enabled() ||
-        pt_is_effective_system_or_playtools_caller(caller)) {
-        return ret;
-    }
-    buf[bufsize - 1] = '\0';
-    char vout[PATH_MAX];
-    const char *virt = pt_virtualize_path_for_app(buf, vout, sizeof(vout), YES);
-    if (virt != buf) {
-        size_t n = strlcpy(buf, virt, bufsize);
-        if (n >= bufsize) {
-            errno = ENAMETOOLONG;
-            return -1;
-        }
-        ret = (ssize_t)(n + 1);
-    }
-    if (pt_is_sensitive_host_fd_path(buf, caller)) {
-        buf[0] = '\0';
-        errno = ENOENT;
-        return -1;
-    }
-    return ret;
+    return pt_fs_finalize_fsgetpath_buf(buf, bufsize, ret, caller);
 }
 
 static ssize_t pt_fsgetpath_ext(char *buf, size_t bufsize, fsid_t *fsid, uint64_t objid, uint64_t flags) {

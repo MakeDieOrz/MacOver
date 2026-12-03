@@ -818,10 +818,6 @@ static NSURL *ps_sanitize_file_path_nsurl(NSURL *url,
     if (url == nil || ![url isFileURL]) {
         return url;
     }
-    NSURL *virt = ps_virtualize_nsurl_for_app(url, usePrivatePrefix);
-    if (virt != nil && virt != url && ![virt isEqual:url]) {
-        return virt;
-    }
     NSString *resPath = [url path];
     if (resPath.length > 0) {
         if (ps_is_hidden_path(resPath, caller)) {
@@ -833,6 +829,10 @@ static NSURL *ps_sanitize_file_path_nsurl(NSURL *url,
         if (ps_is_virtual_ancestor_nsstring(resPath)) {
             return ps_rebuild_file_nsurl(url, ps_normalize_virtual_ancestor_nsstring(resPath));
         }
+    }
+    NSURL *virt = ps_virtualize_nsurl_for_app(url, usePrivatePrefix);
+    if (virt != nil && virt != url && ![virt isEqual:url]) {
+        return virt;
     }
     return url;
 }
@@ -1023,7 +1023,7 @@ static const uint8_t kPSEnumBasePathKey = 0;
             if (isAppCaller && ps_is_hidden_url_item(itemPath, caller)) {
                 continue;
             }
-            [filtered addObject:wasVirtual ? ps_virtualize_nsurl_for_app(item, usePrivatePrefix) : item];
+            [filtered addObject:ps_virtualize_nsurl_for_app(item, usePrivatePrefix)];
         }
         return [filtered copy];
     }
@@ -1086,12 +1086,12 @@ static const uint8_t kPSEnumBasePathKey = 0;
         (ps_is_hidden_path(resolvedURL.path, caller) || ps_is_virtual_ancestor_nsstring(resolvedURL.path))) {
         return nil;
     }
+    BOOL isAppCaller = !ps_is_effective_system_or_playtools_caller(caller);
     BOOL (^wrappedHandler)(NSURL *, NSError *) = handler;
-    if (handler != nil && pt_is_bypass_enabled() &&
-        (wasVirtual || !ps_is_effective_system_or_playtools_caller(caller))) {
+    if (handler != nil && pt_is_bypass_enabled() && (wasVirtual || isAppCaller)) {
         BOOL (^origHandler)(NSURL *, NSError *) = [handler copy];
         wrappedHandler = ^BOOL(NSURL *errURL, NSError *err) {
-            if ([errURL isFileURL] && ps_is_hidden_url_item(errURL.path ?: @"", NULL)) {
+            if ([errURL isFileURL] && ps_is_hidden_url_item(errURL.path ?: @"", caller)) {
                 return YES;
             }
             NSURL *virtURL = [errURL isFileURL] ? ps_virtualize_nsurl_for_app(errURL, usePrivatePrefix) : errURL;
@@ -1103,7 +1103,7 @@ static const uint8_t kPSEnumBasePathKey = 0;
                                                includingPropertiesForKeys:keys
                                                                   options:mask
                                                              errorHandler:wrappedHandler];
-    if (enumerator != nil && wasVirtual) {
+    if (enumerator != nil && (isAppCaller || wasVirtual)) {
         objc_setAssociatedObject(enumerator, &kPSEnumVirtualModeKey, @(usePrivatePrefix ? 2 : 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     return enumerator;
@@ -2585,21 +2585,22 @@ static void ps_prepare_file_url_for_io(NSURL *url,
         int isSysCaller = -1;
         for (NSUInteger i = 0; i < orig.count; i++) {
             NSURL *u = orig[i];
-            NSURL *vu = ps_virtualize_nsurl_for_app(u, NO);
-            BOOL changed = (vu != u);
             BOOL hide = NO;
-            if (bypass && [vu isFileURL]) {
+            if (bypass && [u isFileURL]) {
                 if (isSysCaller < 0) {
                     isSysCaller = ps_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
                 }
                 if (isSysCaller != 0) {
                     return orig;
                 }
-                NSString *vpath = vu.path;
-                if (vpath.length > 0 && ps_is_hidden_path(vpath, caller)) {
+                NSString *rawPath = u.path;
+                if (rawPath.length > 0 && ps_is_hidden_path(rawPath, caller)) {
                     hide = YES;
                 }
-            } else if (changed) {
+            }
+            NSURL *vu = hide ? u : ps_virtualize_nsurl_for_app(u, NO);
+            BOOL changed = (!hide && vu != u);
+            if (changed) {
                 if (isSysCaller < 0) {
                     isSysCaller = ps_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
                 }
@@ -2643,8 +2644,20 @@ static void ps_prepare_file_url_for_io(NSURL *url,
         ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
     }
     if (res != nil) {
+        BOOL isAppCaller = !ps_is_effective_system_or_playtools_caller(caller);
+        if (isAppCaller && pt_is_bypass_enabled() && [res isFileURL]) {
+            NSString *rawPath = res.path;
+            if (rawPath.length > 0 && ps_is_hidden_path(rawPath, caller)) {
+                if (error != NULL) {
+                    *error = [NSError errorWithDomain:NSCocoaErrorDomain
+                                                 code:NSFileReadNoSuchFileError
+                                             userInfo:nil];
+                }
+                return nil;
+            }
+        }
         NSURL *virt = ps_virtualize_nsurl_for_app(res, NO);
-        if (virt != res && !ps_is_effective_system_or_playtools_caller(caller)) {
+        if (virt != res && isAppCaller) {
             return virt;
         }
     }
@@ -3182,7 +3195,8 @@ static void ps_prepare_file_url_for_io(NSURL *url,
     if (!ok) {
         ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
     }
-    if (ok && resultingURL != NULL && *resultingURL != nil && wasVirtual) {
+    BOOL isAppCaller = !ps_is_effective_system_or_playtools_caller(caller);
+    if (ok && resultingURL != NULL && *resultingURL != nil && (isAppCaller || wasVirtual)) {
         *resultingURL = ps_virtualize_nsurl_for_app(*resultingURL, usePrivatePrefix);
     }
     return ok;

@@ -613,17 +613,36 @@ static NSArray<NSString *> *pt_NSSearchPathForDirectoriesInDomains(NSSearchPathD
             NSString *item = orig[i];
             NSString *outItem = item;
             const char *raw = [item fileSystemRepresentation];
-            char vbuf[PATH_MAX];
-            const char *virt = expandTilde ? pt_virtualize_path_for_app(raw, vbuf, sizeof(vbuf), NO) : raw;
-            if (expandTilde && virt != NULL && virt != raw) {
-                NSString *virtStr = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:virt
-                                                                                                length:strlen(virt)];
-                if (virtStr != nil) {
-                    outItem = virtStr;
+            char expBuf[PATH_MAX];
+            const char *checkPath = raw;
+            if (!expandTilde && raw != NULL && raw[0] == '~' && (raw[1] == '/' || raw[1] == '\0')) {
+                (void)pt_ensure_data_container_map();
+                const char *realHome = (s_real_data_container_len > 0) ? s_real_data_container_dir : NULL;
+                if (realHome == NULL) {
+                    pt_enter_internal_scope();
+                    NSString *nh = NSHomeDirectory();
+                    pt_leave_internal_scope();
+                    realHome = [nh fileSystemRepresentation];
+                }
+                if (realHome != NULL && realHome[0] == '/') {
+                    int n = snprintf(expBuf, sizeof(expBuf), "%s%s", realHome, raw + 1);
+                    if (n > 0 && (size_t)n < sizeof(expBuf)) {
+                        checkPath = expBuf;
+                    }
                 }
             }
-            const char *checkPath = (virt != NULL) ? virt : raw;
             BOOL hide = (checkPath != NULL && pt_is_hidden_path(checkPath, caller));
+            if (!hide && expandTilde && raw != NULL) {
+                char vbuf[PATH_MAX];
+                const char *virt = pt_virtualize_path_for_app(raw, vbuf, sizeof(vbuf), NO);
+                if (virt != NULL && virt != raw) {
+                    NSString *virtStr = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:virt
+                                                                                                    length:strlen(virt)];
+                    if (virtStr != nil) {
+                        outItem = virtStr;
+                    }
+                }
+            }
             if ((outItem != item || hide) && filtered == nil) {
                 filtered = [NSMutableArray arrayWithCapacity:orig.count];
                 for (NSUInteger j = 0; j < i; j++) {

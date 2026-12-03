@@ -40,6 +40,7 @@ static _Atomic(pt_telemetry_shm_v1_t *) s_shm_base = NULL;
 static _Atomic bool s_shm_inited = false;
 static _Atomic bool s_flush_busy = false;
 static _Atomic uint64_t s_last_flush_ns = 0ULL;
+static _Atomic uint64_t s_last_rate_calc_ns = 0ULL;
 
 static _Atomic uint32_t s_flags = 0U;
 static _Atomic uint64_t s_start_ns = 0ULL;
@@ -321,7 +322,9 @@ static void pt_telemetry_flush_internal(uint64_t now_ns, bool force) {
     pt_compute_percentiles_u32(in_vals, PT_INPUT_RING_SLOTS, &in_p95, NULL, NULL);
     shm->input_latency_p95_us = in_p95;
 
-    uint64_t dt_ns = (prev_flush != 0ULL && now_ns > prev_flush) ? (now_ns - prev_flush) : 1000000000ULL;
+    uint64_t prev_rate_ns = atomic_load_explicit(&s_last_rate_calc_ns, memory_order_relaxed);
+    uint64_t dt_ns =
+        (prev_rate_ns == 0ULL) ? 1000000000ULL : ((now_ns > prev_rate_ns) ? (now_ns - prev_rate_ns) : 0ULL);
     if (dt_ns >= 250000000ULL) {
         uint32_t in_evs = atomic_exchange_explicit(&s_input_events_window, 0U, memory_order_relaxed);
         uint32_t in_rate = (uint32_t)(((uint64_t)in_evs * 1000000000ULL) / dt_ns);
@@ -332,6 +335,7 @@ static void pt_telemetry_flush_internal(uint64_t now_ns, bool force) {
         uint64_t dsvc = (cur_svc >= prev_svc) ? (cur_svc - prev_svc) : 0ULL;
         uint32_t svc_rate = (uint32_t)((dsvc * 1000000000ULL) / dt_ns);
         atomic_store_explicit(&s_last_svc_traps_per_sec, svc_rate, memory_order_relaxed);
+        atomic_store_explicit(&s_last_rate_calc_ns, now_ns, memory_order_relaxed);
     }
     shm->input_events_per_sec = atomic_load_explicit(&s_last_input_events_per_sec, memory_order_relaxed);
     shm->svc_traps_total = atomic_load_explicit(&s_svc_traps_total, memory_order_relaxed);

@@ -2134,8 +2134,11 @@ static int pt_close(int fd) {
         errno = EBADF;
         return -1;
     }
-    pt_network_notify_fd_close(fd);
-    return close(fd);
+    int ret = close(fd);
+    if (ret == 0) {
+        pt_network_notify_fd_close(fd);
+    }
+    return ret;
 }
 
 static int pt_close_nocancel(int fd) {
@@ -2143,8 +2146,11 @@ static int pt_close_nocancel(int fd) {
         errno = EBADF;
         return -1;
     }
-    pt_network_notify_fd_close(fd);
-    return pt_orig_close_nocancel(fd);
+    int ret = pt_orig_close_nocancel(fd);
+    if (ret == 0) {
+        pt_network_notify_fd_close(fd);
+    }
+    return ret;
 }
 
 extern int pt_orig_guarded_close_np(int fd, const void *guard)
@@ -2167,7 +2173,13 @@ static int pt_guarded_close_np(int fd, const void *guard) {
 }
 
 static int pt_dup(int fd) {
-    if (pt_is_hidden_fd(fd) && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    const void *caller = __builtin_return_address(0);
+    BOOL is_sys = ps_is_effective_system_or_playtools_caller(caller);
+    if (!is_sys && pt_is_hidden_fd(fd)) {
+        errno = EBADF;
+        return -1;
+    }
+    if (pt_is_bypass_enabled() && !is_sys && pt_fd_is_sensitive(fd, caller)) {
         errno = EBADF;
         return -1;
     }
@@ -2179,13 +2191,21 @@ static int pt_dup(int fd) {
 }
 
 static int pt_dup2(int fd, int fd2) {
-    if ((pt_is_hidden_fd(fd) || pt_is_hidden_fd(fd2)) &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    const void *caller = __builtin_return_address(0);
+    BOOL is_sys = ps_is_effective_system_or_playtools_caller(caller);
+    if (!is_sys && (pt_is_hidden_fd(fd) || pt_is_hidden_fd(fd2))) {
+        errno = EBADF;
+        return -1;
+    }
+    if (pt_is_bypass_enabled() && !is_sys && pt_fd_is_sensitive(fd, caller)) {
         errno = EBADF;
         return -1;
     }
     int ret = dup2(fd, fd2);
     if (ret >= 0) {
+        if (fd2 >= 0 && fd2 != fd) {
+            pt_network_notify_fd_close(fd2);
+        }
         pt_network_notify_fd_dup(fd, ret);
     }
     return ret;

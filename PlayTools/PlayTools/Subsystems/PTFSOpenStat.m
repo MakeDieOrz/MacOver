@@ -10,10 +10,26 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
-static int pt_fs_verify_opened_fd_path(int fd, int oflag, const void *caller) {
+typedef uint64_t pt_guardid_t;
+extern int guarded_open_np(const char *path, const pt_guardid_t *guard, u_int guardflags, int flags, ...);
+extern int guarded_open_dprotected_np(const char *path, const pt_guardid_t *guard, u_int guardflags, int flags, int dpclass, int dpflags, ...);
+extern int pt_orig_guarded_close_np(int fd, const void *guard)
+    __asm__("_guarded_close_np") __attribute__((weak_import));
+
+typedef enum {
+    PT_OPENED_FD_ALLOW = 0,
+    PT_OPENED_FD_HIDE = 1,
+    PT_OPENED_FD_REPLACE = 2,
+} pt_opened_fd_action_t;
+
+static pt_opened_fd_action_t pt_fs_classify_opened_fd_path(int fd,
+                                                           int oflag,
+                                                           const void *caller,
+                                                           char *out_repl_path,
+                                                           size_t out_repl_size) {
     if (fd < 0 || !pt_is_bypass_enabled() || pt_is_in_internal_scope() ||
         pt_is_effective_system_or_playtools_caller(caller)) {
-        return fd;
+        return PT_OPENED_FD_ALLOW;
     }
     int saved_errno = errno;
     char opened_path[PATH_MAX];
@@ -21,20 +37,18 @@ static int pt_fs_verify_opened_fd_path(int fd, int oflag, const void *caller) {
     int gprc = fcntl(fd, F_GETPATH, opened_path);
     errno = saved_errno;
     if (gprc == -1 || opened_path[0] != '/') {
-        return fd;
+        return PT_OPENED_FD_ALLOW;
     }
     if (pt_is_synth_system_version_path(opened_path) ||
         pt_is_synth_info_plist_path(opened_path) ||
         pt_is_synth_code_resources_path(opened_path) ||
         pt_is_active_app_backup_file_path(opened_path) ||
         strcasecmp(opened_path, "/System/Library/CoreServices/iOSSystemVersion.plist") == 0) {
-        return fd;
+        return PT_OPENED_FD_ALLOW;
     }
     int is_sys = 0;
     if (pt_is_hidden_normalized_path_cached_caller(opened_path, caller, &is_sys)) {
-        close(fd);
-        errno = ENOENT;
-        return -1;
+        return PT_OPENED_FD_HIDE;
     }
     const char *stripped = opened_path;
     if (strncasecmp(stripped, "/System/Volumes/Data/", 21) == 0) {
@@ -50,21 +64,63 @@ static int pt_fs_verify_opened_fd_path(int fd, int oflag, const void *caller) {
                                       sizeof(vbuf),
                                       &vpath,
                                       YES);
-        if (vpath != NULL && strcasecmp(vpath, opened_path) != 0) {
-            int ro_flags = O_RDONLY | (oflag & (O_CLOEXEC | O_NONBLOCK));
-            pt_enter_internal_scope();
-            int repl_fd = open(vpath, ro_flags);
-            pt_leave_internal_scope();
-            close(fd);
-            if (repl_fd < 0) {
-                errno = ENOENT;
-                return -1;
-            }
-            errno = saved_errno;
-            return repl_fd;
+        if (vpath != NULL && strcasecmp(vpath, opened_path) != 0 &&
+            out_repl_path != NULL && out_repl_size > 0 &&
+            strlcpy(out_repl_path, vpath, out_repl_size) < out_repl_size) {
+            return PT_OPENED_FD_REPLACE;
         }
     }
+    return PT_OPENED_FD_ALLOW;
+}
+
+static void pt_close_verified_fd(int fd, const void *guard) {
+    if (guard != NULL) {
+        if (&pt_orig_guarded_close_np != NULL) {
+            (void)pt_orig_guarded_close_np(fd, guard);
+        } else {
+            (void)pt_orig_syscall(442, (uintptr_t)fd, (uintptr_t)guard, 0, 0, 0, 0, 0, 0);
+        }
+    } else {
+        close(fd);
+    }
+}
+
+static int pt_fs_verify_opened_fd_path_guarded(int fd,
+                                               int oflag,
+                                               const void *guard,
+                                               u_int guardflags,
+                                               const void *caller) {
+    if (fd < 0) {
+        return fd;
+    }
+    int saved_errno = errno;
+    char repl_path[PATH_MAX];
+    pt_opened_fd_action_t action = pt_fs_classify_opened_fd_path(fd, oflag, caller, repl_path, sizeof(repl_path));
+    if (action == PT_OPENED_FD_HIDE) {
+        pt_close_verified_fd(fd, guard);
+        errno = ENOENT;
+        return -1;
+    }
+    if (action == PT_OPENED_FD_REPLACE) {
+        int ro_flags = O_RDONLY | (oflag & (O_CLOEXEC | O_NONBLOCK));
+        pt_enter_internal_scope();
+        int repl_fd = (guard != NULL)
+            ? guarded_open_np(repl_path, (const pt_guardid_t *)guard, guardflags, ro_flags)
+            : open(repl_path, ro_flags);
+        pt_leave_internal_scope();
+        pt_close_verified_fd(fd, guard);
+        if (repl_fd < 0) {
+            errno = ENOENT;
+            return -1;
+        }
+        errno = saved_errno;
+        return repl_fd;
+    }
     return fd;
+}
+
+static int pt_fs_verify_opened_fd_path(int fd, int oflag, const void *caller) {
+    return pt_fs_verify_opened_fd_path_guarded(fd, oflag, NULL, 0, caller);
 }
 
 __attribute__((visibility("hidden")))
@@ -149,8 +205,9 @@ static int pt_openat(int fd, const char *path, int oflag, ...) {
 }
 
 static int pt_creat(const char *path, mode_t mode) {
+    const void *caller = __builtin_return_address(0);
     char vbuf[PATH_MAX];
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path(path, __builtin_return_address(0), vbuf, sizeof(vbuf), &path);
+    pt_fs_path_disposition_t disp = pt_prepare_fs_path(path, caller, vbuf, sizeof(vbuf), &path);
     if (disp == PT_FS_PATH_HIDDEN) {
         errno = ENOENT;
         return -1;
@@ -159,7 +216,8 @@ static int pt_creat(const char *path, mode_t mode) {
         errno = EACCES;
         return -1;
     }
-    return creat(path, mode);
+    int ret = creat(path, mode);
+    return pt_fs_verify_opened_fd_path(ret, O_WRONLY | O_CREAT | O_TRUNC, caller);
 }
 
 extern int pt_orig_open_nocancel(const char *, int, ...) __asm("_open$NOCANCEL");
@@ -236,8 +294,9 @@ static int pt_openat_nocancel(int fd, const char *path, int oflag, ...) {
 }
 
 static int pt_creat_nocancel(const char *path, mode_t mode) {
+    const void *caller = __builtin_return_address(0);
     char vbuf[PATH_MAX];
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path(path, __builtin_return_address(0), vbuf, sizeof(vbuf), &path);
+    pt_fs_path_disposition_t disp = pt_prepare_fs_path(path, caller, vbuf, sizeof(vbuf), &path);
     if (disp == PT_FS_PATH_HIDDEN) {
         errno = ENOENT;
         return -1;
@@ -246,7 +305,8 @@ static int pt_creat_nocancel(const char *path, mode_t mode) {
         errno = EACCES;
         return -1;
     }
-    return pt_orig_creat_nocancel(path, mode);
+    int ret = pt_orig_creat_nocancel(path, mode);
+    return pt_fs_verify_opened_fd_path(ret, O_WRONLY | O_CREAT | O_TRUNC, caller);
 }
 
 static void pt_record_fd_dpclass(int fd, int dpclass);
@@ -341,10 +401,6 @@ static int pt_openat_dprotected_np(int fd, const char *path, int flags, int dpcl
     return pt_fs_openat_dprotected_np_with_caller(fd, path, flags, dpclass, dpflags, mode, __builtin_return_address(0));
 }
 
-typedef uint64_t pt_guardid_t;
-extern int guarded_open_np(const char *path, const pt_guardid_t *guard, u_int guardflags, int flags, ...);
-extern int guarded_open_dprotected_np(const char *path, const pt_guardid_t *guard, u_int guardflags, int flags, int dpclass, int dpflags, ...);
-
 __attribute__((visibility("hidden")))
 int pt_fs_guarded_open_np_with_caller(const char *path,
                                       const void *guard,
@@ -367,10 +423,10 @@ int pt_fs_guarded_open_np_with_caller(const char *path,
         errno = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) ? EACCES : EPERM;
         return -1;
     }
-    if (flags & O_CREAT) {
-        return guarded_open_np(path, (const pt_guardid_t *)guard, guardflags, flags, mode);
-    }
-    return guarded_open_np(path, (const pt_guardid_t *)guard, guardflags, flags);
+    int ret = (flags & O_CREAT)
+        ? guarded_open_np(path, (const pt_guardid_t *)guard, guardflags, flags, mode)
+        : guarded_open_np(path, (const pt_guardid_t *)guard, guardflags, flags);
+    return pt_fs_verify_opened_fd_path_guarded(ret, flags, guard, guardflags, caller);
 }
 
 static int pt_guarded_open_np(const char *path, const pt_guardid_t *guard, u_int guardflags, int flags, ...) {
@@ -411,6 +467,7 @@ int pt_fs_guarded_open_dprotected_np_with_caller(const char *path,
     int ret = (flags & O_CREAT)
         ? guarded_open_dprotected_np(path, (const pt_guardid_t *)guard, guardflags, flags, dpclass, dpflags, (int)mode)
         : guarded_open_dprotected_np(path, (const pt_guardid_t *)guard, guardflags, flags, dpclass, dpflags);
+    ret = pt_fs_verify_opened_fd_path_guarded(ret, flags, guard, guardflags, caller);
     if (ret >= 0 && dpclass >= 1 && dpclass <= 7 &&
         pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
         pt_record_fd_dpclass(ret, dpclass);
@@ -479,10 +536,56 @@ static inline BOOL pt_is_internal_redirect_path(const char *p) {
              pt_is_synth_info_plist_path(p)));
 }
 
+static FILE *pt_fs_verify_opened_file_stream(FILE *fp,
+                                             const char *mode,
+                                             BOOL use_darwin_extsn,
+                                             BOOL is_freopen,
+                                             const void *caller) {
+    if (fp == NULL) {
+        return NULL;
+    }
+    int fd = fileno(fp);
+    if (fd < 0) {
+        return fp;
+    }
+    int saved_errno = errno;
+    int oflag = pt_fopen_mode_is_readonly(mode) ? O_RDONLY : O_RDWR;
+    char repl_path[PATH_MAX];
+    pt_opened_fd_action_t action = pt_fs_classify_opened_fd_path(fd, oflag, caller, repl_path, sizeof(repl_path));
+    if (action == PT_OPENED_FD_HIDE) {
+        pt_enter_internal_scope();
+        fclose(fp);
+        pt_leave_internal_scope();
+        errno = ENOENT;
+        return NULL;
+    }
+    if (action == PT_OPENED_FD_REPLACE) {
+        pt_enter_internal_scope();
+        FILE *repl_fp = NULL;
+        if (is_freopen) {
+            repl_fp = freopen(repl_path, mode, fp);
+        } else {
+            fclose(fp);
+            repl_fp = use_darwin_extsn
+                ? pt_orig_fopen_darwin_extsn(repl_path, mode)
+                : fopen(repl_path, mode);
+        }
+        pt_leave_internal_scope();
+        if (repl_fp == NULL) {
+            errno = ENOENT;
+            return NULL;
+        }
+        errno = saved_errno;
+        return repl_fp;
+    }
+    return fp;
+}
+
 static FILE *pt_fopen(const char *filename, const char *mode) {
+    const void *caller = __builtin_return_address(0);
     char vbuf[PATH_MAX];
     pt_fs_path_disposition_t disp = pt_prepare_fs_path_mode(filename,
-                                                            __builtin_return_address(0),
+                                                            caller,
                                                             vbuf,
                                                             sizeof(vbuf),
                                                             &filename,
@@ -495,19 +598,22 @@ static FILE *pt_fopen(const char *filename, const char *mode) {
         errno = EPERM;
         return NULL;
     }
+    FILE *fp = NULL;
     if (filename == vbuf && pt_is_internal_redirect_path(filename)) {
         pt_enter_internal_scope();
-        FILE *fp = fopen(filename, mode);
+        fp = fopen(filename, mode);
         pt_leave_internal_scope();
-        return fp;
+    } else {
+        fp = fopen(filename, mode);
     }
-    return fopen(filename, mode);
+    return pt_fs_verify_opened_file_stream(fp, mode, NO, NO, caller);
 }
 
 static FILE *pt_fopen_darwin_extsn(const char *filename, const char *mode) {
+    const void *caller = __builtin_return_address(0);
     char vbuf[PATH_MAX];
     pt_fs_path_disposition_t disp = pt_prepare_fs_path_mode(filename,
-                                                            __builtin_return_address(0),
+                                                            caller,
                                                             vbuf,
                                                             sizeof(vbuf),
                                                             &filename,
@@ -520,21 +626,24 @@ static FILE *pt_fopen_darwin_extsn(const char *filename, const char *mode) {
         errno = EPERM;
         return NULL;
     }
+    FILE *fp = NULL;
     if (filename == vbuf && pt_is_internal_redirect_path(filename)) {
         pt_enter_internal_scope();
-        FILE *fp = pt_orig_fopen_darwin_extsn(filename, mode);
+        fp = pt_orig_fopen_darwin_extsn(filename, mode);
         pt_leave_internal_scope();
-        return fp;
+    } else {
+        fp = pt_orig_fopen_darwin_extsn(filename, mode);
     }
-    return pt_orig_fopen_darwin_extsn(filename, mode);
+    return pt_fs_verify_opened_file_stream(fp, mode, YES, NO, caller);
 }
 
 static FILE *pt_freopen(const char *filename, const char *mode, FILE *stream) {
+    const void *caller = __builtin_return_address(0);
     char vbuf[PATH_MAX];
     BOOL is_redirect = NO;
     if (filename != NULL) {
         pt_fs_path_disposition_t disp = pt_prepare_fs_path_mode(filename,
-                                                                __builtin_return_address(0),
+                                                                caller,
                                                                 vbuf,
                                                                 sizeof(vbuf),
                                                                 &filename,
@@ -549,13 +658,15 @@ static FILE *pt_freopen(const char *filename, const char *mode, FILE *stream) {
         }
         is_redirect = (filename == vbuf && pt_is_internal_redirect_path(filename));
     }
+    FILE *fp = NULL;
     if (is_redirect) {
         pt_enter_internal_scope();
-        FILE *fp = freopen(filename, mode, stream);
+        fp = freopen(filename, mode, stream);
         pt_leave_internal_scope();
-        return fp;
+    } else {
+        fp = freopen(filename, mode, stream);
     }
-    return freopen(filename, mode, stream);
+    return pt_fs_verify_opened_file_stream(fp, mode, NO, YES, caller);
 }
 
 __attribute__((visibility("hidden")))
@@ -1565,6 +1676,12 @@ int pt_fs_fcntl_with_caller(int fd, int cmd, uintptr_t arg, const void *caller) 
         case F_DUPFD_CLOFORK:
 #endif
         {
+            if (pt_is_bypass_enabled() &&
+                !pt_is_effective_system_or_playtools_caller(caller) &&
+                pt_fd_is_sensitive(fd, caller)) {
+                errno = EBADF;
+                return -1;
+            }
             int ret = fcntl(fd, cmd, (int)arg);
             if (ret >= 0) {
                 pt_network_notify_fd_dup(fd, ret);
@@ -1647,6 +1764,12 @@ static int pt_fcntl(int fd, int cmd, ...) {
             va_start(ap, cmd);
             int iarg = va_arg(ap, int);
             va_end(ap);
+            if (pt_is_bypass_enabled() &&
+                !pt_is_effective_system_or_playtools_caller(caller) &&
+                pt_fd_is_sensitive(fd, caller)) {
+                errno = EBADF;
+                return -1;
+            }
             int ret = fcntl(fd, cmd, iarg);
             if (ret >= 0) {
                 pt_network_notify_fd_dup(fd, ret);
@@ -1747,6 +1870,12 @@ static int pt_fcntl_nocancel(int fd, int cmd, ...) {
             va_start(ap, cmd);
             int iarg = va_arg(ap, int);
             va_end(ap);
+            if (pt_is_bypass_enabled() &&
+                !pt_is_effective_system_or_playtools_caller(caller) &&
+                pt_fd_is_sensitive(fd, caller)) {
+                errno = EBADF;
+                return -1;
+            }
             int ret = pt_orig_fcntl_nocancel(fd, cmd, iarg);
             if (ret >= 0) {
                 pt_network_notify_fd_dup(fd, ret);
@@ -1809,15 +1938,14 @@ static int pt_proc_pidpath(int pid, void *buffer, uint32_t buffersize) {
     if (ret > 0 && buffer != NULL && buffersize > 1 && !is_sys) {
         char *pathbuf = (char *)buffer;
         pathbuf[buffersize - 1U] = '\0';
-        char vout[PATH_MAX];
-        const char *virt = pt_virtualize_path_for_app(pathbuf, vout, sizeof(vout), YES);
-        const char *effective = (virt != NULL) ? virt : pathbuf;
-        if (pt_is_sensitive_host_fd_path(effective, caller)) {
+        if (pt_is_sensitive_host_fd_path(pathbuf, caller)) {
             PT_DEBUG_TRACE("fs", "hid proc_pidpath pid=%d path=%s", pid, pathbuf);
             pathbuf[0] = '\0';
             errno = ESRCH;
             return 0;
         }
+        char vout[PATH_MAX];
+        const char *virt = pt_virtualize_path_for_app(pathbuf, vout, sizeof(vout), YES);
         if (virt != NULL && virt != pathbuf) {
             PT_DEBUG_TRACE("fs", "virtualized proc_pidpath %s -> %s", pathbuf, virt);
             size_t vlen = strlen(virt);
