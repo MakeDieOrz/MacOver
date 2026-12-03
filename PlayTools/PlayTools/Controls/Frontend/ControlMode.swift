@@ -32,6 +32,10 @@ public final class ControlMode: Equatable, @unchecked Sendable {
         stateLock.withLock { controlMode }
     }
 
+    public var current: ControlModeLiteral {
+        currentMode
+    }
+
     public func cursorHidden() -> Bool {
         let adapter = stateLock.withLock { mouseAdapter }
         return adapter?.cursorHidden() ?? false
@@ -129,6 +133,7 @@ public final class ControlMode: Equatable, @unchecked Sendable {
 
     private func configureGameController(_ controller: GCController) {
         controller.handlerQueue = PlayInput.touchQueue
+        EventAdapters.sharedControllerState.registerController(controller)
         controller.extendedGamepad?.valueChangedHandler = { [weak self] profile, element in
             guard let self else { return }
             let adapter = self.stateLock.withLock { self.controllerAdapter }
@@ -161,6 +166,21 @@ public final class ControlMode: Equatable, @unchecked Sendable {
                 self.configureGameController(connected)
             } else if let current = GCController.current {
                 self.configureGameController(current)
+            }
+        }
+        centre.addObserver(
+            forName: NSNotification.Name.GCControllerDidDisconnect,
+            object: nil,
+            queue: main
+        ) { [weak self] note in
+            guard let self else { return }
+            if let disconnected = note.object as? GCController {
+                disconnected.extendedGamepad?.valueChangedHandler = nil
+                EventAdapters.sharedControllerState.handleControllerDisconnected(disconnected)
+            } else {
+                let adapter = self.stateLock.withLock { self.controllerAdapter }
+                adapter?.deactivate()
+                EventAdapters.sharedControllerState.deactivate()
             }
         }
     }
@@ -261,15 +281,28 @@ public final class ControlMode: Equatable, @unchecked Sendable {
         let nextController = EventAdapters.controller(controlMode: mode)
         let nextHidden = nextMouse.cursorHidden()
 
-        let (previousMode, wasHidden, first) = stateLock.withLock { () -> (ControlModeLiteral, Bool, Bool) in
+        let (previousMode, wasHidden, first, prevKeyboard, prevController) = stateLock.withLock {
+            () -> (ControlModeLiteral, Bool, Bool, KeyboardEventAdapter?, ControllerEventAdapter?) in
             let prev = controlMode
             let prevHidden = mouseAdapter?.cursorHidden() ?? false
             let isFirst = mouseAdapter == nil
+            let oldKeyboard = keyboardAdapter
+            let oldController = controllerAdapter
             keyboardAdapter = nextKeyboard
             mouseAdapter = nextMouse
             controllerAdapter = nextController
             controlMode = mode
-            return (prev, prevHidden, isFirst)
+            return (prev, prevHidden, isFirst, oldKeyboard, oldController)
+        }
+
+        let isGameplayMode = (mode == .cameraRotate || mode == .arbitraryClick)
+        if !isGameplayMode {
+            prevKeyboard?.deactivate()
+            prevController?.deactivate()
+            EventAdapters.sharedKeyboardState.releaseHeldKeys()
+            EventAdapters.sharedControllerState.deactivate()
+        } else if !first && previousMode != mode && nextHidden != wasHidden {
+            ThumbstickCursorControl.invalidateAll()
         }
 
         let invalidation = PTControlModeTransitionPolicy.invalidation(

@@ -19,6 +19,7 @@ private struct AKUncheckedSendableBox<Value>: @unchecked Sendable {
 private struct AKTerminationHookState: Sendable {
     var hookedNSApplicationReply = false
     var hookedDelegateClasses: Set<ObjectIdentifier> = []
+    var hookedDelegateIMPs: Set<UInt> = []
 }
 
 final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
@@ -281,7 +282,7 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
     func clearWindowAspectRatio() {
         let apply = { @MainActor [weak self] in
             guard let self, !self.isStrictEmulationActive, let window = self.activeWindow else { return }
-            window.resizeIncrements = NSSize(width: 1, height: 1)
+            window.contentResizeIncrements = NSSize(width: 1, height: 1)
         }
         if Thread.isMainThread {
             MainActor.assumeIsolated(apply)
@@ -436,6 +437,27 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
         installDelegateShouldTerminateHookIfNeeded()
     }
 
+    private static func registerSwizzledIMP(_ hookIMP: IMP, originalIMP: IMP) {
+        let candidateNames = [
+            "PlaySettings",
+            "_TtC9PlayTools12PlaySettings",
+            "PlayTools.PlaySettings"
+        ]
+        let selector = NSSelectorFromString("pm_registerSwizzledIMP:originalIMP:")
+        for name in candidateNames {
+            guard let cls = NSClassFromString(name),
+                  let method = class_getClassMethod(cls, selector) else {
+                continue
+            }
+            typealias RegisterFn = @convention(c) (AnyClass, Selector, UInt, UInt) -> Void
+            let fn = unsafeBitCast(method_getImplementation(method), to: RegisterFn.self)
+            let hookAddr = UInt(bitPattern: UnsafeRawPointer(hookIMP))
+            let origAddr = UInt(bitPattern: UnsafeRawPointer(originalIMP))
+            fn(cls, selector, hookAddr, origAddr)
+            return
+        }
+    }
+
     @MainActor
     private static func installReplyToTerminateHookIfNeeded() {
         let shouldHook = terminationHookState.withLock { state -> Bool in
@@ -448,14 +470,17 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
         let sel = NSSelectorFromString("replyToApplicationShouldTerminate:")
         guard let method = class_getInstanceMethod(NSApplication.self, sel) else { return }
         typealias ReplyFn = @convention(c) (AnyObject, Selector, ObjCBool) -> Void
-        let original = unsafeBitCast(method_getImplementation(method), to: ReplyFn.self)
+        let originalIMP = method_getImplementation(method)
+        let original = unsafeBitCast(originalIMP, to: ReplyFn.self)
         let block: @convention(block) (AnyObject, ObjCBool) -> Void = { receiver, shouldTerminate in
             if !shouldTerminate.boolValue {
                 AKPlugin.terminationWatchdog.cancel()
             }
             original(receiver, sel, shouldTerminate)
         }
-        method_setImplementation(method, imp_implementationWithBlock(block))
+        let hookIMP = imp_implementationWithBlock(block)
+        class_replaceMethod(NSApplication.self, sel, hookIMP, method_getTypeEncoding(method))
+        registerSwizzledIMP(hookIMP, originalIMP: originalIMP)
     }
 
     @MainActor
@@ -464,16 +489,22 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
               let delegateClass = object_getClass(delegate) else {
             return
         }
+        let sel = NSSelectorFromString("applicationShouldTerminate:")
+        guard let method = class_getInstanceMethod(delegateClass, sel) else { return }
+        let originalIMP = method_getImplementation(method)
+        let origAddr = UInt(bitPattern: UnsafeRawPointer(originalIMP))
         let classID = ObjectIdentifier(delegateClass)
         let shouldHook = terminationHookState.withLock { state -> Bool in
-            state.hookedDelegateClasses.insert(classID).inserted
+            guard !state.hookedDelegateIMPs.contains(origAddr) else {
+                state.hookedDelegateClasses.insert(classID)
+                return false
+            }
+            return state.hookedDelegateClasses.insert(classID).inserted
         }
         guard shouldHook else { return }
 
-        let sel = NSSelectorFromString("applicationShouldTerminate:")
-        guard let method = class_getInstanceMethod(delegateClass, sel) else { return }
         typealias ShouldTerminateFn = @convention(c) (AnyObject, Selector, NSApplication) -> UInt
-        let original = unsafeBitCast(method_getImplementation(method), to: ShouldTerminateFn.self)
+        let original = unsafeBitCast(originalIMP, to: ShouldTerminateFn.self)
         let block: @convention(block) (AnyObject, NSApplication) -> UInt = { receiver, sender in
             let rawReply = original(receiver, sel, sender)
             if rawReply == NSApplication.TerminateReply.terminateCancel.rawValue {
@@ -484,7 +515,13 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
             }
             return rawReply
         }
-        method_setImplementation(method, imp_implementationWithBlock(block))
+        let hookIMP = imp_implementationWithBlock(block)
+        let hookAddr = UInt(bitPattern: UnsafeRawPointer(hookIMP))
+        terminationHookState.withLock { state in
+            state.hookedDelegateIMPs.insert(hookAddr)
+        }
+        class_replaceMethod(delegateClass, sel, hookIMP, method_getTypeEncoding(method))
+        registerSwizzledIMP(hookIMP, originalIMP: originalIMP)
     }
 
     func terminateApplication() {

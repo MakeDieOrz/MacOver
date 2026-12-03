@@ -31,4 +31,6 @@
                 inWindow:(UIWindow * _Nullable)window
                   onView:(UIView * _Nullable)view;
 
++ (void)registerSwizzledIMP:(uintptr_t)hookIMP originalIMP:(uintptr_t)origIMP;
+
 @end

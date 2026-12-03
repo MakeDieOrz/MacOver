@@ -12,4 +12,9 @@ import GameController
 
 public protocol ControllerEventAdapter: EventAdapter {
     func handleValueChanged(_ profile: GCExtendedGamepad, _ element: GCControllerElement)
+    func deactivate()
+}
+
+public extension ControllerEventAdapter {
+    func deactivate() {}
 }

@@ -9,43 +9,100 @@ import Foundation
 
 // Keyboard events handler when keyboard mapping is on
 
-public class TouchscreenKeyboardEventAdapter: KeyboardEventAdapter {
+public final class TouchscreenKeyboardState: @unchecked Sendable {
+    private let stateLock = PTUnfairLock()
     private var modifiedKeys: [UInt16] = []
-    public func handleKey(keycode: UInt16, pressed: Bool, isRepeat: Bool, ctrlModified: Bool) -> Bool {
+    private var pressedKeyNames: [UInt16: String] = [:]
 
+    public init() {}
+
+    func handleKey(keycode: UInt16, pressed: Bool, isRepeat: Bool, ctrlModified: Bool) -> Bool {
         if isRepeat {
             // eat, eat, eat!
             return true
         }
 
-        var name = KeyCodeNames.virtualCodes[keycode] ?? "Btn"
+        let baseName = KeyCodeNames.virtualCodes[keycode] ?? "Btn"
 
         if keycode == 59 || keycode == 62 {
-            // if this is Control
-            if !pressed {
-                // just in case <pressed=true, ctrl=true> followed by <pressed=false, ctrl=false>
-                // release modified keys when ctrl release
-                while let key = modifiedKeys.first {
-                    _ = handleKey(
-                        keycode: key,
-                        pressed: false, isRepeat: false,
-                        ctrlModified: true)
+            if pressed {
+                stateLock.withLock {
+                    pressedKeyNames[keycode] = baseName
                 }
+                return ActionDispatcher.dispatch(key: baseName, pressed: true)
             }
-        } else if ctrlModified && pressed {
-            name = "⌃" + name // "⌃" is not "^"
-            // Record pressed key
-            modifiedKeys.append(keycode)
 
-        } else if !pressed && modifiedKeys.contains(keycode) {
-            // just in case <pressed=true, ctrl=false> followed by <pressed=false, ctrl=true>
-            // does not modify on release if not recorded
-            name = "⌃" + name // "⌃" is not "^"
-            // unrecord released key
-            modifiedKeys.removeAll(where: {code in code == keycode})
+            let (keysToRelease, ctrlName) = stateLock.withLock { () -> ([UInt16], String?) in
+                let keys = modifiedKeys
+                modifiedKeys.removeAll()
+                for key in keys {
+                    pressedKeyNames.removeValue(forKey: key)
+                }
+                let ctrl = pressedKeyNames.removeValue(forKey: keycode)
+                return (keys, ctrl)
+            }
+            for key in keysToRelease {
+                let modName = "⌃" + (KeyCodeNames.virtualCodes[key] ?? "Btn")
+                _ = ActionDispatcher.dispatch(key: modName, pressed: false)
+            }
+            return ActionDispatcher.dispatch(key: ctrlName ?? baseName, pressed: false)
         }
 
-        return ActionDispatcher.dispatch(key: name, pressed: pressed)
+        if pressed {
+            let resolvedName = ctrlModified ? ("⌃" + baseName) : baseName
+            stateLock.withLock {
+                if ctrlModified && !modifiedKeys.contains(keycode) {
+                    modifiedKeys.append(keycode)
+                }
+                pressedKeyNames[keycode] = resolvedName
+            }
+            return ActionDispatcher.dispatch(key: resolvedName, pressed: true)
+        }
+
+        let dispatchName = stateLock.withLock { () -> String in
+            let wasModified = modifiedKeys.contains(keycode)
+            if wasModified {
+                modifiedKeys.removeAll { $0 == keycode }
+            }
+            let tracked = pressedKeyNames.removeValue(forKey: keycode)
+            return wasModified ? ("⌃" + baseName) : (tracked ?? baseName)
+        }
+        return ActionDispatcher.dispatch(key: dispatchName, pressed: false)
     }
 
+    func releaseHeldKeys() {
+        let (heldNames, staleModified) = stateLock.withLock { () -> ([String], [UInt16]) in
+            let names = Array(pressedKeyNames.values)
+            let stale = modifiedKeys
+            pressedKeyNames.removeAll()
+            modifiedKeys.removeAll()
+            return (names, stale)
+        }
+        var released = Set<String>()
+        for keyName in heldNames where released.insert(keyName).inserted {
+            _ = ActionDispatcher.dispatch(key: keyName, pressed: false)
+        }
+        for keycode in staleModified {
+            let modName = "⌃" + (KeyCodeNames.virtualCodes[keycode] ?? "Btn")
+            if released.insert(modName).inserted {
+                _ = ActionDispatcher.dispatch(key: modName, pressed: false)
+            }
+        }
+    }
+}
+
+public class TouchscreenKeyboardEventAdapter: KeyboardEventAdapter {
+    private let state: TouchscreenKeyboardState
+
+    public init(state: TouchscreenKeyboardState = TouchscreenKeyboardState()) {
+        self.state = state
+    }
+
+    public func handleKey(keycode: UInt16, pressed: Bool, isRepeat: Bool, ctrlModified: Bool) -> Bool {
+        state.handleKey(keycode: keycode, pressed: pressed, isRepeat: isRepeat, ctrlModified: ctrlModified)
+    }
+
+    public func deactivate() {
+        state.releaseHeldKeys()
+    }
 }

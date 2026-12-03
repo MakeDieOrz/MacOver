@@ -590,6 +590,14 @@ static void pt_notify_container_did_layout(PTCustomInputHostContainerView *conta
         return;
     }
     if (_overlayWindow != nil) {
+        [self detachView:&_hostedInputView
+                  hostVC:&_hostedInputVC
+              savedState:&_savedInputState
+             constraints:_inputPinnedConstraints];
+        [self detachView:&_hostedAccessoryView
+                  hostVC:&_hostedAccessoryVC
+              savedState:&_savedAccessoryState
+             constraints:_accessoryPinnedConstraints];
         _overlayWindow.hidden = YES;
         _overlayWindow.rootViewController = nil;
         _overlayWindow = nil;
@@ -636,7 +644,7 @@ static void pt_notify_container_did_layout(PTCustomInputHostContainerView *conta
         [NSLayoutConstraint deactivateConstraints:constraints];
         [constraints removeAllObjects];
     }
-    BOOL detachVC = (vc != nil && _overlayRootVC != nil && vc.parentViewController == _overlayRootVC);
+    BOOL detachVC = (vc != nil && vc.parentViewController != nil);
     if (detachVC) {
         [vc willMoveToParentViewController:nil];
     }

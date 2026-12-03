@@ -12,6 +12,7 @@
 #import <netinet/tcp.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <os/lock.h>
 #import <stdatomic.h>
 #import <stdlib.h>
 #import <string.h>
@@ -102,6 +103,23 @@ static void cub_dispatch_gate_release(cub_dispatch_gate_t *gate) {
     }
 }
 
+typedef struct {
+    os_unfair_lock lock;
+    BOOL finishedOrTimedOut;
+    _Atomic int refs;
+    CFStringRef resultJSON;
+} cub_web_eval_gate_t;
+
+static void cub_web_eval_gate_release(cub_web_eval_gate_t *gate) {
+    if (gate != NULL && atomic_fetch_sub_explicit(&gate->refs, 1, memory_order_acq_rel) == 1) {
+        if (gate->resultJSON != NULL) {
+            CFRelease(gate->resultJSON);
+            gate->resultJSON = NULL;
+        }
+        free(gate);
+    }
+}
+
 static NSDictionary *cub_timeout_error_response(void) {
     return @{
         @"ok" : @(NO),
@@ -185,12 +203,42 @@ static BOOL cub_bool_from_obj(id obj, BOOL fallback) {
     return fallback;
 }
 
+static NSString *cub_sanitize_utf16_string(NSString *str) {
+    if (str == nil || str.length == 0) {
+        return str;
+    }
+    if ([str canBeConvertedToEncoding:NSUTF8StringEncoding]) {
+        return str;
+    }
+    NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
+    if (utf8 == nil) {
+        return @"";
+    }
+    return [[NSString alloc] initWithData:utf8 encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+static NSString *cub_truncate_string(NSString *str, NSUInteger maxLen) {
+    if (str == nil) {
+        return nil;
+    }
+    NSString *safe = cub_sanitize_utf16_string(str);
+    if (safe.length <= maxLen) {
+        return safe;
+    }
+    if (maxLen == 0) {
+        return @"";
+    }
+    NSRange composed = [safe rangeOfComposedCharacterSequenceAtIndex:maxLen];
+    NSUInteger cut = (composed.location < maxLen) ? composed.location : maxLen;
+    return [safe substringToIndex:cut];
+}
+
 static NSString *cub_string_from_obj(id obj) {
     if ([obj isKindOfClass:[NSString class]]) {
-        return (NSString *)obj;
+        return cub_sanitize_utf16_string((NSString *)obj);
     }
     if ([obj isKindOfClass:[NSAttributedString class]]) {
-        return [(NSAttributedString *)obj string];
+        return cub_sanitize_utf16_string([(NSAttributedString *)obj string]);
     }
     return nil;
 }
@@ -407,9 +455,9 @@ static int cub_read_exact(int fd, uint8_t *buf, size_t len) {
     return 1;
 }
 
-static BOOL cub_send_json(int fd, NSDictionary *obj) {
+static NSData *cub_serialize_json_data(NSDictionary *obj) {
     if (obj == nil || ![NSJSONSerialization isValidJSONObject:obj]) {
-        return NO;
+        return nil;
     }
     NSData *payload = nil;
     @try {
@@ -417,10 +465,22 @@ static BOOL cub_send_json(int fd, NSDictionary *obj) {
         payload = [NSJSONSerialization dataWithJSONObject:obj options:0 error:&err];
     } @catch (NSException *exception) {
         (void)exception;
-        return NO;
+        return nil;
     }
     if (payload == nil || payload.length == 0 || payload.length > CUB_MAX_FRAME_BYTES) {
-        return NO;
+        return nil;
+    }
+    return payload;
+}
+
+static BOOL cub_send_json(int fd, NSDictionary *obj) {
+    NSData *payload = cub_serialize_json_data(obj);
+    if (payload == nil) {
+        NSDictionary *fallback = @{@"ok" : @(NO), @"error" : @"Bridge response JSON serialization failed"};
+        payload = cub_serialize_json_data(fallback);
+        if (payload == nil) {
+            return NO;
+        }
     }
     uint32_t lenBE = htonl((uint32_t)payload.length);
     if (!cub_write_all(fd, (const uint8_t *)&lenBE, sizeof(lenBE))) {
@@ -733,10 +793,7 @@ static NSDictionary *cub_snapshot_node(id element, UIWindow *window, NSUInteger 
         }
     } else if (label.length == 0 && [element isKindOfClass:[UITextView class]]) {
         NSString *tvText = cub_string_from_obj([(UITextView *)element text]);
-        if (tvText.length > 256) {
-            tvText = [tvText substringToIndex:256];
-        }
-        label = tvText;
+        label = cub_truncate_string(tvText, 256U);
     }
     if (label.length == 0 && [element isKindOfClass:[UIView class]]) {
         Class textLayerCls = NSClassFromString(@"CATextLayer");
@@ -905,8 +962,9 @@ static NSDictionary *cub_handle_get_ui_tree(NSString *bundleID) {
     return @{@"ok" : @(YES), @"result" : snapshot};
 }
 
-static NSInteger cub_dispatch_fake_touch(Class fakeTouchCls, SEL sel, NSInteger touchID, CGPoint point,
-                                         UITouchPhase phase, UIWindow *window);
+static NSInteger cub_dispatch_fake_touch_with_origin(Class fakeTouchCls, SEL sel, NSInteger touchID, CGPoint point,
+                                                     UITouchPhase phase, UIWindow *window, CGPoint windowOrigin,
+                                                     UIView *hitView);
 
 static NSDictionary *cub_handle_activate_node(NSDictionary *params) {
     NSString *nodeID = params[@"nodeID"];
@@ -1000,7 +1058,9 @@ static NSDictionary *cub_handle_activate_node(NSDictionary *params) {
         SEL touchSel = sel_registerName("fakeTouchId:AtPoint:withTouchPhase:inWindow:onView:");
         if (fakeTouchCls != Nil && [fakeTouchCls respondsToSelector:touchSel]) {
             __block UIWindow *tapWindow = nil;
+            __block UIView *tapHitView = nil;
             __block CGPoint tapPoint = CGPointZero;
+            __block CGPoint tapOrigin = CGPointZero;
             __block BOOL canTap = NO;
             UIView *targetView = (UIView *)targetObj;
             BOOL geomOK = cub_run_on_main_with_timeout(2.0, ^{
@@ -1011,27 +1071,23 @@ static NSDictionary *cub_handle_activate_node(NSDictionary *params) {
                     if (!CGRectIsEmpty(rect) && !CGRectIsInfinite(rect)) {
                         tapWindow = primary;
                         tapPoint = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+                        tapOrigin = primary.frame.origin;
+                        tapHitView = [primary hitTest:tapPoint withEvent:nil];
                         canTap = YES;
                     }
                 }
             });
             if (geomOK && canTap && tapWindow != nil) {
-                __block NSInteger tid = -1;
-                BOOL beganOK = cub_run_on_main_with_timeout(2.0, ^{
-                    tid = cub_dispatch_fake_touch(fakeTouchCls, touchSel, -1, tapPoint, UITouchPhaseBegan, tapWindow);
-                });
-                if (beganOK && tid >= 0) {
+                NSInteger tid = cub_dispatch_fake_touch_with_origin(
+                    fakeTouchCls, touchSel, -1, tapPoint, UITouchPhaseBegan, tapWindow, tapOrigin, tapHitView);
+                if (tid >= 0) {
                     usleep(35000);
-                    BOOL endedOK = cub_run_on_main_with_timeout(2.0, ^{
-                        (void)cub_dispatch_fake_touch(fakeTouchCls, touchSel, tid, tapPoint, UITouchPhaseEnded,
-                                                      tapWindow);
-                    });
-                    if (endedOK) {
-                        return @{
-                            @"ok" : @(YES),
-                            @"result" : @{@"activated" : @(YES), @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}
-                        };
-                    }
+                    (void)cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, tid, tapPoint, UITouchPhaseEnded,
+                                                              tapWindow, tapOrigin, nil);
+                    return @{
+                        @"ok" : @(YES),
+                        @"result" : @{@"activated" : @(YES), @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}
+                    };
                 }
             }
         }
@@ -1100,11 +1156,10 @@ static NSDictionary *cub_handle_set_text(NSDictionary *params) {
     return @{@"ok" : @(YES), @"result" : @{@"updated" : @(YES), @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}};
 }
 
-static NSInteger cub_dispatch_fake_touch(Class fakeTouchCls, SEL sel, NSInteger touchID, CGPoint point,
-                                         UITouchPhase phase, UIWindow *window) {
-    UIView *hitView = (window != nil) ? [window hitTest:point withEvent:nil] : nil;
-    CGPoint screenPoint =
-        (window != nil) ? CGPointMake(point.x + window.frame.origin.x, point.y + window.frame.origin.y) : point;
+static NSInteger cub_dispatch_fake_touch_with_origin(Class fakeTouchCls, SEL sel, NSInteger touchID, CGPoint point,
+                                                     UITouchPhase phase, UIWindow *window, CGPoint windowOrigin,
+                                                     UIView *hitView) {
+    CGPoint screenPoint = CGPointMake(point.x + windowOrigin.x, point.y + windowOrigin.y);
     return ((NSInteger (*)(id, SEL, NSInteger, CGPoint, UITouchPhase, UIWindow *, UIView *))objc_msgSend)(
         fakeTouchCls, sel, touchID, screenPoint, phase, window, hitView);
 }
@@ -1127,11 +1182,15 @@ static NSDictionary *cub_handle_touch(NSDictionary *params) {
     }
 
     __block UIWindow *window = nil;
+    __block CGPoint winOrigin = CGPointZero;
     __block double vpW = 1280.0;
     __block double vpH = 800.0;
     if (!cub_run_on_main_with_timeout(3.0, ^{
             window = cub_primary_window_on_main();
             cub_viewport_from_window_on_main(window, &vpW, &vpH);
+            if (window != nil) {
+                winOrigin = window.frame.origin;
+            }
         })) {
         return cub_timeout_error_response();
     }
@@ -1142,21 +1201,14 @@ static NSDictionary *cub_handle_touch(NSDictionary *params) {
     if ([gesture isEqualToString:@"tap"] || [gesture isEqualToString:@"long_press"]) {
         NSInteger holdMs = [gesture isEqualToString:@"long_press"] ? durationMs : 35;
         CGPoint pt = CGPointMake((CGFloat)x, (CGFloat)y);
-        __block NSInteger tid = -1;
-        BOOL beganOK = cub_run_on_main_with_timeout(
-            2.0, ^{ tid = cub_dispatch_fake_touch(fakeTouchCls, touchSel, -1, pt, UITouchPhaseBegan, window); });
-        if (!beganOK) {
-            return cub_timeout_error_response();
-        }
+        NSInteger tid = cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, -1, pt, UITouchPhaseBegan, window,
+                                                            winOrigin, nil);
         if (tid < 0) {
             return @{@"ok" : @(NO), @"error" : @"Failed to initiate touch"};
         }
         usleep((useconds_t)(holdMs * 1000L));
-        BOOL endedOK = cub_run_on_main_with_timeout(
-            2.0, ^{ (void)cub_dispatch_fake_touch(fakeTouchCls, touchSel, tid, pt, UITouchPhaseEnded, window); });
-        if (!endedOK) {
-            return cub_timeout_error_response();
-        }
+        (void)cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, tid, pt, UITouchPhaseEnded, window, winOrigin,
+                                                  nil);
         return
             @{@"ok" : @(YES),
               @"result" : @{@"gesture" : gesture, @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}};
@@ -1167,35 +1219,22 @@ static NSDictionary *cub_handle_touch(NSDictionary *params) {
         double toY = cub_double_from_obj(params[@"toY"], y, NULL);
         NSInteger steps = MAX(4, (durationMs + 15) / 16);
         CGPoint startPt = CGPointMake((CGFloat)x, (CGFloat)y);
-        __block NSInteger tid = -1;
-        BOOL beganOK = cub_run_on_main_with_timeout(
-            2.0, ^{ tid = cub_dispatch_fake_touch(fakeTouchCls, touchSel, -1, startPt, UITouchPhaseBegan, window); });
-        if (!beganOK) {
-            return cub_timeout_error_response();
-        }
+        NSInteger tid = cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, -1, startPt, UITouchPhaseBegan,
+                                                            window, winOrigin, nil);
         if (tid < 0) {
             return @{@"ok" : @(NO), @"error" : @"Failed to start swipe/drag touch"};
         }
-        BOOL moveTimedOut = NO;
         for (NSInteger step = 1; step < steps; step++) {
             usleep(16667);
             double t = (double)step / (double)steps;
             CGPoint pt = CGPointMake((CGFloat)(x + (toX - x) * t), (CGFloat)(y + (toY - y) * t));
-            if (!cub_run_on_main_with_timeout(2.0, ^{
-                    (void)cub_dispatch_fake_touch(fakeTouchCls, touchSel, tid, pt, UITouchPhaseMoved, window);
-                })) {
-                moveTimedOut = YES;
-                break;
-            }
+            (void)cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, tid, pt, UITouchPhaseMoved, window,
+                                                      winOrigin, nil);
         }
         usleep(16667);
         CGPoint endPt = CGPointMake((CGFloat)toX, (CGFloat)toY);
-        UITouchPhase finalPhase = moveTimedOut ? UITouchPhaseCancelled : UITouchPhaseEnded;
-        BOOL endedOK = cub_run_on_main_with_timeout(
-            2.0, ^{ (void)cub_dispatch_fake_touch(fakeTouchCls, touchSel, tid, endPt, finalPhase, window); });
-        if (moveTimedOut || !endedOK) {
-            return cub_timeout_error_response();
-        }
+        (void)cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, tid, endPt, UITouchPhaseEnded, window,
+                                                  winOrigin, nil);
         return
             @{@"ok" : @(YES),
               @"result" : @{@"gesture" : gesture, @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}};
@@ -1211,52 +1250,39 @@ static NSDictionary *cub_handle_touch(NSDictionary *params) {
         NSInteger steps = MAX(6, (durationMs + 15) / 16);
         CGPoint p1Start = CGPointMake((CGFloat)(x - startHalf), (CGFloat)y);
         CGPoint p2Start = CGPointMake((CGFloat)(x + startHalf), (CGFloat)y);
-        __block NSInteger tid1 = -1;
-        __block NSInteger tid2 = -1;
-        BOOL beganOK = cub_run_on_main_with_timeout(2.0, ^{
-            tid1 = cub_dispatch_fake_touch(fakeTouchCls, touchSel, -1, p1Start, UITouchPhaseBegan, window);
-            tid2 = cub_dispatch_fake_touch(fakeTouchCls, touchSel, -1, p2Start, UITouchPhaseBegan, window);
-        });
-        if (!beganOK || tid1 < 0 || tid2 < 0) {
-            (void)cub_run_on_main_with_timeout(2.0, ^{
-                if (tid1 >= 0) {
-                    (void)cub_dispatch_fake_touch(fakeTouchCls, touchSel, tid1, p1Start, UITouchPhaseCancelled, window);
-                }
-                if (tid2 >= 0) {
-                    (void)cub_dispatch_fake_touch(fakeTouchCls, touchSel, tid2, p2Start, UITouchPhaseCancelled, window);
-                }
-            });
-            if (!beganOK) {
-                return cub_timeout_error_response();
+        NSInteger tid1 = cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, -1, p1Start, UITouchPhaseBegan,
+                                                             window, winOrigin, nil);
+        NSInteger tid2 = cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, -1, p2Start, UITouchPhaseBegan,
+                                                             window, winOrigin, nil);
+        if (tid1 < 0 || tid2 < 0) {
+            if (tid1 >= 0) {
+                (void)cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, tid1, p1Start, UITouchPhaseCancelled,
+                                                          window, winOrigin, nil);
+            }
+            if (tid2 >= 0) {
+                (void)cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, tid2, p2Start, UITouchPhaseCancelled,
+                                                          window, winOrigin, nil);
             }
             return @{@"ok" : @(NO), @"error" : @"Failed to initiate two-finger pinch touch"};
         }
-        BOOL moveTimedOut = NO;
         for (NSInteger step = 1; step < steps; step++) {
             usleep(16667);
             double t = (double)step / (double)steps;
             double half = startHalf + (endHalf - startHalf) * t;
             CGPoint p1 = CGPointMake((CGFloat)(x - half), (CGFloat)y);
             CGPoint p2 = CGPointMake((CGFloat)(x + half), (CGFloat)y);
-            if (!cub_run_on_main_with_timeout(2.0, ^{
-                    (void)cub_dispatch_fake_touch(fakeTouchCls, touchSel, tid1, p1, UITouchPhaseMoved, window);
-                    (void)cub_dispatch_fake_touch(fakeTouchCls, touchSel, tid2, p2, UITouchPhaseMoved, window);
-                })) {
-                moveTimedOut = YES;
-                break;
-            }
+            (void)cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, tid1, p1, UITouchPhaseMoved, window,
+                                                      winOrigin, nil);
+            (void)cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, tid2, p2, UITouchPhaseMoved, window,
+                                                      winOrigin, nil);
         }
         usleep(16667);
         CGPoint p1End = CGPointMake((CGFloat)(x - endHalf), (CGFloat)y);
         CGPoint p2End = CGPointMake((CGFloat)(x + endHalf), (CGFloat)y);
-        UITouchPhase finalPhase = moveTimedOut ? UITouchPhaseCancelled : UITouchPhaseEnded;
-        BOOL endedOK = cub_run_on_main_with_timeout(2.0, ^{
-            (void)cub_dispatch_fake_touch(fakeTouchCls, touchSel, tid1, p1End, finalPhase, window);
-            (void)cub_dispatch_fake_touch(fakeTouchCls, touchSel, tid2, p2End, finalPhase, window);
-        });
-        if (moveTimedOut || !endedOK) {
-            return cub_timeout_error_response();
-        }
+        (void)cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, tid1, p1End, UITouchPhaseEnded, window,
+                                                  winOrigin, nil);
+        (void)cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, tid2, p2End, UITouchPhaseEnded, window,
+                                                  winOrigin, nil);
         return @{
             @"ok" : @(YES),
             @"result" : @{@"gesture" : @"pinch", @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}
@@ -1460,6 +1486,7 @@ static NSDictionary *cub_handle_get_web_dom(void) {
 
     NSString *js =
         @"(function(){try{"
+        @"var trunc=function(s,n){return Array.from(String(s||'')).slice(0,n).join('');};"
         @"var out=[],seen=new Set();"
         @"var vw=window.innerWidth||0,vh=window.innerHeight||0;"
         @"var q='a,button,input,textarea,select,[role=button],[role=link],[role=tab],[onclick],span,div,p,h1,h2,h3';"
@@ -1477,11 +1504,11 @@ static NSDictionary *cub_handle_get_web_dom(void) {
         @"').trim();"
         @"if(!inter&&(txt.length===0||txt.length>60||el.children.length>2))continue;"
         @"var val=(tag==='input'||tag==='textarea'||tag==='select')?(el.value||''):'';"
-        @"var key=Math.round(r.left)+','+Math.round(r.top)+','+txt.slice(0,20);"
+        @"var key=Math.round(r.left)+','+Math.round(r.top)+','+trunc(txt,20);"
         @"if(seen.has(key))continue;seen.add(key);"
         @"var role='web_text';if(tag==='input'||tag==='textarea'||tag==='select')role='web_input';else "
         @"if(tag==='a'||el.getAttribute('role')==='link')role='web_link';else if(inter)role='web_btn';"
-        @"out.push({role:role,label:txt.slice(0,80),value:val.slice(0,48),x:r.left,y:r.top,w:r.width,h:r.height,"
+        @"out.push({role:role,label:trunc(txt,80),value:trunc(val,48),x:r.left,y:r.top,w:r.width,h:r.height,"
         @"interactive:inter});"
         @"}return JSON.stringify(out);}catch(e){return '[]';}})();";
 
@@ -1495,23 +1522,61 @@ static NSDictionary *cub_handle_get_web_dom(void) {
         if (webView == nil) {
             continue;
         }
+        cub_web_eval_gate_t *gate = (cub_web_eval_gate_t *)calloc(1U, sizeof(cub_web_eval_gate_t));
+        if (gate == NULL) {
+            continue;
+        }
+        gate->lock = OS_UNFAIR_LOCK_INIT;
+        gate->finishedOrTimedOut = NO;
+        atomic_init(&gate->refs, 2);
+        gate->resultJSON = NULL;
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        __block NSString *rawJSON = nil;
         dispatch_async(dispatch_get_main_queue(), ^{
+            os_unfair_lock_lock(&gate->lock);
+            BOOL alreadyDone = gate->finishedOrTimedOut;
+            os_unfair_lock_unlock(&gate->lock);
+            if (alreadyDone) {
+                cub_web_eval_gate_release(gate);
+                return;
+            }
             ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(
                 webView, evalSel, js, ^(id result, NSError *err) {
                     (void)err;
-                    if ([result isKindOfClass:[NSString class]]) {
-                        rawJSON = (NSString *)result;
+                    os_unfair_lock_lock(&gate->lock);
+                    if (!gate->finishedOrTimedOut) {
+                        gate->finishedOrTimedOut = YES;
+                        if ([result isKindOfClass:[NSString class]]) {
+                            NSString *copied = [(NSString *)result copy];
+                            if (copied != nil) {
+                                gate->resultJSON = (CFStringRef)CFBridgingRetain(copied);
+                            }
+                        }
                     }
+                    os_unfair_lock_unlock(&gate->lock);
                     dispatch_semaphore_signal(sem);
+                    cub_web_eval_gate_release(gate);
                 });
         });
         long waitRc = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500LL * NSEC_PER_MSEC)));
+        NSString *rawJSON = nil;
+        os_unfair_lock_lock(&gate->lock);
+        if (waitRc == 0 && gate->resultJSON != NULL) {
+            rawJSON = (NSString *)CFBridgingRelease(gate->resultJSON);
+            gate->resultJSON = NULL;
+        } else {
+            gate->finishedOrTimedOut = YES;
+            if (gate->resultJSON != NULL) {
+                CFRelease(gate->resultJSON);
+                gate->resultJSON = NULL;
+            }
+        }
+        os_unfair_lock_unlock(&gate->lock);
+        cub_web_eval_gate_release(gate);
         if (waitRc != 0 || rawJSON.length < 2) {
             continue;
         }
-        NSData *data = [rawJSON dataUsingEncoding:NSUTF8StringEncoding];
+        NSString *safeRawJSON = cub_sanitize_utf16_string(rawJSON);
+        NSData *data = [safeRawJSON dataUsingEncoding:NSUTF8StringEncoding];
         id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         if (![parsed isKindOfClass:[NSArray class]]) {
             continue;
@@ -1704,12 +1769,13 @@ __attribute__((constructor)) static void cub_bootstrap(void) {
         }
         char *endPtr = NULL;
         long parsedPort = strtol(portBuf, &endPtr, 10);
-        cub_secure_zero_bytes(portBuf, sizeof(portBuf));
         if (endPtr == portBuf || *endPtr != '\0' || parsedPort <= 0 || parsedPort > 65535) {
+            cub_secure_zero_bytes(portBuf, sizeof(portBuf));
             cub_secure_zero_bytes(tokenBuf, sizeof(tokenBuf));
             cub_secure_zero_bytes(bundleBuf, sizeof(bundleBuf));
             return;
         }
+        cub_secure_zero_bytes(portBuf, sizeof(portBuf));
         port = (uint16_t)parsedPort;
     }
 

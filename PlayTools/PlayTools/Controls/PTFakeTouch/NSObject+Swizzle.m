@@ -328,9 +328,9 @@ static CGFloat (*s_orig_screen_curEDR)(id, SEL) = NULL;
 static long long (*s_orig_device_orientation)(id, SEL) = NULL;
 static NSString *(*s_orig_nsstring_regex_replace)(id, SEL, NSString *, NSString *, NSRegularExpressionOptions, NSRange) = NULL;
 static void (*s_orig_requestRecordPermission)(id, SEL, void (^)(BOOL)) = NULL;
-static id (*s_orig_CMMotionManager_init)(id, SEL) = NULL;
+static id (*s_orig_CMMotionManager_init)(__attribute__((ns_consumed)) id, SEL) NS_RETURNS_RETAINED = NULL;
 static void (*s_orig_Unity_KeyboardDelegate_Initialize)(id, SEL) = NULL;
-static id (*s_orig_menuBuilder_initWithRootMenu)(id, SEL, id) = NULL;
+static id (*s_orig_menuBuilder_initWithRootMenu)(__attribute__((ns_consumed)) id, SEL, id) NS_RETURNS_RETAINED = NULL;
 
 static BOOL s_screenNativeDefaultMode = NO;
 static BOOL s_screenNativeResizableOnly = NO;
@@ -1008,7 +1008,7 @@ static void pt_hook_requestRecordPermission(id self, SEL _cmd, void (^response)(
     }
 }
 
-static id pt_hook_CMMotionManager_init(id self, SEL _cmd) {
+static id pt_hook_CMMotionManager_init(__attribute__((ns_consumed)) id self, SEL _cmd) NS_RETURNS_RETAINED {
     CMMotionManager *motionManager = s_orig_CMMotionManager_init ? (CMMotionManager *)s_orig_CMMotionManager_init(self, _cmd) : nil;
     if (motionManager != nil &&
         (!pt_is_bypass_enabled() || pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)))) {
@@ -1055,7 +1055,7 @@ static void pt_hook_Unity_KeyboardDelegate_Initialize(id self, SEL _cmd) {
 }
 
 static atomic_bool s_menuWasCreated = false;
-static id pt_hook_initWithRootMenu(id self, SEL _cmd, id rootMenu) {
+static id pt_hook_initWithRootMenu(__attribute__((ns_consumed)) id self, SEL _cmd, id rootMenu) NS_RETURNS_RETAINED {
     id initialized = s_orig_menuBuilder_initWithRootMenu ? s_orig_menuBuilder_initWithRootMenu(self, _cmd, rootMenu) : self;
     if (initialized != nil && !atomic_exchange_explicit(&s_menuWasCreated, true, memory_order_acq_rel)) {
         [PlayCover initMenuWithMenu:initialized];

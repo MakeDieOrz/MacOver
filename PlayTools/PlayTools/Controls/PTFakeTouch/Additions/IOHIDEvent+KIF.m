@@ -163,12 +163,16 @@ static void kif_append_finger_event(IOHIDEventRef handEvent, UITouch *touch, uin
             eventMask = kIOHIDDigitizerEventPosition;
             isTouching = true;
             break;
+        case UITouchPhaseStationary:
+            eventMask = 0;
+            isTouching = true;
+            break;
         case UITouchPhaseEnded:
         case UITouchPhaseCancelled:
             eventMask = kIOHIDDigitizerEventTouch;
             isTouching = false;
             break;
-        default: // Began / Stationary
+        default: // Began
             eventMask = kIOHIDDigitizerEventRange | kIOHIDDigitizerEventTouch;
             isTouching = true;
             break;

@@ -44,10 +44,10 @@ final class EditorCircleMenu: CircleMenuDelegate {
     }
 
     public func hideWithAnimation() {
-        if self.menu != nil {
-            PlayCover.delay(0.25) { [weak self] in
-                self?.hide()
-            }
+        guard let expectedMenu = self.menu else { return }
+        PlayCover.delay(0.25) { [weak self, weak expectedMenu] in
+            guard let self, let expectedMenu, self.menu === expectedMenu else { return }
+            self.hide()
         }
     }
 

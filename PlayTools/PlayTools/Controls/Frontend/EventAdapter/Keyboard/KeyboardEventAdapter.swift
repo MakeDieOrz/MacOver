@@ -11,4 +11,9 @@ import Foundation
 
 public protocol KeyboardEventAdapter: EventAdapter {
     func handleKey(keycode: UInt16, pressed: Bool, isRepeat: Bool, ctrlModified: Bool) -> Bool
+    func deactivate()
+}
+
+public extension KeyboardEventAdapter {
+    func deactivate() {}
 }

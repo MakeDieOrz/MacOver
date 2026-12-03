@@ -45,6 +45,18 @@ public final class PTUnfairLock: Sendable {
         UInt(bitPattern: Unmanaged.passUnretained(internalOverlayTagObject).toOpaque())
     }
 
+    @objc(pm_registerSwizzledIMP:originalIMP:)
+    public static func registerSwizzledIMP(_ hookIMP: UInt, originalIMP: UInt) {
+        let selector = NSSelectorFromString("registerSwizzledIMP:originalIMP:")
+        guard let cls = NSClassFromString("PTFakeMetaTouch"),
+              let method = class_getClassMethod(cls, selector) else {
+            return
+        }
+        typealias RegisterFn = @convention(c) (AnyClass, Selector, UInt, UInt) -> Void
+        let fn = unsafeBitCast(method_getImplementation(method), to: RegisterFn.self)
+        fn(cls, selector, hookIMP, originalIMP)
+    }
+
     @objc public static func resolveHostUserRoot() -> String {
         let rawEnv = getenv("CFFIXED_USER_HOME") ?? getenv("HOME")
         if let rawEnv, let envStr = String(validatingCString: rawEnv), envStr.hasPrefix("/") {

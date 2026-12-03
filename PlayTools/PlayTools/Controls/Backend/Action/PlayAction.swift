@@ -157,6 +157,10 @@ class ContinuousJoystickAction: Action, @unchecked Sendable {
     var sensitivity: CGFloat
     var mode: JoystickMode
     var begun = false
+    private var touchGeneration: UInt64 = 0
+    private var pendingFloatWorkItem: DispatchWorkItem?
+    private var latestFloatPoint: CGPoint = .zero
+    private var isInFloatDelayWindow = false
 
     init(data: Joystick) {
         self.center = CGPoint(
@@ -178,16 +182,26 @@ class ContinuousJoystickAction: Action, @unchecked Sendable {
         if dis < 16 {
             if begun {
                 begun = false
+                cancelPendingFloatTransition()
                 Toucher.touchcam(point: point, phase: UITouch.Phase.ended, tid: &id,
                                  actionName: "ControllerJoystick", keyName: key)
             }
         } else if !begun {
             begun = true
             beginTouch(point)
+        } else if isInFloatDelayWindow {
+            latestFloatPoint = point
         } else {
             Toucher.touchcam(point: point, phase: UITouch.Phase.moved, tid: &id,
                              actionName: "ControllerJoystick", keyName: key)
         }
+    }
+
+    private func cancelPendingFloatTransition() {
+        pendingFloatWorkItem?.cancel()
+        pendingFloatWorkItem = nil
+        isInFloatDelayWindow = false
+        touchGeneration &+= 1
     }
 
     func beginTouch(_ point: CGPoint) {
@@ -195,15 +209,27 @@ class ContinuousJoystickAction: Action, @unchecked Sendable {
             Toucher.touchcam(point: point, phase: UITouch.Phase.began, tid: &id,
                              actionName: "ControllerJoystick", keyName: key)
         } else if mode == .FLOATING {
+            cancelPendingFloatTransition()
+            let generation = touchGeneration
+            latestFloatPoint = point
             Toucher.touchcam(point: self.center, phase: UITouch.Phase.began, tid: &id,
                              actionName: "ControllerJoystick", keyName: key)
-            PlayInput.touchQueue.asyncAfter(deadline: .now() + 0.04, qos: .userInitiated) { [weak self] in
-                guard let self = self, self.id != nil else {
+            guard id != nil else { return }
+            isInFloatDelayWindow = true
+            let workItem = DispatchWorkItem(qos: .userInitiated) { [weak self] in
+                guard let self,
+                      self.touchGeneration == generation,
+                      self.begun,
+                      self.id != nil else {
                     return
                 }
-                Toucher.touchcam(point: point, phase: UITouch.Phase.moved, tid: &self.id,
+                self.isInFloatDelayWindow = false
+                self.pendingFloatWorkItem = nil
+                Toucher.touchcam(point: self.latestFloatPoint, phase: UITouch.Phase.moved, tid: &self.id,
                                  actionName: "ControllerJoystick", keyName: self.key)
             }
+            pendingFloatWorkItem = workItem
+            PlayInput.touchQueue.asyncAfter(deadline: .now() + 0.04, execute: workItem)
         }
     }
 
@@ -232,6 +258,7 @@ class ContinuousJoystickAction: Action, @unchecked Sendable {
     func invalidate() {
         PlayInput.touchQueue.async { [weak self] in
             guard let self = self else { return }
+            self.cancelPendingFloatTransition()
             let endPoint = self.position
             self.begun = false
             self.position = self.center
@@ -249,6 +276,9 @@ class JoystickAction: Action, @unchecked Sendable {
     var mode: JoystickMode
     var id: Int?
     private var keyPressed = [Bool](repeating: false, count: 4)
+    private var touchGeneration: UInt64 = 0
+    private var pendingFloatWorkItem: DispatchWorkItem?
+    private var isInFloatDelayWindow = false
     init(keys: [Int], center: CGPoint, shift: CGFloat, mode: JoystickMode) {
         self.keys = keys
         self.center = center
@@ -278,9 +308,17 @@ class JoystickAction: Action, @unchecked Sendable {
             mode: data.mode ?? Joystick.defaultMode)
     }
 
+    private func cancelPendingFloatTransition() {
+        pendingFloatWorkItem?.cancel()
+        pendingFloatWorkItem = nil
+        isInFloatDelayWindow = false
+        touchGeneration &+= 1
+    }
+
     func invalidate() {
         PlayInput.touchQueue.async { [weak self] in
             guard let self = self else { return }
+            self.cancelPendingFloatTransition()
             self.keyPressed = [Bool](repeating: false, count: 4)
             self.touch = self.center
             Toucher.touchcam(point: self.center, phase: UITouch.Phase.ended, tid: &self.id,
@@ -337,13 +375,16 @@ class JoystickAction: Action, @unchecked Sendable {
         let moving = id != nil
         if atCenter() {
             if moving {
+                cancelPendingFloatTransition()
                 Toucher.touchcam(point: touch, phase: UITouch.Phase.ended, tid: &id,
                                  actionName: "KeyboardJoystick", keyName: "Keyboard")
             }
         } else {
             if moving {
-                Toucher.touchcam(point: touch, phase: UITouch.Phase.moved, tid: &id,
-                                 actionName: "KeyboardJoystick", keyName: "Keyboard")
+                if !isInFloatDelayWindow {
+                    Toucher.touchcam(point: touch, phase: UITouch.Phase.moved, tid: &id,
+                                     actionName: "KeyboardJoystick", keyName: "Keyboard")
+                }
             } else {
                 begin()
             }
@@ -352,15 +393,25 @@ class JoystickAction: Action, @unchecked Sendable {
 
     func handleFree() {
         handleCommon {
+            cancelPendingFloatTransition()
+            let generation = touchGeneration
             Toucher.touchcam(point: self.center, phase: UITouch.Phase.began, tid: &id,
                              actionName: "KeyboardJoystick", keyName: "Keyboard")
-            PlayInput.touchQueue.asyncAfter(deadline: .now() + 0.04, qos: .userInitiated) { [weak self] in
-                guard let self = self, self.id != nil else {
+            guard id != nil else { return }
+            isInFloatDelayWindow = true
+            let workItem = DispatchWorkItem(qos: .userInitiated) { [weak self] in
+                guard let self,
+                      self.touchGeneration == generation,
+                      self.id != nil else {
                     return
                 }
+                self.isInFloatDelayWindow = false
+                self.pendingFloatWorkItem = nil
                 Toucher.touchcam(point: self.touch, phase: UITouch.Phase.moved, tid: &self.id,
                                  actionName: "KeyboardJoystick", keyName: "Keyboard")
-            } // end closure
+            }
+            pendingFloatWorkItem = workItem
+            PlayInput.touchQueue.asyncAfter(deadline: .now() + 0.04, execute: workItem)
         }
     }
 

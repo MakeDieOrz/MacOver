@@ -76,24 +76,26 @@ final class Toast {
         let txt = NSMutableAttributedString(string: text.reduce(into: heading, { result, string in
             result += string
         }))
+        let headingLength = heading.utf16.count
         var messageLength = 0
         var highlight = false
         for msg in text {
-            txt.addAttribute(.foregroundColor, value: highlight ? UIColor.cyan: UIColor.white,
-                             range: NSRange(location: heading.count + messageLength, length: msg.count))
+            let msgLength = msg.utf16.count
+            txt.addAttribute(.foregroundColor, value: highlight ? UIColor.cyan : UIColor.white,
+                             range: NSRange(location: headingLength + messageLength, length: msgLength))
             highlight = !highlight
-            messageLength += msg.count
+            messageLength += msgLength
         }
         let style = NSMutableParagraphStyle()
         style.alignment = .center
         txt.addAttribute(.paragraphStyle, value: style,
-                         range: NSRange(location: 0, length: heading.count + messageLength))
+                         range: NSRange(location: 0, length: headingLength + messageLength))
         txt.addAttribute(.font, value: UIFont.systemFont(ofSize: 28, weight: .bold),
-                         range: NSRange(location: 0, length: heading.count))
+                         range: NSRange(location: 0, length: headingLength))
         txt.addAttribute(.foregroundColor, value: UIColor.white,
-                         range: NSRange(location: 0, length: heading.count))
+                         range: NSRange(location: 0, length: headingLength))
         txt.addAttribute(.font, value: UIFont.systemFont(ofSize: 28),
-                         range: NSRange(location: heading.count, length: messageLength))
+                         range: NSRange(location: headingLength, length: messageLength))
         return txt
     }
 

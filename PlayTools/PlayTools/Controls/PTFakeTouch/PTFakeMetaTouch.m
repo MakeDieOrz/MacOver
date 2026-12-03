@@ -17,6 +17,8 @@
 #import <os/lock.h>
 #include <string.h>
 
+extern __attribute__((visibility("hidden"))) void pt_register_swizzled_imp(const void *hook_imp, const void *orig_imp);
+
 #define PT_MAX_FAKE_TOUCHES 64U
 #define PT_MOVE_DEADZONE_PT 0.25
 
@@ -93,9 +95,10 @@ static void pt_flush_main_touches(void) {
             s_mainTouches[i] = nil;
             s_mainGenerations[i] = 0;
             s_mainLastPoint[i] = CGPointZero;
-        } else if (p == UITouchPhaseBegan) {
-            // Do not let a "began" appear twice across consecutive events.
-            [t pm_kif_setPhaseAndUpdateTimestamp:UITouchPhaseMoved fingerIndex:i];
+        } else if (p == UITouchPhaseBegan || p == UITouchPhaseMoved) {
+            // Transition non-ended touches to Stationary after flush so idle fingers
+            // do not repeatedly emit Began or Moved on subsequent events.
+            [t pm_kif_setPhaseAndUpdateTimestamp:UITouchPhaseStationary fingerIndex:i];
         }
     }
 
@@ -354,6 +357,10 @@ static void eventSendCallback(void *info) {
     CFRunLoopSourceSignal(s_source);
     CFRunLoopWakeUp(s_mainLoop);
     return isTerminal ? -1 : pointId;
+}
+
++ (void)registerSwizzledIMP:(uintptr_t)hookIMP originalIMP:(uintptr_t)origIMP {
+    pt_register_swizzled_imp((const void *)hookIMP, (const void *)origIMP);
 }
 
 @end

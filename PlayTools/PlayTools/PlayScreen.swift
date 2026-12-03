@@ -353,7 +353,7 @@ public final class PlayScreen: NSObject, @unchecked Sendable {
             state.lastAppliedStrictFitViewportKey = decision.nextAppliedFitScreenKey
             return decision.shouldApply
         }
-        if shouldApplySize {
+        if shouldApplySize && (isStrict || !self.resizable) {
             akInterface.setWindowContentSize?(targetSize)
         }
         let settingsData = PlaySettings.shared.settingsData

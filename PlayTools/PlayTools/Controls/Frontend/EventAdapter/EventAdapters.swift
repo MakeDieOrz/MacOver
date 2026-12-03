@@ -10,13 +10,15 @@ import Foundation
 // This is a builder class for event adapters
 
 public class EventAdapters {
+    static let sharedKeyboardState = TouchscreenKeyboardState()
+    static let sharedControllerState = TouchscreenControllerState()
 
     static func keyboard(controlMode: ControlModeLiteral) -> KeyboardEventAdapter {
         switch controlMode {
         case  .off, .textInput:
             return TransparentKeyboardEventAdapter()
         case .cameraRotate, .arbitraryClick:
-            return TouchscreenKeyboardEventAdapter()
+            return TouchscreenKeyboardEventAdapter(state: sharedKeyboardState)
         case .editor:
             return EditorKeyboardEventAdapter()
         }
@@ -39,10 +41,10 @@ public class EventAdapters {
 
     static func controller(controlMode: ControlModeLiteral) -> ControllerEventAdapter {
         switch controlMode {
-        case .off:
+        case .off, .textInput:
             return TransparentControllerEventAdapter()
-        case .textInput, .cameraRotate, .arbitraryClick:
-            return TouchscreenControllerEventAdapter()
+        case .cameraRotate, .arbitraryClick:
+            return TouchscreenControllerEventAdapter(state: sharedControllerState)
         case .editor:
             return EditorControllerEventAdapter()
         }
