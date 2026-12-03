@@ -81,9 +81,8 @@ if [[ "${CHECK_FORMAT}" -eq 1 ]]; then
     "${REPO_ROOT}/PlayTools/CoverUseBridge/CoverUseBridge.h"
     "${REPO_ROOT}/PlayTools/CoverUseBridge/CoverUseBridge.m"
   )
-  for fmt_file in "${CURATED_FORMAT_FILES[@]}"; do
-    xcrun clang-format --style="file:${REPO_ROOT}/.clang-format" --dry-run --Werror "${fmt_file}"
-  done
+  CLANG_FORMAT_BIN="$(xcrun --find clang-format)"
+  "${CLANG_FORMAT_BIN}" --style="file:${REPO_ROOT}/.clang-format" --dry-run --Werror "${CURATED_FORMAT_FILES[@]}"
   CLANG_TIDY_BIN="$(command -v clang-tidy || true)"
   if [[ -z "${CLANG_TIDY_BIN}" && -x "/opt/homebrew/opt/llvm/bin/clang-tidy" ]]; then
     CLANG_TIDY_BIN="/opt/homebrew/opt/llvm/bin/clang-tidy"
@@ -96,6 +95,11 @@ if [[ "${CHECK_FORMAT}" -eq 1 ]]; then
   fi
 fi
 
+ANALYZE_CACHE_ARGS=()
+if [[ -n "${COMPILATION_CACHE_CAS_PATH:-}" ]]; then
+  ANALYZE_CACHE_ARGS+=("COMPILATION_CACHE_CAS_PATH=${COMPILATION_CACHE_CAS_PATH}")
+fi
+
 echo "==> Running Clang Static Analyzer on PlayTools (Mac Catalyst arm64)..."
 xcodebuild \
   -project "${REPO_ROOT}/PlayTools/PlayTools.xcodeproj" \
@@ -106,11 +110,13 @@ xcodebuild \
   ARCHS=arm64 \
   ONLY_ACTIVE_ARCH=YES \
   COMPILER_INDEX_STORE_ENABLE=NO \
+  CLANG_ENABLE_COMPILE_CACHE=NO \
   CLANG_ANALYZER_OUTPUT=text \
   CLANG_ANALYZER_LOCALIZABILITY_NONLOCALIZED=NO \
   CODE_SIGN_IDENTITY=- \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGNING_ALLOWED=NO \
+  ${ANALYZE_CACHE_ARGS[@]+"${ANALYZE_CACHE_ARGS[@]}"} \
   analyze 2>&1 | tee "${LOG_FILE}"
 
 echo "==> Checking analyzer diagnostics for PlayTools sources..."

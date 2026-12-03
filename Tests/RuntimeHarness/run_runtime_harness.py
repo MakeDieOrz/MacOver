@@ -32,7 +32,7 @@ import threading
 import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 
 MOCK_PLUGIN_C = r"""
@@ -4554,13 +4554,133 @@ def write_test_settings_plist(isolated_home: Path, bundle_id: str) -> Path:
     return plist_path
 
 
-def build_mock_app(work_dir: Path, playtools_fw: Path) -> Path:
-    tool_env = os.environ.copy()
-    if "DEVELOPER_DIR" not in tool_env and Path("/Applications/Xcode.app/Contents/Developer").is_dir():
-        tool_env["DEVELOPER_DIR"] = "/Applications/Xcode.app/Contents/Developer"
-    sdk_path = run_cmd(["xcrun", "--sdk", "macosx", "--show-sdk-path"], env=tool_env).stdout.strip()
+_SDK_PATH_LOCK = threading.Lock()
+_SDK_PATH_CACHE: dict[str, str] = {}
+
+
+class BinaryBuildCache:
+    """Content-addressed binary cache for harness C/ObjC compilation outputs."""
+
+    def __init__(self, cache_dir: Optional[Path], playtools_fw: Path) -> None:
+        self.cache_dir = cache_dir
+        self.playtools_fw = playtools_fw
+        self._lock = threading.Lock()
+        self._clang_version_cache: dict[str, str] = {}
+        self._playtools_fingerprint: Optional[str] = None
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def clang_version(self, tool_env: dict[str, str]) -> str:
+        dev_key = tool_env.get("DEVELOPER_DIR", "")
+        with self._lock:
+            cached = self._clang_version_cache.get(dev_key)
+            if cached is not None:
+                return cached
+        ver = run_cmd(["xcrun", "clang", "--version"], env=tool_env).stdout.strip()
+        with self._lock:
+            self._clang_version_cache[dev_key] = ver
+        return ver
+
+    def playtools_fingerprint(self) -> str:
+        with self._lock:
+            if self._playtools_fingerprint is not None:
+                return self._playtools_fingerprint
+        bin_path = self.playtools_fw / "PlayTools"
+        st = bin_path.stat()
+        tool_env = os.environ.copy()
+        if "DEVELOPER_DIR" not in tool_env and Path("/Applications/Xcode.app/Contents/Developer").is_dir():
+            tool_env["DEVELOPER_DIR"] = "/Applications/Xcode.app/Contents/Developer"
+        otool_out = run_cmd(["xcrun", "otool", "-l", str(bin_path)], env=tool_env).stdout
+        uuids = [line.strip() for line in otool_out.splitlines() if "uuid " in line]
+        header_hashes: list[str] = []
+        headers_dir = self.playtools_fw / "Headers"
+        if headers_dir.is_dir():
+            for hdr in sorted(headers_dir.rglob("*")):
+                if hdr.is_file():
+                    hst = hdr.stat()
+                    header_hashes.append(f"{hdr.name}:{hst.st_size}:{hst.st_mtime_ns}")
+        fp_payload = json.dumps({
+            "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "uuids": uuids,
+            "headers": header_hashes,
+        }, sort_keys=True)
+        fp = hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()
+        with self._lock:
+            self._playtools_fingerprint = fp
+        return fp
+
+    def compile_cached(
+        self,
+        tool_env: dict[str, str],
+        flags: list[str],
+        source_file: Path,
+        output_file: Path,
+        depends_on_playtools: bool = True,
+    ) -> Path:
+        if self.cache_dir is None:
+            run_cmd(["xcrun", "clang", *flags, str(source_file), "-o", str(output_file)], env=tool_env)
+            return output_file
+
+        hasher = hashlib.sha256()
+        hasher.update(self.clang_version(tool_env).encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(json.dumps(flags, separators=(",", ":")).encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(source_file.read_bytes())
+        hasher.update(b"\0")
+        if depends_on_playtools:
+            hasher.update(self.playtools_fingerprint().encode("utf-8"))
+        else:
+            hasher.update(b"no-playtools")
+
+        cache_key = hasher.hexdigest()
+        cached_bin = self.cache_dir / f"{cache_key}_{output_file.name}"
+        if cached_bin.is_file():
+            output_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(cached_bin, output_file)
+            os.chmod(output_file, 0o755)
+            return output_file
+
+        run_cmd(["xcrun", "clang", *flags, str(source_file), "-o", str(output_file)], env=tool_env)
+        tmp_path = self.cache_dir / f".tmp.{cache_key}.{os.getpid()}.{threading.get_ident()}"
+        try:
+            shutil.copy2(output_file, tmp_path)
+            os.chmod(tmp_path, 0o755)
+            os.replace(tmp_path, cached_bin)
+        except OSError:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        return output_file
+
+
+def _compile_harness_binary(
+    build_cache: Optional[BinaryBuildCache],
+    tool_env: dict[str, str],
+    flags: list[str],
+    source_file: Path,
+    output_file: Path,
+    depends_on_playtools: bool = True,
+) -> Path:
+    if build_cache is not None:
+        return build_cache.compile_cached(
+            tool_env,
+            flags,
+            source_file,
+            output_file,
+            depends_on_playtools=depends_on_playtools,
+        )
+    run_cmd(["xcrun", "clang", *flags, str(source_file), "-o", str(output_file)], env=tool_env)
+    return output_file
+
+
+def build_mock_app(
+    work_dir: Path,
+    playtools_fw: Path,
+    build_cache: Optional[BinaryBuildCache] = None,
+) -> Path:
+    tool_env, sdk_path, fw_parent = resolve_sdk_and_tool_env(playtools_fw)
     ios_support_fw = f"{sdk_path}/System/iOSSupport/System/Library/Frameworks"
-    fw_parent = str(playtools_fw.parent)
 
     app_dir = work_dir / "MockTarget.app"
     plugins_dir = app_dir / "Frameworks/UserPlugins"
@@ -4588,15 +4708,20 @@ def build_mock_app(work_dir: Path, playtools_fw: Path) -> Path:
     plugin_c = work_dir / "MockUserPlugin.c"
     plugin_c.write_text(MOCK_PLUGIN_C, encoding="utf-8")
     plugin_dylib = plugins_dir / "MockUserPlugin.dylib"
-    run_cmd([
-        "xcrun", "clang", "-dynamiclib",
-        "-target", "arm64-apple-ios15.0-macabi",
-        "-isysroot", sdk_path,
-        "-O2", "-Wall", "-Wextra",
-        "-install_name", "@rpath/MockUserPlugin.dylib",
-        str(plugin_c),
-        "-o", str(plugin_dylib),
-    ], env=tool_env)
+    _compile_harness_binary(
+        build_cache,
+        tool_env,
+        [
+            "-dynamiclib",
+            "-target", "arm64-apple-ios15.0-macabi",
+            "-isysroot", sdk_path,
+            "-O2", "-Wall", "-Wextra",
+            "-install_name", "@rpath/MockUserPlugin.dylib",
+        ],
+        plugin_c,
+        plugin_dylib,
+        depends_on_playtools=False,
+    )
     run_cmd(["codesign", "--force", "--sign", "-", str(plugin_dylib)], env=tool_env)
 
     # PlayTools default PlayToolsVersion lookup reads CFBundleShortVersionString from PlayTools.framework
@@ -4620,27 +4745,32 @@ def build_mock_app(work_dir: Path, playtools_fw: Path) -> Path:
     target_m = work_dir / "MockTarget.m"
     target_m.write_text(MOCK_TARGET_M, encoding="utf-8")
     target_bin = app_dir / "MockTarget"
-    run_cmd([
-        "xcrun", "clang", "-fobjc-arc", "-fmodules", "-O2",
-        "-target", "arm64-apple-ios15.0-macabi",
-        "-isysroot", sdk_path,
-        "-iframework", ios_support_fw,
-        "-F", fw_parent,
-        "-framework", "Foundation",
-        "-framework", "CoreMotion",
-        "-framework", "CoreText",
-        "-framework", "QuartzCore",
-        "-framework", "Security",
-        "-framework", "UIKit",
-        "-framework", "WebKit",
-        "-framework", "PlayTools",
-        "-Wl,-U,_pt_is_registered_hidden_module",
-        "-Wl,-U,_pt_is_registered_hidden_class",
-        "-Wl,-rpath,@executable_path/Frameworks",
-        f"-Wl,-rpath,{fw_parent}",
-        str(target_m),
-        "-o", str(target_bin),
-    ], env=tool_env)
+    _compile_harness_binary(
+        build_cache,
+        tool_env,
+        [
+            "-fobjc-arc", "-fmodules", "-O2",
+            "-target", "arm64-apple-ios15.0-macabi",
+            "-isysroot", sdk_path,
+            "-iframework", ios_support_fw,
+            "-F", fw_parent,
+            "-framework", "Foundation",
+            "-framework", "CoreMotion",
+            "-framework", "CoreText",
+            "-framework", "QuartzCore",
+            "-framework", "Security",
+            "-framework", "UIKit",
+            "-framework", "WebKit",
+            "-framework", "PlayTools",
+            "-Wl,-U,_pt_is_registered_hidden_module",
+            "-Wl,-U,_pt_is_registered_hidden_class",
+            "-Wl,-rpath,@executable_path/Frameworks",
+            f"-Wl,-rpath,{fw_parent}",
+        ],
+        target_m,
+        target_bin,
+        depends_on_playtools=True,
+    )
     run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(app_dir)], env=tool_env)
     return target_bin
 
@@ -4679,7 +4809,13 @@ def resolve_sdk_and_tool_env(playtools_fw: Path) -> tuple[dict[str, str], str, s
     tool_env = os.environ.copy()
     if "DEVELOPER_DIR" not in tool_env and Path("/Applications/Xcode.app/Contents/Developer").is_dir():
         tool_env["DEVELOPER_DIR"] = "/Applications/Xcode.app/Contents/Developer"
-    sdk_path = run_cmd(["xcrun", "--sdk", "macosx", "--show-sdk-path"], env=tool_env).stdout.strip()
+    dev_key = tool_env.get("DEVELOPER_DIR", "")
+    with _SDK_PATH_LOCK:
+        sdk_path = _SDK_PATH_CACHE.get(dev_key)
+    if sdk_path is None:
+        sdk_path = run_cmd(["xcrun", "--sdk", "macosx", "--show-sdk-path"], env=tool_env).stdout.strip()
+        with _SDK_PATH_LOCK:
+            _SDK_PATH_CACHE[dev_key] = sdk_path
     return tool_env, sdk_path, str(playtools_fw.parent)
 
 
@@ -4797,6 +4933,7 @@ def run_scenarios(
     selected_scenarios: Optional[set[int]] = None,
     jobs: int = 1,
     cover_use_bridge: Optional[Path] = None,
+    build_cache: Optional[BinaryBuildCache] = None,
 ) -> list[ScenarioResult]:
     selected = selected_scenarios if selected_scenarios is not None else set(range(1, 19))
     results: list[ScenarioResult] = []
@@ -6160,18 +6297,22 @@ int main(void) {
 }
 ''', encoding="utf-8")
         two_bin = two_app_dir / "MockTwoTable"
-        run_cmd([
-            "xcrun", "clang", "-fobjc-arc", "-fmodules", "-O2",
-            "-target", "arm64-apple-ios13.1-macabi",
-            "-Wl,-no_fixup_chains",
-            "-isysroot", sdk_path13,
-            "-F", fw_parent13,
-            "-framework", "Foundation",
-            "-framework", "PlayTools",
-            f"-Wl,-rpath,{fw_parent13}",
-            str(two_c),
-            "-o", str(two_bin),
-        ], env=tool_env13)
+        _compile_harness_binary(
+            build_cache,
+            tool_env13,
+            [
+                "-fobjc-arc", "-fmodules", "-O2",
+                "-target", "arm64-apple-ios13.1-macabi",
+                "-Wl,-no_fixup_chains",
+                "-isysroot", sdk_path13,
+                "-F", fw_parent13,
+                "-framework", "Foundation",
+                "-framework", "PlayTools",
+                f"-Wl,-rpath,{fw_parent13}",
+            ],
+            two_c,
+            two_bin,
+        )
         run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(two_app_dir)], env=tool_env13)
 
         otool_l = run_cmd(["xcrun", "otool", "-lv", str(two_bin)], env=tool_env13).stdout
@@ -6660,20 +6801,24 @@ int main(int argc, char **argv) {
 }
 ''', encoding="utf-8")
         mitm_bin = mitm_app_dir / "MockMITM"
-        run_cmd([
-            "xcrun", "clang", "-fobjc-arc", "-fmodules", "-O2",
-            "-target", "arm64-apple-ios26.0-macabi",
-            "-isysroot", sdk_path14,
-            "-F", fw_parent14,
-            "-framework", "Foundation",
-            "-framework", "Security",
-            "-framework", "CFNetwork",
-            "-framework", "Network",
-            "-Wl,-needed_framework,PlayTools",
-            f"-Wl,-rpath,{fw_parent14}",
-            str(mitm_m),
-            "-o", str(mitm_bin),
-        ], env=tool_env14)
+        _compile_harness_binary(
+            build_cache,
+            tool_env14,
+            [
+                "-fobjc-arc", "-fmodules", "-O2",
+                "-target", "arm64-apple-ios26.0-macabi",
+                "-isysroot", sdk_path14,
+                "-F", fw_parent14,
+                "-framework", "Foundation",
+                "-framework", "Security",
+                "-framework", "CFNetwork",
+                "-framework", "Network",
+                "-Wl,-needed_framework,PlayTools",
+                f"-Wl,-rpath,{fw_parent14}",
+            ],
+            mitm_m,
+            mitm_bin,
+        )
         run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(mitm_app_dir)], env=tool_env14)
 
         isolated_root_14 = work_dir / "IsolatedHome14"
@@ -7846,32 +7991,36 @@ int main(int argc, char **argv) {
 ''', encoding="utf-8")
 
         w5_bin = w5_app_dir / "MockWave5"
-        run_cmd([
-            "xcrun", "clang", "-fobjc-arc", "-fblocks", "-O2", "-w",
-            "-target", "arm64-apple-ios14.0-macabi",
-            "-isysroot", sdk_path15,
-            "-iframework", ios_sup_fw15,
-            "-F", fw_parent15,
-            "-framework", "Foundation",
-            "-framework", "UIKit",
-            "-framework", "Metal",
-            "-framework", "IOKit",
-            "-framework", "AudioToolbox",
-            "-framework", "CoreText",
-            "-framework", "CoreMotion",
-            "-framework", "CoreHaptics",
-            "-framework", "AVFoundation",
-            "-framework", "GameController",
-            "-framework", "LocalAuthentication",
-            "-framework", "JavaScriptCore",
-            "-framework", "WebKit",
-            "-framework", "Network",
-            "-framework", "SystemConfiguration",
-            "-Wl,-needed_framework,PlayTools",
-            f"-Wl,-rpath,{fw_parent15}",
-            str(w5_m),
-            "-o", str(w5_bin),
-        ], env=tool_env15)
+        _compile_harness_binary(
+            build_cache,
+            tool_env15,
+            [
+                "-fobjc-arc", "-fblocks", "-O2", "-w",
+                "-target", "arm64-apple-ios14.0-macabi",
+                "-isysroot", sdk_path15,
+                "-iframework", ios_sup_fw15,
+                "-F", fw_parent15,
+                "-framework", "Foundation",
+                "-framework", "UIKit",
+                "-framework", "Metal",
+                "-framework", "IOKit",
+                "-framework", "AudioToolbox",
+                "-framework", "CoreText",
+                "-framework", "CoreMotion",
+                "-framework", "CoreHaptics",
+                "-framework", "AVFoundation",
+                "-framework", "GameController",
+                "-framework", "LocalAuthentication",
+                "-framework", "JavaScriptCore",
+                "-framework", "WebKit",
+                "-framework", "Network",
+                "-framework", "SystemConfiguration",
+                "-Wl,-needed_framework,PlayTools",
+                f"-Wl,-rpath,{fw_parent15}",
+            ],
+            w5_m,
+            w5_bin,
+        )
         run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(w5_app_dir)], env=tool_env15)
 
         isolated_root_15 = work_dir / "IsolatedHome15"
@@ -8241,20 +8390,24 @@ int main(int argc, char *argv[]) {
 ''', encoding="utf-8")
 
         b16_bin = b16_app_dir / "MockBridge"
-        run_cmd([
-            "xcrun", "clang", "-fobjc-arc", "-fmodules", "-O2", "-w",
-            "-target", "arm64-apple-ios15.0-macabi",
-            "-isysroot", sdk_path16,
-            "-iframework", ios_sup_fw16,
-            "-F", fw_parent16,
-            "-framework", "Foundation",
-            "-framework", "UIKit",
-            "-Wl,-needed_framework,PlayTools",
-            "-Wl,-rpath,@executable_path/Frameworks",
-            f"-Wl,-rpath,{fw_parent16}",
-            str(b16_m),
-            "-o", str(b16_bin),
-        ], env=tool_env16)
+        _compile_harness_binary(
+            build_cache,
+            tool_env16,
+            [
+                "-fobjc-arc", "-fmodules", "-O2", "-w",
+                "-target", "arm64-apple-ios15.0-macabi",
+                "-isysroot", sdk_path16,
+                "-iframework", ios_sup_fw16,
+                "-F", fw_parent16,
+                "-framework", "Foundation",
+                "-framework", "UIKit",
+                "-Wl,-needed_framework,PlayTools",
+                "-Wl,-rpath,@executable_path/Frameworks",
+                f"-Wl,-rpath,{fw_parent16}",
+            ],
+            b16_m,
+            b16_bin,
+        )
         run_cmd(["codesign", "--force", "--sign", "-", str(b16_plugins / "CoverUseBridge.dylib")], env=tool_env16)
         run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b16_app_dir)], env=tool_env16)
 
@@ -8684,20 +8837,24 @@ int main(int argc, char *argv[]) {
 ''', encoding="utf-8")
 
         b17_bin = b17_app_dir / "MockTelemetry"
-        run_cmd([
-            "xcrun", "clang", "-fobjc-arc", "-fmodules", "-O2", "-w",
-            "-target", "arm64-apple-ios15.0-macabi",
-            "-isysroot", sdk_path17,
-            "-iframework", ios_sup_fw17,
-            "-F", fw_parent17,
-            "-framework", "Foundation",
-            "-framework", "UIKit",
-            "-Wl,-needed_framework,PlayTools",
-            "-Wl,-rpath,@executable_path/Frameworks",
-            f"-Wl,-rpath,{fw_parent17}",
-            str(b17_m),
-            "-o", str(b17_bin),
-        ], env=tool_env17)
+        _compile_harness_binary(
+            build_cache,
+            tool_env17,
+            [
+                "-fobjc-arc", "-fmodules", "-O2", "-w",
+                "-target", "arm64-apple-ios15.0-macabi",
+                "-isysroot", sdk_path17,
+                "-iframework", ios_sup_fw17,
+                "-F", fw_parent17,
+                "-framework", "Foundation",
+                "-framework", "UIKit",
+                "-Wl,-needed_framework,PlayTools",
+                "-Wl,-rpath,@executable_path/Frameworks",
+                f"-Wl,-rpath,{fw_parent17}",
+            ],
+            b17_m,
+            b17_bin,
+        )
         run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b17_app_dir)], env=tool_env17)
 
         iso_root_17 = work_dir / "IsolatedHome17"
@@ -9067,24 +9224,28 @@ int main(void) {
 ''', encoding="utf-8")
 
         b18_bin = b18_app_dir / "MockSimulation"
-        run_cmd([
-            "xcrun", "clang", "-fobjc-arc", "-arch", "arm64",
-            "-target", "arm64-apple-ios18.0-macabi",
-            "-isysroot", sdk_path18,
-            "-iframework", ios_sup_fw18,
-            "-F", fw_parent18,
-            "-framework", "Foundation",
-            "-framework", "CoreLocation",
-            "-framework", "AVFoundation",
-            "-framework", "CoreMedia",
-            "-framework", "CoreVideo",
-            "-framework", "WebKit",
-            "-Wl,-needed_framework,PlayTools",
-            "-Wl,-rpath,@executable_path/Frameworks",
-            f"-Wl,-rpath,{fw_parent18}",
-            str(b18_m),
-            "-o", str(b18_bin),
-        ], env=tool_env18)
+        _compile_harness_binary(
+            build_cache,
+            tool_env18,
+            [
+                "-fobjc-arc", "-arch", "arm64",
+                "-target", "arm64-apple-ios18.0-macabi",
+                "-isysroot", sdk_path18,
+                "-iframework", ios_sup_fw18,
+                "-F", fw_parent18,
+                "-framework", "Foundation",
+                "-framework", "CoreLocation",
+                "-framework", "AVFoundation",
+                "-framework", "CoreMedia",
+                "-framework", "CoreVideo",
+                "-framework", "WebKit",
+                "-Wl,-needed_framework,PlayTools",
+                "-Wl,-rpath,@executable_path/Frameworks",
+                f"-Wl,-rpath,{fw_parent18}",
+            ],
+            b18_m,
+            b18_bin,
+        )
         run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b18_app_dir)], env=tool_env18)
 
         # Minimal valid 2x2 white PNG
@@ -9547,35 +9708,39 @@ int main(int argc, const char *argv[]) {
 ''', encoding="utf-8")
 
         b19_bin = b19_app_dir / "MockFrameworkCompat"
-        run_cmd([
-            "xcrun", "clang", "-fobjc-arc", "-arch", "arm64",
-            "-target", "arm64-apple-ios18.0-macabi",
-            "-isysroot", sdk_path19,
-            "-iframework", ios_sup_fw19,
-            "-F", fw_parent19,
-            "-framework", "Foundation",
-            "-framework", "UIKit",
-            "-framework", "CloudKit",
-            "-framework", "CoreData",
-            "-framework", "HealthKit",
-            "-framework", "PushKit",
-            "-framework", "BackgroundTasks",
-            "-framework", "GameKit",
-            "-framework", "AuthenticationServices",
-            "-framework", "StoreKit",
-            "-framework", "PassKit",
-            "-framework", "NetworkExtension",
-            "-framework", "CallKit",
-            "-framework", "AdSupport",
-            "-framework", "AppTrackingTransparency",
-            "-framework", "UserNotifications",
-            "-framework", "Security",
-            "-Wl,-needed_framework,PlayTools",
-            "-Wl,-rpath,@executable_path/Frameworks",
-            f"-Wl,-rpath,{fw_parent19}",
-            str(b19_m),
-            "-o", str(b19_bin),
-        ], env=tool_env19)
+        _compile_harness_binary(
+            build_cache,
+            tool_env19,
+            [
+                "-fobjc-arc", "-arch", "arm64",
+                "-target", "arm64-apple-ios18.0-macabi",
+                "-isysroot", sdk_path19,
+                "-iframework", ios_sup_fw19,
+                "-F", fw_parent19,
+                "-framework", "Foundation",
+                "-framework", "UIKit",
+                "-framework", "CloudKit",
+                "-framework", "CoreData",
+                "-framework", "HealthKit",
+                "-framework", "PushKit",
+                "-framework", "BackgroundTasks",
+                "-framework", "GameKit",
+                "-framework", "AuthenticationServices",
+                "-framework", "StoreKit",
+                "-framework", "PassKit",
+                "-framework", "NetworkExtension",
+                "-framework", "CallKit",
+                "-framework", "AdSupport",
+                "-framework", "AppTrackingTransparency",
+                "-framework", "UserNotifications",
+                "-framework", "Security",
+                "-Wl,-needed_framework,PlayTools",
+                "-Wl,-rpath,@executable_path/Frameworks",
+                f"-Wl,-rpath,{fw_parent19}",
+            ],
+            b19_m,
+            b19_bin,
+        )
         run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b19_app_dir)], env=tool_env19)
 
         iso_root_19 = work_dir / "IsolatedHome19"
@@ -10231,28 +10396,32 @@ int main(int argc, const char *argv[]) {
 ''', encoding="utf-8")
 
         b20_bin = b20_app_dir / "MockV15Hardening"
-        run_cmd([
-            "xcrun", "clang", "-fobjc-arc", "-arch", "arm64",
-            "-target", "arm64-apple-ios18.0-macabi",
-            "-isysroot", sdk_path20,
-            "-iframework", ios_sup_fw20,
-            "-F", fw_parent20,
-            "-framework", "Foundation",
-            "-framework", "CoreFoundation",
-            "-framework", "UIKit",
-            "-framework", "WebKit",
-            "-framework", "CloudKit",
-            "-framework", "HealthKit",
-            "-framework", "IOKit",
-            "-framework", "Metal",
-            "-framework", "NetworkExtension",
-            "-framework", "StoreKit",
-            "-Wl,-needed_framework,PlayTools",
-            "-Wl,-rpath,@executable_path/Frameworks",
-            f"-Wl,-rpath,{fw_parent20}",
-            str(b20_m),
-            "-o", str(b20_bin),
-        ], env=tool_env20)
+        _compile_harness_binary(
+            build_cache,
+            tool_env20,
+            [
+                "-fobjc-arc", "-arch", "arm64",
+                "-target", "arm64-apple-ios18.0-macabi",
+                "-isysroot", sdk_path20,
+                "-iframework", ios_sup_fw20,
+                "-F", fw_parent20,
+                "-framework", "Foundation",
+                "-framework", "CoreFoundation",
+                "-framework", "UIKit",
+                "-framework", "WebKit",
+                "-framework", "CloudKit",
+                "-framework", "HealthKit",
+                "-framework", "IOKit",
+                "-framework", "Metal",
+                "-framework", "NetworkExtension",
+                "-framework", "StoreKit",
+                "-Wl,-needed_framework,PlayTools",
+                "-Wl,-rpath,@executable_path/Frameworks",
+                f"-Wl,-rpath,{fw_parent20}",
+            ],
+            b20_m,
+            b20_bin,
+        )
         run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b20_app_dir)], env=tool_env20)
 
         # Also build a minimal binary WITHOUT CloudKit linked to verify PTCompat* hiding & _objc_msgForward handlesURLScheme guard
@@ -10312,20 +10481,24 @@ int main(int argc, const char *argv[]) {
 }
 ''', encoding="utf-8")
         b20_min_bin = b20_min_app / "MockV15Min"
-        run_cmd([
-            "xcrun", "clang", "-fobjc-arc", "-arch", "arm64",
-            "-target", "arm64-apple-ios18.0-macabi",
-            "-isysroot", sdk_path20,
-            "-iframework", ios_sup_fw20,
-            "-F", fw_parent20,
-            "-framework", "Foundation",
-            "-framework", "WebKit",
-            "-Wl,-needed_framework,PlayTools",
-            "-Wl,-rpath,@executable_path/Frameworks",
-            f"-Wl,-rpath,{fw_parent20}",
-            str(b20_min_m),
-            "-o", str(b20_min_bin),
-        ], env=tool_env20)
+        _compile_harness_binary(
+            build_cache,
+            tool_env20,
+            [
+                "-fobjc-arc", "-arch", "arm64",
+                "-target", "arm64-apple-ios18.0-macabi",
+                "-isysroot", sdk_path20,
+                "-iframework", ios_sup_fw20,
+                "-F", fw_parent20,
+                "-framework", "Foundation",
+                "-framework", "WebKit",
+                "-Wl,-needed_framework,PlayTools",
+                "-Wl,-rpath,@executable_path/Frameworks",
+                f"-Wl,-rpath,{fw_parent20}",
+            ],
+            b20_min_m,
+            b20_min_bin,
+        )
         run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b20_min_app)], env=tool_env20)
 
         iso_root_20 = work_dir / "IsolatedHome20"
@@ -10407,9 +10580,7 @@ int main(int argc, const char *argv[]) {
         )
         return [(20, res20, [f"  Scenario 20 payload: {payload20}"])]
 
-    tasks = []
-    if selected & {1, 2, 3}:
-        tasks.append(run_chain_1_to_3)
+    task_entries: list[tuple[float, Callable[[], list[tuple[int, ScenarioResult, list[str]]]]]] = []
     runners = {
         4: run_s4,
         5: run_s5,
@@ -10429,9 +10600,33 @@ int main(int argc, const char *argv[]) {
         19: run_s19,
         20: run_s20,
     }
+    # Longest-Job-First priority weights (higher = longer expected duration)
+    ljf_weights = {
+        14: 95.0,
+        16: 92.0,
+        15: 90.0,
+        18: 85.0,
+        20: 82.0,
+        19: 80.0,
+        17: 70.0,
+        13: 55.0,
+        5: 30.0,
+        6: 29.0,
+        7: 25.0,
+        9: 24.0,
+        10: 23.0,
+        11: 22.0,
+        12: 21.0,
+        4: 15.0,
+        8: 10.0,
+    }
+    if selected & {1, 2, 3}:
+        task_entries.append((100.0, run_chain_1_to_3))
     for sid in sorted(selected):
         if sid in runners:
-            tasks.append(runners[sid])
+            task_entries.append((ljf_weights.get(sid, 10.0), runners[sid]))
+    task_entries.sort(key=lambda entry: entry[0], reverse=True)
+    tasks = [entry[1] for entry in task_entries]
 
     collected: list[tuple[int, ScenarioResult, list[str]]] = []
     max_workers = max(1, min(jobs, len(tasks))) if tasks else 1
@@ -10455,7 +10650,8 @@ int main(int argc, const char *argv[]) {
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    default_jobs = min(6, max(2, os.cpu_count() or 4))
+    default_jobs = min(10, max(2, os.cpu_count() or 4))
+    default_build_cache = os.environ.get("MACOVER_HARNESS_CACHE") or "/tmp/playtools-harness-build-cache"
     parser = argparse.ArgumentParser(description="PlayTools headless runtime test harness.")
     parser.add_argument(
         "--playtools-framework",
@@ -10480,6 +10676,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         help=f"Maximum parallel scenario workers (default: {default_jobs}; use 1 for serial).",
     )
     parser.add_argument(
+        "--build-cache-dir",
+        default=default_build_cache,
+        help=f"Content-addressed binary build cache directory (default: {default_build_cache}; pass 'none' to disable).",
+    )
+    parser.add_argument(
         "--json",
         dest="json_path",
         default=None,
@@ -10498,6 +10699,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         cover_use_bridge = resolve_cover_use_bridge(repo_root, playtools_fw, args.cover_use_bridge)
         print(f"Using CoverUseBridge.dylib: {cover_use_bridge}")
 
+    raw_cache_dir = (args.build_cache_dir or "").strip()
+    cache_dir: Optional[Path] = None
+    if raw_cache_dir and raw_cache_dir.lower() != "none":
+        cache_dir = Path(raw_cache_dir).expanduser().resolve()
+    build_cache = BinaryBuildCache(cache_dir, playtools_fw)
+
     work_dir = Path(tempfile.mkdtemp(prefix="playtools-harness-"))
     diag_log = Path("/tmp/PlayTools-app.makedie.harness.mockapp.log")
     results: list[ScenarioResult] = []
@@ -10505,7 +10712,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         needs_mock_app = bool(selected_scenarios & set(range(1, 13)))
-        target_bin = build_mock_app(work_dir, playtools_fw) if needs_mock_app else None
+        target_bin = build_mock_app(work_dir, playtools_fw, build_cache=build_cache) if needs_mock_app else None
         results = run_scenarios(
             target_bin,
             playtools_fw,
@@ -10514,6 +10721,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             selected_scenarios=selected_scenarios,
             jobs=max(1, args.jobs),
             cover_use_bridge=cover_use_bridge,
+            build_cache=build_cache,
         )
     finally:
         if diag_log.exists():

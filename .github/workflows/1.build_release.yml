@@ -37,6 +37,15 @@ jobs:
           restore-keys: |
             xcode-spm-xcode27-
 
+      - name: Cache Xcode compilation cache (CAS)
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/xcode-cas
+          key: xcode-cas-xcode27-release-${{ hashFiles('Config/*.xcconfig', '**/Package.resolved', 'PlayCover/**', 'PlayCoverHelper/**', 'PlayTools/**', 'Packages/PlayCoverModules/**') }}
+          restore-keys: |
+            xcode-cas-xcode27-release-
+            xcode-cas-xcode27-
+
       - name: Resolve version tag
         id: tag_version
         shell: bash
@@ -60,6 +69,13 @@ jobs:
             -configuration Release \
             -derivedDataPath "${RUNNER_TEMP}/dd-release" \
             -clonedSourcePackagesDirPath "${RUNNER_TEMP}/spm-packages" \
+            COMPILATION_CACHE_CAS_PATH="${RUNNER_TEMP}/xcode-cas" \
+            COMPILATION_CACHE_ENABLE_CACHING=YES \
+            COMPILATION_CACHE_KEEP_CAS_DIRECTORY=YES \
+            CLANG_ENABLE_PREFIX_MAPPING=YES \
+            CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES \
+            SWIFT_ENABLE_PREFIX_MAPPING=YES \
+            SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=NO \
             COMPILER_INDEX_STORE_ENABLE=NO \
             DEBUG_INFORMATION_FORMAT=dwarf \
             CODE_SIGN_IDENTITY="-" \
