@@ -28,7 +28,7 @@
     ·
     <a href="https://github.com/MakeDieOrz/MacOver/issues">Issues</a>
     ·
-    <a href="./PlayTools/README.md">PlayTools 技術ドキュメント (EN)</a>
+    <a href="./PlayTools/README.ja.md">PlayTools 技術ドキュメント</a>
     <br />
     <a href="./README.md">English</a>
     ·
@@ -40,21 +40,30 @@
 
 MacOver は [PlayCover](https://github.com/PlayCover/PlayCover) および [PlayTools](https://github.com/PlayCover/PlayTools) を土台に、**Apple Silicon + macOS 26 Tahoe 以降**向けに UI・コンテナ分離・ランタイム仮想化・ビルド構成を全面的に作り直したフォークです。
 
-CPU エミュレーションを使わず Mac Catalyst と注入ランタイム `PlayTools` で ARM64 バイナリをそのまま実行するため、ネイティブに近いパフォーマンスを維持したまま、キーマッピング・マウス/コントローラー操作・表示解像度やフレームレート制御・アプリ単位のネットワーク制御・独立キーチェーン（`PlayChain`）が使えます。
+CPU エミュレーションを使わず Mac Catalyst と注入ランタイム `PlayTools` で ARM64 バイナリをそのまま実行し、**MacOver 1.1** ではシングルシェルの **Studio ワークスペース**、組み込み MITM ネットワークスタジオ、ローカル MCP 連携、暗号化キーチェーン（`KeyCover` / `PlayChain`）、きめ細かなサンドボックス権限制御を統合しています。
 
 ![MacOver ライトモード](./images/light.png#gh-light-mode-only)
 ![MacOver ダークモード](./images/dark.png#gh-dark-mode-only)
 
-## 本家 PlayCover との違い
+## Studio UI プレビュー
 
-| 項目 | 本家 PlayCover | MacOver |
+![MacOver 1.1 Studio ワークスペース（ライト）](./images/studio-workspace-light.png#gh-light-mode-only)
+![MacOver 1.1 Studio ワークスペース（ダーク）](./images/studio-workspace-dark.png#gh-dark-mode-only)
+
+| App Stage ワークベンチ | Network & MITM Studio |
+| --- | --- |
+| ![MacOver 1.1 App Stage（ライト）](./images/studio-stage-light.png#gh-light-mode-only)![MacOver 1.1 App Stage（ダーク）](./images/studio-stage-dark.png#gh-dark-mode-only) | ![MacOver 1.1 Network Studio（ライト）](./images/studio-network-light.png#gh-light-mode-only)![MacOver 1.1 Network Studio（ダーク）](./images/studio-network-dark.png#gh-dark-mode-only) |
+
+## MacOver 1.1 の特徴と本家 PlayCover との違い
+
+| 項目 | 本家 PlayCover | MacOver 1.1 |
 | --- | --- | --- |
-| **UI と macOS 対応** | 旧 SwiftUI レイアウト、モーダルで UI がブロックされやすい | macOS 26+ の Liquid Glass（`GlassEffectContainer`）でライブラリ・設定画面・ライブプレビュー・プリセット・GPU ピクセル予算メーターを再設計。アラートも非同期キューの Sheet 化 |
-| **共存性とデータ分離** | `io.playcover.PlayCover` と共通パス `~/Library/Frameworks/PlayTools.framework` を占有 | `app.makedie.MacOver` 配下に完全分離。`PlayTools.framework` も `~/Library/Containers/app.makedie.MacOver/Frameworks/` へ独立配置し、`KeyCover` / `PlayChain` / `app.makedie.MacOver.Helper` も別管理。**既存の PlayCover 環境を上書きしません** |
-| **ランタイム仮想化と検出回避** | 基本的な `PlayTools` フック中心 | C/ObjC 層の FS・dyld・システム情報仮想化（`PTFSVirtualizer`、`PTDyldVirtualizer`、`PTSystemSpoofer`）を強化。MacOver・PlayCover 両方の痕跡を隠蔽し、macOS 26/27 向けの `reportedIOSVersion` 偽装、ダイレクトタッチ操作、マルチウィンドウ座標ルーティング、アプリ別 URL ブロックに対応 |
-| **クラッシュ復旧とプラグイン** | 起動時クラッシュは手動対処、dylib 管理は最小限 | 起動 3 秒以内の異常終了を検知して次回自動でセーフモード起動する `PTSafeMode` を搭載。`UserPlugins` は `PluginManifest.json` 検証＋動的隠蔽登録（`PTRegistration`）に対応。移行前自動バックアップ（`PlayedAppleDBBackup`）と `PLAYTOOLS_DEBUG_LOG=1` のシステムコール追跡も利用可能 |
-| **リポジトリとビルド** | PlayCover / PlayTools が別リポジトリで Carthage や外部パッチが必要 | モノレポ統合済み。`PlayCover.xcworkspace` だけで `MacOver.app`・`PlayCoverHelper`・`PlayTools.framework`・`AKInterface.bundle`・外部依存ゼロの SwiftPM 群（`Packages/PlayCoverModules`）を一括ビルド |
-| **権限昇格と自動テスト** | ヘルパー運用に有料署名が前提、テスト整備が限定的 | 署名済みビルドでは `SMAppService` 経由の XPC Helper、Ad-hoc ビルドでは AppleScript 昇格へ自動フォールバック。ユニットテスト 121 件・Clang 静的解析 0 警告・ヘッドレス Catalyst 実行ハーネスを CI で検証 |
+| **統合 Studio UI** | 旧 SwiftUI 分割レイアウト＋UI を止めるモーダル | macOS 26+ ネイティブ Liquid Glass によるシングルシェル **Studio**（`StudioRootView`、`StudioRail`、`StudioLiveDockHost`、`StudioCommandBar`、`StudioAppStageView`、`StudioCommandCenterView`、`StudioFleetMonitorView`、`NetworkStudioView`、`StudioStoreView`、`StudioDiagnosticsConsoleView`）。1.0 の旧分割 UI を廃止 |
+| **ネットワーク & MITM** | 基本的なホスト遮断のみ | アプリ別の HTTP/HTTPS/WebSocket MITM キャプチャ＆プロキシ（`PlayCoverNetwork` + `CPlayCoverNetRules`）、アプリ単位で分離された独自 Root CA、書き換え/Mock/リダイレクト/障害注入ルール、Dry-Run テスター、cURL・HAR 1.2 エクスポート |
+| **MCP & 自動化連携** | AI / エージェント連携なし | `127.0.0.1` 限定で `0600` トークン保護されたローカル MCP サーバー（`PlayCoverMCP`、`macover-mcp`）、アクセシビリティ＋任意有効の 60Hz `CoverUseBridge`、低トークンなアプリ別カスタム MCP 拡張（`agent-plugin/macover-cover-use`） |
+| **共存性とデータ分離** | `io.playcover.PlayCover` と共通パス `~/Library/Frameworks/PlayTools.framework` を占有 | `app.makedie.MacOver` 配下に完全分離。`PlayTools.framework` 同梱、AES-GCM 暗号化 `KeyCover` + `PlayChain` SQLite WAL、`SecureContainerFS`、個別サンドボックス権限設定、`app.makedie.MacOver.Helper` を別管理 |
+| **仮想化と検出回避** | 基本的な `PlayTools` フック中心 | モジュール化された C/ObjC サブシステム（`PTFSVirtualizer`、`PTDyldVirtualizer`、`PTSystemSpoofer`、任意有効の ARM64 `svc #0x80` インライン捕捉 `PTSvcInterceptor`）、厳格エミュレーションモード、仮想カメラ（`PTVirtualCameraFeed` 画像/QR/ループ動画）、仮想位置情報（`PTLocationVirtualizer`）、スレッドレス共有メモリ計測（`PTTelemetryShm` / `PlayCoverTelemetry`） |
+| **復旧・多言語・CI** | クラッシュ時は手動対処、翻訳は一部のみ | 3 秒以内の異常終了を検知して次回セーフモード起動する `PTSafeMode`、`PluginManifest.json` + `PTRegistration` 動的隠蔽、**全 21 言語**完全ローカライズ（`ar, ca, da, de, en, es, fa, fr, hi, id, it, ja, ko, pt-BR, ro, ru, tr, uk, vi, zh-Hans, zh-Hant`）、`./ci/fast_check.sh --full`＋Clang 静的解析＋ヘッドレス実行ハーネス |
 
 ## インストール
 
@@ -85,7 +94,10 @@ Xcode（macOS 26 SDK 以降）が必要です。ヘッドレス実行ハーネ�
 `PlayCover.xcworkspace` を Xcode で開くか、リポジトリ直下で以下を実行します（`xcode-select` が CommandLineTools を向いている環境では `DEVELOPER_DIR` を付けたまま実行してください）。
 
 ```sh
-# 1. オフライン SwiftPM モジュールテスト（PlayCoverCore / PlayCoverMachO / PlayCoverSandbox / PlayCoverUI）
+# 0. フル CI 検証を一括実行（SwiftLint、C 単体テスト、SwiftPM テスト、Clang 静的解析、Xcode PlayCoverTests、RuntimeHarness）
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer ./ci/fast_check.sh --full
+
+# 1. オフライン SwiftPM モジュールテスト（Packages/PlayCoverModules）
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --package-path Packages/PlayCoverModules
 
 # 2. Xcode テストスイート全体（PlayCoverMachOTests / PlayCoverCoreTests / PlayToolsTests）
@@ -96,7 +108,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO \
   test
 
-# 3. Release 版 MacOver.app のビルド（PlayCoverHelper と PlayTools.framework を同梱）
+# 3. Release 版 MacOver.app のビルド（PlayCoverHelper・macover-mcp・PlayTools.framework を同梱）
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   -workspace PlayCover.xcworkspace \
   -scheme PlayCover \
@@ -115,7 +127,7 @@ python3 Tests/RuntimeHarness/run_runtime_harness.py \
 
 ### 関連ドキュメント
 
-- `PlayTools` のフック仕様・Safe Mode・`PluginManifest.json`・`PLAYTOOLS_DEBUG_LOG=1` トレース：[PlayTools/README.md](./PlayTools/README.md)（[简体中文](./PlayTools/README.zh-CN.md)）
+- `PlayTools` のサブシステム・Safe Mode・`CoverUseBridge`・`PluginManifest.json`・`PLAYTOOLS_DEBUG_LOG=1` トレース：[PlayTools/README.ja.md](./PlayTools/README.ja.md)（[English](./PlayTools/README.md) · [简体中文](./PlayTools/README.zh-CN.md)）
 - ホスト側ワークスペースとモジュール構成：[PlayCover/Documentation.docc/Documentation.md](./PlayCover/Documentation.docc/Documentation.md)
 
 ## ライセンス

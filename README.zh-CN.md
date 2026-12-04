@@ -40,21 +40,30 @@
 
 MacOver 是基于 [PlayCover](https://github.com/PlayCover/PlayCover) 和 [PlayTools](https://github.com/PlayCover/PlayTools) 深度重构的衍生分支，专门面向 **Apple Silicon + macOS 26 Tahoe 及更新系统**。
 
-原理上依旧走 Mac Catalyst + 注入 `PlayTools` 原生执行 ARM64 代码，不经过指令集模拟，跑起来接近原生性能；在此基础上把界面、容器隔离、运行时反检测、崩溃兜底和工程构建整套重写了一遍。
+原理上依旧走 Mac Catalyst + 注入 `PlayTools` 原生执行 ARM64 代码，不经过指令集模拟，跑起来接近原生性能；在 **1.1 版本**中全面采用单壳层 **Studio 工作区**，内置 MITM 网络工作台、本地 MCP 自动化服务、`KeyCover` 加密钥匙串存储、精细化沙盒权限控制以及更完整的运行时虚拟化能力。
 
 ![MacOver 浅色界面](./images/light.png#gh-light-mode-only)
 ![MacOver 深色界面](./images/dark.png#gh-dark-mode-only)
 
-## 和原版 PlayCover 有什么区别？
+## Studio 界面预览
 
-| 对比维度 | 原版 PlayCover | MacOver |
+![MacOver 1.1 Studio 主工作区（浅色）](./images/studio-workspace-light.png#gh-light-mode-only)
+![MacOver 1.1 Studio 主工作区（深色）](./images/studio-workspace-dark.png#gh-dark-mode-only)
+
+| 应用工作台（App Stage） | 网络与 MITM 工作台 |
+| --- | --- |
+| ![MacOver 1.1 应用工作台（浅色）](./images/studio-stage-light.png#gh-light-mode-only)![MacOver 1.1 应用工作台（深色）](./images/studio-stage-dark.png#gh-dark-mode-only) | ![MacOver 1.1 网络工作台（浅色）](./images/studio-network-light.png#gh-light-mode-only)![MacOver 1.1 网络工作台（深色）](./images/studio-network-dark.png#gh-dark-mode-only) |
+
+## 1.1 版本亮点与原版 PlayCover 对比
+
+| 对比维度 | 原版 PlayCover | MacOver 1.1 |
 | --- | --- | --- |
-| **界面与系统适配** | 旧版 SwiftUI 布局，弹窗容易阻塞主线程 | 按 macOS 26+ 原生 Liquid Glass（`GlassEffectContainer`）重写应用库、配置栏、实时预览、场景预设和 GPU 像素预算条，弹窗改为队列式异步 Sheet |
-| **多版本共存隔离** | 固定占用 `io.playcover.PlayCover` 和全局 `~/Library/Frameworks/PlayTools.framework` | 整套独立在 `app.makedie.MacOver` 下，连 `PlayTools.framework` 也放在自己的 `~/Library/Containers/app.makedie.MacOver/Frameworks/` 里，另配独立 `KeyCover`、`PlayChain` 和 `app.makedie.MacOver.Helper`，**装 MacOver 不会把原来的 PlayCover 覆盖坏** |
-| **反检测与系统虚拟化** | 基础版 `PlayTools` Hook | 重写加固的 C/ObjC 文件系统、dyld 和系统属性虚拟化（`PTFSVirtualizer`、`PTDyldVirtualizer`、`PTSystemSpoofer`），同时隐藏 MacOver 与 PlayCover 路径痕迹；支持针对 macOS 26/27 自定义 `reportedIOSVersion`；新增鼠标直触、多窗口命中路由以及按应用生效的 URL 网络规则 |
-| **稳定性与插件机制** | 启动闪退只能手动排查，dylib 注入缺少校验 | 内置 `PTSafeMode`，3 秒内启动崩溃后下次自动进安全模式避开死循环；`UserPlugins` 引入 `PluginManifest.json` 校验与动态模块隐藏注册（`PTRegistration`）；旧数据库升级前由 `PlayedAppleDBBackup` 自动快照；支持 `PLAYTOOLS_DEBUG_LOG=1` 抓系统调用追踪 |
-| **源码结构与构建** | PlayCover / PlayTools 分仓库维护，依赖 Carthage 和手工补丁 | 单仓库一体化：`PlayCover.xcworkspace` 直接编出 `MacOver.app`、`PlayCoverHelper`、`PlayTools.framework`、`AKInterface.bundle` 和零第三方依赖的 SwiftPM 模块（`Packages/PlayCoverModules`） |
-| **提权方式与测试覆盖** | 特权工具依赖正式签名，自动化测试薄弱 | 双轨提权：有 Developer ID 签名走 `SMAppService` XPC Helper，本地/Ad-hoc 签名自动回退 AppleScript 提权；配套 121 项单元测试、Clang 静态分析 0 告警及无头 Mac Catalyst 运行时实测套件 |
+| **统一 Studio 界面** | 旧版 SwiftUI 分栏布局，弹窗容易阻塞主线程 | 全面收敛为 macOS 26+ 原生 Liquid Glass 单壳层 **Studio**（`StudioRootView`、`StudioRail`、`StudioLiveDockHost`、`StudioCommandBar`、`StudioAppStageView`、`StudioCommandCenterView`、`StudioFleetMonitorView`、`NetworkStudioView`、`StudioStoreView`、`StudioDiagnosticsConsoleView`），正式移除 1.0 旧版分栏 UI |
+| **网络与 MITM 工作台** | 仅支持基础主机列表屏蔽 | 内置按应用生效的 HTTP/HTTPS/WebSocket MITM 抓包与代理（`PlayCoverNetwork` + `CPlayCoverNetRules`），单应用隔离自定义 Root CA、重写/Mock/重定向/故障注入规则、Dry-Run 测试器与 cURL / HAR 1.2 导出 |
+| **MCP 与自动化桥接** | 无 AI / Agent 集成能力 | 本地回环 `127.0.0.1` MCP 服务器（`PlayCoverMCP`、`macover-mcp`）配合 `0600` 权限会话令牌，支持辅助功能与按需加载的 60Hz `CoverUseBridge`，支持低 Token 自定义应用扩展命令（`agent-plugin/macover-cover-use`） |
+| **多版本共存与安全隔离** | 固定占用 `io.playcover.PlayCover` 和全局 `~/Library/Frameworks/PlayTools.framework` | 整套独立在 `app.makedie.MacOver` 容器内，内置本地 `PlayTools.framework`、AES-GCM 加密 `KeyCover` + `PlayChain` SQLite WAL、`SecureContainerFS`、细粒度沙盒权限开关与独立 `app.makedie.MacOver.Helper` |
+| **反检测与运行时虚拟化** | 基础版 `PlayTools` Hook | 模块化 C/ObjC 子系统（`PTFSVirtualizer`、`PTDyldVirtualizer`、`PTSystemSpoofer`、可选 ARM64 `svc #0x80` 内联系统调用拦截 `PTSvcInterceptor`）、一键严格仿真模式、虚拟相机（`PTVirtualCameraFeed` 图片/二维码/视频循环）、虚拟定位（`PTLocationVirtualizer`）及无后台线程共享内存遥测（`PTTelemetryShm` / `PlayCoverTelemetry`） |
+| **稳定性、国际化与 CI** | 启动闪退手动排查；多语言翻译残缺 | `PTSafeMode` 3 秒内闪退自动恢复；`PluginManifest.json` 插件校验与 `PTRegistration` 隐藏注册；完整 **21 种语言** 本地化（`ar, ca, da, de, en, es, fa, fr, hi, id, it, ja, ko, pt-BR, ro, ru, tr, uk, vi, zh-Hans, zh-Hant`）；配套 `./ci/fast_check.sh --full` 全量流水线、Clang 静态分析与无头 Catalyst 实测套件 |
 
 ## 安装与使用
 
@@ -85,7 +94,10 @@ MacOver 把已安装应用、配置、键位、`PlayChain` 和 `PlayTools.framew
 可以直接用 Xcode 打开 `PlayCover.xcworkspace`，也可以在仓库根目录用命令行跑（如果本机 `xcode-select` 指向 CommandLineTools，请保留 `DEVELOPER_DIR`）：
 
 ```sh
-# 1. 运行离线 SwiftPM 模块单测（PlayCoverCore / PlayCoverMachO / PlayCoverSandbox / PlayCoverUI）
+# 0. 一键运行完整 CI 校验（SwiftLint、纯 C 单测、SwiftPM 单测、Clang 静态分析、Xcode 单测、RuntimeHarness）
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer ./ci/fast_check.sh --full
+
+# 1. 运行离线 SwiftPM 模块单测（Packages/PlayCoverModules）
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --package-path Packages/PlayCoverModules
 
 # 2. 运行完整 Xcode 单元测试（PlayCoverMachOTests / PlayCoverCoreTests / PlayToolsTests）
@@ -96,7 +108,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO \
   test
 
-# 3. 编译 Release 版 MacOver.app（自动打包 PlayCoverHelper 与 PlayTools.framework）
+# 3. 编译 Release 版 MacOver.app（自动打包 PlayCoverHelper、macover-mcp 与 PlayTools.framework）
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   -workspace PlayCover.xcworkspace \
   -scheme PlayCover \
@@ -115,7 +127,7 @@ python3 Tests/RuntimeHarness/run_runtime_harness.py \
 
 ### 更多文档
 
-- `PlayTools` 运行时 Hook、安全模式、`PluginManifest.json` 插件规范和 `PLAYTOOLS_DEBUG_LOG=1` 追踪：[PlayTools/README.zh-CN.md](./PlayTools/README.zh-CN.md)（[English](./PlayTools/README.md)）
+- `PlayTools` 运行时子系统、安全模式、`CoverUseBridge`、`PluginManifest.json` 插件规范和 `PLAYTOOLS_DEBUG_LOG=1` 追踪：[PlayTools/README.zh-CN.md](./PlayTools/README.zh-CN.md)（[English](./PlayTools/README.md) · [日本語](./PlayTools/README.ja.md)）
 - 宿主机工程与模块结构：[PlayCover/Documentation.docc/Documentation.md](./PlayCover/Documentation.docc/Documentation.md)
 
 ## 开源协议

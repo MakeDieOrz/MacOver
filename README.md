@@ -40,21 +40,30 @@
 
 MacOver is a heavily reworked fork of [PlayCover](https://github.com/PlayCover/PlayCover) and [PlayTools](https://github.com/PlayCover/PlayTools), built specifically for Apple Silicon Macs on **macOS 26 Tahoe and newer**.
 
-It executes iOS ARM64 binaries directly through Mac Catalyst and an injected `PlayTools` runtime—no CPU emulation—and wraps them with keyboard/mouse/controller mapping, display and frame-rate control, per-app network rules, isolated keychain storage (`PlayChain`), and runtime virtualization.
+It executes iOS ARM64 binaries directly through Mac Catalyst and an injected `PlayTools` runtime—no CPU emulation—and wraps them with a unified **Studio** workspace, keyboard/mouse/controller mapping, display and frame-rate control, built-in MITM Network Studio, local MCP automation, isolated encrypted keychain storage (`KeyCover` / `PlayChain`), and hardware/runtime virtualization.
 
 ![MacOver Light Showcase](./images/light.png#gh-light-mode-only)
 ![MacOver Dark Showcase](./images/dark.png#gh-dark-mode-only)
 
-## Why MacOver? (vs. Upstream PlayCover)
+## Studio UI Preview
 
-| Area | Upstream PlayCover | MacOver |
+![MacOver 1.1 Studio Workspace (Light)](./images/studio-workspace-light.png#gh-light-mode-only)
+![MacOver 1.1 Studio Workspace (Dark)](./images/studio-workspace-dark.png#gh-dark-mode-only)
+
+| App Stage Workbench | Network & MITM Studio |
+| --- | --- |
+| ![MacOver 1.1 App Stage (Light)](./images/studio-stage-light.png#gh-light-mode-only)![MacOver 1.1 App Stage (Dark)](./images/studio-stage-dark.png#gh-dark-mode-only) | ![MacOver 1.1 Network Studio (Light)](./images/studio-network-light.png#gh-light-mode-only)![MacOver 1.1 Network Studio (Dark)](./images/studio-network-dark.png#gh-dark-mode-only) |
+
+## What's New in MacOver 1.1 & Why MacOver?
+
+| Area | Upstream PlayCover | MacOver 1.1 |
 | --- | --- | --- |
-| **UI & macOS Target** | Older SwiftUI layout + blocking `NSAlert` popups | Native macOS 26+ Liquid Glass workspace (`GlassEffectContainer`), live config preview, scenario presets, GPU pixel-budget meter, and queued async sheets |
-| **Coexistence & Isolation** | Global `io.playcover.PlayCover` container and shared `~/Library/Frameworks/PlayTools.framework` | Fully isolated under `app.makedie.MacOver`, including container-local `~/Library/Containers/app.makedie.MacOver/Frameworks/PlayTools.framework`, separate `KeyCover` / `PlayChain`, and `app.makedie.MacOver.Helper` |
-| **Runtime & Anti-Detection** | Baseline `PlayTools` hooks | Hardened C/ObjC FS, dyld, and system-property virtualization (`PTFSVirtualizer`, `PTDyldVirtualizer`, `PTSystemSpoofer`), hides both MacOver and PlayCover traces, configurable `reportedIOSVersion` for macOS 26/27, direct-touch mouse & multi-window routing, per-app URL network rules |
-| **Crash Recovery & Plugins** | Manual troubleshooting on startup crash; unmanaged dylib injection | `PTSafeMode` catches early crashes (<3s) and automatically boots the next launch in Safe Mode; `UserPlugins` validated via `PluginManifest.json` with dynamic hidden-module registration (`PTRegistration`); `PlayedAppleDBBackup` snapshots legacy DBs before migration; `PLAYTOOLS_DEBUG_LOG=1` syscall tracing |
-| **Build & Codebase** | Split PlayCover / PlayTools repos with Carthage / external patches | Single `PlayCover.xcworkspace` builds `MacOver.app`, `PlayCoverHelper`, `PlayTools.framework`, `AKInterface.bundle`, and zero-dependency SwiftPM packages (`Packages/PlayCoverModules`) |
-| **Privilege Helper & Testing** | Requires paid signing for helper workflows; limited automated coverage | Dual-track privilege escalation (`SMAppService` XPC helper when signed, AppleScript admin fallback for ad-hoc builds); 121 unit tests, Clang Static Analyzer (0 warnings), and a headless Mac Catalyst runtime test harness |
+| **Unified Studio UI** | Legacy SwiftUI split view + blocking `NSAlert` popups | Single-shell macOS 26+ Liquid Glass **Studio** (`StudioRootView`, `StudioRail`, `StudioLiveDockHost`, `StudioCommandBar`, `StudioAppStageView`, `StudioCommandCenterView`, `StudioFleetMonitorView`, `NetworkStudioView`, `StudioStoreView`, `StudioDiagnosticsConsoleView`); Classic 1.0 split-view UI retired |
+| **Network & MITM Studio** | Basic host-list filtering only | Built-in per-app HTTP/HTTPS/WebSocket MITM capture & proxy (`PlayCoverNetwork` + `CPlayCoverNetRules`), isolated per-app root CA, rewrite/mock/redirect/fault rules, Dry-Run tester, cURL & HAR 1.2 export |
+| **MCP & Automation** | No AI / agent integration | Local loopback `127.0.0.1` MCP server (`PlayCoverMCP`, `macover-mcp`) with `0600` session token, Accessibility + opt-in 60Hz `CoverUseBridge`, custom low-token per-app MCP extensions (`agent-plugin/macover-cover-use`) |
+| **Coexistence & Isolation** | Global `io.playcover.PlayCover` container and shared `~/Library/Frameworks/PlayTools.framework` | Isolated under `app.makedie.MacOver`, container-local `PlayTools.framework`, AES-GCM `KeyCover` + `PlayChain` SQLite WAL, `SecureContainerFS`, granular Sandbox Permissions, and `app.makedie.MacOver.Helper` |
+| **Runtime & Anti-Detection** | Baseline `PlayTools` hooks | Modular C/ObjC subsystems (`PTFSVirtualizer`, `PTDyldVirtualizer`, `PTSystemSpoofer`, optional ARM64 `svc #0x80` `PTSvcInterceptor`), Strict Emulation Mode, Virtual Camera (`PTVirtualCameraFeed` image/QR/video loop), Virtual Location (`PTLocationVirtualizer`), zero-thread shared-memory telemetry (`PTTelemetryShm` / `PlayCoverTelemetry`) |
+| **Crash Recovery, i18n & CI** | Manual troubleshooting on crash; partial localizations | `PTSafeMode` early-crash (<3s) recovery, `PluginManifest.json` `UserPlugins` with `PTRegistration`, full **21-language** localization (`ar, ca, da, de, en, es, fa, fr, hi, id, it, ja, ko, pt-BR, ro, ru, tr, uk, vi, zh-Hans, zh-Hant`), `./ci/fast_check.sh --full` pipeline + Clang Static Analyzer + `RuntimeHarness` |
 
 ## Install
 
@@ -85,7 +94,10 @@ Requirements: Xcode (macOS 26 SDK or newer) and Python 3 (optional, for the head
 Open `PlayCover.xcworkspace` in Xcode, or run from the repository root (keep `DEVELOPER_DIR` if `xcode-select` points to CommandLineTools):
 
 ```sh
-# 1. Offline SwiftPM module tests (PlayCoverCore, PlayCoverMachO, PlayCoverSandbox, PlayCoverUI)
+# 0. One-command full CI validation (SwiftLint, Pure-C tests, SwiftPM tests, Clang Static Analyzer, Xcode PlayCoverTests, RuntimeHarness)
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer ./ci/fast_check.sh --full
+
+# 1. Offline SwiftPM module tests (Packages/PlayCoverModules)
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --package-path Packages/PlayCoverModules
 
 # 2. Full Xcode test suite (PlayCoverMachOTests, PlayCoverCoreTests, PlayToolsTests)
@@ -96,7 +108,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO \
   test
 
-# 3. Build Release MacOver.app (embeds PlayCoverHelper and PlayTools.framework)
+# 3. Build Release MacOver.app (embeds PlayCoverHelper, macover-mcp, and PlayTools.framework)
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   -workspace PlayCover.xcworkspace \
   -scheme PlayCover \
@@ -115,7 +127,7 @@ python3 Tests/RuntimeHarness/run_runtime_harness.py \
 
 ### Further Reading
 
-- Runtime hooks, Safe Mode, `PluginManifest.json` user plugins, and `PLAYTOOLS_DEBUG_LOG=1`: [PlayTools/README.md](./PlayTools/README.md) ([简体中文](./PlayTools/README.zh-CN.md))
+- `PlayTools` runtime subsystems, Safe Mode, `CoverUseBridge`, `PluginManifest.json` plugins, and `PLAYTOOLS_DEBUG_LOG=1`: [PlayTools/README.md](./PlayTools/README.md) ([简体中文](./PlayTools/README.zh-CN.md) · [日本語](./PlayTools/README.ja.md))
 - Host workspace & module layout: [PlayCover/Documentation.docc/Documentation.md](./PlayCover/Documentation.docc/Documentation.md)
 
 ## License
