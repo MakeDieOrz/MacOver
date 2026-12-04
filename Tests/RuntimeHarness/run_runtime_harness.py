@@ -5657,41 +5657,58 @@ def run_scenarios(
             f"  Scenario 7 absentBackups: {info7c}",
         ])]
 
-    # Scenario 8: Original iOS Mach-O executable in AppBackups -> vm_read_overwrite(mh0) matches DiskHeader byte-for-byte.
+    # Scenario 8: Original iOS Mach-O executable in AppBackups -> vm_read_overwrite(mh0) matches DiskHeader byte-for-byte,
+    # while spoofed LC_CODE_SIGNATURE stays bounded to the live binary's mapped __LINKEDIT span.
     def run_s8() -> list[tuple[int, ScenarioResult, list[str]]]:
         assert target_bin is not None
         t7 = time.monotonic()
         isolated_home_8 = work_dir / "IsolatedHome8"
         backup_dir_8 = isolated_home_8 / "Library/Containers/app.makedie.MacOver/AppBackups/app.makedie.harness.mockapp"
         backup_dir_8.mkdir(parents=True, exist_ok=True)
-        raw_exec_bytes = bytearray(target_bin.read_bytes())
-        # Patch first LC_BUILD_VERSION platform=6 (Catalyst) -> 2 (iOS) and inflate LC_CODE_SIGNATURE.datasize
-        # in the synthetic backup binary so both differ from the Catalyst binary on disk and in memory.
-        lc_pos = 32
-        magic_val, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", raw_exec_bytes, 0)
+        orig_exec_bytes = target_bin.read_bytes()
+        magic_val, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", orig_exec_bytes, 0)
         assert magic_val == 0xFEEDFACF
-        patched_backup_plat = False
-        patched_backup_cs = False
-        expected_backup_cs_size = 0
+
+        linkedit_fileoff: Optional[int] = None
+        linkedit_mapped_span: Optional[int] = None
+        orig_cs_offset: Optional[int] = None
+        cs_dataoff: Optional[int] = None
+        orig_cs_size = 0
+        plat_offset: Optional[int] = None
+        lc_pos = 32
         for _ in range(ncmds):
             if lc_pos + 8 > 32 + sizeofcmds:
                 break
-            cmd, cmdsize = struct.unpack_from("<II", raw_exec_bytes, lc_pos)
-            if cmd == 0x32 and cmdsize >= 24 and not patched_backup_plat:  # LC_BUILD_VERSION
-                struct.pack_into("<I", raw_exec_bytes, lc_pos + 8, 2)  # PLATFORM_IOS
-                patched_backup_plat = True
-            elif cmd == 0x1D and cmdsize >= 16 and not patched_backup_cs:  # LC_CODE_SIGNATURE
-                _, orig_cs_size = struct.unpack_from("<II", raw_exec_bytes, lc_pos + 8)
-                expected_backup_cs_size = orig_cs_size + 4096
-                struct.pack_into("<I", raw_exec_bytes, lc_pos + 12, expected_backup_cs_size)
-                raw_exec_bytes.extend(b"\x00" * 4096)
-                patched_backup_cs = True
+            cmd, cmdsize = struct.unpack_from("<II", orig_exec_bytes, lc_pos)
+            if cmd == 0x19 and cmdsize >= 72:  # LC_SEGMENT_64
+                segname = orig_exec_bytes[lc_pos + 8:lc_pos + 24].split(b"\x00", 1)[0]
+                if segname == b"__LINKEDIT":
+                    _, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", orig_exec_bytes, lc_pos + 24)
+                    rounded_file = (filesize + 16383) & ~16383
+                    linkedit_fileoff = fileoff
+                    linkedit_mapped_span = min(vmsize, rounded_file)
+            elif cmd == 0x32 and cmdsize >= 24 and plat_offset is None:  # LC_BUILD_VERSION
+                plat_offset = lc_pos + 8
+            elif cmd == 0x1D and cmdsize >= 16 and orig_cs_offset is None:  # LC_CODE_SIGNATURE
+                cs_dataoff, orig_cs_size = struct.unpack_from("<II", orig_exec_bytes, lc_pos + 8)
+                orig_cs_offset = lc_pos + 12
             lc_pos += cmdsize
-        assert patched_backup_plat
-        assert patched_backup_cs
+        assert linkedit_fileoff is not None and linkedit_mapped_span is not None
+        assert plat_offset is not None and orig_cs_offset is not None and cs_dataoff is not None
+        max_safe_cs_size = linkedit_mapped_span - (cs_dataoff - linkedit_fileoff)
+        expected_backup_cs_size = orig_cs_size + 128 if orig_cs_size + 128 <= max_safe_cs_size else orig_cs_size - 64
+        assert expected_backup_cs_size > 0 and expected_backup_cs_size != orig_cs_size
+
+        def make_patched_backup(cs_datasize: int) -> bytes:
+            raw = bytearray(orig_exec_bytes)
+            struct.pack_into("<I", raw, plat_offset, 2)  # PLATFORM_IOS
+            struct.pack_into("<I", raw, orig_cs_offset, cs_datasize)
+            extra = cs_datasize - orig_cs_size
+            if extra > 0:
+                raw.extend(b"\x00" * extra)
+            return bytes(raw)
+
         backup_exec_8 = backup_dir_8 / "executable"
-        backup_exec_8.write_bytes(bytes(raw_exec_bytes))
-        os.chmod(backup_exec_8, 0o755)
         with open(backup_dir_8 / "manifest.plist", "wb") as fp:
             plistlib.dump(
                 {
@@ -5703,25 +5720,33 @@ def run_scenarios(
                 fp,
             )
         plist8 = write_test_settings_plist(isolated_home_8, "app.makedie.harness.mockapp")
-        marker8a = work_dir / "marker_8a.txt"
-        env8 = make_env(
-            isolated_home_8,
-            plist8,
-            work_dir / "tmp_s8",
-            marker8a,
-            PLAYTOOLS_TEST_APP_BACKUPS_DIR=str(backup_dir_8),
-            HARNESS_GRACEFUL_EXIT="1",
-        )
-        proc8a = run_cmd([str(target_bin)], env=env8, check=False)
-        if proc8a.returncode != 0:
+
+        def run_s8_case(exec_bytes: bytes, marker_name: str) -> tuple[Optional[subprocess.CompletedProcess[str]], dict]:
+            backup_exec_8.write_bytes(exec_bytes)
+            os.chmod(backup_exec_8, 0o755)
+            env8 = make_env(
+                isolated_home_8,
+                plist8,
+                work_dir / "tmp_s8",
+                work_dir / marker_name,
+                PLAYTOOLS_TEST_APP_BACKUPS_DIR=str(backup_dir_8),
+                HARNESS_GRACEFUL_EXIT="1",
+            )
+            proc = run_cmd([str(target_bin)], env=env8, check=False)
+            if proc.returncode != 0:
+                return proc, {}
+            return None, parse_harness_json(proc.stdout)
+
+        # 8a: In-bounds backup LC_CODE_SIGNATURE spoof succeeds and preserves disk/memory parity.
+        fail_proc, info8a = run_s8_case(make_patched_backup(expected_backup_cs_size), "marker_8a.txt")
+        if fail_proc is not None:
             return [(8, ScenarioResult(
                 name="8. AppBackups Mach-O MemoryHeader vs DiskHeader byte parity",
                 passed=False,
                 duration_sec=time.monotonic() - t7,
-                details=f"Exit code {proc8a.returncode}\nstdout={proc8a.stdout}\nstderr={proc8a.stderr}",
+                details=f"Exit code {fail_proc.returncode}\nstdout={fail_proc.stdout}\nstderr={fail_proc.stderr}",
             ), [])]
-        info8a = parse_harness_json(proc8a.stdout)
-        checks8 = [
+        checks8a = [
             info8a["safeModeActive"] is False,
             info8a["diskHeaderPlatform"] == 2,
             info8a["machVmMh0Platform"] == 2,
@@ -5729,13 +5754,35 @@ def run_scenarios(
             info8a["diskCodeSigSize"] == expected_backup_cs_size,
             info8a["directMemCodeSigSize"] == expected_backup_cs_size,
         ]
+
+        # 8b: Oversized backup LC_CODE_SIGNATURE stays bounded to live mapped __LINKEDIT range.
+        oversized_cs_size = orig_cs_size + 65536
+        fail_proc_b, info8b = run_s8_case(make_patched_backup(oversized_cs_size), "marker_8b.txt")
+        if fail_proc_b is not None:
+            return [(8, ScenarioResult(
+                name="8. AppBackups Mach-O MemoryHeader vs DiskHeader byte parity",
+                passed=False,
+                duration_sec=time.monotonic() - t7,
+                details=(
+                    f"Exit code {fail_proc_b.returncode}\n"
+                    f"stdout={fail_proc_b.stdout}\nstderr={fail_proc_b.stderr}"
+                ),
+            ), [])]
+        checks8b = [
+            info8b["safeModeActive"] is False,
+            info8b["diskHeaderPlatform"] == 2,
+            info8b["diskHeaderMatchesMemory"] is True,
+            info8b["diskCodeSigSize"] == oversized_cs_size,
+            info8b["directMemCodeSigSize"] == orig_cs_size,
+        ]
+
         res8 = ScenarioResult(
             name="8. AppBackups Mach-O MemoryHeader vs DiskHeader byte parity",
-            passed=all(checks8),
+            passed=all(checks8a + checks8b),
             duration_sec=time.monotonic() - t7,
-            details=json.dumps(info8a, sort_keys=True),
+            details=json.dumps({"inBounds": info8a, "boundedGuard": info8b}, sort_keys=True),
         )
-        return [(8, res8, [f"  Scenario 8 payload: {info8a}"])]
+        return [(8, res8, [f"  Scenario 8 inBounds: {info8a}", f"  Scenario 8 boundedGuard: {info8b}"])]
 
     # Scenario 9: Opt-in inline ARM64 svc #0x80 brk patching + EXC_BREAKPOINT dispatch + Safe Mode passthrough.
     def run_s9() -> list[tuple[int, ScenarioResult, list[str]]]:
