@@ -2158,6 +2158,11 @@ struct ArchitectureAndHostTests {
             return result
         }
 
+        let requiredLanguages = [
+            "ar", "ca", "da", "de", "en", "es", "fa", "fr", "hi", "id", "it",
+            "ja", "ko", "pt-BR", "ro", "ru", "tr", "uk", "vi", "zh-Hans", "zh-Hant"
+        ]
+
         for catalogURL in catalogURLs {
             let data = try Data(contentsOf: catalogURL)
             let root = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -2172,6 +2177,16 @@ struct ArchitectureAndHostTests {
                 let enVal = try #require(enUnit["value"] as? String)
                 #expect(!enVal.isEmpty, "Empty en string for \(key)")
                 let enSpecs = normalizedFormatSpecifiers(in: enVal)
+
+                for requiredLang in requiredLanguages {
+                    let langObj = locs[requiredLang] as? [String: Any]
+                    let unit = langObj?["stringUnit"] as? [String: Any]
+                    let val = unit?["value"] as? String
+                    #expect(
+                        val?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+                        "Missing \(requiredLang) translation for \(key) in \(catalogURL.lastPathComponent)"
+                    )
+                }
 
                 for (lang, rawLang) in locs {
                     if let langObj = rawLang as? [String: Any],
@@ -2441,7 +2456,7 @@ struct ArchitectureAndHostTests {
             try Data("test".utf8).write(to: dir.appendingPathComponent(name))
         }
 
-        ConfigInfoPane.removeResidualPlayChainArtifacts(for: "com.example.game", in: dir)
+        StudioMaintenanceController.removeResidualPlayChainArtifacts(for: "com.example.game", in: dir)
 
         for name in targetFiles {
             let path = dir.appendingPathComponent(name).path

@@ -670,4 +670,8 @@ public enum PlayCoverRestartField: String, CaseIterable, Equatable, Hashable, Se
     case strictViewportScaleMode
     case runtimeTelemetry
     case sandboxPermissions
+
+    public var localizedKey: String {
+        "restart.field.\(rawValue)"
+    }
 }

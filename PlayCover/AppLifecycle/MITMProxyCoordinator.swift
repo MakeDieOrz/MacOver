@@ -56,6 +56,12 @@ final class MITMProxyCoordinator {
         capturedEntries[bundleID] = []
     }
 
+    func appendPreviewEntry(_ entry: MITMCaptureEntry) {
+        let store = captureStore(for: entry.bundleID)
+        store.append(entry)
+        capturedEntries[entry.bundleID] = store.entries()
+    }
+
     func exportHAR(for bundleID: String, redactSensitive: Bool = true) throws -> Data {
         try captureStore(for: bundleID).exportHAR(redactSensitive: redactSensitive)
     }

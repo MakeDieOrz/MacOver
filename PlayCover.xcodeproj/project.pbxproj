@@ -7,48 +7,48 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		BB1177B6B75ED2BEBBB48A7C /* V11TelemetryViewsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1196B86F63E4FA2FECEF73 /* V11TelemetryViewsTests.swift */; };
-		BB117CC57F5CF79EAA7988C7 /* V11StudioLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB112C1890E270DC1FF47961 /* V11StudioLayoutTests.swift */; };
-		BB11D637DCEE2349B4845917 /* V11SourceManagerPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB118092C7079BEC15EA69C9 /* V11SourceManagerPopover.swift */; };
-		BB11DAE9CDEA7B2342A700FD /* V11AppContextMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11481C44082EF55C2F626C /* V11AppContextMenu.swift */; };
-		BB113816DD8E54900367AD31 /* V11TrafficViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11BDBDEB7C51C3379D8668 /* V11TrafficViews.swift */; };
-		BB11AA010000000000000001 /* V11RewriteStudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11AA020000000000000001 /* V11RewriteStudio.swift */; };
-		BB11AA010000000000000002 /* V11ReplaySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11AA020000000000000002 /* V11ReplaySheet.swift */; };
-		BB11FAA92304E1A2AD9313C5 /* V11NetworkStudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1154AD70FABBFF6B04C911 /* V11NetworkStudioView.swift */; };
-		BB1146F5D94B548AFCF1CE9D /* V11StorageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB116AABD5D61E4BA8F4F0E0 /* V11StorageView.swift */; };
-		BB11F2C2CCA12BE034B9A0D0 /* V11ShieldMatrixView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11167771C76A6D27B47809 /* V11ShieldMatrixView.swift */; };
-		BB118B1B47B017AE00ADE562 /* V11PerformanceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB111C11199BD79CAF26A351 /* V11PerformanceView.swift */; };
-		BB1112860B6B2C94B56F350D /* V11FleetMonitorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB114DE90801FE5632EA0997 /* V11FleetMonitorView.swift */; };
-		BB11740B59ACE5B3C40830F2 /* V11CrashAttributionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11343CF16F5359F8159390 /* V11CrashAttributionView.swift */; };
-		BB11F3C310B31FAD60997F7C /* V11MCPConsoleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1116D0D6C870563363D9FB /* V11MCPConsoleView.swift */; };
+		BB1177B6B75ED2BEBBB48A7C /* StudioTelemetryViewsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1196B86F63E4FA2FECEF73 /* StudioTelemetryViewsTests.swift */; };
+		BB117CC57F5CF79EAA7988C7 /* StudioLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB112C1890E270DC1FF47961 /* StudioLayoutTests.swift */; };
+		BB11D637DCEE2349B4845917 /* StudioSourceManagerPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB118092C7079BEC15EA69C9 /* StudioSourceManagerPopover.swift */; };
+		BB11DAE9CDEA7B2342A700FD /* StudioAppContextMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11481C44082EF55C2F626C /* StudioAppContextMenu.swift */; };
+		BB113816DD8E54900367AD31 /* StudioTrafficViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11BDBDEB7C51C3379D8668 /* StudioTrafficViews.swift */; };
+		BB11AA010000000000000001 /* RewriteStudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11AA020000000000000001 /* RewriteStudio.swift */; };
+		BB11AA010000000000000002 /* StudioReplaySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11AA020000000000000002 /* StudioReplaySheet.swift */; };
+		BB11FAA92304E1A2AD9313C5 /* NetworkStudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1154AD70FABBFF6B04C911 /* NetworkStudioView.swift */; };
+		BB1146F5D94B548AFCF1CE9D /* StudioStorageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB116AABD5D61E4BA8F4F0E0 /* StudioStorageView.swift */; };
+		BB11F2C2CCA12BE034B9A0D0 /* StudioShieldMatrixView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11167771C76A6D27B47809 /* StudioShieldMatrixView.swift */; };
+		BB118B1B47B017AE00ADE562 /* StudioPerformanceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB111C11199BD79CAF26A351 /* StudioPerformanceView.swift */; };
+		BB1112860B6B2C94B56F350D /* StudioFleetMonitorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB114DE90801FE5632EA0997 /* StudioFleetMonitorView.swift */; };
+		BB11740B59ACE5B3C40830F2 /* StudioCrashAttributionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11343CF16F5359F8159390 /* StudioCrashAttributionView.swift */; };
+		BB11F3C310B31FAD60997F7C /* StudioMCPConsoleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1116D0D6C870563363D9FB /* StudioMCPConsoleView.swift */; };
 		BB1143686166FF18EBC985B1 /* MCCharts.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11C5EFA0D12DD21AD5A60D /* MCCharts.swift */; };
-		BB11969E1712964EF1FDE24E /* V11ControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11D50953312F892482A409 /* V11ControllerTests.swift */; };
-		BB1105B3CCF7CF9C0E370B43 /* V11RuleStudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1100C40064A1AD6E0F8E8C /* V11RuleStudio.swift */; };
-		BB1150135C2A8CE820C89008 /* V11NetworkSettingsCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11CB751ABE4B0E6191B090 /* V11NetworkSettingsCards.swift */; };
-		BB11BFDD14577D6E533DBE36 /* V11StageTabs.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB115A71206328E6C389E84F /* V11StageTabs.swift */; };
-		BB11302B16838F6CCE4DFFBA /* V11StageHeader.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11B67CF41D63F9157821DC /* V11StageHeader.swift */; };
-		BB11773C86A4C7BEE06D1733 /* V11RunConsoleTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB112E9C331C2091AC3DA8A7 /* V11RunConsoleTab.swift */; };
-		BB11331D17A022E36ADA1357 /* V11InfoTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1159EB2FA2C02034534B28 /* V11InfoTab.swift */; };
-		BB11BBFA3BBCD4D1FEC19CCD /* V11ConfigureTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB116C72F2649C21690FD732 /* V11ConfigureTab.swift */; };
-		BB11A1B6B402C8149982C90B /* V11AppStageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1113B8C1D111E2E1618B12 /* V11AppStageView.swift */; };
-		BB11AF68B036E4EBDF54261A /* V11ConfigControllers.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB113EA5A76DE768125EE13E /* V11ConfigControllers.swift */; };
-		BB11348EFC6CCBC419E97DB6 /* V11PluginCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11CB55C5FC8CFE7C7B3AC3 /* V11PluginCards.swift */; };
-		BB1194807D8C16B252CFC0E0 /* V11InputCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11D54281E68DB060206322 /* V11InputCards.swift */; };
-		BB11AE4371222609494F631A /* V11DisplayCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11EA02619F369F4D6905D5 /* V11DisplayCards.swift */; };
-		BB1120B6F21E05735CE17AAD /* V11DeviceCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB119B2CCDC2CE876A9C7DED /* V11DeviceCards.swift */; };
-		BB112FE06F6073F7F3675420 /* V11AdvancedCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB119FC1E7EA6E1868F42574 /* V11AdvancedCards.swift */; };
-		AA72F1122F00021100623C15 /* V11SimulationCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F1112F00021100623C15 /* V11SimulationCards.swift */; };
+		BB11969E1712964EF1FDE24E /* StudioControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11D50953312F892482A409 /* StudioControllerTests.swift */; };
+		BB1105B3CCF7CF9C0E370B43 /* RuleStudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1100C40064A1AD6E0F8E8C /* RuleStudio.swift */; };
+		BB1150135C2A8CE820C89008 /* StudioNetworkSettingsCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11CB751ABE4B0E6191B090 /* StudioNetworkSettingsCards.swift */; };
+		BB11BFDD14577D6E533DBE36 /* StudioStageTabs.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB115A71206328E6C389E84F /* StudioStageTabs.swift */; };
+		BB11302B16838F6CCE4DFFBA /* StudioStageHeader.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11B67CF41D63F9157821DC /* StudioStageHeader.swift */; };
+		BB11773C86A4C7BEE06D1733 /* StudioRunConsoleTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB112E9C331C2091AC3DA8A7 /* StudioRunConsoleTab.swift */; };
+		BB11331D17A022E36ADA1357 /* StudioInfoTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1159EB2FA2C02034534B28 /* StudioInfoTab.swift */; };
+		BB11BBFA3BBCD4D1FEC19CCD /* StudioConfigureTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB116C72F2649C21690FD732 /* StudioConfigureTab.swift */; };
+		BB11A1B6B402C8149982C90B /* StudioAppStageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1113B8C1D111E2E1618B12 /* StudioAppStageView.swift */; };
+		BB11AF68B036E4EBDF54261A /* StudioConfigControllers.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB113EA5A76DE768125EE13E /* StudioConfigControllers.swift */; };
+		BB11348EFC6CCBC419E97DB6 /* StudioPluginCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11CB55C5FC8CFE7C7B3AC3 /* StudioPluginCards.swift */; };
+		BB1194807D8C16B252CFC0E0 /* StudioInputCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11D54281E68DB060206322 /* StudioInputCards.swift */; };
+		BB11AE4371222609494F631A /* StudioDisplayCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11EA02619F369F4D6905D5 /* StudioDisplayCards.swift */; };
+		BB1120B6F21E05735CE17AAD /* StudioDeviceCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB119B2CCDC2CE876A9C7DED /* StudioDeviceCards.swift */; };
+		BB112FE06F6073F7F3675420 /* StudioAdvancedCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB119FC1E7EA6E1868F42574 /* StudioAdvancedCards.swift */; };
+		AA72F1122F00021100623C15 /* StudioSimulationCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F1112F00021100623C15 /* StudioSimulationCards.swift */; };
 		AA72F1142F00021200623C15 /* VirtualCameraMediaStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F1132F00021200623C15 /* VirtualCameraMediaStore.swift */; };
 		BB116F19E18A5B089D77EAF2 /* MCButtonStyles.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1174CD1DDD23F662708643 /* MCButtonStyles.swift */; };
-		BB11CAA0072306F2D3AA9845 /* V11StudioRail.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11DB946EEF4A1A32F7AD22 /* V11StudioRail.swift */; };
-		BB11573513E0A6CC1A611175 /* V11LiveDockContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1166AB81F93AD599B292C0 /* V11LiveDockContent.swift */; };
-		BB1182CB7DB3FE662CA803DD /* V11DropTargetOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11F70832EC9F3E3D5E658E /* V11DropTargetOverlay.swift */; };
-		BB114B34619105C0F333CBC2 /* V11CommandCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB111040C97DAAF87C88A76B /* V11CommandCatalog.swift */; };
-		BB1109BFB318D399F34026CA /* V11CommandBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1117FFBC5B5129F3EAFC86 /* V11CommandBar.swift */; };
-		BB1166CE236E559D753B6252 /* V11StoreItemQuickLook.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1189914CE6B76032AA8E9D /* V11StoreItemQuickLook.swift */; };
-		BB11FD6D7C135383C760C21D /* V11ContextDrawerContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11FAB6CD5334996815919E /* V11ContextDrawerContent.swift */; };
-		BB110E113C05022D4E837EF8 /* V11AppQuickLook.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1149D18D4CC3D40FFB3C40 /* V11AppQuickLook.swift */; };
-		BB119A2890AD102BE73E982C /* V11AppControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11B3655FB1D2CC91E2FD02 /* V11AppControls.swift */; };
+		BB11CAA0072306F2D3AA9845 /* StudioRail.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11DB946EEF4A1A32F7AD22 /* StudioRail.swift */; };
+		BB11573513E0A6CC1A611175 /* StudioLiveDockContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1166AB81F93AD599B292C0 /* StudioLiveDockContent.swift */; };
+		BB1182CB7DB3FE662CA803DD /* StudioDropTargetOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11F70832EC9F3E3D5E658E /* StudioDropTargetOverlay.swift */; };
+		BB114B34619105C0F333CBC2 /* StudioCommandCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB111040C97DAAF87C88A76B /* StudioCommandCatalog.swift */; };
+		BB1109BFB318D399F34026CA /* StudioCommandBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1117FFBC5B5129F3EAFC86 /* StudioCommandBar.swift */; };
+		BB1166CE236E559D753B6252 /* StudioStoreItemQuickLook.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1189914CE6B76032AA8E9D /* StudioStoreItemQuickLook.swift */; };
+		BB11FD6D7C135383C760C21D /* StudioContextDrawerContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11FAB6CD5334996815919E /* StudioContextDrawerContent.swift */; };
+		BB110E113C05022D4E837EF8 /* StudioAppQuickLook.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1149D18D4CC3D40FFB3C40 /* StudioAppQuickLook.swift */; };
+		BB119A2890AD102BE73E982C /* StudioAppControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11B3655FB1D2CC91E2FD02 /* StudioAppControls.swift */; };
 		BB119CAA2798B7D3EB37538C /* MCSettingCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB117AB5744BCA5F4A273957 /* MCSettingCard.swift */; };
 		BB11183F2DFE7605D6B6BD33 /* MCLiveDock.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11691B16D13E33647A7F9F /* MCLiveDock.swift */; };
 		BB111BCF84D25BB92FCB1035 /* MCGlassRail.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11EF59DC41C3949CAF6563 /* MCGlassRail.swift */; };
@@ -64,20 +64,20 @@
 		BB1143B56E32C570B482D1C5 /* MCTelemetryTile.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11D04E66AD67F1933FEB0D /* MCTelemetryTile.swift */; };
 		BB111EF81F8A0EEC36CAA636 /* MCTokens.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11CACABE08625793EEE4CE /* MCTokens.swift */; };
 		BB1168C47466D255B12BDA57 /* MCWorkspaceModuleRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1117C6252BC4FBF55EB2C8 /* MCWorkspaceModuleRegistry.swift */; };
-		BB11FCB4B3EC1EAAD35C7901 /* V11AppCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB110E07E6D72DAEC806D407 /* V11AppCard.swift */; };
-		BB1158BD8FA874ED3262B3A6 /* V11LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11C22A9924E39F3C43C9C9 /* V11LibraryView.swift */; };
-		BB11465B93CCD2D5D1E30F04 /* V11TelemetryTable.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB119F3D8D70B4A5971AEB60 /* V11TelemetryTable.swift */; };
-		BB11284412F1424B1E77A727 /* V11BuiltInModules.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1120E7720A9757FDDA9A7B /* V11BuiltInModules.swift */; };
-		BB11EE5C0F0BBD711754ECEF /* V11DiagnosticsConsoleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB115F0222B7EF43D463B914 /* V11DiagnosticsConsoleView.swift */; };
-		BB116DDAC26840358EEB14DE /* V11CommandCenterView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11AD857F1CD79821A549CD /* V11CommandCenterView.swift */; };
-		BB11BD5B8447662D8C2EBDD3 /* V11ReadinessModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB112825D3E0EBFE389B9B22 /* V11ReadinessModel.swift */; };
-		BB112395BEE1F0F63916CAE7 /* V11RunningAppsRack.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB119759C9FB3ADA592CAD6B /* V11RunningAppsRack.swift */; };
+		BB11FCB4B3EC1EAAD35C7901 /* StudioAppCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB110E07E6D72DAEC806D407 /* StudioAppCard.swift */; };
+		BB1158BD8FA874ED3262B3A6 /* StudioLibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11C22A9924E39F3C43C9C9 /* StudioLibraryView.swift */; };
+		BB11465B93CCD2D5D1E30F04 /* StudioTelemetryTable.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB119F3D8D70B4A5971AEB60 /* StudioTelemetryTable.swift */; };
+		BB11284412F1424B1E77A727 /* StudioBuiltInModules.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1120E7720A9757FDDA9A7B /* StudioBuiltInModules.swift */; };
+		BB11EE5C0F0BBD711754ECEF /* StudioDiagnosticsConsoleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB115F0222B7EF43D463B914 /* StudioDiagnosticsConsoleView.swift */; };
+		BB116DDAC26840358EEB14DE /* StudioCommandCenterView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11AD857F1CD79821A549CD /* StudioCommandCenterView.swift */; };
+		BB11BD5B8447662D8C2EBDD3 /* StudioReadinessModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB112825D3E0EBFE389B9B22 /* StudioReadinessModel.swift */; };
+		BB112395BEE1F0F63916CAE7 /* StudioRunningAppsRack.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB119759C9FB3ADA592CAD6B /* StudioRunningAppsRack.swift */; };
 		BB1174270C91650287106761 /* MacOverShellRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11147D4A09118FF9713D7A /* MacOverShellRouter.swift */; };
-		BB11DC757ECC9227EAFAD0F7 /* V11RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11B9894893AB3AE5037F21 /* V11RootView.swift */; };
-		BB11EF120B9C995487DE1178 /* V11ShellChrome.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11D9D5F8C2950CC3C3B976 /* V11ShellChrome.swift */; };
-		BB11273B970D9BCC3678E579 /* V11ShellState.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1120200FB6959DCF99A097 /* V11ShellState.swift */; };
-		BB119C16EE9B16CC970E63E4 /* V11StoreView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11CDF83CA1EA40A3B36672 /* V11StoreView.swift */; };
-		BB11DCAE7E0C38368A2CD6A4 /* V11BetaUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB113A044076E79A8F9D1B00 /* V11BetaUITests.swift */; };
+		BB11DC757ECC9227EAFAD0F7 /* StudioRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11B9894893AB3AE5037F21 /* StudioRootView.swift */; };
+		BB11EF120B9C995487DE1178 /* StudioShellChrome.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11D9D5F8C2950CC3C3B976 /* StudioShellChrome.swift */; };
+		BB11273B970D9BCC3678E579 /* StudioShellState.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1120200FB6959DCF99A097 /* StudioShellState.swift */; };
+		BB119C16EE9B16CC970E63E4 /* StudioStoreView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11CDF83CA1EA40A3B36672 /* StudioStoreView.swift */; };
+		BB11DCAE7E0C38368A2CD6A4 /* StudioUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB113A044076E79A8F9D1B00 /* StudioUITests.swift */; };
 		342787552E787EBB003A3C2F /* Keymapping.swift in Sources */ = {isa = PBXBuildFile; fileRef = 342787542E787EB9003A3C2F /* Keymapping.swift */; };
 		3447B5E52E28B46800FAA22F /* KeymapViewVM.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3447B5E42E28B46800FAA22F /* KeymapViewVM.swift */; };
 		349915332F8866A3005565D1 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 349915322F8866A3005565D1 /* AppIcon.icon */; };
@@ -132,37 +132,9 @@
 		B68FD80D2ACB642100683778 /* PlayAppExtensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = B68FD80C2ACB642100683778 /* PlayAppExtensions.swift */; };
 		AA5100012F00003000623C15 /* AppSettingsPresets.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110012F00003000623C15 /* AppSettingsPresets.swift */; };
 		AA5100022F00003000623C15 /* AppNavigationState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110022F00003000623C15 /* AppNavigationState.swift */; };
-		AA5100032F00003000623C15 /* RootSplitView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110032F00003000623C15 /* RootSplitView.swift */; };
 		AA5100042F00003000623C15 /* AppIconView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110042F00003000623C15 /* AppIconView.swift */; };
 		AA5100052F00003000623C15 /* GlassToastStack.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110052F00003000623C15 /* GlassToastStack.swift */; };
-		AA5100062F00003000623C15 /* PixelBudgetMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110062F00003000623C15 /* PixelBudgetMeter.swift */; };
-		AA5100072F00003000623C15 /* PresetCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110072F00003000623C15 /* PresetCard.swift */; };
-		AA5100082F00003000623C15 /* ActivityCapsule.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110082F00003000623C15 /* ActivityCapsule.swift */; };
-		AA5100092F00003000623C15 /* ConfigSidebar.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110092F00003000623C15 /* ConfigSidebar.swift */; };
-		AA51000A2F00003000623C15 /* LibrarySidebar.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51100A2F00003000623C15 /* LibrarySidebar.swift */; };
-		AA51000B2F00003000623C15 /* ActivityCenterView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51100B2F00003000623C15 /* ActivityCenterView.swift */; };
 		AA51000C2F00003000623C15 /* SigningGuideView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51100C2F00003000623C15 /* SigningGuideView.swift */; };
-		AA51000D2F00003000623C15 /* AppCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51100D2F00003000623C15 /* AppCardView.swift */; };
-		AA51000E2F00003000623C15 /* AppLibraryDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51100E2F00003000623C15 /* AppLibraryDetailView.swift */; };
-		AA51000F2F00003000623C15 /* AppTableView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51100F2F00003000623C15 /* AppTableView.swift */; };
-		AA5100102F00003000623C15 /* IPADropOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110102F00003000623C15 /* IPADropOverlay.swift */; };
-		AA5100112F00003000623C15 /* StoreLibraryDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110112F00003000623C15 /* StoreLibraryDetailView.swift */; };
-		AA5100122F00003000623C15 /* AppQuickInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110122F00003000623C15 /* AppQuickInspector.swift */; };
-		AA5100132F00003000623C15 /* ConfigLivePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110132F00003000623C15 /* ConfigLivePreview.swift */; };
-		AA5100142F00003000623C15 /* InspectorRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110142F00003000623C15 /* InspectorRouter.swift */; };
-		AA5100152F00003000623C15 /* StoreItemInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110152F00003000623C15 /* StoreItemInspector.swift */; };
-		AA5100162F00003000623C15 /* AppConfigurationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110162F00003000623C15 /* AppConfigurationView.swift */; };
-		AA5100172F00003000623C15 /* ConfigAdvancedPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110172F00003000623C15 /* ConfigAdvancedPane.swift */; };
-		AA5100182F00003000623C15 /* ConfigDevicePane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110182F00003000623C15 /* ConfigDevicePane.swift */; };
-		AA5100202F00003000623C15 /* ConfigLocationPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110202F00003000623C15 /* ConfigLocationPane.swift */; };
-		AA5100212F00003000623C15 /* ConfigCameraPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110212F00003000623C15 /* ConfigCameraPane.swift */; };
-		AA5100192F00003000623C15 /* ConfigDisplayPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110192F00003000623C15 /* ConfigDisplayPane.swift */; };
-		AA51001A2F00003000623C15 /* ConfigInfoPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51101A2F00003000623C15 /* ConfigInfoPane.swift */; };
-		AA51001B2F00003000623C15 /* ConfigInputPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51101B2F00003000623C15 /* ConfigInputPane.swift */; };
-		AA51001C2F00003000623C15 /* ConfigNetworkPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51101C2F00003000623C15 /* ConfigNetworkPane.swift */; };
-		AA51001D2F00003000623C15 /* ConfigOverviewPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51101D2F00003000623C15 /* ConfigOverviewPane.swift */; };
-		AA51001E2F00003000623C15 /* ConfigPluginsPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51101E2F00003000623C15 /* ConfigPluginsPane.swift */; };
-		AA51001F2F00003000623C15 /* MITMTrafficMonitorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51101F2F00003000623C15 /* MITMTrafficMonitorView.swift */; };
 		AA72A0212F00001000623C15 /* PlayCoverCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA72A0112F00001000623C15 /* PlayCoverCore */; };
 		AA72A0222F00001000623C15 /* PlayCoverMachO in Frameworks */ = {isa = PBXBuildFile; productRef = AA72A0122F00001000623C15 /* PlayCoverMachO */; };
 		AA72A0232F00001000623C15 /* PlayCoverKeymapping in Frameworks */ = {isa = PBXBuildFile; productRef = AA72A0132F00001000623C15 /* PlayCoverKeymapping */; };
@@ -190,8 +162,7 @@
 		AA72E0022F00030200623C15 /* MCPExtensionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72E0122F00030200623C15 /* MCPExtensionStore.swift */; };
 		AA72E0032F00030300623C15 /* MCPExtensionRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72E0132F00030300623C15 /* MCPExtensionRunner.swift */; };
 		AA72E0042F00030400623C15 /* MCPExtensionEditorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72E0142F00030400623C15 /* MCPExtensionEditorSheet.swift */; };
-		AA72E0052F00030500623C15 /* V11MCPExtensionsCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72E0152F00030500623C15 /* V11MCPExtensionsCards.swift */; };
-		AA72E0062F00030600623C15 /* ConfigMCPExtensionsPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72E0162F00030600623C15 /* ConfigMCPExtensionsPane.swift */; };
+		AA72E0052F00030500623C15 /* StudioMCPExtensionsCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72E0152F00030500623C15 /* StudioMCPExtensionsCards.swift */; };
 		AA72C0042F00006000623C15 /* MCPSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72C0142F00006000623C15 /* MCPSettingsView.swift */; };
 		AA72C0052F00006000623C15 /* PlayCoverMCP in Frameworks */ = {isa = PBXBuildFile; productRef = AA72C0212F00006000623C15 /* PlayCoverMCP */; };
 		AA72C0062F00006000623C15 /* MacOverMCPMain.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72C0152F00006000623C15 /* MacOverMCPMain.swift */; };
@@ -254,47 +225,47 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
-		BB1196B86F63E4FA2FECEF73 /* V11TelemetryViewsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11TelemetryViewsTests.swift; sourceTree = "<group>"; };
-		BB112C1890E270DC1FF47961 /* V11StudioLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11StudioLayoutTests.swift; sourceTree = "<group>"; };
-		BB118092C7079BEC15EA69C9 /* V11SourceManagerPopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11SourceManagerPopover.swift; sourceTree = "<group>"; };
-		BB11481C44082EF55C2F626C /* V11AppContextMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11AppContextMenu.swift; sourceTree = "<group>"; };
-		BB11BDBDEB7C51C3379D8668 /* V11TrafficViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11TrafficViews.swift; sourceTree = "<group>"; };
-		BB11AA020000000000000001 /* V11RewriteStudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11RewriteStudio.swift; sourceTree = "<group>"; };
-		BB11AA020000000000000002 /* V11ReplaySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11ReplaySheet.swift; sourceTree = "<group>"; };
-		BB1154AD70FABBFF6B04C911 /* V11NetworkStudioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11NetworkStudioView.swift; sourceTree = "<group>"; };
-		BB116AABD5D61E4BA8F4F0E0 /* V11StorageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11StorageView.swift; sourceTree = "<group>"; };
-		BB11167771C76A6D27B47809 /* V11ShieldMatrixView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11ShieldMatrixView.swift; sourceTree = "<group>"; };
-		BB111C11199BD79CAF26A351 /* V11PerformanceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11PerformanceView.swift; sourceTree = "<group>"; };
-		BB114DE90801FE5632EA0997 /* V11FleetMonitorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11FleetMonitorView.swift; sourceTree = "<group>"; };
-		BB11343CF16F5359F8159390 /* V11CrashAttributionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11CrashAttributionView.swift; sourceTree = "<group>"; };
-		BB1116D0D6C870563363D9FB /* V11MCPConsoleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11MCPConsoleView.swift; sourceTree = "<group>"; };
+		BB1196B86F63E4FA2FECEF73 /* StudioTelemetryViewsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioTelemetryViewsTests.swift; sourceTree = "<group>"; };
+		BB112C1890E270DC1FF47961 /* StudioLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioLayoutTests.swift; sourceTree = "<group>"; };
+		BB118092C7079BEC15EA69C9 /* StudioSourceManagerPopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioSourceManagerPopover.swift; sourceTree = "<group>"; };
+		BB11481C44082EF55C2F626C /* StudioAppContextMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioAppContextMenu.swift; sourceTree = "<group>"; };
+		BB11BDBDEB7C51C3379D8668 /* StudioTrafficViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioTrafficViews.swift; sourceTree = "<group>"; };
+		BB11AA020000000000000001 /* RewriteStudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RewriteStudio.swift; sourceTree = "<group>"; };
+		BB11AA020000000000000002 /* StudioReplaySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioReplaySheet.swift; sourceTree = "<group>"; };
+		BB1154AD70FABBFF6B04C911 /* NetworkStudioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkStudioView.swift; sourceTree = "<group>"; };
+		BB116AABD5D61E4BA8F4F0E0 /* StudioStorageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioStorageView.swift; sourceTree = "<group>"; };
+		BB11167771C76A6D27B47809 /* StudioShieldMatrixView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioShieldMatrixView.swift; sourceTree = "<group>"; };
+		BB111C11199BD79CAF26A351 /* StudioPerformanceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioPerformanceView.swift; sourceTree = "<group>"; };
+		BB114DE90801FE5632EA0997 /* StudioFleetMonitorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioFleetMonitorView.swift; sourceTree = "<group>"; };
+		BB11343CF16F5359F8159390 /* StudioCrashAttributionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioCrashAttributionView.swift; sourceTree = "<group>"; };
+		BB1116D0D6C870563363D9FB /* StudioMCPConsoleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioMCPConsoleView.swift; sourceTree = "<group>"; };
 		BB11C5EFA0D12DD21AD5A60D /* MCCharts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCCharts.swift; sourceTree = "<group>"; };
-		BB11D50953312F892482A409 /* V11ControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11ControllerTests.swift; sourceTree = "<group>"; };
-		BB1100C40064A1AD6E0F8E8C /* V11RuleStudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11RuleStudio.swift; sourceTree = "<group>"; };
-		BB11CB751ABE4B0E6191B090 /* V11NetworkSettingsCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11NetworkSettingsCards.swift; sourceTree = "<group>"; };
-		BB115A71206328E6C389E84F /* V11StageTabs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11StageTabs.swift; sourceTree = "<group>"; };
-		BB11B67CF41D63F9157821DC /* V11StageHeader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11StageHeader.swift; sourceTree = "<group>"; };
-		BB112E9C331C2091AC3DA8A7 /* V11RunConsoleTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11RunConsoleTab.swift; sourceTree = "<group>"; };
-		BB1159EB2FA2C02034534B28 /* V11InfoTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11InfoTab.swift; sourceTree = "<group>"; };
-		BB116C72F2649C21690FD732 /* V11ConfigureTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11ConfigureTab.swift; sourceTree = "<group>"; };
-		BB1113B8C1D111E2E1618B12 /* V11AppStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11AppStageView.swift; sourceTree = "<group>"; };
-		BB113EA5A76DE768125EE13E /* V11ConfigControllers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11ConfigControllers.swift; sourceTree = "<group>"; };
-		BB11CB55C5FC8CFE7C7B3AC3 /* V11PluginCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11PluginCards.swift; sourceTree = "<group>"; };
-		BB11D54281E68DB060206322 /* V11InputCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11InputCards.swift; sourceTree = "<group>"; };
-		BB11EA02619F369F4D6905D5 /* V11DisplayCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11DisplayCards.swift; sourceTree = "<group>"; };
-		BB119B2CCDC2CE876A9C7DED /* V11DeviceCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11DeviceCards.swift; sourceTree = "<group>"; };
-		BB119FC1E7EA6E1868F42574 /* V11AdvancedCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11AdvancedCards.swift; sourceTree = "<group>"; };
-		AA72F1112F00021100623C15 /* V11SimulationCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11SimulationCards.swift; sourceTree = "<group>"; };
+		BB11D50953312F892482A409 /* StudioControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioControllerTests.swift; sourceTree = "<group>"; };
+		BB1100C40064A1AD6E0F8E8C /* RuleStudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuleStudio.swift; sourceTree = "<group>"; };
+		BB11CB751ABE4B0E6191B090 /* StudioNetworkSettingsCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioNetworkSettingsCards.swift; sourceTree = "<group>"; };
+		BB115A71206328E6C389E84F /* StudioStageTabs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioStageTabs.swift; sourceTree = "<group>"; };
+		BB11B67CF41D63F9157821DC /* StudioStageHeader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioStageHeader.swift; sourceTree = "<group>"; };
+		BB112E9C331C2091AC3DA8A7 /* StudioRunConsoleTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioRunConsoleTab.swift; sourceTree = "<group>"; };
+		BB1159EB2FA2C02034534B28 /* StudioInfoTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioInfoTab.swift; sourceTree = "<group>"; };
+		BB116C72F2649C21690FD732 /* StudioConfigureTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioConfigureTab.swift; sourceTree = "<group>"; };
+		BB1113B8C1D111E2E1618B12 /* StudioAppStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioAppStageView.swift; sourceTree = "<group>"; };
+		BB113EA5A76DE768125EE13E /* StudioConfigControllers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioConfigControllers.swift; sourceTree = "<group>"; };
+		BB11CB55C5FC8CFE7C7B3AC3 /* StudioPluginCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioPluginCards.swift; sourceTree = "<group>"; };
+		BB11D54281E68DB060206322 /* StudioInputCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioInputCards.swift; sourceTree = "<group>"; };
+		BB11EA02619F369F4D6905D5 /* StudioDisplayCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioDisplayCards.swift; sourceTree = "<group>"; };
+		BB119B2CCDC2CE876A9C7DED /* StudioDeviceCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioDeviceCards.swift; sourceTree = "<group>"; };
+		BB119FC1E7EA6E1868F42574 /* StudioAdvancedCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioAdvancedCards.swift; sourceTree = "<group>"; };
+		AA72F1112F00021100623C15 /* StudioSimulationCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioSimulationCards.swift; sourceTree = "<group>"; };
 		BB1174CD1DDD23F662708643 /* MCButtonStyles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCButtonStyles.swift; sourceTree = "<group>"; };
-		BB11DB946EEF4A1A32F7AD22 /* V11StudioRail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11StudioRail.swift; sourceTree = "<group>"; };
-		BB1166AB81F93AD599B292C0 /* V11LiveDockContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11LiveDockContent.swift; sourceTree = "<group>"; };
-		BB11F70832EC9F3E3D5E658E /* V11DropTargetOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11DropTargetOverlay.swift; sourceTree = "<group>"; };
-		BB111040C97DAAF87C88A76B /* V11CommandCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11CommandCatalog.swift; sourceTree = "<group>"; };
-		BB1117FFBC5B5129F3EAFC86 /* V11CommandBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11CommandBar.swift; sourceTree = "<group>"; };
-		BB1189914CE6B76032AA8E9D /* V11StoreItemQuickLook.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11StoreItemQuickLook.swift; sourceTree = "<group>"; };
-		BB11FAB6CD5334996815919E /* V11ContextDrawerContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11ContextDrawerContent.swift; sourceTree = "<group>"; };
-		BB1149D18D4CC3D40FFB3C40 /* V11AppQuickLook.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11AppQuickLook.swift; sourceTree = "<group>"; };
-		BB11B3655FB1D2CC91E2FD02 /* V11AppControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11AppControls.swift; sourceTree = "<group>"; };
+		BB11DB946EEF4A1A32F7AD22 /* StudioRail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioRail.swift; sourceTree = "<group>"; };
+		BB1166AB81F93AD599B292C0 /* StudioLiveDockContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioLiveDockContent.swift; sourceTree = "<group>"; };
+		BB11F70832EC9F3E3D5E658E /* StudioDropTargetOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioDropTargetOverlay.swift; sourceTree = "<group>"; };
+		BB111040C97DAAF87C88A76B /* StudioCommandCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioCommandCatalog.swift; sourceTree = "<group>"; };
+		BB1117FFBC5B5129F3EAFC86 /* StudioCommandBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioCommandBar.swift; sourceTree = "<group>"; };
+		BB1189914CE6B76032AA8E9D /* StudioStoreItemQuickLook.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioStoreItemQuickLook.swift; sourceTree = "<group>"; };
+		BB11FAB6CD5334996815919E /* StudioContextDrawerContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioContextDrawerContent.swift; sourceTree = "<group>"; };
+		BB1149D18D4CC3D40FFB3C40 /* StudioAppQuickLook.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioAppQuickLook.swift; sourceTree = "<group>"; };
+		BB11B3655FB1D2CC91E2FD02 /* StudioAppControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioAppControls.swift; sourceTree = "<group>"; };
 		BB117AB5744BCA5F4A273957 /* MCSettingCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCSettingCard.swift; sourceTree = "<group>"; };
 		BB11691B16D13E33647A7F9F /* MCLiveDock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCLiveDock.swift; sourceTree = "<group>"; };
 		BB11EF59DC41C3949CAF6563 /* MCGlassRail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCGlassRail.swift; sourceTree = "<group>"; };
@@ -310,20 +281,20 @@
 		BB11D04E66AD67F1933FEB0D /* MCTelemetryTile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCTelemetryTile.swift; sourceTree = "<group>"; };
 		BB11CACABE08625793EEE4CE /* MCTokens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCTokens.swift; sourceTree = "<group>"; };
 		BB1117C6252BC4FBF55EB2C8 /* MCWorkspaceModuleRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCWorkspaceModuleRegistry.swift; sourceTree = "<group>"; };
-		BB110E07E6D72DAEC806D407 /* V11AppCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11AppCard.swift; sourceTree = "<group>"; };
-		BB11C22A9924E39F3C43C9C9 /* V11LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11LibraryView.swift; sourceTree = "<group>"; };
-		BB119F3D8D70B4A5971AEB60 /* V11TelemetryTable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11TelemetryTable.swift; sourceTree = "<group>"; };
-		BB1120E7720A9757FDDA9A7B /* V11BuiltInModules.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11BuiltInModules.swift; sourceTree = "<group>"; };
-		BB115F0222B7EF43D463B914 /* V11DiagnosticsConsoleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11DiagnosticsConsoleView.swift; sourceTree = "<group>"; };
-		BB11AD857F1CD79821A549CD /* V11CommandCenterView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11CommandCenterView.swift; sourceTree = "<group>"; };
-		BB112825D3E0EBFE389B9B22 /* V11ReadinessModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11ReadinessModel.swift; sourceTree = "<group>"; };
-		BB119759C9FB3ADA592CAD6B /* V11RunningAppsRack.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11RunningAppsRack.swift; sourceTree = "<group>"; };
+		BB110E07E6D72DAEC806D407 /* StudioAppCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioAppCard.swift; sourceTree = "<group>"; };
+		BB11C22A9924E39F3C43C9C9 /* StudioLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioLibraryView.swift; sourceTree = "<group>"; };
+		BB119F3D8D70B4A5971AEB60 /* StudioTelemetryTable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioTelemetryTable.swift; sourceTree = "<group>"; };
+		BB1120E7720A9757FDDA9A7B /* StudioBuiltInModules.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioBuiltInModules.swift; sourceTree = "<group>"; };
+		BB115F0222B7EF43D463B914 /* StudioDiagnosticsConsoleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioDiagnosticsConsoleView.swift; sourceTree = "<group>"; };
+		BB11AD857F1CD79821A549CD /* StudioCommandCenterView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioCommandCenterView.swift; sourceTree = "<group>"; };
+		BB112825D3E0EBFE389B9B22 /* StudioReadinessModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioReadinessModel.swift; sourceTree = "<group>"; };
+		BB119759C9FB3ADA592CAD6B /* StudioRunningAppsRack.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioRunningAppsRack.swift; sourceTree = "<group>"; };
 		BB11147D4A09118FF9713D7A /* MacOverShellRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacOverShellRouter.swift; sourceTree = "<group>"; };
-		BB11B9894893AB3AE5037F21 /* V11RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11RootView.swift; sourceTree = "<group>"; };
-		BB11D9D5F8C2950CC3C3B976 /* V11ShellChrome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11ShellChrome.swift; sourceTree = "<group>"; };
-		BB1120200FB6959DCF99A097 /* V11ShellState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11ShellState.swift; sourceTree = "<group>"; };
-		BB11CDF83CA1EA40A3B36672 /* V11StoreView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11StoreView.swift; sourceTree = "<group>"; };
-		BB113A044076E79A8F9D1B00 /* V11BetaUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11BetaUITests.swift; sourceTree = "<group>"; };
+		BB11B9894893AB3AE5037F21 /* StudioRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioRootView.swift; sourceTree = "<group>"; };
+		BB11D9D5F8C2950CC3C3B976 /* StudioShellChrome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioShellChrome.swift; sourceTree = "<group>"; };
+		BB1120200FB6959DCF99A097 /* StudioShellState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioShellState.swift; sourceTree = "<group>"; };
+		BB11CDF83CA1EA40A3B36672 /* StudioStoreView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioStoreView.swift; sourceTree = "<group>"; };
+		BB113A044076E79A8F9D1B00 /* StudioUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioUITests.swift; sourceTree = "<group>"; };
 		342787542E787EB9003A3C2F /* Keymapping.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Keymapping.swift; sourceTree = "<group>"; };
 		3447B5E42E28B46800FAA22F /* KeymapViewVM.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeymapViewVM.swift; sourceTree = "<group>"; };
 		349915322F8866A3005565D1 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
@@ -394,37 +365,9 @@
 		B68FD80C2ACB642100683778 /* PlayAppExtensions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayAppExtensions.swift; sourceTree = "<group>"; };
 		AA5110012F00003000623C15 /* AppSettingsPresets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettingsPresets.swift; sourceTree = "<group>"; };
 		AA5110022F00003000623C15 /* AppNavigationState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNavigationState.swift; sourceTree = "<group>"; };
-		AA5110032F00003000623C15 /* RootSplitView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootSplitView.swift; sourceTree = "<group>"; };
 		AA5110042F00003000623C15 /* AppIconView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppIconView.swift; sourceTree = "<group>"; };
 		AA5110052F00003000623C15 /* GlassToastStack.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassToastStack.swift; sourceTree = "<group>"; };
-		AA5110062F00003000623C15 /* PixelBudgetMeter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PixelBudgetMeter.swift; sourceTree = "<group>"; };
-		AA5110072F00003000623C15 /* PresetCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresetCard.swift; sourceTree = "<group>"; };
-		AA5110082F00003000623C15 /* ActivityCapsule.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityCapsule.swift; sourceTree = "<group>"; };
-		AA5110092F00003000623C15 /* ConfigSidebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigSidebar.swift; sourceTree = "<group>"; };
-		AA51100A2F00003000623C15 /* LibrarySidebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySidebar.swift; sourceTree = "<group>"; };
-		AA51100B2F00003000623C15 /* ActivityCenterView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityCenterView.swift; sourceTree = "<group>"; };
 		AA51100C2F00003000623C15 /* SigningGuideView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SigningGuideView.swift; sourceTree = "<group>"; };
-		AA51100D2F00003000623C15 /* AppCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppCardView.swift; sourceTree = "<group>"; };
-		AA51100E2F00003000623C15 /* AppLibraryDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLibraryDetailView.swift; sourceTree = "<group>"; };
-		AA51100F2F00003000623C15 /* AppTableView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppTableView.swift; sourceTree = "<group>"; };
-		AA5110102F00003000623C15 /* IPADropOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPADropOverlay.swift; sourceTree = "<group>"; };
-		AA5110112F00003000623C15 /* StoreLibraryDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoreLibraryDetailView.swift; sourceTree = "<group>"; };
-		AA5110122F00003000623C15 /* AppQuickInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppQuickInspector.swift; sourceTree = "<group>"; };
-		AA5110132F00003000623C15 /* ConfigLivePreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigLivePreview.swift; sourceTree = "<group>"; };
-		AA5110142F00003000623C15 /* InspectorRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectorRouter.swift; sourceTree = "<group>"; };
-		AA5110152F00003000623C15 /* StoreItemInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoreItemInspector.swift; sourceTree = "<group>"; };
-		AA5110162F00003000623C15 /* AppConfigurationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppConfigurationView.swift; sourceTree = "<group>"; };
-		AA5110172F00003000623C15 /* ConfigAdvancedPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigAdvancedPane.swift; sourceTree = "<group>"; };
-		AA5110182F00003000623C15 /* ConfigDevicePane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigDevicePane.swift; sourceTree = "<group>"; };
-		AA5110202F00003000623C15 /* ConfigLocationPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigLocationPane.swift; sourceTree = "<group>"; };
-		AA5110212F00003000623C15 /* ConfigCameraPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigCameraPane.swift; sourceTree = "<group>"; };
-		AA5110192F00003000623C15 /* ConfigDisplayPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigDisplayPane.swift; sourceTree = "<group>"; };
-		AA51101A2F00003000623C15 /* ConfigInfoPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigInfoPane.swift; sourceTree = "<group>"; };
-		AA51101B2F00003000623C15 /* ConfigInputPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigInputPane.swift; sourceTree = "<group>"; };
-		AA51101C2F00003000623C15 /* ConfigNetworkPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigNetworkPane.swift; sourceTree = "<group>"; };
-		AA51101D2F00003000623C15 /* ConfigOverviewPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigOverviewPane.swift; sourceTree = "<group>"; };
-		AA51101E2F00003000623C15 /* ConfigPluginsPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigPluginsPane.swift; sourceTree = "<group>"; };
-		AA51101F2F00003000623C15 /* MITMTrafficMonitorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MITMTrafficMonitorView.swift; sourceTree = "<group>"; };
 		AA72A0312F00001000623C15 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		AA72A0372F00001000623C15 /* PlayCoverDependencies.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayCoverDependencies.swift; sourceTree = "<group>"; };
 		AA72A0392F00001000623C15 /* MITMProxyCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MITMProxyCoordinator.swift; sourceTree = "<group>"; };
@@ -446,8 +389,7 @@
 		AA72E0122F00030200623C15 /* MCPExtensionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPExtensionStore.swift; sourceTree = "<group>"; };
 		AA72E0132F00030300623C15 /* MCPExtensionRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPExtensionRunner.swift; sourceTree = "<group>"; };
 		AA72E0142F00030400623C15 /* MCPExtensionEditorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPExtensionEditorSheet.swift; sourceTree = "<group>"; };
-		AA72E0152F00030500623C15 /* V11MCPExtensionsCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V11MCPExtensionsCards.swift; sourceTree = "<group>"; };
-		AA72E0162F00030600623C15 /* ConfigMCPExtensionsPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigMCPExtensionsPane.swift; sourceTree = "<group>"; };
+		AA72E0152F00030500623C15 /* StudioMCPExtensionsCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioMCPExtensionsCards.swift; sourceTree = "<group>"; };
 		AA72C0142F00006000623C15 /* MCPSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPSettingsView.swift; sourceTree = "<group>"; };
 		AA72C0152F00006000623C15 /* MacOverMCPMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacOverMCPMain.swift; sourceTree = "<group>"; };
 		AA72C0162F00006000623C15 /* macover-mcp */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "macover-mcp"; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -512,11 +454,11 @@
 		BB11A55C616394CDEBF6993B /* Monitor */ = {
 			isa = PBXGroup;
 			children = (
-				BB116AABD5D61E4BA8F4F0E0 /* V11StorageView.swift */,
-				BB11167771C76A6D27B47809 /* V11ShieldMatrixView.swift */,
-				BB111C11199BD79CAF26A351 /* V11PerformanceView.swift */,
-				BB114DE90801FE5632EA0997 /* V11FleetMonitorView.swift */,
-				BB11343CF16F5359F8159390 /* V11CrashAttributionView.swift */,
+				BB116AABD5D61E4BA8F4F0E0 /* StudioStorageView.swift */,
+				BB11167771C76A6D27B47809 /* StudioShieldMatrixView.swift */,
+				BB111C11199BD79CAF26A351 /* StudioPerformanceView.swift */,
+				BB114DE90801FE5632EA0997 /* StudioFleetMonitorView.swift */,
+				BB11343CF16F5359F8159390 /* StudioCrashAttributionView.swift */,
 			);
 			path = Monitor;
 			sourceTree = "<group>";
@@ -524,7 +466,7 @@
 		BB115EB86606F630B52C940A /* MCP */ = {
 			isa = PBXGroup;
 			children = (
-				BB1116D0D6C870563363D9FB /* V11MCPConsoleView.swift */,
+				BB1116D0D6C870563363D9FB /* StudioMCPConsoleView.swift */,
 			);
 			path = MCP;
 			sourceTree = "<group>";
@@ -532,12 +474,12 @@
 		BB11B027103074F6C5040B25 /* Network */ = {
 			isa = PBXGroup;
 			children = (
-				BB11BDBDEB7C51C3379D8668 /* V11TrafficViews.swift */,
-				BB11AA020000000000000001 /* V11RewriteStudio.swift */,
-				BB11AA020000000000000002 /* V11ReplaySheet.swift */,
-				BB1154AD70FABBFF6B04C911 /* V11NetworkStudioView.swift */,
-				BB1100C40064A1AD6E0F8E8C /* V11RuleStudio.swift */,
-				BB11CB751ABE4B0E6191B090 /* V11NetworkSettingsCards.swift */,
+				BB11BDBDEB7C51C3379D8668 /* StudioTrafficViews.swift */,
+				BB11AA020000000000000001 /* RewriteStudio.swift */,
+				BB11AA020000000000000002 /* StudioReplaySheet.swift */,
+				BB1154AD70FABBFF6B04C911 /* NetworkStudioView.swift */,
+				BB1100C40064A1AD6E0F8E8C /* RuleStudio.swift */,
+				BB11CB751ABE4B0E6191B090 /* StudioNetworkSettingsCards.swift */,
 			);
 			path = Network;
 			sourceTree = "<group>";
@@ -545,7 +487,7 @@
 		BB11E4B9BA56F618E6F913F5 /* Controllers */ = {
 			isa = PBXGroup;
 			children = (
-				BB113EA5A76DE768125EE13E /* V11ConfigControllers.swift */,
+				BB113EA5A76DE768125EE13E /* StudioConfigControllers.swift */,
 			);
 			path = Controllers;
 			sourceTree = "<group>";
@@ -553,13 +495,13 @@
 		BB11D84A8F92192772E07F6E /* Configure */ = {
 			isa = PBXGroup;
 			children = (
-				BB11CB55C5FC8CFE7C7B3AC3 /* V11PluginCards.swift */,
-				BB11D54281E68DB060206322 /* V11InputCards.swift */,
-				BB11EA02619F369F4D6905D5 /* V11DisplayCards.swift */,
-				BB119B2CCDC2CE876A9C7DED /* V11DeviceCards.swift */,
-				BB119FC1E7EA6E1868F42574 /* V11AdvancedCards.swift */,
-				AA72F1112F00021100623C15 /* V11SimulationCards.swift */,
-				AA72E0152F00030500623C15 /* V11MCPExtensionsCards.swift */,
+				BB11CB55C5FC8CFE7C7B3AC3 /* StudioPluginCards.swift */,
+				BB11D54281E68DB060206322 /* StudioInputCards.swift */,
+				BB11EA02619F369F4D6905D5 /* StudioDisplayCards.swift */,
+				BB119B2CCDC2CE876A9C7DED /* StudioDeviceCards.swift */,
+				BB119FC1E7EA6E1868F42574 /* StudioAdvancedCards.swift */,
+				AA72F1112F00021100623C15 /* StudioSimulationCards.swift */,
+				AA72E0152F00030500623C15 /* StudioMCPExtensionsCards.swift */,
 			);
 			path = Configure;
 			sourceTree = "<group>";
@@ -567,12 +509,12 @@
 		BB11201B27A8C1ED9F7F8664 /* AppStage */ = {
 			isa = PBXGroup;
 			children = (
-				BB115A71206328E6C389E84F /* V11StageTabs.swift */,
-				BB11B67CF41D63F9157821DC /* V11StageHeader.swift */,
-				BB112E9C331C2091AC3DA8A7 /* V11RunConsoleTab.swift */,
-				BB1159EB2FA2C02034534B28 /* V11InfoTab.swift */,
-				BB116C72F2649C21690FD732 /* V11ConfigureTab.swift */,
-				BB1113B8C1D111E2E1618B12 /* V11AppStageView.swift */,
+				BB115A71206328E6C389E84F /* StudioStageTabs.swift */,
+				BB11B67CF41D63F9157821DC /* StudioStageHeader.swift */,
+				BB112E9C331C2091AC3DA8A7 /* StudioRunConsoleTab.swift */,
+				BB1159EB2FA2C02034534B28 /* StudioInfoTab.swift */,
+				BB116C72F2649C21690FD732 /* StudioConfigureTab.swift */,
+				BB1113B8C1D111E2E1618B12 /* StudioAppStageView.swift */,
 				BB11E4B9BA56F618E6F913F5 /* Controllers */,
 				BB11D84A8F92192772E07F6E /* Configure */,
 			);
@@ -582,10 +524,10 @@
 		BB11BEC2AB4E9710920C8B84 /* Drawer */ = {
 			isa = PBXGroup;
 			children = (
-				BB1189914CE6B76032AA8E9D /* V11StoreItemQuickLook.swift */,
-				BB11FAB6CD5334996815919E /* V11ContextDrawerContent.swift */,
-				BB1149D18D4CC3D40FFB3C40 /* V11AppQuickLook.swift */,
-				BB11B3655FB1D2CC91E2FD02 /* V11AppControls.swift */,
+				BB1189914CE6B76032AA8E9D /* StudioStoreItemQuickLook.swift */,
+				BB11FAB6CD5334996815919E /* StudioContextDrawerContent.swift */,
+				BB1149D18D4CC3D40FFB3C40 /* StudioAppQuickLook.swift */,
+				BB11B3655FB1D2CC91E2FD02 /* StudioAppControls.swift */,
 			);
 			path = Drawer;
 			sourceTree = "<group>";
@@ -614,7 +556,7 @@
 			path = DesignSystem;
 			sourceTree = "<group>";
 		};
-		BB11D37D464AB33AF36278BD /* V11Beta */ = {
+		BB11D37D464AB33AF36278BD /* Studio */ = {
 			isa = PBXGroup;
 			children = (
 				BB11A55C616394CDEBF6993B /* Monitor */,
@@ -622,31 +564,22 @@
 				BB11B027103074F6C5040B25 /* Network */,
 				BB11201B27A8C1ED9F7F8664 /* AppStage */,
 				BB11BEC2AB4E9710920C8B84 /* Drawer */,
-				BB1162AC8F9BF13864184AF7 /* Inspector */,
 				BB11899219DA2759F93053D7 /* Library */,
 				BB11771BC5F27359675E77D1 /* Modules */,
 				BB117F6CEA69DC989BEC52A7 /* Overview */,
 				BB11B5F904E7CC5D49D4FA9E /* Shell */,
 				BB113242117F8DFFEFBE8284 /* Store */,
-				BB110F2D4B13FF3BFEA5A42C /* Workbench */,
 			);
-			path = V11Beta;
-			sourceTree = "<group>";
-		};
-		BB1162AC8F9BF13864184AF7 /* Inspector */ = {
-			isa = PBXGroup;
-			children = (
-			);
-			path = Inspector;
+			path = Studio;
 			sourceTree = "<group>";
 		};
 		BB11899219DA2759F93053D7 /* Library */ = {
 			isa = PBXGroup;
 			children = (
-				BB11481C44082EF55C2F626C /* V11AppContextMenu.swift */,
-				BB110E07E6D72DAEC806D407 /* V11AppCard.swift */,
-				BB11C22A9924E39F3C43C9C9 /* V11LibraryView.swift */,
-				BB119F3D8D70B4A5971AEB60 /* V11TelemetryTable.swift */,
+				BB11481C44082EF55C2F626C /* StudioAppContextMenu.swift */,
+				BB110E07E6D72DAEC806D407 /* StudioAppCard.swift */,
+				BB11C22A9924E39F3C43C9C9 /* StudioLibraryView.swift */,
+				BB119F3D8D70B4A5971AEB60 /* StudioTelemetryTable.swift */,
 			);
 			path = Library;
 			sourceTree = "<group>";
@@ -654,8 +587,8 @@
 		BB11771BC5F27359675E77D1 /* Modules */ = {
 			isa = PBXGroup;
 			children = (
-				BB1120E7720A9757FDDA9A7B /* V11BuiltInModules.swift */,
-				BB115F0222B7EF43D463B914 /* V11DiagnosticsConsoleView.swift */,
+				BB1120E7720A9757FDDA9A7B /* StudioBuiltInModules.swift */,
+				BB115F0222B7EF43D463B914 /* StudioDiagnosticsConsoleView.swift */,
 			);
 			path = Modules;
 			sourceTree = "<group>";
@@ -663,9 +596,9 @@
 		BB117F6CEA69DC989BEC52A7 /* Overview */ = {
 			isa = PBXGroup;
 			children = (
-				BB11AD857F1CD79821A549CD /* V11CommandCenterView.swift */,
-				BB112825D3E0EBFE389B9B22 /* V11ReadinessModel.swift */,
-				BB119759C9FB3ADA592CAD6B /* V11RunningAppsRack.swift */,
+				BB11AD857F1CD79821A549CD /* StudioCommandCenterView.swift */,
+				BB112825D3E0EBFE389B9B22 /* StudioReadinessModel.swift */,
+				BB119759C9FB3ADA592CAD6B /* StudioRunningAppsRack.swift */,
 			);
 			path = Overview;
 			sourceTree = "<group>";
@@ -673,15 +606,15 @@
 		BB11B5F904E7CC5D49D4FA9E /* Shell */ = {
 			isa = PBXGroup;
 			children = (
-				BB11DB946EEF4A1A32F7AD22 /* V11StudioRail.swift */,
-				BB1166AB81F93AD599B292C0 /* V11LiveDockContent.swift */,
-				BB11F70832EC9F3E3D5E658E /* V11DropTargetOverlay.swift */,
-				BB111040C97DAAF87C88A76B /* V11CommandCatalog.swift */,
-				BB1117FFBC5B5129F3EAFC86 /* V11CommandBar.swift */,
+				BB11DB946EEF4A1A32F7AD22 /* StudioRail.swift */,
+				BB1166AB81F93AD599B292C0 /* StudioLiveDockContent.swift */,
+				BB11F70832EC9F3E3D5E658E /* StudioDropTargetOverlay.swift */,
+				BB111040C97DAAF87C88A76B /* StudioCommandCatalog.swift */,
+				BB1117FFBC5B5129F3EAFC86 /* StudioCommandBar.swift */,
 				BB11147D4A09118FF9713D7A /* MacOverShellRouter.swift */,
-				BB11B9894893AB3AE5037F21 /* V11RootView.swift */,
-				BB11D9D5F8C2950CC3C3B976 /* V11ShellChrome.swift */,
-				BB1120200FB6959DCF99A097 /* V11ShellState.swift */,
+				BB11B9894893AB3AE5037F21 /* StudioRootView.swift */,
+				BB11D9D5F8C2950CC3C3B976 /* StudioShellChrome.swift */,
+				BB1120200FB6959DCF99A097 /* StudioShellState.swift */,
 			);
 			path = Shell;
 			sourceTree = "<group>";
@@ -689,17 +622,10 @@
 		BB113242117F8DFFEFBE8284 /* Store */ = {
 			isa = PBXGroup;
 			children = (
-				BB118092C7079BEC15EA69C9 /* V11SourceManagerPopover.swift */,
-				BB11CDF83CA1EA40A3B36672 /* V11StoreView.swift */,
+				BB118092C7079BEC15EA69C9 /* StudioSourceManagerPopover.swift */,
+				BB11CDF83CA1EA40A3B36672 /* StudioStoreView.swift */,
 			);
 			path = Store;
-			sourceTree = "<group>";
-		};
-		BB110F2D4B13FF3BFEA5A42C /* Workbench */ = {
-			isa = PBXGroup;
-			children = (
-			);
-			path = Workbench;
 			sourceTree = "<group>";
 		};
 		36B26B95288C722500859EFD /* Settings */ = {
@@ -720,20 +646,14 @@
 		533F664B26C06A500051CB3E /* Views */ = {
 			isa = PBXGroup;
 			children = (
-				BB11D37D464AB33AF36278BD /* V11Beta */,
+				BB11D37D464AB33AF36278BD /* Studio */,
 				BB11312BDE0D1E19B3D5DA6B /* DesignSystem */,
 				8783CFFA26B8C52D00171041 /* PlayCoverApp.swift */,
 				ABED59822887A32F004D782B /* MenuBarView.swift */,
 				365AFB0728847B75008B3542 /* Sparkle.swift */,
 				AA5120012F00003000623C15 /* Root */,
 				AA5120022F00003000623C15 /* Components */,
-				AA5120032F00003000623C15 /* Sidebar */,
-				AA5120042F00003000623C15 /* Activity */,
 				AA5120052F00003000623C15 /* Signing */,
-				AA5120062F00003000623C15 /* Library */,
-				AA5120072F00003000623C15 /* Inspector */,
-				AA5120082F00003000623C15 /* Config */,
-				AA51200A2F00003000623C15 /* Network */,
 				36B26B95288C722500859EFD /* Settings */,
 				B6603E1228E2257800DEFA3F /* Uninstaller.swift */,
 				ABDAD80529893CF900DC164F /* KeyCoverSetupViews.swift */,
@@ -830,7 +750,6 @@
 			isa = PBXGroup;
 			children = (
 				AA5110022F00003000623C15 /* AppNavigationState.swift */,
-				AA5110032F00003000623C15 /* RootSplitView.swift */,
 			);
 			path = Root;
 			sourceTree = "<group>";
@@ -840,29 +759,9 @@
 			children = (
 				AA5110042F00003000623C15 /* AppIconView.swift */,
 				AA5110052F00003000623C15 /* GlassToastStack.swift */,
-				AA5110062F00003000623C15 /* PixelBudgetMeter.swift */,
-				AA5110072F00003000623C15 /* PresetCard.swift */,
 				AA72E0142F00030400623C15 /* MCPExtensionEditorSheet.swift */,
 			);
 			path = Components;
-			sourceTree = "<group>";
-		};
-		AA5120032F00003000623C15 /* Sidebar */ = {
-			isa = PBXGroup;
-			children = (
-				AA5110082F00003000623C15 /* ActivityCapsule.swift */,
-				AA5110092F00003000623C15 /* ConfigSidebar.swift */,
-				AA51100A2F00003000623C15 /* LibrarySidebar.swift */,
-			);
-			path = Sidebar;
-			sourceTree = "<group>";
-		};
-		AA5120042F00003000623C15 /* Activity */ = {
-			isa = PBXGroup;
-			children = (
-				AA51100B2F00003000623C15 /* ActivityCenterView.swift */,
-			);
-			path = Activity;
 			sourceTree = "<group>";
 		};
 		AA5120052F00003000623C15 /* Signing */ = {
@@ -871,64 +770,6 @@
 				AA51100C2F00003000623C15 /* SigningGuideView.swift */,
 			);
 			path = Signing;
-			sourceTree = "<group>";
-		};
-		AA5120062F00003000623C15 /* Library */ = {
-			isa = PBXGroup;
-			children = (
-				AA51100D2F00003000623C15 /* AppCardView.swift */,
-				AA51100E2F00003000623C15 /* AppLibraryDetailView.swift */,
-				AA51100F2F00003000623C15 /* AppTableView.swift */,
-				AA5110102F00003000623C15 /* IPADropOverlay.swift */,
-				AA5110112F00003000623C15 /* StoreLibraryDetailView.swift */,
-			);
-			path = Library;
-			sourceTree = "<group>";
-		};
-		AA5120072F00003000623C15 /* Inspector */ = {
-			isa = PBXGroup;
-			children = (
-				AA5110122F00003000623C15 /* AppQuickInspector.swift */,
-				AA5110132F00003000623C15 /* ConfigLivePreview.swift */,
-				AA5110142F00003000623C15 /* InspectorRouter.swift */,
-				AA5110152F00003000623C15 /* StoreItemInspector.swift */,
-			);
-			path = Inspector;
-			sourceTree = "<group>";
-		};
-		AA5120082F00003000623C15 /* Config */ = {
-			isa = PBXGroup;
-			children = (
-				AA5110162F00003000623C15 /* AppConfigurationView.swift */,
-				AA5120092F00003000623C15 /* Panes */,
-			);
-			path = Config;
-			sourceTree = "<group>";
-		};
-		AA5120092F00003000623C15 /* Panes */ = {
-			isa = PBXGroup;
-			children = (
-				AA5110172F00003000623C15 /* ConfigAdvancedPane.swift */,
-				AA5110182F00003000623C15 /* ConfigDevicePane.swift */,
-				AA5110202F00003000623C15 /* ConfigLocationPane.swift */,
-				AA5110212F00003000623C15 /* ConfigCameraPane.swift */,
-				AA72E0162F00030600623C15 /* ConfigMCPExtensionsPane.swift */,
-				AA5110192F00003000623C15 /* ConfigDisplayPane.swift */,
-				AA51101A2F00003000623C15 /* ConfigInfoPane.swift */,
-				AA51101B2F00003000623C15 /* ConfigInputPane.swift */,
-				AA51101C2F00003000623C15 /* ConfigNetworkPane.swift */,
-				AA51101D2F00003000623C15 /* ConfigOverviewPane.swift */,
-				AA51101E2F00003000623C15 /* ConfigPluginsPane.swift */,
-			);
-			path = Panes;
-			sourceTree = "<group>";
-		};
-		AA51200A2F00003000623C15 /* Network */ = {
-			isa = PBXGroup;
-			children = (
-				AA51101F2F00003000623C15 /* MITMTrafficMonitorView.swift */,
-			);
-			path = Network;
 			sourceTree = "<group>";
 		};
 		8783CFEE26B8C52D00171041 = {
@@ -958,10 +799,10 @@
 		AA71A05F2F00000500623C15 /* PlayCoverCoreTests */ = {
 			isa = PBXGroup;
 			children = (
-				BB1196B86F63E4FA2FECEF73 /* V11TelemetryViewsTests.swift */,
-				BB112C1890E270DC1FF47961 /* V11StudioLayoutTests.swift */,
-				BB11D50953312F892482A409 /* V11ControllerTests.swift */,
-				BB113A044076E79A8F9D1B00 /* V11BetaUITests.swift */,
+				BB1196B86F63E4FA2FECEF73 /* StudioTelemetryViewsTests.swift */,
+				BB112C1890E270DC1FF47961 /* StudioLayoutTests.swift */,
+				BB11D50953312F892482A409 /* StudioControllerTests.swift */,
+				BB113A044076E79A8F9D1B00 /* StudioUITests.swift */,
 				AA71A0562F00000500623C15 /* AppSettingsDataTests.swift */,
 				AA71A0582F00000500623C15 /* KeymapAndLegacySettingsTests.swift */,
 				AA71A05A2F00000500623C15 /* PlayRulesTests.swift */,
@@ -1421,43 +1262,43 @@
 				"$(SRCROOT)/PlayCover/Views/DesignSystem/MCGlassRail.swift",
 				"$(SRCROOT)/PlayCover/Views/DesignSystem/MCLiveDock.swift",
 				"$(SRCROOT)/PlayCover/Views/DesignSystem/MCSettingCard.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/Configure/V11AdvancedCards.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/Configure/V11DeviceCards.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/Configure/V11DisplayCards.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/Configure/V11InputCards.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/Configure/V11SimulationCards.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/Configure/V11MCPExtensionsCards.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/Configure/V11PluginCards.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/Controllers/V11ConfigControllers.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/V11AppStageView.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/V11ConfigureTab.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/V11InfoTab.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/V11RunConsoleTab.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/V11StageHeader.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/AppStage/V11StageTabs.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Drawer/V11AppControls.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Drawer/V11AppQuickLook.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Drawer/V11ContextDrawerContent.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Drawer/V11StoreItemQuickLook.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Library/V11AppContextMenu.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/MCP/V11MCPConsoleView.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Monitor/V11CrashAttributionView.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Monitor/V11FleetMonitorView.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Monitor/V11PerformanceView.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Monitor/V11ShieldMatrixView.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Monitor/V11StorageView.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Network/V11NetworkSettingsCards.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Network/V11NetworkStudioView.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Network/V11ReplaySheet.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Network/V11RewriteStudio.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Network/V11RuleStudio.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Network/V11TrafficViews.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Shell/V11CommandBar.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Shell/V11CommandCatalog.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Shell/V11DropTargetOverlay.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Shell/V11LiveDockContent.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Shell/V11StudioRail.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Store/V11SourceManagerPopover.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/AppStage/Configure/StudioAdvancedCards.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/AppStage/Configure/StudioDeviceCards.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/AppStage/Configure/StudioDisplayCards.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/AppStage/Configure/StudioInputCards.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/AppStage/Configure/StudioSimulationCards.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/AppStage/Configure/StudioMCPExtensionsCards.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/AppStage/Configure/StudioPluginCards.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/AppStage/Controllers/StudioConfigControllers.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/AppStage/StudioAppStageView.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/AppStage/StudioConfigureTab.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/AppStage/StudioInfoTab.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/AppStage/StudioRunConsoleTab.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/AppStage/StudioStageHeader.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/AppStage/StudioStageTabs.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Drawer/StudioAppControls.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Drawer/StudioAppQuickLook.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Drawer/StudioContextDrawerContent.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Drawer/StudioStoreItemQuickLook.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Library/StudioAppContextMenu.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/MCP/StudioMCPConsoleView.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Monitor/StudioCrashAttributionView.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Monitor/StudioFleetMonitorView.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Monitor/StudioPerformanceView.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Monitor/StudioShieldMatrixView.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Monitor/StudioStorageView.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Network/StudioNetworkSettingsCards.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Network/NetworkStudioView.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Network/StudioReplaySheet.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Network/RewriteStudio.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Network/RuleStudio.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Network/StudioTrafficViews.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Shell/StudioCommandBar.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Shell/StudioCommandCatalog.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Shell/StudioDropTargetOverlay.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Shell/StudioLiveDockContent.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Shell/StudioRail.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Store/StudioSourceManagerPopover.swift",
 				"$(SRCROOT)/PlayCoverMCPCLI/MacOverMCPMain.swift",
 				"$(SRCROOT)/PlayCover/AppInstaller/Downloader.swift",
 				"$(SRCROOT)/PlayCover/AppInstaller/Installer.swift",
@@ -1497,24 +1338,9 @@
 				"$(SRCROOT)/PlayCover/ViewModel/KeymapViewVM.swift",
 				"$(SRCROOT)/PlayCover/ViewModel/Log.swift",
 				"$(SRCROOT)/PlayCover/ViewModel/StoreVM.swift",
-				"$(SRCROOT)/PlayCover/Views/Activity/ActivityCenterView.swift",
 				"$(SRCROOT)/PlayCover/Views/Components/AppIconView.swift",
 				"$(SRCROOT)/PlayCover/Views/Components/GlassToastStack.swift",
-				"$(SRCROOT)/PlayCover/Views/Components/PixelBudgetMeter.swift",
-				"$(SRCROOT)/PlayCover/Views/Components/PresetCard.swift",
 				"$(SRCROOT)/PlayCover/Views/Components/MCPExtensionEditorSheet.swift",
-				"$(SRCROOT)/PlayCover/Views/Config/AppConfigurationView.swift",
-				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigAdvancedPane.swift",
-				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigDevicePane.swift",
-				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigLocationPane.swift",
-				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigCameraPane.swift",
-				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigMCPExtensionsPane.swift",
-				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigDisplayPane.swift",
-				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigInfoPane.swift",
-				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigInputPane.swift",
-				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigNetworkPane.swift",
-				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigOverviewPane.swift",
-				"$(SRCROOT)/PlayCover/Views/Config/Panes/ConfigPluginsPane.swift",
 				"$(SRCROOT)/PlayCover/Views/DesignSystem/MCCommandSearchBar.swift",
 				"$(SRCROOT)/PlayCover/Views/DesignSystem/MCSectionHeader.swift",
 				"$(SRCROOT)/PlayCover/Views/DesignSystem/MCStatusMatrix.swift",
@@ -1523,22 +1349,11 @@
 				"$(SRCROOT)/PlayCover/Views/DesignSystem/MCTelemetryTile.swift",
 				"$(SRCROOT)/PlayCover/Views/DesignSystem/MCTokens.swift",
 				"$(SRCROOT)/PlayCover/Views/DesignSystem/MCWorkspaceModuleRegistry.swift",
-				"$(SRCROOT)/PlayCover/Views/Inspector/AppQuickInspector.swift",
-				"$(SRCROOT)/PlayCover/Views/Inspector/ConfigLivePreview.swift",
-				"$(SRCROOT)/PlayCover/Views/Inspector/InspectorRouter.swift",
-				"$(SRCROOT)/PlayCover/Views/Inspector/StoreItemInspector.swift",
 				"$(SRCROOT)/PlayCover/Views/KeyCoverSetupViews.swift",
 				"$(SRCROOT)/PlayCover/Views/KeyCoverViews.swift",
-				"$(SRCROOT)/PlayCover/Views/Library/AppCardView.swift",
-				"$(SRCROOT)/PlayCover/Views/Library/AppLibraryDetailView.swift",
-				"$(SRCROOT)/PlayCover/Views/Library/AppTableView.swift",
-				"$(SRCROOT)/PlayCover/Views/Library/IPADropOverlay.swift",
-				"$(SRCROOT)/PlayCover/Views/Library/StoreLibraryDetailView.swift",
 				"$(SRCROOT)/PlayCover/Views/MenuBarView.swift",
-				"$(SRCROOT)/PlayCover/Views/Network/MITMTrafficMonitorView.swift",
 				"$(SRCROOT)/PlayCover/Views/PlayCoverApp.swift",
 				"$(SRCROOT)/PlayCover/Views/Root/AppNavigationState.swift",
-				"$(SRCROOT)/PlayCover/Views/Root/RootSplitView.swift",
 				"$(SRCROOT)/PlayCover/Views/Settings/IPASourceSettings.swift",
 				"$(SRCROOT)/PlayCover/Views/Settings/InstallSettings.swift",
 				"$(SRCROOT)/PlayCover/Views/Settings/KeyCoverSettings.swift",
@@ -1547,25 +1362,22 @@
 				"$(SRCROOT)/PlayCover/Views/Settings/UninstallSettings.swift",
 				"$(SRCROOT)/PlayCover/Views/Settings/UpdateSettings.swift",
 				"$(SRCROOT)/PlayCover/Views/Settings/GitHubUpdateSheet.swift",
-				"$(SRCROOT)/PlayCover/Views/Sidebar/ActivityCapsule.swift",
-				"$(SRCROOT)/PlayCover/Views/Sidebar/ConfigSidebar.swift",
-				"$(SRCROOT)/PlayCover/Views/Sidebar/LibrarySidebar.swift",
 				"$(SRCROOT)/PlayCover/Views/Signing/SigningGuideView.swift",
 				"$(SRCROOT)/PlayCover/Views/Sparkle.swift",
 				"$(SRCROOT)/PlayCover/Views/Uninstaller.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Library/V11AppCard.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Library/V11LibraryView.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Library/V11TelemetryTable.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Modules/V11BuiltInModules.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Modules/V11DiagnosticsConsoleView.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Overview/V11CommandCenterView.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Overview/V11ReadinessModel.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Overview/V11RunningAppsRack.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Shell/MacOverShellRouter.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Shell/V11RootView.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Shell/V11ShellChrome.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Shell/V11ShellState.swift",
-				"$(SRCROOT)/PlayCover/Views/V11Beta/Store/V11StoreView.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Library/StudioAppCard.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Library/StudioLibraryView.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Library/StudioTelemetryTable.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Modules/StudioBuiltInModules.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Modules/StudioDiagnosticsConsoleView.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Overview/StudioCommandCenterView.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Overview/StudioReadinessModel.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Overview/StudioRunningAppsRack.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Shell/MacOverShellRouter.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Shell/StudioRootView.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Shell/StudioShellChrome.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Shell/StudioShellState.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Store/StudioStoreView.swift",
 				"$(SRCROOT)/PlayCoverHelper/PlayCoverHelperService.swift",
 				"$(SRCROOT)/PlayCoverHelper/main.swift",
 			);
@@ -1747,62 +1559,47 @@
 				923421F7275F40300030CD7D /* AppContainer.swift in Sources */,
 				AA5100012F00003000623C15 /* AppSettingsPresets.swift in Sources */,
 				AA5100022F00003000623C15 /* AppNavigationState.swift in Sources */,
-				AA5100032F00003000623C15 /* RootSplitView.swift in Sources */,
 				AA5100042F00003000623C15 /* AppIconView.swift in Sources */,
 				AA5100052F00003000623C15 /* GlassToastStack.swift in Sources */,
-				AA5100062F00003000623C15 /* PixelBudgetMeter.swift in Sources */,
-				AA5100072F00003000623C15 /* PresetCard.swift in Sources */,
-				AA5100082F00003000623C15 /* ActivityCapsule.swift in Sources */,
-				AA5100092F00003000623C15 /* ConfigSidebar.swift in Sources */,
-				AA51000A2F00003000623C15 /* LibrarySidebar.swift in Sources */,
-				AA51000B2F00003000623C15 /* ActivityCenterView.swift in Sources */,
 				AA51000C2F00003000623C15 /* SigningGuideView.swift in Sources */,
-				AA51000D2F00003000623C15 /* AppCardView.swift in Sources */,
-				AA51000E2F00003000623C15 /* AppLibraryDetailView.swift in Sources */,
-				AA51000F2F00003000623C15 /* AppTableView.swift in Sources */,
-				AA5100102F00003000623C15 /* IPADropOverlay.swift in Sources */,
-				AA5100112F00003000623C15 /* StoreLibraryDetailView.swift in Sources */,
-				AA5100122F00003000623C15 /* AppQuickInspector.swift in Sources */,
-				AA5100132F00003000623C15 /* ConfigLivePreview.swift in Sources */,
-				AA5100142F00003000623C15 /* InspectorRouter.swift in Sources */,
-				BB11D637DCEE2349B4845917 /* V11SourceManagerPopover.swift in Sources */,
-				BB11DAE9CDEA7B2342A700FD /* V11AppContextMenu.swift in Sources */,
-				BB113816DD8E54900367AD31 /* V11TrafficViews.swift in Sources */,
-				BB11AA010000000000000001 /* V11RewriteStudio.swift in Sources */,
-				BB11AA010000000000000002 /* V11ReplaySheet.swift in Sources */,
-				BB11FAA92304E1A2AD9313C5 /* V11NetworkStudioView.swift in Sources */,
-				BB1146F5D94B548AFCF1CE9D /* V11StorageView.swift in Sources */,
-				BB11F2C2CCA12BE034B9A0D0 /* V11ShieldMatrixView.swift in Sources */,
-				BB118B1B47B017AE00ADE562 /* V11PerformanceView.swift in Sources */,
-				BB1112860B6B2C94B56F350D /* V11FleetMonitorView.swift in Sources */,
-				BB11740B59ACE5B3C40830F2 /* V11CrashAttributionView.swift in Sources */,
-				BB11F3C310B31FAD60997F7C /* V11MCPConsoleView.swift in Sources */,
+				BB11D637DCEE2349B4845917 /* StudioSourceManagerPopover.swift in Sources */,
+				BB11DAE9CDEA7B2342A700FD /* StudioAppContextMenu.swift in Sources */,
+				BB113816DD8E54900367AD31 /* StudioTrafficViews.swift in Sources */,
+				BB11AA010000000000000001 /* RewriteStudio.swift in Sources */,
+				BB11AA010000000000000002 /* StudioReplaySheet.swift in Sources */,
+				BB11FAA92304E1A2AD9313C5 /* NetworkStudioView.swift in Sources */,
+				BB1146F5D94B548AFCF1CE9D /* StudioStorageView.swift in Sources */,
+				BB11F2C2CCA12BE034B9A0D0 /* StudioShieldMatrixView.swift in Sources */,
+				BB118B1B47B017AE00ADE562 /* StudioPerformanceView.swift in Sources */,
+				BB1112860B6B2C94B56F350D /* StudioFleetMonitorView.swift in Sources */,
+				BB11740B59ACE5B3C40830F2 /* StudioCrashAttributionView.swift in Sources */,
+				BB11F3C310B31FAD60997F7C /* StudioMCPConsoleView.swift in Sources */,
 				BB1143686166FF18EBC985B1 /* MCCharts.swift in Sources */,
-				BB1105B3CCF7CF9C0E370B43 /* V11RuleStudio.swift in Sources */,
-				BB1150135C2A8CE820C89008 /* V11NetworkSettingsCards.swift in Sources */,
-				BB11BFDD14577D6E533DBE36 /* V11StageTabs.swift in Sources */,
-				BB11302B16838F6CCE4DFFBA /* V11StageHeader.swift in Sources */,
-				BB11773C86A4C7BEE06D1733 /* V11RunConsoleTab.swift in Sources */,
-				BB11331D17A022E36ADA1357 /* V11InfoTab.swift in Sources */,
-				BB11BBFA3BBCD4D1FEC19CCD /* V11ConfigureTab.swift in Sources */,
-				BB11A1B6B402C8149982C90B /* V11AppStageView.swift in Sources */,
-				BB11AF68B036E4EBDF54261A /* V11ConfigControllers.swift in Sources */,
-				BB11348EFC6CCBC419E97DB6 /* V11PluginCards.swift in Sources */,
-				BB1194807D8C16B252CFC0E0 /* V11InputCards.swift in Sources */,
-				BB11AE4371222609494F631A /* V11DisplayCards.swift in Sources */,
-				BB1120B6F21E05735CE17AAD /* V11DeviceCards.swift in Sources */,
-				BB112FE06F6073F7F3675420 /* V11AdvancedCards.swift in Sources */,
-				AA72F1122F00021100623C15 /* V11SimulationCards.swift in Sources */,
+				BB1105B3CCF7CF9C0E370B43 /* RuleStudio.swift in Sources */,
+				BB1150135C2A8CE820C89008 /* StudioNetworkSettingsCards.swift in Sources */,
+				BB11BFDD14577D6E533DBE36 /* StudioStageTabs.swift in Sources */,
+				BB11302B16838F6CCE4DFFBA /* StudioStageHeader.swift in Sources */,
+				BB11773C86A4C7BEE06D1733 /* StudioRunConsoleTab.swift in Sources */,
+				BB11331D17A022E36ADA1357 /* StudioInfoTab.swift in Sources */,
+				BB11BBFA3BBCD4D1FEC19CCD /* StudioConfigureTab.swift in Sources */,
+				BB11A1B6B402C8149982C90B /* StudioAppStageView.swift in Sources */,
+				BB11AF68B036E4EBDF54261A /* StudioConfigControllers.swift in Sources */,
+				BB11348EFC6CCBC419E97DB6 /* StudioPluginCards.swift in Sources */,
+				BB1194807D8C16B252CFC0E0 /* StudioInputCards.swift in Sources */,
+				BB11AE4371222609494F631A /* StudioDisplayCards.swift in Sources */,
+				BB1120B6F21E05735CE17AAD /* StudioDeviceCards.swift in Sources */,
+				BB112FE06F6073F7F3675420 /* StudioAdvancedCards.swift in Sources */,
+				AA72F1122F00021100623C15 /* StudioSimulationCards.swift in Sources */,
 				BB116F19E18A5B089D77EAF2 /* MCButtonStyles.swift in Sources */,
-				BB11CAA0072306F2D3AA9845 /* V11StudioRail.swift in Sources */,
-				BB11573513E0A6CC1A611175 /* V11LiveDockContent.swift in Sources */,
-				BB1182CB7DB3FE662CA803DD /* V11DropTargetOverlay.swift in Sources */,
-				BB114B34619105C0F333CBC2 /* V11CommandCatalog.swift in Sources */,
-				BB1109BFB318D399F34026CA /* V11CommandBar.swift in Sources */,
-				BB1166CE236E559D753B6252 /* V11StoreItemQuickLook.swift in Sources */,
-				BB11FD6D7C135383C760C21D /* V11ContextDrawerContent.swift in Sources */,
-				BB110E113C05022D4E837EF8 /* V11AppQuickLook.swift in Sources */,
-				BB119A2890AD102BE73E982C /* V11AppControls.swift in Sources */,
+				BB11CAA0072306F2D3AA9845 /* StudioRail.swift in Sources */,
+				BB11573513E0A6CC1A611175 /* StudioLiveDockContent.swift in Sources */,
+				BB1182CB7DB3FE662CA803DD /* StudioDropTargetOverlay.swift in Sources */,
+				BB114B34619105C0F333CBC2 /* StudioCommandCatalog.swift in Sources */,
+				BB1109BFB318D399F34026CA /* StudioCommandBar.swift in Sources */,
+				BB1166CE236E559D753B6252 /* StudioStoreItemQuickLook.swift in Sources */,
+				BB11FD6D7C135383C760C21D /* StudioContextDrawerContent.swift in Sources */,
+				BB110E113C05022D4E837EF8 /* StudioAppQuickLook.swift in Sources */,
+				BB119A2890AD102BE73E982C /* StudioAppControls.swift in Sources */,
 				BB119CAA2798B7D3EB37538C /* MCSettingCard.swift in Sources */,
 				BB11183F2DFE7605D6B6BD33 /* MCLiveDock.swift in Sources */,
 				BB111BCF84D25BB92FCB1035 /* MCGlassRail.swift in Sources */,
@@ -1818,32 +1615,19 @@
 				BB1143B56E32C570B482D1C5 /* MCTelemetryTile.swift in Sources */,
 				BB111EF81F8A0EEC36CAA636 /* MCTokens.swift in Sources */,
 				BB1168C47466D255B12BDA57 /* MCWorkspaceModuleRegistry.swift in Sources */,
-				BB11FCB4B3EC1EAAD35C7901 /* V11AppCard.swift in Sources */,
-				BB1158BD8FA874ED3262B3A6 /* V11LibraryView.swift in Sources */,
-				BB11465B93CCD2D5D1E30F04 /* V11TelemetryTable.swift in Sources */,
-				BB11284412F1424B1E77A727 /* V11BuiltInModules.swift in Sources */,
-				BB11EE5C0F0BBD711754ECEF /* V11DiagnosticsConsoleView.swift in Sources */,
-				BB116DDAC26840358EEB14DE /* V11CommandCenterView.swift in Sources */,
-				BB11BD5B8447662D8C2EBDD3 /* V11ReadinessModel.swift in Sources */,
-				BB112395BEE1F0F63916CAE7 /* V11RunningAppsRack.swift in Sources */,
+				BB11FCB4B3EC1EAAD35C7901 /* StudioAppCard.swift in Sources */,
+				BB1158BD8FA874ED3262B3A6 /* StudioLibraryView.swift in Sources */,
+				BB11465B93CCD2D5D1E30F04 /* StudioTelemetryTable.swift in Sources */,
+				BB11284412F1424B1E77A727 /* StudioBuiltInModules.swift in Sources */,
+				BB11EE5C0F0BBD711754ECEF /* StudioDiagnosticsConsoleView.swift in Sources */,
+				BB116DDAC26840358EEB14DE /* StudioCommandCenterView.swift in Sources */,
+				BB11BD5B8447662D8C2EBDD3 /* StudioReadinessModel.swift in Sources */,
+				BB112395BEE1F0F63916CAE7 /* StudioRunningAppsRack.swift in Sources */,
 				BB1174270C91650287106761 /* MacOverShellRouter.swift in Sources */,
-				BB11DC757ECC9227EAFAD0F7 /* V11RootView.swift in Sources */,
-				BB11EF120B9C995487DE1178 /* V11ShellChrome.swift in Sources */,
-				BB11273B970D9BCC3678E579 /* V11ShellState.swift in Sources */,
-				BB119C16EE9B16CC970E63E4 /* V11StoreView.swift in Sources */,
-				AA5100152F00003000623C15 /* StoreItemInspector.swift in Sources */,
-				AA5100162F00003000623C15 /* AppConfigurationView.swift in Sources */,
-				AA5100172F00003000623C15 /* ConfigAdvancedPane.swift in Sources */,
-				AA5100182F00003000623C15 /* ConfigDevicePane.swift in Sources */,
-				AA5100202F00003000623C15 /* ConfigLocationPane.swift in Sources */,
-				AA5100212F00003000623C15 /* ConfigCameraPane.swift in Sources */,
-				AA5100192F00003000623C15 /* ConfigDisplayPane.swift in Sources */,
-				AA51001A2F00003000623C15 /* ConfigInfoPane.swift in Sources */,
-				AA51001B2F00003000623C15 /* ConfigInputPane.swift in Sources */,
-				AA51001C2F00003000623C15 /* ConfigNetworkPane.swift in Sources */,
-				AA51001D2F00003000623C15 /* ConfigOverviewPane.swift in Sources */,
-				AA51001E2F00003000623C15 /* ConfigPluginsPane.swift in Sources */,
-				AA51001F2F00003000623C15 /* MITMTrafficMonitorView.swift in Sources */,
+				BB11DC757ECC9227EAFAD0F7 /* StudioRootView.swift in Sources */,
+				BB11EF120B9C995487DE1178 /* StudioShellChrome.swift in Sources */,
+				BB11273B970D9BCC3678E579 /* StudioShellState.swift in Sources */,
+				BB119C16EE9B16CC970E63E4 /* StudioStoreView.swift in Sources */,
 				AA72C0012F00006000623C15 /* MCPPreferences.swift in Sources */,
 				AA72C0022F00006000623C15 /* AXAccessibilityEngine.swift in Sources */,
 				AA72C0032F00006000623C15 /* MCPHostCoordinator.swift in Sources */,
@@ -1851,8 +1635,7 @@
 				AA72E0022F00030200623C15 /* MCPExtensionStore.swift in Sources */,
 				AA72E0032F00030300623C15 /* MCPExtensionRunner.swift in Sources */,
 				AA72E0042F00030400623C15 /* MCPExtensionEditorSheet.swift in Sources */,
-				AA72E0052F00030500623C15 /* V11MCPExtensionsCards.swift in Sources */,
-				AA72E0062F00030600623C15 /* ConfigMCPExtensionsPane.swift in Sources */,
+				AA72E0052F00030500623C15 /* StudioMCPExtensionsCards.swift in Sources */,
 				AA72C0042F00006000623C15 /* MCPSettingsView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1876,10 +1659,10 @@
 				AA71A0752F00000500623C15 /* LaunchGuardsTests.swift in Sources */,
 				AA72A0362F00001000623C15 /* ArchitectureAndHostTests.swift in Sources */,
 				AA5130022F00003000623C15 /* WorkspaceUISnapshotTests.swift in Sources */,
-				BB1177B6B75ED2BEBBB48A7C /* V11TelemetryViewsTests.swift in Sources */,
-				BB117CC57F5CF79EAA7988C7 /* V11StudioLayoutTests.swift in Sources */,
-				BB11969E1712964EF1FDE24E /* V11ControllerTests.swift in Sources */,
-				BB11DCAE7E0C38368A2CD6A4 /* V11BetaUITests.swift in Sources */,
+				BB1177B6B75ED2BEBBB48A7C /* StudioTelemetryViewsTests.swift in Sources */,
+				BB117CC57F5CF79EAA7988C7 /* StudioLayoutTests.swift in Sources */,
+				BB11969E1712964EF1FDE24E /* StudioControllerTests.swift in Sources */,
+				BB11DCAE7E0C38368A2CD6A4 /* StudioUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

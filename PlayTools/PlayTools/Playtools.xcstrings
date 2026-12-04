@@ -1,894 +1,2364 @@
 {
-  "sourceLanguage" : "en",
-  "strings" : {
-    "hint.keymapSaved" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Keymap gespeichert"
+  "sourceLanguage": "en",
+  "strings": {
+    "hint.keymapSaved": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keymap gespeichert"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Keymap Saved"
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keymap Saved"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mapa de teclas guardado"
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mapa de teclas guardado"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Keymap ذخیره شد"
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keymap ذخیره شد"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Keymap sauvegardé"
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keymap sauvegardé"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mappatura tasti Salvata"
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mappatura tasti Salvata"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "키맵 저장됨"
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "키맵 저장됨"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "按键映射已保存"
-          }
-        }
-      }
-    },
-    "hint.keymappingEditor.content" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Klicke auf einen leeren Bereich, um eine neue Zuordnung zu erstellen\nZiehe eine Schaltfläche, um ihre Position zu bearbeiten\nDrücke eine Taste, um sie an die ausgewählte Schaltfläche zu binden"
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按键映射已保存"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Click an empty area to create new mapping\nDrag a button to edit its position\nPress a key to bind it to the selected button"
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تم حفظ تخطيط المفاتيح"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Haga clic en un área vacía para crear una nueva asignación\nArrastre un botón para modificar su posición\nPulse una tecla para asociarla al botón seleccionado"
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mapa de tecles desat"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "روی یک جای خالی کلیک کنید تا یک دکمه جدید ساخته شود\nدکمه را برای جابجای به هر جایی که می‌خواهید بکشید\nکلیدی که می‌خواهید به دکمه انتخاب‌شده وصل شود را فشار دهید"
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tastaturmapping gemt"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cliquez sur une zone vide pour créer un nouveau mappage\nFaites glisser un bouton pour modifier sa position\nAppuyez sur une touche pour l'assigner au bouton sélectionné"
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "कीमैप सहेजा गया"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Fare clic su un'area vuota per creare una nuova mappatura\nTrascinare un pulsante per modificare la sua posizione\nPremere un tasto per legarlo al pulsante selezionato"
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pemetaan Tombol Disimpan"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "빈 영역을 클릭하여 새 매핑을 만듭니다\n버튼을 드래그하여 위치를 수정합니다\n키를 눌러 선택한 버튼에 바인딩합니다"
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キーマップを保存しました"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "点击空白位置以创建新映射\n拖动按钮以更改其位置\n按下想绑定的键以绑定到选中按钮"
-          }
-        }
-      }
-    },
-    "hint.keymappingEditor.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Keymapping Editor"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mapeamento de teclas salvo"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Keymapping Editor"
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Harta de taste a fost salvată"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Editor de asignación de teclas"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Раскладка клавиш сохранена"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ویرایشگر Keymap"
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tuş Haritası Kaydedildi"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Éditeur de mappage de touches"
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Розкладку клавіш збережено"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Editor tasti"
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Đã lưu ánh xạ phím"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "키매핑 편집기"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "按键映射编辑器"
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按鍵映射已儲存"
           }
         }
       }
     },
-    "hint.mouseMapping.content.after" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : ", um den Mauszeiger zu erfassen und die volle Mapping-Funktionalität zu aktivieren"
+    "hint.keymappingEditor.content": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Klicke auf einen leeren Bereich, um eine neue Zuordnung zu erstellen\nZiehe eine Schaltfläche, um ihre Position zu bearbeiten\nDrücke eine Taste, um sie an die ausgewählte Schaltfläche zu binden"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "to capture mouse cursor to enable full mapping functionality"
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Click an empty area to create new mapping\nDrag a button to edit its position\nPress a key to bind it to the selected button"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "capturar el cursor del ratón para habilitar la funcionalidad de mapeo completo"
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Haga clic en un área vacía para crear una nueva asignación\nArrastre un botón para modificar su posición\nPulse una tecla para asociarla al botón seleccionado"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "تا نشانه موس ضبط شود و تمامی قابلیت‌های Keymap فعال شوند"
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "روی یک جای خالی کلیک کنید تا یک دکمه جدید ساخته شود\nدکمه را برای جابجای به هر جایی که می‌خواهید بکشید\nکلیدی که می‌خواهید به دکمه انتخاب‌شده وصل شود را فشار دهید"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "pour capturer le curseur de la souris pour activer la fonctionnalité de mappage complète"
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cliquez sur une zone vide pour créer un nouveau mappage\nFaites glisser un bouton pour modifier sa position\nAppuyez sur une touche pour l'assigner au bouton sélectionné"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "per catturare il cursore del mouse per abilitare la funzionalità di mappatura"
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fare clic su un'area vuota per creare una nuova mappatura\nTrascinare un pulsante per modificare la sua posizione\nPremere un tasto per legarlo al pulsante selezionato"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "을(를) 눌러 마우스 커서를 캡처하면 전체 매핑 기능을 사용할 수 있습니다"
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "빈 영역을 클릭하여 새 매핑을 만듭니다\n버튼을 드래그하여 위치를 수정합니다\n키를 눌러 선택한 버튼에 바인딩합니다"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "键以捕获鼠标指针，启用完整映射"
-          }
-        }
-      }
-    },
-    "hint.mouseMapping.content.before" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Für einige Kartenfunktionen ist es erforderlich, dass der Mauszeiger erfasst wird, um wirksam zu werden\nDrücke"
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点击空白位置以创建新映射\n拖动按钮以更改其位置\n按下想绑定的键以绑定到选中按钮"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Some mapping functionalities require the mouse cursor captured to take effect\nPress"
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "انقر على منطقة فارغة لإنشاء تخطيط جديد\nاسحب زرًا لتعديل موضعه\nاضغط على مفتاح لربطه بالزر المحدد"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Algunas funcionalidades de mapeo requieren la captura del cursor del ratón para tener efecto\nPulse"
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Feu clic en una zona buida per crear un nou mapa de tecles\nArrossegueu un botó per editar-ne la posició\nPremeu una tecla per vincular-la al botó seleccionat"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "برخی از قابلیت‌های Keymap به ضبط نشانه موس نیاز دارد که اجرا شوند\nفشار دهید"
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Klik på et tomt område for at oprette en ny mapping\nTræk en knap for at ændre dens placering\nTryk på en tast for at binde den til den valgte knap"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Certaines fonctionnalités de mappage nécessitent que le curseur de la souris soit capturé pour prendre effet\nAppuyez sur"
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "नई मैपिंग बनाने के लिए खाली क्षेत्र पर क्लिक करें\nकिसी बटन की स्थिति बदलने के लिए उसे खींचें\nचयनित बटन से जोड़ने के लिए कोई कुंजी दबाएँ"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Alcune funzionalità di mappatura richiedono che il cursore del mouse sia catturato per avere effetto\nPremi"
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Klik area kosong untuk membuat pemetaan baru\nSeret tombol untuk mengubah posisinya\nTekan tombol keyboard untuk mengikatnya ke tombol yang dipilih"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "일부 매핑 기능을 사용하려면 마우스 커서를 캡처해야 합니다\n키"
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "空白領域をクリックして新しいマッピングを作成\nボタンをドラッグして位置を編集\nキーを押して選択したボタンに割り当て"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "部分映射功能需捕获鼠标指针才能生效\n按"
-          }
-        }
-      }
-    },
-    "hint.mouseMapping.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Maus-Mapping nicht vollständig aktiviert"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clique em uma área vazia para criar um novo mapeamento\nArraste um botão para editar sua posição\nPressione uma tecla para vinculá-la ao botão selecionado"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mouse mapping not fully enabled"
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Faceți clic pe o zonă liberă pentru a crea o mapare nouă\nTrageți un buton pentru a-i edita poziția\nApăsați o tastă pentru a o asocia butonului selectat"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "El mapeo del ratón no está totalmente habilitado"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нажмите на пустую область для создания нового элемента\nПеретащите кнопку для изменения её положения\nНажмите клавишу для привязки к выбранной кнопке"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "قابلیت‌های موس به طور کامل فعال نشده است"
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yeni eşleme oluşturmak için boş bir alana tıklayın\nKonumunu düzenlemek için bir düğmeyi sürükleyin\nSeçili düğmeye atamak için bir tuşa basın"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mappage de la souris non entièrement activé"
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Натисніть на порожню область, щоб створити нове призначення\nПеретягніть кнопку, щоб змінити її положення\nНатисніть клавішу, щоб прив’язати її до вибраної кнопки"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mappatura del mouse non completamente abilitata"
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nhấp vào vùng trống để tạo ánh xạ mới\nKéo một nút để chỉnh sửa vị trí\nNhấn một phím để gán cho nút đã chọn"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "마우스 매핑이 완전히 사용 설정되지 않음"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "鼠标映射未完全启用"
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "點擊空白區域以建立新映射\n拖曳按鈕以調整位置\n按下按鍵以綁定至所選按鈕"
           }
         }
       }
     },
-    "hint.showCursor.content.after" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "erneut, um den Mauszeiger loszulassen und auf ein beliebiges Element auf dem Bildschirm zu klicken"
+    "hint.keymappingEditor.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keymapping Editor"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "again to release mouse cursor to click on any element on screen"
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keymapping Editor"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "otra vez para soltar el cursor del ratón y hacer clic en cualquier elemento de la pantalla"
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Editor de asignación de teclas"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "برای آزادسازی نشانه موس روی هر المانی روی صفحه کلیک کنید"
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ویرایشگر Keymap"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "de nouveau pour libérer le curseur de la souris pour cliquer sur n'importe quel élément à l'écran"
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Éditeur de mappage de touches"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "un'altra volta per rimuovere il cursore del mouse e fare clic su qualsiasi elemento dello schermo"
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Editor tasti"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "을(를) 다시 눌러 마우스 커서를 놓으면 화면의 요소를 클릭할 수 있습니다"
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "키매핑 편집기"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "键以释放鼠标指针，点击画面元素"
-          }
-        }
-      }
-    },
-    "hint.showCursor.content.before" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "إضغط"
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按键映射编辑器"
           }
         },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Drücke"
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "محرر تخطيط المفاتيح"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Press"
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Editor de mapatge de tecles"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pulsa"
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Editor til tastaturmapping"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "فشار دادن"
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "कीमैपिंग संपादक"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Appuyer"
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Editor Pemetaan Tombol"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Premi"
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キーマッピングエディタ"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "키"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Editor de Mapeamento de Teclas"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "再次按"
-          }
-        }
-      }
-    },
-    "hint.showCursor.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "تم التقاط المؤشر"
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Editor de mapare a tastelor"
           }
         },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Zeiger erfasst"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Редактор раскладки клавиш"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cursor captured"
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tuş Eşleme Düzenleyici"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cursor capturado"
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Редактор розкладки клавіш"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ضبط نشانه موس"
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trình chỉnh sửa ánh xạ phím"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cursor capturé"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cursore Catturato"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "커서 캡처됨"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已捕获鼠标指针"
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按鍵映射編輯器"
           }
         }
       }
     },
-    "keymappingEditor.joystickMode.fixed" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Fixed Joystick"
+    "hint.mouseMapping.content.after": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": ", um den Mauszeiger zu erfassen und die volle Mapping-Funktionalität zu aktivieren"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "固定摇杆"
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "to capture mouse cursor to enable full mapping functionality"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "capturar el cursor del ratón para habilitar la funcionalidad de mapeo completo"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تا نشانه موس ضبط شود و تمامی قابلیت‌های Keymap فعال شوند"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "pour capturer le curseur de la souris pour activer la fonctionnalité de mappage complète"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "per catturare il cursore del mouse per abilitare la funzionalità di mappatura"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "을(를) 눌러 마우스 커서를 캡처하면 전체 매핑 기능을 사용할 수 있습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "键以捕获鼠标指针，启用完整映射"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "لالتقاط مؤشر الماوس وتفعيل وظائف التخطيط الكاملة"
+          }
+        },
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "per capturar el cursor del ratolí i activar totes les funcions de mapatge"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "for at indfange musemarkøren og aktivere fuld mapping-funktionalitet"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "माउस कर्सर कैप्चर करने और पूर्ण मैपिंग कार्यक्षमता सक्षम करने के लिए"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "untuk menangkap kursor tetikus guna mengaktifkan fungsi pemetaan penuh"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "を押してマウスカーソルをキャプチャし、すべてのマッピング機能を有効にします"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "para capturar o cursor do mouse e ativar todos os recursos de mapeamento"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "pentru a captura cursorul mouse-ului și a activa funcționalitatea completă de mapare"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "для захвата курсора мыши и включения всех функций управления"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "fare imlecini yakalayıp tam eşleme işlevini etkinleştirmek için"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "щоб захопити курсор миші та ввімкнути всі функції керування"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "để khóa con trỏ chuột và bật đầy đủ tính năng ánh xạ"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "鍵以捕獲滑鼠指標，啟用完整映射功能"
           }
         }
       }
     },
-    "keymappingEditor.joystickMode.floating" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Floating Joystick"
+    "hint.mouseMapping.content.before": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Für einige Kartenfunktionen ist es erforderlich, dass der Mauszeiger erfasst wird, um wirksam zu werden\nDrücke"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "自由摇杆"
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some mapping functionalities require the mouse cursor captured to take effect\nPress"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Algunas funcionalidades de mapeo requieren la captura del cursor del ratón para tener efecto\nPulse"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "برخی از قابلیت‌های Keymap به ضبط نشانه موس نیاز دارد که اجرا شوند\nفشار دهید"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Certaines fonctionnalités de mappage nécessitent que le curseur de la souris soit capturé pour prendre effet\nAppuyez sur"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alcune funzionalità di mappatura richiedono che il cursore del mouse sia catturato per avere effetto\nPremi"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일부 매핑 기능을 사용하려면 마우스 커서를 캡처해야 합니다\n키"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分映射功能需捕获鼠标指针才能生效\n按"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تتطلب بعض وظائف التخطيط التقاط مؤشر الماوس لتعمل\nاضغط"
+          }
+        },
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Algunes funcions de mapatge requereixen capturar el cursor del ratolí per funcionar\nPremeu"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Visse mappingfunktioner kræver, at musemarkøren er indfanget for at virke\nTryk på"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "कुछ मैपिंग सुविधाओं के काम करने के लिए माउस कर्सर कैप्चर होना आवश्यक है\nदबाएँ"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beberapa fitur pemetaan memerlukan kursor tetikus yang tertangkap agar berfungsi\nTekan"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一部のマッピング機能を有効にするにはマウスカーソルのキャプチャが必要です\nキー"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alguns recursos de mapeamento exigem a captura do cursor do mouse para funcionar\nPressione"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unele funcții de mapare necesită capturarea cursorului mouse-ului pentru a funcționa\nApăsați"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Для работы некоторых функций требуется захват курсора мыши\nНажмите"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bazı eşleme işlevlerinin çalışması için fare imlecinin yakalanması gerekir\nBasın:"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Деякі функції керування потребують захоплення курсора миші\nНатисніть"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Một số tính năng ánh xạ yêu cầu khóa con trỏ chuột để hoạt động\nNhấn"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分映射功能需要捕獲滑鼠指標才能生效\n按"
           }
         }
       }
     },
-    "menu.keymapping" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Keymapping"
+    "hint.mouseMapping.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maus-Mapping nicht vollständig aktiviert"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Keymapping"
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mouse mapping not fully enabled"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Asignación de teclas"
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El mapeo del ratón no está totalmente habilitado"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mappage de touches"
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "قابلیت‌های موس به طور کامل فعال نشده است"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mappatura tasti"
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mappage de la souris non entièrement activé"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "키매핑"
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mappatura del mouse non completamente abilitata"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "按键映射"
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "마우스 매핑이 완전히 사용 설정되지 않음"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "鼠标映射未完全启用"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تخطيط الماوس غير مفعل بالكامل"
+          }
+        },
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El mapatge del ratolí no està totalment activat"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Musemapping ikke fuldt aktiveret"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "माउस मैपिंग पूरी तरह सक्षम नहीं है"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pemetaan tetikus belum sepenuhnya aktif"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "マウス割り当てが完全に有効化されていません"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mapeamento do mouse não totalmente ativado"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maparea mouse-ului nu este activată complet"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Управление мышью активировано не полностью"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fare eşlemesi tam olarak etkin değil"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Керування мишею ввімкнено не повністю"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ánh xạ chuột chưa được bật đầy đủ"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "滑鼠映射未完全啟用"
           }
         }
       }
     },
-    "menu.keymapping.deleteElement" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "حذف العنصر المحدد"
+    "hint.showCursor.content.after": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "erneut, um den Mauszeiger loszulassen und auf ein beliebiges Element auf dem Bildschirm zu klicken"
           }
         },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Lösche ausgewähltes Element"
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "again to release mouse cursor to click on any element on screen"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Delete selected element"
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "otra vez para soltar el cursor del ratón y hacer clic en cualquier elemento de la pantalla"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Borrar el elemento seleccionado"
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "برای آزادسازی نشانه موس روی هر المانی روی صفحه کلیک کنید"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "حذف المان انتخاب‌شده"
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "de nouveau pour libérer le curseur de la souris pour cliquer sur n'importe quel élément à l'écran"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Supprimer l’élément sélectionné"
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "un'altra volta per rimuovere il cursore del mouse e fare clic su qualsiasi elemento dello schermo"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Elimina l'elemento selezionato"
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "을(를) 다시 눌러 마우스 커서를 놓으면 화면의 요소를 클릭할 수 있습니다"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "선택한 요소 삭제"
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "键以释放鼠标指针，点击画面元素"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "删除所选元素"
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "مرة أخرى لتحرير مؤشر الماوس والنقر على أي عنصر على الشاشة"
+          }
+        },
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "de nou per alliberar el cursor del ratolí i fer clic a qualsevol element de la pantalla"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "igen for at frigive musemarkøren og klikke på et vilkårligt element på skærmen"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "स्क्रीन पर किसी भी तत्व पर क्लिक करने हेतु माउस कर्सर मुक्त करने के लिए दोबारा दबाएँ"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "lagi untuk melepaskan kursor tetikus agar dapat mengeklik elemen apa pun di layar"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "をもう一度押すとマウスカーソルが解放され、画面上の任意の要素をクリックできます"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "novamente para liberar o cursor do mouse e clicar em qualquer elemento na tela"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "din nou pentru a elibera cursorul mouse-ului și a face clic pe orice element de pe ecran"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ещё раз, чтобы освободить курсор мыши и нажать на любой элемент экрана"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "tekrar basarak fare imlecini serbest bırakın ve ekrandaki herhangi bir öğeye tıklayın"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ще раз, щоб звільнити курсор миші та натиснути будь-який елемент на екрані"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "một lần nữa để nhả con trỏ chuột và nhấp vào bất kỳ phần tử nào trên màn hình"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "鍵以釋放滑鼠指標，點擊畫面上的任何元素"
           }
         }
       }
     },
-    "menu.keymapping.downsizeElement" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verkleinere ausgewähltes Element"
+    "hint.showCursor.content.before": {
+      "extractionState": "manual",
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "إضغط"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Downsize selected element"
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drücke"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Reducir el tamaño del elemento seleccionado"
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Press"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "کوچک کردن المان انتخاب‌شده"
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pulsa"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Réduire l'élément sélectionné"
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "فشار دادن"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ridimensiona l'elemento selezionato"
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Appuyer"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "선택한 요소 크기 축소"
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Premi"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "缩小所选元素"
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "키"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再次按"
+          }
+        },
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Premeu"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tryk på"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "दबाएँ"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tekan"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "もう一度"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pressione"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apăsați"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нажмите"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Basın:"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Натисніть"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nhấn"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再次按"
           }
         }
       }
     },
-    "menu.keymapping.rotateDisplay" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Anzeigebereich drehen"
+    "hint.showCursor.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تم التقاط المؤشر"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Rotate display area"
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zeiger erfasst"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Girar el área de visualización"
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cursor captured"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "چرخاندن پهنه نمایش"
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cursor capturado"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Faire pivoter la zone d'affichage"
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ضبط نشانه موس"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ruota l'area di visualizzazione"
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cursor capturé"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "표시 영역 회전"
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cursore Catturato"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "旋转显示画面（解决画面横过来问题）"
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "커서 캡처됨"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已捕获鼠标指针"
+          }
+        },
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cursor capturat"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Markør indfanget"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "कर्सर कैप्चर किया गया"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kursor tertangkap"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "カーソルをキャプチャ中"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cursor capturado"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cursor capturat"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Курсор захвачен"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "İmleç yakalandı"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Курсор захоплено"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Đã khóa con trỏ"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已捕獲滑鼠指標"
           }
         }
       }
     },
-    "menu.keymapping.toggleDebug" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Debug Overlay umschalten"
+    "keymappingEditor.joystickMode.fixed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fixed Joystick"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Toggle Debug Overlay"
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定摇杆"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Activar o desactivar la superposición de depuración"
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "عصا تحكم ثابتة"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "تغییر وضعیت رویه حالت عیب‌یابی"
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joystick fix"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Activer/Désactiver le superposé de débogage"
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fast joystick"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Attiva/disattiva il Pannello di Debug"
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fester Joystick"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "切换调试遮罩层"
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joystick fijo"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "جوی‌استیک ثابت"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joystick fixe"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "स्थिर जॉयस्टिक"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joystick Tetap"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joystick fisso"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定ジョイスティック"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "고정 조이스틱"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joystick fixo"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joystick fix"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Фиксированный джойстик"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sabit Joystick"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Фіксований джойстик"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cần điều khiển cố định"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定搖桿"
           }
         }
       }
     },
-    "menu.keymapping.toggleEditor" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Keymapping-Editor öffnen/schließen"
+    "keymappingEditor.joystickMode.floating": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Floating Joystick"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Open/Close Keymapping Editor"
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自由摇杆"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Abrir/cerrar el editor de asignación de teclas"
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "عصا تحكم عائمة"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "باز کردن/بستن ویرایشگر Keymapping"
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joystick flotant"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ouvrir/Fermer l'éditeur de mappage des touches"
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Flydende joystick"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Apri/Chiudi l'editor della mappatura tasti"
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Freier Joystick"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "키매핑 편집기 열기/닫기"
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joystick flotante"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "打开/关闭按键映射编辑模式"
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "جوی‌استیک شناور"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joystick flottant"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "फ़्लोटिंग जॉयस्टिक"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joystick Mengambang"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joystick mobile"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フローティングジョイスティック"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "자유 조이스틱"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joystick flutuante"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joystick flotant"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Плавающий джойстик"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Serbest Joystick"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Плавучий джойстик"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cần điều khiển linh hoạt"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自由搖桿"
           }
         }
       }
     },
-    "menu.keymapping.upsizeElement" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Vergrößere ausgewähltes Element"
+    "menu.keymapping": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keymapping"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Upsize selected element"
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keymapping"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Aumentar el tamaño del elemento seleccionado"
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Asignación de teclas"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "بزرگ کردن المان انتخاب‌شده"
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mappage de touches"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mettre à jour l'élément sélectionné"
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mappatura tasti"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ingrandisci l'elemento selezionato"
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "키매핑"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "선택한 요소 크기 확대"
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按键映射"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "放大所选元素"
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تخطيط المفاتيح"
+          }
+        },
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mapatge de tecles"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tastaturmapping"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تنظیمات کلیدها"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "कीमैपिंग"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pemetaan Tombol"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キーマッピング"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mapeamento de teclas"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mapare taste"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Раскладка клавиш"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tuş Eşleme"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Розкладка клавіш"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ánh xạ phím"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按鍵映射"
+          }
+        }
+      }
+    },
+    "menu.keymapping.deleteElement": {
+      "extractionState": "manual",
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "حذف العنصر المحدد"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lösche ausgewähltes Element"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete selected element"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Borrar el elemento seleccionado"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "حذف المان انتخاب‌شده"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Supprimer l’élément sélectionné"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Elimina l'elemento selezionato"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "선택한 요소 삭제"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除所选元素"
+          }
+        },
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Elimina l’element seleccionat"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Slet valgt element"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "चयनित तत्व हटाएँ"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hapus elemen yang dipilih"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選択した要素を削除"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Excluir elemento selecionado"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ștergeți elementul selectat"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Удалить выбранный элемент"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seçili öğeyi sil"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Видалити вибраний елемент"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Xóa phần tử đã chọn"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刪除所選元素"
+          }
+        }
+      }
+    },
+    "menu.keymapping.downsizeElement": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verkleinere ausgewähltes Element"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Downsize selected element"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reducir el tamaño del elemento seleccionado"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "کوچک کردن المان انتخاب‌شده"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Réduire l'élément sélectionné"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ridimensiona l'elemento selezionato"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "선택한 요소 크기 축소"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缩小所选元素"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تصغير العنصر المحدد"
+          }
+        },
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Redueix l’element seleccionat"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Formindsk valgt element"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "चयनित तत्व छोटा करें"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Perkecil elemen yang dipilih"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選択した要素を縮小"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diminuir elemento selecionado"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Micșorați elementul selectat"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Уменьшить выбранный элемент"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seçili öğeyi küçült"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Зменшити вибраний елемент"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thu nhỏ phần tử đã chọn"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "縮小所選元素"
+          }
+        }
+      }
+    },
+    "menu.keymapping.rotateDisplay": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Anzeigebereich drehen"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rotate display area"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Girar el área de visualización"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "چرخاندن پهنه نمایش"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Faire pivoter la zone d'affichage"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ruota l'area di visualizzazione"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "표시 영역 회전"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "旋转显示画面（解决画面横过来问题）"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تدوير منطقة العرض"
+          }
+        },
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gira l’àrea de visualització"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Roter visningsområde"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "प्रदर्शन क्षेत्र घुमाएँ"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Putar area tampilan"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "表示領域を回転"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Girar área de exibição"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rotiți zona de afișare"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Повернуть область экрана"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Görüntü alanını döndür"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Повернути область екрана"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Xoay vùng hiển thị"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "旋轉顯示畫面"
+          }
+        }
+      }
+    },
+    "menu.keymapping.toggleDebug": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Debug Overlay umschalten"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toggle Debug Overlay"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activar o desactivar la superposición de depuración"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تغییر وضعیت رویه حالت عیب‌یابی"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activer/Désactiver le superposé de débogage"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Attiva/disattiva il Pannello di Debug"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换调试遮罩层"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تبديل طبقة التصحيح"
+          }
+        },
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Commuta la superposició de depuració"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Slå fejlfindingslag til/fra"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "डीबग ओवरले टॉगल करें"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alihkan Lapisan Debug"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デバッグオーバーレイを切り替え"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "디버그 오버레이 전환"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alternar sobreposição de depuração"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Comută suprapunerea de depanare"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Переключить отладочный слой"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hata Ayıklama Katmanını Aç/Kapat"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Перемкнути шар налагодження"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bật/tắt lớp gỡ lỗi"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切換除錯覆蓋層"
+          }
+        }
+      }
+    },
+    "menu.keymapping.toggleEditor": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keymapping-Editor öffnen/schließen"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open/Close Keymapping Editor"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abrir/cerrar el editor de asignación de teclas"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "باز کردن/بستن ویرایشگر Keymapping"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ouvrir/Fermer l'éditeur de mappage des touches"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apri/Chiudi l'editor della mappatura tasti"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "키매핑 편집기 열기/닫기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开/关闭按键映射编辑模式"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "فتح/إغلاق محرر تخطيط المفاتيح"
+          }
+        },
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Obre/tanca l’editor de mapatge de tecles"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Åbn/luk editor til tastaturmapping"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "कीमैपिंग संपादक खोलें/बंद करें"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Buka/Tutup Editor Pemetaan Tombol"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キーマッピングエディタを開く/閉じる"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abrir/fechar editor de mapeamento"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deschide/închide editorul de mapare"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Открыть/закрыть редактор раскладки"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tuş Eşleme Düzenleyiciyi Aç/Kapat"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Відкрити/закрити редактор розкладки"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mở/đóng trình chỉnh sửa ánh xạ phím"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟/關閉按鍵映射編輯器"
+          }
+        }
+      }
+    },
+    "menu.keymapping.upsizeElement": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vergrößere ausgewähltes Element"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upsize selected element"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aumentar el tamaño del elemento seleccionado"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "بزرگ کردن المان انتخاب‌شده"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mettre à jour l'élément sélectionné"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ingrandisci l'elemento selezionato"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "선택한 요소 크기 확대"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "放大所选元素"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تكبير العنصر المحدد"
+          }
+        },
+        "ca": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Amplia l’element seleccionat"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forstør valgt element"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "चयनित तत्व बड़ा करें"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Perbesar elemen yang dipilih"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選択した要素を拡大"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aumentar elemento selecionado"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Măriți elementul selectat"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Увеличить выбранный элемент"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seçili öğeyi büyüt"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Збільшити вибраний елемент"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Phóng to phần tử đã chọn"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "放大所選元素"
           }
         }
       }
     }
   },
-  "version" : "1.0"
+  "version": "1.0"
 }

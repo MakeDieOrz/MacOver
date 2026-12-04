@@ -99,15 +99,5 @@ struct PlayCoverApp: App {
                 .environment(deps)
                 .environment(deps.appsVM)
         }
-
-        WindowGroup("mitm.monitor.windowTitle", id: "mitm-monitor", for: String.self) { $bundleID in
-            if let bundleID, !bundleID.isEmpty, !ProcessInfo.isRunningUnitTests {
-                MITMTrafficMonitorView(bundleID: bundleID)
-                    .environment(deps.mitmCoordinator)
-            } else {
-                EmptyView()
-            }
-        }
-        .defaultSize(width: 900, height: 580)
     }
 }

@@ -47,17 +47,9 @@ enum ConfigPane: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
-enum LibraryLayoutMode: String, Hashable {
-    case grid
-    case table
-}
-
 @MainActor
 @Observable
 final class AppNavigationState {
-    private static let layoutDefaultsKey = "AppLibraryLayoutMode"
-    private static let legacyListDefaultsKey = "AppLibraryView"
-
     var sidebarDestination: SidebarDestination? = .library
     var configTargetID: PlayApp.ID?
     var activeConfigPane: ConfigPane = .overview
@@ -66,25 +58,8 @@ final class AppNavigationState {
     var showInspector: Bool = true
     var isDrawerAvailable: Bool = true
     var isSigningSetupShown: Bool = false
-    var isActivityPopoverShown: Bool = false
     var searchText: String = ""
     var pendingImportIPATrigger: UUID?
-    var libraryLayout: LibraryLayoutMode {
-        didSet {
-            UserDefaults.standard.set(libraryLayout.rawValue, forKey: Self.layoutDefaultsKey)
-            UserDefaults.standard.set(libraryLayout == .table, forKey: Self.legacyListDefaultsKey)
-        }
-    }
-
-    init() {
-        if let raw = UserDefaults.standard.string(forKey: Self.layoutDefaultsKey),
-           let stored = LibraryLayoutMode(rawValue: raw) {
-            self.libraryLayout = stored
-        } else {
-            let legacyIsList = UserDefaults.standard.bool(forKey: Self.legacyListDefaultsKey)
-            self.libraryLayout = legacyIsList ? .table : .grid
-        }
-    }
 
     func openConfiguration(for app: PlayApp, pane: ConfigPane = .overview) {
         selectedAppID = app.id

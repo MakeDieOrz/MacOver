@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import PlayCoverCore
+import PlayCoverNetwork
 import PlayCoverUI
 import SwiftUI
 import Testing
@@ -51,12 +52,8 @@ private final class SnapshotFixture {
     private var createdApps: [PlayApp] = []
     private var createdBundleIDs: [String] = []
     private let isolatedDefaults: UserDefaults?
-    private let savedLayoutRaw: String?
-    private let savedLegacyList: Any?
 
     init() throws {
-        savedLayoutRaw = UserDefaults.standard.string(forKey: "AppLibraryLayoutMode")
-        savedLegacyList = UserDefaults.standard.object(forKey: "AppLibraryView")
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("MacOverWorkspaceUISnapshots-\(UUID().uuidString)", isDirectory: true)
         let settings = dir.appendingPathComponent("AppSettings", isDirectory: true)
@@ -73,7 +70,6 @@ private final class SnapshotFixture {
             app.settings.discardPendingWrites()
         }
         createdApps.removeAll()
-        restoreUserDefaults()
         for bundleID in createdBundleIDs {
             let settingsURL = AppSettings.appSettingsDir
                 .appendingPathComponent(bundleID).appendingPathExtension("plist")
@@ -113,19 +109,6 @@ private final class SnapshotFixture {
             starlight: apps[0], chrono: apps[1], aether: apps[2], retro: apps[3]
         )
     }
-
-    private func restoreUserDefaults() {
-        if let savedLayoutRaw {
-            UserDefaults.standard.set(savedLayoutRaw, forKey: "AppLibraryLayoutMode")
-        } else {
-            UserDefaults.standard.removeObject(forKey: "AppLibraryLayoutMode")
-        }
-        if let savedLegacyList {
-            UserDefaults.standard.set(savedLegacyList, forKey: "AppLibraryView")
-        } else {
-            UserDefaults.standard.removeObject(forKey: "AppLibraryView")
-        }
-    }
 }
 
 @Suite(.serialized)
@@ -144,6 +127,7 @@ struct WorkspaceUISnapshotTests {
         captureLibraryScreens(context: context)
         captureConfigScreens(context: context)
         captureAuxiliaryScreens(context: context)
+        captureReadmeShowcaseScreens(context: context)
     }
 
     @Test
@@ -152,8 +136,9 @@ struct WorkspaceUISnapshotTests {
         defer { fixture.cleanup() }
         let context = try fixture.makeDemoContext()
         defer { context.apps.forEach { $0.settings.discardPendingWrites() } }
-        context.navState.libraryLayout = .grid
         context.navState.showInspector = true
+        let shell = StudioShellState()
+        let registry = MCWorkspaceModuleRegistry.standard()
         let panes: [(ConfigPane, PlayApp, String)] = [
             (.overview, context.starlight, "Overview"),
             (.display, context.aether, "Display"),
@@ -163,10 +148,12 @@ struct WorkspaceUISnapshotTests {
             (.info, context.starlight, "Info")
         ]
         for (pane, app, label) in panes {
-            context.navState.configTargetID = app.id
-            context.navState.activeConfigPane = pane
-            let rootView = withDependencies(RootSplitView(autoFetchOnAppear: false), context: context)
-                .environment(\.locale, Locale(identifier: "en"))
+            shell.openWorkbench(for: app, tabID: pane.rawValue, navState: context.navState)
+            let rootView = withDependencies(
+                StudioRootView(shell: shell, registry: registry, autoFetchOnAppear: false),
+                context: context
+            )
+            .environment(\.locale, Locale(identifier: "en"))
             let spec = CaptureSpec(
                 name: "narrow_1024_\(pane.rawValue)",
                 windowTitle: "\(app.name) — \(label)",
@@ -185,37 +172,51 @@ struct WorkspaceUISnapshotTests {
     }
 
     private func captureLibraryScreens(context: DemoContext) {
+        let shell = StudioShellState()
+        let registry = MCWorkspaceModuleRegistry.standard()
         context.navState.configTargetID = nil
-        context.navState.sidebarDestination = .library
         context.navState.showInspector = true
-        context.navState.libraryLayout = .grid
         context.navState.selectedAppID = context.starlight.id
-        captureMainWindow("01_library_grid_light", "PlayCover — 应用库", .aqua, context, delay: 0.35)
-        captureMainWindow("02_library_grid_dark", "PlayCover — 应用库", .darkAqua, context, delay: 0.35)
-        context.navState.libraryLayout = .table
+        shell.navigate(to: .library, navState: context.navState)
+        shell.libraryLayout = .cards
+        captureMainWindow(
+            StudioRootView(shell: shell, registry: registry, autoFetchOnAppear: false),
+            "01_library_grid_light", "MacOver — Library", .aqua, context, delay: 0.35
+        )
+        captureMainWindow(
+            StudioRootView(shell: shell, registry: registry, autoFetchOnAppear: false),
+            "02_library_grid_dark", "MacOver — Library", .darkAqua, context, delay: 0.35
+        )
+        shell.libraryLayout = .telemetry
         context.navState.selectedAppID = context.aether.id
-        captureMainWindow("03_library_table_light", "PlayCover — 应用库", .aqua, context, delay: 0.35)
+        captureMainWindow(
+            StudioRootView(shell: shell, registry: registry, autoFetchOnAppear: false),
+            "03_library_table_light", "MacOver — Library", .aqua, context, delay: 0.35
+        )
     }
 
     private func captureConfigScreens(context: DemoContext) {
-        context.navState.libraryLayout = .grid
+        let shell = StudioShellState()
+        let registry = MCWorkspaceModuleRegistry.standard()
         context.navState.showInspector = true
         let configs = [
-            ConfigTarget(name: "04_config_overview_restart_banner", windowTitle: "Starlight Odyssey — 概览",
+            ConfigTarget(name: "04_config_overview_restart_banner", windowTitle: "Starlight Odyssey — Overview",
                          app: context.starlight, pane: .overview),
-            ConfigTarget(name: "05_config_display_budget_over", windowTitle: "Aether Tactics — 显示与帧率",
+            ConfigTarget(name: "05_config_display_budget_over", windowTitle: "Aether Tactics — Display",
                          app: context.aether, pane: .display),
-            ConfigTarget(name: "06_config_device_legacy_warning", windowTitle: "Retro Runner — 机型与系统",
+            ConfigTarget(name: "06_config_device_legacy_warning", windowTitle: "Retro Runner — Device",
                          app: context.retro, pane: .device),
-            ConfigTarget(name: "07_config_network_rules", windowTitle: "Starlight Odyssey — 网络规则",
+            ConfigTarget(name: "07_config_network_rules", windowTitle: "Starlight Odyssey — Network",
                          app: context.starlight, pane: .network),
-            ConfigTarget(name: "07b_config_plugins_running_lock", windowTitle: "Starlight Odyssey — 插件与安全",
+            ConfigTarget(name: "07b_config_plugins_running_lock", windowTitle: "Starlight Odyssey — Plugins",
                          app: context.starlight, pane: .plugins)
         ]
         for target in configs {
-            context.navState.configTargetID = target.app.id
-            context.navState.activeConfigPane = target.pane
-            captureMainWindow(target.name, target.windowTitle, .aqua, context, delay: 0.35)
+            shell.openWorkbench(for: target.app, tabID: target.pane.rawValue, navState: context.navState)
+            captureMainWindow(
+                StudioRootView(shell: shell, registry: registry, autoFetchOnAppear: false),
+                target.name, target.windowTitle, .aqua, context, delay: 0.35
+            )
         }
     }
 
@@ -223,34 +224,15 @@ struct WorkspaceUISnapshotTests {
         captureWindow(
             SigningGuideView(isSigningSetupShown: .constant(true)),
             spec: CaptureSpec(
-                name: "08_signing_guide_sheet", windowTitle: "签名与钥匙串模式",
+                name: "08_signing_guide_sheet", windowTitle: "Signing & PlayChain Mode",
                 size: NSSize(width: 640, height: 540), appearance: .aqua, toolbarStyle: .unified, delay: 0.25
-            )
-        )
-        context.deps.downloadVM.storeAppData = SourceAppsData(
-            bundleID: context.starlight.info.bundleIdentifier,
-            name: context.starlight.name, version: "1.0.0", itunesLookup: "", link: "", checksum: nil
-        )
-        context.deps.downloadVM.next(.downloading, 0.0, 0.7)
-        context.deps.downloadVM.updateProgress(0.64)
-        context.deps.installVM.inProgress = true
-        context.deps.installVM.next(.playtools, 0.52, 0.72)
-        let activityView = ActivityCenterView()
-            .environment(context.deps.installVM)
-            .environment(context.deps.downloadVM)
-            .environment(context.deps)
-        captureWindow(
-            activityView,
-            spec: CaptureSpec(
-                name: "09_activity_center_popover", windowTitle: "活动中心",
-                size: NSSize(width: 380, height: 320), appearance: .aqua, toolbarStyle: .unified, delay: 0.25
             )
         )
         let settingsRoot = PlayCoverSettingsView(updaterViewModel: context.updaterVM)
         captureWindow(
             withDependencies(settingsRoot, context: context),
             spec: CaptureSpec(
-                name: "10_settings_window", windowTitle: "MacOver 设置",
+                name: "10_settings_window", windowTitle: "MacOver Settings",
                 size: NSSize(width: 680, height: 420), appearance: .aqua, toolbarStyle: .preference, delay: 0.25
             )
         )
@@ -262,16 +244,6 @@ struct WorkspaceUISnapshotTests {
             )
         )
         captureWindow(
-            withDependencies(
-                MITMTrafficMonitorView(bundleID: context.starlight.info.bundleIdentifier),
-                context: context
-            ),
-            spec: CaptureSpec(
-                name: "12_mitm_traffic_monitor", windowTitle: "Starlight Odyssey — MITM",
-                size: NSSize(width: 840, height: 520), appearance: .aqua, toolbarStyle: .unified, delay: 0.25
-            )
-        )
-        captureWindow(
             withDependencies(UpdateSettings(updaterViewModel: context.updaterVM), context: context),
             spec: CaptureSpec(
                 name: "13_settings_updates", windowTitle: "MacOver — Updates",
@@ -280,10 +252,148 @@ struct WorkspaceUISnapshotTests {
         )
     }
 
-    private func captureMainWindow(
-        _ name: String, _ title: String, _ appearance: NSAppearance.Name, _ context: DemoContext, delay: TimeInterval
+    private func captureReadmeShowcaseScreens(context: DemoContext) {
+        let env = ProcessInfo.processInfo.environment
+        guard let outputPath = env["PLAYCOVER_README_SCREENSHOT_DIR"], !outputPath.isEmpty else {
+            return
+        }
+        let outputDir = URL(fileURLWithPath: outputPath, isDirectory: true)
+        try? FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+        seedDemoNetworkTraffic(context: context)
+        let shell = StudioShellState()
+        let registry = MCWorkspaceModuleRegistry.standard()
+
+        let themes: [(String, NSAppearance.Name)] = [("light", .aqua), ("dark", .darkAqua)]
+        for (suffix, appearance) in themes {
+            // 1. Studio Workspace (Library + Quick Look Drawer + Live Dock)
+            context.navState.configTargetID = nil
+            context.navState.showInspector = true
+            context.navState.selectedAppID = context.starlight.id
+            shell.navigate(to: .library, navState: context.navState)
+            shell.libraryLayout = .cards
+            saveShowcase(
+                StudioRootView(shell: shell, registry: registry, autoFetchOnAppear: false),
+                fileName: "studio-workspace-\(suffix).png",
+                title: "MacOver Studio — Library",
+                appearance: appearance,
+                context: context,
+                outputDir: outputDir,
+                delay: 0.45
+            )
+
+            // 2. App Stage Configure Workbench (Display presets, resolution/scaler & Mac fit)
+            shell.openStage(
+                for: context.starlight,
+                tab: StudioStageTabID.configure,
+                section: StudioConfigureSection.display.rawValue,
+                navState: context.navState
+            )
+            saveShowcase(
+                StudioRootView(shell: shell, registry: registry, autoFetchOnAppear: false),
+                fileName: "studio-stage-\(suffix).png",
+                title: "MacOver Studio — Starlight Odyssey",
+                appearance: appearance,
+                context: context,
+                outputDir: outputDir,
+                delay: 0.45
+            )
+
+            // 3. Network & MITM Studio with live captured HTTPS / WebSocket / blocked entries
+            context.navState.showInspector = false
+            shell.navigate(to: .module(StudioNetworkWorkbenchModule.moduleID), navState: context.navState)
+            saveShowcase(
+                StudioRootView(shell: shell, registry: registry, autoFetchOnAppear: false),
+                fileName: "studio-network-\(suffix).png",
+                title: "MacOver Studio — Network Studio",
+                appearance: appearance,
+                context: context,
+                outputDir: outputDir,
+                delay: 0.6
+            )
+        }
+    }
+
+    private func saveShowcase<Content: View>(
+        _ content: Content,
+        fileName: String,
+        title: String,
+        appearance: NSAppearance.Name,
+        context: DemoContext,
+        outputDir: URL,
+        delay: TimeInterval
     ) {
-        let rootView = withDependencies(RootSplitView(autoFetchOnAppear: false), context: context)
+        let rootView = withDependencies(content, context: context)
+            .environment(\.locale, Locale(identifier: "en"))
+        let spec = CaptureSpec(
+            name: fileName, windowTitle: title, size: NSSize(width: 1280, height: 800),
+            appearance: appearance, toolbarStyle: .unified, delay: delay
+        )
+        let result = SnapshotSupport.renderAndSave(rootView: rootView, spec: spec)
+        #expect(result.width > 0 && result.uniqueColors > 15, "Invalid showcase \(fileName)")
+        if let pngData = result.pngData {
+            try? pngData.write(to: outputDir.appendingPathComponent(fileName), options: .atomic)
+        }
+    }
+
+    private func seedDemoNetworkTraffic(context: DemoContext) {
+        let bundleID = context.starlight.info.bundleIdentifier
+        let mitm = context.deps.mitmCoordinator
+        mitm.clearCaptures(for: bundleID)
+        let now = Date()
+        let reqBody = Data(#"{"region":"global","client":"macover-1.1"}"#.utf8)
+        let respBody = Data(#"{"status":"ok","featureFlags":{"studioUI":true,"metalFX":true},"ttl":3600}"#.utf8)
+        let entries: [MITMCaptureEntry] = [
+            MITMCaptureEntry(
+                timestamp: now.addingTimeInterval(-12), bundleID: bundleID, method: "GET", scheme: "wss",
+                host: "realtime.starlight.example", port: 443, path: "/stream",
+                urlString: "wss://realtime.starlight.example/stream",
+                statusCode: 101, durationMs: 18.0, disposition: .decrypted, isWebSocket: true
+            ),
+            MITMCaptureEntry(
+                timestamp: now.addingTimeInterval(-9), bundleID: bundleID, method: "GET", scheme: "https",
+                host: "ads.example.com", port: 443, path: "/sdk/v4/config.json",
+                urlString: "https://ads.example.com/sdk/v4/config.json",
+                statusCode: 403, durationMs: 1.2, disposition: .blocked, matchedRule: "||ads.example.com^"
+            ),
+            MITMCaptureEntry(
+                timestamp: now.addingTimeInterval(-5), bundleID: bundleID, method: "GET", scheme: "https",
+                host: "auth.example.com", port: 443, path: "/oauth/token",
+                urlString: "https://auth.example.com/oauth/token",
+                requestHeaders: ["Accept": "application/json"],
+                statusCode: 200,
+                responseHeaders: ["Content-Type": "application/json", "X-Studio-Rewrite": "applied"],
+                responseBody: Data(#"{"verified":true,"expiresIn":7200}"#.utf8),
+                durationMs: 28.4, disposition: .rewritten, matchedRule: "@@||auth.example.com^",
+                appliedMutations: [MITMMutationRecord(
+                    ruleID: UUID(), ruleName: "Dev Header", phase: "response",
+                    actionType: "modifyHeaders", summary: "+ X-Studio-Rewrite: applied"
+                )]
+            ),
+            MITMCaptureEntry(
+                timestamp: now.addingTimeInterval(-1), bundleID: bundleID, method: "POST", scheme: "https",
+                host: "api.starlight.example", port: 443, path: "/v2/session/bootstrap",
+                urlString: "https://api.starlight.example/v2/session/bootstrap",
+                requestHeaders: ["Content-Type": "application/json", "Accept": "application/json"],
+                requestBody: reqBody, statusCode: 200,
+                responseHeaders: ["Content-Type": "application/json", "Cache-Control": "no-store"],
+                responseBody: respBody, durationMs: 42.5, disposition: .decrypted, transportLayer: "TLS 1.3"
+            )
+        ]
+        for entry in entries {
+            mitm.appendPreviewEntry(entry)
+        }
+    }
+
+    private func captureMainWindow<Content: View>(
+        _ content: Content,
+        _ name: String,
+        _ title: String,
+        _ appearance: NSAppearance.Name,
+        _ context: DemoContext,
+        delay: TimeInterval
+    ) {
+        let rootView = withDependencies(content, context: context)
         let spec = CaptureSpec(
             name: name, windowTitle: title, size: NSSize(width: 1280, height: 800),
             appearance: appearance, toolbarStyle: .unified, delay: delay
@@ -406,8 +516,7 @@ private enum SnapshotSupport {
         window.orderBack(nil)
         defer { window.close() }
         pumpLayoutUntilSettled(window: window, expectedSize: spec.size, maxWait: spec.delay)
-        guard let captureTarget = window.contentView?.superview ?? window.contentView,
-              let bitmap = captureTarget.bitmapImageRepForCachingDisplay(in: captureTarget.bounds) else {
+        guard let captureTarget = window.contentView?.superview ?? window.contentView else {
             return CaptureResult(
                 width: 0,
                 height: 0,
@@ -417,13 +526,20 @@ private enum SnapshotSupport {
                 pngData: nil
             )
         }
-        window.effectiveAppearance.performAsCurrentDrawingAppearance {
-            captureTarget.cacheDisplay(in: captureTarget.bounds, to: bitmap)
+        var frame = captureCurrentFrame(captureTarget: captureTarget, window: window)
+        for _ in 0..<5 where (frame?.uniqueColors ?? 0) <= 15 {
+            for _ in 0..<3 {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.08))
+            }
+            captureTarget.needsLayout = true
+            window.layoutIfNeeded()
+            window.displayIfNeeded()
+            frame = captureCurrentFrame(captureTarget: captureTarget, window: window)
         }
-        guard let pngData = bitmap.representation(using: .png, properties: [:]) else {
+        guard let frame, let pngData = frame.bitmap.representation(using: .png, properties: [:]) else {
             return CaptureResult(
-                width: bitmap.pixelsWide,
-                height: bitmap.pixelsHigh,
+                width: frame?.bitmap.pixelsWide ?? 0,
+                height: frame?.bitmap.pixelsHigh ?? 0,
                 uniqueColors: 0,
                 windowWidth: window.frame.width,
                 backingScale: window.backingScaleFactor,
@@ -436,13 +552,144 @@ private enum SnapshotSupport {
             try? pngData.write(to: outputDir.appendingPathComponent("\(spec.name).png"), options: .atomic)
         }
         return CaptureResult(
-            width: bitmap.pixelsWide,
-            height: bitmap.pixelsHigh,
-            uniqueColors: sampledColorCount(in: bitmap),
+            width: frame.bitmap.pixelsWide,
+            height: frame.bitmap.pixelsHigh,
+            uniqueColors: frame.uniqueColors,
             windowWidth: window.frame.width,
             backingScale: window.backingScaleFactor,
             pngData: pngData
         )
+    }
+
+    @MainActor
+    private static func captureCurrentFrame(
+        captureTarget: NSView,
+        window: NSWindow
+    ) -> (bitmap: NSBitmapImageRep, uniqueColors: Int)? {
+        guard let bitmap = captureTarget.bitmapImageRepForCachingDisplay(in: captureTarget.bounds) else {
+            return nil
+        }
+        var hiddenOverlays: [NSView] = []
+        hideGlassBackdropOverlays(in: captureTarget, hidden: &hiddenOverlays)
+        window.effectiveAppearance.performAsCurrentDrawingAppearance {
+            captureTarget.cacheDisplay(in: captureTarget.bounds, to: bitmap)
+        }
+        for overlay in hiddenOverlays {
+            overlay.isHidden = false
+        }
+        let finalBitmap = compositeGlassSidebarIfPresent(
+            captureTarget: captureTarget,
+            mainBitmap: bitmap,
+            window: window
+        )
+        return (bitmap: finalBitmap, uniqueColors: sampledColorCount(in: finalBitmap))
+    }
+
+    @MainActor
+    private static func compositeGlassSidebarIfPresent(
+        captureTarget: NSView,
+        mainBitmap: NSBitmapImageRep,
+        window: NSWindow
+    ) -> NSBitmapImageRep {
+        var holders: [(view: NSView, rect: NSRect)] = []
+        collectGlassContentHolders(in: captureTarget, root: captureTarget, into: &holders)
+        guard !holders.isEmpty,
+              let finalBitmap = captureTarget.bitmapImageRepForCachingDisplay(in: captureTarget.bounds),
+              let ctx = NSGraphicsContext(bitmapImageRep: finalBitmap) else {
+            return mainBitmap
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        window.effectiveAppearance.performAsCurrentDrawingAppearance {
+            NSColor.windowBackgroundColor.setFill()
+            captureTarget.bounds.fill()
+            for item in holders where item.rect.height > 100 {
+                let inset = item.rect.insetBy(dx: 8, dy: 8)
+                let path = NSBezierPath(roundedRect: inset, xRadius: 14, yRadius: 14)
+                NSColor.labelColor.withAlphaComponent(0.05).setFill()
+                path.fill()
+                NSColor.separatorColor.withAlphaComponent(0.35).setStroke()
+                path.lineWidth = 0.75
+                path.stroke()
+            }
+            if let mainCG = mainBitmap.cgImage {
+                NSImage(cgImage: mainCG, size: captureTarget.bounds.size).draw(in: captureTarget.bounds)
+            }
+            for item in holders where item.rect.width > 0 && item.rect.height > 0 {
+                drawHolderAndScrollDocs(holder: item.view, rect: item.rect, root: captureTarget)
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        return finalBitmap
+    }
+
+    @MainActor
+    private static func drawHolderAndScrollDocs(holder: NSView, rect: NSRect, root: NSView) {
+        if let holderBmp = holder.bitmapImageRepForCachingDisplay(in: holder.bounds) {
+            holder.cacheDisplay(in: holder.bounds, to: holderBmp)
+            if let holderCG = holderBmp.cgImage {
+                NSImage(cgImage: holderCG, size: rect.size).draw(in: rect)
+            }
+        }
+        drawScrollDocuments(in: holder, root: root)
+    }
+
+    @MainActor
+    private static func drawScrollDocuments(in view: NSView, root: NSView) {
+        if let scrollView = view as? NSScrollView,
+           let documentView = scrollView.documentView,
+           documentView.bounds.width > 0,
+           documentView.bounds.height > 0 {
+            let clipRect = scrollView.contentView.convert(scrollView.contentView.bounds, to: root)
+            let docRect = documentView.convert(documentView.bounds, to: root)
+            if let docBmp = documentView.bitmapImageRepForCachingDisplay(in: documentView.bounds) {
+                documentView.cacheDisplay(in: documentView.bounds, to: docBmp)
+                if let docCG = docBmp.cgImage {
+                    NSGraphicsContext.saveGraphicsState()
+                    clipRect.clip()
+                    NSImage(cgImage: docCG, size: docRect.size).draw(in: docRect)
+                    NSGraphicsContext.restoreGraphicsState()
+                }
+            }
+            return
+        }
+        for sub in view.subviews {
+            drawScrollDocuments(in: sub, root: root)
+        }
+    }
+
+    @MainActor
+    private static func collectGlassContentHolders(
+        in view: NSView,
+        root: NSView,
+        into holders: inout [(view: NSView, rect: NSRect)]
+    ) {
+        if String(describing: type(of: view)) == "NSGlassEffectView" {
+            for sub in view.subviews where String(describing: type(of: sub)) == "ContentHolderView" {
+                holders.append((view: sub, rect: sub.convert(sub.bounds, to: root)))
+            }
+            return
+        }
+        for sub in view.subviews {
+            collectGlassContentHolders(in: sub, root: root, into: &holders)
+        }
+    }
+
+    @MainActor
+    private static func hideGlassBackdropOverlays(in view: NSView, hidden: inout [NSView]) {
+        let parentType = String(describing: type(of: view))
+        if parentType.contains("Glass") {
+            for sub in view.subviews {
+                let subType = String(describing: type(of: sub))
+                if subType.contains("_NSCoreHostingView"), !sub.isHidden {
+                    sub.isHidden = true
+                    hidden.append(sub)
+                }
+            }
+        }
+        for sub in view.subviews {
+            hideGlassBackdropOverlays(in: sub, hidden: &hidden)
+        }
     }
 
     private static func sampledColorCount(in bitmap: NSBitmapImageRep) -> Int {

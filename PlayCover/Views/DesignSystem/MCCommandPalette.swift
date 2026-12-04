@@ -13,7 +13,7 @@ enum MCCommandGroup: String, CaseIterable, Sendable {
     case actions
     case modules
 
-    var titleKey: String { "v11.palette.group.\(rawValue)" }
+    var titleKey: String { "studio.palette.group.\(rawValue)" }
 
     var order: Int {
         switch self {
@@ -98,7 +98,7 @@ struct MCCommandPalette: View {
             searchField(results: results)
             Divider().opacity(0.5)
             if results.isEmpty {
-                Text("v11.palette.noResults")
+                Text("studio.palette.noResults")
                     .font(MCTypography.body)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity)
@@ -126,7 +126,7 @@ struct MCCommandPalette: View {
                 .font(.title3)
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
-            TextField(LocalizedStringKey("v11.palette.prompt"), text: $query)
+            TextField(LocalizedStringKey("studio.palette.prompt"), text: $query)
                 .textFieldStyle(.plain)
                 .font(.title3)
                 .focused($isFocused)
@@ -213,10 +213,10 @@ struct MCCommandPalette: View {
 
     private var footerHints: some View {
         HStack(spacing: MCSpacing.medium) {
-            hint(keys: "↑↓", key: "v11.palette.hint.move")
-            hint(keys: "⏎", key: "v11.palette.hint.run")
+            hint(keys: "↑↓", key: "studio.palette.hint.move")
+            hint(keys: "⏎", key: "studio.palette.hint.run")
             Spacer()
-            hint(keys: "⌘K", key: "v11.palette.hint.toggle")
+            hint(keys: "⌘K", key: "studio.palette.hint.toggle")
         }
         .padding(.horizontal, MCSpacing.large)
         .padding(.vertical, MCSpacing.small)

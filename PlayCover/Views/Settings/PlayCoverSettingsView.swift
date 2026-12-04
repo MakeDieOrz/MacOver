@@ -62,7 +62,7 @@ private struct GeneralSettingsTab: View {
                 Toggle("settings.general.menuBarExtra", isOn: $showMenuBarExtra)
             }
 
-            V11GeneralSettingsSections()
+            StudioGeneralSettingsSections()
         }
         .formStyle(.grouped)
     }

@@ -93,14 +93,11 @@ struct PlayCoverViewMenuView: Commands {
             }
         }
         CommandGroup(after: .sidebar) {
-            V11InterfaceModeMenu(preferences: dependencies.uiPreferences)
-            Divider()
-
             Button("inspector.toggle", systemImage: "sidebar.right") {
                 navState.showInspector.toggle()
             }
             .keyboardShortcut("I", modifiers: .command)
-            .disabled(dependencies.uiPreferences.uiMode.isNextGen && !navState.isDrawerAvailable)
+            .disabled(!navState.isDrawerAvailable)
 
             if navState.configTargetID != nil {
                 Button("sidebar.backToLibrary", systemImage: "chevron.left") {
@@ -250,10 +247,6 @@ struct PlayCoverMenuBarExtraContent: View {
                     .disabled(app.isBusy)
                 }
             }
-        }
-        Divider()
-        Menu("uiMode.picker.title") {
-            V11InterfaceModeMenu(preferences: dependencies.uiPreferences)
         }
         Divider()
         Button("button.Quit") {

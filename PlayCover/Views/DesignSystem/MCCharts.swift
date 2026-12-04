@@ -35,7 +35,7 @@ struct MCLineChart: View {
             if samples.count >= 2 {
                 chart(samples)
             } else {
-                Text("v11.chart.collecting")
+                Text("studio.chart.collecting")
                     .font(MCTypography.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -43,7 +43,7 @@ struct MCLineChart: View {
         }
         .frame(height: height)
         .accessibilityElement()
-        .accessibilityLabel(Text("v11.chart.series"))
+        .accessibilityLabel(Text("studio.chart.series"))
         .accessibilityValue(Text(verbatim: values.last.map { String(format: "%.1f", $0) } ?? "—"))
     }
 

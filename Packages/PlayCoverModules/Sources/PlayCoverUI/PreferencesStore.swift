@@ -3,55 +3,37 @@ import Observation
 import PlayCoverCore
 import Synchronization
 
-/// Which top-level interface the host renders. `classic10x` is the shipping 1.0.x UI;
-/// `nextGen11Beta` is the opt-in MacOver 1.1 Beta Preview shell.
-public enum AppUIMode: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
-    case classic10x
-    case nextGen11Beta
-
-    public static let defaultMode: AppUIMode = .classic10x
-
-    public var id: String { rawValue }
-
-    public var isNextGen: Bool { self == .nextGen11Beta }
-
-    public var toggled: AppUIMode {
-        self == .classic10x ? .nextGen11Beta : .classic10x
-    }
-
-    public var titleKey: String { "uiMode.\(rawValue).title" }
-
-    public var subtitleKey: String { "uiMode.\(rawValue).subtitle" }
-}
-
-/// Persisted interface preferences. Changes apply live: every window observing
-/// `uiMode` re-renders instantly without relaunching.
+/// Persisted MacOver Studio workspace preferences.
 @MainActor
 @Observable
 public final class UIPreferences {
-    public static let uiModeKey = "MacOverUIMode"
+    public static let showPlannedModulesKey = "StudioShowPlannedModules"
+    public static let hideDockWhenIdleKey = "StudioDockHideWhenIdle"
 
     @ObservationIgnored private let userDefaults: UserDefaults
 
-    public var uiMode: AppUIMode {
+    public var showPlannedModules: Bool {
         didSet {
-            guard oldValue != uiMode else { return }
-            userDefaults.set(uiMode.rawValue, forKey: Self.uiModeKey)
+            guard oldValue != showPlannedModules else { return }
+            userDefaults.set(showPlannedModules, forKey: Self.showPlannedModulesKey)
+        }
+    }
+
+    public var hideDockWhenIdle: Bool {
+        didSet {
+            guard oldValue != hideDockWhenIdle else { return }
+            userDefaults.set(hideDockWhenIdle, forKey: Self.hideDockWhenIdleKey)
         }
     }
 
     public init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
-        if let raw = userDefaults.string(forKey: Self.uiModeKey),
-           let stored = AppUIMode(rawValue: raw) {
-            self.uiMode = stored
+        if userDefaults.object(forKey: Self.showPlannedModulesKey) != nil {
+            self.showPlannedModules = userDefaults.bool(forKey: Self.showPlannedModulesKey)
         } else {
-            self.uiMode = .defaultMode
+            self.showPlannedModules = true
         }
-    }
-
-    public func toggleMode() {
-        uiMode = uiMode.toggled
+        self.hideDockWhenIdle = userDefaults.bool(forKey: Self.hideDockWhenIdleKey)
     }
 }
 

@@ -65,8 +65,8 @@ struct MCLiveDock<Content: View, Console: View>: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .help(isExpanded ? "v11.dock.collapse" : "v11.dock.expand")
-        .accessibilityLabel(Text(isExpanded ? "v11.dock.collapse" : "v11.dock.expand"))
+        .help(isExpanded ? "studio.dock.collapse" : "studio.dock.expand")
+        .accessibilityLabel(Text(isExpanded ? "studio.dock.collapse" : "studio.dock.expand"))
     }
 }
 

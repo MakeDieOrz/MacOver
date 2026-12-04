@@ -46,16 +46,16 @@ struct MCContextDrawer<Content: View>: View {
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.borderless)
-                .help(isPinned ? "v11.drawer.unpin" : "v11.drawer.pin")
-                .accessibilityLabel(Text(isPinned ? "v11.drawer.unpin" : "v11.drawer.pin"))
+                .help(isPinned ? "studio.drawer.unpin" : "studio.drawer.pin")
+                .accessibilityLabel(Text(isPinned ? "studio.drawer.unpin" : "studio.drawer.pin"))
             }
             Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
             }
             .buttonStyle(.borderless)
-            .help("v11.drawer.close")
-            .accessibilityLabel(Text("v11.drawer.close"))
+            .help("studio.drawer.close")
+            .accessibilityLabel(Text("studio.drawer.close"))
         }
         .padding(.horizontal, MCSpacing.medium)
         .padding(.vertical, MCSpacing.small)

@@ -87,7 +87,7 @@ struct MCSettingRow<Trailing: View>: View {
                     Image(systemName: "lock.fill")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .accessibilityLabel(Text("v11.settings.locked"))
+                        .accessibilityLabel(Text("studio.settings.locked"))
                 }
             }
             if let detail {
@@ -138,7 +138,7 @@ struct MCToggleRow: View {
                         Image(systemName: "lock.fill")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                            .accessibilityLabel(Text("v11.settings.locked"))
+                            .accessibilityLabel(Text("studio.settings.locked"))
                     }
                 }
                 if let detailKey {

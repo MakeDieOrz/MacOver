@@ -29,7 +29,7 @@ enum MCSidebarSection: String, CaseIterable, Hashable, Sendable {
     case modules
     case sources
 
-    var titleKey: String { "v11.sidebar.section.\(rawValue)" }
+    var titleKey: String { "studio.sidebar.section.\(rawValue)" }
 }
 
 /// Lifecycle stage of a module; drives badges and whether it is navigable.
@@ -38,7 +38,7 @@ enum MCModuleAvailability: String, CaseIterable, Hashable, Sendable {
     case preview
     case planned
 
-    var titleKey: String { "v11.module.availability.\(rawValue)" }
+    var titleKey: String { "studio.module.availability.\(rawValue)" }
 
     var tone: MCTone {
         switch self {
@@ -63,7 +63,7 @@ struct MCStageContext {
     let app: PlayApp
     let settings: AppSettings
     let hasPlayTools: Binding<Bool>
-    let blockingTask: Binding<V11BlockingTask>
+    let blockingTask: Binding<StudioBlockingTask>
     /// Configure section currently in focus.
     let currentSection: String
     /// Monotonic jump nonce so repeated links to the same section still scroll.

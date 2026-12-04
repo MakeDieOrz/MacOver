@@ -45,7 +45,7 @@ struct MCCommandSearchBar<Trailing: View>: View {
             }
         }
         .background {
-            Button("v11.search.focus") { isFocused = true }
+            Button("studio.search.focus") { isFocused = true }
                 .keyboardShortcut("f", modifiers: .command)
                 .opacity(0)
                 .accessibilityHidden(true)
@@ -75,7 +75,7 @@ struct MCCommandSearchBar<Trailing: View>: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(Text("v11.search.clear"))
+                .accessibilityLabel(Text("studio.search.clear"))
             }
         }
         .padding(.horizontal, MCSpacing.small)

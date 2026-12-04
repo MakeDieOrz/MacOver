@@ -703,20 +703,20 @@ struct LaunchGuardsTests {
     }
 
     @MainActor
-    @Test func v11EditableJSONPatchOpStableRemovalAndConversion() {
-        let first = V11EditableJSONPatchOp(op: .set, path: "a", valueJSON: "1")
-        let second = V11EditableJSONPatchOp(op: .remove, path: "b")
-        let third = V11EditableJSONPatchOp(op: .set, path: "c", valueJSON: "true")
+    @Test func studioEditableJSONPatchOpStableRemovalAndConversion() {
+        let first = StudioEditableJSONPatchOp(op: .set, path: "a", valueJSON: "1")
+        let second = StudioEditableJSONPatchOp(op: .remove, path: "b")
+        let third = StudioEditableJSONPatchOp(op: .set, path: "c", valueJSON: "true")
         let initial = [first, second, third]
 
-        let afterMiddle = V11EditableJSONPatchOp.removing(id: second.id, from: initial)
+        let afterMiddle = StudioEditableJSONPatchOp.removing(id: second.id, from: initial)
         #expect(afterMiddle.map(\.id) == [first.id, third.id])
 
-        let afterLast = V11EditableJSONPatchOp.removing(id: third.id, from: afterMiddle)
+        let afterLast = StudioEditableJSONPatchOp.removing(id: third.id, from: afterMiddle)
         #expect(afterLast.map(\.id) == [first.id])
 
         // Deleting the sole remaining row is a safe no-op
-        let afterSole = V11EditableJSONPatchOp.removing(id: first.id, from: afterLast)
+        let afterSole = StudioEditableJSONPatchOp.removing(id: first.id, from: afterLast)
         #expect(afterSole.map(\.id) == [first.id])
 
         #expect(first.toPatchOp() == JSONBodyPatchOp(op: .set, path: "a", valueJSON: "1"))

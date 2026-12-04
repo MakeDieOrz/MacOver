@@ -195,7 +195,7 @@ struct MCReadinessRing: View {
         .frame(width: diameter, height: diameter)
         .animation(.snappy(duration: 0.35), value: clamped)
         .accessibilityElement()
-        .accessibilityLabel(Text("v11.readiness.title"))
+        .accessibilityLabel(Text("studio.readiness.title"))
         .accessibilityValue(Text(verbatim: "\(Int((clamped * 100).rounded()))%"))
     }
 }
