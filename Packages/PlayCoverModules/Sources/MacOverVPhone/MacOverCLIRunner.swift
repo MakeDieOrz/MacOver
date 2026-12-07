@@ -37,7 +37,7 @@ public struct MCCLIStreams: Sendable {
 }
 
 public enum MacOverCLIRunner {
-    public static let cliVersion = "1.2.2"
+    public static let cliVersion = "1.2.3"
 
     public static func run() async {
         let manager = MCContainerManager()
