@@ -1352,4 +1352,70 @@ struct LaunchGuardsTests {
         let elapsed = Date().timeIntervalSince(startedAt)
         #expect(elapsed < 2.0)
     }
+
+    @MainActor
+    @Test func runningAppsMonitorCleansUpWhenPlayAppDeallocatesBeforeTermination() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .appendingPathComponent("Wave4DeallocCleanup-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let appURL = tmp.appendingPathComponent("DeallocApp.app", isDirectory: true)
+        try fm.createDirectory(at: appURL, withIntermediateDirectories: true)
+        let bundleID = "com.example.dealloc.\(UUID().uuidString.prefix(8))"
+        try PropertyListSerialization.data(
+            fromPropertyList: [
+                "CFBundleIdentifier": bundleID,
+                "CFBundleDisplayName": "DeallocApp",
+                "CFBundleExecutable": "DeallocApp",
+                "CFBundleShortVersionString": "1.0"
+            ],
+            format: .xml,
+            options: 0
+        ).write(to: appURL.appendingPathComponent("Info.plist"))
+
+        let deps = PlayCoverDependencies(loadInitialData: false, configureDiagnostics: false)
+        let monitor = deps.runningAppsMonitor
+        weak var weakApp: PlayApp?
+        var containerURL: URL?
+        var breadcrumbPath = ""
+
+        do {
+            let app = PlayApp(appUrl: appURL, dependencies: deps)
+            weakApp = app
+            let cURL = app.container.containerUrl
+            containerURL = cURL
+            let ptCacheDir = cURL.appendingPathComponent(
+                "Data/Library/Caches/app.makedie.PlayTools",
+                isDirectory: true
+            )
+            try fm.createDirectory(at: ptCacheDir, withIntermediateDirectories: true)
+            let breadcrumbURL = ptCacheDir.appendingPathComponent(".launching_in_progress")
+            breadcrumbPath = breadcrumbURL.path
+            try Data("1".utf8).write(to: breadcrumbURL)
+
+            monitor.attachProcess(
+                NSRunningApplication.current,
+                to: app,
+                hostContext: RunningAppsMonitor.HostLaunchContext(launchDate: Date(), discordLinked: false)
+            )
+        }
+        defer {
+            if let containerURL {
+                try? fm.removeItem(at: containerURL)
+            }
+        }
+        // Release strong reference so tracked.app becomes nil before termination arrives.
+        #expect(weakApp == nil)
+        monitor.finalizeTermination(for: appURL, pid: NSRunningApplication.current.processIdentifier)
+        #expect(
+            deps.startupAlerts.activeAlert
+                == .safeModeActivated(
+                    appName: "DeallocApp",
+                    bundleID: bundleID,
+                    breadcrumbPath: breadcrumbPath
+                )
+        )
+    }
 }

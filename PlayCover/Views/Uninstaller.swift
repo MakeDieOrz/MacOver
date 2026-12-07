@@ -168,6 +168,10 @@ nonisolated class Uninstaller {
         let bundleID = app.info.bundleIdentifier
         if !bundleID.isEmpty {
             await terminateRunningAppIfNeeded(bundleID)
+            await app.dependencies?.mitmCoordinator.handleAppTermination(
+                bundleID: bundleID,
+                settings: app.settings
+            )
         }
 
         if clearAppData {
@@ -206,8 +210,10 @@ nonisolated class Uninstaller {
         }
 
         if removeSettings && removeNetRules {
+            app.settings.discardPendingWrites()
             FileManager.default.delete(at: app.settings.settingsUrl)
         } else if removeSettings && !removeNetRules {
+            app.settings.discardPendingWrites()
             FileManager.default.delete(at: app.settings.settingsUrl)
             if hasConfiguredNetRules {
                 app.settings.reset()

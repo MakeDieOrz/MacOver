@@ -62,7 +62,10 @@ private final class PlayCoverHelperClientSession: NSObject, PlayCoverHelperProto
             return
         }
         do {
-            try runTool("/usr/bin/tccutil", arguments: ["reset", "All", bundleID])
+            try runTool(
+                "/bin/launchctl",
+                arguments: ["asuser", String(identity.uid), "/usr/bin/tccutil", "reset", "All", bundleID]
+            )
             completion(nil)
         } catch {
             completion(error as NSError)

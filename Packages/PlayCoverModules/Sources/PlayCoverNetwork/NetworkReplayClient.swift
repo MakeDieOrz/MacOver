@@ -261,6 +261,14 @@ public enum NetworkReplayClient {
             || lower.contains("cookie")
             || lower.contains("session")
             || lower.contains("api-key")
+            || lower.contains("x-api")
+            || lower.contains("x-csrf")
+            || lower.contains("signature")
+            || lower.contains("credential")
+            || lower.contains("password")
+            || lower.contains("passwd")
+            || lower.contains("jwt")
+            || lower.contains("bearer")
     }
 
     private static let dnsOperationQueue: OperationQueue = {
@@ -376,7 +384,9 @@ public enum NetworkReplayClient {
         }
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty else { return true }
-        return resolveHostAddressesSync(cleanHost).contains {
+        let addrs = resolveHostAddressesSync(cleanHost)
+        guard !addrs.isEmpty else { return true }
+        return addrs.contains {
             LocalMITMProxyServer.isBlockedSSRFTargetIP($0)
         }
     }
@@ -388,6 +398,7 @@ public enum NetworkReplayClient {
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty else { return true }
         let addrs = await resolveHostAddressesAsync(cleanHost)
+        guard !addrs.isEmpty else { return true }
         return addrs.contains { LocalMITMProxyServer.isBlockedSSRFTargetIP($0) }
     }
 

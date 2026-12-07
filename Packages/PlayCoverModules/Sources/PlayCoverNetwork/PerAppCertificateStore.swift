@@ -1,5 +1,8 @@
 import Foundation
 import PlayCoverCore
+import Synchronization
+
+private let certificateStoreLocks = Mutex<[String: NSLock]>([:])
 
 public enum CertificateStoreError: Error, LocalizedError, Sendable {
     case invalidBundleIdentifier(String)
@@ -25,6 +28,21 @@ public struct PerAppCertificateStore: Sendable {
     public init(certificatesBaseURL: URL, appSettingsBaseURL: URL) {
         self.certificatesBaseURL = certificatesBaseURL
         self.appSettingsBaseURL = appSettingsBaseURL
+    }
+
+    private func withStoreLock<T>(for bundleID: String, _ body: () throws -> T) rethrows -> T {
+        let key = "\(certificatesBaseURL.standardizedFileURL.path)\n\(bundleID)"
+        let lock = certificateStoreLocks.withLock { locks in
+            if let existing = locks[key] {
+                return existing
+            }
+            let created = NSLock()
+            locks[key] = created
+            return created
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
     }
 
     public static func isValidCertificateID(_ id: String) -> Bool {
@@ -128,59 +146,71 @@ public struct PerAppCertificateStore: Sendable {
         label: String? = nil,
         for bundleID: String
     ) throws -> [AppCertificateRecord] {
-        let parsedDERs = try X509CertificateInspector.parseCertificates(from: data)
-        let dir = try ensureAppDirectory(for: bundleID)
-        var records = listCertificates(for: bundleID)
-        var added: [AppCertificateRecord] = []
+        try withStoreLock(for: bundleID) {
+            let parsedDERs = try X509CertificateInspector.parseCertificates(from: data)
+            let dir = try ensureAppDirectory(for: bundleID)
+            var records = listCertificates(for: bundleID)
+            var added: [AppCertificateRecord] = []
 
-        for (index, der) in parsedDERs.enumerated() {
-            let labelHint: String? = {
-                guard let label else { return nil }
-                return parsedDERs.count > 1 ? "\(label) (\(index + 1))" : label
-            }()
-            var record = try X509CertificateInspector.inspect(
-                der: der,
-                label: labelHint,
-                source: .imported,
-                enabled: true
-            )
-            let derURL = dir.appendingPathComponent("\(record.id).der")
-            try der.write(to: derURL, options: .atomic)
+            for (index, der) in parsedDERs.enumerated() {
+                let labelHint: String? = {
+                    guard let label else { return nil }
+                    return parsedDERs.count > 1 ? "\(label) (\(index + 1))" : label
+                }()
+                var record = try X509CertificateInspector.inspect(
+                    der: der,
+                    label: labelHint,
+                    source: .imported,
+                    enabled: true
+                )
+                let derURL = try validatedDERURL(id: record.id, in: dir)
+                try der.write(to: derURL, options: .atomic)
 
-            if let existingIdx = records.firstIndex(where: { $0.id == record.id }) {
-                record.enabled = true
-                records[existingIdx] = record
-            } else {
-                records.append(record)
+                if let existingIdx = records.firstIndex(where: { $0.id == record.id }) {
+                    record.enabled = true
+                    records[existingIdx] = record
+                } else {
+                    records.append(record)
+                }
+                added.append(record)
             }
-            added.append(record)
-        }
 
-        try saveRecords(records, in: dir)
-        return added
+            try saveRecords(records, in: dir)
+            return added
+        }
     }
 
     @discardableResult
     public func ensureBuiltInRootCA(
         for bundleID: String
     ) throws -> (record: AppCertificateRecord, certificateDER: Data, privateKeyDER: Data) {
-        let dir = try ensureAppDirectory(for: bundleID)
-        let keyURL = dir.appendingPathComponent("mitm-root-key.der")
-        let records = listCertificates(for: bundleID)
+        try withStoreLock(for: bundleID) {
+            let dir = try ensureAppDirectory(for: bundleID)
+            let keyURL = dir.appendingPathComponent("mitm-root-key.der")
+            let records = listCertificates(for: bundleID)
 
-        if let existing = records.first(where: { $0.source == .generatedBuiltIn }),
-           let existingCertURL = try? validatedDERURL(id: existing.id, in: dir),
-           let certDER = try? Data(contentsOf: existingCertURL),
-           let keyDER = try? Data(contentsOf: keyURL),
-           !existing.isExpired {
-            return (existing, certDER, keyDER)
+            if let existing = records.first(where: { $0.source == .generatedBuiltIn }),
+               let existingCertURL = try? validatedDERURL(id: existing.id, in: dir),
+               let certDER = try? Data(contentsOf: existingCertURL),
+               let keyDER = try? Data(contentsOf: keyURL),
+               !existing.isExpired {
+                return (existing, certDER, keyDER)
+            }
+
+            return try regenerateBuiltInRootCALocked(for: bundleID)
         }
-
-        return try regenerateBuiltInRootCA(for: bundleID)
     }
 
     @discardableResult
     public func regenerateBuiltInRootCA(
+        for bundleID: String
+    ) throws -> (record: AppCertificateRecord, certificateDER: Data, privateKeyDER: Data) {
+        try withStoreLock(for: bundleID) {
+            try regenerateBuiltInRootCALocked(for: bundleID)
+        }
+    }
+
+    private func regenerateBuiltInRootCALocked(
         for bundleID: String
     ) throws -> (record: AppCertificateRecord, certificateDER: Data, privateKeyDER: Data) {
         let dir = try ensureAppDirectory(for: bundleID)
@@ -226,33 +256,37 @@ public struct PerAppCertificateStore: Sendable {
         guard Self.isValidCertificateID(id) else {
             throw CertificateStoreError.certificateNotFound(id)
         }
-        let dir = try ensureAppDirectory(for: bundleID)
-        var records = listCertificates(for: bundleID)
-        guard let idx = records.firstIndex(where: { $0.id == id }) else {
-            throw CertificateStoreError.certificateNotFound(id)
+        try withStoreLock(for: bundleID) {
+            let dir = try ensureAppDirectory(for: bundleID)
+            var records = listCertificates(for: bundleID)
+            guard let idx = records.firstIndex(where: { $0.id == id }) else {
+                throw CertificateStoreError.certificateNotFound(id)
+            }
+            records[idx].enabled = enabled
+            try saveRecords(records, in: dir)
         }
-        records[idx].enabled = enabled
-        try saveRecords(records, in: dir)
     }
 
     public func deleteCertificate(id: String, for bundleID: String) throws {
         guard Self.isValidCertificateID(id) else {
             throw CertificateStoreError.certificateNotFound(id)
         }
-        let dir = try appDirectoryURL(for: bundleID)
-        let fm = FileManager.default
-        var records = listCertificates(for: bundleID)
-        guard let idx = records.firstIndex(where: { $0.id == id }) else {
-            throw CertificateStoreError.certificateNotFound(id)
+        try withStoreLock(for: bundleID) {
+            let dir = try appDirectoryURL(for: bundleID)
+            let fm = FileManager.default
+            var records = listCertificates(for: bundleID)
+            guard let idx = records.firstIndex(where: { $0.id == id }) else {
+                throw CertificateStoreError.certificateNotFound(id)
+            }
+            let removed = records.remove(at: idx)
+            if let derURL = try? validatedDERURL(id: removed.id, in: dir) {
+                try? fm.removeItem(at: derURL)
+            }
+            if removed.source == .generatedBuiltIn {
+                try? fm.removeItem(at: dir.appendingPathComponent("mitm-root-key.der"))
+            }
+            try saveRecords(records, in: dir)
         }
-        let removed = records.remove(at: idx)
-        if let derURL = try? validatedDERURL(id: removed.id, in: dir) {
-            try? fm.removeItem(at: derURL)
-        }
-        if removed.source == .generatedBuiltIn {
-            try? fm.removeItem(at: dir.appendingPathComponent("mitm-root-key.der"))
-        }
-        try saveRecords(records, in: dir)
     }
 
     public func certificateDER(id: String, for bundleID: String) throws -> Data {
@@ -267,53 +301,57 @@ public struct PerAppCertificateStore: Sendable {
     /// Writes `<certificatesBaseURL>/<bundleID>/runtime.certs` containing ONLY enabled public DER certificates.
     /// Private keys are never included in `runtime.certs` or inside app containers.
     public func syncRuntimeCertificates(for bundleID: String, enabled: Bool) throws {
-        let bundleURL = try runtimeBundleURL(for: bundleID)
-        let fm = FileManager.default
-        if let legacyURL = try? legacyRuntimeBundleURL(for: bundleID),
-           fm.fileExists(atPath: legacyURL.path) {
-            try? fm.removeItem(at: legacyURL)
-        }
-        if !enabled {
-            try? fm.removeItem(at: bundleURL)
-            return
-        }
-
-        let dir = try appDirectoryURL(for: bundleID)
-        let records = listCertificates(for: bundleID).filter(\.enabled)
-        var derBlobs: [Data] = []
-        for record in records {
-            if let derURL = try? validatedDERURL(id: record.id, in: dir),
-               let data = try? Data(contentsOf: derURL),
-               SecCertificateCreateWithData(nil, data as CFData) != nil {
-                derBlobs.append(data)
+        try withStoreLock(for: bundleID) {
+            let bundleURL = try runtimeBundleURL(for: bundleID)
+            let fm = FileManager.default
+            if let legacyURL = try? legacyRuntimeBundleURL(for: bundleID),
+               fm.fileExists(atPath: legacyURL.path) {
+                try? fm.removeItem(at: legacyURL)
             }
-        }
+            if !enabled {
+                try? fm.removeItem(at: bundleURL)
+                return
+            }
 
-        if derBlobs.isEmpty {
-            try? fm.removeItem(at: bundleURL)
-            return
-        }
+            let dir = try appDirectoryURL(for: bundleID)
+            let records = listCertificates(for: bundleID).filter(\.enabled)
+            var derBlobs: [Data] = []
+            for record in records {
+                if let derURL = try? validatedDERURL(id: record.id, in: dir),
+                   let data = try? Data(contentsOf: derURL),
+                   SecCertificateCreateWithData(nil, data as CFData) != nil {
+                    derBlobs.append(data)
+                }
+            }
 
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let plistDict: [String: Any] = ["certificates": derBlobs]
-        let plistData = try PropertyListSerialization.data(
-            fromPropertyList: plistDict,
-            format: .binary,
-            options: 0
-        )
-        try plistData.write(to: bundleURL, options: .atomic)
+            if derBlobs.isEmpty {
+                try? fm.removeItem(at: bundleURL)
+                return
+            }
+
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let plistDict: [String: Any] = ["certificates": derBlobs]
+            let plistData = try PropertyListSerialization.data(
+                fromPropertyList: plistDict,
+                format: .binary,
+                options: 0
+            )
+            try plistData.write(to: bundleURL, options: .atomic)
+        }
     }
 
     public func removeAllData(for bundleID: String) {
-        let fm = FileManager.default
-        if let dir = try? appDirectoryURL(for: bundleID) {
-            try? fm.removeItem(at: dir)
-        }
-        if let runtimeURL = try? runtimeBundleURL(for: bundleID) {
-            try? fm.removeItem(at: runtimeURL)
-        }
-        if let legacyURL = try? legacyRuntimeBundleURL(for: bundleID) {
-            try? fm.removeItem(at: legacyURL)
+        withStoreLock(for: bundleID) {
+            let fm = FileManager.default
+            if let dir = try? appDirectoryURL(for: bundleID) {
+                try? fm.removeItem(at: dir)
+            }
+            if let runtimeURL = try? runtimeBundleURL(for: bundleID) {
+                try? fm.removeItem(at: runtimeURL)
+            }
+            if let legacyURL = try? legacyRuntimeBundleURL(for: bundleID) {
+                try? fm.removeItem(at: legacyURL)
+            }
         }
     }
 

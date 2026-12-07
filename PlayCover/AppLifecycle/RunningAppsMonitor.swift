@@ -13,13 +13,17 @@ import PlayCoverTelemetry
 @MainActor
 @Observable
 final class RunningAppsMonitor {
-    private struct HostLaunchContext {
+    struct HostLaunchContext {
         let launchDate: Date
         var discordLinked: Bool
     }
 
     private struct TrackedProcess {
         weak var app: PlayApp?
+        let bundleID: String
+        let appName: String
+        let appSettings: AppSettings
+        let containerURL: URL
         let runningApplication: NSRunningApplication
         let pid: pid_t
         var terminationObservation: NSKeyValueObservation?
@@ -388,6 +392,8 @@ final class RunningAppsMonitor {
             launchSnapshot,
             app
         )
+        let appBundleID = app.info.bundleIdentifier
+        let appSettings = app.settings
         pendingLaunchWatchdogs[appURL] = Task { @MainActor [weak self, weak app] in
             try? await Task.sleep(for: watchdogTimeout)
             guard !Task.isCancelled, let self else { return }
@@ -401,6 +407,9 @@ final class RunningAppsMonitor {
                 targetApp.releaseDiscordIPC()
                 targetApp.lockKeyCover()
                 targetApp.setRunState(.idle)
+            }
+            if let mitmCoordinator = self.dependencies?.mitmCoordinator, !appBundleID.isEmpty {
+                await mitmCoordinator.handleAppTermination(bundleID: appBundleID, settings: appSettings)
             }
         }
     }
@@ -428,7 +437,7 @@ final class RunningAppsMonitor {
         for (url, entry) in trackedByBundleURL {
             entry.terminationObservation?.invalidate()
             if let settingsObserverID = entry.settingsObserverID {
-                entry.app?.settings.removeChangeObserver(settingsObserverID)
+                entry.appSettings.removeChangeObserver(settingsObserverID)
             }
             entry.app?.enableTimeOut()
             trackedByBundleURL.removeValue(forKey: url)
@@ -509,7 +518,7 @@ final class RunningAppsMonitor {
         return matchAppIndexed(running, among: apps)
     }
 
-    private func attachProcess(
+    func attachProcess(
         _ runningApplication: NSRunningApplication,
         to app: PlayApp,
         hostContext: HostLaunchContext?
@@ -553,7 +562,7 @@ final class RunningAppsMonitor {
         if let previous = trackedByBundleURL[app.url] {
             previous.terminationObservation?.invalidate()
             if let settingsObserverID = previous.settingsObserverID {
-                previous.app?.settings.removeChangeObserver(settingsObserverID)
+                previous.appSettings.removeChangeObserver(settingsObserverID)
             }
         }
 
@@ -587,6 +596,10 @@ final class RunningAppsMonitor {
 
         trackedByBundleURL[app.url] = TrackedProcess(
             app: app,
+            bundleID: app.info.bundleIdentifier,
+            appName: app.name,
+            appSettings: app.settings,
+            containerURL: app.container.containerUrl,
             runningApplication: runningApplication,
             pid: pid,
             terminationObservation: kvoToken,
@@ -630,53 +643,59 @@ final class RunningAppsMonitor {
         trackedByBundleURL[app.url] = tracked
     }
 
-    private func finalizeTermination(for appURL: URL, pid: pid_t) {
+    func finalizeTermination(for appURL: URL, pid: pid_t) {
         guard let tracked = trackedByBundleURL[appURL], tracked.pid == pid else { return }
         trackedByBundleURL.removeValue(forKey: appURL)
         tracked.terminationObservation?.invalidate()
 
-        guard let app = tracked.app else { return }
         if let settingsObserverID = tracked.settingsObserverID {
-            app.settings.removeChangeObserver(settingsObserverID)
+            tracked.appSettings.removeChangeObserver(settingsObserverID)
         }
 
-        let cleared = app.clearRunningApplicationIfMatches(processIdentifier: pid)
-        if cleared || app.snapshotRunningApplication() == nil {
-            app.setRunState(.idle)
-            app.launchSnapshot = nil
+        if let app = tracked.app {
+            let cleared = app.clearRunningApplicationIfMatches(processIdentifier: pid)
+            if cleared || app.snapshotRunningApplication() == nil {
+                app.setRunState(.idle)
+                app.launchSnapshot = nil
+            }
+            app.enableTimeOut()
         }
-        dependencies?.mcpCoordinator.handleAppTerminated(bundleID: app.info.bundleIdentifier)
-        if tracked.hostContext == nil, let mitmCoordinator = dependencies?.mitmCoordinator {
-            let bid = app.info.bundleIdentifier
-            Task { await mitmCoordinator.updateAllowedClientPID(nil, for: bid) }
+
+        let bundleID = tracked.bundleID
+        dependencies?.mcpCoordinator.handleAppTerminated(bundleID: bundleID)
+        if tracked.hostContext == nil, let mitmCoordinator = dependencies?.mitmCoordinator, !bundleID.isEmpty {
+            Task { await mitmCoordinator.updateAllowedClientPID(nil, for: bundleID) }
         }
         syncTrackedProcessesToTelemetry()
 
-        app.enableTimeOut()
-
-        if !ProcessInfo.isRunningUnitTests, let engine = dependencies?.telemetryEngine {
-            let crashBundleID = app.info.bundleIdentifier
+        if !ProcessInfo.isRunningUnitTests, let engine = dependencies?.telemetryEngine, !bundleID.isEmpty {
             Task {
                 try? await Task.sleep(for: .seconds(1.5))
-                _ = await engine.refreshCrashes(for: crashBundleID)
+                _ = await engine.refreshCrashes(for: bundleID)
             }
         }
 
         if let hostContext = tracked.hostContext {
-            app.releaseDiscordIPC()
-            app.lockKeyCover()
+            if let app = tracked.app {
+                app.releaseDiscordIPC()
+                app.lockKeyCover()
+            } else if let keyCover = dependencies?.keyCover, keyCover.isKeyCoverEnabled(), !bundleID.isEmpty {
+                if let keychain = keyCover.listKeychains().first(where: { $0.appBundleID == bundleID }),
+                   !keychain.chainEncryptionStatus {
+                    try? keyCover.lockChain(keychain)
+                }
+            }
 
-            if let mitmCoordinator = dependencies?.mitmCoordinator {
-                let bid = app.info.bundleIdentifier
-                let appSettings = app.settings
-                Task { await mitmCoordinator.handleAppTermination(bundleID: bid, settings: appSettings) }
+            if let mitmCoordinator = dependencies?.mitmCoordinator, !bundleID.isEmpty {
+                let appSettings = tracked.appSettings
+                Task { await mitmCoordinator.handleAppTermination(bundleID: bundleID, settings: appSettings) }
             }
 
             let elapsed = Date().timeIntervalSince(hostContext.launchDate)
-            let breadcrumbURL = app.container.containerUrl
+            let breadcrumbURL = tracked.containerURL
                 .appendingPathComponent("Data/Library/Caches/app.makedie.PlayTools/.launching_in_progress")
             if elapsed < 3.0 && FileManager.default.fileExists(atPath: breadcrumbURL.path) {
-                let msg = "\(app.name) exited abnormally within 3 seconds; " +
+                let msg = "\(tracked.appName) exited abnormally within 3 seconds; " +
                     "next launch will automatically use Safe Mode."
                 PlayCoverDiagnostics.log(msg, isError: true)
                 PlayCoverDiagnostics.showToast(
@@ -686,8 +705,8 @@ final class RunningAppsMonitor {
                 )
                 dependencies?.startupAlerts.enqueue(
                     .safeModeActivated(
-                        appName: app.name,
-                        bundleID: app.info.bundleIdentifier,
+                        appName: tracked.appName,
+                        bundleID: bundleID,
                         breadcrumbPath: breadcrumbURL.path
                     )
                 )

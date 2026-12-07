@@ -26,6 +26,13 @@ public enum SecureFileWriter {
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: NSNumber(value: directoryPermissions)]
             )
+        } else {
+            var dirStat = Darwin.stat()
+            if Darwin.lstat(dir.path, &dirStat) == 0,
+               (dirStat.st_mode & S_IFMT) == S_IFDIR,
+               dirStat.st_uid == Darwin.geteuid() {
+                _ = Darwin.chmod(dir.path, directoryPermissions)
+            }
         }
 
         let tmpURL = dir.appendingPathComponent(".\(destinationURL.lastPathComponent).tmp-\(UUID().uuidString)")
@@ -39,35 +46,35 @@ public enum SecureFileWriter {
         }
 
         var moved = false
+        var fdClosed = false
         defer {
+            if !fdClosed {
+                _ = Darwin.close(fd)
+            }
             if !moved {
                 _ = Darwin.unlink(tmpURL.path)
             }
         }
 
-        do {
-            try data.withUnsafeBytes { rawBuffer in
-                guard let base = rawBuffer.baseAddress else { return }
-                var offset = 0
-                while offset < rawBuffer.count {
-                    let written = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
-                    if written < 0 {
-                        if errno == EINTR { continue }
-                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                    }
-                    offset += written
+        try data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+            var offset = 0
+            while offset < rawBuffer.count {
+                let written = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
+                offset += written
             }
-            if Darwin.fchmod(fd, filePermissions) != 0 {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
-            }
-            _ = Darwin.fsync(fd)
-            if Darwin.close(fd) != 0 {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-        } catch {
-            _ = Darwin.close(fd)
-            throw error
+        }
+        if Darwin.fchmod(fd, filePermissions) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+        }
+        _ = Darwin.fsync(fd)
+        fdClosed = true
+        if Darwin.close(fd) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
 
         if Darwin.rename(tmpURL.path, destinationURL.path) != 0 {
@@ -207,7 +214,7 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
         at url: URL,
         maxBytes: Int = maxVaultFileBytes
     ) throws -> Data {
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         if fd < 0 {
             let err = errno
             throw vaultError("Failed to safely open file at \(url.path) (errno=\(err)).")
@@ -361,7 +368,7 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
     }
 
     private static func hasSQLiteHeader(at url: URL) -> Bool {
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { return false }
         defer { close(fd) }
         var st = stat()

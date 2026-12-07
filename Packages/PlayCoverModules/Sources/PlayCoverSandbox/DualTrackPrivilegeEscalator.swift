@@ -178,17 +178,10 @@ public enum DualTrackPrivilegeEscalator {
         }
         guard reset else { return }
 
-        switch activeTrack() {
-        case .xpcHelper:
-            try await callXPCHelper { proxy, done in
-                proxy.manageTCCPermissions(for: bundleID, reset: true, completion: done)
-            }
-        case .appleScriptGUI:
-            try await executeAppleScriptAdminCommand(
-                binary: "/usr/bin/tccutil",
-                arguments: ["reset", "All", bundleID]
-            )
-        }
+        // tccutil operates on the active user's TCC database; running it as root targets root's DB instead.
+        try await Task.detached(priority: .userInitiated) {
+            _ = try Shell.run(print: false, "/usr/bin/tccutil", "reset", "All", bundleID)
+        }.value
     }
 
     private static func callXPCHelper(

@@ -168,15 +168,7 @@ public enum HelperSecurityValidator {
             return nil
         }
 
-        let containerID = components[5]
-        guard validateGuestBundleIdentifier(containerID) else {
-            return nil
-        }
-        if let managedAppsDirectory {
-            guard isManagedAppBundleID(containerID, in: managedAppsDirectory) else {
-                return nil
-            }
-        }
+        let containerDirComponent = components[5]
 
         if let userHomeRoot {
             let expectedHome = URL(fileURLWithPath: userHomeRoot).standardizedFileURL.path
@@ -220,7 +212,59 @@ public enum HelperSecurityValidator {
             }
         }
 
+        let containerRootPath = "/" + components[1...5].joined(separator: "/")
+        let resolvedBundleID: String
+        if UUID(uuidString: containerDirComponent) != nil {
+            guard let xattrID = readContainerIdentityXattr(atPath: containerRootPath) else {
+                return nil
+            }
+            resolvedBundleID = xattrID
+        } else {
+            resolvedBundleID = containerDirComponent
+        }
+
+        guard validateGuestBundleIdentifier(resolvedBundleID) else {
+            return nil
+        }
+        if let managedAppsDirectory {
+            guard isManagedAppBundleID(resolvedBundleID, in: managedAppsDirectory) else {
+                return nil
+            }
+        }
+
         return standardized
+    }
+
+    public static func readContainerIdentityXattr(atPath path: String) -> String? {
+        let attrName = "com.apple.containermanager.identity"
+        var stackBuf = [UInt8](repeating: 0, count: 4096)
+        let readLen = stackBuf.withUnsafeMutableBytes { rawBuf -> ssize_t in
+            guard let base = rawBuf.baseAddress else { return -1 }
+            return Darwin.getxattr(path, attrName, base, rawBuf.count, 0, XATTR_NOFOLLOW)
+        }
+        let text: String?
+        if readLen > 0 {
+            text = String(bytes: stackBuf.prefix(readLen), encoding: .utf8)
+        } else if readLen < 0 && errno == ERANGE {
+            let needed = Darwin.getxattr(path, attrName, nil, 0, 0, XATTR_NOFOLLOW)
+            guard needed > 0 && needed <= 65_536 else { return nil }
+            var dynBuf = [UInt8](repeating: 0, count: needed)
+            let actual = dynBuf.withUnsafeMutableBytes { rawBuf -> ssize_t in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.getxattr(path, attrName, base, rawBuf.count, 0, XATTR_NOFOLLOW)
+            }
+            text = actual > 0 ? String(bytes: dynBuf.prefix(actual), encoding: .utf8) : nil
+        } else {
+            return nil
+        }
+        guard let content = text else { return nil }
+        for line in content.split(whereSeparator: \.isNewline) where line.hasPrefix("identifier:") {
+            let value = line.dropFirst("identifier:".count).trimmingCharacters(in: .whitespaces)
+            if !value.isEmpty {
+                return value
+            }
+        }
+        return nil
     }
 
     /// Descriptor-pinned permission and ownership repair under a validated container path.
@@ -371,7 +415,7 @@ public enum HelperSecurityValidator {
                             "Rejected hardlinked file during container permission repair."
                         )
                     }
-                    let fileFD = Darwin.openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                    let fileFD = Darwin.openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
                     guard fileFD >= 0 else {
                         let err = errno
                         if err == ENOENT || err == ELOOP {

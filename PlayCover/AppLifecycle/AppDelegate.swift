@@ -182,6 +182,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dependencies.mitmCoordinator.prepareForHostTermination(apps: apps)
         dependencies.mcpCoordinator.prepareForHostTermination()
         for app in apps {
+            if app.sessionDisableKeychain {
+                app.settings.update { $0.playChain = true }
+                app.sessionDisableKeychain = false
+            }
             app.settings.flush()
         }
         _ = AppLaunchFingerprintStore.shared.flushSynchronously()

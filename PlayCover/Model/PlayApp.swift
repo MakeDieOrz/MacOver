@@ -516,7 +516,10 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
 
             await setRunState(.preparing(.unlocking))
             // Wait for keychain unlock to finish before continuing
-            await unlockKeyCover()
+            guard await unlockKeyCover() else {
+                await setRunState(.idle)
+                return
+            }
 
             let hadContainer = container.doesExist()
             if settings.settings.discordActivity.enable {
@@ -540,7 +543,10 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                 if captureDebugLog && mergedExtraEnv["PLAYTOOLS_DEBUG_LOG"] == nil {
                     mergedExtraEnv["PLAYTOOLS_DEBUG_LOG"] = "1"
                 }
-                if usesPlayTools && wantsAutomationEnv {
+                let isTerminalLLDB = !safeModeOneShot
+                    && settings.effectiveOpenWithLLDB
+                    && settings.openLLDBWithTerminal
+                if usesPlayTools && wantsAutomationEnv && !isTerminalLLDB {
                     if mergedExtraEnv["MACOVER_AUTOMATION_TOKEN"] == nil,
                        let bridgeEnv = await dependencies?.mcpCoordinator.prepareAutomationEnvironment(
                            for: svcBundleID
@@ -595,6 +601,11 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                             }
                         )
                     } catch {
+                        _ = await MainActor.run {
+                            monitor?.clearPendingHostLaunchIfNotRunning(for: self) ?? true
+                        }
+                        self.releaseDiscordIPC()
+                        await setRunState(.idle)
                         if let mitmCoordinator = dependencies?.mitmCoordinator {
                             await mitmCoordinator.handleAppTermination(
                                 bundleID: info.bundleIdentifier,
@@ -635,6 +646,7 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                     }
                 }
             } catch {
+                self.releaseDiscordIPC()
                 self.lockKeyCover()
                 throw error
             }
@@ -941,13 +953,21 @@ nonisolated extension PlayApp {
 
 // MARK: - KeyCover
 nonisolated extension PlayApp {
-    func unlockKeyCover() async {
-        guard let keyCover = dependencies?.keyCover, keyCover.isKeyCoverEnabled() else { return }
+    @discardableResult
+    func unlockKeyCover() async -> Bool {
+        guard let keyCover = dependencies?.keyCover, keyCover.isKeyCoverEnabled() else { return true }
         let keychain = keyCover.listKeychains()
             .first(where: { $0.appBundleID == self.info.bundleIdentifier })
 
         if let keychain = keychain, keychain.chainEncryptionStatus {
-            try? await keyCover.unlockChain(keychain)
+            do {
+                try await keyCover.unlockChain(keychain)
+            } catch is CancellationError {
+                return false
+            } catch {
+                PlayCoverDiagnostics.reportError(error)
+                return false
+            }
 
             if keyCover.keyCoverPlainTextKey == nil {
                 let presenter = dependencies?.alertPresenter ?? AlertPresenter()
@@ -965,6 +985,7 @@ nonisolated extension PlayApp {
                 sessionDisableKeychain = true
             }
         }
+        return true
     }
 
     func lockKeyCover() {

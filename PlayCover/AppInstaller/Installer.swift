@@ -58,6 +58,9 @@ nonisolated class Installer {
         }
     }
 
+    @MainActor
+    private static var isInstallInProgress = false
+
     static func install(
         ipaUrl: URL,
         export: Bool,
@@ -65,6 +68,18 @@ nonisolated class Installer {
         returnCompletion: @escaping @Sendable (URL?) -> Void
     ) {
         Task { @MainActor in
+            guard !isInstallInProgress else {
+                PlayCoverDiagnostics.log("An IPA installation is already in progress.", isError: true)
+                returnCompletion(nil)
+                return
+            }
+            isInstallInProgress = true
+            let completeInstall: @Sendable (URL?) -> Void = { resultURL in
+                Task { @MainActor in
+                    Installer.isInstallInProgress = false
+                    returnCompletion(resultURL)
+                }
+            }
             let installVM = dependencies?.installVM ?? InstallVM()
             let installPreferences = dependencies?.installPreferences ?? InstallPreferences()
             let modifierObserver = dependencies?.modifierKeyObserver
@@ -88,6 +103,12 @@ nonisolated class Installer {
             installVM.next(.begin, 0.05, 0.10)
 
             Task.detached(priority: .userInitiated) {
+                var didComplete = false
+                defer {
+                    if !didComplete {
+                        completeInstall(nil)
+                    }
+                }
                 let ipa = IPA(url: ipaUrl)
                 defer { ipa.releaseTempDir() }
 
@@ -135,7 +156,8 @@ nonisolated class Installer {
                     installPreferences: installPreferences
                 ) {
                     installVM.next(.failed, 0.95, 1.0)
-                    returnCompletion(nil)
+                    didComplete = true
+                    completeInstall(nil)
                     return
                 }
                 installVM.next(.playtools, 0.45, 0.70)
@@ -316,7 +338,8 @@ nonisolated class Installer {
                 }
 
                 installVM.next(.finish, 0.96, 1.0)
-                returnCompletion(finalURL)
+                didComplete = true
+                completeInstall(finalURL)
             } catch {
                 if let unrolledPublishedBackupsTarget {
                     if !invalidateAppBackups(
@@ -397,7 +420,8 @@ nonisolated class Installer {
                 }
                 PlayCoverDiagnostics.reportError(returnErrorString(error: error))
                 installVM.next(.failed, 0.95, 1.0)
-                returnCompletion(nil)
+                didComplete = true
+                completeInstall(nil)
             }
             }
         }

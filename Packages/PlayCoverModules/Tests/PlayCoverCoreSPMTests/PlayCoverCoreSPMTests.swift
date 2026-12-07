@@ -1473,16 +1473,18 @@ struct PlayCoverCoreSPMTests {
         }
         #expect(lldbRejected)
 
-        // #43: Shell.buildLLDBTerminalCommand preserves sanitized env vars
+        // #43: Shell.buildLLDBTerminalCommand preserves sanitized non-secret env vars and strips secret tokens
         let envCmd = try Shell.buildLLDBTerminalCommand(
             for: URL(fileURLWithPath: "/Applications/Sample.app"),
             environment: [
+                "MACOVER_AUTOMATION_PORT": "19000",
                 "MACOVER_AUTOMATION_TOKEN": "tok-123",
                 "BAD-KEY": "skip",
                 "BAD_VAL": "a\nb"
             ]
         )
-        #expect(envCmd.contains("MACOVER_AUTOMATION_TOKEN='tok-123'"))
+        #expect(envCmd.contains("MACOVER_AUTOMATION_PORT='19000'"))
+        #expect(!envCmd.contains("MACOVER_AUTOMATION_TOKEN"))
         #expect(!envCmd.contains("BAD-KEY"))
         #expect(!envCmd.contains("BAD_VAL"))
     }
@@ -2119,5 +2121,40 @@ struct PlayCoverCoreSPMTests {
         #expect(consumed?.tail.contains("\\path") == true)
         #expect(consumed?.tail.contains("line2 error detail") == true)
         #expect(!fm.fileExists(atPath: markerURL.path))
+    }
+
+    @Test
+    func wave4SecureFileWriterPermissionsAndFIFORejection() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+            .appendingPathComponent("Wave4VaultFIFO-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let looseDir = tmpDir.appendingPathComponent("loose-dir", isDirectory: true)
+        try fm.createDirectory(
+            at: looseDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o755]
+        )
+        let secretURL = looseDir.appendingPathComponent("secret.bin")
+        try SecureFileWriter.writeSecretFileAtomically(Data("secret".utf8), to: secretURL)
+
+        let attrs = try fm.attributesOfItem(atPath: looseDir.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o700)
+
+        let chainDir = tmpDir.appendingPathComponent("playchain", isDirectory: true)
+        try fm.createDirectory(at: chainDir, withIntermediateDirectories: true)
+        let chain = KeyCoverKey(appBundleID: "com.example.fifo", playChainDirectory: chainDir)
+        #expect(Darwin.mkfifo(chain.decryptedKeyDB.path, 0o600) == 0)
+
+        var threwOnFIFO = false
+        do {
+            try chain.encryptKeyDB(plainTextKey: "pass-123")
+        } catch {
+            threwOnFIFO = true
+        }
+        #expect(threwOnFIFO)
     }
 }

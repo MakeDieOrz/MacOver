@@ -19,7 +19,7 @@ Each `NetworkRewriteRule` has `{ id, name, enabled, matcher: { urlPattern, metho
 - `jsonPatchBody`: `{ "jsonPatchBody": { "phase": "response", "operations": [{ "op": "set"|"remove", "path": "data.flags.vip", "valueJSON": "true" }] } }`
 - `replaceBody`: `{ "replaceBody": { "phase": "response", "find": "...", "replace": "...", "isRegex": false } }`
 - `redirect`: `{ "redirect": { "targetURL": "https://...", "statusCode": 302 } }`
-- `mapRemote`: `{ "mapRemote": { "targetScheme": "http", "targetHost": "127.0.0.1", "targetPort": 8080, "targetPathPrefix": "/v2" } }`
+- `mapRemote`: `{ "mapRemote": { "targetScheme": "https", "targetHost": "staging-api.example.com", "targetPort": 443, "targetPathPrefix": "/v2" } }`
 - `delay`: `{ "delay": { "milliseconds": 500 } }`
 - `fault`: `{ "fault": { "kind": { "dropConnection": {} } } }` or `{ "httpStatus": { "_0": 503 } }`
 
@@ -30,6 +30,6 @@ Changes saved through `macover_network_rules` push live into running `builtInMIT
 - **Filter**: `macover_network(op: "list", bundleID: ..., rewrittenOnly: true, limit: 30)`
 - **Deep inspection**: `macover_network(op: "detail", id: ...)` returns `queryParams`, `matchedRule`, `appliedMutations`, and original vs final headers.
 - **Replay & Edit-and-Resend**: `macover_network(op: "replay", id: ..., overrides: { "method": "POST", "setHeaders": { "X-Debug": "1" }, "body": "{}" })`
-- **Export**: `macover_network(op: "curl", id: ...)` and `macover_network(op: "export_har", exportPath: "~/Downloads/session.har")` (paths outside `$HOME`/`$TMPDIR` are rejected).
+- **Export**: `macover_network(op: "curl", id: ...)` and `macover_network(op: "export_har", exportPath: "~/Downloads/MacOver Exports/session.har")` (paths outside `~/Downloads/MacOver Exports/` are rejected).
 - **WebSockets**: `macover_network(op: "ws_frames", id: ..., limit: 50)` returns passively tapped RFC 6455 frames.
 - **Metrics**: `macover_network(op: "stats")` returns connection, block, rewrite, mock, redirect, replay, WS frame counters, and top hosts.

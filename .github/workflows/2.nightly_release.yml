@@ -120,6 +120,7 @@ jobs:
           xcrun vtool -show-build "${HELPER_BIN}" | grep -F "minos 26.0" >/dev/null
           xcrun vtool -show-build "${PLAYTOOLS_BIN}" | grep -F "minos 26.0" >/dev/null
           xcrun vtool -show-build "${AKINTERFACE_BIN}" | grep -F "minos 26.0" >/dev/null
+          otool -l "${PLAYTOOLS_BIN}" | grep -F "__interpose" >/dev/null
 
           codesign --force --sign - "${FW}/PlayTools.framework/PlugIns/AKInterface.bundle"
           codesign --force --sign - "${FW}/PlayTools.framework"

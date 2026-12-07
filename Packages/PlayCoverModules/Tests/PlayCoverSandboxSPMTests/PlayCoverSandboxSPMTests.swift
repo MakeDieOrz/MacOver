@@ -1006,4 +1006,78 @@ struct PlayCoverSandboxSPMTests {
             requireContainerRoot: true
         ) == nil)
     }
+
+    @Test
+    func wave4ValidateContainerPathSupportsUUIDContainersViaXattr() throws {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let uniqueSuffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(12)
+        let managedBundleID = "com.example.uuidtest.\(uniqueSuffix)"
+        let unmanagedBundleID = "com.example.unmanaged.\(uniqueSuffix)"
+
+        let tempAppsDir = fm.temporaryDirectory
+            .appendingPathComponent("Wave4UUIDApps-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempAppsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempAppsDir) }
+
+        let managedAppURL = tempAppsDir.appendingPathComponent("UUIDApp.app", isDirectory: true)
+        try fm.createDirectory(at: managedAppURL, withIntermediateDirectories: true)
+        try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": managedBundleID],
+            format: .xml,
+            options: 0
+        ).write(to: managedAppURL.appendingPathComponent("Info.plist"))
+
+        let containersRoot = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Containers", isDirectory: true)
+        try fm.createDirectory(at: containersRoot, withIntermediateDirectories: true)
+        let uuidName = UUID().uuidString
+        let uuidContainerURL = containersRoot.appendingPathComponent(uuidName, isDirectory: true)
+        try fm.createDirectory(at: uuidContainerURL, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: uuidContainerURL) }
+
+        // Missing xattr -> rejected
+        #expect(HelperSecurityValidator.validateContainerPath(
+            uuidContainerURL.path,
+            userHomeRoot: home,
+            requireExisting: true,
+            managedAppsDirectory: tempAppsDir,
+            requireContainerRoot: true
+        ) == nil)
+
+        func setIdentityXattr(_ bundleID: String) {
+            let payload = Data("identifier: \(bundleID)\n".utf8)
+            _ = payload.withUnsafeBytes { rawBuf in
+                Darwin.setxattr(
+                    uuidContainerURL.path,
+                    "com.apple.containermanager.identity",
+                    rawBuf.baseAddress,
+                    rawBuf.count,
+                    0,
+                    XATTR_NOFOLLOW
+                )
+            }
+        }
+
+        // Unmanaged bundle ID in xattr -> rejected
+        setIdentityXattr(unmanagedBundleID)
+        #expect(HelperSecurityValidator.validateContainerPath(
+            uuidContainerURL.path,
+            userHomeRoot: home,
+            requireExisting: true,
+            managedAppsDirectory: tempAppsDir,
+            requireContainerRoot: true
+        ) == nil)
+
+        // Managed bundle ID in xattr -> accepted
+        setIdentityXattr(managedBundleID)
+        let validated = HelperSecurityValidator.validateContainerPath(
+            uuidContainerURL.path,
+            userHomeRoot: home,
+            requireExisting: true,
+            managedAppsDirectory: tempAppsDir,
+            requireContainerRoot: true
+        )
+        #expect(validated == uuidContainerURL.standardizedFileURL.path)
+    }
 }

@@ -42,6 +42,47 @@ nonisolated final class AppSettings: @unchecked Sendable {
     var effectiveOpenWithLLDB: Bool {
         settings.effectiveOpenWithLLDB(settings.openWithLLDB)
     }
+    private static let cachedScreenMetrics = Mutex<(width: Int, height: Int, hasNotch: Bool)>((1920, 1080, false))
+    private static let installedScreenObserver = Mutex<Bool>(false)
+
+    @MainActor
+    static func refreshCachedScreenMetrics() {
+        ensureScreenObserverRegistered()
+        let width = Int(NSScreen.main?.frame.width ?? 1920)
+        let height = Int(NSScreen.main?.frame.height ?? 1080)
+        let hasNotch = NSScreen.screens.contains { $0.safeAreaInsets.top != 0 }
+        cachedScreenMetrics.withLock { $0 = (width, height, hasNotch) }
+    }
+
+    @MainActor
+    private static func ensureScreenObserverRegistered() {
+        let shouldRegister = installedScreenObserver.withLock { registered -> Bool in
+            guard !registered else { return false }
+            registered = true
+            return true
+        }
+        guard shouldRegister else { return }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                refreshCachedScreenMetrics()
+            }
+        }
+    }
+
+    static func currentScreenMetricsSnapshot() -> (width: Int, height: Int, hasNotch: Bool) {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated {
+                refreshCachedScreenMetrics()
+                return cachedScreenMetrics.withLock { $0 }
+            }
+        }
+        return cachedScreenMetrics.withLock { $0 }
+    }
+
     private static let metalHUDQueue = DispatchQueue(
         label: "app.makedie.MacOver.AppSettings.metalHUD",
         qos: .utility
@@ -352,12 +393,11 @@ nonisolated final class AppSettings: @unchecked Sendable {
     }
 
     static func autoResolution() -> (width: Int, height: Int) {
-        let width = Int(NSScreen.main?.frame.width ?? 1920)
-        let height = Int(NSScreen.main?.frame.height ?? 1080)
+        let metrics = currentScreenMetricsSnapshot()
         return AppSettingsPersistence.autoResolution(
-            screenWidth: width,
-            screenHeight: height,
-            hasNotch: NSScreen.hasNotch()
+            screenWidth: metrics.width,
+            screenHeight: metrics.height,
+            hasNotch: metrics.hasNotch
         )
     }
 
@@ -464,7 +504,6 @@ nonisolated final class AppSettings: @unchecked Sendable {
 
 nonisolated extension NSScreen {
     public static func hasNotch() -> Bool {
-        // check if any of the connected screens contains a notch
-        return NSScreen.screens.contains { $0.safeAreaInsets.top != 0 }
+        AppSettings.currentScreenMetricsSnapshot().hasNotch
     }
 }

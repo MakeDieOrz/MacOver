@@ -2939,6 +2939,109 @@ struct PlayCoverNetworkSPMTests {
         }
         #expect(String(data: drained, encoding: .utf8) == "TUNNEL_DRAINED_OK")
     }
+
+    @Test
+    func wave4SSRFEmptyDNSFailClosedDomainFrontingAndCertStoreConcurrency() async throws {
+        // 1. Fail-closed SSRF checks on unresolvable hostnames + public IP allowance + expanded sensitive headers
+        #expect(NetworkReplayClient.resolveHostAddressesSync("invalid host name").isEmpty)
+        #expect(NetworkReplayClient.isBlockedTargetHost("invalid host name"))
+        #expect(await NetworkReplayClient.isBlockedTargetHostAsync("invalid host name"))
+        #expect(!NetworkReplayClient.isBlockedTargetHost("8.8.8.8"))
+        #expect(NetworkReplayClient.isSensitiveHeaderName("X-CSRF-Header"))
+        #expect(NetworkReplayClient.isSensitiveHeaderName("X-Api-Version"))
+        #expect(NetworkReplayClient.isSensitiveHeaderName("Signature"))
+        #expect(NetworkReplayClient.isSensitiveHeaderName("Credential"))
+        #expect(NetworkReplayClient.isSensitiveHeaderName("JWT"))
+        #expect(NetworkReplayClient.isSensitiveHeaderName("Bearer"))
+
+        // 2. PerAppCertificateStore concurrent operations preserve valid index.json
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+            .appendingPathComponent("Wave4CertStore-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let certsDir = tmpDir.appendingPathComponent("Certificates", isDirectory: true)
+        let settingsDir = tmpDir.appendingPathComponent("App Settings", isDirectory: true)
+        let certStore = PerAppCertificateStore(certificatesBaseURL: certsDir, appSettingsBaseURL: settingsDir)
+        let caMaterial = try await withThrowingTaskGroup(
+            of: (AppCertificateRecord, Data, Data).self
+        ) { group in
+            for _ in 0..<6 {
+                group.addTask {
+                    try certStore.ensureBuiltInRootCA(for: "com.example.wave4")
+                }
+            }
+            var first: (AppCertificateRecord, Data, Data)?
+            for try await res in group where first == nil {
+                first = res
+            }
+            return try #require(first)
+        }
+        #expect(certStore.listCertificates(for: "com.example.wave4").count == 1)
+
+        // 3. HTTPS CONNECT tunnel rejects mismatched Host header (domain fronting) with 421 Misdirected Request
+        let captureStore = TrafficCaptureStore(bundleID: "com.example.wave4")
+        let proxyServer = try LocalMITMProxyServer(
+            rootCertificateDER: caMaterial.1,
+            rootPrivateKeyDER: caMaterial.2,
+            configuration: MITMServerConfiguration(
+                bundleID: "com.example.wave4",
+                listenPort: 0,
+                mitmAllHosts: true,
+                enableNetworkRules: false
+            ),
+            captureStore: captureStore
+        )
+        let proxyPort = try await proxyServer.start()
+        defer { Task { await proxyServer.stop() } }
+
+        let tlsOpts = NWProtocolTLS.Options()
+        sec_protocol_options_set_verify_block(tlsOpts.securityProtocolOptions, { _, _, completion in
+            completion(true)
+        }, DispatchQueue.global())
+        let params = NWParameters(tls: tlsOpts, tcp: .init())
+        let privacyCtx = NWParameters.PrivacyContext(description: "Wave4FrontingTest")
+        guard let proxyPortObj = NWEndpoint.Port(rawValue: proxyPort) else {
+            Issue.record("Invalid proxyPort \(proxyPort)")
+            return
+        }
+        let proxyEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: proxyPortObj)
+        privacyCtx.proxyConfigurations = [ProxyConfiguration(httpCONNECTProxy: proxyEndpoint)]
+        params.setPrivacyContext(privacyCtx)
+
+        let conn = NWConnection(host: "tunnel.example.test", port: 443, using: params)
+        let clientQ = DispatchQueue(label: "wave4.mitm.fronting.client")
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let settled = Mutex(false)
+            conn.stateUpdateHandler = { state in
+                guard !settled.withLock({ $0 }) else { return }
+                if case .ready = state {
+                    settled.withLock { $0 = true }
+                    cont.resume()
+                } else if case let .failed(err) = state {
+                    settled.withLock { $0 = true }
+                    cont.resume(throwing: err)
+                }
+            }
+            conn.start(queue: clientQ)
+        }
+        defer { conn.cancel() }
+
+        let frontedReq = "GET / HTTP/1.1\r\nHost: evil.other.test\r\nConnection: close\r\n\r\n"
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            conn.send(content: Data(frontedReq.utf8), completion: .contentProcessed { err in
+                if let err { cont.resume(throwing: err) } else { cont.resume() }
+            })
+        }
+        let respData: Data = try await withCheckedThrowingContinuation { cont in
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, err in
+                if let err { cont.resume(throwing: err) } else { cont.resume(returning: data ?? Data()) }
+            }
+        }
+        let respText = String(data: respData, encoding: .utf8) ?? ""
+        #expect(respText.contains("421 Misdirected Request"))
+    }
 }
 
 private final class AtomicCallbackCounter: @unchecked Sendable {

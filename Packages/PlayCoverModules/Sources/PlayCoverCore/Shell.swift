@@ -154,6 +154,12 @@ public class Shell {
         }
         var assignments: [String] = []
         for key in environment.keys.sorted() {
+            let upperKey = key.uppercased()
+            if upperKey == "MACOVER_AUTOMATION_TOKEN"
+                || upperKey.contains("TOKEN")
+                || upperKey.contains("SECRET") {
+                continue
+            }
             guard isValidEnvKey(key), let value = environment[key], !containsControlCharacters(value) else {
                 continue
             }
@@ -201,15 +207,18 @@ public class Shell {
             var launchedSuccessfully = false
             do {
                 if let osascript {
-                    let appleScript = NSAppleScript(source: osascript)
-                    var possibleError: NSDictionary?
-                    appleScript?.executeAndReturnError(&possibleError)
-
-                    if let error = possibleError {
+                    let scriptError: String? = await MainActor.run {
+                        let appleScript = NSAppleScript(source: osascript)
+                        var possibleError: NSDictionary?
+                        appleScript?.executeAndReturnError(&possibleError)
+                        guard let error = possibleError else { return nil }
                         let desc = error.allKeys.compactMap { ($0 as? String).flatMap { error[$0] } }
                             .map { String(describing: $0) }
                             .joined(separator: "; ")
-                        throw PlayCoverError.appleScriptFailed(desc.isEmpty ? "AppleScript error" : desc)
+                        return desc.isEmpty ? "AppleScript error" : desc
+                    }
+                    if let scriptError {
+                        throw PlayCoverError.appleScriptFailed(scriptError)
                     }
                     launchedSuccessfully = true
                 } else {

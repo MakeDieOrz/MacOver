@@ -1258,6 +1258,8 @@
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/DataExtensions.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/DiscordActivity.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/FileExtensions.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/GitHubReleaseUpdate.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/HomebrewUpdater.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/ITunesResponse.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/KeyCoverVault.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/LSApplicationCategoryType.swift",
@@ -1269,8 +1271,10 @@
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/PlayCoverError.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/PlayRules.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/ProcessInfo+Testing.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/SecureContainerFS.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/Shell.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/URLExtensions.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/VirtualSimulationModels.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverInstaller/BackupTransactionStore.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverInstaller/LaunchEnvironmentPatcher.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverKeymapping/KeyCodeNames.swift",
@@ -1303,9 +1307,12 @@
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverUI/ViewExtensions.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverMCP/AXTreeCompactor.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverMCP/BodyExtractor.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverMCP/ContainerUITreeNormalizer.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverMCP/CoordinateMapper.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverMCP/HeaderRedactor.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverMCP/LoopbackIPCChannel.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverMCP/MCPAppExtension.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverMCP/MCPCLICommandExecutor.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverMCP/MCPCLIRunner.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverMCP/MCPJSONValue.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverMCP/MCPProtocol.swift",
@@ -1620,7 +1627,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -euo pipefail\n\nIDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY_NAME:-}\"\nRAW_IDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY:-}\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" != \"YES\" ] || [ -z \"${RAW_IDENTITY}\" ] || [ \"${RAW_IDENTITY}\" = \"-\" ] || [ -z \"${IDENTITY}\" ] || [ \"${IDENTITY}\" = \"-\" ] || [ \"${IDENTITY}\" = \"Sign to Run Locally\" ]; then\n    echo \"Skipping Codesign sparkle (CODE_SIGNING_ALLOWED=${CODE_SIGNING_ALLOWED:-NO}, identity='${IDENTITY}', raw='${RAW_IDENTITY}')\"\n    mkdir -p \"${DERIVED_FILE_DIR}\"\n    touch \"${DERIVED_FILE_DIR}/codesign_sparkle.stamp\"\n    exit 0\nfi\n\necho \"Signing identity ${IDENTITY}\"\nFW_DIR=\"${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}\"\nHELPER_BIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/Library/HelperTools/PlayCoverHelper\"\nMCP_BIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/MacOS/macover-mcp\"\nCLI_BIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/MacOS/macover-cli\"\nBRIDGE_BIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/Resources/BuiltInPlugins/CoverUseBridge/CoverUseBridge.dylib\"\n\ntest -x \"${HELPER_BIN}\"\ntest -x \"${MCP_BIN}\"\ntest -x \"${CLI_BIN}\"\ntest -f \"${BRIDGE_BIN}\"\n\ncodesign --verbose --force -o runtime --sign \"${IDENTITY}\" \"${HELPER_BIN}\"\ncodesign --verbose --force -o runtime --sign \"${IDENTITY}\" \"${MCP_BIN}\"\ncodesign --verbose --force -o runtime --sign \"${IDENTITY}\" \"${CLI_BIN}\"\ncodesign --verbose --force --sign \"${IDENTITY}\" \"${BRIDGE_BIN}\"\n\ncodesign --verbose --force --deep --sign \"${IDENTITY}\" \"${FW_DIR}/PlayTools.framework/PlugIns/AKInterface.bundle\"\ncodesign --verbose --force --deep --sign \"${IDENTITY}\" \"${FW_DIR}/PlayTools.framework\"\n\nLOCATION=\"${FW_DIR}/Sparkle.framework\"\nif [ -d \"${LOCATION}\" ]; then\n    echo \"Sparkle Signing location ${LOCATION}\"\n    codesign -f -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/Autoupdate\"\n    codesign -f -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/Updater.app\"\n    codesign -f -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/XPCServices/Downloader.xpc\"\n    codesign -f -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/XPCServices/Installer.xpc\"\n    codesign -f -o runtime -s \"${IDENTITY}\" \"${LOCATION}\"\nfi\n\nmkdir -p \"${DERIVED_FILE_DIR}\"\ntouch \"${DERIVED_FILE_DIR}/codesign_sparkle.stamp\"\n";
+			shellScript = "set -euo pipefail\n\nIDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY_NAME:-}\"\nRAW_IDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY:-}\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" != \"YES\" ] || [ -z \"${RAW_IDENTITY}\" ] || [ \"${RAW_IDENTITY}\" = \"-\" ] || [ -z \"${IDENTITY}\" ] || [ \"${IDENTITY}\" = \"-\" ] || [ \"${IDENTITY}\" = \"Sign to Run Locally\" ]; then\n    echo \"Skipping Codesign sparkle (CODE_SIGNING_ALLOWED=${CODE_SIGNING_ALLOWED:-NO}, identity='${IDENTITY}', raw='${RAW_IDENTITY}')\"\n    mkdir -p \"${DERIVED_FILE_DIR}\"\n    touch \"${DERIVED_FILE_DIR}/codesign_sparkle.stamp\"\n    exit 0\nfi\n\necho \"Signing identity ${IDENTITY}\"\nFW_DIR=\"${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}\"\nHELPER_BIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/Library/HelperTools/PlayCoverHelper\"\nMCP_BIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/MacOS/macover-mcp\"\nCLI_BIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/MacOS/macover-cli\"\nBRIDGE_BIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/Resources/BuiltInPlugins/CoverUseBridge/CoverUseBridge.dylib\"\nAK_BUNDLE=\"${FW_DIR}/PlayTools.framework/Versions/A/PlugIns/AKInterface.bundle\"\n\ntest -x \"${HELPER_BIN}\"\ntest -x \"${MCP_BIN}\"\ntest -x \"${CLI_BIN}\"\ntest -f \"${BRIDGE_BIN}\"\n\ncodesign --verbose --force --timestamp -o runtime --sign \"${IDENTITY}\" \"${HELPER_BIN}\"\ncodesign --verbose --force --timestamp -o runtime --sign \"${IDENTITY}\" \"${MCP_BIN}\"\ncodesign --verbose --force --timestamp -o runtime --sign \"${IDENTITY}\" \"${CLI_BIN}\"\ncodesign --verbose --force --timestamp --sign \"${IDENTITY}\" \"${BRIDGE_BIN}\"\n\ncodesign --verbose --force --timestamp --sign \"${IDENTITY}\" \"${AK_BUNDLE}/Contents/MacOS/AKInterface\"\ncodesign --verbose --force --timestamp --sign \"${IDENTITY}\" \"${AK_BUNDLE}\"\ncodesign --verbose --force --timestamp --sign \"${IDENTITY}\" \"${FW_DIR}/PlayTools.framework/Versions/A/PlayTools\"\ncodesign --verbose --force --timestamp --sign \"${IDENTITY}\" \"${FW_DIR}/PlayTools.framework\"\n\nLOCATION=\"${FW_DIR}/Sparkle.framework\"\nif [ -d \"${LOCATION}\" ]; then\n    echo \"Sparkle Signing location ${LOCATION}\"\n    codesign -f --timestamp -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/Autoupdate\"\n    codesign -f --timestamp -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/Updater.app\"\n    codesign -f --timestamp -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/XPCServices/Downloader.xpc\"\n    codesign -f --timestamp -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/XPCServices/Installer.xpc\"\n    codesign -f --timestamp -o runtime -s \"${IDENTITY}\" \"${LOCATION}\"\nfi\n\nmkdir -p \"${DERIVED_FILE_DIR}\"\ntouch \"${DERIVED_FILE_DIR}/codesign_sparkle.stamp\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

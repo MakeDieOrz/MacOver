@@ -45,7 +45,7 @@ jobs:
 
       - name: Checkout MakeDieOrz/homebrew-tap via Deploy Key
         if: steps.auth.outputs.has_deploy_key == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: MakeDieOrz/homebrew-tap
           ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
