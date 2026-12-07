@@ -775,4 +775,108 @@ struct PlayCoverLumineSPMTests {
             )
         }
     }
+
+    @Test
+    func liveMockServerEndToEndLifecycleWhenConfigured() async throws {
+        guard let mockPath = ProcessInfo.processInfo.environment["MACOVER_LUMINE_MOCK_BIN"],
+              !mockPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+
+        let mockURL = URL(fileURLWithPath: mockPath)
+        let exeInfo = try LumineRuntimeVerifier.inspectStaticExecutable(at: mockURL)
+        #expect(exeInfo.hasHardenedRuntime)
+
+        let runtimeRoot = URL(fileURLWithPath: "/tmp/lm-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: runtimeRoot) }
+        try FileManager.default.createDirectory(at: runtimeRoot, withIntermediateDirectories: true)
+
+        let runtimeInfo = LumineRuntimeInstallInfo(
+            version: "0.0.0-mock",
+            directoryURL: mockURL.deletingLastPathComponent(),
+            executableURL: mockURL,
+            cdhashHex: exeInfo.cdhashHex,
+            metallibSha256: nil,
+            isDebugOverride: true
+        )
+
+        // 1. Verify Unix Domain Socket launch + full HTTP/1.1 lifecycle over AF_UNIX.
+        let managed = try LumineSubprocessLauncher.launch(
+            options: LumineSubprocessLauncher.LaunchOptions(
+                runtimeInfo: runtimeInfo,
+                runtimeRootURL: runtimeRoot,
+                preferUnixSocket: true,
+                handshakeTimeoutSeconds: 10.0,
+                verifyLiveProcessCDHash: true
+            )
+        )
+        #expect(managed.isRunning)
+        #expect(managed.handshake.unixSocket != nil)
+
+        let client = LumineWireClient(
+            endpoint: managed.endpoint,
+            overrideBearerToken: managed.bearerToken
+        )
+
+        let health = try await client.health()
+        #expect(health.status == .ok)
+        #expect(health.isProtocolV1Compatible)
+
+        let template = LuminePromptCatalog.recommendedTemplate(forBundleID: "com.miHoYo.Yuanshen")
+        let systemPrompt = LuminePromptCatalog.renderSystemPrompt(
+            template: template,
+            keymap: nil,
+            instruction: "Look around and move forward"
+        )
+        let colorSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let bmpCtx = try #require(CGContext(
+            data: nil,
+            width: 64,
+            height: 64,
+            bitsPerComponent: 8,
+            bytesPerRow: 64 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ))
+        let srcCG = try #require(bmpCtx.makeImage())
+        let composited = try LumineVirtualCursorCompositor.renderFrame(
+            from: srcCG,
+            preset: .local544p,
+            drawCursor: false
+        )
+
+        let completion = try await client.chatCompletions(
+            systemPrompt: systemPrompt,
+            imageDataURI: composited.dataURI
+        )
+        let rawContent = try #require(completion.choices.first?.message.content)
+        let parsed = try LumineActionParser.parse(rawContent)
+        #expect(parsed.slices.count == LumineActionParser.expectedSliceCount)
+
+        let resetRes = try await client.reset()
+        #expect(resetRes.status == "ok")
+
+        let exitCode = managed.stopGracefully(waitSeconds: 3.0)
+        #expect(exitCode == 0)
+
+        // 2. Verify `--port 0` loopback TCP fallback handshake & /health.
+        let tcpManaged = try LumineSubprocessLauncher.launch(
+            options: LumineSubprocessLauncher.LaunchOptions(
+                runtimeInfo: runtimeInfo,
+                runtimeRootURL: runtimeRoot,
+                preferUnixSocket: false,
+                handshakeTimeoutSeconds: 10.0,
+                verifyLiveProcessCDHash: true
+            )
+        )
+        #expect(tcpManaged.isRunning)
+        #expect((tcpManaged.handshake.port ?? 0) > 0)
+        let tcpClient = LumineWireClient(
+            endpoint: tcpManaged.endpoint,
+            overrideBearerToken: tcpManaged.bearerToken
+        )
+        let tcpHealth = try await tcpClient.health()
+        #expect(tcpHealth.status == .ok)
+        #expect(tcpManaged.stopGracefully(waitSeconds: 3.0) == 0)
+    }
 }

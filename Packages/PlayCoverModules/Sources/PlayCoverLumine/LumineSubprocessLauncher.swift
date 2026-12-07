@@ -232,7 +232,7 @@ public enum LumineSubprocessLauncher {
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
             )
-            let candidate = runDir.appendingPathComponent("lumine-\(UUID().uuidString.prefix(8)).sock").path
+            let candidate = runDir.appendingPathComponent("l-\(UUID().uuidString.prefix(6)).sock").path
             if candidate.utf8.count <= 103 {
                 _ = Darwin.unlink(candidate)
                 socketPath = candidate
@@ -247,7 +247,7 @@ public enum LumineSubprocessLauncher {
         if let socketPath {
             args.append(contentsOf: ["--unix-socket", socketPath])
         } else {
-            args.append(contentsOf: ["--host", "127.0.0.1", "--port", "0"])
+            args.append(contentsOf: ["--port", "0"])
         }
         args.append(contentsOf: options.additionalArguments)
 
