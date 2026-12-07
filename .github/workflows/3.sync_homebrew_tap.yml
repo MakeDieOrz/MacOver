@@ -14,23 +14,163 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: sync-homebrew-tap
+  cancel-in-progress: false
+
 jobs:
-  dispatch-tap-sync:
+  sync-tap:
     runs-on: ubuntu-latest
     if: github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease)
     steps:
-      - name: Dispatch sync event to MakeDieOrz/homebrew-tap
+      - name: Detect sync credentials
+        id: auth
+        env:
+          DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -n "${DEPLOY_KEY}" ]]; then
+            echo "has_deploy_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_deploy_key=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -n "${TAP_TOKEN}" ]]; then
+            echo "has_pat=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_pat=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -z "${DEPLOY_KEY}" && -z "${TAP_TOKEN}" ]]; then
+            echo "::notice::Neither HOMEBREW_TAP_DEPLOY_KEY nor HOMEBREW_TAP_TOKEN is configured. Run sync-macover.yml in MakeDieOrz/homebrew-tap manually or wait for its scheduled sync."
+          fi
+
+      - name: Checkout MakeDieOrz/homebrew-tap via Deploy Key
+        if: steps.auth.outputs.has_deploy_key == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: MakeDieOrz/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: homebrew-tap
+
+      - name: Update homebrew-tap/Casks/macover.rb
+        if: steps.auth.outputs.has_deploy_key == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          tag = (os.environ.get("INPUT_TAG") or os.environ.get("RELEASE_TAG") or "").strip()
+          if tag:
+              api_url = f"https://api.github.com/repos/MakeDieOrz/MacOver/releases/tags/{tag}"
+          else:
+              api_url = "https://api.github.com/repos/MakeDieOrz/MacOver/releases/latest"
+
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "MakeDieOrz-MacOver-tap-sync",
+          }
+          token = os.environ.get("GH_TOKEN", "").strip()
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          req = urllib.request.Request(api_url, headers=headers)
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  release = json.loads(resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as exc:
+              print(f"GitHub API request failed ({exc.code}): {api_url}", file=sys.stderr)
+              sys.exit(1)
+
+          if release.get("draft") or release.get("prerelease"):
+              print(f"Skipping draft/prerelease tag: {release.get('tag_name')}")
+              sys.exit(0)
+
+          raw_tag = str(release.get("tag_name") or "").strip()
+          version = raw_tag[1:] if raw_tag.lower().startswith("v") else raw_tag
+          if not re.fullmatch(r"\d+(?:\.\d+)+(?:[._-][0-9A-Za-z.-]+)?", version):
+              print(f"Unsupported release version format: {raw_tag!r}", file=sys.stderr)
+              sys.exit(1)
+
+          dmg_name = f"MacOver_v{version}.dmg"
+          sha_asset_name = f"{dmg_name}.sha256"
+          assets = {asset.get("name"): asset for asset in release.get("assets") or []}
+          if dmg_name not in assets:
+              print(f"Expected asset {dmg_name} not found in release {raw_tag}", file=sys.stderr)
+              sys.exit(1)
+
+          sha256 = None
+          if sha_asset_name in assets:
+              sha_url = assets[sha_asset_name].get("browser_download_url")
+              if sha_url:
+                  sha_req = urllib.request.Request(sha_url, headers={"User-Agent": "MakeDieOrz-MacOver-tap-sync"})
+                  with urllib.request.urlopen(sha_req, timeout=30) as sresp:
+                      text = sresp.read().decode("utf-8").strip()
+                  m = re.search(r"\b([0-9a-fA-F]{64})\b", text)
+                  if m:
+                      sha256 = m.group(1).lower()
+
+          if not sha256:
+              digest = str(assets[dmg_name].get("digest") or "")
+              if digest.startswith("sha256:"):
+                  candidate = digest.split(":", 1)[1].strip().lower()
+                  if re.fullmatch(r"[0-9a-f]{64}", candidate):
+                      sha256 = candidate
+
+          if not sha256:
+              print(f"Could not resolve SHA-256 for {dmg_name}", file=sys.stderr)
+              sys.exit(1)
+
+          cask_path = Path("homebrew-tap/Casks/macover.rb")
+          content = cask_path.read_text(encoding="utf-8")
+
+          updated, n_ver = re.subn(r'(?m)^(\s*version\s+")[^"]+(")', rf'\g<1>{version}\g<2>', content, count=1)
+          updated, n_sha = re.subn(r'(?m)^(\s*sha256\s+")[^"]+(")', rf'\g<1>{sha256}\g<2>', updated, count=1)
+          if n_ver != 1 or n_sha != 1:
+              print("Failed to substitute version/sha256 in homebrew-tap/Casks/macover.rb", file=sys.stderr)
+              sys.exit(1)
+
+          if updated == content:
+              print(f"homebrew-tap/Casks/macover.rb already up to date at {version} ({sha256}).")
+              sys.exit(0)
+
+          cask_path.write_text(updated, encoding="utf-8")
+          print(f"Updated homebrew-tap/Casks/macover.rb to version {version} (sha256 {sha256}).")
+          PY
+
+      - name: Validate Cask syntax & push to MakeDieOrz/homebrew-tap
+        if: steps.auth.outputs.has_deploy_key == 'true'
+        run: |
+          set -euo pipefail
+          ruby -c homebrew-tap/Casks/macover.rb
+          cd homebrew-tap
+          if git diff --quiet Casks/macover.rb; then
+            echo "No changes to push."
+            exit 0
+          fi
+          VERSION="$(sed -nE 's/^[[:space:]]*version[[:space:]]+"([^"]+)".*/\1/p' Casks/macover.rb | head -n1)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/macover.rb
+          git commit -m "chore(cask): update macover to ${VERSION}"
+          git push origin main
+
+      - name: Fallback dispatch via HOMEBREW_TAP_TOKEN
+        if: steps.auth.outputs.has_deploy_key != 'true' && steps.auth.outputs.has_pat == 'true'
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           INPUT_TAG: ${{ inputs.tag_name }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          if [[ -z "${HOMEBREW_TAP_TOKEN}" ]]; then
-            echo "::notice::HOMEBREW_TAP_TOKEN secret is not configured. Run sync-macover.yml in MakeDieOrz/homebrew-tap manually or wait for its scheduled sync."
-            exit 0
-          fi
-
           TAG="${INPUT_TAG:-${RELEASE_TAG}}"
           export TAG
 

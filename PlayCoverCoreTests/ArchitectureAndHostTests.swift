@@ -2349,6 +2349,7 @@ struct ArchitectureAndHostTests {
             encoding: .utf8
         )
         #expect(syncWorkflow.contains("published"))
+        #expect(syncWorkflow.contains("HOMEBREW_TAP_DEPLOY_KEY"))
         #expect(syncWorkflow.contains("MakeDieOrz/homebrew-tap"))
         #expect(syncWorkflow.contains("macover-release-published"))
     }
