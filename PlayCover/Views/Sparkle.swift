@@ -44,6 +44,33 @@ final class UpdaterViewModel {
     var githubUpdateStatusIsError = false
     var githubLastCheckedAt: Date?
 
+    // In-app Homebrew updater state (for ad-hoc builds when Homebrew is available)
+    var homebrewEnvironment: HomebrewEnvironmentSnapshot
+    var homebrewUpdateStage: HomebrewUpdateStage = .idle
+    var homebrewUpdateLogs: [String] = []
+    var homebrewUpdateErrorMessage: String?
+    var homebrewRequiresTapTrust = false
+    var lastHomebrewFailureReport: HomebrewUpdateFailureReport?
+    @ObservationIgnored private var homebrewUpdateTask: Task<Void, Never>?
+
+    var isHomebrewUpdating: Bool {
+        switch homebrewUpdateStage {
+        case .trustingCask, .tappingRepository, .syncingTap, .checkingTapVersion,
+             .downloadingPackage, .preparingRelaunch, .handingOffToInstaller:
+            return true
+        case .idle, .failed:
+            return false
+        }
+    }
+
+    var canUseHomebrewUpdate: Bool {
+        !isUpdateVerificationConfigured && homebrewEnvironment.canPerformInAppHomebrewUpdate
+    }
+
+    var hasHomebrewUpdateLogFile: Bool {
+        FileManager.default.fileExists(atPath: HomebrewUpdaterConfig.defaultLogURL.path)
+    }
+
     static func shouldPresentGitHubUpdateSheet(
         showPrompt: Bool,
         target: GitHubUpdatePresentationTarget,
@@ -118,12 +145,31 @@ final class UpdaterViewModel {
         self.isUpdateVerificationConfigured = hasPublicEDKey
         let effectiveStartUpdater = startUpdater && hasPublicEDKey && !ProcessInfo.isRunningUnitTests
 
+        self.homebrewEnvironment = ProcessInfo.isRunningUnitTests
+            ? HomebrewEnvironmentSnapshot(
+                status: .brewUnavailable,
+                isApplicationsWritable: false,
+                isRunningOutsideApplications: false
+            )
+            : HomebrewEnvironmentDetector.detect()
+
         // Keep Sparkle inactive on ad-hoc builds without SUPublicEDKey so remote feeds
         // cannot be applied silently without EdDSA verification.
         updaterController = SPUStandardUpdaterController(
             startingUpdater: effectiveStartUpdater,
             updaterDelegate: nil,
             userDriverDelegate: nil)
+
+        if !ProcessInfo.isRunningUnitTests,
+           let failureReport = HomebrewUpdateFailureStore.consumeLastFailure() {
+            self.lastHomebrewFailureReport = failureReport
+            let failureText = Self.formattedPreviousFailureMessage(failureReport)
+            self.githubUpdateStatusIsError = true
+            self.githubUpdateStatusMessage = failureText
+            Task { @MainActor in
+                PlayCoverDiagnostics.showToast(toastType: .error, toastDetails: failureText)
+            }
+        }
 
         if effectiveStartUpdater {
             automaticallyCheckStorage = updaterController.updater.automaticallyChecksForUpdates
@@ -306,31 +352,197 @@ final class UpdaterViewModel {
 
     func presentGitHubUpdatePrompt(target: GitHubUpdatePresentationTarget = .mainWindow) {
         guard availableGitHubRelease != nil else { return }
+        if !ProcessInfo.isRunningUnitTests {
+            homebrewEnvironment = HomebrewEnvironmentDetector.detect()
+        }
         githubUpdatePresentationTarget = target
         showGitHubUpdatePrompt = true
     }
 
     func dismissGitHubUpdatePrompt() {
+        guard !isHomebrewUpdating else { return }
+        homebrewRequiresTapTrust = false
+        homebrewUpdateErrorMessage = nil
         showGitHubUpdatePrompt = false
     }
 
     func skipCurrentGitHubRelease() {
+        guard !isHomebrewUpdating else { return }
         if let tag = availableGitHubRelease?.tagName {
             userDefaults.set(tag, forKey: Self.skippedGitHubTagKey)
         }
+        homebrewRequiresTapTrust = false
+        homebrewUpdateErrorMessage = nil
         showGitHubUpdatePrompt = false
     }
 
     func openGitHubDMGDownload() {
-        guard let release = availableGitHubRelease else { return }
+        guard !isHomebrewUpdating, let release = availableGitHubRelease else { return }
         NSWorkspace.shared.open(release.dmgDownloadURL ?? release.htmlURL)
+        homebrewRequiresTapTrust = false
+        homebrewUpdateErrorMessage = nil
         showGitHubUpdatePrompt = false
     }
 
     func openGitHubReleasePage() {
-        guard let release = availableGitHubRelease else { return }
+        guard !isHomebrewUpdating, let release = availableGitHubRelease else { return }
         NSWorkspace.shared.open(release.htmlURL)
+        homebrewRequiresTapTrust = false
+        homebrewUpdateErrorMessage = nil
         showGitHubUpdatePrompt = false
+    }
+
+    func refreshHomebrewEnvironment() {
+        guard !ProcessInfo.isRunningUnitTests else { return }
+        homebrewEnvironment = HomebrewEnvironmentDetector.detect()
+    }
+
+    func startInAppHomebrewUpdate() {
+        runInAppHomebrewUpdate(requiresTrustFirst: false)
+    }
+
+    func trustHomebrewCaskAndContinueUpdate() {
+        runInAppHomebrewUpdate(requiresTrustFirst: true)
+    }
+
+    func cancelHomebrewUpdate() {
+        guard homebrewUpdateStage != .handingOffToInstaller else { return }
+        homebrewUpdateTask?.cancel()
+        homebrewUpdateTask = nil
+        homebrewRequiresTapTrust = false
+        homebrewUpdateStage = .idle
+    }
+
+    func openHomebrewUpdateLog() {
+        let logURL = HomebrewUpdaterConfig.defaultLogURL
+        guard FileManager.default.fileExists(atPath: logURL.path) else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([logURL])
+    }
+
+    private func runInAppHomebrewUpdate(requiresTrustFirst: Bool) {
+        guard !ProcessInfo.isRunningUnitTests,
+              !isHomebrewUpdating,
+              homebrewEnvironment.canPerformInAppHomebrewUpdate,
+              let release = availableGitHubRelease else {
+            return
+        }
+
+        homebrewUpdateErrorMessage = nil
+        homebrewRequiresTapTrust = false
+        if !requiresTrustFirst {
+            homebrewUpdateLogs = []
+        }
+        homebrewUpdateStage = requiresTrustFirst ? .trustingCask : .syncingTap
+        let snapshot = homebrewEnvironment
+
+        homebrewUpdateTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.homebrewUpdateTask = nil }
+
+            do {
+                if requiresTrustFirst {
+                    try await HomebrewUpdateRunner.trustCask(
+                        snapshot: snapshot,
+                        onStageChange: { [weak self] stage in
+                            Task { @MainActor [weak self] in
+                                self?.homebrewUpdateStage = stage
+                            }
+                        },
+                        onLogLine: { [weak self] line in
+                            Task { @MainActor [weak self] in
+                                self?.appendHomebrewLogLine(line)
+                            }
+                        }
+                    )
+                }
+
+                let prepared = try await HomebrewUpdateRunner.prepareUpdate(
+                    snapshot: snapshot,
+                    targetVersion: release.version,
+                    onStageChange: { [weak self] stage in
+                        Task { @MainActor [weak self] in
+                            self?.homebrewUpdateStage = stage
+                        }
+                    },
+                    onLogLine: { [weak self] line in
+                        Task { @MainActor [weak self] in
+                            self?.appendHomebrewLogLine(line)
+                        }
+                    }
+                )
+
+                try Task.checkCancellation()
+                self.homebrewUpdateStage = .preparingRelaunch
+                try HomebrewUpdateRunner.launchDetachedApplyHelper(prepared: prepared)
+                self.homebrewUpdateStage = .handingOffToInstaller
+                NSApplication.shared.terminate(nil)
+            } catch HomebrewUpdateError.cancelled {
+                self.homebrewUpdateStage = .idle
+            } catch is CancellationError {
+                self.homebrewUpdateStage = .idle
+            } catch HomebrewUpdateError.tapTrustRequired {
+                self.homebrewRequiresTapTrust = true
+                self.homebrewUpdateErrorMessage = nil
+                self.homebrewUpdateStage = .idle
+            } catch let error as HomebrewUpdateError {
+                let message = Self.localizedHomebrewErrorMessage(for: error)
+                self.homebrewUpdateErrorMessage = message
+                self.homebrewUpdateStage = .failed(message)
+            } catch {
+                let message = error.localizedDescription
+                self.homebrewUpdateErrorMessage = message
+                self.homebrewUpdateStage = .failed(message)
+            }
+        }
+    }
+
+    private func appendHomebrewLogLine(_ line: String) {
+        homebrewUpdateLogs.append(line)
+        if homebrewUpdateLogs.count > 200 {
+            homebrewUpdateLogs.removeFirst(homebrewUpdateLogs.count - 200)
+        }
+    }
+
+    static func localizedHomebrewErrorMessage(for error: HomebrewUpdateError) -> String {
+        switch error {
+        case .brewUnavailable:
+            return NSLocalizedString("updates.homebrew.errorUnavailable", comment: "")
+        case .applicationsNotWritable:
+            return NSLocalizedString("updates.homebrew.errorNotWritable", comment: "")
+        case let .tapTrustRequired(caskName):
+            return String(
+                format: NSLocalizedString("updates.homebrew.errorTrustRequired", comment: ""),
+                caskName
+            )
+        case let .tapVersionLagging(expected, found):
+            let foundDisplay = found ?? "—"
+            return String(
+                format: NSLocalizedString("updates.homebrew.errorTapLagging", comment: ""),
+                expected,
+                foundDisplay
+            )
+        case let .commandFailed(step, exitCode, _):
+            return String(
+                format: NSLocalizedString("updates.homebrew.errorCommandFailed", comment: ""),
+                step,
+                String(exitCode)
+            )
+        case let .helperLaunchFailed(reason):
+            return String(
+                format: NSLocalizedString("updates.homebrew.errorHelperLaunchFailed", comment: ""),
+                reason
+            )
+        case .cancelled:
+            return ""
+        }
+    }
+
+    static func formattedPreviousFailureMessage(_ report: HomebrewUpdateFailureReport) -> String {
+        String(
+            format: NSLocalizedString("updates.homebrew.errorPreviousApplyFailed", comment: ""),
+            report.targetVersion,
+            String(report.exitCode)
+        )
     }
 }
 

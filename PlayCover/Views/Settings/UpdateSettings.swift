@@ -80,11 +80,40 @@ struct UpdateSettings: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+
+                    switch updaterViewModel.homebrewEnvironment.status {
+                    case .managedByHomebrew:
+                        Label("updates.homebrew.settingsManagedNote", systemImage: "shippingbox.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    case .brewAvailableNotManaged:
+                        Label("updates.homebrew.settingsAvailableNote", systemImage: "sparkles")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    case .brewUnavailable:
+                        EmptyView()
+                    }
+
+                    if updaterViewModel.lastHomebrewFailureReport != nil,
+                       updaterViewModel.hasHomebrewUpdateLogFile {
+                        HStack {
+                            Spacer(minLength: 0)
+                            Button("updates.homebrew.revealLog") {
+                                updaterViewModel.openHomebrewUpdateLog()
+                            }
+                            .buttonStyle(.mcSecondary)
+                        }
+                    }
                 }
             }
         }
         .formStyle(.grouped)
         .background(updateSheetHost)
+        .onAppear {
+            updaterViewModel.refreshHomebrewEnvironment()
+        }
     }
 
     private var updateSheetHost: some View {

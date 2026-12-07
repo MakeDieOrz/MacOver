@@ -826,4 +826,58 @@ struct LaunchGuardsTests {
         #expect(enabled.first?.id == localEnabledID)
         #expect(store.sourcesApps.map(\.bundleID) == ["com.example.modern"])
     }
+
+    @MainActor
+    @Test func updaterViewModelBlocksDismissDuringHomebrewUpdateAndFormatsErrors() throws {
+        let updater = UpdaterViewModel(startUpdater: false)
+        let release = GitHubReleaseInfo(
+            tagName: "v1.2.1",
+            version: "1.2.1",
+            title: "v1.2.1",
+            body: "Notes",
+            htmlURL: try #require(URL(string: "https://github.com/MakeDieOrz/MacOver/releases/tag/v1.2.1")),
+            dmgDownloadURL: nil,
+            publishedAt: nil,
+            isPrerelease: false,
+            isDraft: false
+        )
+        updater.availableGitHubRelease = release
+        updater.presentGitHubUpdatePrompt(target: .mainWindow)
+        #expect(updater.showGitHubUpdatePrompt)
+
+        updater.homebrewUpdateStage = .downloadingPackage
+        #expect(updater.isHomebrewUpdating)
+        updater.dismissGitHubUpdatePrompt()
+        #expect(updater.showGitHubUpdatePrompt)
+
+        updater.cancelHomebrewUpdate()
+        #expect(!updater.isHomebrewUpdating)
+        updater.homebrewRequiresTapTrust = true
+        updater.dismissGitHubUpdatePrompt()
+        #expect(!updater.showGitHubUpdatePrompt)
+        #expect(!updater.homebrewRequiresTapTrust)
+
+        let lagMsg = UpdaterViewModel.localizedHomebrewErrorMessage(
+            for: .tapVersionLagging(expected: "1.2.1", found: "1.2.0")
+        )
+        #expect(lagMsg.contains("1.2.1"))
+        #expect(lagMsg.contains("1.2.0"))
+
+        let cmdMsg = UpdaterViewModel.localizedHomebrewErrorMessage(
+            for: .commandFailed(step: "brew fetch", exitCode: 1, tail: "timeout")
+        )
+        #expect(cmdMsg.contains("brew fetch"))
+        #expect(cmdMsg.contains("1"))
+
+        let prevReport = HomebrewUpdateFailureReport(
+            targetVersion: "1.2.1",
+            exitCode: 2,
+            logPath: "/tmp/log",
+            timestamp: "2026-12-07T00:00:00Z",
+            tail: "err"
+        )
+        let prevMsg = UpdaterViewModel.formattedPreviousFailureMessage(prevReport)
+        #expect(prevMsg.contains("1.2.1"))
+        #expect(prevMsg.contains("2"))
+    }
 }

@@ -4,6 +4,34 @@ import Synchronization
 import Testing
 @testable import PlayCoverCore
 
+private final class MockHomebrewProcessExecutor: HomebrewProcessExecutor {
+    struct Invocation: Equatable, Sendable {
+        let executablePath: String
+        let arguments: [String]
+    }
+
+    let handler: @Sendable (String, [String]) -> HomebrewCommandResult
+    let invocations = Mutex<[Invocation]>([])
+
+    init(handler: @escaping @Sendable (String, [String]) -> HomebrewCommandResult) {
+        self.handler = handler
+    }
+
+    func run(
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String],
+        onOutputLine: @escaping @Sendable (String) -> Void
+    ) async throws -> HomebrewCommandResult {
+        invocations.withLock { $0.append(Invocation(executablePath: executablePath, arguments: arguments)) }
+        let result = handler(executablePath, arguments)
+        for line in result.output.split(separator: "\n", omittingEmptySubsequences: true) {
+            onOutputLine(String(line))
+        }
+        return result
+    }
+}
+
 @Suite(.serialized)
 struct PlayCoverCoreSPMTests {
     @Test
@@ -1704,5 +1732,283 @@ struct PlayCoverCoreSPMTests {
         #expect(b64Key.canDecrypt(plainTextKey: "legacy-b64-pw"))
         try b64Key.decryptKeyDB(plainTextKey: "legacy-b64-pw")
         #expect(try Data(contentsOf: b64Key.decryptedKeyDB) == sqliteHeader)
+    }
+
+    @Test
+    func homebrewEnvironmentDetectorRecognizesAllThreeStatesAndPaths() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+            .appendingPathComponent("HomebrewDetector-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let prefixDir = tmpDir.appendingPathComponent("opt/homebrew", isDirectory: true)
+        let binDir = prefixDir.appendingPathComponent("bin", isDirectory: true)
+        let appsDir = tmpDir.appendingPathComponent("Applications", isDirectory: true)
+        try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: appsDir, withIntermediateDirectories: true)
+
+        let fakeBrew = binDir.appendingPathComponent("brew")
+
+        // State 3: no executable brew
+        let unavailable = HomebrewEnvironmentDetector.detect(
+            fileManager: fm,
+            candidateBrewPaths: [fakeBrew.path],
+            applicationsDirectory: appsDir.path,
+            currentBundlePath: "\(tmpDir.path)/Downloads/MacOver.app"
+        )
+        #expect(unavailable.status == .brewUnavailable)
+        #expect(!unavailable.isHomebrewAvailable)
+        #expect(!unavailable.canPerformInAppHomebrewUpdate)
+        #expect(unavailable.isRunningOutsideApplications)
+
+        // Create executable fake brew
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeBrew)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBrew.path)
+
+        // State 2: brew exists, empty/dot-only Caskroom -> brewAvailableNotManaged
+        let caskroomDir = prefixDir.appendingPathComponent("Caskroom/macover", isDirectory: true)
+        try fm.createDirectory(at: caskroomDir, withIntermediateDirectories: true)
+        try Data().write(to: caskroomDir.appendingPathComponent(".DS_Store"))
+
+        let notManaged = HomebrewEnvironmentDetector.detect(
+            fileManager: fm,
+            candidateBrewPaths: [fakeBrew.path],
+            applicationsDirectory: appsDir.path,
+            currentBundlePath: appsDir.appendingPathComponent("MacOver.app").path
+        )
+        #expect(notManaged.status == .brewAvailableNotManaged(brewPath: fakeBrew.path, prefixPath: prefixDir.path))
+        #expect(notManaged.isHomebrewAvailable)
+        #expect(!notManaged.isManagedByHomebrew)
+        #expect(notManaged.isApplicationsWritable)
+        #expect(!notManaged.isRunningOutsideApplications)
+        #expect(notManaged.canPerformInAppHomebrewUpdate)
+
+        // State 1: visible version directory in Caskroom -> managedByHomebrew
+        try fm.createDirectory(
+            at: caskroomDir.appendingPathComponent("1.2.0", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        let managed = HomebrewEnvironmentDetector.detect(
+            fileManager: fm,
+            candidateBrewPaths: [fakeBrew.path],
+            applicationsDirectory: appsDir.path,
+            currentBundlePath: appsDir.appendingPathComponent("MacOver.app").path
+        )
+        #expect(managed.status == .managedByHomebrew(brewPath: fakeBrew.path, prefixPath: prefixDir.path))
+        #expect(managed.isManagedByHomebrew)
+    }
+
+    @Test
+    func homebrewProcessEnvironmentInjectsNoAskAndSystemProxies() {
+        let settings: [String: Any] = [
+            "HTTPEnable": 1,
+            "HTTPProxy": "127.0.0.1",
+            "HTTPPort": 7890,
+            "HTTPSEnable": 1,
+            "HTTPSProxy": "127.0.0.1",
+            "HTTPSPort": 7890,
+            "SOCKSEnable": 1,
+            "SOCKSProxy": "127.0.0.1",
+            "SOCKSPort": 7891,
+            "ExceptionsList": ["localhost", "127.0.0.1", "bad\nline"]
+        ]
+
+        let built = HomebrewProcessEnvironment.build(
+            brewPrefix: "/opt/homebrew",
+            baseEnvironment: [
+                "PATH": "/custom/bin",
+                "HTTPS_PROXY": "http://preset.local:9999"
+            ],
+            systemProxySettings: settings
+        )
+
+        #expect(built["HOMEBREW_NO_ASK"] == "1")
+        #expect(built["HOMEBREW_NO_AUTO_UPDATE"] == "1")
+        #expect(built["HOMEBREW_NO_COLOR"] == "1")
+        #expect(built["HOMEBREW_NO_ENV_HINTS"] == "1")
+        #expect(built["HOMEBREW_NO_ANALYTICS"] == "1")
+        #expect(built["HTTP_PROXY"] == "http://127.0.0.1:7890")
+        #expect(built["HTTPS_PROXY"] == "http://preset.local:9999")
+        #expect(built["ALL_PROXY"] == "socks5://127.0.0.1:7891")
+        #expect(built["NO_PROXY"] == "localhost,127.0.0.1")
+        #expect(built["PATH"]?.hasPrefix("/opt/homebrew/bin:") == true)
+        #expect(built["PATH"]?.contains("/custom/bin") == true)
+    }
+
+    @Test
+    func homebrewCaskParserAndApplyScriptFollowSafetyContract() {
+        let ruby = """
+        cask "macover" do
+          version "1.2.1"
+          sha256 "abcd"
+        end
+        """
+        #expect(HomebrewCaskParser.parseVersion(from: ruby) == "1.2.1")
+        #expect(HomebrewCaskParser.parseVersion(from: "cask \"macover\" do\nend") == nil)
+
+        let script = HomebrewUpdateScriptBuilder.buildApplyScript()
+        #expect(script.hasPrefix("#!/bin/sh\n"))
+        #expect(!script.contains("--no-quarantine"))
+        #expect(script.contains("\"$BREW_BIN\" upgrade --cask MakeDieOrz/tap/macover"))
+        #expect(script.contains("\"$BREW_BIN\" install --cask --force MakeDieOrz/tap/macover"))
+        #expect(script.contains("kill -0 \"$OLD_PID\""))
+        #expect(script.contains("write_failure_marker"))
+        #expect(script.contains("relaunch_app"))
+    }
+
+    @Test
+    func homebrewUpdateRunnerPrepareTrustAndFailureStore() async throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+            .appendingPathComponent("HomebrewRunner-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let prefixDir = tmpDir.appendingPathComponent("opt/homebrew", isDirectory: true)
+        let brewPath = prefixDir.appendingPathComponent("bin/brew").path
+        let snapshot = HomebrewEnvironmentSnapshot(
+            status: .brewAvailableNotManaged(brewPath: brewPath, prefixPath: prefixDir.path),
+            isApplicationsWritable: true,
+            isRunningOutsideApplications: false
+        )
+
+        let tapDir = HomebrewCaskParser.tapRepositoryURL(brewPrefix: prefixDir.path)
+        let caskURL = HomebrewCaskParser.tapCaskFileURL(brewPrefix: prefixDir.path)
+
+        // 1. Fresh tap triggers UntrustedTapError when brew fetch says untrusted tap
+        let untrustedExec = MockHomebrewProcessExecutor { _, args in
+            if args == ["tap", "MakeDieOrz/tap"] {
+                try? FileManager.default.createDirectory(
+                    at: caskURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try? "version \"1.2.1\"\n".write(to: caskURL, atomically: true, encoding: .utf8)
+                return HomebrewCommandResult(exitCode: 0, output: "Tapped 1 cask.")
+            }
+            if args.first == "fetch" {
+                return HomebrewCommandResult(
+                    exitCode: 1,
+                    output: "Error: Refusing to load cask makedieorz/tap/macover from untrusted tap makedieorz/tap."
+                )
+            }
+            return HomebrewCommandResult(exitCode: 0, output: "")
+        }
+
+        var caughtTrustError: HomebrewUpdateError?
+        do {
+            _ = try await HomebrewUpdateRunner.prepareUpdate(
+                snapshot: snapshot,
+                targetVersion: "1.2.1",
+                executor: untrustedExec,
+                fileManager: fm,
+                onStageChange: { _ in },
+                onLogLine: { _ in }
+            )
+        } catch let err as HomebrewUpdateError {
+            caughtTrustError = err
+        }
+        #expect(caughtTrustError == .tapTrustRequired(caskName: "MakeDieOrz/tap/macover"))
+
+        // 2. Explicit trustCask runs `brew trust --cask MakeDieOrz/tap/macover`
+        let trustExec = MockHomebrewProcessExecutor { _, _ in
+            HomebrewCommandResult(exitCode: 0, output: "Trusted cask: makedieorz/tap/macover")
+        }
+        try await HomebrewUpdateRunner.trustCask(
+            snapshot: snapshot,
+            executor: trustExec,
+            onStageChange: { _ in },
+            onLogLine: { _ in }
+        )
+        #expect(trustExec.invocations.withLock { $0.first?.arguments } == [
+            "trust", "--cask", "MakeDieOrz/tap/macover"
+        ])
+
+        // 3. Existing tap git pull failure falls back to brew update and prepares .install for unmanaged user
+        #expect(fm.fileExists(atPath: tapDir.path))
+        let readyExec = MockHomebrewProcessExecutor { exe, _ in
+            if exe == "/usr/bin/git" {
+                return HomebrewCommandResult(exitCode: 1, output: "not possible to fast-forward")
+            }
+            return HomebrewCommandResult(exitCode: 0, output: "ok")
+        }
+        let prepared = try await HomebrewUpdateRunner.prepareUpdate(
+            snapshot: snapshot,
+            targetVersion: "1.2.1",
+            executor: readyExec,
+            fileManager: fm,
+            onStageChange: { _ in },
+            onLogLine: { _ in }
+        )
+        #expect(prepared.mode == .install)
+        let ranArgs = readyExec.invocations.withLock { $0.map(\.arguments) }
+        #expect(ranArgs.contains { $0 == ["update"] })
+        #expect(ranArgs.contains { $0 == ["fetch", "--cask", "--retry", "MakeDieOrz/tap/macover"] })
+
+        // 4. Tap version lagging check
+        try "version \"1.2.0\"\n".write(to: caskURL, atomically: true, encoding: .utf8)
+        let passPullExec = MockHomebrewProcessExecutor { _, _ in
+            HomebrewCommandResult(exitCode: 0, output: "Already up to date.")
+        }
+        var caughtLagError: HomebrewUpdateError?
+        do {
+            _ = try await HomebrewUpdateRunner.prepareUpdate(
+                snapshot: snapshot,
+                targetVersion: "1.2.1",
+                executor: passPullExec,
+                fileManager: fm,
+                onStageChange: { _ in },
+                onLogLine: { _ in }
+            )
+        } catch let err as HomebrewUpdateError {
+            caughtLagError = err
+        }
+        #expect(caughtLagError == .tapVersionLagging(expected: "1.2.1", found: "1.2.0"))
+
+        // 5. Real /bin/sh helper script failure escaping + HomebrewUpdateFailureStore round-trip
+        let scriptURL = tmpDir.appendingPathComponent("apply-update.sh")
+        let fakeBrewURL = tmpDir.appendingPathComponent("fake-brew.sh")
+        let logURL = tmpDir.appendingPathComponent("logs/homebrew-update.log")
+        let markerURL = tmpDir.appendingPathComponent("last-failure.json")
+        let dummyFallback = tmpDir.appendingPathComponent("DummyFallbackNotAnApp", isDirectory: true)
+        try fm.createDirectory(at: dummyFallback, withIntermediateDirectories: true)
+
+        let fakeBrewScript = #"""
+        #!/bin/sh
+        printf 'line1 "quoted" \\path\n'
+        printf 'line2 error detail\n' >&2
+        exit 42
+        """#
+        try fakeBrewScript.write(to: fakeBrewURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBrewURL.path)
+
+        try HomebrewUpdateScriptBuilder.buildApplyScript().write(to: scriptURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = [
+            scriptURL.path,
+            "999999",
+            fakeBrewURL.path,
+            "upgrade",
+            dummyFallback.path,
+            logURL.path,
+            markerURL.path,
+            "1.2.1"
+        ]
+        try proc.run()
+        proc.waitUntilExit()
+        #expect(proc.terminationStatus == 42)
+        #expect(!fm.fileExists(atPath: scriptURL.path))
+
+        let consumed = HomebrewUpdateFailureStore.consumeLastFailure(at: markerURL, fileManager: fm)
+        #expect(consumed?.targetVersion == "1.2.1")
+        #expect(consumed?.exitCode == 42)
+        #expect(consumed?.logPath == logURL.path)
+        #expect(consumed?.tail.contains("\"quoted\"") == true)
+        #expect(consumed?.tail.contains("\\path") == true)
+        #expect(consumed?.tail.contains("line2 error detail") == true)
+        #expect(!fm.fileExists(atPath: markerURL.path))
     }
 }
