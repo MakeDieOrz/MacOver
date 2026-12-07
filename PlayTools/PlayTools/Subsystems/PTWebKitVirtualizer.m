@@ -2290,7 +2290,32 @@ static PSVirtualFileReadScope *ps_make_read_scope_for_base_url_or_nil(NSURL *bas
     return [self pm_loadFileRequest:request allowingReadAccessToURL:resolvedRead];
 }
 
+static BOOL pt_webkit_is_payment_checkout_host(NSString *host) {
+    if (host.length == 0) {
+        return NO;
+    }
+    NSString *lower = [host lowercaseString];
+    NSArray<NSString *> *blockedSubstrings = @[
+        @"alipay", @"tenpay", @"pay.weixin", @"paypal.", @"stripe.com",
+        @"buy.itunes.apple.com", @"sandbox.itunes.apple.com", @"payments.apple.com",
+        @"checkout."
+    ];
+    for (NSString *sub in blockedSubstrings) {
+        if ([lower containsString:sub]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 - (id) pm_wk_loadRequest:(NSURLRequest *)request {
+    if (pt_synthetic_input_is_agent_active() &&
+        request != nil &&
+        pt_webkit_is_payment_checkout_host(request.URL.host)) {
+        const char *hostUTF8 = [request.URL.host UTF8String];
+        pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_PAYMENT_WEBVIEW, hostUTF8);
+        return nil;
+    }
     ps_reset_wkwebview_bootstrap_state(self);
     if (!ps_wkwebview_has_custom_file_interception(self) &&
         request != nil && [request.URL isFileURL]) {

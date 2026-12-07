@@ -1126,3 +1126,83 @@ public enum PTActionInvalidationPolicy {
         return true
     }
 }
+
+/// Pure-math linear camera swipe state machine for Lumine 2 synthetic 30 Hz input (MO-ADR-0005).
+/// Eliminates Swing/SwipeAction first-slice `.began`-only displacement drop, minTotalCounter=16
+/// clamping, 20 ms edge cooldown, and 400 ms lift-off hover linger.
+public struct PTLinearAgentCameraSwipeState: Sendable {
+    public enum Phase: Equatable, Sendable {
+        case began
+        case moved
+        case ended
+    }
+
+    public struct TouchStep: Equatable, Sendable {
+        public let phase: Phase
+        public let point: CGPoint
+
+        public init(phase: Phase, point: CGPoint) {
+            self.phase = phase
+            self.point = point
+        }
+    }
+
+    public private(set) var isActive: Bool = false
+    public private(set) var location: CGPoint = .zero
+
+    public init() {}
+
+    public mutating func step(
+        anchor: CGPoint,
+        boundsSize: CGSize,
+        deltaX: CGFloat,
+        deltaY: CGFloat,
+        scale: CGFloat = 1.0
+    ) -> [TouchStep] {
+        guard deltaX.isFinite, deltaY.isFinite, scale.isFinite else { return [] }
+        let effectiveScale = scale > 0 ? scale : 1.0
+        let scaledDX = deltaX * effectiveScale
+        let scaledDY = deltaY * effectiveScale
+        guard scaledDX != 0 || scaledDY != 0 else { return [] }
+
+        var events: [TouchStep] = []
+        if !isActive {
+            location = anchor
+            isActive = true
+            events.append(TouchStep(phase: .began, point: anchor))
+            let next = PTCoordinateMath.applySwipeDelta(anchor, deltaX: scaledDX, deltaY: scaledDY)
+            location = clampedPoint(next, boundsSize: boundsSize)
+            events.append(TouchStep(phase: .moved, point: location))
+            return events
+        }
+
+        let candidate = PTCoordinateMath.applySwipeDelta(location, deltaX: scaledDX, deltaY: scaledDY)
+        if PTCoordinateMath.isPointOutOfBounds(candidate, boundsSize: boundsSize) {
+            // Instant zero-cooldown edge re-anchor.
+            events.append(TouchStep(phase: .ended, point: location))
+            events.append(TouchStep(phase: .began, point: anchor))
+            let fresh = PTCoordinateMath.applySwipeDelta(anchor, deltaX: scaledDX, deltaY: scaledDY)
+            location = clampedPoint(fresh, boundsSize: boundsSize)
+            events.append(TouchStep(phase: .moved, point: location))
+            return events
+        }
+
+        location = candidate
+        events.append(TouchStep(phase: .moved, point: location))
+        return events
+    }
+
+    public mutating func endSwipe() -> CGPoint? {
+        guard isActive else { return nil }
+        isActive = false
+        return location
+    }
+
+    private func clampedPoint(_ pt: CGPoint, boundsSize: CGSize) -> CGPoint {
+        guard boundsSize.width > 0, boundsSize.height > 0 else { return pt }
+        return CGPoint(
+            x: min(max(pt.x, 1), boundsSize.width - 1),
+            y: min(max(pt.y, 1), boundsSize.height - 1)
+        )
+    }
+}

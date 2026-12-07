@@ -43,6 +43,31 @@ static BOOL pt_compat_is_passkey_request(id req) {
     return NO;
 }
 
+static BOOL pt_compat_is_high_risk_alert(id alertController) {
+    if (alertController == nil) {
+        return NO;
+    }
+    NSString *title = [alertController respondsToSelector:@selector(title)]
+        ? [(id)alertController title]
+        : nil;
+    NSString *message = [alertController respondsToSelector:@selector(message)]
+        ? [(id)alertController message]
+        : nil;
+    NSString *combined = [[NSString stringWithFormat:@"%@ %@",
+                           title != nil ? title : @"",
+                           message != nil ? message : @""] lowercaseString];
+    NSArray<NSString *> *keywords = @[
+        @"delete account", @"confirm purchase", @"in-app purchase", @"subscription",
+        @"apple pay", @"注销账号", @"删除账号", @"确认支付", @"确认购买", @"立即购买"
+    ];
+    for (NSString *kw in keywords) {
+        if ([combined containsString:kw]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static BOOL pt_compat_should_degrade_auth_controller(id controller) {
     if (!pt_compat_is_enabled()) {
         return NO;
@@ -545,6 +570,11 @@ __attribute__((visibility("hidden")))
 }
 
 - (void)pm_ptc_as_performRequests {
+    if (pt_synthetic_input_is_agent_active()) {
+        pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_APPLE_AUTH, "ASAuthorizationController.performRequests");
+        pt_compat_dispatch_auth_not_handled(self);
+        return;
+    }
     if (pt_compat_should_degrade_auth_controller(self)) {
         pt_compat_dispatch_auth_not_handled(self);
         return;
@@ -553,6 +583,12 @@ __attribute__((visibility("hidden")))
 }
 
 - (void)pm_ptc_as_performAutoFillAssistedRequests {
+    if (pt_synthetic_input_is_agent_active()) {
+        pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_APPLE_AUTH,
+                                              "ASAuthorizationController.performAutoFillAssistedRequests");
+        pt_compat_dispatch_auth_not_handled(self);
+        return;
+    }
     if (pt_compat_should_degrade_auth_controller(self)) {
         pt_compat_dispatch_auth_not_handled(self);
         return;
@@ -561,6 +597,12 @@ __attribute__((visibility("hidden")))
 }
 
 - (void)pm_ptc_as_performRequestsWithOptions:(NSUInteger)options {
+    if (pt_synthetic_input_is_agent_active()) {
+        pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_APPLE_AUTH,
+                                              "ASAuthorizationController.performRequestsWithOptions:");
+        pt_compat_dispatch_auth_not_handled(self);
+        return;
+    }
     if (pt_compat_should_degrade_auth_controller(self)) {
         pt_compat_dispatch_auth_not_handled(self);
         return;
@@ -571,10 +613,38 @@ __attribute__((visibility("hidden")))
 #pragma mark - StoreKit
 
 + (BOOL)pm_ptc_sk_canMakePayments {
+    if (pt_synthetic_input_is_agent_active()) {
+        return NO;
+    }
     if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
         return NO;
     }
     return [self pm_ptc_sk_canMakePayments];
+}
+
+- (void)pm_ptc_sk_addPayment:(id)payment {
+    if (pt_synthetic_input_is_agent_active()) {
+        pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_STOREKIT, "SKPaymentQueue.addPayment:");
+        return;
+    }
+    [self pm_ptc_sk_addPayment:payment];
+}
+
+- (void)pm_ptc_uivc_presentViewController:(id)viewControllerToPresent
+                                 animated:(BOOL)flag
+                               completion:(void (^)(void))completion {
+    if (pt_synthetic_input_is_agent_active()) {
+        Class alertCls = objc_getClass("UIAlertController");
+        if (alertCls != Nil && [viewControllerToPresent isKindOfClass:alertCls] &&
+            pt_compat_is_high_risk_alert(viewControllerToPresent)) {
+            NSString *title = [viewControllerToPresent respondsToSelector:@selector(title)]
+                ? [(id)viewControllerToPresent title]
+                : nil;
+            const char *detail = (title != nil) ? [title UTF8String] : "UIAlertController";
+            pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_HIGH_RISK_ALERT, detail);
+        }
+    }
+    [self pm_ptc_uivc_presentViewController:viewControllerToPresent animated:flag completion:completion];
 }
 
 - (void)pm_ptc_sk_receiptRefreshStart {
@@ -1195,6 +1265,7 @@ __attribute__((visibility("hidden"))) void ps_install_services_compat_if_loaded(
     static _Atomic bool s_as_provider_done = false;
     static _Atomic bool s_as_ctrl_done = false;
     static _Atomic bool s_sk_queue_done = false;
+    static _Atomic bool s_uivc_done = false;
     static _Atomic bool s_sk_receipt_done = false;
     static _Atomic bool s_un_done = false;
     static _Atomic bool s_uiapp_done = false;
@@ -1278,7 +1349,23 @@ __attribute__((visibility("hidden"))) void ps_install_services_compat_if_loaded(
                 pt_compat_swizzle_class_if_defined(skCls,
                                                    sel_registerName("canMakePayments"),
                                                    @selector(pm_ptc_sk_canMakePayments));
+                pt_compat_swizzle_instance_if_defined(skCls,
+                                                      sel_registerName("addPayment:"),
+                                                      @selector(pm_ptc_sk_addPayment:));
                 atomic_store_explicit(&s_sk_queue_done, true, memory_order_release);
+            });
+        }
+    }
+
+    if (!atomic_load_explicit(&s_uivc_done, memory_order_acquire)) {
+        Class uivcCls = objc_getClass("UIViewController");
+        if (uivcCls != Nil) {
+            static dispatch_once_t uivcOnce;
+            dispatch_once(&uivcOnce, ^{
+                pt_compat_swizzle_instance_if_defined(uivcCls,
+                                                      sel_registerName("presentViewController:animated:completion:"),
+                                                      @selector(pm_ptc_uivc_presentViewController:animated:completion:));
+                atomic_store_explicit(&s_uivc_done, true, memory_order_release);
             });
         }
     }

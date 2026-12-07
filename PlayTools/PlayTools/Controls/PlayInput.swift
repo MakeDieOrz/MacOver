@@ -41,6 +41,9 @@ final class PlayInput: Sendable {
             }
         }
         mode.initialize()
+        if !PTSafeMode.isActive {
+            PTSyntheticInput.shared.start()
+        }
     }
 
     private func simulateGCMouseDisconnect() {

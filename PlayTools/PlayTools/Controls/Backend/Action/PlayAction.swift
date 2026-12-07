@@ -490,6 +490,74 @@ final class CameraAction: Action, @unchecked Sendable {
     }
 }
 
+final class LinearAgentCameraSwipe: @unchecked Sendable {
+    private var state = PTLinearAgentCameraSwipeState()
+    private var tid: Int?
+
+    func move(deltaX: CGFloat, deltaY: CGFloat, scale: CGFloat = 1.0) {
+        let anchor = Self.resolvedCameraAnchor()
+        let bounds = CGSize(width: screen.width, height: screen.height)
+        let steps = state.step(
+            anchor: anchor,
+            boundsSize: bounds,
+            deltaX: deltaX,
+            deltaY: deltaY,
+            scale: scale
+        )
+        for touchStep in steps {
+            switch touchStep.phase {
+            case .began:
+                Toucher.touchcam(
+                    point: touchStep.point,
+                    phase: .began,
+                    tid: &tid,
+                    actionName: "AgentCamera",
+                    keyName: KeyCodeNames.mouseMove
+                )
+            case .moved:
+                Toucher.touchcam(
+                    point: touchStep.point,
+                    phase: .moved,
+                    tid: &tid,
+                    actionName: "AgentCamera",
+                    keyName: KeyCodeNames.mouseMove
+                )
+            case .ended:
+                Toucher.touchcam(
+                    point: touchStep.point,
+                    phase: .ended,
+                    tid: &tid,
+                    actionName: "AgentCamera",
+                    keyName: KeyCodeNames.mouseMove
+                )
+            }
+        }
+    }
+
+    func end() {
+        guard let endPoint = state.endSwipe() else { return }
+        if tid != nil {
+            Toucher.touchcam(
+                point: endPoint,
+                phase: .ended,
+                tid: &tid,
+                actionName: "AgentCamera",
+                keyName: KeyCodeNames.mouseMove
+            )
+        }
+    }
+
+    private static func resolvedCameraAnchor() -> CGPoint {
+        if let firstCamera = keymap.currentKeymap.mouseAreaModel.first {
+            return CGPoint(
+                x: firstCamera.transform.xCoord.absoluteX,
+                y: firstCamera.transform.yCoord.absoluteY
+            )
+        }
+        return CGPoint(x: screen.width / 2.0, y: screen.height / 2.0)
+    }
+}
+
 final class SwipeAction: Action, @unchecked Sendable {
     var location: CGPoint = CGPoint.zero
     private var id: Int?

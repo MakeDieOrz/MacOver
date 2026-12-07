@@ -18,6 +18,9 @@ public class TouchscreenMouseEventAdapter: MouseEventAdapter {
     }
 
     static public func cursorPos() -> CGPoint? {
+        if let virtualPoint = PTSyntheticInput.shared.activeVirtualCursorPoint() {
+            return virtualPoint
+        }
         // IMPROVE: this is expensive (maybe?)
         guard let ak = AKInterface.shared else { return nil }
         return PTCoordinateMath.cursorPosition(

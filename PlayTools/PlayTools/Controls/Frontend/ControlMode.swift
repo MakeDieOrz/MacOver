@@ -14,6 +14,26 @@ public enum ControlModeLiteral: String {
     case arbitraryClick
     case off
     case editor
+
+    var syntheticWireCode: UInt8 {
+        switch self {
+        case .off: return 0
+        case .cameraRotate: return 1
+        case .arbitraryClick: return 2
+        case .textInput: return 3
+        case .editor: return 4
+        }
+    }
+
+    init(syntheticWireCode: UInt8) {
+        switch syntheticWireCode {
+        case 1: self = .cameraRotate
+        case 2: self = .arbitraryClick
+        case 3: self = .textInput
+        case 4: self = .editor
+        default: self = .off
+        }
+    }
 }
 // This class handles different control logic under different control mode
 
@@ -341,6 +361,79 @@ public final class ControlMode: Equatable, @unchecked Sendable {
         case .allActions:
             ActionDispatcher.invalidateActions()
         }
+
+        PTSyntheticInput.publishCurrentControlMode(mode)
+    }
+
+    public func setSyntheticMode(_ mode: ControlModeLiteral) {
+        let nextKeyboard = EventAdapters.keyboard(controlMode: mode)
+        let nextMouse = EventAdapters.mouse(controlMode: mode)
+        let nextController = EventAdapters.controller(controlMode: mode)
+        let nextHidden = nextMouse.cursorHidden()
+
+        let (previousMode, wasHidden, first, prevKeyboard, prevController) = stateLock.withLock {
+            () -> (ControlModeLiteral, Bool, Bool, KeyboardEventAdapter?, ControllerEventAdapter?) in
+            let prev = controlMode
+            let prevHidden = mouseAdapter?.cursorHidden() ?? false
+            let isFirst = mouseAdapter == nil
+            let oldKeyboard = keyboardAdapter
+            let oldController = controllerAdapter
+            keyboardAdapter = nextKeyboard
+            mouseAdapter = nextMouse
+            controllerAdapter = nextController
+            controlMode = mode
+            return (prev, prevHidden, isFirst, oldKeyboard, oldController)
+        }
+
+        let isGameplayMode = (mode == .cameraRotate || mode == .arbitraryClick)
+        if !isGameplayMode {
+            prevKeyboard?.deactivate()
+            prevController?.deactivate()
+            EventAdapters.sharedKeyboardState.releaseHeldKeys()
+            EventAdapters.sharedControllerState.deactivate()
+        } else if !first && previousMode != mode && nextHidden != wasHidden {
+            ThumbstickCursorControl.invalidateAll()
+        }
+
+        let invalidation = PTControlModeTransitionPolicy.invalidation(
+            from: previousMode.rawValue,
+            to: mode.rawValue,
+            wasCursorHidden: wasHidden,
+            nextCursorHidden: nextHidden,
+            isInitial: first,
+            keymappingEnabled: settings.keymapping
+        )
+
+        switch invalidation {
+        case .none:
+            break
+        case .nonButtonActions:
+            ActionDispatcher.invalidateNonButtonActions()
+        case .allActions:
+            ActionDispatcher.invalidateActions()
+        }
+
+        PTSyntheticInput.publishCurrentControlMode(mode)
+    }
+
+    func dispatchSyntheticKey(keyCode: UInt16, pressed: Bool) {
+        let adapter = stateLock.withLock { keyboardAdapter }
+        _ = adapter?.handleKey(keycode: keyCode, pressed: pressed, isRepeat: false, ctrlModified: false)
+    }
+
+    func dispatchSyntheticLeftButton(pressed: Bool) {
+        let adapter = stateLock.withLock { mouseAdapter }
+        _ = adapter?.handleLeftButton(pressed: pressed)
+    }
+
+    func dispatchSyntheticOtherButton(id: Int, pressed: Bool) {
+        let adapter = stateLock.withLock { mouseAdapter }
+        _ = adapter?.handleOtherButton(id: id, pressed: pressed)
+    }
+
+    func dispatchSyntheticScrollWheel(deltaY: CGFloat) {
+        let adapter = stateLock.withLock { mouseAdapter }
+        _ = adapter?.handleScrollWheel(deltaX: 0, deltaY: deltaY)
     }
 
     public static func == (lhs: ControlModeLiteral, rhs: ControlMode) -> Bool {

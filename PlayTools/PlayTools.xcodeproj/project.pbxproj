@@ -158,6 +158,10 @@
 		AA71D0042F00002000623C15 /* PTMetalLibRewriter.c in Sources */ = {isa = PBXBuildFile; fileRef = AA71D0032F00002000623C15 /* PTMetalLibRewriter.c */; };
 		AA71A2212F00000E00623C15 /* PTTelemetryShm.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A2202F00000E00623C15 /* PTTelemetryShm.h */; };
 		AA71A2232F00000E00623C15 /* PTTelemetryShm.c in Sources */ = {isa = PBXBuildFile; fileRef = AA71A2222F00000E00623C15 /* PTTelemetryShm.c */; };
+		AA71E0022F00003000623C15 /* PTSyntheticInputShm.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71E0012F00003000623C15 /* PTSyntheticInputShm.h */; };
+		AA71E0042F00003000623C15 /* PTSyntheticInputShm.c in Sources */ = {isa = PBXBuildFile; fileRef = AA71E0032F00003000623C15 /* PTSyntheticInputShm.c */; };
+		AA71E0062F00003000623C15 /* PTSyntheticInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71E0052F00003000623C15 /* PTSyntheticInput.swift */; };
+		AA71E0082F00003000623C15 /* PTSyntheticInputTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71E0072F00003000623C15 /* PTSyntheticInputTests.swift */; };
 		AA71A1612F00000C00623C15 /* PTCommon.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1602F00000C00623C15 /* PTCommon.h */; };
 		AA71A1632F00000C00623C15 /* PTDyldInternal.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1622F00000C00623C15 /* PTDyldInternal.h */; };
 		AA71A1652F00000C00623C15 /* PTEntitlementsInternal.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1642F00000C00623C15 /* PTEntitlementsInternal.h */; };
@@ -359,6 +363,10 @@
 		AA71D0032F00002000623C15 /* PTMetalLibRewriter.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PTMetalLibRewriter.c; sourceTree = "<group>"; };
 		AA71A2202F00000E00623C15 /* PTTelemetryShm.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTTelemetryShm.h; sourceTree = "<group>"; };
 		AA71A2222F00000E00623C15 /* PTTelemetryShm.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PTTelemetryShm.c; sourceTree = "<group>"; };
+		AA71E0012F00003000623C15 /* PTSyntheticInputShm.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTSyntheticInputShm.h; sourceTree = "<group>"; };
+		AA71E0032F00003000623C15 /* PTSyntheticInputShm.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PTSyntheticInputShm.c; sourceTree = "<group>"; };
+		AA71E0052F00003000623C15 /* PTSyntheticInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PTSyntheticInput.swift; sourceTree = "<group>"; };
+		AA71E0072F00003000623C15 /* PTSyntheticInputTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PTSyntheticInputTests.swift; sourceTree = "<group>"; };
 		AA71A1602F00000C00623C15 /* PTCommon.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTCommon.h; sourceTree = "<group>"; };
 		AA71A1622F00000C00623C15 /* PTDyldInternal.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTDyldInternal.h; sourceTree = "<group>"; };
 		AA71A1642F00000C00623C15 /* PTEntitlementsInternal.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTEntitlementsInternal.h; sourceTree = "<group>"; };
@@ -624,6 +632,7 @@
 				9562D14F2AB4849C002C329D /* EventAdapter */,
 				9562D1782AB64458002C329D /* ModeAutomaton.swift */,
 				AA719756287A480C00623C15 /* ControlMode.swift */,
+				AA71E0052F00003000623C15 /* PTSyntheticInput.swift */,
 			);
 			path = Frontend;
 			sourceTree = "<group>";
@@ -717,6 +726,7 @@
 				AA71A1362F00000800623C15 /* PlayedAppleDBBackupTests.swift */,
 				AA71A1462F00000900623C15 /* PTDebugTraceTests.swift */,
 				AA71A1522F00000B00623C15 /* PTInterposeRegistryTests.swift */,
+				AA71E0072F00003000623C15 /* PTSyntheticInputTests.swift */,
 			);
 			path = PlayToolsTests;
 			sourceTree = "<group>";
@@ -801,6 +811,7 @@
 				AA71A1962F00000C00623C15 /* PTDetectionRules.h */,
 				AA71D0012F00002000623C15 /* PTMetalLibRewriter.h */,
 				AA71A2202F00000E00623C15 /* PTTelemetryShm.h */,
+				AA71E0012F00003000623C15 /* PTSyntheticInputShm.h */,
 				AA71A1602F00000C00623C15 /* PTCommon.h */,
 				AA71A1622F00000C00623C15 /* PTDyldInternal.h */,
 				AA71A1642F00000C00623C15 /* PTEntitlementsInternal.h */,
@@ -836,6 +847,7 @@
 				AA71A19C2F00000C00623C15 /* PTDetectionRules.c */,
 				AA71D0032F00002000623C15 /* PTMetalLibRewriter.c */,
 				AA71A2222F00000E00623C15 /* PTTelemetryShm.c */,
+				AA71E0032F00003000623C15 /* PTSyntheticInputShm.c */,
 				AA71A1702F00000C00623C15 /* PTDyldLoaders.m */,
 				AA71A1722F00000C00623C15 /* PTFSAttrStatfs.m */,
 				AA71A1742F00000C00623C15 /* PTFSMutatorsWalkers.m */,
@@ -971,6 +983,7 @@
 				AA71A1972F00000C00623C15 /* PTDetectionRules.h in Headers */,
 				AA71D0022F00002000623C15 /* PTMetalLibRewriter.h in Headers */,
 				AA71A2212F00000E00623C15 /* PTTelemetryShm.h in Headers */,
+				AA71E0022F00003000623C15 /* PTSyntheticInputShm.h in Headers */,
 				AA71C0062F00001000623C15 /* PTNetRuleCore.h in Headers */,
 				AA71A1612F00000C00623C15 /* PTCommon.h in Headers */,
 				AA71A1632F00000C00623C15 /* PTDyldInternal.h in Headers */,
@@ -1174,6 +1187,7 @@
 				"$(SRCROOT)/PlayTools/Controls/Backend/DebugOverlay/DebugView.swift",
 				"$(SRCROOT)/PlayTools/Controls/Backend/Toucher.swift",
 				"$(SRCROOT)/PlayTools/Controls/Frontend/ControlMode.swift",
+				"$(SRCROOT)/PlayTools/Controls/Frontend/PTSyntheticInput.swift",
 				"$(SRCROOT)/PlayTools/Controls/Frontend/EventAdapter/Controller/ControllerEventAdapter.swift",
 				"$(SRCROOT)/PlayTools/Controls/Frontend/EventAdapter/Controller/Instances/EditorControllerEventAdapter.swift",
 				"$(SRCROOT)/PlayTools/Controls/Frontend/EventAdapter/Controller/Instances/TouchscreenControllerEventAdapter.swift",
@@ -1270,6 +1284,7 @@
 				"$(SRCROOT)/PlayTools/Controls/Backend/DebugOverlay/DebugView.swift",
 				"$(SRCROOT)/PlayTools/Controls/Backend/Toucher.swift",
 				"$(SRCROOT)/PlayTools/Controls/Frontend/ControlMode.swift",
+				"$(SRCROOT)/PlayTools/Controls/Frontend/PTSyntheticInput.swift",
 				"$(SRCROOT)/PlayTools/Controls/Frontend/EventAdapter/Controller/ControllerEventAdapter.swift",
 				"$(SRCROOT)/PlayTools/Controls/Frontend/EventAdapter/Controller/Instances/EditorControllerEventAdapter.swift",
 				"$(SRCROOT)/PlayTools/Controls/Frontend/EventAdapter/Controller/Instances/TouchscreenControllerEventAdapter.swift",
@@ -1353,6 +1368,7 @@
 				"$(SRCROOT)/PlayTools/Subsystems/PTDetectionRules.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTMetalLibRewriter.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTTelemetryShm.h",
+				"$(SRCROOT)/PlayTools/Subsystems/PTSyntheticInputShm.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTSFSymbols13Allowlist.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTCommon.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTDyldInternal.h",
@@ -1389,6 +1405,7 @@
 				"$(SRCROOT)/PlayTools/Subsystems/PTDetectionRules.c",
 				"$(SRCROOT)/PlayTools/Subsystems/PTMetalLibRewriter.c",
 				"$(SRCROOT)/PlayTools/Subsystems/PTTelemetryShm.c",
+				"$(SRCROOT)/PlayTools/Subsystems/PTSyntheticInputShm.c",
 				"$(SRCROOT)/PlayTools/Subsystems/PTDyldLoaders.m",
 				"$(SRCROOT)/PlayTools/Subsystems/PTFSAttrStatfs.m",
 				"$(SRCROOT)/PlayTools/Subsystems/PTFSMutatorsWalkers.m",
@@ -1509,6 +1526,7 @@
 				AA71A19D2F00000C00623C15 /* PTDetectionRules.c in Sources */,
 				AA71D0042F00002000623C15 /* PTMetalLibRewriter.c in Sources */,
 				AA71A2232F00000E00623C15 /* PTTelemetryShm.c in Sources */,
+				AA71E0042F00003000623C15 /* PTSyntheticInputShm.c in Sources */,
 				AA71A1712F00000C00623C15 /* PTDyldLoaders.m in Sources */,
 				AA71A1732F00000C00623C15 /* PTFSAttrStatfs.m in Sources */,
 				AA71A1752F00000C00623C15 /* PTFSMutatorsWalkers.m in Sources */,
@@ -1544,6 +1562,7 @@
 				AA7197AF287A481500623C15 /* KeyCodeNames.swift in Sources */,
 				9555ED2F2C058E08006E469C /* DebugView.swift in Sources */,
 				AA71978A287A480D00623C15 /* ControlMode.swift in Sources */,
+				AA71E0062F00003000623C15 /* PTSyntheticInput.swift in Sources */,
 				AA7197AD287A481500623C15 /* EditorController.swift in Sources */,
 				9562D16B2AB505AD002C329D /* MouseEventAdapter.swift in Sources */,
 				9562D15C2AB4FC79002C329D /* TransparentMouseEventAdapter.swift in Sources */,
@@ -1601,6 +1620,7 @@
 				AA71A1212F00000700623C15 /* PTPluginContainer.swift in Sources */,
 				AA71A1222F00000700623C15 /* PTRegistrationTests.swift in Sources */,
 				AA71A1232F00000700623C15 /* PTPluginContainerTests.swift in Sources */,
+				AA71E0082F00003000623C15 /* PTSyntheticInputTests.swift in Sources */,
 				B127172628817C040025112C /* DiscordIPC.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

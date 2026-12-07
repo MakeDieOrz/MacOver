@@ -46,6 +46,7 @@
 #import "PTDebugTrace.h"
 #import "PTInterposeRegistry.h"
 #import "PTRegistration.h"
+#import "PTSyntheticInputShm.h"
 #import "PTTelemetryShm.h"
 #import "../PlayLoader.h"
 #import "../Controls/PTFakeTouch/NSObject+Swizzle.h"

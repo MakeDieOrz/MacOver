@@ -4224,6 +4224,12 @@ BOOL pt_is_hidden_vm_region_range(uintptr_t addr, uintptr_t size) {
             return YES;
         }
     }
+    if (pt_synthetic_input_get_shm_range(&shm_base, &shm_size) && shm_base != 0 && shm_size > 0) {
+        uintptr_t shm_end = shm_base + shm_size;
+        if (addr < shm_end && end > shm_base) {
+            return YES;
+        }
+    }
     if (atomic_load_explicit(&s_shadow_mh_count_atomic, memory_order_acquire) > 0) {
         BOOL locked = pt_other_threads_may_be_suspended()
             ? os_unfair_lock_trylock(&s_shadow_mh_lock)

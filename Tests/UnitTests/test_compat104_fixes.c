@@ -15,6 +15,7 @@
 #include "PTMetalLibRewriter.h"
 #include "PTNetRuleCore.h"
 #include "PTRegistration.h"
+#include "PTSyntheticInputShm.h"
 #include <CommonCrypto/CommonDigest.h>
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -2159,6 +2160,81 @@ static void test_v1016_registration_and_security_hardening(void) {
     assert(pt_is_registered_hidden_class("11AKInterface"));
 }
 
+static void test_lumine_synthetic_input_shm_and_payment_guard(void) {
+    pt_synthetic_input_reset_for_testing();
+    pt_synth_shm_v1_t page;
+    memset(&page, 0, sizeof(page));
+    assert(pt_synthetic_input_init_with_buffer_for_testing(&page, sizeof(page)));
+
+    assert(!pt_synthetic_input_is_agent_active());
+    page.host.magic = PT_SYNTH_SHM_MAGIC;
+    page.host.version = PT_SYNTH_SHM_VERSION;
+    page.host.generation = 1U;
+    page.host.active = 1U;
+    assert(pt_synthetic_input_is_agent_active());
+
+    for (uint64_t seq = 1ULL; seq <= 35ULL; seq++) {
+        uint64_t idx = (seq - 1ULL) & (PT_SYNTH_RING_SLOTS - 1U);
+        memset(&page.host.slots[idx], 0, sizeof(page.host.slots[idx]));
+        page.host.slots[idx].seq = seq;
+        page.host.slots[idx].flags = PT_SYNTH_CMD_FLAG_ACTIVE | PT_SYNTH_CMD_FLAG_LINEAR_CAMERA;
+        page.host.slots[idx].desired_mode = PT_SYNTH_MODE_CAMERA_ROTATE;
+        page.host.slots[idx].dx = 12.5f;
+        page.host.slots[idx].dy = -3.5f;
+        page.host.slots[idx].key_count = 1U;
+        page.host.slots[idx].key_codes[0] = 26U;
+        page.host.slots[idx].generation = 1U;
+        page.host.write_index = seq;
+    }
+
+    uint64_t out_seq = 0;
+    uint32_t out_flags = 0;
+    uint8_t out_mode = 0;
+    uint8_t out_buttons = 0;
+    float out_dx = 0;
+    float out_dy = 0;
+    float out_wheel = 0;
+    float out_cx = 0;
+    float out_cy = 0;
+    float out_scale = 0;
+    uint8_t out_kcnt = 0;
+    uint16_t out_kcodes[PT_SYNTH_MAX_KEYS] = {0};
+    assert(pt_synthetic_input_poll_slot_fields(&out_seq, &out_flags, &out_mode, &out_buttons, &out_dx, &out_dy,
+                                               &out_wheel, &out_cx, &out_cy, &out_scale, &out_kcnt, out_kcodes));
+    assert(out_seq == 35ULL);
+    assert(out_mode == PT_SYNTH_MODE_CAMERA_ROTATE);
+    assert(out_kcnt == 1U && out_kcodes[0] == 26U);
+    assert(out_dx == 12.5f && out_dy == -3.5f);
+
+    pt_synthetic_input_publish_status(PT_SYNTH_MODE_TEXT_INPUT, true, out_seq);
+    assert((page.guest.status_seq & 1ULL) == 0ULL);
+    assert(page.guest.actual_mode == PT_SYNTH_MODE_TEXT_INPUT);
+    assert(page.guest.agent_attached == 1U);
+    assert(page.guest.last_consumed_seq == 35ULL);
+
+    pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_STOREKIT, "SKPaymentQueue.addPayment:");
+    assert(!pt_synthetic_input_is_agent_active());
+    assert(page.guest.guard_trip_reason == PT_SYNTH_GUARD_STOREKIT);
+    assert(strcmp(page.guest.guard_trip_detail, "SKPaymentQueue.addPayment:") == 0);
+
+    page.host.generation = 2U;
+    uint64_t idx = 35ULL & (PT_SYNTH_RING_SLOTS - 1U);
+    memset(&page.host.slots[idx], 0, sizeof(page.host.slots[idx]));
+    page.host.slots[idx].seq = 36ULL;
+    page.host.slots[idx].flags = PT_SYNTH_CMD_FLAG_ACTIVE;
+    page.host.slots[idx].generation = 2U;
+    page.host.write_index = 36ULL;
+    pt_synth_input_slot_t next_slot;
+    assert(pt_synthetic_input_poll_slot(&next_slot));
+    assert(pt_synthetic_input_is_agent_active());
+
+    uintptr_t shm_base = 0;
+    uintptr_t shm_size = 0;
+    assert(pt_synthetic_input_get_shm_range(&shm_base, &shm_size));
+    assert(shm_base == (uintptr_t)&page && shm_size == PT_SYNTH_SHM_SIZE);
+    pt_synthetic_input_reset_for_testing();
+}
+
 int main(void) {
     test_der_entitlements_encoding_and_superblob_rewrite();
     test_attr_ref_zero_fill();
@@ -2193,6 +2269,7 @@ int main(void) {
     test_v41_metallib_rewriter();
     test_perf_sorted_rules_and_reverse_dlsym_parity();
     test_v1016_registration_and_security_hardening();
+    test_lumine_synthetic_input_shm_and_payment_guard();
     printf("All compat104 unit tests passed.\n");
     return 0;
 }

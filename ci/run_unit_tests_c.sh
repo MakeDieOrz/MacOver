@@ -23,6 +23,7 @@ C_SOURCES=(
   "${REPO_ROOT}/PlayTools/PlayTools/Subsystems/PTArm64StubMath.c"
   "${REPO_ROOT}/PlayTools/PlayTools/Subsystems/PTDetectionRules.c"
   "${REPO_ROOT}/PlayTools/PlayTools/Subsystems/PTMetalLibRewriter.c"
+  "${REPO_ROOT}/PlayTools/PlayTools/Subsystems/PTSyntheticInputShm.c"
   "${REPO_ROOT}/Packages/PlayCoverModules/Sources/CPlayCoverNetRules/PTNetRuleCore.c"
 )
 
@@ -43,6 +44,7 @@ else
   xcrun clang \
     -std=gnu23 \
     -Wall -Wextra -Werror \
+    -DPT_UNIT_TEST \
     -g -O1 \
     -fsanitize=address,undefined \
     -fno-omit-frame-pointer \
