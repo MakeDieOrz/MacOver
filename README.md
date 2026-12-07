@@ -28,6 +28,8 @@
     ·
     <a href="https://github.com/MakeDieOrz/MacOver/issues">Issues</a>
     ·
+    <a href="./docs/VPHONE_CONTAINERS.md">vphone Containers</a>
+    ·
     <a href="./PlayTools/README.md">PlayTools Internals</a>
     <br />
     <strong>English</strong>
@@ -40,7 +42,7 @@
 
 MacOver is a heavily reworked fork of [PlayCover](https://github.com/PlayCover/PlayCover) and [PlayTools](https://github.com/PlayCover/PlayTools), built specifically for Apple Silicon Macs on **macOS 26 Tahoe and newer**.
 
-It executes iOS ARM64 binaries directly through Mac Catalyst and an injected `PlayTools` runtime—no CPU emulation—and wraps them with a unified **Studio** workspace, keyboard/mouse/controller mapping, display and frame-rate control, built-in MITM Network Studio, local MCP automation, isolated encrypted keychain storage (`KeyCover` / `PlayChain`), and hardware/runtime virtualization.
+It executes iOS ARM64 binaries directly through Mac Catalyst and an injected `PlayTools` runtime—no CPU emulation—or inside optional hardware-virtualized iOS containers (`MacOverVPhone` + `VPhone.bundle`), wrapping both engines in a unified **Studio** workspace with keyboard/mouse/controller mapping, display and frame-rate control, built-in MITM Network Studio, local MCP automation, and isolated encrypted keychain storage (`KeyCover` / `PlayChain`).
 
 ![MacOver Light Showcase](./images/light.png#gh-light-mode-only)
 ![MacOver Dark Showcase](./images/dark.png#gh-dark-mode-only)
@@ -54,10 +56,11 @@ It executes iOS ARM64 binaries directly through Mac Catalyst and an injected `Pl
 | --- | --- |
 | ![MacOver 1.1 App Stage (Light)](./images/studio-stage-light.png#gh-light-mode-only)![MacOver 1.1 App Stage (Dark)](./images/studio-stage-dark.png#gh-dark-mode-only) | ![MacOver 1.1 Network Studio (Light)](./images/studio-network-light.png#gh-light-mode-only)![MacOver 1.1 Network Studio (Dark)](./images/studio-network-dark.png#gh-dark-mode-only) |
 
-## What's New in MacOver 1.1 & Why MacOver?
+## What's New in MacOver 1.2 & Why MacOver?
 
-| Area | Upstream PlayCover | MacOver 1.1 |
+| Area | Upstream PlayCover | MacOver 1.2 |
 | --- | --- | --- |
+| **Dual-Engine Runtime & vphone Containers** | Mac Catalyst execution only; manual `nvram` boot-arg guides | Native Mac Catalyst + optional virtualized iOS container engine (`MacOverVPhone`, external `VPhone.bundle`, `MCIPASliceNormalizer` 64-bit `arm64` thinning, `Coverfile` layered builds, bundled `macover-cli`, unified Native + Container App Library, auto-unlock GUI app launch, graceful quit shutdown, and read-only `MCHostPreflightView` replacing legacy PlaySign / `nvram` mutation) |
 | **Unified Studio UI** | Legacy SwiftUI split view + blocking `NSAlert` popups | Single-shell macOS 26+ Liquid Glass **Studio** (`StudioRootView`, `StudioRail`, `StudioLiveDockHost`, `StudioCommandBar`, `StudioAppStageView`, `StudioCommandCenterView`, `StudioFleetMonitorView`, `NetworkStudioView`, `StudioStoreView`, `StudioDiagnosticsConsoleView`); Classic 1.0 split-view UI retired |
 | **Network & MITM Studio** | Basic host-list filtering only | Built-in per-app HTTP/HTTPS/WebSocket MITM capture & proxy (`PlayCoverNetwork` + `CPlayCoverNetRules`), isolated per-app root CA, rewrite/mock/redirect/fault rules, Dry-Run tester, cURL & HAR 1.2 export |
 | **MCP & Automation** | No AI / agent integration | Local loopback `127.0.0.1` MCP server (`PlayCoverMCP`, `macover-mcp`) with `0600` session token, Accessibility + opt-in 60Hz `CoverUseBridge`, custom low-token per-app MCP extensions (`agent-plugin/macover-cover-use`) |
@@ -108,7 +111,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO \
   test
 
-# 3. Build Release MacOver.app (embeds PlayCoverHelper, macover-mcp, and PlayTools.framework)
+# 3. Build Release MacOver.app (embeds PlayCoverHelper, macover-mcp, macover-cli, and PlayTools.framework)
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   -workspace PlayCover.xcworkspace \
   -scheme PlayCover \
@@ -127,6 +130,7 @@ python3 Tests/RuntimeHarness/run_runtime_harness.py \
 
 ### Further Reading
 
+- Dual-engine runtime, `vphone` containers, `Coverfile` reference, and `macover` CLI: [docs/VPHONE_CONTAINERS.md](./docs/VPHONE_CONTAINERS.md)
 - `PlayTools` runtime subsystems, Safe Mode, `CoverUseBridge`, `PluginManifest.json` plugins, and `PLAYTOOLS_DEBUG_LOG=1`: [PlayTools/README.md](./PlayTools/README.md) ([简体中文](./PlayTools/README.zh-CN.md) · [日本語](./PlayTools/README.ja.md))
 - Host workspace & module layout: [PlayCover/Documentation.docc/Documentation.md](./PlayCover/Documentation.docc/Documentation.md)
 

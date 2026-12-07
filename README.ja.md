@@ -28,6 +28,8 @@
     ·
     <a href="https://github.com/MakeDieOrz/MacOver/issues">Issues</a>
     ·
+    <a href="./docs/VPHONE_CONTAINERS.md">vphone コンテナ</a>
+    ·
     <a href="./PlayTools/README.ja.md">PlayTools 技術ドキュメント</a>
     <br />
     <a href="./README.md">English</a>
@@ -40,7 +42,7 @@
 
 MacOver は [PlayCover](https://github.com/PlayCover/PlayCover) および [PlayTools](https://github.com/PlayCover/PlayTools) を土台に、**Apple Silicon + macOS 26 Tahoe 以降**向けに UI・コンテナ分離・ランタイム仮想化・ビルド構成を全面的に作り直したフォークです。
 
-CPU エミュレーションを使わず Mac Catalyst と注入ランタイム `PlayTools` で ARM64 バイナリをそのまま実行し、**MacOver 1.1** ではシングルシェルの **Studio ワークスペース**、組み込み MITM ネットワークスタジオ、ローカル MCP 連携、暗号化キーチェーン（`KeyCover` / `PlayChain`）、きめ細かなサンドボックス権限制御を統合しています。
+CPU エミュレーションを使わず Mac Catalyst と注入ランタイム `PlayTools` で ARM64 バイナリをそのまま実行し、**MacOver 1.2** ではさらに任意の仮想化 iOS コンテナ（`MacOverVPhone` + 外部 `VPhone.bundle`）を統合。シングルシェルの **Studio ワークスペース**、組み込み MITM ネットワークスタジオ、ローカル MCP 連携、暗号化キーチェーン（`KeyCover` / `PlayChain`）、きめ細かなサンドボックス権限制御をまとめて提供します。
 
 ![MacOver ライトモード](./images/light.png#gh-light-mode-only)
 ![MacOver ダークモード](./images/dark.png#gh-dark-mode-only)
@@ -54,10 +56,11 @@ CPU エミュレーションを使わず Mac Catalyst と注入ランタイム `
 | --- | --- |
 | ![MacOver 1.1 App Stage（ライト）](./images/studio-stage-light.png#gh-light-mode-only)![MacOver 1.1 App Stage（ダーク）](./images/studio-stage-dark.png#gh-dark-mode-only) | ![MacOver 1.1 Network Studio（ライト）](./images/studio-network-light.png#gh-light-mode-only)![MacOver 1.1 Network Studio（ダーク）](./images/studio-network-dark.png#gh-dark-mode-only) |
 
-## MacOver 1.1 の特徴と本家 PlayCover との違い
+## MacOver 1.2 の特徴と本家 PlayCover との違い
 
-| 項目 | 本家 PlayCover | MacOver 1.1 |
+| 項目 | 本家 PlayCover | MacOver 1.2 |
 | --- | --- | --- |
+| **デュアルエンジン & vphone コンテナ** | Mac Catalyst の単一実行のみ（手動 `nvram` 案内） | ネイティブ Mac Catalyst＋任意の仮想化 iOS コンテナ（`MacOverVPhone` + 外部 `VPhone.bundle`、`MCIPASliceNormalizer` による 64-bit `arm64` 薄型化、`Coverfile` レイヤービルド、同梱 `macover-cli`、ネイティブ/コンテナ統合ライブラリ、起動時自動ロック解除、終了時グレースフル停止、読み取り専用 `MCHostPreflightView` による旧 PlaySign / `nvram` 変更の廃止） |
 | **統合 Studio UI** | 旧 SwiftUI 分割レイアウト＋UI を止めるモーダル | macOS 26+ ネイティブ Liquid Glass によるシングルシェル **Studio**（`StudioRootView`、`StudioRail`、`StudioLiveDockHost`、`StudioCommandBar`、`StudioAppStageView`、`StudioCommandCenterView`、`StudioFleetMonitorView`、`NetworkStudioView`、`StudioStoreView`、`StudioDiagnosticsConsoleView`）。1.0 の旧分割 UI を廃止 |
 | **ネットワーク & MITM** | 基本的なホスト遮断のみ | アプリ別の HTTP/HTTPS/WebSocket MITM キャプチャ＆プロキシ（`PlayCoverNetwork` + `CPlayCoverNetRules`）、アプリ単位で分離された独自 Root CA、書き換え/Mock/リダイレクト/障害注入ルール、Dry-Run テスター、cURL・HAR 1.2 エクスポート |
 | **MCP & 自動化連携** | AI / エージェント連携なし | `127.0.0.1` 限定で `0600` トークン保護されたローカル MCP サーバー（`PlayCoverMCP`、`macover-mcp`）、アクセシビリティ＋任意有効の 60Hz `CoverUseBridge`、低トークンなアプリ別カスタム MCP 拡張（`agent-plugin/macover-cover-use`） |
@@ -108,7 +111,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO \
   test
 
-# 3. Release 版 MacOver.app のビルド（PlayCoverHelper・macover-mcp・PlayTools.framework を同梱）
+# 3. Release 版 MacOver.app のビルド（PlayCoverHelper・macover-mcp・macover-cli・PlayTools.framework を同梱）
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   -workspace PlayCover.xcworkspace \
   -scheme PlayCover \
@@ -127,6 +130,7 @@ python3 Tests/RuntimeHarness/run_runtime_harness.py \
 
 ### 関連ドキュメント
 
+- デュアルエンジン構成、`vphone` コンテナ、`Coverfile` 構文、`macover` CLI リファレンス：[docs/VPHONE_CONTAINERS.md](./docs/VPHONE_CONTAINERS.md)
 - `PlayTools` のサブシステム・Safe Mode・`CoverUseBridge`・`PluginManifest.json`・`PLAYTOOLS_DEBUG_LOG=1` トレース：[PlayTools/README.ja.md](./PlayTools/README.ja.md)（[English](./PlayTools/README.md) · [简体中文](./PlayTools/README.zh-CN.md)）
 - ホスト側ワークスペースとモジュール構成：[PlayCover/Documentation.docc/Documentation.md](./PlayCover/Documentation.docc/Documentation.md)
 

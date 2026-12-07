@@ -28,6 +28,8 @@
     ·
     <a href="https://github.com/MakeDieOrz/MacOver/issues">提交问题</a>
     ·
+    <a href="./docs/VPHONE_CONTAINERS.md">vphone 容器指南</a>
+    ·
     <a href="./PlayTools/README.zh-CN.md">PlayTools 运行时文档</a>
     <br />
     <a href="./README.md">English</a>
@@ -40,7 +42,7 @@
 
 MacOver 是基于 [PlayCover](https://github.com/PlayCover/PlayCover) 和 [PlayTools](https://github.com/PlayCover/PlayTools) 深度重构的衍生分支，专门面向 **Apple Silicon + macOS 26 Tahoe 及更新系统**。
 
-原理上依旧走 Mac Catalyst + 注入 `PlayTools` 原生执行 ARM64 代码，不经过指令集模拟，跑起来接近原生性能；在 **1.1 版本**中全面采用单壳层 **Studio 工作区**，内置 MITM 网络工作台、本地 MCP 自动化服务、`KeyCover` 加密钥匙串存储、精细化沙盒权限控制以及更完整的运行时虚拟化能力。
+原理上依旧走 Mac Catalyst + 注入 `PlayTools` 原生执行 ARM64 代码，同时在 **1.2 版本**引入可选的硬件虚拟化 iOS 容器引擎（`MacOverVPhone` + 外部 `VPhone.bundle`），将原生与应用容器统一收进单壳层 **Studio 工作区**，配合内置 MITM 网络工作台、本地 MCP 自动化服务、`KeyCover` 加密钥匙串存储与精细化沙盒权限控制。
 
 ![MacOver 浅色界面](./images/light.png#gh-light-mode-only)
 ![MacOver 深色界面](./images/dark.png#gh-dark-mode-only)
@@ -54,10 +56,11 @@ MacOver 是基于 [PlayCover](https://github.com/PlayCover/PlayCover) 和 [PlayT
 | --- | --- |
 | ![MacOver 1.1 应用工作台（浅色）](./images/studio-stage-light.png#gh-light-mode-only)![MacOver 1.1 应用工作台（深色）](./images/studio-stage-dark.png#gh-dark-mode-only) | ![MacOver 1.1 网络工作台（浅色）](./images/studio-network-light.png#gh-light-mode-only)![MacOver 1.1 网络工作台（深色）](./images/studio-network-dark.png#gh-dark-mode-only) |
 
-## 1.1 版本亮点与原版 PlayCover 对比
+## 1.2 版本亮点与原版 PlayCover 对比
 
-| 对比维度 | 原版 PlayCover | MacOver 1.1 |
+| 对比维度 | 原版 PlayCover | MacOver 1.2 |
 | --- | --- | --- |
+| **双引擎与 vphone 容器** | 仅支持 Mac Catalyst 原生运行，需手动修改 `nvram` | 原生 Mac Catalyst 与可选 iOS 虚拟机容器双引擎并存（`MacOverVPhone` + 外部 `VPhone.bundle`、`MCIPASliceNormalizer` 宿主侧 64 位瘦身、`Coverfile` 分层构建、内置 `macover-cli` CLI、统一应用库同屏展示原生与容器实例、GUI 自动解锁直达应用以及退出时优雅停止容器），并以只读 `MCHostPreflightView` 取代旧版 PlaySign / `nvram` 修改逻辑 |
 | **统一 Studio 界面** | 旧版 SwiftUI 分栏布局，弹窗容易阻塞主线程 | 全面收敛为 macOS 26+ 原生 Liquid Glass 单壳层 **Studio**（`StudioRootView`、`StudioRail`、`StudioLiveDockHost`、`StudioCommandBar`、`StudioAppStageView`、`StudioCommandCenterView`、`StudioFleetMonitorView`、`NetworkStudioView`、`StudioStoreView`、`StudioDiagnosticsConsoleView`），正式移除 1.0 旧版分栏 UI |
 | **网络与 MITM 工作台** | 仅支持基础主机列表屏蔽 | 内置按应用生效的 HTTP/HTTPS/WebSocket MITM 抓包与代理（`PlayCoverNetwork` + `CPlayCoverNetRules`），单应用隔离自定义 Root CA、重写/Mock/重定向/故障注入规则、Dry-Run 测试器与 cURL / HAR 1.2 导出 |
 | **MCP 与自动化桥接** | 无 AI / Agent 集成能力 | 本地回环 `127.0.0.1` MCP 服务器（`PlayCoverMCP`、`macover-mcp`）配合 `0600` 权限会话令牌，支持辅助功能与按需加载的 60Hz `CoverUseBridge`，支持低 Token 自定义应用扩展命令（`agent-plugin/macover-cover-use`） |
@@ -108,7 +111,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO \
   test
 
-# 3. 编译 Release 版 MacOver.app（自动打包 PlayCoverHelper、macover-mcp 与 PlayTools.framework）
+# 3. 编译 Release 版 MacOver.app（自动打包 PlayCoverHelper、macover-mcp、macover-cli 与 PlayTools.framework）
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   -workspace PlayCover.xcworkspace \
   -scheme PlayCover \
@@ -127,6 +130,7 @@ python3 Tests/RuntimeHarness/run_runtime_harness.py \
 
 ### 更多文档
 
+- 双引擎架构、`vphone` iOS 容器管理、`Coverfile` 语法与 `macover` CLI 使用指南：[docs/VPHONE_CONTAINERS.md](./docs/VPHONE_CONTAINERS.md)
 - `PlayTools` 运行时子系统、安全模式、`CoverUseBridge`、`PluginManifest.json` 插件规范和 `PLAYTOOLS_DEBUG_LOG=1` 追踪：[PlayTools/README.zh-CN.md](./PlayTools/README.zh-CN.md)（[English](./PlayTools/README.md) · [日本語](./PlayTools/README.ja.md)）
 - 宿主机工程与模块结构：[PlayCover/Documentation.docc/Documentation.md](./PlayCover/Documentation.docc/Documentation.md)
 

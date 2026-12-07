@@ -1,4 +1,4 @@
-# PlayTools (MacOver 1.1)
+# PlayTools (MacOver 1.2)
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
