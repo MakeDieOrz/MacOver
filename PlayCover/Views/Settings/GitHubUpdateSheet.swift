@@ -101,7 +101,7 @@ struct GitHubUpdateSheet: View {
                 titleKey: "updates.homebrew.trustTitle",
                 bodyKey: "updates.homebrew.trustDescription"
             )
-        } else if !updaterViewModel.isUpdateVerificationConfigured {
+        } else if updaterViewModel.homebrewEnvironment.status != .brewUnavailable {
             switch updaterViewModel.homebrewEnvironment.status {
             case .managedByHomebrew:
                 if updaterViewModel.homebrewEnvironment.isApplicationsWritable {

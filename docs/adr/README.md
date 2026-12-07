@@ -19,7 +19,7 @@ This directory indexes the host-side Architecture Decision Records governing **L
 | `MO-ADR-0005` | `#138` | **Linear 30 Hz Camera Swipe & Dual Payment/Auth Guard** — `PTLinearAgentCameraSwipeState`, `PlayAction.LinearAgentCameraSwipe`, `TouchscreenMouseEventAdapter`, `SKPaymentQueue` / `ASAuthorizationController` / `WKWebView` / `UIAlertController` guards | Implemented |
 | `MO-ADR-0006` | `#139` | **Listen-Only CGEventTap Human Takeover, `agent.lumine` Studio UI & Thin MCP Tools** — `LumineHumanTakeoverMonitor.swift` (`0x4D434C55`, `Cmd+Shift+.`), `StudioLumineAgentView.swift`, `MCPToolRegistry` (`lumine_start`, `lumine_stop`, `lumine_status`) | Implemented |
 | `MO-ADR-0007` | `#140` | **Signed ExternalRuntime & MLX Process Verification** — `LumineRuntimeVerifier.swift` (Ed25519 + SHA-256 + Hardened Runtime + CDHash + quarantine cleanup), `LumineExternalRuntimeManager.swift` (24 GB check), `LumineSubprocessLauncher.swift` (`POSIX_SPAWN_START_SUSPENDED` + kernel `csops` `cdhash` check) | Implemented |
-| `MO-ADR-0008` | `#141` | **Sparkle EdDSA Update Signature Verification (`SUPublicEDKey`)** — `PlayCover/Info.plist`, offline Sparkle EdDSA keypair provisioning & protected GitHub Release Environment setup | Pending offline keypair provisioning by maintainer |
+| `MO-ADR-0008` | `#141` | **Sparkle EdDSA Update Signature Verification (`SUPublicEDKey`)** — `PlayCover/Info.plist`, `1.build_release.yml` (`SPARKLE_EDDSA_PRIVATE_KEY` -> `appcast.xml`), offline keypair generated at `~/.config/macover-secrets/` | Public key & workflow wired; awaiting maintainer secret upload |
 
 ## Companion Clean-Room ADR Index (`MacOver-Lumine`)
 

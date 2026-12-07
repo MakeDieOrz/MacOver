@@ -1,4 +1,5 @@
 import Darwin
+import CryptoKit
 import Foundation
 import Observation
 import PlayCoverCore
@@ -2362,19 +2363,28 @@ struct ArchitectureAndHostTests {
 
     @Test
     @MainActor
-    func sparkleUpdaterRequiresConfiguredPublicEDKey() {
+    func sparkleUpdaterRequiresValid32BytePublicEDKey() throws {
         #expect(!UpdaterViewModel.hasConfiguredPublicEDKey(in: nil))
         #expect(!UpdaterViewModel.hasConfiguredPublicEDKey(in: [:]))
         #expect(!UpdaterViewModel.hasConfiguredPublicEDKey(in: ["SUPublicEDKey": ""]))
         #expect(!UpdaterViewModel.hasConfiguredPublicEDKey(in: ["SUPublicEDKey": "   \n"]))
-        #expect(UpdaterViewModel.hasConfiguredPublicEDKey(in: ["SUPublicEDKey": "abc123validkey=="]))
+        #expect(!UpdaterViewModel.hasConfiguredPublicEDKey(in: ["SUPublicEDKey": "abc123validkey=="]))
 
-        let updater = UpdaterViewModel(startUpdater: true)
-        #expect(!updater.isUpdateVerificationConfigured)
-        #expect(!updater.canCheckForUpdates)
-        #expect(!updater.automaticallyCheckForUpdates)
-        updater.automaticallyCheckForUpdates = true
-        #expect(!updater.automaticallyCheckForUpdates)
+        let configuredKey = try #require(Bundle.main.infoDictionary?["SUPublicEDKey"] as? String)
+        #expect(UpdaterViewModel.hasConfiguredPublicEDKey(in: ["SUPublicEDKey": configuredKey]))
+        let decoded = try #require(Data(base64Encoded: configuredKey))
+        #expect(decoded.count == 32)
+        _ = try Curve25519.Signing.PublicKey(rawRepresentation: decoded)
+
+        let unconfiguredUpdater = UpdaterViewModel(startUpdater: true, infoDictionary: [:])
+        #expect(!unconfiguredUpdater.isUpdateVerificationConfigured)
+        #expect(!unconfiguredUpdater.canCheckForUpdates)
+        #expect(!unconfiguredUpdater.automaticallyCheckForUpdates)
+        unconfiguredUpdater.automaticallyCheckForUpdates = true
+        #expect(!unconfiguredUpdater.automaticallyCheckForUpdates)
+
+        let configuredUpdater = UpdaterViewModel(startUpdater: false)
+        #expect(configuredUpdater.isUpdateVerificationConfigured)
     }
 
     @Test

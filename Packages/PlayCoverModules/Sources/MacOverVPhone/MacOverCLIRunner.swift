@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import PlayCoverCore
 
 public enum MCOutputFormat: String, Sendable {
     case table
@@ -129,6 +130,8 @@ public enum MacOverCLIRunner {
             return try await handleLogs(rest, manager: manager, streams: streams)
         case "app":
             return try await handleApp(rest, format: format, manager: manager, streams: streams)
+        case "local-sign":
+            return try handleLocalSign(rest, format: format, streams: streams)
         default:
             throw MCRuntimeError.invalidArguments("Unknown command '\(command)'. Run 'macover --help'.")
         }
@@ -1010,6 +1013,114 @@ public enum MacOverCLIRunner {
         streams.writeStdout(text + "\n")
     }
 
+    private struct LocalSignStatusPayload: Codable {
+        let state: String
+        let identitySHA1: String?
+        let appPath: String
+        let appSignatureSummary: String
+        let isAppSignedWithLocalCert: Bool
+        let isAppWritable: Bool
+    }
+
+    private static func handleLocalSign(
+        _ args: [String],
+        format: MCOutputFormat,
+        streams: MCCLIStreams
+    ) throws -> Int32 {
+        guard let sub = args.first else {
+            throw MCRuntimeError.invalidArguments(
+                "Usage: macover local-sign <status|setup|apply|remove> [--app <path>] [--no-resign] [--quiet]"
+            )
+        }
+        let rest = Array(args.dropFirst())
+        var appPath = LocalCodeSigningManager.defaultAppPath
+        var noResign = false
+        var quiet = false
+        var idx = 0
+        while idx < rest.count {
+            switch rest[idx] {
+            case "--app":
+                idx += 1
+                guard idx < rest.count else {
+                    throw MCRuntimeError.invalidArguments("Missing value for --app")
+                }
+                appPath = rest[idx]
+            case "--no-resign":
+                noResign = true
+            case "--quiet":
+                quiet = true
+            default:
+                throw MCRuntimeError.invalidArguments("Unknown flag '\(rest[idx])'")
+            }
+            idx += 1
+        }
+
+        switch sub {
+        case "status":
+            let snap = LocalCodeSigningManager.inspectStatus(appPath: appPath)
+            let stateSlug: String
+            switch snap.state {
+            case .notConfigured: stateSlug = "notConfigured"
+            case .certificateReadyNeedsResign: stateSlug = "needsResign"
+            case .active: stateSlug = "active"
+            }
+            if format == .json {
+                try printJSON(LocalSignStatusPayload(
+                    state: stateSlug,
+                    identitySHA1: snap.identitySHA1,
+                    appPath: snap.appPath,
+                    appSignatureSummary: snap.appSignatureSummary,
+                    isAppSignedWithLocalCert: snap.isAppSignedWithLocalCert,
+                    isAppWritable: snap.isAppWritable
+                ), to: streams)
+            } else if !quiet {
+                streams.writeStdout("State:      \(stateSlug)\n")
+                streams.writeStdout("Identity:   \(snap.identitySHA1 ?? "none")\n")
+                streams.writeStdout("App:        \(snap.appPath) (\(snap.appSignatureSummary))\n")
+            }
+            return 0
+
+        case "setup":
+            let identity = try LocalCodeSigningManager.setupLocalCertificate()
+            if !noResign {
+                try LocalCodeSigningManager.resignApp(at: appPath, identitySHA1: identity.sha1)
+            }
+            let snap = LocalCodeSigningManager.inspectStatus(appPath: appPath)
+            if format == .json {
+                try printJSON(LocalSignStatusPayload(
+                    state: snap.isAppSignedWithLocalCert ? "active" : "needsResign",
+                    identitySHA1: identity.sha1,
+                    appPath: snap.appPath,
+                    appSignatureSummary: snap.appSignatureSummary,
+                    isAppSignedWithLocalCert: snap.isAppSignedWithLocalCert,
+                    isAppWritable: snap.isAppWritable
+                ), to: streams)
+            } else if !quiet {
+                streams.writeStdout("Configured '\(identity.commonName)' (\(identity.sha1))\n")
+            }
+            return 0
+
+        case "apply":
+            try LocalCodeSigningManager.resignApp(at: appPath)
+            if !quiet {
+                streams.writeStdout("Re-signed \(appPath)\n")
+            }
+            return 0
+
+        case "remove":
+            try LocalCodeSigningManager.removeLocalCertificate()
+            if !quiet {
+                streams.writeStdout("Removed '\(LocalCodeSigningManager.certificateCommonName)' certificate\n")
+            }
+            return 0
+
+        default:
+            throw MCRuntimeError.invalidArguments(
+                "Unknown local-sign subcommand '\(sub)' (expected status|setup|apply|remove)."
+            )
+        }
+    }
+
     private static let usageText = """
     MacOver Container Runtime CLI (vphone-backed)
 
@@ -1029,5 +1140,6 @@ public enum MacOverCLIRunner {
       cp <local> <container>:<path> | <container>:<path> <local>
       logs [--crashes] [--seconds N] <container>
       app ls|refresh|install|launch|stop|uninstall <container> [arg]
+      local-sign status|setup|apply|remove [--app <path>] [--no-resign]
     """
 }

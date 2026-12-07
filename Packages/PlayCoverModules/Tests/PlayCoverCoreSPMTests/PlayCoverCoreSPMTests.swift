@@ -2157,4 +2157,260 @@ struct PlayCoverCoreSPMTests {
         }
         #expect(threwOnFIFO)
     }
+
+    @Test
+    func localCodeSigningIdentityParsingAndAuthorities() {
+        let validSHA = "0123456789ABCDEF0123456789ABCDEF01234567"
+        let legacySHA = "FEDCBA9876543210FEDCBA9876543210FEDCBA98"
+        let sampleFind = """
+          1) AAAABBBBCCCCDDDDEEEEFFFF0000111122223333 "MakeDieOrz Local Signer" (CSSMERR_TP_NOT_TRUSTED)
+          2) \(validSHA.lowercased()) "MakeDieOrz Local Signer"
+             1 valid identities found
+        """
+        #expect(LocalCodeSigningManager.parseIdentitySHA1(fromFindIdentityOutput: sampleFind) == validSHA)
+        #expect(LocalCodeSigningManager.parseIdentitySHA1(fromFindIdentityOutput: "0 valid identities found") == nil)
+
+        final class LegacyFindExecutor: LocalSigningCommandExecuting, @unchecked Sendable {
+            let legacySHA: String
+            init(legacySHA: String) { self.legacySHA = legacySHA }
+            func run(executablePath: String, arguments: [String]) throws -> LocalSigningCommandResult {
+                LocalSigningCommandResult(
+                    exitCode: 0,
+                    output: "  1) \(legacySHA) \"MacOver Local Signer\"\n"
+                )
+            }
+        }
+        let legacyIdentity = LocalCodeSigningManager.findLocalSigningIdentity(
+            executor: LegacyFindExecutor(legacySHA: legacySHA)
+        )
+        #expect(legacyIdentity?.sha1 == legacySHA)
+        #expect(legacyIdentity?.commonName == "MacOver Local Signer")
+
+        let localCodesign = LocalCodeSigningManager.parseCodesignAuthority(from: """
+        Executable=/Applications/MacOver.app/Contents/MacOS/MacOver
+        Authority=MakeDieOrz Local Signer
+        """)
+        #expect(localCodesign.authorities == ["MakeDieOrz Local Signer"])
+        #expect(!localCodesign.isAdHoc)
+
+        let adHocCodesign = LocalCodeSigningManager.parseCodesignAuthority(from: """
+        Executable=/Applications/MacOver.app/Contents/MacOS/MacOver
+        Signature=adhoc
+        """)
+        #expect(adHocCodesign.authorities.isEmpty)
+        #expect(adHocCodesign.isAdHoc)
+
+        let dr = LocalCodeSigningManager.designatedRequirement(forIdentitySHA1: validSHA.lowercased())
+        #expect(dr == "=designated => identifier \"app.makedie.MacOver\" and certificate leaf = H\"\(validSHA)\"")
+    }
+
+    @Test
+    func localCodeSigningSetupResignAndRemoveFlow() throws {
+        final class RecordingExecutor: LocalSigningCommandExecuting, @unchecked Sendable {
+            private let lock = NSLock()
+            var recorded: [(String, [String])] = []
+            var identityCreated = false
+
+            func run(executablePath: String, arguments: [String]) throws -> LocalSigningCommandResult {
+                lock.withLock { recorded.append((executablePath, arguments)) }
+                let sha = "11223344556677889900AABBCCDDEEFF00112233"
+                if executablePath == "/usr/bin/security", arguments.first == "find-identity" {
+                    let hasCert = lock.withLock { identityCreated }
+                    return LocalSigningCommandResult(
+                        exitCode: 0,
+                        output: hasCert ? "  1) \(sha) \"MakeDieOrz Local Signer\"\n" : "0 valid identities found\n"
+                    )
+                }
+                if executablePath == "/usr/bin/security", arguments.first == "import" {
+                    lock.withLock { identityCreated = true }
+                    return LocalSigningCommandResult(exitCode: 0, output: "")
+                }
+                if executablePath == "/usr/bin/codesign",
+                   arguments.first == "-d",
+                   arguments.contains("--entitlements") {
+                    let entKey = "com.apple.security.automation.apple-events"
+                    let xml = """
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+                     "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+                    <plist version="1.0"><dict><key>\(entKey)</key><true/></dict></plist>
+                    """
+                    return LocalSigningCommandResult(exitCode: 0, output: xml)
+                }
+                return LocalSigningCommandResult(exitCode: 0, output: "")
+            }
+        }
+
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory
+            .appendingPathComponent("MacOverLocalSignTest-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let appURL = tmpRoot.appendingPathComponent("MacOver.app", isDirectory: true)
+        let pathsToCreate = [
+            "Contents/Frameworks/Sparkle.framework/Versions/B",
+            "Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app",
+            "Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc",
+            "Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc",
+            "Contents/Frameworks/PlayTools.framework",
+            "Contents/Library/HelperTools",
+            "Contents/MacOS"
+        ]
+        for rel in pathsToCreate {
+            try fm.createDirectory(at: appURL.appendingPathComponent(rel), withIntermediateDirectories: true)
+        }
+        for binRel in [
+            "Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate",
+            "Contents/Library/HelperTools/PlayCoverHelper",
+            "Contents/MacOS/macover-mcp",
+            "Contents/MacOS/macover-cli"
+        ] {
+            fm.createFile(atPath: appURL.appendingPathComponent(binRel).path, contents: Data("bin".utf8))
+        }
+
+        let exec = RecordingExecutor()
+        let identity = try LocalCodeSigningManager.setupLocalCertificate(
+            keychainPath: tmpRoot.appendingPathComponent("login.keychain-db").path,
+            executor: exec,
+            fileManager: fm
+        )
+        #expect(identity.sha1 == "11223344556677889900AABBCCDDEEFF00112233")
+
+        try LocalCodeSigningManager.resignApp(
+            at: appURL.path,
+            identitySHA1: identity.sha1,
+            keychainPath: tmpRoot.appendingPathComponent("login.keychain-db").path,
+            executor: exec,
+            fileManager: fm
+        )
+
+        let signInvocations = exec.recorded
+            .filter { $0.0 == "/usr/bin/codesign" && $0.1.contains("--sign") }
+            .map { $0.1.last ?? "" }
+        #expect(signInvocations.last == appURL.path)
+        #expect(signInvocations.contains(appURL.appendingPathComponent("Contents/MacOS/macover-mcp").path))
+        #expect(signInvocations.contains(appURL.appendingPathComponent("Contents/MacOS/macover-cli").path))
+        #expect(!signInvocations.contains { $0.contains("PlayTools.framework") })
+
+        let lastSign = exec.recorded.last {
+            $0.0 == "/usr/bin/codesign" && $0.1.contains("--sign")
+        }
+        let outerSignArgs = try #require(lastSign?.1)
+        #expect(outerSignArgs.contains("--requirements"))
+        #expect(outerSignArgs.contains("--entitlements"))
+
+        let pkcsCall = exec.recorded.first {
+            $0.0 == "/usr/bin/openssl" && $0.1.first == "pkcs12"
+        }
+        let opensslPkcsArgs = try #require(pkcsCall?.1)
+        #expect(!opensslPkcsArgs.contains("-legacy"))
+
+        try LocalCodeSigningManager.removeLocalCertificate(
+            keychainPath: tmpRoot.appendingPathComponent("login.keychain-db").path,
+            executor: exec
+        )
+        #expect(exec.recorded.contains { $0.0 == "/usr/bin/security" && $0.1.first == "delete-certificate" })
+    }
+
+    @Test
+    func homebrewApplyScriptIncludesPlanCLocalResignHook() {
+        let script = HomebrewUpdateScriptBuilder.buildApplyScript()
+        #expect(script.contains("(MakeDieOrz|MacOver) Local Signer"))
+        #expect(script.contains("local-sign apply"))
+        guard let upgradeRange = script.range(of: "\"$BREW_BIN\" upgrade --cask"),
+              let resignRange = script.range(of: "(MakeDieOrz|MacOver) Local Signer"),
+              let openRange = script.range(of: "OPEN_OUTPUT=\"$(/usr/bin/open -a \"/Applications/MacOver.app\"") else {
+            Issue.record("Expected upgrade, local-resign hook, and open calls in apply script")
+            return
+        }
+        #expect(upgradeRange.lowerBound < resignRange.lowerBound)
+        #expect(resignRange.lowerBound < openRange.lowerBound)
+    }
+
+    @Test
+    func localCodeSigningLiveIsolatedKeychainEndToEnd() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+            .appendingPathComponent("MacOverLivePlanC-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let kcPath = tmpDir.appendingPathComponent("isolated.keychain-db").path
+        let exec = LiveLocalSigningExecutor()
+        defer {
+            _ = try? exec.run(executablePath: "/usr/bin/security", arguments: ["delete-keychain", kcPath])
+            try? fm.removeItem(at: tmpDir)
+        }
+
+        let createRes = try exec.run(
+            executablePath: "/usr/bin/security",
+            arguments: ["create-keychain", "-p", "testpass", kcPath]
+        )
+        #expect(createRes.exitCode == 0)
+        let unlockRes = try exec.run(
+            executablePath: "/usr/bin/security",
+            arguments: ["unlock-keychain", "-p", "testpass", kcPath]
+        )
+        #expect(unlockRes.exitCode == 0)
+
+        let appURL = tmpDir.appendingPathComponent("MacOver.app", isDirectory: true)
+        let macOSDir = appURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        let plistXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+         "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+        <key>CFBundleIdentifier</key><string>app.makedie.MacOver</string>
+        <key>CFBundleExecutable</key><string>MacOver</string>
+        <key>CFBundlePackageType</key><string>APPL</string>
+        <key>CFBundleShortVersionString</key><string>1.3.0-alpha1</string>
+        </dict></plist>
+        """
+        try Data(plistXML.utf8).write(to: appURL.appendingPathComponent("Contents/Info.plist"))
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: macOSDir.appendingPathComponent("MacOver"))
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: macOSDir.appendingPathComponent("macover-cli"))
+
+        let identity = try LocalCodeSigningManager.setupLocalCertificate(
+            keychainPath: kcPath,
+            trustForCodeSigning: false,
+            executor: exec,
+            fileManager: fm
+        )
+        #expect(identity.commonName == "MakeDieOrz Local Signer")
+        #expect(LocalCodeSigningManager.isValidSHA1(identity.sha1))
+
+        try LocalCodeSigningManager.resignApp(
+            at: appURL.path,
+            identitySHA1: identity.sha1,
+            keychainPath: kcPath,
+            executor: exec,
+            fileManager: fm
+        )
+
+        let status = LocalCodeSigningManager.inspectStatus(
+            appPath: appURL.path,
+            keychainPath: kcPath,
+            requireTrusted: false,
+            executor: exec,
+            fileManager: fm
+        )
+        #expect(status.state == .active(sha1: identity.sha1))
+        #expect(status.isAppSignedWithLocalCert)
+        #expect(status.appSignatureSummary == "MakeDieOrz Local Signer")
+
+        let drRes = try exec.run(executablePath: "/usr/bin/codesign", arguments: ["-dr", "-", appURL.path])
+        #expect(drRes.exitCode == 0)
+        #expect(drRes.output.contains("app.makedie.MacOver"))
+        #expect(drRes.output.contains(identity.sha1.lowercased()))
+
+        try LocalCodeSigningManager.removeLocalCertificate(keychainPath: kcPath, executor: exec)
+        let afterRemove = LocalCodeSigningManager.inspectStatus(
+            appPath: appURL.path,
+            keychainPath: kcPath,
+            requireTrusted: false,
+            executor: exec,
+            fileManager: fm
+        )
+        #expect(afterRemove.state == .notConfigured)
+    }
 }

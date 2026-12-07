@@ -67,8 +67,26 @@ final class UpdaterViewModel {
     }
 
     var canUseHomebrewUpdate: Bool {
-        !isUpdateVerificationConfigured && homebrewEnvironment.canPerformInAppHomebrewUpdate
+        homebrewEnvironment.canPerformInAppHomebrewUpdate
     }
+
+    var shouldUseSparkleUpdater: Bool {
+        isUpdateVerificationConfigured && !homebrewEnvironment.isManagedByHomebrew
+    }
+
+    // Plan C per-machine local code signing state (preserves TCC across updates)
+    var localSigningStatus = LocalSigningStatusSnapshot(
+        state: .notConfigured,
+        identitySHA1: nil,
+        appPath: LocalCodeSigningManager.defaultAppPath,
+        appSignatureSummary: "ad-hoc",
+        isAppSignedWithLocalCert: false,
+        isAppWritable: false
+    )
+    var isUpdatingLocalSigning = false
+    var localSigningMessage: String?
+    var localSigningMessageIsError = false
+    var localSigningRequiresRelaunch = false
 
     var hasHomebrewUpdateLogFile: Bool {
         FileManager.default.fileExists(atPath: HomebrewUpdaterConfig.defaultLogURL.path)
@@ -120,23 +138,29 @@ final class UpdaterViewModel {
     }
 
     var effectiveCanCheckForUpdates: Bool {
-        isUpdateVerificationConfigured ? canCheckForUpdates : canCheckGitHubReleases
+        shouldUseSparkleUpdater ? canCheckForUpdates : canCheckGitHubReleases
     }
 
     static func hasConfiguredPublicEDKey(in infoDictionary: [String: Any]?) -> Bool {
         guard let rawKey = infoDictionary?["SUPublicEDKey"] as? String else {
             return false
         }
-        return !rawKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let decoded = Data(base64Encoded: trimmed) else {
+            return false
+        }
+        return decoded.count == 32
     }
 
     init(
         startUpdater: Bool = !ProcessInfo.isRunningUnitTests,
         bundle: Bundle = .main,
+        infoDictionary: [String: Any]? = nil,
         userDefaults: UserDefaults = .standard
     ) {
         self.userDefaults = userDefaults
-        let versionString = (bundle.infoDictionary?["CFBundleShortVersionString"] as? String)?
+        let resolvedInfo = infoDictionary ?? bundle.infoDictionary
+        let versionString = (resolvedInfo?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if let versionString, !versionString.isEmpty {
             self.currentAppVersion = versionString
@@ -144,20 +168,22 @@ final class UpdaterViewModel {
             self.currentAppVersion = "1.3.0-alpha1"
         }
 
-        let hasPublicEDKey = Self.hasConfiguredPublicEDKey(in: bundle.infoDictionary)
+        let hasPublicEDKey = Self.hasConfiguredPublicEDKey(in: resolvedInfo)
         self.isUpdateVerificationConfigured = hasPublicEDKey
-        let effectiveStartUpdater = startUpdater && hasPublicEDKey && !ProcessInfo.isRunningUnitTests
 
-        self.homebrewEnvironment = ProcessInfo.isRunningUnitTests
+        let detectedHomebrew = ProcessInfo.isRunningUnitTests
             ? HomebrewEnvironmentSnapshot(
                 status: .brewUnavailable,
                 isApplicationsWritable: false,
                 isRunningOutsideApplications: false
             )
             : HomebrewEnvironmentDetector.detect()
+        self.homebrewEnvironment = detectedHomebrew
 
-        // Keep Sparkle inactive on ad-hoc builds without SUPublicEDKey so remote feeds
-        // cannot be applied silently without EdDSA verification.
+        let useSparkle = hasPublicEDKey && !detectedHomebrew.isManagedByHomebrew
+        let effectiveStartUpdater = startUpdater && useSparkle && !ProcessInfo.isRunningUnitTests
+
+        // Keep Sparkle inactive when SUPublicEDKey is absent or when managed by Homebrew.
         updaterController = SPUStandardUpdaterController(
             startingUpdater: effectiveStartUpdater,
             updaterDelegate: nil,
@@ -201,10 +227,10 @@ final class UpdaterViewModel {
                 }
             }
 
-            if automaticallyCheckForUpdates {
+            if automaticallyCheckForUpdates && shouldUseSparkleUpdater {
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .seconds(3))
-                    guard let self, self.isUpdateVerificationConfigured, self.canCheckForUpdates else { return }
+                    guard let self, self.shouldUseSparkleUpdater, self.canCheckForUpdates else { return }
                     self.updaterController.updater.checkForUpdatesInBackground()
                 }
             }
@@ -224,6 +250,9 @@ final class UpdaterViewModel {
                 }
             }
         }
+        if !ProcessInfo.isRunningUnitTests {
+            refreshLocalSigningStatus()
+        }
     }
 
     func checkForUpdates() {
@@ -232,11 +261,92 @@ final class UpdaterViewModel {
 
     func checkForUpdates(presentationTarget: GitHubUpdatePresentationTarget?) {
         guard !ProcessInfo.isRunningUnitTests else { return }
-        if isUpdateVerificationConfigured {
+        if shouldUseSparkleUpdater {
             guard canCheckForUpdates else { return }
             updaterController.checkForUpdates(nil)
         } else {
             checkForGitHubUpdates(userInitiated: true, presentationTarget: presentationTarget)
+        }
+    }
+
+    func checkGitHubReleasesManual(presentationTarget: GitHubUpdatePresentationTarget? = .settingsWindow) {
+        guard !ProcessInfo.isRunningUnitTests else { return }
+        checkForGitHubUpdates(userInitiated: true, presentationTarget: presentationTarget)
+    }
+
+    var resolvedLocalSigningTargetPath: String {
+        let currentBundlePath = Bundle.main.bundleURL.standardizedFileURL.path
+        if currentBundlePath.hasPrefix("/Applications/") && currentBundlePath.hasSuffix(".app") {
+            return currentBundlePath
+        }
+        return LocalCodeSigningManager.defaultAppPath
+    }
+
+    func refreshLocalSigningStatus() {
+        guard !ProcessInfo.isRunningUnitTests else { return }
+        let targetPath = resolvedLocalSigningTargetPath
+        Task.detached(priority: .utility) {
+            let snap = LocalCodeSigningManager.inspectStatus(appPath: targetPath)
+            await MainActor.run { [weak self] in
+                self?.localSigningStatus = snap
+            }
+        }
+    }
+
+    func enableLocalSigning() {
+        runLocalSigningTask(resignCurrentApp: true, successKey: "updates.localSigning.msgEnabled") { targetPath in
+            let identity = try LocalCodeSigningManager.setupLocalCertificate()
+            if FileManager.default.fileExists(atPath: targetPath) {
+                try LocalCodeSigningManager.resignApp(at: targetPath, identitySHA1: identity.sha1)
+            }
+        }
+    }
+
+    func resignInstalledApp() {
+        runLocalSigningTask(resignCurrentApp: true, successKey: "updates.localSigning.msgResigned") { targetPath in
+            try LocalCodeSigningManager.resignApp(at: targetPath)
+        }
+    }
+
+    func removeLocalSigning() {
+        runLocalSigningTask(resignCurrentApp: false, successKey: "updates.localSigning.msgRemoved") { _ in
+            try LocalCodeSigningManager.removeLocalCertificate()
+        }
+    }
+
+    private func runLocalSigningTask(
+        resignCurrentApp: Bool,
+        successKey: String,
+        work: @escaping @Sendable (String) throws -> Void
+    ) {
+        guard !ProcessInfo.isRunningUnitTests, !isUpdatingLocalSigning else { return }
+        isUpdatingLocalSigning = true
+        localSigningMessage = nil
+        localSigningMessageIsError = false
+        let targetPath = resolvedLocalSigningTargetPath
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try work(targetPath)
+                }.value
+                let updated = await Task.detached(priority: .utility) {
+                    LocalCodeSigningManager.inspectStatus(appPath: targetPath)
+                }.value
+                self.localSigningStatus = updated
+                self.localSigningMessage = NSLocalizedString(successKey, comment: "")
+                self.localSigningMessageIsError = false
+                if resignCurrentApp && updated.isAppSignedWithLocalCert {
+                    self.localSigningRequiresRelaunch = true
+                } else {
+                    self.localSigningRequiresRelaunch = false
+                }
+            } catch {
+                self.localSigningMessage = error.localizedDescription
+                self.localSigningMessageIsError = true
+            }
+            self.isUpdatingLocalSigning = false
         }
     }
 

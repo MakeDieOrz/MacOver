@@ -1281,6 +1281,7 @@
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/ITunesResponse.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/KeyCoverVault.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/LSApplicationCategoryType.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/LocalCodeSigningManager.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/NetworkRewriteRule.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/NetworkRuleParser.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverCore/NetworkVM.swift",

@@ -752,7 +752,7 @@ public final class LiveHomebrewProcessExecutor: HomebrewProcessExecutor {
 
 public enum HomebrewUpdateScriptBuilder {
     public static func buildApplyScript() -> String {
-        #"""
+        let head = #"""
         #!/bin/sh
         set -u
 
@@ -818,6 +818,12 @@ public enum HomebrewUpdateScriptBuilder {
         STATUS=$?
 
         if [ "$STATUS" -eq 0 ]; then
+        """#
+        let resignLines = LocalCodeSigningManager.buildShellAutoResignSnippet()
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.isEmpty ? "" : "  \($0)" }
+            .joined(separator: "\n")
+        let tail = #"""
           echo "Homebrew apply succeeded; launching /Applications/MacOver.app"
           OPEN_OUTPUT="$(/usr/bin/open -a "/Applications/MacOver.app" 2>&1)"
           OPEN_STATUS=$?
@@ -836,6 +842,7 @@ public enum HomebrewUpdateScriptBuilder {
         rm -f "$0"
         exit "$STATUS"
         """#
+        return head + "\n" + resignLines + "\n" + tail
     }
 }
 
