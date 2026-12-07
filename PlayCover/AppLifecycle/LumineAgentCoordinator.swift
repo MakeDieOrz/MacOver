@@ -111,6 +111,7 @@ final class LumineAgentCoordinator {
     static let endpointsDefaultsKey = "lumine.endpoints.v1"
     static let selectedEndpointDefaultsKey = "lumine.selectedEndpointID.v1"
     static let selectedTemplateDefaultsKey = "lumine.selectedTemplateID.v1"
+    static let runtimeChannelDefaultsKey = "Lumine.RuntimeChannel.v1"
     static let localRuntimeEndpointID = "local-mlx"
 
     @ObservationIgnored weak var dependencies: PlayCoverDependencies?
@@ -158,7 +159,18 @@ final class LumineAgentCoordinator {
     private(set) var screenRecordingGranted: Bool = false
     private(set) var inputMonitoringGranted: Bool = false
     private(set) var runtimeInstallInfo: LumineRuntimeInstallInfo?
+    private(set) var isInstallingRuntime: Bool = false
+    private(set) var runtimeInstallMessage: String?
+    var selectedRuntimeChannel: LumineRuntimeChannel {
+        didSet {
+            userDefaults.set(selectedRuntimeChannel.rawValue, forKey: Self.runtimeChannelDefaultsKey)
+        }
+    }
     private(set) var recentEvents: [String] = []
+
+    var runtimeTrustStore: LuminePinnedTrustStore {
+        runtimeManager.trustStore
+    }
 
     var isRunning: Bool {
         sessionState.isRunning
@@ -174,18 +186,14 @@ final class LumineAgentCoordinator {
         self.userDefaults = userDefaults
         self.secretStore = secretStore
         self.consentStore = consentStore ?? LuminePrivacyConsentStore(userDefaults: userDefaults)
-        let trustStore: LuminePinnedTrustStore
-        do {
-            trustStore = try LuminePinnedTrustStore(rawPublicKeysByID: [:])
-        } catch {
-            preconditionFailure("Empty pinned trust store initialization failed: \(error)")
-        }
         self.runtimeManager = LumineExternalRuntimeManager(
             runtimeRootURL: runtimeRootURL,
             modelsRootURL: modelsRootURL,
-            trustStore: trustStore
+            trustStore: .production
         )
 
+        let rawChannel = userDefaults.string(forKey: Self.runtimeChannelDefaultsKey) ?? ""
+        self.selectedRuntimeChannel = LumineRuntimeChannel(rawValue: rawChannel) ?? .stable
         self.selectedEndpointID = userDefaults.string(forKey: Self.selectedEndpointDefaultsKey)
             ?? Self.localRuntimeEndpointID
         self.selectedTemplateID = userDefaults.string(forKey: Self.selectedTemplateDefaultsKey)
@@ -196,6 +204,35 @@ final class LumineAgentCoordinator {
             self.selectedEndpointID = endpoints.first?.id ?? Self.localRuntimeEndpointID
         }
         refreshEnvironmentStatus()
+    }
+
+    @discardableResult
+    func installLocalRuntime(
+        channel: LumineRuntimeChannel? = nil,
+        customIndexURL: URL? = nil
+    ) async throws -> LumineRuntimeInstallInfo {
+        guard !isInstallingRuntime else {
+            throw LumineRuntimeInstallError.runtimeCheckFailed("Lumine runtime installation already in progress.")
+        }
+        let targetChannel = channel ?? selectedRuntimeChannel
+        isInstallingRuntime = true
+        runtimeInstallMessage = nil
+        defer { isInstallingRuntime = false }
+        do {
+            let options = LumineExternalRuntimeManager.SignedIndexInstallOptions(
+                channel: targetChannel,
+                indexURL: customIndexURL
+            )
+            let installed = try await runtimeManager.installFromSignedIndex(options: options)
+            runtimeInstallInfo = installed
+            runtimeInstallMessage = "Installed Lumine \(installed.version)"
+            appendEvent("Installed verified Lumine runtime \(installed.version) (\(targetChannel.rawValue))")
+            return installed
+        } catch {
+            runtimeInstallMessage = error.localizedDescription
+            appendEvent("Runtime install failed: \(error.localizedDescription)")
+            throw error
+        }
     }
 
     nonisolated static func isVPhoneBundleIdentifier(_ bundleID: String) -> Bool {

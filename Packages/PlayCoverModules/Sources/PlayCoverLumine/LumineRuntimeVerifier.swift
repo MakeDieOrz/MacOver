@@ -83,6 +83,29 @@ public enum LumineVerificationError: Error, LocalizedError, Equatable, Sendable 
 }
 
 public struct LuminePinnedTrustStore: Sendable, Equatable {
+    public static let defaultPublicKeys: [LuminePublicKeyRecord] = [
+        LuminePublicKeyRecord(
+            keyId: "key-2026-01",
+            algorithm: "Ed25519",
+            role: .current,
+            publicKeyBase64: "5AncTRgBpHR8De80qgHv7FFGlK+0VTQ1mNSBwgqRm6c="
+        ),
+        LuminePublicKeyRecord(
+            keyId: "key-2026-02",
+            algorithm: "Ed25519",
+            role: .next,
+            publicKeyBase64: "Elsihr1HVx4k7ssSU+tjO4lSR+orzvKJxnBJFuaCR3g="
+        )
+    ]
+
+    public static let production: LuminePinnedTrustStore = {
+        do {
+            return try LuminePinnedTrustStore(keys: defaultPublicKeys)
+        } catch {
+            preconditionFailure("Built-in Lumine pinned public keys failed to load: \(error)")
+        }
+    }()
+
     public let keysByID: [String: Data]
 
     public init(keys: [LuminePublicKeyRecord]) throws {

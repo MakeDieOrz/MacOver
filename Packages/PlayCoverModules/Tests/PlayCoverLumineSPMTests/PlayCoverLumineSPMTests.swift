@@ -879,4 +879,346 @@ struct PlayCoverLumineSPMTests {
         #expect(tcpHealth.status == .ok)
         #expect(tcpManaged.stopGracefully(waitSeconds: 3.0) == 0)
     }
+
+    @Test
+    func productionPinnedTrustStoreContainsCurrentAndNextKeys() throws {
+        let store = LuminePinnedTrustStore.production
+        #expect(store.keysByID.count == 2)
+        let currentKey = try #require(store.keysByID["key-2026-01"])
+        let nextKey = try #require(store.keysByID["key-2026-02"])
+        #expect(currentKey.base64EncodedString() == "5AncTRgBpHR8De80qgHv7FFGlK+0VTQ1mNSBwgqRm6c=")
+        #expect(nextKey.base64EncodedString() == "Elsihr1HVx4k7ssSU+tjO4lSR+orzvKJxnBJFuaCR3g=")
+    }
+
+    @Test
+    func signedIndexOnlineInstallExtractsVerifiesRejectsTamperingAndIsIdempotent() async throws {
+        struct MockFetcher: LumineRuntimeDataFetching {
+            let responses: [String: Data]
+            func fetchData(from url: URL) async throws -> Data {
+                if let data = responses[url.absoluteString] {
+                    return data
+                }
+                throw LumineRuntimeInstallError.downloadFailed(url.absoluteString, statusCode: 404)
+            }
+        }
+
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumine-online-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+        let payloadVersion = "0.2.0-test.1"
+        let versionPayloadDir = workDir
+            .appendingPathComponent("pack/versions/\(payloadVersion)/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: versionPayloadDir, withIntermediateDirectories: true)
+
+        let cSrcURL = workDir.appendingPathComponent("mini_srv.c")
+        let binURL = versionPayloadDir.appendingPathComponent("macover-lumine-server")
+        let cSource = """
+        #include <stdio.h>
+        int main(void) { return 0; }
+        """
+        try Data(cSource.utf8).write(to: cSrcURL)
+
+        let clang = Process()
+        clang.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        clang.arguments = ["-arch", "arm64", cSrcURL.path, "-o", binURL.path]
+        try clang.run()
+        clang.waitUntilExit()
+        try #require(clang.terminationStatus == 0)
+
+        let sign = Process()
+        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        sign.arguments = ["-s", "-", "--options", "runtime", "--force", binURL.path]
+        try sign.run()
+        sign.waitUntilExit()
+        try #require(sign.terminationStatus == 0)
+
+        let exeInfo = try LumineRuntimeVerifier.inspectStaticExecutable(at: binURL)
+        let (binSha, binSize) = try LumineRuntimeVerifier.sha256AndSizeNoFollow(at: binURL.path)
+
+        let archiveURL = workDir.appendingPathComponent("runtime.tar.gz")
+        let tarProc = Process()
+        tarProc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        tarProc.arguments = [
+            "-czf", archiveURL.path,
+            "-C", workDir.appendingPathComponent("pack").path,
+            "versions/\(payloadVersion)"
+        ]
+        try tarProc.run()
+        tarProc.waitUntilExit()
+        try #require(tarProc.terminationStatus == 0)
+        let archiveData = try Data(contentsOf: archiveURL)
+        let (archiveSha, archiveSize) = try LumineRuntimeVerifier.sha256AndSizeNoFollow(at: archiveURL.path)
+
+        let symlinkPackDir = workDir.appendingPathComponent("sympack/versions/\(payloadVersion)/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkPackDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: symlinkPackDir.appendingPathComponent("evil-link").path,
+            withDestinationPath: "/etc/passwd"
+        )
+        let symlinkArchiveURL = workDir.appendingPathComponent("symlink.tar.gz")
+        let symTarProc = Process()
+        symTarProc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        symTarProc.arguments = [
+            "-czf", symlinkArchiveURL.path,
+            "-C", workDir.appendingPathComponent("sympack").path,
+            "versions/\(payloadVersion)"
+        ]
+        try symTarProc.run()
+        symTarProc.waitUntilExit()
+        try #require(symTarProc.terminationStatus == 0)
+        let symlinkArchiveData = try Data(contentsOf: symlinkArchiveURL)
+        let (symlinkArchiveSha, symlinkArchiveSize) = try LumineRuntimeVerifier.sha256AndSizeNoFollow(
+            at: symlinkArchiveURL.path
+        )
+
+        let privKey = Curve25519.Signing.PrivateKey()
+        let keyId = "test-online-key"
+        let trustStore = try LuminePinnedTrustStore(keys: [
+            LuminePublicKeyRecord(
+                keyId: keyId,
+                role: .current,
+                publicKeyBase64: privKey.publicKey.rawRepresentation.base64EncodedString()
+            )
+        ])
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
+        let manifest = LumineRuntimeManifest(
+            id: "lumine",
+            version: payloadVersion,
+            protocolVersion: "1.0",
+            minHostVersion: "1.2.2",
+            keyId: keyId,
+            executables: [LumineManifestExecutable(path: "bin/macover-lumine-server", cdhash: exeInfo.cdhashHex)],
+            files: [LumineManifestFileEntry(
+                path: "bin/macover-lumine-server",
+                sha256: binSha,
+                size: binSize,
+                mode: "0755"
+            )]
+        )
+        let manifestData = try encoder.encode(manifest)
+        let manifestSha = SHA256.hash(data: manifestData).map { String(format: "%02x", $0) }.joined()
+        let manifestSigData = try encoder.encode(LumineSignatureEnvelope(
+            algorithm: "ed25519",
+            keyId: keyId,
+            signature: try privKey.signature(for: manifestData).base64EncodedString()
+        ))
+
+        let base = "https://releases.lumine.test"
+        func makeIndexData(sha: String, size: Int) throws -> (Data, Data) {
+            let entry = LumineReleaseVersionEntry(
+                version: payloadVersion,
+                protocolVersion: "1.0",
+                minHostVersion: "1.2.2",
+                archiveUrl: "\(base)/runtime.tar.gz",
+                archiveSha256: sha,
+                archiveSize: size,
+                manifestUrl: "\(base)/manifest.json",
+                manifestSigUrl: "\(base)/manifest.json.sig",
+                manifestSha256: manifestSha,
+                cdhashes: [exeInfo.cdhashHex],
+                channel: "mock"
+            )
+            let index = LumineReleaseIndex(
+                id: "lumine",
+                keyId: keyId,
+                generatedAt: "2026-12-07T00:00:00Z",
+                notAfter: "2028-12-07T00:00:00Z",
+                latest: payloadVersion,
+                versions: [entry]
+            )
+            let idxData = try encoder.encode(index)
+            let idxSigData = try encoder.encode(LumineSignatureEnvelope(
+                algorithm: "ed25519",
+                keyId: keyId,
+                signature: try privKey.signature(for: idxData).base64EncodedString()
+            ))
+            return (idxData, idxSigData)
+        }
+
+        let (validIdxData, validIdxSigData) = try makeIndexData(sha: archiveSha, size: archiveSize)
+        let runtimeRoot = workDir.appendingPathComponent("Modules/lumine", isDirectory: true)
+        let modelsRoot = workDir.appendingPathComponent("Models", isDirectory: true)
+        let manager = LumineExternalRuntimeManager(
+            runtimeRootURL: runtimeRoot,
+            modelsRootURL: modelsRoot,
+            trustStore: trustStore
+        )
+
+        // 1. Refuse plain HTTP URL.
+        let insecureURL = try #require(URL(string: "http://releases.lumine.test/index.json"))
+        let insecureOpts = LumineExternalRuntimeManager.SignedIndexInstallOptions(
+            channel: .preview,
+            indexURL: insecureURL,
+            hostVersion: "1.3.0-alpha1"
+        )
+        do {
+            _ = try await manager.installFromSignedIndex(
+                options: insecureOpts,
+                fetcher: MockFetcher(responses: [:])
+            )
+            Issue.record("Expected insecureURL error")
+        } catch let err as LumineRuntimeInstallError {
+            #expect(err == .insecureURL(insecureURL.absoluteString))
+        }
+
+        // 2. Reject tampered archive bytes before extraction.
+        var tamperedBytes = archiveData
+        tamperedBytes[0] ^= 0xFF
+        let validIndexURL = try #require(URL(string: "\(base)/index.json"))
+        let validOpts = LumineExternalRuntimeManager.SignedIndexInstallOptions(
+            channel: .preview,
+            indexURL: validIndexURL,
+            hostVersion: "1.3.0-alpha1"
+        )
+        do {
+            _ = try await manager.installFromSignedIndex(
+                options: validOpts,
+                fetcher: MockFetcher(responses: [
+                    "\(base)/index.json": validIdxData,
+                    "\(base)/index.json.sig": validIdxSigData,
+                    "\(base)/manifest.json": manifestData,
+                    "\(base)/manifest.json.sig": manifestSigData,
+                    "\(base)/runtime.tar.gz": tamperedBytes
+                ])
+            )
+            Issue.record("Expected archiveIntegrityMismatch")
+        } catch let err as LumineRuntimeInstallError {
+            if case .archiveIntegrityMismatch = err { } else {
+                Issue.record("Unexpected error for tampered archive: \(err)")
+            }
+        }
+
+        // 3. Reject archive containing a symlink before promoting to versions/.
+        let (symIdxData, symIdxSigData) = try makeIndexData(sha: symlinkArchiveSha, size: symlinkArchiveSize)
+        do {
+            _ = try await manager.installFromSignedIndex(
+                options: validOpts,
+                fetcher: MockFetcher(responses: [
+                    "\(base)/index.json": symIdxData,
+                    "\(base)/index.json.sig": symIdxSigData,
+                    "\(base)/manifest.json": manifestData,
+                    "\(base)/manifest.json.sig": manifestSigData,
+                    "\(base)/runtime.tar.gz": symlinkArchiveData
+                ])
+            )
+            Issue.record("Expected unsafeArchive for symlink tarball")
+        } catch let err as LumineRuntimeInstallError {
+            if case .unsafeArchive = err { } else {
+                Issue.record("Unexpected error for symlink tarball: \(err)")
+            }
+        }
+
+        // 4. Valid signed install extracts, verifies cdhash/Hardened Runtime, flips current.
+        let installed = try await manager.installFromSignedIndex(
+            options: validOpts,
+            fetcher: MockFetcher(responses: [
+                "\(base)/index.json": validIdxData,
+                "\(base)/index.json.sig": validIdxSigData,
+                "\(base)/manifest.json": manifestData,
+                "\(base)/manifest.json.sig": manifestSigData,
+                "\(base)/runtime.tar.gz": archiveData
+            ])
+        )
+        #expect(installed.version == payloadVersion)
+        #expect(installed.cdhashHex == exeInfo.cdhashHex)
+        #expect(try manager.resolveCurrentRuntime(requireHardenedRuntime: true).cdhashHex == exeInfo.cdhashHex)
+
+        // 5. Idempotent re-run does not re-download the archive if existing version passes verification.
+        let idempotent = try await manager.installFromSignedIndex(
+            options: validOpts,
+            fetcher: MockFetcher(responses: [
+                "\(base)/index.json": validIdxData,
+                "\(base)/index.json.sig": validIdxSigData
+            ])
+        )
+        #expect(idempotent == installed)
+    }
+
+    @Test
+    func liveCDNPreviewReleaseDownloadVerifyAndSuspendedLaunchWhenEnabled() async throws {
+        guard ProcessInfo.processInfo.environment["MACOVER_LUMINE_LIVE_CDN_TEST"] == "1" else {
+            return
+        }
+
+        let runtimeRoot = URL(fileURLWithPath: "/tmp/lm-cdn-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        let modelsRoot = runtimeRoot.appendingPathComponent("Models", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: runtimeRoot) }
+
+        let manager = LumineExternalRuntimeManager(
+            runtimeRootURL: runtimeRoot,
+            modelsRootURL: modelsRoot,
+            trustStore: .production
+        )
+        let options = LumineExternalRuntimeManager.SignedIndexInstallOptions(
+            channel: .preview,
+            hostVersion: "1.3.0-alpha1",
+            requireHardenedRuntime: true
+        )
+        let installed = try await manager.installFromSignedIndex(options: options)
+        #expect(installed.version == "0.2.0-mock.1")
+        #expect(installed.cdhashHex == "ec27ea82cd5b599dde624c099dcbae7c606865de")
+
+        let resolved = try manager.resolveCurrentRuntime(requireHardenedRuntime: true)
+        #expect(resolved.cdhashHex == installed.cdhashHex)
+
+        let managed = try LumineSubprocessLauncher.launch(
+            options: LumineSubprocessLauncher.LaunchOptions(
+                runtimeInfo: resolved,
+                runtimeRootURL: runtimeRoot,
+                preferUnixSocket: true,
+                handshakeTimeoutSeconds: 10.0,
+                verifyLiveProcessCDHash: true
+            )
+        )
+        #expect(managed.isRunning)
+        #expect(managed.handshake.unixSocket != nil)
+
+        let client = LumineWireClient(
+            endpoint: managed.endpoint,
+            overrideBearerToken: managed.bearerToken
+        )
+        let health = try await client.health()
+        #expect(health.status == .ok)
+        #expect(health.isProtocolV1Compatible)
+
+        let template = LuminePromptCatalog.recommendedTemplate(forBundleID: "com.miHoYo.Yuanshen")
+        let systemPrompt = LuminePromptCatalog.renderSystemPrompt(
+            template: template,
+            keymap: nil,
+            instruction: "Look around and walk forward"
+        )
+        let colorSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let bmpCtx = try #require(CGContext(
+            data: nil,
+            width: 64,
+            height: 64,
+            bitsPerComponent: 8,
+            bytesPerRow: 64 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ))
+        let srcCG = try #require(bmpCtx.makeImage())
+        let composited = try LumineVirtualCursorCompositor.renderFrame(
+            from: srcCG,
+            preset: .local544p,
+            drawCursor: false
+        )
+
+        let completion = try await client.chatCompletions(
+            systemPrompt: systemPrompt,
+            imageDataURI: composited.dataURI
+        )
+        let rawContent = try #require(completion.choices.first?.message.content)
+        let parsed = try LumineActionParser.parse(rawContent)
+        #expect(parsed.slices.count == LumineActionParser.expectedSliceCount)
+
+        let resetRes = try await client.reset()
+        #expect(resetRes.status == "ok")
+
+        #expect(managed.stopGracefully(waitSeconds: 3.0) == 0)
+    }
 }

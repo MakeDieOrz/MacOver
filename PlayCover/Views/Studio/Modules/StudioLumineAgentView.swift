@@ -243,11 +243,47 @@ struct StudioLumineAgentView: View {
             }
             MCRowDivider()
             MCSettingRow("lumine.runtime.localStatus", detailKey: "lumine.runtime.memoryNote") {
-                if let info = coordinator.runtimeInstallInfo {
-                    MCStatusPill(verbatim: info.version, tone: .positive)
-                } else {
-                    MCStatusPill("lumine.runtime.notInstalled", tone: .neutral)
+                HStack(spacing: MCSpacing.xSmall) {
+                    if let info = coordinator.runtimeInstallInfo {
+                        MCStatusPill(verbatim: info.version, tone: .positive)
+                    } else {
+                        MCStatusPill("lumine.runtime.notInstalled", tone: .neutral)
+                    }
+                    Button {
+                        installLocalRuntime()
+                    } label: {
+                        if coordinator.isInstallingRuntime {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text(
+                                coordinator.runtimeInstallInfo == nil
+                                    ? "lumine.runtime.install"
+                                    : "lumine.runtime.update"
+                            )
+                        }
+                    }
+                    .disabled(coordinator.isInstallingRuntime)
                 }
+            }
+            MCRowDivider()
+            MCSettingRow("lumine.runtime.channel") {
+                Picker("", selection: Binding(
+                    get: { coordinator.selectedRuntimeChannel },
+                    set: { coordinator.selectedRuntimeChannel = $0 }
+                )) {
+                    Text("lumine.runtime.channel.stable").tag(LumineRuntimeChannel.stable)
+                    Text("lumine.runtime.channel.preview").tag(LumineRuntimeChannel.preview)
+                }
+                .labelsHidden()
+                .frame(maxWidth: 180)
+            }
+            if let message = coordinator.runtimeInstallMessage, !message.isEmpty {
+                MCRowDivider()
+                MCNoteRow(
+                    verbatim: message,
+                    tone: coordinator.runtimeInstallInfo != nil ? .positive : .critical
+                )
             }
             MCRowDivider()
             MCNoteRow("lumine.takeover.shortcutNote", tone: .info, systemImage: "hand.raised")
@@ -358,6 +394,17 @@ struct StudioLumineAgentView: View {
             newEndpointToken = ""
         } catch {
             uiErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func installLocalRuntime() {
+        uiErrorMessage = nil
+        Task {
+            do {
+                _ = try await coordinator.installLocalRuntime()
+            } catch {
+                uiErrorMessage = error.localizedDescription
+            }
         }
     }
 }

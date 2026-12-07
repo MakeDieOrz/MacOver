@@ -84,6 +84,37 @@ struct LumineHostIntegrationTests {
 
     @MainActor
     @Test
+    func coordinatorUsesProductionPinnedTrustStoreAndPersistsChannel() throws {
+        let suiteName = "app.makedie.MacOver.lumine.channel.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let secretStore = InMemoryLumineSecretStore()
+        let consentStore = LuminePrivacyConsentStore(userDefaults: defaults)
+        let coordinator = LumineAgentCoordinator(
+            userDefaults: defaults,
+            secretStore: secretStore,
+            consentStore: consentStore
+        )
+
+        #expect(coordinator.runtimeTrustStore == .production)
+        #expect(coordinator.runtimeTrustStore.keysByID["key-2026-01"] != nil)
+        #expect(coordinator.runtimeTrustStore.keysByID["key-2026-02"] != nil)
+        #expect(coordinator.selectedRuntimeChannel == .stable)
+
+        coordinator.selectedRuntimeChannel = .preview
+
+        let reloaded = LumineAgentCoordinator(
+            userDefaults: defaults,
+            secretStore: secretStore,
+            consentStore: consentStore
+        )
+        #expect(reloaded.selectedRuntimeChannel == .preview)
+    }
+
+    @MainActor
+    @Test
     func mcpThinToolsHandleConfirmationStatusVPhoneAndStop() async throws {
         let suiteName = "app.makedie.MacOver.lumine.mcp.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
