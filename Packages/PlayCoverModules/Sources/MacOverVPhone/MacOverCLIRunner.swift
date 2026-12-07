@@ -37,7 +37,7 @@ public struct MCCLIStreams: Sendable {
 }
 
 public enum MacOverCLIRunner {
-    public static let cliVersion = "2.0.0-alpha"
+    public static let cliVersion = "1.2.2"
 
     public static func run() async {
         let manager = MCContainerManager()
@@ -238,14 +238,10 @@ public enum MacOverCLIRunner {
             }
             return 0
         case "pull":
-            guard let spec = rest.first else {
-                throw MCRuntimeError.invalidArguments(
-                    "Usage: macover image pull <spec> [--tag <name:tag>] [--device <model>]"
-                )
-            }
+            var spec: String?
             var tag: String?
-            var device = "iPhone17,1"
-            var index = 1
+            var device = "iPhone17,3"
+            var index = 0
             while index < rest.count {
                 switch rest[index] {
                 case "--tag", "-t":
@@ -259,9 +255,20 @@ public enum MacOverCLIRunner {
                     }
                     device = rest[index]
                 default:
-                    throw MCRuntimeError.invalidArguments("Unknown flag '\(rest[index])'")
+                    if rest[index].hasPrefix("-") {
+                        throw MCRuntimeError.invalidArguments("Unknown flag '\(rest[index])'")
+                    }
+                    guard spec == nil else {
+                        throw MCRuntimeError.invalidArguments("Unexpected extra argument '\(rest[index])'")
+                    }
+                    spec = rest[index]
                 }
                 index += 1
+            }
+            guard let spec else {
+                throw MCRuntimeError.invalidArguments(
+                    "Usage: macover image pull <spec> [--tag <name:tag>] [--device <model>]"
+                )
             }
             let image = try await manager.pullImage(spec: spec, tag: tag, deviceModel: device)
             if format == .json {
@@ -282,12 +289,10 @@ public enum MacOverCLIRunner {
             }
             return 0
         case "save":
-            guard let ref = rest.first else {
-                throw MCRuntimeError.invalidArguments("Usage: macover image save <image> -o <file.tzst> [--max]")
-            }
+            var ref: String?
             var outputPath: String?
             var maxCompression = false
-            var index = 1
+            var index = 0
             while index < rest.count {
                 switch rest[index] {
                 case "-o", "--output":
@@ -297,12 +302,18 @@ public enum MacOverCLIRunner {
                 case "--max":
                     maxCompression = true
                 default:
-                    throw MCRuntimeError.invalidArguments("Unknown flag '\(rest[index])'")
+                    if rest[index].hasPrefix("-") {
+                        throw MCRuntimeError.invalidArguments("Unknown flag '\(rest[index])'")
+                    }
+                    guard ref == nil else {
+                        throw MCRuntimeError.invalidArguments("Unexpected extra argument '\(rest[index])'")
+                    }
+                    ref = rest[index]
                 }
                 index += 1
             }
-            guard let outputPath else {
-                throw MCRuntimeError.invalidArguments("Missing required -o <output.tzst>")
+            guard let ref, let outputPath else {
+                throw MCRuntimeError.invalidArguments("Usage: macover image save <image> -o <file.tzst> [--max]")
             }
             let outURL = URL(fileURLWithPath: (outputPath as NSString).expandingTildeInPath)
             try await manager.saveImage(reference: ref, outputURL: outURL, maxCompression: maxCompression)
@@ -397,6 +408,9 @@ public enum MacOverCLIRunner {
                 if args[index].hasPrefix("-") {
                     throw MCRuntimeError.invalidArguments("Unknown flag '\(args[index])'")
                 }
+                guard contextPath == nil else {
+                    throw MCRuntimeError.invalidArguments("Unexpected extra argument '\(args[index])'")
+                }
                 contextPath = args[index]
             }
             index += 1
@@ -488,6 +502,9 @@ public enum MacOverCLIRunner {
             default:
                 if arg.hasPrefix("-") {
                     throw MCRuntimeError.invalidArguments("Unknown flag '\(arg)'")
+                }
+                guard ref == nil else {
+                    throw MCRuntimeError.invalidArguments("Unexpected extra argument '\(arg)'")
                 }
                 ref = arg
             }
@@ -687,14 +704,22 @@ public enum MacOverCLIRunner {
             throw MCRuntimeError.invalidArguments("Command is required for macover exec.")
         }
         let result = try await manager.exec(containerRef: ctrRef, command: cmdArgs)
+        let exitCode = Int32(result.objectValue?["exit_code"]?.intValue ?? 0)
         if format == .json {
             try printJSON(result, to: streams)
-        } else if let output = result.objectValue?["stdout"]?.stringValue ?? result.stringValue {
-            streams.writeStdout(output + (output.hasSuffix("\n") ? "" : "\n"))
         } else {
-            try printJSON(result, to: streams)
+            if let output = result.objectValue?["stdout"]?.stringValue ?? result.stringValue {
+                if !output.isEmpty {
+                    streams.writeStdout(output + (output.hasSuffix("\n") ? "" : "\n"))
+                }
+            } else {
+                try printJSON(result, to: streams)
+            }
+            if let stderrText = result.objectValue?["stderr"]?.stringValue, !stderrText.isEmpty {
+                streams.writeStderr(stderrText + (stderrText.hasSuffix("\n") ? "" : "\n"))
+            }
         }
-        return 0
+        return exitCode
     }
 
     private static func handleCopy(
@@ -747,6 +772,9 @@ public enum MacOverCLIRunner {
             default:
                 if args[index].hasPrefix("-") {
                     throw MCRuntimeError.invalidArguments("Unknown flag '\(args[index])'")
+                }
+                guard ref == nil else {
+                    throw MCRuntimeError.invalidArguments("Unexpected extra argument '\(args[index])'")
                 }
                 ref = args[index]
             }
@@ -934,20 +962,25 @@ public enum MacOverCLIRunner {
         var filtered: [String] = []
         var index = 0
         while index < args.count {
-            if args[index] == "--format" {
+            let arg = args[index]
+            if arg == "--" {
+                filtered.append(contentsOf: args[index...])
+                break
+            }
+            if arg == "--format" {
                 index += 1
                 guard index < args.count, let parsed = MCOutputFormat(rawValue: args[index].lowercased()) else {
                     throw MCRuntimeError.invalidArguments("Invalid --format (expected table or json).")
                 }
                 format = parsed
-            } else if args[index].hasPrefix("--format=") {
-                let raw = String(args[index].dropFirst("--format=".count)).lowercased()
+            } else if arg.hasPrefix("--format=") {
+                let raw = String(arg.dropFirst("--format=".count)).lowercased()
                 guard let parsed = MCOutputFormat(rawValue: raw) else {
                     throw MCRuntimeError.invalidArguments("Invalid --format (expected table or json).")
                 }
                 format = parsed
             } else {
-                filtered.append(args[index])
+                filtered.append(arg)
             }
             index += 1
         }
@@ -958,7 +991,13 @@ public enum MacOverCLIRunner {
         guard let colonIndex = arg.firstIndex(of: ":") else { return nil }
         let containerRef = String(arg[..<colonIndex])
         let path = String(arg[arg.index(after: colonIndex)...])
-        guard !containerRef.isEmpty, path.hasPrefix("/") else { return nil }
+        guard !containerRef.isEmpty,
+              !containerRef.contains("/"),
+              containerRef != ".",
+              containerRef != "..",
+              path.hasPrefix("/") else {
+            return nil
+        }
         return (containerRef, path)
     }
 

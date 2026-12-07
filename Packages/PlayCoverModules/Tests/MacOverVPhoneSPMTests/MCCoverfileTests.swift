@@ -140,6 +140,23 @@ struct MCCoverfileTests {
         #expect(built3.id != built1.id)
         #expect(driver.snapshot().launches.count == 2)
 
+        // Quoted RUN line + escaped \\ + mid-continuation comment parse accurately
+        let complexCoverfile = """
+        # leading comment
+
+        FROM ios:26.2-jb
+        RUN echo "don't strip quotes" \\
+        # comment inside continuation
+            && echo "done\\\\"
+        """
+        let complexParsed = try MCCoverfileParser.parse(contents: complexCoverfile)
+        #expect(complexParsed.steps.count == 2)
+        if case let .run(cmd) = complexParsed.steps[1].instruction {
+            #expect(cmd.contains("\"don't strip quotes\""))
+        } else {
+            Issue.record("Expected RUN instruction")
+        }
+
         // Failing step cleans up temporary build VM without leaving orphan running containers.
         driver.daemon.mutate { $0.failOnAppsRefresh = true }
         try Data("CA-v3".utf8).write(to: pemURL)

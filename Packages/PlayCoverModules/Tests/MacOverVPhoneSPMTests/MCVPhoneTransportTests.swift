@@ -5,7 +5,7 @@
 
 import Darwin
 import Foundation
-import MacOverVPhone
+@testable import MacOverVPhone
 import Network
 import Synchronization
 import Testing
@@ -194,9 +194,50 @@ struct MCVPhoneTransportTests {
         #expect(swipeCall?.params?["from"] == .array([.number(10), .number(20)]))
         #expect(swipeCall?.params?["to"] == .array([.number(30), .number(40)]))
 
+        let longPressCall = calls.first(where: { $0.method == "input.long_press" })
+        #expect(longPressCall?.params?["seconds"] == .number(1.2))
+        #expect(longPressCall?.params?["duration"] == nil)
+
         let shotCall = calls.first(where: { $0.method == "screen.screenshot" })
         #expect(shotCall?.params?["max_dimension"] == .integer(512))
         #expect(shotCall?.params?["region"]?.objectValue?["height"] == .number(300))
+
+        // IPv6 loopback endpoint brackets cleanly
+        let ipv6Endpoint = try MCVPhoneDaemonEndpoint(host: "::1", port: 1339, token: "tok")
+        let ipv6URL = try ipv6Endpoint.makeURL(path: "/v1/health")
+        #expect(ipv6URL.host == "::1" || ipv6URL.absoluteString.contains("[::1]:1339"))
+
+        // Socket shell output parsing handles non-UTF-8 stdout, signal exit codes, and missing trailers
+        let nonUTF8Reply = Data([0xFF, 0xFE, 0x0A]) + Data("{\"ok\":true,\"signal\":9}\n".utf8)
+        let sigParsed = MCVPhoneSocketClient.parseShellOutput(nonUTF8Reply)
+        #expect(sigParsed.exitCode == 137)
+        #expect(sigParsed.signal == 9)
+
+        let truncatedParsed = MCVPhoneSocketClient.parseShellOutput(Data("partial stdout without trailer".utf8))
+        #expect(truncatedParsed.exitCode == 1)
+    }
+
+    @Test
+    func processExecutorSupportsCancellationWithoutHanging() async throws {
+        let executor = MCProcessVPhoneCLIExecutor()
+        let task = Task {
+            try await executor.run(
+                executableURL: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "sleep 20"],
+                environment: [:],
+                workingDirectory: nil,
+                timeoutSeconds: 30
+            )
+        }
+        try await Task.sleep(nanoseconds: 120_000_000)
+        task.cancel()
+        var cancelled = false
+        do {
+            _ = try await task.value
+        } catch is CancellationError {
+            cancelled = true
+        }
+        #expect(cancelled)
     }
 
     private func bindUnixSocket(at socketPath: String) throws -> Int32 {

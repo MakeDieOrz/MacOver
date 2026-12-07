@@ -46,6 +46,8 @@ public enum MCIPASliceNormalizer {
     private static let cpuTypeARM64: UInt32 = 0x0100_000C
     private static let cpuSubtypeMask: UInt32 = 0x00FF_FFFF
     private static let cpuSubtypeARM64E: UInt32 = 0x0000_0002
+    private static let maxInflatedEntryBytes: UInt64 = 2 * 1024 * 1024 * 1024
+    private static let maxTotalExtractedBytes: UInt64 = 4 * 1024 * 1024 * 1024
 
     private static let ignoredExtensions: Set<String> = [
         "png", "jpg", "jpeg", "gif", "webp", "heic", "svg", "pdf", "mp3", "mp4", "wav", "m4a",
@@ -117,9 +119,13 @@ public enum MCIPASliceNormalizer {
         case .notMachO, .compatible64BitARM64:
             return (data, false)
         case let .needsThinningToARM64(slice):
-            let start = Int(slice.offset)
-            let end = start + Int(slice.size)
-            guard start >= 0, end <= data.count, slice.size >= 32 else {
+            let (endU64, endOverflow) = slice.offset.addingReportingOverflow(slice.size)
+            guard !endOverflow,
+                  let start = Int(exactly: slice.offset),
+                  let end = Int(exactly: endU64),
+                  start >= 0,
+                  end <= data.count,
+                  slice.size >= 32 else {
                 throw MCRuntimeError.invalidArguments("Corrupt Fat arm64 slice bounds in \(displayPath).")
             }
             let sliceData = Data(data[start..<end])
@@ -184,7 +190,8 @@ public enum MCIPASliceNormalizer {
             let size: UInt64 = isFat64
                 ? readUInt64BE(prefix, at: base + 16)
                 : UInt64(readUInt32BE(prefix, at: base + 12))
-            guard size >= 32, offset <= totalFileSize, offset + size <= totalFileSize else {
+            let (sliceEnd, overflow) = offset.addingReportingOverflow(size)
+            guard !overflow, size >= 32, offset <= totalFileSize, sliceEnd <= totalFileSize else {
                 return .notMachO
             }
             slices.append(FatSlice(cpuType: cpu, cpuSubtype: sub, offset: offset, size: size))
@@ -295,10 +302,18 @@ public enum MCIPASliceNormalizer {
             if !analysis.targetsToThin.isEmpty {
                 try fileManager.createDirectory(at: stageDir, withIntermediateDirectories: true)
                 let rawURL = tempDir.appendingPathComponent("raw-extract.bin")
+                var totalExtractedBytes: UInt64 = 0
                 for target in analysis.targetsToThin {
+                    let stagedURL = try validatedStageURL(forEntryPath: target.entry.path, in: stageDir)
+                    let (nextTotal, totalOverflow) = totalExtractedBytes.addingReportingOverflow(
+                        target.entry.uncompressedSize
+                    )
+                    guard !totalOverflow, nextTotal <= maxTotalExtractedBytes else {
+                        throw MCRuntimeError.invalidArguments("IPA extraction exceeded total safety size limit.")
+                    }
                     try? fileManager.removeItem(at: rawURL)
                     try extractEntryToFile(entry: target.entry, from: sourceHandle, destinationURL: rawURL)
-                    let stagedURL = stageDir.appendingPathComponent(target.entry.path)
+                    totalExtractedBytes = nextTotal
                     try extractARM64SliceFromFile(
                         sourceURL: rawURL,
                         slice: target.slice,
@@ -306,7 +321,10 @@ public enum MCIPASliceNormalizer {
                         posixMode: target.entry.posixMode
                     )
                     try? fileManager.removeItem(at: rawURL)
-                    savedBytes += max(0, Int64(target.entry.uncompressedSize) - Int64(target.slice.size))
+                    if target.entry.uncompressedSize >= target.slice.size {
+                        let diff = target.entry.uncompressedSize - target.slice.size
+                        savedBytes += Int64(min(diff, UInt64(Int64.max)))
+                    }
                 }
 
                 let relPaths = analysis.targetsToThin.map(\.entry.path)
@@ -373,8 +391,33 @@ public enum MCIPASliceNormalizer {
             remaining -= UInt64(chunk.count)
         }
 
-        let perms = (posixMode & 0o777) == 0 ? UInt16(0o755) : (posixMode & 0o777)
+        let rawPerms = posixMode & 0o777
+        let perms = rawPerms == 0 ? UInt16(0o755) : rawPerms
         try? fileManager.setAttributes([.posixPermissions: NSNumber(value: perms)], ofItemAtPath: destinationURL.path)
+    }
+
+    static func validatedStageURL(forEntryPath entryPath: String, in stageDir: URL) throws -> URL {
+        guard !entryPath.isEmpty,
+              !entryPath.hasPrefix("/"),
+              !entryPath.contains("\\"),
+              !entryPath.contains("\0") else {
+            throw MCRuntimeError.invalidArguments("Unsafe ZIP entry path '\(entryPath)'.")
+        }
+        let segments = entryPath.split(separator: "/", omittingEmptySubsequences: false)
+        guard !segments.contains(".."), !segments.contains(".") else {
+            throw MCRuntimeError.invalidArguments("ZIP entry path traversal rejected: '\(entryPath)'.")
+        }
+        let canonicalStage = stageDir.standardizedFileURL.resolvingSymlinksInPath()
+        let stagePrefix = canonicalStage.path.hasSuffix("/") ? canonicalStage.path : canonicalStage.path + "/"
+        var candidate = canonicalStage
+        for segment in segments where !segment.isEmpty {
+            candidate.appendPathComponent(String(segment))
+        }
+        let canonicalCandidate = candidate.standardizedFileURL.resolvingSymlinksInPath()
+        guard canonicalCandidate.path.hasPrefix(stagePrefix) else {
+            throw MCRuntimeError.invalidArguments("ZIP entry escapes staging directory: '\(entryPath)'.")
+        }
+        return canonicalCandidate
     }
 
     private static func runZipUpdate(archiveURL: URL, paths: [String], workingDirectory: URL) throws {
@@ -402,12 +445,15 @@ public enum MCIPASliceNormalizer {
         proc.arguments = arguments
         proc.currentDirectoryURL = workingDirectory
         let errPipe = Pipe()
-        proc.standardOutput = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
         proc.standardError = errPipe
         try proc.run()
+        try? errPipe.fileHandleForWriting.close()
+        let errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+        try? errPipe.fileHandleForReading.close()
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
-            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let errText = String(data: errData, encoding: .utf8) ?? ""
             throw MCRuntimeError.commandFailed(binary: "zip", exitCode: proc.terminationStatus, stderr: errText)
         }
     }
@@ -459,11 +505,15 @@ public enum MCIPASliceNormalizer {
             }
         }
 
-        guard cdOffset + cdSize <= fileSize,
-              let cdData = readSlice(from: handle, offset: cdOffset, count: Int(cdSize)) else {
+        let (cdEnd, cdOverflow) = cdOffset.addingReportingOverflow(cdSize)
+        guard !cdOverflow,
+              cdEnd <= fileSize,
+              let exactCDSize = Int(exactly: cdSize),
+              let exactEntryCount = Int(exactly: entryCount),
+              let cdData = readSlice(from: handle, offset: cdOffset, count: exactCDSize) else {
             return nil
         }
-        return parseCentralDirectory(cdData, expectedCount: Int(entryCount))
+        return parseCentralDirectory(cdData, expectedCount: exactEntryCount)
     }
 
     private static func locateEOCD(in tail: Data) -> Int? {
@@ -566,7 +616,11 @@ public enum MCIPASliceNormalizer {
         }
         let nameLen = UInt64(readUInt16LE(lfh, at: 26))
         let extraLen = UInt64(readUInt16LE(lfh, at: 28))
-        return entry.localHeaderOffset + 30 + nameLen + extraLen
+        let (off1, o1) = entry.localHeaderOffset.addingReportingOverflow(30)
+        let (off2, o2) = off1.addingReportingOverflow(nameLen)
+        let (off3, o3) = off2.addingReportingOverflow(extraLen)
+        guard !o1, !o2, !o3 else { return nil }
+        return off3
     }
 
     private static func peekEntryPrefix(
@@ -648,6 +702,9 @@ public enum MCIPASliceNormalizer {
 
         try handle.seek(toOffset: dataOffset)
         if entry.compressionMethod == 0 {
+            guard entry.compressedSize <= maxInflatedEntryBytes else {
+                throw MCRuntimeError.invalidArguments("ZIP entry '\(entry.path)' exceeds size limit.")
+            }
             try copyBytes(from: handle, to: outHandle, totalBytes: entry.compressedSize)
             return
         }
@@ -664,6 +721,9 @@ public enum MCIPASliceNormalizer {
         to outHandle: FileHandle,
         totalBytes: UInt64
     ) throws {
+        guard totalBytes <= maxInflatedEntryBytes else {
+            throw MCRuntimeError.invalidArguments("Stored ZIP entry exceeds maximum size limit.")
+        }
         var remaining = totalBytes
         while remaining > 0 {
             let chunkSize = Int(min(remaining, 1_048_576))
@@ -704,11 +764,20 @@ public enum MCIPASliceNormalizer {
         defer { dstBuffer.deallocate() }
 
         var remaining = compressedBytes
+        var totalWritten: UInt64 = 0
         var status = COMPRESSION_STATUS_OK
 
         while status == COMPRESSION_STATUS_OK {
             let toRead = Int(min(remaining, 262_144))
-            let chunk = toRead > 0 ? (try inHandle.read(upToCount: toRead) ?? Data()) : Data()
+            let chunk: Data
+            if toRead > 0 {
+                guard let readData = try inHandle.read(upToCount: toRead), !readData.isEmpty else {
+                    throw MCRuntimeError.invalidArguments("Unexpected EOF reading deflated ZIP entry.")
+                }
+                chunk = readData
+            } else {
+                chunk = Data()
+            }
             remaining -= UInt64(chunk.count)
             let flags = remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
 
@@ -723,6 +792,11 @@ public enum MCIPASliceNormalizer {
                     status = compression_stream_process(&stream, flags)
                     let produced = dstCap - stream.dst_size
                     if produced > 0 {
+                        let (nextTotal, overflow) = totalWritten.addingReportingOverflow(UInt64(produced))
+                        guard !overflow, nextTotal <= maxInflatedEntryBytes else {
+                            throw MCRuntimeError.invalidArguments("Deflated ZIP entry exceeded safety size limit.")
+                        }
+                        totalWritten = nextTotal
                         let outSlice = Data(bytesNoCopy: dstBuffer, count: produced, deallocator: .none)
                         try outHandle.write(contentsOf: outSlice)
                     }

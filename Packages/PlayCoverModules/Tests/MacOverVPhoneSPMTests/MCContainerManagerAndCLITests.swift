@@ -4,7 +4,7 @@
 //
 
 import Foundation
-import MacOverVPhone
+@testable import MacOverVPhone
 import Synchronization
 import Testing
 
@@ -803,5 +803,67 @@ struct MCContainerManagerAndCLITests {
         #expect(socketRequests.contains {
             $0.payload["t"] == .string("key") && $0.payload["name"] == .string("home")
         })
+
+        // Wave 2 hardening regressions:
+        // 1. MCIPASliceNormalizer rejects zip-slip paths
+        let stageDir = workspace.rootURL.appendingPathComponent("stage", isDirectory: true)
+        #expect(throws: MCRuntimeError.self) {
+            _ = try MCIPASliceNormalizer.validatedStageURL(forEntryPath: "../evil", in: stageDir)
+        }
+        #expect(throws: MCRuntimeError.self) {
+            _ = try MCIPASliceNormalizer.validatedStageURL(forEntryPath: "/etc/passwd", in: stageDir)
+        }
+
+        // 2. extractFormatFlag stops at `--` and propagates exec exit codes
+        let failExecDriver = FakeContainerBackendDriver(vphoneRootURL: workspace.vphoneRootURL)
+        let cliStore = MCContainerStore(runtimeRootURL: workspace.rootURL.appendingPathComponent("cli-rt"))
+        let cliMgr = MCContainerManager(
+            toolchain: workspace.makeToolchain(),
+            store: cliStore,
+            driver: failExecDriver,
+            preflightService: MCHostPreflightService(toolchain: workspace.makeToolchain()),
+            allocatePort: { 19_861 },
+            generateToken: { String(repeating: "e", count: 64) }
+        )
+        let rec = MCContainerRecord(
+            id: "ctr-cli-wave2",
+            name: "w2-box",
+            imageID: "img-w2",
+            imageReference: "ios:latest",
+            vmName: "ctr-cli-wave2",
+            state: .running,
+            mode: .headless,
+            cpu: 2,
+            memoryMB: 2048,
+            diskGB: 16,
+            apiPort: 19_861,
+            socketPath: failExecDriver.socketPath(forVMNamed: "ctr-cli-wave2"),
+            labels: [:],
+            createdAt: Date()
+        )
+        try cliStore.saveContainer(rec)
+        try cliStore.writeRuntimeToken(String(repeating: "e", count: 64), forContainerID: rec.id)
+
+        // Pass `--format=bogus` AFTER `--`: must reach guest shell without triggering CLI flag parse error
+        let stdoutBuf = Mutex("")
+        let stderrBuf = Mutex("")
+        let streams = MCCLIStreams(
+            writeStdout: { s in stdoutBuf.withLock { $0 += s } },
+            writeStderr: { s in stderrBuf.withLock { $0 += s } }
+        )
+        failExecDriver.fakeSocket.mutate {
+            $0.shellExitCode = 7
+        }
+        let execCode = await MacOverCLIRunner.run(
+            arguments: ["exec", "w2-box", "--", "tool", "--format=bogus"],
+            manager: cliMgr,
+            streams: streams
+        )
+        #expect(execCode == 1)
+        #expect(failExecDriver.fakeSocket.snapshot().shellCommands.last?.contains("--format=bogus") == true)
+
+        // Re-verify store reloads across separate MCContainerStore instances (flock + disk reload)
+        let secondStoreInstance = MCContainerStore(runtimeRootURL: workspace.rootURL.appendingPathComponent("cli-rt"))
+        #expect(try secondStoreInstance.resolveContainer("w2-box").id == rec.id)
     }
 }

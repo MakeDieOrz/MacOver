@@ -69,6 +69,8 @@ public extension MCVPhoneSocketControlling {
 }
 
 public final class MCVPhoneSocketClient: MCVPhoneSocketControlling, Sendable {
+    public static let maxResponseBytes = 4 * 1024 * 1024
+
     public init() {}
 
     public func ping(socketPath: String) throws -> Bool {
@@ -88,25 +90,34 @@ public final class MCVPhoneSocketClient: MCVPhoneSocketControlling, Sendable {
         payload: [String: MCJSONValue],
         timeoutSeconds: TimeInterval = 10
     ) throws -> MCJSONValue {
-        let fd = try connectUnixSocket(socketPath: socketPath)
+        let fd = try connectUnixSocket(socketPath: socketPath, timeoutSeconds: timeoutSeconds)
         defer { Darwin.close(fd) }
 
         var requestData = try JSONEncoder().encode(MCJSONValue.object(payload))
         requestData.append(0x0A)
         try writeAll(requestData, to: fd)
 
-        let timeoutMs = Int32(max(100, Int(timeoutSeconds * 1000)))
+        let effectiveTimeout = max(0.1, timeoutSeconds)
+        let deadline = Date().addingTimeInterval(effectiveTimeout)
         var responseData = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
 
         while true {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else {
+                throw MCRuntimeError.socketError("Timed out waiting for vphone.sock response")
+            }
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let pollStatus = Darwin.poll(&pfd, 1, timeoutMs)
+            let waitMs = Int32(max(10, min(Int(remaining * 1000), 60_000)))
+            let pollStatus = Darwin.poll(&pfd, 1, waitMs)
             if pollStatus < 0 {
                 if errno == EINTR { continue }
                 throw MCRuntimeError.socketError("poll() failed with errno \(errno)")
             }
             if pollStatus == 0 {
+                if deadline.timeIntervalSinceNow > 0 {
+                    continue
+                }
                 throw MCRuntimeError.socketError("Timed out waiting for vphone.sock response")
             }
 
@@ -117,6 +128,9 @@ public final class MCVPhoneSocketClient: MCVPhoneSocketControlling, Sendable {
             }
             if bytesRead == 0 {
                 break
+            }
+            if responseData.count + bytesRead > Self.maxResponseBytes {
+                throw MCRuntimeError.socketError("vphone.sock response exceeded \(Self.maxResponseBytes) byte limit")
             }
             responseData.append(contentsOf: buffer[0..<bytesRead])
             if let newlineIdx = responseData.firstIndex(of: 0x0A) {
@@ -142,7 +156,8 @@ public final class MCVPhoneSocketClient: MCVPhoneSocketControlling, Sendable {
             throw MCRuntimeError.invalidArguments("Shell command cannot be empty.")
         }
 
-        let fd = try connectUnixSocket(socketPath: socketPath)
+        let effectiveTimeout = max(1.0, timeoutSeconds)
+        let fd = try connectUnixSocket(socketPath: socketPath, timeoutSeconds: effectiveTimeout)
         defer { Darwin.close(fd) }
 
         var header: [String: MCJSONValue] = ["t": .string("shell")]
@@ -157,7 +172,7 @@ public final class MCVPhoneSocketClient: MCVPhoneSocketControlling, Sendable {
         try writeAll(Data(scriptLine.utf8), to: fd)
         Darwin.shutdown(fd, SHUT_WR)
 
-        let deadline = Date().addingTimeInterval(max(1, timeoutSeconds))
+        let deadline = Date().addingTimeInterval(effectiveTimeout)
         var rawData = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
 
@@ -174,6 +189,9 @@ public final class MCVPhoneSocketClient: MCVPhoneSocketControlling, Sendable {
                 throw MCRuntimeError.socketError("poll() failed with errno \(errno)")
             }
             if pollStatus == 0 {
+                if deadline.timeIntervalSinceNow > 0 {
+                    continue
+                }
                 throw MCRuntimeError.commandTimedOut(binary: "vphone.sock/shell", seconds: timeoutSeconds)
             }
 
@@ -185,29 +203,67 @@ public final class MCVPhoneSocketClient: MCVPhoneSocketControlling, Sendable {
             if bytesRead == 0 {
                 break
             }
+            if rawData.count + bytesRead > Self.maxResponseBytes {
+                throw MCRuntimeError.socketError(
+                    "vphone.sock/shell output exceeded \(Self.maxResponseBytes) byte limit"
+                )
+            }
             rawData.append(contentsOf: buffer[0..<bytesRead])
         }
 
         return Self.parseShellOutput(rawData)
     }
 
-    private static func parseShellOutput(_ data: Data) -> MCVPhoneShellResult {
-        let text = String(data: data, encoding: .utf8) ?? ""
-        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        while let last = lines.last, last.isEmpty {
-            lines.removeLast()
+    private static func decodeLossyUTF8(_ data: Data) -> String {
+        if let valid = String(data: data, encoding: .utf8) {
+            return valid
+        }
+        var output = ""
+        output.reserveCapacity(data.count)
+        var decoder = UTF8()
+        var iterator = data.makeIterator()
+        while true {
+            switch decoder.decode(&iterator) {
+            case let .scalarValue(scalar):
+                output.unicodeScalars.append(scalar)
+            case .emptyInput:
+                return output
+            case .error:
+                output.append("\u{FFFD}")
+            }
+        }
+    }
+
+    static func parseShellOutput(_ data: Data) -> MCVPhoneShellResult {
+        var trimmed = data
+        while trimmed.last == 0x0A || trimmed.last == 0x0D {
+            trimmed.removeLast()
         }
 
-        if let lastLine = lines.last,
-           let jsonData = lastLine.data(using: .utf8),
-           let trailer = try? JSONDecoder().decode(MCJSONValue.self, from: jsonData).objectValue,
-           trailer["ok"]?.boolValue != nil {
-            lines.removeLast()
-            let outputText = lines.joined(separator: "\n")
-            if trailer["ok"]?.boolValue == true {
-                let exitCode = Int32(trailer["exit"]?.intValue ?? 0)
+        let stdoutData: Data
+        let trailerData: Data
+        if let lastNewline = trimmed.lastIndex(of: 0x0A) {
+            stdoutData = Data(trimmed[..<lastNewline])
+            let afterIdx = trimmed.index(after: lastNewline)
+            trailerData = Data(trimmed[afterIdx...])
+        } else {
+            stdoutData = Data()
+            trailerData = trimmed
+        }
+
+        if let trailer = try? JSONDecoder().decode(MCJSONValue.self, from: trailerData).objectValue,
+           let okFlag = trailer["ok"]?.boolValue {
+            let outputText = decodeLossyUTF8(stdoutData)
+            if okFlag {
                 let signal = trailer["signal"]?.intValue.map { Int32($0) }
-                return MCVPhoneShellResult(output: outputText, exitCode: exitCode, signal: signal)
+                let rawExit = Int32(trailer["exit"]?.intValue ?? 0)
+                let effectiveExit: Int32
+                if let signal, signal > 0 {
+                    effectiveExit = rawExit != 0 ? rawExit : (128 + signal)
+                } else {
+                    effectiveExit = rawExit
+                }
+                return MCVPhoneShellResult(output: outputText, exitCode: effectiveExit, signal: signal)
             } else {
                 let errMsg = trailer["error"]?.stringValue ?? "Guest shell error"
                 let combined = outputText.isEmpty ? errMsg : "\(outputText)\n\(errMsg)"
@@ -215,10 +271,11 @@ public final class MCVPhoneSocketClient: MCVPhoneSocketControlling, Sendable {
             }
         }
 
-        return MCVPhoneShellResult(output: text, exitCode: 0, signal: nil)
+        let fallbackText = decodeLossyUTF8(data)
+        return MCVPhoneShellResult(output: fallbackText, exitCode: 1, signal: nil)
     }
 
-    private func connectUnixSocket(socketPath: String) throws -> Int32 {
+    private func connectUnixSocket(socketPath: String, timeoutSeconds: TimeInterval) throws -> Int32 {
         let pathBytes = Array(socketPath.utf8)
         let maxSunPath = MemoryLayout.size(ofValue: sockaddr_un().sun_path)
         guard !pathBytes.isEmpty, pathBytes.count < maxSunPath else {
@@ -229,6 +286,19 @@ public final class MCVPhoneSocketClient: MCVPhoneSocketControlling, Sendable {
         guard fd >= 0 else {
             throw MCRuntimeError.socketError("socket() failed with errno \(errno)")
         }
+
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_NOSIGPIPE,
+            &noSigPipe,
+            socklen_t(MemoryLayout<Int32>.size)
+        )
+        let clampedSec = max(1, Int(ceil(timeoutSeconds)))
+        var tv = timeval(tv_sec: clampedSec, tv_usec: 0)
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)

@@ -119,134 +119,161 @@ public final class MCCoverfileBuilder: Sendable {
         )
 
         var buildVMStopped = true
-        var buildVMPromotedToImage = false
         let tempTokenID = "build-\(UUID().uuidString.lowercased())"
 
-        defer {
+        func cleanupTempBuildVM() async {
             store.removeRuntimeToken(forContainerID: tempTokenID)
-            if !buildVMPromotedToImage {
-                let driverRef = self.driver
-                let vmToCleanup = tempVMName
-                let wasRunning = !buildVMStopped
-                Task.detached(priority: .utility) {
-                    if wasRunning {
-                        try? await driverRef.stopVM(vmName: vmToCleanup)
-                    }
-                    try? await driverRef.deleteVM(vmName: vmToCleanup)
-                }
+            if !buildVMStopped {
+                try? await driver.stopVM(vmName: tempVMName)
+                buildVMStopped = true
             }
+            try? await driver.deleteVM(vmName: tempVMName)
         }
 
-        if requiresGuestExecution {
-            let port = try allocatePort()
-            let token = try generateToken()
-            try store.writeRuntimeToken(token, forContainerID: tempTokenID)
-            try await driver.launchVM(
-                MCVMLaunchRequest(
-                    vmName: tempVMName,
-                    mode: .headless,
-                    cpu: buildCPU,
-                    memoryMB: buildMemory,
-                    apiPort: port,
-                    apiToken: token
+        do {
+            if requiresGuestExecution {
+                let port = try allocatePort()
+                let token = try generateToken()
+                try store.writeRuntimeToken(token, forContainerID: tempTokenID)
+                try await driver.launchVM(
+                    MCVMLaunchRequest(
+                        vmName: tempVMName,
+                        mode: .headless,
+                        cpu: buildCPU,
+                        memoryMB: buildMemory,
+                        apiPort: port,
+                        apiToken: token
+                    )
                 )
-            )
-            buildVMStopped = false
+                buildVMStopped = false
 
-            let daemon = try driver.daemonClient(port: port, token: token)
-            try await waitForDaemonHealth(daemon, timeoutSeconds: 120)
+                let daemon = try driver.daemonClient(port: port, token: token)
+                try await waitForDaemonHealth(daemon, timeoutSeconds: 120)
 
-            for (offset, step) in remainingSteps.enumerated() {
-                let globalIdx = startIndex + offset
-                onProgress?(MCBuildProgressEvent(
-                    stepIndex: globalIdx + 1,
-                    totalSteps: coverfile.steps.count,
-                    instruction: step.instruction.canonicalText,
-                    cached: false
-                ))
+                for (offset, step) in remainingSteps.enumerated() {
+                    let globalIdx = startIndex + offset
+                    onProgress?(MCBuildProgressEvent(
+                        stepIndex: globalIdx + 1,
+                        totalSteps: coverfile.steps.count,
+                        instruction: step.instruction.canonicalText,
+                        cached: false
+                    ))
 
-                switch step.instruction {
-                case .from, .device, .resources, .label, .entrypointApp:
-                    break
-                case let .caTrust(relPath):
-                    let pemURL = try MCCoverfileParser.resolveContextURL(relativePath: relPath, in: contextDirectory)
-                    let pemData = try Data(contentsOf: pemURL)
-                    try await daemon.installCA(pemData: pemData, admin: false)
-                case let .ipa(relPath):
-                    let ipaURL = try MCCoverfileParser.resolveContextURL(relativePath: relPath, in: contextDirectory)
-                    let prepared = try MCIPASliceNormalizer.prepareInstallableIPA(from: ipaURL)
-                    defer { prepared.cleanup() }
-                    _ = try await daemon.appInstall(localIPAURL: prepared.url)
-                case let .copy(srcRel, guestDst):
-                    let srcURL = try MCCoverfileParser.resolveContextURL(relativePath: srcRel, in: contextDirectory)
-                    try await daemon.uploadFile(localURL: srcURL, guestPath: guestDst)
-                case let .setting(domain, key, value):
-                    _ = try await daemon.settingSet(
-                        domain: domain,
-                        key: key,
-                        value: .string(value),
-                        type: nil
-                    )
-                case let .run(command):
-                    _ = try await MCGuestCommandRouter.runShellString(
-                        command,
-                        socketPath: driver.socketPath(forVMNamed: tempVMName),
-                        socketClient: driver.socketClient(),
-                        daemon: daemon
-                    )
+                    switch step.instruction {
+                    case .from, .device, .resources, .label, .entrypointApp:
+                        break
+                    case let .caTrust(relPath):
+                        let pemURL = try MCCoverfileParser.resolveContextURL(
+                            relativePath: relPath,
+                            in: contextDirectory
+                        )
+                        let pemData = try Data(contentsOf: pemURL)
+                        try await daemon.installCA(pemData: pemData, admin: false)
+                    case let .ipa(relPath):
+                        let ipaURL = try MCCoverfileParser.resolveContextURL(
+                            relativePath: relPath,
+                            in: contextDirectory
+                        )
+                        let prepared = try MCIPASliceNormalizer.prepareInstallableIPA(from: ipaURL)
+                        defer { prepared.cleanup() }
+                        _ = try await daemon.appInstall(localIPAURL: prepared.url)
+                    case let .copy(srcRel, guestDst):
+                        let srcURL = try MCCoverfileParser.resolveContextURL(relativePath: srcRel, in: contextDirectory)
+                        try await daemon.uploadFile(localURL: srcURL, guestPath: guestDst)
+                    case let .setting(domain, key, value):
+                        _ = try await daemon.settingSet(
+                            domain: domain,
+                            key: key,
+                            value: .string(value),
+                            type: nil
+                        )
+                    case let .run(command):
+                        _ = try await MCGuestCommandRouter.runShellString(
+                            command,
+                            socketPath: driver.socketPath(forVMNamed: tempVMName),
+                            socketClient: driver.socketClient(),
+                            daemon: daemon
+                        )
+                    }
+                }
+
+                try await driver.stopVM(vmName: tempVMName)
+                buildVMStopped = true
+            } else {
+                for (offset, step) in remainingSteps.enumerated() {
+                    onProgress?(MCBuildProgressEvent(
+                        stepIndex: startIndex + offset + 1,
+                        totalSteps: coverfile.steps.count,
+                        instruction: step.instruction.canonicalText,
+                        cached: false
+                    ))
                 }
             }
 
-            try await driver.stopVM(vmName: tempVMName)
-            buildVMStopped = true
-        } else {
-            for (offset, step) in remainingSteps.enumerated() {
-                onProgress?(MCBuildProgressEvent(
-                    stepIndex: startIndex + offset + 1,
-                    totalSteps: coverfile.steps.count,
-                    instruction: step.instruction.canonicalText,
-                    cached: false
-                ))
+            let imageID = finalDigest
+            let imageVMDirName = "img-\(String(imageID.prefix(12)))"
+            let finalVMPath = driver.machinesDirectoryURL
+                .appendingPathComponent(imageVMDirName, isDirectory: true)
+            let tempVMPath = driver.machinesDirectoryURL
+                .appendingPathComponent(tempVMName, isDirectory: true)
+
+            try stripVolatileArtifacts(inVMDirectory: tempVMPath)
+            let fm = FileManager.default
+            if fm.fileExists(atPath: tempVMPath.path) {
+                try replaceDirectoryAtomically(at: finalVMPath, with: tempVMPath, fileManager: fm)
             }
+            store.removeRuntimeToken(forContainerID: tempTokenID)
+
+            var mergedLabels = currentImage.labels
+            for (k, v) in coverfile.labels {
+                mergedLabels[k] = v
+            }
+
+            let newImage = MCImageRecord(
+                id: imageID,
+                references: [normalizedTag],
+                baseSpec: baseImage.baseSpec,
+                deviceModel: buildDevice,
+                vmDirName: imageVMDirName,
+                parentImageID: currentImage.id,
+                layerDigest: finalDigest,
+                labels: mergedLabels,
+                entrypointApp: coverfile.entrypointApp ?? currentImage.entrypointApp,
+                defaultCPU: buildCPU,
+                defaultMemoryMB: buildMemory,
+                defaultDiskGB: buildDisk,
+                createdAt: Date()
+            )
+            try store.saveImage(newImage)
+            try store.recordBuildCache(layerDigest: finalDigest, imageID: imageID)
+            return newImage
+        } catch {
+            await cleanupTempBuildVM()
+            throw error
         }
+    }
 
-        let imageID = finalDigest
-        let imageVMDirName = "img-\(String(imageID.prefix(12)))"
-        let finalVMPath = driver.machinesDirectoryURL
-            .appendingPathComponent(imageVMDirName, isDirectory: true)
-        let tempVMPath = driver.machinesDirectoryURL
-            .appendingPathComponent(tempVMName, isDirectory: true)
-
-        try stripVolatileArtifacts(inVMDirectory: tempVMPath)
-        let fm = FileManager.default
-        if fm.fileExists(atPath: tempVMPath.path) && !fm.fileExists(atPath: finalVMPath.path) {
-            try fm.moveItem(at: tempVMPath, to: finalVMPath)
+    private func replaceDirectoryAtomically(
+        at finalURL: URL,
+        with stagedURL: URL,
+        fileManager: FileManager
+    ) throws {
+        guard fileManager.fileExists(atPath: finalURL.path) else {
+            try fileManager.moveItem(at: stagedURL, to: finalURL)
+            return
         }
-        buildVMPromotedToImage = true
-
-        var mergedLabels = currentImage.labels
-        for (k, v) in coverfile.labels {
-            mergedLabels[k] = v
+        let backupURL = finalURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(finalURL.lastPathComponent).bak-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.moveItem(at: finalURL, to: backupURL)
+        do {
+            try fileManager.moveItem(at: stagedURL, to: finalURL)
+            try? fileManager.removeItem(at: backupURL)
+        } catch {
+            if !fileManager.fileExists(atPath: finalURL.path) {
+                try? fileManager.moveItem(at: backupURL, to: finalURL)
+            }
+            throw error
         }
-
-        let newImage = MCImageRecord(
-            id: imageID,
-            references: [normalizedTag],
-            baseSpec: baseImage.baseSpec,
-            deviceModel: buildDevice,
-            vmDirName: imageVMDirName,
-            parentImageID: currentImage.id,
-            layerDigest: finalDigest,
-            labels: mergedLabels,
-            entrypointApp: coverfile.entrypointApp ?? currentImage.entrypointApp,
-            defaultCPU: buildCPU,
-            defaultMemoryMB: buildMemory,
-            defaultDiskGB: buildDisk,
-            createdAt: Date()
-        )
-        try store.saveImage(newImage)
-        try store.recordBuildCache(layerDigest: finalDigest, imageID: imageID)
-        return newImage
     }
 
     private func computeStepDigest(
@@ -277,7 +304,8 @@ public final class MCCoverfileBuilder: Sendable {
     ) async throws {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
-            if (try? await daemon.health()) == true {
+            if (try? await daemon.health()) == true,
+               (try? await daemon.methodsList()) != nil {
                 return
             }
             try await Task.sleep(nanoseconds: 500_000_000)

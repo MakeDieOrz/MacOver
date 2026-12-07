@@ -197,8 +197,19 @@ public final class MCVPhoneBackendDriver: MCContainerBackendDriver, Sendable {
         let resolvedVersion = (request.iphoneVersion?.isEmpty == false)
             ? request.iphoneVersion
             : parsed.iphoneVersion
-        let resolvedBootstrap = (request.bootstrap?.isEmpty == false) ? request.bootstrap : nil
+        let resolvedBootstrap: String?
+        if let explicit = request.bootstrap, !explicit.isEmpty {
+            resolvedBootstrap = explicit
+        } else if parsed.wantsBootstrap {
+            resolvedBootstrap = "roothide"
+        } else {
+            resolvedBootstrap = nil
+        }
+        let activeBundleSource = (try? toolchain.resolveActiveBundle())?.source
+        let hasUserSelectedBundle = activeBundleSource == .explicitSelection
+            || ProcessInfo.processInfo.environment["MACOVER_VPHONE_BUNDLE"] != nil
         let canUseLaunchpad = launchpadCLIURL != nil
+            && !hasUserSelectedBundle
             && parsed.explicitTemplate == nil
             && resolvedVersion == nil
             && request.iphoneBuild == nil
@@ -509,7 +520,7 @@ public final class MCVPhoneBackendDriver: MCContainerBackendDriver, Sendable {
 /// Shared guest command router: routes `uicache` to `apps.refresh`, `ps`/`launchctl`/`log` to `processes.spawn`,
 /// and general shell commands to `vphone.sock` (`{"t":"shell"}`).
 enum MCGuestCommandRouter {
-    private static let shellMetaCharacters = CharacterSet(charactersIn: "&|;><$`\n")
+    private static let shellMetaCharacters = CharacterSet(charactersIn: "&|;><$`\n\"'\\")
 
     static func runShellString(
         _ command: String,

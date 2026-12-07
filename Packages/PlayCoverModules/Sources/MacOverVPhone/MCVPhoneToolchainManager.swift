@@ -110,6 +110,7 @@ public final class MCVPhoneToolchainManager: Sendable {
         }
 
         let systemCandidates: [URL] = [
+            URL(fileURLWithPath: "/Applications/vphone-launchpad.app/Contents/Resources/VPhone.bundle"),
             URL(fileURLWithPath: "/Applications/VPhoneLaunchpad.app/Contents/Resources/VPhone.bundle"),
             URL(fileURLWithPath: "/Applications/VPhone.bundle"),
             URL(fileURLWithPath: "/opt/homebrew/bin/vphone-cli"),
@@ -167,6 +168,7 @@ public final class MCVPhoneToolchainManager: Sendable {
         }
 
         for candidate in [
+            URL(fileURLWithPath: "/Applications/vphone-launchpad.app/Contents/Resources/VPhone.bundle"),
             URL(fileURLWithPath: "/Applications/VPhoneLaunchpad.app/Contents/Resources/VPhone.bundle"),
             URL(fileURLWithPath: "/Applications/VPhone.bundle"),
             URL(fileURLWithPath: "/opt/homebrew/bin/vphone-cli"),
@@ -253,8 +255,12 @@ public final class MCVPhoneToolchainManager: Sendable {
             guard fileManager.isExecutableFile(atPath: standardized.path) else {
                 throw MCRuntimeError.invalidBundlePath(standardized.path)
             }
-            cliURL = standardized
-            let parent = standardized.deletingLastPathComponent()
+            var leafStat = Darwin.stat()
+            let isLeafSymlink = Darwin.lstat(standardized.path, &leafStat) == 0
+                && (leafStat.st_mode & S_IFMT) == S_IFLNK
+            let effectiveCLI = isLeafSymlink ? standardized.resolvingSymlinksInPath() : standardized
+            cliURL = effectiveCLI
+            let parent = effectiveCLI.deletingLastPathComponent()
             if parent.lastPathComponent == "MacOS",
                parent.deletingLastPathComponent().lastPathComponent == "Contents" {
                 bundleURL = parent.deletingLastPathComponent().deletingLastPathComponent()
@@ -298,7 +304,10 @@ public final class MCVPhoneToolchainManager: Sendable {
         }
 
         var items: [MCVPhoneBundleInfo] = []
-        for entry in entries.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
+        let sortedEntries = entries.sorted {
+            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending
+        }
+        for entry in sortedEntries {
             if let info = try? inspectBundle(at: entry, source: source) {
                 items.append(info)
                 continue

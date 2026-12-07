@@ -7,6 +7,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import Security
+import Synchronization
 
 public final class MCContainerManager: Sendable {
     public let toolchain: MCVPhoneToolchainManager
@@ -16,6 +17,7 @@ public final class MCContainerManager: Sendable {
     private let builder: MCCoverfileBuilder
     private let allocatePort: @Sendable () throws -> UInt16
     private let generateToken: @Sendable () throws -> String
+    private let activeBootingIDs = Mutex<Set<String>>([])
 
     public convenience init(
         toolchain: MCVPhoneToolchainManager = MCVPhoneToolchainManager(),
@@ -87,7 +89,7 @@ public final class MCContainerManager: Sendable {
     public func pullImage(
         spec: String,
         tag: String? = nil,
-        deviceModel: String = "iPhone17,1",
+        deviceModel: String = "iPhone17,3",
         cpu: Int = 6,
         memoryMB: Int = 6144,
         diskGB: Int = 64
@@ -192,7 +194,7 @@ public final class MCContainerManager: Sendable {
             id: archiveHash,
             references: [normalizedTag],
             baseSpec: "imported",
-            deviceModel: "iPhone17,1",
+            deviceModel: "iPhone17,3",
             vmDirName: vmDirName,
             parentImageID: nil,
             layerDigest: archiveHash,
@@ -300,6 +302,9 @@ public final class MCContainerManager: Sendable {
         let token = try generateToken()
         try store.writeRuntimeToken(token, forContainerID: container.id)
 
+        _ = activeBootingIDs.withLock { $0.insert(container.id) }
+        defer { _ = activeBootingIDs.withLock { $0.remove(container.id) } }
+
         container.state = .booting
         container.mode = effectiveMode
         container.apiPort = port
@@ -367,10 +372,13 @@ public final class MCContainerManager: Sendable {
             }
             return container
         }
-        guard container.state == .running || container.state == .paused || container.state == .booting else {
+        guard container.state == .running
+            || container.state == .paused
+            || container.state == .booting
+            || container.state == .stopping else {
             throw MCRuntimeError.invalidStateTransition(
                 current: container.state,
-                expected: "running, paused, or booting"
+                expected: "running, paused, booting, or stopping"
             )
         }
 
@@ -434,7 +442,10 @@ public final class MCContainerManager: Sendable {
 
     public func removeContainer(reference: String, force: Bool = false) async throws {
         let container = try store.resolveContainer(reference)
-        if container.state == .running || container.state == .paused || container.state == .booting {
+        if container.state == .running
+            || container.state == .paused
+            || container.state == .booting
+            || container.state == .stopping {
             guard force else {
                 throw MCRuntimeError.invalidStateTransition(
                     current: container.state,
@@ -476,14 +487,23 @@ public final class MCContainerManager: Sendable {
         let active = current.filter {
             $0.state == .running || $0.state == .paused || $0.state == .booting || $0.state == .stopping
         }
-        var stoppedIDs: [String] = []
-        for container in active {
-            guard (try? await stopContainer(reference: container.id)) != nil else {
-                continue
+        return await withTaskGroup(of: String?.self, returning: [String].self) { group in
+            for container in active {
+                group.addTask {
+                    guard (try? await self.stopContainer(reference: container.id)) != nil else {
+                        return nil
+                    }
+                    return container.id
+                }
             }
-            stoppedIDs.append(container.id)
+            var stoppedIDs: [String] = []
+            for await stoppedID in group {
+                if let stoppedID {
+                    stoppedIDs.append(stoppedID)
+                }
+            }
+            return stoppedIDs
         }
-        return stoppedIDs
     }
 
     private func isContainerReachable(_ container: MCContainerRecord) async -> Bool {
@@ -504,6 +524,19 @@ public final class MCContainerManager: Sendable {
             || container.state == .stopping
         guard needsProbe else {
             return container
+        }
+        if container.state == .booting && activeBootingIDs.withLock({ $0.contains(container.id) }) {
+            return container
+        }
+        if container.state == .paused {
+            if let vms = try? await driver.listVMs(),
+               let vmInfo = vms.first(where: { $0.name == container.vmName }) {
+                if vmInfo.state?.lowercased() != "stopped" {
+                    return container
+                }
+            } else {
+                return container
+            }
         }
         guard !(await isContainerReachable(container)) else {
             return container
@@ -560,7 +593,7 @@ public final class MCContainerManager: Sendable {
             id: imageID,
             references: [normalizedTag],
             baseSpec: sourceImage?.baseSpec ?? "committed",
-            deviceModel: sourceImage?.deviceModel ?? "iPhone17,1",
+            deviceModel: sourceImage?.deviceModel ?? "iPhone17,3",
             vmDirName: vmDirName,
             parentImageID: container.imageID,
             layerDigest: imageID,

@@ -3,6 +3,7 @@
 //  MacOverVPhone
 //
 
+import Darwin
 import Foundation
 import Synchronization
 
@@ -19,6 +20,10 @@ public final class MCContainerStore: Sendable {
         var containerApps: [MCInstalledContainerAppRecord] = []
         var buildCache: [String: String] = [:] // layerDigest -> imageID
         var loaded = false
+    }
+
+    private var lockFileURL: URL {
+        storeDirectoryURL.appendingPathComponent(".store.lock")
     }
 
     public init(runtimeRootURL: URL) {
@@ -47,8 +52,7 @@ public final class MCContainerStore: Sendable {
         storeDirectoryURL.appendingPathComponent("build-cache.json")
     }
 
-    private func ensureLoadedLocked(_ snapshot: inout StoreSnapshot) throws {
-        if snapshot.loaded { return }
+    private func loadFromDisk(into snapshot: inout StoreSnapshot) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: storeDirectoryURL, withIntermediateDirectories: true)
         try fm.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: storeDirectoryURL.path)
@@ -56,23 +60,54 @@ public final class MCContainerStore: Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
-        if fm.fileExists(atPath: imagesURL.path) {
-            let data = try Data(contentsOf: imagesURL)
-            snapshot.images = try decoder.decode([MCImageRecord].self, from: data)
-        }
-        if fm.fileExists(atPath: containersURL.path) {
-            let data = try Data(contentsOf: containersURL)
-            snapshot.containers = try decoder.decode([MCContainerRecord].self, from: data)
-        }
-        if fm.fileExists(atPath: containerAppsURL.path) {
-            let data = try Data(contentsOf: containerAppsURL)
-            snapshot.containerApps = try decoder.decode([MCInstalledContainerAppRecord].self, from: data)
-        }
-        if fm.fileExists(atPath: buildCacheURL.path) {
-            let data = try Data(contentsOf: buildCacheURL)
-            snapshot.buildCache = try decoder.decode([String: String].self, from: data)
-        }
+        snapshot.images = fm.fileExists(atPath: imagesURL.path)
+            ? try decoder.decode([MCImageRecord].self, from: Data(contentsOf: imagesURL))
+            : []
+        snapshot.containers = fm.fileExists(atPath: containersURL.path)
+            ? try decoder.decode([MCContainerRecord].self, from: Data(contentsOf: containersURL))
+            : []
+        snapshot.containerApps = fm.fileExists(atPath: containerAppsURL.path)
+            ? try decoder.decode([MCInstalledContainerAppRecord].self, from: Data(contentsOf: containerAppsURL))
+            : []
+        snapshot.buildCache = fm.fileExists(atPath: buildCacheURL.path)
+            ? try decoder.decode([String: String].self, from: Data(contentsOf: buildCacheURL))
+            : [:]
         snapshot.loaded = true
+    }
+
+    private func withStoreTransaction<T>(
+        mutating: Bool = false,
+        _ body: (inout StoreSnapshot) throws -> T
+    ) throws -> T {
+        let fm = FileManager.default
+        try fm.createDirectory(at: storeDirectoryURL, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: storeDirectoryURL.path)
+
+        let lockFD = Darwin.open(
+            lockFileURL.path,
+            O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC,
+            0o600
+        )
+        if lockFD >= 0 {
+            while flock(lockFD, LOCK_EX) != 0 && errno == EINTR {}
+        }
+        defer {
+            if lockFD >= 0 {
+                _ = flock(lockFD, LOCK_UN)
+                _ = Darwin.close(lockFD)
+            }
+        }
+
+        return try stateLock.withLock { cachedSnapshot in
+            var working = cachedSnapshot
+            try loadFromDisk(into: &working)
+            let result = try body(&working)
+            if mutating {
+                try persistLocked(working)
+            }
+            cachedSnapshot = working
+            return result
+        }
     }
 
     private func persistLocked(_ snapshot: StoreSnapshot) throws {
@@ -91,17 +126,56 @@ public final class MCContainerStore: Sendable {
     private func writeAtomically(_ data: Data, to targetURL: URL, mode: Int) throws {
         let tempURL = targetURL.deletingLastPathComponent()
             .appendingPathComponent(".\(targetURL.lastPathComponent).tmp-\(UUID().uuidString)")
-        try data.write(to: tempURL, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: mode)], ofItemAtPath: tempURL.path)
-        _ = Darwin.rename(tempURL.path, targetURL.path)
+        let fileMode = mode_t(mode)
+        let fd = Darwin.open(
+            tempURL.path,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            fileMode
+        )
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+        }
+        var isClosed = false
+        var renamed = false
+        defer {
+            if !isClosed {
+                _ = Darwin.close(fd)
+            }
+            if !renamed {
+                _ = Darwin.unlink(tempURL.path)
+            }
+        }
+        try data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var offset = 0
+            while offset < rawBuf.count {
+                let written = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                offset += written
+            }
+        }
+        _ = Darwin.fchmod(fd, fileMode)
+        _ = Darwin.fsync(fd)
+        if Darwin.close(fd) != 0 {
+            let err = errno
+            isClosed = true
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        isClosed = true
+        if Darwin.rename(tempURL.path, targetURL.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        renamed = true
     }
 
     // MARK: - Images
 
     public func listImages() throws -> [MCImageRecord] {
-        try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
-            return snapshot.images.sorted { $0.createdAt > $1.createdAt }
+        try withStoreTransaction { snapshot in
+            snapshot.images.sorted { $0.createdAt > $1.createdAt }
         }
     }
 
@@ -111,8 +185,7 @@ public final class MCContainerStore: Sendable {
             throw MCRuntimeError.imageNotFound(reference)
         }
         let normalizedRef = Self.normalizedImageReference(trimmed)
-        return try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
+        return try withStoreTransaction { snapshot in
             if let exactRef = snapshot.images.first(where: {
                 $0.references.contains(trimmed) || $0.references.contains(normalizedRef)
             }) {
@@ -133,8 +206,7 @@ public final class MCContainerStore: Sendable {
     }
 
     public func saveImage(_ image: MCImageRecord) throws {
-        try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
+        try withStoreTransaction(mutating: true) { snapshot in
             for newRef in image.references {
                 for index in snapshot.images.indices where snapshot.images[index].id != image.id {
                     snapshot.images[index].references.removeAll { $0 == newRef }
@@ -151,14 +223,12 @@ public final class MCContainerStore: Sendable {
             } else {
                 snapshot.images.append(image)
             }
-            try persistLocked(snapshot)
         }
     }
 
     public func tagImage(id: String, addReference newRef: String) throws -> MCImageRecord {
         let normalized = Self.normalizedImageReference(newRef)
-        return try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
+        return try withStoreTransaction(mutating: true) { snapshot in
             guard let targetIndex = snapshot.images.firstIndex(where: { $0.id == id }) else {
                 throw MCRuntimeError.imageNotFound(id)
             }
@@ -168,23 +238,19 @@ public final class MCContainerStore: Sendable {
             if !snapshot.images[targetIndex].references.contains(normalized) {
                 snapshot.images[targetIndex].references.append(normalized)
             }
-            try persistLocked(snapshot)
             return snapshot.images[targetIndex]
         }
     }
 
     public func deleteImage(id: String) throws {
-        try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
+        try withStoreTransaction(mutating: true) { snapshot in
             snapshot.images.removeAll { $0.id == id }
             snapshot.buildCache = snapshot.buildCache.filter { $0.value != id }
-            try persistLocked(snapshot)
         }
     }
 
     public func cachedImage(forLayerDigest digest: String) throws -> MCImageRecord? {
-        try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
+        try withStoreTransaction { snapshot in
             guard let imageID = snapshot.buildCache[digest] else {
                 return nil
             }
@@ -193,19 +259,16 @@ public final class MCContainerStore: Sendable {
     }
 
     public func recordBuildCache(layerDigest: String, imageID: String) throws {
-        try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
+        try withStoreTransaction(mutating: true) { snapshot in
             snapshot.buildCache[layerDigest] = imageID
-            try persistLocked(snapshot)
         }
     }
 
     // MARK: - Containers
 
     public func listContainers() throws -> [MCContainerRecord] {
-        try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
-            return snapshot.containers.sorted { $0.createdAt > $1.createdAt }
+        try withStoreTransaction { snapshot in
+            snapshot.containers.sorted { $0.createdAt > $1.createdAt }
         }
     }
 
@@ -214,8 +277,7 @@ public final class MCContainerStore: Sendable {
         guard !trimmed.isEmpty else {
             throw MCRuntimeError.containerNotFound(reference)
         }
-        return try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
+        return try withStoreTransaction { snapshot in
             if let exactName = snapshot.containers.first(where: { $0.name == trimmed }) {
                 return exactName
             }
@@ -234,8 +296,7 @@ public final class MCContainerStore: Sendable {
     }
 
     public func saveContainer(_ container: MCContainerRecord) throws {
-        try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
+        try withStoreTransaction(mutating: true) { snapshot in
             if let conflict = snapshot.containers.first(where: {
                 $0.name == container.name && $0.id != container.id
             }) {
@@ -246,16 +307,13 @@ public final class MCContainerStore: Sendable {
             } else {
                 snapshot.containers.append(container)
             }
-            try persistLocked(snapshot)
         }
     }
 
     public func deleteContainer(id: String) throws {
-        try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
+        try withStoreTransaction(mutating: true) { snapshot in
             snapshot.containers.removeAll { $0.id == id }
             snapshot.containerApps.removeAll { $0.containerID == id }
-            try persistLocked(snapshot)
         }
         removeRuntimeToken(forContainerID: id)
     }
@@ -263,8 +321,7 @@ public final class MCContainerStore: Sendable {
     // MARK: - Installed Container Apps
 
     public func listContainerApps(containerID: String? = nil) throws -> [MCInstalledContainerAppRecord] {
-        try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
+        try withStoreTransaction { snapshot in
             let filtered: [MCInstalledContainerAppRecord]
             if let containerID {
                 filtered = snapshot.containerApps.filter { $0.containerID == containerID }
@@ -281,32 +338,26 @@ public final class MCContainerStore: Sendable {
     }
 
     public func saveContainerApp(_ record: MCInstalledContainerAppRecord) throws {
-        try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
+        try withStoreTransaction(mutating: true) { snapshot in
             if let index = snapshot.containerApps.firstIndex(where: { $0.id == record.id }) {
                 snapshot.containerApps[index] = record
             } else {
                 snapshot.containerApps.append(record)
             }
-            try persistLocked(snapshot)
         }
     }
 
     public func removeContainerApp(containerID: String, bundleIdentifier: String) throws {
-        try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
+        try withStoreTransaction(mutating: true) { snapshot in
             snapshot.containerApps.removeAll {
                 $0.containerID == containerID && $0.bundleIdentifier == bundleIdentifier
             }
-            try persistLocked(snapshot)
         }
     }
 
     public func removeAllContainerApps(forContainerID containerID: String) throws {
-        try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
+        try withStoreTransaction(mutating: true) { snapshot in
             snapshot.containerApps.removeAll { $0.containerID == containerID }
-            try persistLocked(snapshot)
         }
     }
 
@@ -315,8 +366,7 @@ public final class MCContainerStore: Sendable {
         _ liveApps: [MCGuestAppInfo],
         for container: MCContainerRecord
     ) throws -> [MCInstalledContainerAppRecord] {
-        try stateLock.withLock { snapshot in
-            try ensureLoadedLocked(&snapshot)
+        try withStoreTransaction(mutating: true) { snapshot in
             let existingByBundle = Dictionary(
                 snapshot.containerApps
                     .filter { $0.containerID == container.id }
@@ -345,7 +395,6 @@ public final class MCContainerStore: Sendable {
 
             snapshot.containerApps.removeAll { $0.containerID == container.id }
             snapshot.containerApps.append(contentsOf: syncedForContainer)
-            try persistLocked(snapshot)
             return syncedForContainer
         }
     }

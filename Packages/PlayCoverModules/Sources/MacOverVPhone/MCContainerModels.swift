@@ -818,17 +818,35 @@ public enum MCIPAInspector {
         process.arguments = arguments
         let outPipe = Pipe()
         process.standardOutput = outPipe
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
         do {
             try process.run()
         } catch {
+            try? outPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
             return nil
         }
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        try? outPipe.fileHandleForWriting.close()
+        let maxBytes = 64 * 1024 * 1024
+        var collected = Data()
+        let readHandle = outPipe.fileHandleForReading
+        while true {
+            guard let chunk = try? readHandle.read(upToCount: 65_536), !chunk.isEmpty else {
+                break
+            }
+            if collected.count + chunk.count > maxBytes {
+                try? readHandle.close()
+                if process.isRunning { process.terminate() }
+                process.waitUntilExit()
+                return nil
+            }
+            collected.append(chunk)
+        }
+        try? readHandle.close()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
             return nil
         }
-        return data
+        return collected
     }
 }

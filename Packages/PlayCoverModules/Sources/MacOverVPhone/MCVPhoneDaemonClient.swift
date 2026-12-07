@@ -11,7 +11,10 @@ public struct MCVPhoneDaemonEndpoint: Equatable, Sendable {
     public let token: String
 
     public init(host: String = "127.0.0.1", port: UInt16, token: String) throws {
-        let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized == "[::1]" {
+            normalized = "::1"
+        }
         guard normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1" else {
             throw MCRuntimeError.nonLoopbackEndpointRejected(host)
         }
@@ -23,7 +26,7 @@ public struct MCVPhoneDaemonEndpoint: Equatable, Sendable {
     public func makeURL(path: String, queryItems: [URLQueryItem] = []) throws -> URL {
         var components = URLComponents()
         components.scheme = "http"
-        components.host = host
+        components.host = host.contains(":") ? "[\(host)]" : host
         components.port = Int(port)
         components.path = path.hasPrefix("/") ? path : "/\(path)"
         if !queryItems.isEmpty {
@@ -132,7 +135,7 @@ public extension MCVPhoneDaemonControlling {
     func inputLongPress(x: Double, y: Double, durationSeconds: Double? = nil) async throws -> MCJSONValue {
         var params: [String: MCJSONValue] = ["x": .number(x), "y": .number(y)]
         if let durationSeconds {
-            params["duration"] = .number(durationSeconds)
+            params["seconds"] = .number(durationSeconds)
         }
         return try await rpc(method: "input.long_press", params: params)
     }
@@ -208,21 +211,21 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
     public static let allowedSpawnExecutables: Set<String> = ["ps", "launchctl", "log"]
     public static let maxCAPEMBytes = 65_536
 
+    private static let sharedSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 120
+        config.timeoutIntervalForResource = 1200
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
+
     public let endpoint: MCVPhoneDaemonEndpoint
     private let session: URLSession
 
     public init(endpoint: MCVPhoneDaemonEndpoint, session: URLSession? = nil) {
         self.endpoint = endpoint
-        if let session {
-            self.session = session
-        } else {
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 120
-            config.timeoutIntervalForResource = 1200
-            config.httpShouldSetCookies = false
-            config.urlCache = nil
-            self.session = URLSession(configuration: config)
-        }
+        self.session = session ?? Self.sharedSession
     }
 
     public func healthStatus() async throws -> MCVPhoneHealthStatus {
@@ -386,11 +389,20 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
         let sanitizedName = Self.sanitizeGuestIPAFilename(localIPAURL.lastPathComponent)
         let guestTempPath = "/private/var/tmp/macover-\(UUID().uuidString)-\(sanitizedName)"
         try await uploadFile(localURL: localIPAURL, guestPath: guestTempPath, mode: nil)
-        return try await rpc(
-            method: "apps.install",
-            params: ["path": .string(guestTempPath)],
-            timeoutInterval: 600
-        )
+        do {
+            return try await rpc(
+                method: "apps.install",
+                params: ["path": .string(guestTempPath)],
+                timeoutInterval: 600
+            )
+        } catch {
+            _ = try? await rpc(
+                method: "files.delete",
+                params: ["path": .string(guestTempPath)],
+                timeoutInterval: 10
+            )
+            throw error
+        }
     }
 
     public func appLaunch(bundleID: String) async throws {
@@ -470,21 +482,54 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
         )
         let downloadTimeout: TimeInterval = 600
         request.timeoutInterval = downloadTimeout
-        let (data, response) = try await performDataRequest(
-            request,
-            operation: "download from \(guestPath)",
-            timeoutSeconds: downloadTimeout
-        )
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-            let text = String(data: data, encoding: .utf8) ?? ""
-            throw MCRuntimeError.daemonUnavailable("Download from \(guestPath) failed (HTTP \(status)): \(text)")
+
+        let maxAttempts = 4
+        var lastTransientText = ""
+        for attempt in 1...maxAttempts {
+            let (tempFileURL, response) = try await performDownloadRequest(
+                request,
+                operation: "download from \(guestPath)",
+                timeoutSeconds: downloadTimeout
+            )
+            defer { try? FileManager.default.removeItem(at: tempFileURL) }
+            guard let http = response as? HTTPURLResponse else {
+                throw MCRuntimeError.daemonUnavailable("Non-HTTP response downloading from \(guestPath)")
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                let errData = (try? Data(contentsOf: tempFileURL)) ?? Data()
+                let text = String(data: errData.prefix(4096), encoding: .utf8) ?? ""
+                lastTransientText = text
+                if attempt < maxAttempts && Self.isTransientGuestNotConnected(text) {
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    continue
+                }
+                throw MCRuntimeError.daemonUnavailable(
+                    "Download from \(guestPath) failed (HTTP \(http.statusCode)): \(text)"
+                )
+            }
+
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            let destinationURL: URL
+            if fm.fileExists(atPath: localURL.path, isDirectory: &isDir), isDir.boolValue {
+                let remoteName = URL(fileURLWithPath: guestPath).lastPathComponent
+                let safeName = remoteName.isEmpty || remoteName == "/" ? "downloaded-file" : remoteName
+                destinationURL = localURL.appendingPathComponent(safeName)
+            } else {
+                destinationURL = localURL
+            }
+            try fm.createDirectory(
+                at: destinationURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            if fm.fileExists(atPath: destinationURL.path) {
+                _ = try fm.replaceItemAt(destinationURL, withItemAt: tempFileURL)
+            } else {
+                try fm.moveItem(at: tempFileURL, to: destinationURL)
+            }
+            return
         }
-        try FileManager.default.createDirectory(
-            at: localURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try data.write(to: localURL, options: .atomic)
+        throw MCRuntimeError.daemonUnavailable("Download from \(guestPath) failed: \(lastTransientText)")
     }
 
     public func spawnProcess(
@@ -665,6 +710,18 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
     ) async throws -> (Data, URLResponse) {
         do {
             return try await session.upload(for: request, fromFile: fileURL)
+        } catch {
+            throw Self.mapTransportError(error, operation: operation, timeoutSeconds: timeoutSeconds)
+        }
+    }
+
+    private func performDownloadRequest(
+        _ request: URLRequest,
+        operation: String,
+        timeoutSeconds: TimeInterval?
+    ) async throws -> (URL, URLResponse) {
+        do {
+            return try await session.download(for: request)
         } catch {
             throw Self.mapTransportError(error, operation: operation, timeoutSeconds: timeoutSeconds)
         }

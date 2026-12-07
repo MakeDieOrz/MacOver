@@ -4,6 +4,7 @@
 //
 
 import AppKit
+import Darwin
 import Foundation
 import MacOverVPhone
 import Observation
@@ -74,6 +75,10 @@ final class MCContainerRuntimeCoordinator {
     private(set) var isBusy = false
     private(set) var busyAction: String?
     private(set) var activeAppOperationIDs: Set<String> = []
+    @ObservationIgnored private var activeAppOperationCounts: [String: Int] = [:]
+    @ObservationIgnored private var reconcileTask: Task<Void, Never>?
+    @ObservationIgnored private var reconcileGeneration: Int = 0
+    @ObservationIgnored private var iconCache: [String: NSImage] = [:]
     var lastError: String?
     var lastNotice: String?
 
@@ -132,14 +137,29 @@ final class MCContainerRuntimeCoordinator {
         isLoading = true
         defer { isLoading = false }
 
-        let report = await manager.hostPreflight(runCLIPreflight: runCLIPreflight)
+        let (report, loadedBundles) = await Self.loadToolchainReportOffMain(
+            manager: manager,
+            runCLIPreflight: runCLIPreflight
+        )
         preflightReport = report
-        bundles = manager.listBundles()
+        bundles = loadedBundles
         activeBundle = report.bundle
         reloadStoreSnapshots(reconcile: reconcile)
     }
 
+    @concurrent
+    private static func loadToolchainReportOffMain(
+        manager: MCContainerManager,
+        runCLIPreflight: Bool
+    ) async -> (MCHostPreflightReport, [MCVPhoneBundleInfo]) {
+        let report = await manager.hostPreflight(runCLIPreflight: runCLIPreflight)
+        let bundles = manager.listBundles()
+        return (report, bundles)
+    }
+
     func reloadStoreSnapshots(reconcile: Bool = false) {
+        reconcileTask?.cancel()
+        reconcileGeneration &+= 1
         do {
             images = try manager.listImages()
             containers = try manager.listContainers(all: true)
@@ -147,40 +167,101 @@ final class MCContainerRuntimeCoordinator {
         } catch {
             lastError = error.localizedDescription
         }
-        if reconcile {
-            Task { [weak self] in
-                guard let self else { return }
-                if let reconciled = try? await manager.reconcileContainers() {
-                    self.containers = reconciled
-                    for container in reconciled where container.state == .running {
-                        if let liveApps = try? await self.manager.appList(containerRef: container.id) {
-                            self.guestAppsByContainerID[container.id] = liveApps
-                        }
-                    }
-                    if let apps = try? self.manager.listInstalledContainerApps() {
-                        self.installedApps = apps
-                    }
-                }
+        guard reconcile else { return }
+        let generation = reconcileGeneration
+        let managerRef = manager
+        reconcileTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await Self.reconcileOffMain(manager: managerRef)
+            guard !Task.isCancelled, self.reconcileGeneration == generation else { return }
+            if let reconciled = outcome.containers {
+                self.containers = reconciled
+                self.pruneDerivedMaps(validContainers: reconciled)
             }
+            for (containerID, apps) in outcome.guestApps {
+                self.guestAppsByContainerID[containerID] = apps
+            }
+            if let apps = outcome.installedApps {
+                self.installedApps = apps
+            }
+        }
+    }
+
+    @concurrent
+    private static func reconcileOffMain(
+        manager: MCContainerManager
+    ) async -> (
+        containers: [MCContainerRecord]?,
+        guestApps: [String: [MCGuestAppInfo]],
+        installedApps: [MCInstalledContainerAppRecord]?
+    ) {
+        guard let reconciled = try? await manager.reconcileContainers() else {
+            return (nil, [:], nil)
+        }
+        var guestApps: [String: [MCGuestAppInfo]] = [:]
+        for container in reconciled where container.state == .running {
+            if Task.isCancelled { break }
+            if let liveApps = try? await manager.appList(containerRef: container.id) {
+                guestApps[container.id] = liveApps
+            }
+        }
+        let installedApps = try? manager.listInstalledContainerApps()
+        return (reconciled, guestApps, installedApps)
+    }
+
+    private func invalidatePendingReconcile() {
+        reconcileTask?.cancel()
+        reconcileTask = nil
+        reconcileGeneration &+= 1
+    }
+
+    private func pruneDerivedMaps(validContainers: [MCContainerRecord]) {
+        let validIDs = Set(validContainers.map(\.id))
+        snapshotsByContainerID = snapshotsByContainerID.filter { validIDs.contains($0.key) }
+        guestAppsByContainerID = guestAppsByContainerID.filter { validIDs.contains($0.key) }
+        if let selected = selectedContainerID, !validIDs.contains(selected) {
+            selectedContainerID = nil
         }
     }
 
     func selectBundle(at url: URL) async {
         await runOperation("Selecting VPhone.bundle") { [self] in
-            let info = try manager.useBundle(at: url.path)
+            let info = try await Self.useBundleOffMain(manager: manager, path: url.path)
             activeBundle = info
             lastNotice = info.bundlePath
-            await refreshAll(runCLIPreflight: true, reconcile: false)
+            let (report, loadedBundles) = await Self.loadToolchainReportOffMain(
+                manager: manager,
+                runCLIPreflight: true
+            )
+            preflightReport = report
+            bundles = loadedBundles
+            reloadStoreSnapshots(reconcile: false)
         }
     }
 
     func verifyActiveBundle() async {
         await runOperation("Verifying VPhone.bundle") { [self] in
-            let info = try manager.verifyBundle(at: nil)
+            let info = try await Self.verifyBundleOffMain(manager: manager)
             activeBundle = info
             lastNotice = "SHA-256: \(String(info.cliSHA256.prefix(16)))..."
-            await refreshAll(runCLIPreflight: true, reconcile: false)
+            let (report, loadedBundles) = await Self.loadToolchainReportOffMain(
+                manager: manager,
+                runCLIPreflight: true
+            )
+            preflightReport = report
+            bundles = loadedBundles
+            reloadStoreSnapshots(reconcile: false)
         }
+    }
+
+    @concurrent
+    private static func useBundleOffMain(manager: MCContainerManager, path: String) async throws -> MCVPhoneBundleInfo {
+        try manager.useBundle(at: path)
+    }
+
+    @concurrent
+    private static func verifyBundleOffMain(manager: MCContainerManager) async throws -> MCVPhoneBundleInfo {
+        try manager.verifyBundle(at: nil)
     }
 
     func installCLISymlink() {
@@ -197,7 +278,8 @@ final class MCContainerRuntimeCoordinator {
             if !fileManager.fileExists(atPath: destinationDirectory.path) {
                 try fileManager.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
             }
-            if fileManager.fileExists(atPath: destinationLink.path) {
+            var linkStat = Darwin.stat()
+            if Darwin.lstat(destinationLink.path, &linkStat) == 0 {
                 try fileManager.removeItem(at: destinationLink)
             }
             try fileManager.createSymbolicLink(at: destinationLink, withDestinationURL: target)
@@ -258,6 +340,9 @@ final class MCContainerRuntimeCoordinator {
         await runOperation("Removing image") { [self] in
             try await manager.removeImage(reference: id, force: force)
             images = try manager.listImages()
+            containers = try manager.listContainers(all: true)
+            installedApps = try manager.listInstalledContainerApps()
+            pruneDerivedMaps(validContainers: containers)
         }
     }
 
@@ -303,6 +388,8 @@ final class MCContainerRuntimeCoordinator {
         await runOperation("Stopping container") { [self] in
             _ = try await manager.stopContainer(reference: id)
             containers = try manager.listContainers(all: true)
+            installedApps = try manager.listInstalledContainerApps()
+            pruneDerivedMaps(validContainers: containers)
         }
     }
 
@@ -325,9 +412,7 @@ final class MCContainerRuntimeCoordinator {
             try await manager.removeContainer(reference: id, force: force)
             containers = try manager.listContainers(all: true)
             installedApps = try manager.listInstalledContainerApps()
-            if selectedContainerID == id {
-                selectedContainerID = nil
-            }
+            pruneDerivedMaps(validContainers: containers)
         }
     }
 
@@ -338,10 +423,35 @@ final class MCContainerRuntimeCoordinator {
     }
 
     func iconImage(for app: MCInstalledContainerAppRecord) -> NSImage? {
-        guard let url = manager.appIconURL(for: app) else {
+        let key = "\(app.containerID)/\(app.bundleIdentifier)/\(app.iconFileName ?? "")"
+        if let cached = iconCache[key] {
+            return cached
+        }
+        guard let url = manager.appIconURL(for: app),
+              let image = NSImage(contentsOf: url) else {
             return nil
         }
-        return NSImage(contentsOf: url)
+        if iconCache.count >= 256 {
+            iconCache.removeAll(keepingCapacity: true)
+        }
+        iconCache[key] = image
+        return image
+    }
+
+    private func beginAppOperation(id: String) {
+        let nextCount = (activeAppOperationCounts[id] ?? 0) + 1
+        activeAppOperationCounts[id] = nextCount
+        activeAppOperationIDs.insert(id)
+    }
+
+    private func endAppOperation(id: String) {
+        let remaining = (activeAppOperationCounts[id] ?? 1) - 1
+        if remaining <= 0 {
+            activeAppOperationCounts.removeValue(forKey: id)
+            activeAppOperationIDs.remove(id)
+        } else {
+            activeAppOperationCounts[id] = remaining
+        }
     }
 
     @discardableResult
@@ -353,11 +463,10 @@ final class MCContainerRuntimeCoordinator {
     ) async -> MCInstalledContainerAppRecord? {
         let filename = ipaURL.lastPathComponent
         return await runOperation("Installing \(filename)") { [self] in
-            let installed = try await manager.installAppIntoContainer(
+            let installed = try await Self.installAppOffMain(
+                manager: manager,
                 ipaURL: ipaURL,
-                targetContainerRef: targetContainerID,
-                isolatedContainer: isolatedContainer,
-                baseImageRef: baseImageRef
+                target: (targetContainerID, isolatedContainer, baseImageRef)
             ) { [weak self] stage in
                 let stageLabel = Self.stageDescription(stage, filename: filename)
                 Task { @MainActor [weak self] in
@@ -371,9 +480,25 @@ final class MCContainerRuntimeCoordinator {
         }
     }
 
+    @concurrent
+    private static func installAppOffMain(
+        manager: MCContainerManager,
+        ipaURL: URL,
+        target: (containerID: String?, isolated: Bool, baseImageRef: String?),
+        onProgress: @escaping @Sendable (MCContainerInstallStage) -> Void
+    ) async throws -> MCInstalledContainerAppRecord {
+        try await manager.installAppIntoContainer(
+            ipaURL: ipaURL,
+            targetContainerRef: target.containerID,
+            isolatedContainer: target.isolated,
+            baseImageRef: target.baseImageRef,
+            onProgress: onProgress
+        )
+    }
+
     func launchLibraryContainerApp(_ app: MCInstalledContainerAppRecord) async {
-        activeAppOperationIDs.insert(app.id)
-        defer { activeAppOperationIDs.remove(app.id) }
+        beginAppOperation(id: app.id)
+        defer { endAppOperation(id: app.id) }
         await runOperation("Opening \(app.name) in container…") { [self] in
             _ = try await manager.launchContainerApp(
                 containerID: app.containerID,
@@ -388,8 +513,8 @@ final class MCContainerRuntimeCoordinator {
     }
 
     func terminateLibraryContainerApp(_ app: MCInstalledContainerAppRecord) async {
-        activeAppOperationIDs.insert(app.id)
-        defer { activeAppOperationIDs.remove(app.id) }
+        beginAppOperation(id: app.id)
+        defer { endAppOperation(id: app.id) }
         await runOperation("Stopping \(app.name)") { [self] in
             if app.isDedicatedContainer {
                 try? await manager.appTerminate(containerRef: app.containerID, bundleID: app.bundleIdentifier)
@@ -403,25 +528,37 @@ final class MCContainerRuntimeCoordinator {
     }
 
     func stopAllRunningContainers(timeoutSeconds: TimeInterval = 25) async {
+        invalidatePendingReconcile()
         let containerManager = manager
         let effectiveTimeout = max(0.05, timeoutSeconds)
         let nanos = UInt64(effectiveTimeout * 1_000_000_000)
         let gate = ContainerStopTimeoutGate()
+        var stopTaskRef: Task<Void, Never>?
+        var timeoutTaskRef: Task<Void, Never>?
 
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let stopTask = Task.detached(priority: .utility) {
-                _ = await containerManager.stopAllRunningContainers()
-                gate.finish(continuation: continuation)
-            }
-            gate.register(stopTask)
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let stopTask = Task.detached(priority: .utility) {
+                    _ = await containerManager.stopAllRunningContainers()
+                    gate.finish(continuation: continuation)
+                }
+                stopTaskRef = stopTask
+                gate.register(stopTask)
 
-            let timeoutTask = Task.detached(priority: .userInitiated) {
-                try? await Task.sleep(nanoseconds: nanos)
-                gate.finish(continuation: continuation)
+                let timeoutTask = Task.detached(priority: .userInitiated) {
+                    try? await Task.sleep(nanoseconds: nanos)
+                    gate.finish(continuation: continuation)
+                }
+                timeoutTaskRef = timeoutTask
+                gate.register(timeoutTask)
             }
-            gate.register(timeoutTask)
+        } onCancel: {
+            stopTaskRef?.cancel()
+            timeoutTaskRef?.cancel()
         }
         containers = (try? manager.listContainers(all: true)) ?? containers
+        installedApps = (try? manager.listInstalledContainerApps()) ?? installedApps
+        pruneDerivedMaps(validContainers: containers)
     }
 
     private func activateVPhoneWindowIfRunning() {
@@ -456,8 +593,8 @@ final class MCContainerRuntimeCoordinator {
         _ app: MCInstalledContainerAppRecord,
         removeDedicatedContainer: Bool = false
     ) async {
-        activeAppOperationIDs.insert(app.id)
-        defer { activeAppOperationIDs.remove(app.id) }
+        beginAppOperation(id: app.id)
+        defer { endAppOperation(id: app.id) }
         await runOperation("Uninstalling \(app.name)") { [self] in
             try await manager.uninstallContainerApp(
                 containerID: app.containerID,
@@ -584,6 +721,7 @@ final class MCContainerRuntimeCoordinator {
 
     private func runOperation<T>(_ label: String, _ work: () async throws -> T) async -> T? {
         guard !isBusy else { return nil }
+        invalidatePendingReconcile()
         isBusy = true
         busyAction = label
         lastError = nil

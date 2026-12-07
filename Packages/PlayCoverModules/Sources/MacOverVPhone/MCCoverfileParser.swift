@@ -114,16 +114,32 @@ public enum MCCoverfileParser {
 
         for (index, entry) in logicalLines.enumerated() {
             let lineNum = entry.lineNumber
-            let tokens = try tokenize(entry.text, lineNumber: lineNum)
-            guard let directive = tokens.first?.uppercased() else { continue }
-            let restText = dropFirstWord(from: entry.text)
+            let trimmedLine = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedLine.isEmpty else { continue }
+            let rawFirstWord = trimmedLine
+                .split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+                .first
+                .map(String.init)
+            let rawDirective = rawFirstWord?.uppercased() ?? ""
+            let restText = dropFirstWord(from: trimmedLine)
 
-            if index == 0 && directive != "FROM" {
+            if index == 0 && rawDirective != "FROM" {
                 throw MCRuntimeError.invalidCoverfile(
                     line: lineNum,
                     message: "First instruction in Coverfile must be FROM."
                 )
             }
+
+            if rawDirective == "RUN" {
+                guard !restText.isEmpty else {
+                    throw MCRuntimeError.invalidCoverfile(line: lineNum, message: "RUN command cannot be empty.")
+                }
+                steps.append(MCCoverfileStep(lineNumber: lineNum, instruction: .run(command: restText)))
+                continue
+            }
+
+            let tokens = try tokenize(entry.text, lineNumber: lineNum)
+            guard let directive = tokens.first?.uppercased() else { continue }
 
             let instruction: MCCoverfileInstruction
             switch directive {
@@ -342,15 +358,15 @@ public enum MCCoverfileParser {
         for (index, raw) in rawLines.enumerated() {
             let lineNumber = index + 1
             let trimmedRight = raw.replacingOccurrences(of: "[ \\t]+$", with: "", options: .regularExpression)
+            let trimmed = trimmedRight.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                continue
+            }
             if buffer.isEmpty {
-                let trimmed = trimmedRight.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty || trimmed.hasPrefix("#") {
-                    continue
-                }
                 startLine = lineNumber
             }
 
-            if trimmedRight.hasSuffix("\\") {
+            if hasLineContinuationBackslash(trimmedRight) {
                 let withoutSlash = String(trimmedRight.dropLast())
                 buffer += (buffer.isEmpty ? "" : " ") + withoutSlash.trimmingCharacters(in: .whitespaces)
             } else {
@@ -363,6 +379,15 @@ public enum MCCoverfileParser {
             result.append((startLine, buffer))
         }
         return result
+    }
+
+    private static func hasLineContinuationBackslash(_ line: String) -> Bool {
+        var count = 0
+        for ch in line.reversed() {
+            guard ch == "\\" else { break }
+            count += 1
+        }
+        return count % 2 == 1
     }
 
     private static func dropFirstWord(from line: String) -> String {
