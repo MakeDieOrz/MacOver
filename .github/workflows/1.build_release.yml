@@ -212,6 +212,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           draft: true
+          prerelease: ${{ contains(env.TAG_NAME, '-') }}
           files: |
             output/MacOver_${{ env.TAG_NAME }}.dmg
             output/MacOver_${{ env.TAG_NAME }}.dmg.sha256

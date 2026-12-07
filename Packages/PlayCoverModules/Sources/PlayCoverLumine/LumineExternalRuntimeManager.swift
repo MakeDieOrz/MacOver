@@ -134,7 +134,7 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
     public func installFromVerifiedStaging(
         stagingDir: URL,
         revocations: LumineReleaseRevocations = LumineReleaseRevocations(),
-        hostVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.3",
+        hostVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0-alpha1",
         requireHardenedRuntime: Bool = true
     ) throws -> LumineRuntimeInstallInfo {
         try ensureDirectoriesExist()
