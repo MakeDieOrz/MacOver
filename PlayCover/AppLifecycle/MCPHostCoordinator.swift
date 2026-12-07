@@ -262,9 +262,61 @@ final class MCPHostCoordinator {
             return await handleExtTool(arguments)
         case "macover_cli":
             return await handleCLITool(arguments)
+        case "lumine_start":
+            return await handleLumineStartTool(arguments)
+        case "lumine_stop":
+            return await handleLumineStopTool(arguments)
+        case "lumine_status":
+            return handleLumineStatusTool()
         default:
             return .text("Unknown tool: \(name)", isError: true)
         }
+    }
+
+    private func handleLumineStartTool(_ args: [String: MCPJSONValue]) async -> MCPToolCallResult {
+        guard args.bool("confirmed") == true else {
+            return .text(
+                "Confirmation required: pass confirmed=true to start Lumine 2 autonomous control.",
+                isError: true
+            )
+        }
+        guard let bundleID = args.string("bundleID")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleID.isEmpty else {
+            return .text("Missing required 'bundleID' parameter.", isError: true)
+        }
+        if LumineAgentCoordinator.isVPhoneBundleIdentifier(bundleID) {
+            return .text(LumineCoordinatorError.vphoneNotSupported(bundleID).localizedDescription, isError: true)
+        }
+        guard let lumine = dependencies?.lumineCoordinator else {
+            return .text("Lumine coordinator is unavailable.", isError: true)
+        }
+        do {
+            try await lumine.startSession(
+                bundleID: bundleID,
+                endpointID: args.string("endpointID"),
+                templateID: args.string("templateID"),
+                instruction: args.string("instruction")
+            )
+            return .json(.object(lumine.statusSnapshot()))
+        } catch {
+            return .text(error.localizedDescription, isError: true)
+        }
+    }
+
+    private func handleLumineStopTool(_ args: [String: MCPJSONValue]) async -> MCPToolCallResult {
+        guard let lumine = dependencies?.lumineCoordinator else {
+            return .text("Lumine coordinator is unavailable.", isError: true)
+        }
+        let reason = args.string("reason") ?? "Stopped via MCP"
+        await lumine.stopSession(reason: reason)
+        return .json(.object(lumine.statusSnapshot()))
+    }
+
+    private func handleLumineStatusTool() -> MCPToolCallResult {
+        guard let lumine = dependencies?.lumineCoordinator else {
+            return .text("Lumine coordinator is unavailable.", isError: true)
+        }
+        return .json(.object(lumine.statusSnapshot()))
     }
 
     private func handleCLITool(_ args: [String: MCPJSONValue]) async -> MCPToolCallResult {

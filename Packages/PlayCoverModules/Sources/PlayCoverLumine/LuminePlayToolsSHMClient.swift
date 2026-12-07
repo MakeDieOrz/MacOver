@@ -133,7 +133,7 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
         }
     }
 
-    public func releaseAllInputs() async {
+    public func releaseAllInputsSync() {
         lock.withLock {
             guard fd >= 0 || (try? ensureOpenLocked()) != nil else { return }
             generation &+= 1
@@ -163,6 +163,10 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
                 pc_lumine_shm_write_slot(fd, ptr, false)
             }
         }
+    }
+
+    public func releaseAllInputs() async {
+        releaseAllInputsSync()
     }
 
     public func pollFeedback() async -> LumineGuestFeedback? {

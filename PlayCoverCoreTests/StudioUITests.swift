@@ -242,6 +242,7 @@ struct StudioUITests {
         #expect(registry.module(id: StudioNetworkWorkbenchModule.moduleID)?.availability == .available)
         #expect(registry.module(id: StudioDiagnosticsConsoleModule.moduleID)?.availability == .available)
         #expect(registry.module(id: StudioMCPServerModule.moduleID)?.availability == .available)
+        #expect(registry.module(id: StudioLumineAgentModule.moduleID)?.availability == .available)
         for plannedID in StudioRoadmapModules.plannedIDs {
             #expect(registry.module(id: plannedID)?.availability == .planned)
         }
@@ -251,7 +252,8 @@ struct StudioUITests {
             StudioTelemetryMonitorModule.moduleID,
             StudioNetworkWorkbenchModule.moduleID,
             StudioDiagnosticsConsoleModule.moduleID,
-            StudioMCPServerModule.moduleID
+            StudioMCPServerModule.moduleID,
+            StudioLumineAgentModule.moduleID
         ])
         #expect(registry.drawerSlots.map(\.id) == ["core.activity", "core.traffic"])
         #expect(registry.dockItems.map(\.id) == [

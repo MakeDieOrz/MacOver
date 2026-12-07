@@ -181,6 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dependencies.keyCover.lockAllChainsSynchronously(excluding: stillRunningBundleIDs)
         dependencies.mitmCoordinator.prepareForHostTermination(apps: apps)
         dependencies.mcpCoordinator.prepareForHostTermination()
+        dependencies.lumineCoordinator.prepareForHostTermination()
         for app in apps {
             if app.sessionDisableKeychain {
                 app.settings.update { $0.playChain = true }

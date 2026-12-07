@@ -615,7 +615,7 @@ struct LaunchGuardsTests {
             ]
         )
         #expect(result.isError != true)
-        #expect(MCPToolRegistry.tools.count == 12)
+        #expect(MCPToolRegistry.tools.count == 15)
         guard case .text(let jsonString) = result.content.first else {
             Issue.record("Expected JSON text block from macover_diagnostics")
             return

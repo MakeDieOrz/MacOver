@@ -177,6 +177,12 @@
 		AA72C0082F00006000623C15 /* PlayCoverCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA72C0232F00006000623C15 /* PlayCoverCore */; };
 		AA72C0092F00006000623C15 /* PlayCoverMachO in Frameworks */ = {isa = PBXBuildFile; productRef = AA72C0242F00006000623C15 /* PlayCoverMachO */; };
 		AA72D0052F00007000623C15 /* PlayCoverTelemetry in Frameworks */ = {isa = PBXBuildFile; productRef = AA72D0212F00007000623C15 /* PlayCoverTelemetry */; };
+		AA72F9102F00091000623C15 /* PlayCoverLumine in Frameworks */ = {isa = PBXBuildFile; productRef = AA72F9112F00091000623C15 /* PlayCoverLumine */; };
+		AA72F9202F00091000623C15 /* LumineSCStreamCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F9212F00091000623C15 /* LumineSCStreamCapture.swift */; };
+		AA72F9222F00091000623C15 /* LumineHumanTakeoverMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F9232F00091000623C15 /* LumineHumanTakeoverMonitor.swift */; };
+		AA72F9242F00091000623C15 /* LumineAgentCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F9252F00091000623C15 /* LumineAgentCoordinator.swift */; };
+		AA72F9262F00091000623C15 /* StudioLumineAgentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F9272F00091000623C15 /* StudioLumineAgentView.swift */; };
+		AA72F9282F00091000623C15 /* LumineHostIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F9292F00091000623C15 /* LumineHostIntegrationTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -412,6 +418,11 @@
 		AA72C0162F00006000623C15 /* macover-mcp */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "macover-mcp"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA72F8052F00080000623C15 /* MacOverCLIMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacOverCLIMain.swift; sourceTree = "<group>"; };
 		AA72F8072F00080000623C15 /* macover-cli */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "macover-cli"; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA72F9212F00091000623C15 /* LumineSCStreamCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumineSCStreamCapture.swift; sourceTree = "<group>"; };
+		AA72F9232F00091000623C15 /* LumineHumanTakeoverMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumineHumanTakeoverMonitor.swift; sourceTree = "<group>"; };
+		AA72F9252F00091000623C15 /* LumineAgentCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumineAgentCoordinator.swift; sourceTree = "<group>"; };
+		AA72F9272F00091000623C15 /* StudioLumineAgentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioLumineAgentView.swift; sourceTree = "<group>"; };
+		AA72F9292F00091000623C15 /* LumineHostIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumineHostIntegrationTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -432,6 +443,7 @@
 				AA72C0052F00006000623C15 /* PlayCoverMCP in Frameworks */,
 				AA72D0052F00007000623C15 /* PlayCoverTelemetry in Frameworks */,
 				AA72F8102F00080000623C15 /* MacOverVPhone in Frameworks */,
+				AA72F9102F00091000623C15 /* PlayCoverLumine in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -618,6 +630,7 @@
 			children = (
 				BB1120E7720A9757FDDA9A7B /* StudioBuiltInModules.swift */,
 				BB115F0222B7EF43D463B914 /* StudioDiagnosticsConsoleView.swift */,
+				AA72F9272F00091000623C15 /* StudioLumineAgentView.swift */,
 			);
 			path = Modules;
 			sourceTree = "<group>";
@@ -851,6 +864,7 @@
 				AA71A0742F00000500623C15 /* LaunchGuardsTests.swift */,
 				AA72A0352F00001000623C15 /* ArchitectureAndHostTests.swift */,
 				AA5130012F00003000623C15 /* WorkspaceUISnapshotTests.swift */,
+				AA72F9292F00091000623C15 /* LumineHostIntegrationTests.swift */,
 			);
 			path = PlayCoverCoreTests;
 			sourceTree = "<group>";
@@ -941,6 +955,9 @@
 				AA72E0112F00030100623C15 /* MCPVisualPerceptionEngine.swift */,
 				AA72E0122F00030200623C15 /* MCPExtensionStore.swift */,
 				AA72E0132F00030300623C15 /* MCPExtensionRunner.swift */,
+				AA72F9212F00091000623C15 /* LumineSCStreamCapture.swift */,
+				AA72F9232F00091000623C15 /* LumineHumanTakeoverMonitor.swift */,
+				AA72F9252F00091000623C15 /* LumineAgentCoordinator.swift */,
 			);
 			path = AppLifecycle;
 			sourceTree = "<group>";
@@ -1003,6 +1020,7 @@
 				AA72C0212F00006000623C15 /* PlayCoverMCP */,
 				AA72D0212F00007000623C15 /* PlayCoverTelemetry */,
 				AA72F8112F00080000623C15 /* MacOverVPhone */,
+				AA72F9112F00091000623C15 /* PlayCoverLumine */,
 			);
 			productName = PlayCover;
 			productReference = 8783CFF726B8C52D00171041 /* MacOver.app */;
@@ -1327,6 +1345,20 @@
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverTelemetry/TelemetryEngineActor.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverTelemetry/TelemetryModels.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverTelemetry/TelemetryStore.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverLumine/LumineActionParser.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverLumine/LumineEndpointSecurity.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverLumine/LumineEvalRecorder.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverLumine/LumineExternalRuntimeManager.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverLumine/LumineFrameAnalyzer.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverLumine/LumineInputSafety.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverLumine/LuminePlayToolsSHMClient.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverLumine/LuminePromptCatalog.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverLumine/LumineRuntimeModels.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverLumine/LumineRuntimeVerifier.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverLumine/LumineSubprocessLauncher.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverLumine/LumineVirtualCursorCompositor.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverLumine/LumineWireClient.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverLumine/LumineWireModels.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/macover-mcp/main.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/MacOverVPhone/MCContainerBackendDriver.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/MacOverVPhone/MCContainerManager.swift",
@@ -1402,6 +1434,9 @@
 				"$(SRCROOT)/PlayCover/AppLifecycle/MITMProxyCoordinator.swift",
 				"$(SRCROOT)/PlayCover/AppLifecycle/PlayCoverDependencies.swift",
 				"$(SRCROOT)/PlayCover/AppLifecycle/RunningAppsMonitor.swift",
+				"$(SRCROOT)/PlayCover/AppLifecycle/LumineSCStreamCapture.swift",
+				"$(SRCROOT)/PlayCover/AppLifecycle/LumineHumanTakeoverMonitor.swift",
+				"$(SRCROOT)/PlayCover/AppLifecycle/LumineAgentCoordinator.swift",
 				"$(SRCROOT)/PlayCover/Model/AppContainer.swift",
 				"$(SRCROOT)/PlayCover/Model/AppLaunchFingerprintStore.swift",
 				"$(SRCROOT)/PlayCover/Model/AppLibraryIndexCache.swift",
@@ -1463,6 +1498,7 @@
 				"$(SRCROOT)/PlayCover/Views/Studio/Library/StudioTelemetryTable.swift",
 				"$(SRCROOT)/PlayCover/Views/Studio/Modules/StudioBuiltInModules.swift",
 				"$(SRCROOT)/PlayCover/Views/Studio/Modules/StudioDiagnosticsConsoleView.swift",
+				"$(SRCROOT)/PlayCover/Views/Studio/Modules/StudioLumineAgentView.swift",
 				"$(SRCROOT)/PlayCover/Views/Studio/Overview/StudioCommandCenterView.swift",
 				"$(SRCROOT)/PlayCover/Views/Studio/Overview/StudioReadinessModel.swift",
 				"$(SRCROOT)/PlayCover/Views/Studio/Overview/StudioRunningAppsRack.swift",
@@ -1764,6 +1800,10 @@
 				AA72E0042F00030400623C15 /* MCPExtensionEditorSheet.swift in Sources */,
 				AA72E0052F00030500623C15 /* StudioMCPExtensionsCards.swift in Sources */,
 				AA72C0042F00006000623C15 /* MCPSettingsView.swift in Sources */,
+				AA72F9202F00091000623C15 /* LumineSCStreamCapture.swift in Sources */,
+				AA72F9222F00091000623C15 /* LumineHumanTakeoverMonitor.swift in Sources */,
+				AA72F9242F00091000623C15 /* LumineAgentCoordinator.swift in Sources */,
+				AA72F9262F00091000623C15 /* StudioLumineAgentView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1790,6 +1830,7 @@
 				BB117CC57F5CF79EAA7988C7 /* StudioLayoutTests.swift in Sources */,
 				BB11969E1712964EF1FDE24E /* StudioControllerTests.swift in Sources */,
 				BB11DCAE7E0C38368A2CD6A4 /* StudioUITests.swift in Sources */,
+				AA72F9282F00091000623C15 /* LumineHostIntegrationTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -2377,6 +2418,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = AA72A0012F00001000623C15 /* XCLocalSwiftPackageReference "Packages/PlayCoverModules" */;
 			productName = PlayCoverCore;
+		};
+		AA72F9112F00091000623C15 /* PlayCoverLumine */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA72A0012F00001000623C15 /* XCLocalSwiftPackageReference "Packages/PlayCoverModules" */;
+			productName = PlayCoverLumine;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

@@ -57,6 +57,7 @@ struct PlayCoverApp: App {
                     .environment(deps.mcpPreferences)
                     .environment(deps.mcpExtensionStore)
                     .environment(deps.containerRuntime)
+                    .environment(deps.lumineCoordinator)
                     .environment(updaterViewModel)
                     .environment(navState)
             }
@@ -97,6 +98,7 @@ struct PlayCoverApp: App {
                     .environment(deps.mcpPreferences)
                     .environment(deps.mcpExtensionStore)
                     .environment(deps.containerRuntime)
+                    .environment(deps.lumineCoordinator)
                     .environment(updaterViewModel)
                     .environment(navState)
             }

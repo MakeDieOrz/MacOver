@@ -13,7 +13,7 @@ public struct MCPToolDescriptor: Equatable, Sendable, Codable {
 }
 
 public enum MCPToolRegistry {
-    public static let maxToolsSchemaTokenBudget = 1_700
+    public static let maxToolsSchemaTokenBudget = 1_900
 
     public static let tools: [MCPToolDescriptor] = [
         MCPToolDescriptor(
@@ -247,6 +247,35 @@ public enum MCPToolRegistry {
                 ],
                 required: ["args"]
             )
+        ),
+        MCPToolDescriptor(
+            name: "lumine_start",
+            description: "Start Lumine 2 agent session.",
+            inputSchema: schema(
+                props: [
+                    "bundleID": strProp(),
+                    "endpointID": strProp(),
+                    "templateID": strProp(),
+                    "instruction": strProp(),
+                    "confirmed": boolProp()
+                ],
+                required: ["bundleID"]
+            )
+        ),
+        MCPToolDescriptor(
+            name: "lumine_stop",
+            description: "Stop Lumine 2 agent session.",
+            inputSchema: schema(
+                props: [
+                    "reason": strProp()
+                ],
+                required: []
+            )
+        ),
+        MCPToolDescriptor(
+            name: "lumine_status",
+            description: "Get Lumine 2 status.",
+            inputSchema: schema(props: [:], required: [])
         )
     ]
 

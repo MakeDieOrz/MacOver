@@ -35,6 +35,7 @@ nonisolated final class PlayCoverDependencies: Sendable {
     let mcpExtensionStore: MCPExtensionStore
     let mcpCoordinator: MCPHostCoordinator
     let containerRuntime: MCContainerRuntimeCoordinator
+    let lumineCoordinator: LumineAgentCoordinator
     let telemetryStore: TelemetryStore
     let telemetryEngine: TelemetryEngineActor
     @ObservationIgnored private let deferredStartupStarted = Mutex<Bool>(false)
@@ -89,6 +90,7 @@ nonisolated final class PlayCoverDependencies: Sendable {
         let mcpExtensionStore = MCPExtensionStore()
         let mcpCoordinator = MCPHostCoordinator(preferences: mcpPreferences, extensionStore: mcpExtensionStore)
         let resolvedContainerRuntime = containerRuntime ?? MCContainerRuntimeCoordinator(autoLoad: loadInitialData)
+        let lumineCoordinator = LumineAgentCoordinator(userDefaults: userDefaults)
         let telemetryStore = TelemetryStore()
         let telemetryEngine = TelemetryEngineActor(store: telemetryStore)
 
@@ -121,6 +123,7 @@ nonisolated final class PlayCoverDependencies: Sendable {
         self.mcpExtensionStore = mcpExtensionStore
         self.mcpCoordinator = mcpCoordinator
         self.containerRuntime = resolvedContainerRuntime
+        self.lumineCoordinator = lumineCoordinator
         self.telemetryStore = telemetryStore
         self.telemetryEngine = telemetryEngine
 
@@ -130,6 +133,7 @@ nonisolated final class PlayCoverDependencies: Sendable {
         cacher.appsVM = appsVM
         runningAppsMonitor.dependencies = self
         mcpCoordinator.dependencies = self
+        lumineCoordinator.dependencies = self
 
         if configureDiagnostics {
             let logRef = log

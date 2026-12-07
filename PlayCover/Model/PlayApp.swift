@@ -1213,6 +1213,10 @@ nonisolated extension PlayApp {
             FileManager.default.delete(at: shmURL)
         }
 
+        let syntheticInputRoot = containerRoot.appendingPathComponent("SyntheticInput", isDirectory: true)
+        try Self.ensureSecureDirectory(at: syntheticInputRoot)
+        Self.prepareSyntheticInputShmFile(bundleID: bundleID, in: syntheticInputRoot)
+
         if FileManager.default.fileExists(atPath: entitlements.path),
            let entDict = try? [String: Any].read(entitlements) {
             let declaredGroups = EntitlementsComposer.declaredApplicationGroups(from: entDict)
@@ -1296,6 +1300,22 @@ nonisolated extension PlayApp {
         if Darwin.ftruncate(fd, 16384) == 0 {
             var zeroHeader = [UInt8](repeating: 0, count: 1088)
             _ = Darwin.pwrite(fd, &zeroHeader, zeroHeader.count, 0)
+        }
+    }
+
+    static func prepareSyntheticInputShmFile(bundleID: String, in syntheticRoot: URL) {
+        let shmURL = syntheticRoot.appendingPathComponent("\(bundleID).shm")
+        var st = Darwin.stat()
+        if Darwin.lstat(shmURL.path, &st) == 0, (st.st_mode & S_IFMT) != S_IFREG {
+            _ = Darwin.unlink(shmURL.path)
+        }
+        let fd = Darwin.open(shmURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+        if Darwin.ftruncate(fd, 8192) == 0 {
+            var zeroHostPage = [UInt8](repeating: 0, count: 4096)
+            _ = Darwin.pwrite(fd, &zeroHostPage, zeroHostPage.count, 0)
         }
     }
 

@@ -9,7 +9,7 @@ import Testing
 struct PlayCoverMCPSPMTests {
     @Test
     func toolRegistryCountAndTokenBudget() {
-        #expect(MCPToolRegistry.tools.count == 12)
+        #expect(MCPToolRegistry.tools.count == 15)
         let names = Set(MCPToolRegistry.tools.map(\.name))
         #expect(names == [
             "macover_apps",
@@ -23,7 +23,10 @@ struct PlayCoverMCPSPMTests {
             "macover_diagnostics",
             "macover_keymap",
             "macover_ext",
-            "macover_cli"
+            "macover_cli",
+            "lumine_start",
+            "lumine_stop",
+            "lumine_status"
         ])
         let estimatedTokens = MCPToolRegistry.estimatedSchemaTokenCount()
         #expect(estimatedTokens <= MCPToolRegistry.maxToolsSchemaTokenBudget)
@@ -187,7 +190,7 @@ struct PlayCoverMCPSPMTests {
         #expect(initResp?.result?["serverInfo"]?["name"]?.stringValue == "macover-mcp")
 
         let listResp = await runner.handleFramePayload(Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.utf8))
-        #expect(listResp?.result?["tools"]?.arrayValue?.count == 12)
+        #expect(listResp?.result?["tools"]?.arrayValue?.count == 15)
 
         let promptsListResp = await runner.handleFramePayload(
             Data(#"{"jsonrpc":"2.0","id":21,"method":"prompts/list"}"#.utf8)

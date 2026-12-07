@@ -22,6 +22,7 @@ extension MCWorkspaceModuleRegistry {
         StudioNetworkWorkbenchModule.self,
         StudioDiagnosticsConsoleModule.self,
         StudioMCPServerModule.self,
+        StudioLumineAgentModule.self,
         StudioRoadmapModules.self,
         StudioWorkspaceSettingsSlot.self
     ]
@@ -118,6 +119,25 @@ enum StudioMCPServerModule: MCWorkspaceModuleProvider {
                 return max(1, dependencies.mcpCoordinator.connectedBridgeBundleIDs.count)
             },
             makeDetail: { context in AnyView(StudioMCPConsoleView(context: context)) }
+        ))
+    }
+}
+
+enum StudioLumineAgentModule: MCWorkspaceModuleProvider {
+    static let moduleID = "agent.lumine"
+
+    static func register(into registry: MCWorkspaceModuleRegistry) {
+        registry.register(module: MCWorkspaceModuleDescriptor(
+            id: moduleID,
+            titleKey: "studio.module.agent_lumine.title",
+            subtitleKey: "studio.module.agent_lumine.subtitle",
+            systemImage: "sparkles.rectangle.stack",
+            order: 35,
+            availability: .available,
+            badge: { dependencies in
+                dependencies.lumineCoordinator.isRunning ? 1 : nil
+            },
+            makeDetail: { context in AnyView(StudioLumineAgentView(context: context)) }
         ))
     }
 }
