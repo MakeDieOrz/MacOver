@@ -1,6 +1,6 @@
 {
   "name": "macover-cover-use",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Control iOS apps running under MacOver via low-token MCP inspection, non-AX UI automation, custom per-app extension commands, MITM traffic debugging, and keymap authoring.",
   "skills": [
     "skills/cover-use/SKILL.md"
