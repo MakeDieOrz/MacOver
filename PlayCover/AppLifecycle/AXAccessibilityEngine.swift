@@ -514,11 +514,12 @@ actor AXAccessibilityEngine {
         )
     }
 
-    static func annotateImageData(
+    @concurrent
+    nonisolated static func annotateImageData(
         _ imageData: Data,
         logicalSize: CGSize,
         options: ScreenshotCaptureOptions
-    ) throws -> EncodedScreenshotPayload {
+    ) async throws -> EncodedScreenshotPayload {
         guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw AXBridgeError.screenshotFailed("Failed to decode container screenshot image data")

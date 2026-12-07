@@ -368,7 +368,8 @@ public enum MCPExtensionValidator {
         guard !trimmed.isEmpty, trimmed == bundleID, bundleID.utf8.count <= 255 else {
             return false
         }
-        if bundleID.hasPrefix(".") || bundleID.contains("..") || bundleID.contains("/") || bundleID.contains("\\") {
+        if bundleID.hasPrefix(".") || bundleID.contains("..") || bundleID.contains("/") || bundleID.contains("\\")
+            || bundleID.contains("@") {
             return false
         }
         for scalar in bundleID.unicodeScalars where scalar.value < 0x20 || scalar.value == 0x7F {
@@ -667,6 +668,10 @@ public enum MCPExtensionBundleIO {
             return nil
         }
         let assetsDir = appDir.appendingPathComponent(assetsDirectoryName, isDirectory: true)
+        var st = stat()
+        if Darwin.lstat(assetsDir.path, &st) == 0, (st.st_mode & S_IFMT) != S_IFDIR {
+            return nil
+        }
         let candidate = assetsDir.appendingPathComponent(assetName)
         guard candidate.deletingLastPathComponent().standardizedFileURL == assetsDir.standardizedFileURL else {
             return nil
@@ -699,6 +704,9 @@ public enum MCPExtensionBundleIO {
 
     public static func loadManifest(bundleID: String, rootDir: URL) throws -> MCPAppExtensionManifest? {
         let dir = try bundleDirectory(bundleID: bundleID, rootDir: rootDir)
+        if FileManager.default.fileExists(atPath: dir.path) {
+            try verifyDirectoryNoFollow(dir)
+        }
         let manifestURL = dir.appendingPathComponent(manifestFilename)
         guard FileManager.default.fileExists(atPath: manifestURL.path) else {
             return nil
@@ -716,6 +724,7 @@ public enum MCPExtensionBundleIO {
         try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
         let dir = try bundleDirectory(bundleID: manifest.bundleID, rootDir: rootDir)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try verifyDirectoryNoFollow(dir)
 
         var stamped = manifest
         if stamped.updatedAt == nil {
@@ -811,10 +820,16 @@ public enum MCPExtensionBundleIO {
         try saveManifest(manifest, rootDir: rootDir)
         if !importedAssets.isEmpty {
             let appDir = try bundleDirectory(bundleID: manifest.bundleID, rootDir: rootDir)
+            try verifyDirectoryNoFollow(appDir)
             let assetsDir = appDir.appendingPathComponent(assetsDirectoryName, isDirectory: true)
             try FileManager.default.createDirectory(at: assetsDir, withIntermediateDirectories: true)
+            try verifyDirectoryNoFollow(assetsDir)
             for (name, data) in importedAssets {
                 if let url = assetURL(bundleID: manifest.bundleID, assetName: name, rootDir: rootDir) {
+                    var assetStat = stat()
+                    if Darwin.lstat(url.path, &assetStat) == 0, (assetStat.st_mode & S_IFMT) == S_IFLNK {
+                        throw MCPExtensionIOError.unsafePath(name)
+                    }
                     try data.write(to: url, options: [.atomic])
                 }
             }
@@ -822,8 +837,16 @@ public enum MCPExtensionBundleIO {
         return manifest
     }
 
+    private static func verifyDirectoryNoFollow(_ url: URL) throws {
+        let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw MCPExtensionIOError.unsafePath(url.lastPathComponent)
+        }
+        Darwin.close(fd)
+    }
+
     private static func readContainedRegularFile(_ url: URL, maxBytes: Int) throws -> Data {
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }

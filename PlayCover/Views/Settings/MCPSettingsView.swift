@@ -274,13 +274,16 @@ struct MCPSettingsView: View {
         panel.message = MCLocalizer.localized("settings.mcp.linkSkillPanelMessage", locale: locale)
         panel.begin { response in
             guard response == .OK, let targetDir = panel.url else { return }
-            Task { @MainActor in
+            let bundleURL = Bundle.main.bundleURL
+            Task {
                 do {
-                    let linkURL = try MCPAgentSkillLinker.linkSkill(
-                        from: skillsDir,
-                        into: targetDir,
-                        protectedBundleURL: Bundle.main.bundleURL
-                    )
+                    let linkURL = try await Task.detached(priority: .userInitiated) {
+                        try MCPAgentSkillLinker.linkSkill(
+                            from: skillsDir,
+                            into: targetDir,
+                            protectedBundleURL: bundleURL
+                        )
+                    }.value
                     let sourcePath = skillsDir
                         .appendingPathComponent(MCPAgentSkillLinker.defaultSkillName, isDirectory: true)
                         .standardizedFileURL
@@ -316,16 +319,21 @@ struct MCPSettingsView: View {
         panel.nameFieldStringValue = "macover-cover-use"
         panel.begin { response in
             guard response == .OK, let destination = panel.url else { return }
-            do {
-                try MCPAgentPluginExporter.export(
-                    from: sourceDir,
-                    to: destination,
-                    executablePath: executablePath,
-                    protectedBundleURL: Bundle.main.bundleURL
-                )
-                exportMessage = destination.path
-            } catch {
-                exportMessage = error.localizedDescription
+            let bundleURL = Bundle.main.bundleURL
+            Task {
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try MCPAgentPluginExporter.export(
+                            from: sourceDir,
+                            to: destination,
+                            executablePath: executablePath,
+                            protectedBundleURL: bundleURL
+                        )
+                    }.value
+                    exportMessage = destination.path
+                } catch {
+                    exportMessage = error.localizedDescription
+                }
             }
         }
     }

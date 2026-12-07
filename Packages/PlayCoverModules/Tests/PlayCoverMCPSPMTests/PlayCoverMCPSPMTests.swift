@@ -42,6 +42,19 @@ struct PlayCoverMCPSPMTests {
         #expect(actProps?["source"] == nil)
         #expect(actProps?["target"] != nil)
 
+        for ctrToolName in [
+            "macover_apps",
+            "macover_ui_snapshot",
+            "macover_act",
+            "macover_wait",
+            "macover_screenshot",
+            "macover_diagnostics"
+        ] {
+            let props = MCPToolRegistry.tools.first(where: { $0.name == ctrToolName })?
+                .inputSchema["properties"]?.objectValue
+            #expect(props?["containerID"] != nil)
+        }
+
         // MCP2-20: macover_screenshot exposes optional rev & clipRef, and hides internal source.
         let screenshotTool = MCPToolRegistry.tools.first(where: { $0.name == "macover_screenshot" })
         let screenshotProps = screenshotTool?.inputSchema["properties"]?.objectValue
@@ -1821,11 +1834,74 @@ struct PlayCoverMCPSPMTests {
 
         #expect(ContainerUITreeNormalizer.buildKeyCommand(key: "home", modifiers: []).method == "input.button")
         #expect(
+            ContainerUITreeNormalizer.buildKeyCommand(key: "volup", modifiers: [])
+                == ContainerKeyCommand(method: "input.button", params: ["name": .string("volume-up")])
+        )
+        #expect(
+            ContainerUITreeNormalizer.buildKeyCommand(key: "volume_down", modifiers: [])
+                == ContainerKeyCommand(method: "input.button", params: ["name": .string("volume-down")])
+        )
+        #expect(
+            ContainerUITreeNormalizer.buildKeyCommand(key: "side", modifiers: [])
+                == ContainerKeyCommand(method: "input.button", params: ["name": .string("power")])
+        )
+        #expect(
+            ContainerUITreeNormalizer.buildKeyCommand(key: "mute", modifiers: [])
+                == ContainerKeyCommand(method: "input.button", params: ["name": .string("mute")])
+        )
+        #expect(
+            ContainerUITreeNormalizer.buildKeyCommand(key: "wake", modifiers: [])
+                == ContainerKeyCommand(method: "input.button", params: ["name": .string("wake")])
+        )
+        #expect(
             ContainerUITreeNormalizer.buildKeyCommand(key: "v", modifiers: ["cmd"])
                 == ContainerKeyCommand(method: "input.key", params: ["name": .string("cmd+v")])
         )
         #expect(ContainerUITreeNormalizer.shouldUsePaste(for: "你好"))
         #expect(!ContainerUITreeNormalizer.shouldUsePaste(for: "hello"))
+
+        // Wave 3: landscape + coordinateScale, norm_frame scaling, node/string/screenshot caps
+        let landscapeScreen = ContainerUITreeNormalizer.parseScreenPointSize(from: .object([
+            "width": .double(2622),
+            "height": .double(1206),
+            "coordinateScale": .double(3)
+        ]))
+        #expect(landscapeScreen?.width == 874)
+        #expect(landscapeScreen?.height == 402)
+
+        let normSnap = ContainerUITreeNormalizer.normalizeUITree(
+            bundleID: "com.example.demo",
+            treePayload: .object([
+                "elements": .array([
+                    .object([
+                        "role": .string("AXButton"),
+                        "label": .string(String(repeating: "A", count: 1500)),
+                        "norm_frame": .object([
+                            "x": .double(0.5), "y": .double(0.5),
+                            "w": .double(0.25), "h": .double(0.1)
+                        ])
+                    ])
+                ])
+            ]),
+            screenWidth: 400,
+            screenHeight: 800
+        )
+        #expect(normSnap.root.children.first?.frame == UITreeRect(x: 200, y: 400, width: 100, height: 80))
+        #expect(normSnap.root.children.first?.label?.count == 1_024)
+
+        let hugeElements = (0..<650).map { idx in
+            MCPJSONValue.object(["id": .string("e-\(idx)"), "role": .string("AXButton"), "label": .string("B\(idx)")])
+        }
+        let cappedSnap = ContainerUITreeNormalizer.normalizeUITree(
+            bundleID: "com.example.demo",
+            treePayload: .object(["elements": .array(hugeElements)]),
+            screenWidth: 400,
+            screenHeight: 800
+        )
+        #expect(cappedSnap.root.children.count == ContainerUITreeNormalizer.maxNormalizedNodes)
+
+        let oversizedBase64 = String(repeating: "A", count: ContainerUITreeNormalizer.maxScreenshotBase64Bytes + 1)
+        #expect(ContainerUITreeNormalizer.parseScreenshotPayload(.object(["base64": .string(oversizedBase64)])) == nil)
     }
 
     @Test
@@ -1898,8 +1974,23 @@ struct PlayCoverMCPSPMTests {
             attributes: [.posixPermissions: 0o700]
         )
         let config = MCPCLIServerConfig(sessionURL: sessionDir.appendingPathComponent("missing-session.json"))
-        let runner = MCPCLIRunner(config: config, containerManager: manager)
+        let runner = MCPCLIRunner(config: config, containerManager: manager, isMCPEnabledOffline: { true })
 
+        let disabledRunner = MCPCLIRunner(
+            config: config,
+            containerManager: manager,
+            isMCPEnabledOffline: { false }
+        )
+        let disabledCLI = await disabledRunner.dispatchToolCall(
+            name: "macover_cli",
+            arguments: ["args": .array([.string("ps"), .string("-a")])]
+        )
+        #expect(disabledCLI.isError == true)
+
+        #expect(runner.effectiveRequestTimeoutSeconds(
+            for: "macover_apps",
+            arguments: ["op": .string("launch")]
+        ) >= 180.0)
         #expect(runner.effectiveRequestTimeoutSeconds(
             for: "macover_cli",
             arguments: ["args": .array([.string("ps")])]
@@ -1907,11 +1998,15 @@ struct PlayCoverMCPSPMTests {
         #expect(runner.effectiveRequestTimeoutSeconds(
             for: "macover_cli",
             arguments: ["args": .array([.string("build"), .string("-t"), .string("x"), .string(".")])]
-        ) >= 300.0)
+        ) >= 330.0)
         #expect(runner.effectiveRequestTimeoutSeconds(
             for: "macover_cli",
-            arguments: ["args": .array([.string("image"), .string("pull"), .string("ios:26.2")])]
-        ) >= 300.0)
+            arguments: ["args": .array([.string("app"), .string("install"), .string("c1"), .string("/tmp/a.ipa")])]
+        ) >= 330.0)
+        #expect(runner.effectiveRequestTimeoutSeconds(
+            for: "macover_cli",
+            arguments: ["args": .array([.string("cp"), .string("/tmp/a"), .string("c1:/tmp/a")])]
+        ) >= 330.0)
 
         let resList = await runner.handleFramePayload(
             Data(#"{"jsonrpc":"2.0","id":31,"method":"resources/list"}"#.utf8)
@@ -1968,6 +2063,12 @@ struct PlayCoverMCPSPMTests {
             ["rm", "ctr-cli-1234"],
             ["image", "rm", "ios:latest"],
             ["image", "prune"],
+            ["image", "save", "ios:latest", "-o", "\(tmpDir.path)/out.tzst"],
+            ["image", "load", "-i", "\(tmpDir.path)/in.tzst"],
+            ["build", "-t", "custom:1", tmpDir.path],
+            ["bundle", "use", "2.19.0"],
+            ["cp", "\(tmpDir.path)/a.txt", "ctr-cli-1234:/tmp/a.txt"],
+            ["app", "install", "ctr-cli-1234", "\(tmpDir.path)/demo.ipa"],
             ["checkpoint", "restore", "ctr-cli-1234", "snap"],
             ["checkpoint", "rm", "ctr-cli-1234", "snap"],
             ["app", "uninstall", "ctr-cli-1234", "com.example.app"],
@@ -1979,6 +2080,44 @@ struct PlayCoverMCPSPMTests {
             )
             #expect(blocked.isError == true)
         }
+
+        // Host path security checks
+        let symlinkIPA = tmpDir.appendingPathComponent("link.ipa")
+        try fm.createSymbolicLink(atPath: symlinkIPA.path, withDestinationPath: "/etc/passwd")
+        for unsafeArgs in [
+            ["build", "-t", "x:1", "\(tmpDir.path)/../escape"],
+            ["app", "install", "ctr-cli-1234", symlinkIPA.path],
+            ["cp", "~/.ssh/id_rsa", "ctr-cli-1234:/tmp/k"],
+            ["image", "save", "ios:latest", "-o", "~/.zshrc"],
+            ["bundle", "use", "\(tmpDir.path)/Evil.bundle"]
+        ] {
+            let rejected = await runner.dispatchToolCall(
+                name: "macover_cli",
+                arguments: [
+                    "args": .array(unsafeArgs.map { .string($0) }),
+                    "confirmed": .bool(true)
+                ]
+            )
+            #expect(rejected.isError == true)
+        }
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: ["build", "-t", "x:1", tmpDir.path]) == nil)
+
+        for blockedKey in [
+            "allowHostUserFolders",
+            "allowDeviceMediaEntitlements",
+            "allowPersonalInfoEntitlements",
+            "allowNetworkServerEntitlement",
+            "openWithLLDB",
+            "openLLDBWithTerminal"
+        ] {
+            let patchErr = MCPSettingsPatchPolicy.validate(
+                patch: [blockedKey: .bool(true)],
+                knownKeys: Set([blockedKey]),
+                schemaDefaults: [blockedKey: .bool(false)]
+            )
+            #expect(patchErr != nil)
+        }
+        #expect(!MCPExtensionValidator.isValidBundleDirectoryName("com.example.app@ctr1"))
 
         let rmConfirmed = await runner.dispatchToolCall(
             name: "macover_cli",
@@ -2050,6 +2189,20 @@ struct PlayCoverMCPSPMTests {
             protectedBundleURL: fakeBundle
         )
         #expect(try String(contentsOf: repairedURL.appendingPathComponent("SKILL.md"), encoding: .utf8) == "v2")
+
+        // Dangling intermediate symlink pointing inside MacOver bundle must still be caught by canonicalization.
+        let danglingBridge = tmpDir.appendingPathComponent("dangling-to-bundle")
+        try fm.createSymbolicLink(
+            atPath: danglingBridge.path,
+            withDestinationPath: fakeBundle.appendingPathComponent("Contents/NonExistent").path
+        )
+        let resolvedDangling = MCPAgentPluginExporter.canonicalPathForContainment(
+            danglingBridge.appendingPathComponent("nested")
+        )
+        #expect(MCPAgentPluginExporter.isSameOrInside(
+            resolvedDangling,
+            parent: MCPAgentPluginExporter.canonicalPathForContainment(fakeBundle)
+        ))
 
         // Existing real directories or files must never be overwritten or deleted.
         let occupiedSkillsDir = tmpDir.appendingPathComponent("occupied-skills", isDirectory: true)

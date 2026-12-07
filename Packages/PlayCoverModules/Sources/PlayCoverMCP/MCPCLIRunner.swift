@@ -61,7 +61,13 @@ public enum MCPSettingsPatchPolicy {
         "hideProxyFromApp",
         "interceptInlineSyscalls",
         "enableAutomationBridge",
-        "networkRewriteRules"
+        "networkRewriteRules",
+        "allowHostUserFolders",
+        "allowDeviceMediaEntitlements",
+        "allowPersonalInfoEntitlements",
+        "allowNetworkServerEntitlement",
+        "openWithLLDB",
+        "openLLDBWithTerminal"
     ]
 
     public static let allowedProxyModes: Set<String> = [
@@ -338,14 +344,21 @@ public enum MCPKeymapNameValidator {
 public enum MCPDiagnosticsFilter {
     private static let redactedLogSubstrings: [String] = [
         "macover_automation_token",
+        "vphone_api_token",
         "authorization:",
         "proxy-authorization:",
+        "bearer ",
         "set-cookie:",
         "cookie:",
         "<key>com.apple.",
         "com.apple.security.",
         "entitlements"
     ]
+
+    public static func isRedactedLogLine(_ line: String) -> Bool {
+        let lower = line.lowercased()
+        return redactedLogSubstrings.contains(where: { lower.contains($0) })
+    }
 
     public static func filterScopedLogLines(
         rawLog: String,
@@ -364,10 +377,10 @@ public enum MCPDiagnosticsFilter {
         let customFilter = userFilter?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lines = rawLog.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         let matched = lines.filter { line in
-            let lower = line.lowercased()
-            if redactedLogSubstrings.contains(where: { lower.contains($0) }) {
+            if isRedactedLogLine(line) {
                 return false
             }
+            let lower = line.lowercased()
             guard scopeNeedles.contains(where: { lower.contains($0) }) else {
                 return false
             }
@@ -387,6 +400,10 @@ public enum MCPDiagnosticsFilter {
         guard !executableName.isEmpty else { return false }
         let ext = fileURL.pathExtension.lowercased()
         guard ext == "ips" || ext == "crash" || ext == "diag" else {
+            return false
+        }
+        var st = Darwin.stat()
+        guard Darwin.lstat(fileURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
             return false
         }
         let filename = fileURL.lastPathComponent
@@ -494,11 +511,58 @@ public enum MCPAgentPluginExporter {
     }
 
     static func canonicalPathForContainment(_ url: URL) -> String {
+        var current = url.standardizedFileURL
+        for _ in 0..<16 {
+            let resolved = resolveSymlinkComponentIncludingDangling(in: current)
+            if resolved.path == current.path {
+                break
+            }
+            current = resolved
+        }
+        return resolveViaExistingAncestor(current).standardizedFileURL.path
+    }
+
+    private static func resolveSymlinkComponentIncludingDangling(in url: URL) -> URL {
+        let parts = url.pathComponents
+        guard !parts.isEmpty else { return url }
+        var prefix = ""
+        for idx in parts.indices {
+            let component = parts[idx]
+            if idx == 0 && component == "/" {
+                prefix = "/"
+                continue
+            }
+            prefix = prefix == "/" ? "/" + component : prefix + "/" + component
+            var st = Darwin.stat()
+            if Darwin.lstat(prefix, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK,
+               let target = readSymlinkTarget(atPath: prefix) {
+                let targetBase: URL = target.hasPrefix("/")
+                    ? URL(fileURLWithPath: target)
+                    : URL(fileURLWithPath: prefix).deletingLastPathComponent().appendingPathComponent(target)
+                var rebuilt = targetBase
+                for restIdx in parts.index(after: idx)..<parts.endIndex {
+                    rebuilt.appendPathComponent(parts[restIdx])
+                }
+                return rebuilt.standardizedFileURL
+            }
+        }
+        return url
+    }
+
+    private static func readSymlinkTarget(atPath path: String) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let count = Darwin.readlink(path, &buffer, buffer.count - 1)
+        guard count > 0 else { return nil }
+        buffer[count] = 0
+        let bytes = buffer.prefix(count).map { UInt8(bitPattern: $0) }
+        return String(data: Data(bytes), encoding: .utf8)
+    }
+
+    private static func resolveViaExistingAncestor(_ url: URL) -> URL {
         let fm = FileManager.default
         if fm.fileExists(atPath: url.path) {
-            return url.resolvingSymlinksInPath().standardizedFileURL.path
+            return url.resolvingSymlinksInPath().standardizedFileURL
         }
-        // Resolve the nearest existing ancestor so symlinks (e.g. /var -> /private/var) still match.
         var tailComponents: [String] = []
         var cursor = url.standardizedFileURL
         while !fm.fileExists(atPath: cursor.path) {
@@ -513,7 +577,7 @@ public enum MCPAgentPluginExporter {
         for component in tailComponents.reversed() {
             resolved.appendPathComponent(component)
         }
-        return resolved.standardizedFileURL.path
+        return resolved.standardizedFileURL
     }
 
     static func isSameOrInside(_ childPath: String, parent parentPath: String) -> Bool {
@@ -607,23 +671,43 @@ public enum MCPAgentSkillLinker {
             }
         }
 
+        let parentDir = URL(fileURLWithPath: canonicalParent, isDirectory: true)
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+
+        let dirFD = Darwin.open(canonicalParent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else {
+            throw MCPCLIError.invalidDestination(
+                "Skill link parent directory '\(canonicalParent)' cannot be opened safely (errno \(errno))."
+            )
+        }
+        defer { Darwin.close(dirFD) }
+
+        let entryName = linkURL.lastPathComponent
         var st = Darwin.stat()
-        if Darwin.lstat(linkURL.path, &st) == 0 {
-            if (st.st_mode & S_IFMT) == S_IFLNK {
-                try fm.removeItem(at: linkURL)
-            } else {
+        if Darwin.fstatat(dirFD, entryName, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard (st.st_mode & S_IFMT) == S_IFLNK else {
                 throw MCPCLIError.invalidDestination(
                     "Destination '\(linkURL.path)' already exists and is not a symbolic link. "
                         + "Remove or rename it first."
                 )
             }
+            let tempName = ".\(entryName).tmp-\(UUID().uuidString)"
+            guard Darwin.symlinkat(sourceSkillDir.path, dirFD, tempName) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            if Darwin.renameat(dirFD, tempName, dirFD, entryName) != 0 {
+                let err = errno
+                _ = Darwin.unlinkat(dirFD, tempName, 0)
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+            }
+        } else {
+            guard errno == ENOENT else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            guard Darwin.symlinkat(sourceSkillDir.path, dirFD, entryName) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
         }
-
-        try fm.createDirectory(at: linkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try fm.createSymbolicLink(
-            atPath: linkURL.path,
-            withDestinationPath: sourceSkillDir.path
-        )
         return linkURL
     }
 }
@@ -637,19 +721,27 @@ public final class MCPCLIRunner: Sendable {
 
     private let config: MCPCLIServerConfig
     private let containerManager: MCContainerManager
+    private let isMCPEnabledOffline: @Sendable () -> Bool
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
     public init(
         config: MCPCLIServerConfig = MCPCLIServerConfig(),
-        containerManager: MCContainerManager = MCContainerManager()
+        containerManager: MCContainerManager = MCContainerManager(),
+        isMCPEnabledOffline: @escaping @Sendable () -> Bool = MCPCLIRunner.defaultMCPEnabledOfflineCheck
     ) {
         self.config = config
         self.containerManager = containerManager
+        self.isMCPEnabledOffline = isMCPEnabledOffline
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
         self.encoder = enc
         self.decoder = JSONDecoder()
+    }
+
+    public static func defaultMCPEnabledOfflineCheck() -> Bool {
+        let defaults = UserDefaults(suiteName: "app.makedie.MacOver") ?? .standard
+        return defaults.bool(forKey: "mcp.server.enabled")
     }
 
     public static func run() async {
@@ -668,10 +760,14 @@ public final class MCPCLIRunner: Sendable {
         if toolName == "macover_wait", let waitMs = arguments.int("timeoutMs") {
             let boundedMs = max(100, min(60_000, waitMs))
             timeout = max(timeout, Double(boundedMs) / 1000.0 + 10.0)
+        } else if toolName == "macover_apps",
+                  let op = arguments.string("op"),
+                  op == "launch" || op == "restart" {
+            timeout = max(timeout, 180.0)
         } else if toolName == "macover_ext", arguments.string("op") == "run" {
             timeout = max(timeout, 120.0)
         } else if toolName == "macover_cli" {
-            timeout = max(timeout, MCPCLICommandExecutor.recommendedTimeoutSeconds(forArguments: arguments))
+            timeout = max(timeout, MCPCLICommandExecutor.recommendedTimeoutSeconds(forArguments: arguments) + 30.0)
         }
         return timeout
     }
@@ -941,6 +1037,13 @@ public final class MCPCLIRunner: Sendable {
             }
         }
         if name == "macover_cli", hostFailureReason == nil {
+            guard isMCPEnabledOffline() else {
+                return .text(
+                    "MacOver MCP host daemon is disabled. "
+                        + "Open MacOver.app and enable Settings -> MCP to use 'macover_cli'.",
+                    isError: true
+                )
+            }
             return await MCPCLICommandExecutor.execute(arguments: arguments, manager: containerManager)
         }
 

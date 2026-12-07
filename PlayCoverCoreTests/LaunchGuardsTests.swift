@@ -1129,6 +1129,74 @@ struct LaunchGuardsTests {
         #expect(tapCall?.1?["x"] == .number(200))
         #expect(tapCall?.1?["y"] == .number(330))
 
+        // Unified revisionKey means @containerID acts can reuse ref captured via bare bundleID
+        let actByQualifiedID = await mcp.handleToolCall(
+            name: "macover_act",
+            arguments: [
+                "bundleID": .string("com.example.vapp@ctr-test1234"),
+                "action": .string("tap"),
+                "ref": .string("r1e2"),
+                "settleMs": .int(0),
+                "observe": .string("none")
+            ]
+        )
+        #expect(actByQualifiedID.isError != true)
+
+        // Input without coordinates or ref succeeds and clear:true sends cmd+a + delete
+        let inputNoRefRes = await mcp.handleToolCall(
+            name: "macover_act",
+            arguments: [
+                "bundleID": .string("com.example.vapp@ctr-test1234"),
+                "action": .string("input"),
+                "text": .string("hi"),
+                "clear": .bool(true),
+                "settleMs": .int(0),
+                "observe": .string("none")
+            ]
+        )
+        #expect(inputNoRefRes.isError != true)
+        #expect(driver.daemon.recordedRPCs.contains(where: {
+            $0.0 == "input.key" && $0.1?["name"] == .string("cmd+a")
+        }))
+        #expect(driver.daemon.recordedRPCs.contains(where: {
+            $0.0 == "input.type" && $0.1?["text"] == .string("hi")
+        }))
+
+        // Unsupported AX-only actions fail loudly instead of silently tapping
+        let unsupportedActRes = await mcp.handleToolCall(
+            name: "macover_act",
+            arguments: [
+                "bundleID": .string("com.example.vapp@ctr-test1234"),
+                "action": .string("scroll_to"),
+                "ref": .string("r1e2"),
+                "settleMs": .int(0),
+                "observe": .string("none")
+            ]
+        )
+        #expect(unsupportedActRes.isError == true)
+
+        // Native-only tools return an explicit container unsupported error on @containerID
+        let settingsContainerErr = await mcp.handleToolCall(
+            name: "macover_settings",
+            arguments: [
+                "op": .string("get"),
+                "bundleID": .string("com.example.vapp@ctr-test1234")
+            ]
+        )
+        #expect(settingsContainerErr.isError == true)
+
+        // Strict appReady rejects mismatched foreground app
+        let waitWrongApp = await mcp.handleToolCall(
+            name: "macover_wait",
+            arguments: [
+                "bundleID": .string("com.other.vapp@ctr-test1234"),
+                "condition": .string("appReady"),
+                "timeoutMs": .int(150),
+                "pollMs": .int(50)
+            ]
+        )
+        #expect(waitWrongApp.isError == true)
+
         let shotRes = await mcp.handleToolCall(
             name: "macover_screenshot",
             arguments: ["bundleID": .string("com.example.vapp")]

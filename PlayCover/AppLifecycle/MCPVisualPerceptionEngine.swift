@@ -92,12 +92,13 @@ nonisolated enum MCPVisualPerceptionEngine {
         return items
     }
 
+    @concurrent
     static func cropAndSaveAsset(
         windowImage: CGImage,
         logicalSize _: CGSize,
         regionNorm: MCPExtensionNormRect,
         to destinationURL: URL
-    ) throws {
+    ) async throws {
         guard regionNorm.isValid else {
             throw MCPExtensionIOError.invalidManifest(["Invalid asset crop region."])
         }
@@ -122,10 +123,23 @@ nonisolated enum MCPVisualPerceptionEngine {
             }
         }
 
+        let parentDir = destinationURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(
-            at: destinationURL.deletingLastPathComponent(),
+            at: parentDir,
             withIntermediateDirectories: true
         )
+        let dirFD = Darwin.open(parentDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else {
+            throw MCPExtensionIOError.unsafePath("Extension assets directory cannot be opened safely.")
+        }
+        Darwin.close(dirFD)
+
+        var fileStat = Darwin.stat()
+        if Darwin.lstat(destinationURL.path, &fileStat) == 0,
+           (fileStat.st_mode & S_IFMT) == S_IFLNK {
+            throw MCPExtensionIOError.unsafePath("Refusing to overwrite symlinked extension asset.")
+        }
+
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
             throw MCPExtensionIOError.unsafePath("Failed to encode PNG asset.")

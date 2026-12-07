@@ -16,11 +16,12 @@ public enum MCPCLIGuide {
 
     - **Host & Bundle Toolchain**:
       - `host preflight` — Check Apple Silicon, Research Guests, AMFI policy, and `VPhone.bundle`
-      - `bundle ls` / `bundle use <path-or-ver>` / `bundle verify [path]`
+      - `bundle ls` / `bundle use <path-or-ver>` *(confirm)* / `bundle verify [path]`
     - **Images & Coverfiles**:
       - `image ls` (`images`), `image pull <spec> [--tag <name:tag>] [--device <model>]`, `image tag <src> <dst>`
-      - `image save <image> -o <file.tzst> [--max]`, `image load -i <archive.tzst> [-t <name:tag>]`
-      - `build -t <name:tag> [-f Coverfile] [--no-cache] <context-dir>`
+      - `image save <image> -o <file.tzst> [--max]` *(confirm)*,
+        `image load -i <archive.tzst> [-t <name:tag>]` *(confirm)*
+      - `build -t <name:tag> [-f Coverfile] [--no-cache] <context-dir>` *(confirm)*
       - `image rm [-f] <image...>` *(confirm)*, `image prune` *(confirm)*
     - **Container Lifecycle**:
       - `ps [-a]`, `inspect <container>`
@@ -33,20 +34,20 @@ public enum MCPCLIGuide {
       - `checkpoint ls <container>`, `checkpoint create <container> <snapshot>`
       - `checkpoint restore <container> <snapshot>` *(confirm)*,
         `checkpoint rm <container> <snapshot>` *(confirm)*
-      - `app ls <container>`, `app refresh <container>`, `app install <container> <local.ipa>`
+      - `app ls <container>`, `app refresh <container>`, `app install <container> <local.ipa>` *(confirm)*
       - `app launch <container> <bundleID>`, `app stop <container> <bundleID>`,
         `app uninstall <container> <bundleID>` *(confirm)*
       - `logs [--crashes] [--seconds N] <container>`,
-        `cp <local> <container>:<path> | <container>:<path> <local>`
+        `cp <local> <container>:<path> | <container>:<path> <local>` *(confirm)*
       - `exec <container> -- <cmd...>` *(confirm)*
 
     ## Output Format & Safety Rules
 
     - `macover_cli` defaults to `format: "json"` (prepending `--format json` when
       `--format` is omitted) and parses JSON stdout into `data`.
-    - Destructive or privileged shell commands (`rm`, `image rm`, `image prune`,
-      `checkpoint restore`, `checkpoint rm`, `app uninstall`, `exec`) fail unless
-      `confirmed: true` is passed after explicit user confirmation.
+    - Destructive, host-filesystem, toolchain-switching, or privileged shell commands (`rm`, `build`,
+      `cp`, `bundle use`, `image rm/prune/save/load`, `checkpoint restore/rm`, `app install/uninstall`,
+      `exec`) fail unless `confirmed: true` is passed after explicit user confirmation.
     """
 }
 
@@ -153,12 +154,15 @@ public enum MCPCLICommandExecutor {
         guard let cmd = tokens.first else { return nil }
         let sub = tokens.dropFirst().first
         switch cmd {
-        case "rm":
-            return "rm"
-        case "exec":
-            return "exec"
+        case "rm", "exec", "cp", "build":
+            return cmd
+        case "bundle":
+            if sub == "use" {
+                return "bundle use"
+            }
+            return nil
         case "image":
-            if sub == "rm" || sub == "prune" {
+            if sub == "rm" || sub == "prune" || sub == "save" || sub == "load" {
                 return "image \(sub ?? "")"
             }
             return nil
@@ -168,8 +172,8 @@ public enum MCPCLICommandExecutor {
             }
             return nil
         case "app":
-            if sub == "uninstall" {
-                return "app uninstall"
+            if sub == "uninstall" || sub == "install" {
+                return "app \(sub ?? "")"
             }
             return nil
         default:
@@ -226,11 +230,17 @@ public enum MCPCLICommandExecutor {
         let tokens = positionalTokens(from: normalizeArguments(rawStrings))
         guard let cmd = tokens.first else { return 120.0 }
         switch cmd {
-        case "build", "run", "start", "commit", "checkpoint":
+        case "build", "run", "start", "commit", "checkpoint", "cp":
             return 300.0
         case "image":
             let sub = tokens.dropFirst().first
             if sub == "pull" || sub == "save" || sub == "load" {
+                return 300.0
+            }
+            return 120.0
+        case "app":
+            let sub = tokens.dropFirst().first
+            if sub == "install" || sub == "refresh" {
                 return 300.0
             }
             return 120.0
@@ -290,6 +300,22 @@ public enum MCPCLICommandExecutor {
             )
         }
 
+        if let pathError = validateHostPaths(in: normalized) {
+            return MCPCLICommandOutcome(
+                result: .text(pathError, isError: true),
+                exitCode: 2,
+                shouldReloadRuntime: false
+            )
+        }
+
+        if Task.isCancelled {
+            return MCPCLICommandOutcome(
+                result: .text("CLI command cancelled.", isError: true),
+                exitCode: 130,
+                shouldReloadRuntime: false
+            )
+        }
+
         let effectiveArgs = buildEffectiveArgs(normalized, requestedFormat: requestedFormat)
         let stdoutBuffer = BoundedCLIStreamBuffer(maxBytes: maxOutputBytes)
         let stderrBuffer = BoundedCLIStreamBuffer(maxBytes: maxOutputBytes)
@@ -305,11 +331,200 @@ public enum MCPCLICommandExecutor {
         let worker = Task.detached(priority: .utility) {
             await MacOverCLIRunner.run(arguments: effectiveArgs, manager: manager, streams: streams)
         }
-        let exitCode = await worker.value
+        let exitCode = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+
+        if Task.isCancelled && exitCode == 0 {
+            return MCPCLICommandOutcome(
+                result: .text("CLI command cancelled.", isError: true),
+                exitCode: 130,
+                shouldReloadRuntime: false
+            )
+        }
 
         let result = formatOutcome(exitCode: exitCode, stdout: stdoutBuffer.text, stderr: stderrBuffer.text)
         let shouldReload = (exitCode == 0) && isMutatingCommand(normalized)
         return MCPCLICommandOutcome(result: result, exitCode: exitCode, shouldReloadRuntime: shouldReload)
+    }
+
+    private static let pathFlagsWithValue: Set<String> = ["-o", "--output", "-i", "--input", "-f", "--file", "--ipa"]
+    private static let sensitiveHomeSubpaths: [String] = [
+        ".ssh", ".gnupg", ".aws", ".kube", ".docker",
+        ".zshrc", ".bashrc", ".zprofile", ".bash_profile",
+        ".npmrc", ".netrc", ".pypirc", ".git-credentials",
+        "Library/Keychains", "Library/Cookies", "Library/Mail", "Library/Messages",
+        "Library/Safari", "Library/LaunchAgents",
+        "Library/Application Support/Google/Chrome",
+        "Library/Application Support/Firefox"
+    ]
+
+    public static func validateHostPaths(in normalizedArgs: [String]) -> String? {
+        if let bundlePathError = validateBundleUsePath(in: normalizedArgs) {
+            return bundlePathError
+        }
+        let hostPaths = extractHostPathArguments(from: normalizedArgs)
+        for rawPath in hostPaths {
+            if let error = validateSingleHostPath(rawPath) {
+                return error
+            }
+        }
+        return nil
+    }
+
+    private static func validateBundleUsePath(in normalizedArgs: [String]) -> String? {
+        let tokens = positionalTokens(from: normalizedArgs).filter { !$0.hasPrefix("-") }
+        guard tokens.first == "bundle",
+              tokens.dropFirst().first == "use",
+              tokens.count >= 3 else {
+            return nil
+        }
+        let target = tokens[2].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard target.contains("/") || target.lowercased().hasSuffix(".bundle") else {
+            return nil
+        }
+        guard !target.isEmpty, !target.contains("\0") else {
+            return "Rejected invalid bundle path."
+        }
+        let expanded = (target as NSString).expandingTildeInPath
+        let rawURL = URL(fileURLWithPath: expanded)
+        if rawURL.pathComponents.contains("..") {
+            return "Rejected bundle path containing parent traversal ('..')."
+        }
+        var leafStat = Darwin.stat()
+        if Darwin.lstat(rawURL.path, &leafStat) == 0, (leafStat.st_mode & S_IFMT) == S_IFLNK {
+            return "Rejected symbolic link bundle path: '\(rawURL.lastPathComponent)'."
+        }
+        let canonical = MCPAgentPluginExporter.canonicalPathForContainment(rawURL)
+        let fm = FileManager.default
+        let homeRoot = MCPAgentPluginExporter.canonicalPathForContainment(fm.homeDirectoryForCurrentUser)
+        let managedRoots = [
+            "/Applications",
+            "/opt/homebrew",
+            "/usr/local",
+            homeRoot + "/Applications",
+            homeRoot + "/Library/Application Support/MacOver/VPhone/bundles",
+            homeRoot + "/Library/Containers/app.makedie.MacOver"
+        ]
+        guard managedRoots.contains(where: { MCPAgentPluginExporter.isSameOrInside(canonical, parent: $0) }) else {
+            return "Rejected untrusted bundle path outside managed toolchain roots: '\(rawURL.lastPathComponent)'."
+        }
+        return nil
+    }
+
+    private static func extractHostPathArguments(from args: [String]) -> [String] {
+        var paths: [String] = []
+        var positionals: [String] = []
+        var index = 0
+        let valueTakingOtherFlags: Set<String> = ["-t", "--tag", "-n", "--name", "--cpu", "--memory", "--disk",
+                                                 "--platform", "--device", "--format", "--seconds"]
+        while index < args.count {
+            let arg = args[index]
+            if arg == "--" {
+                break
+            }
+            if let eqIdx = arg.firstIndex(of: "="), arg.hasPrefix("--") {
+                let flag = String(arg[..<eqIdx])
+                if pathFlagsWithValue.contains(flag) {
+                    paths.append(String(arg[arg.index(after: eqIdx)...]))
+                }
+                index += 1
+                continue
+            }
+            if pathFlagsWithValue.contains(arg) {
+                if index + 1 < args.count {
+                    paths.append(args[index + 1])
+                }
+                index += 2
+                continue
+            }
+            if valueTakingOtherFlags.contains(arg) {
+                index += 2
+                continue
+            }
+            if !arg.hasPrefix("-") {
+                positionals.append(arg)
+            }
+            index += 1
+        }
+
+        if let cmd = positionals.first {
+            switch cmd {
+            case "build":
+                if positionals.count >= 2, let contextDir = positionals.last {
+                    paths.append(contextDir)
+                }
+            case "app":
+                if positionals.dropFirst().first == "install", positionals.count >= 4 {
+                    paths.append(positionals[3])
+                }
+            case "cp":
+                for arg in positionals.dropFirst() where !arg.contains(":") {
+                    paths.append(arg)
+                }
+            default:
+                break
+            }
+        }
+        return paths
+    }
+
+    private static func validateSingleHostPath(_ rawPath: String) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else {
+            return "Rejected invalid host path."
+        }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let rawURL = URL(fileURLWithPath: expanded)
+        if rawURL.pathComponents.contains("..") {
+            return "Rejected host path containing parent traversal ('..'): '\(rawURL.lastPathComponent)'."
+        }
+        var leafStat = Darwin.stat()
+        if Darwin.lstat(rawURL.path, &leafStat) == 0, (leafStat.st_mode & S_IFMT) == S_IFLNK {
+            return "Rejected symbolic link host path: '\(rawURL.lastPathComponent)'."
+        }
+
+        let canonical = MCPAgentPluginExporter.canonicalPathForContainment(rawURL)
+        let fm = FileManager.default
+        let homeRoot = MCPAgentPluginExporter.canonicalPathForContainment(fm.homeDirectoryForCurrentUser)
+        let tempRoot = MCPAgentPluginExporter.canonicalPathForContainment(fm.temporaryDirectory)
+        let privateTmpRoot = "/private/tmp"
+
+        let allowedRoots = [homeRoot, tempRoot, privateTmpRoot]
+        let insideAllowedRoot = allowedRoots.contains { root in
+            MCPAgentPluginExporter.isSameOrInside(canonical, parent: root) && canonical != root
+        }
+        guard insideAllowedRoot else {
+            return "Rejected host path outside user home or temporary directory: '\(rawURL.lastPathComponent)'."
+        }
+
+        let protectedBundles = [
+            MCPAgentPluginExporter.canonicalPathForContainment(Bundle.main.bundleURL),
+            "/Applications/MacOver.app"
+        ]
+        for bundlePath in protectedBundles where MCPAgentPluginExporter.isSameOrInside(canonical, parent: bundlePath)
+            || MCPAgentPluginExporter.isSameOrInside(bundlePath, parent: canonical) {
+            return "Rejected host path targeting MacOver.app bundle: '\(rawURL.lastPathComponent)'."
+        }
+
+        for sub in sensitiveHomeSubpaths {
+            let sensitivePath = homeRoot + "/" + sub
+            if MCPAgentPluginExporter.isSameOrInside(canonical, parent: sensitivePath)
+                || MCPAgentPluginExporter.isSameOrInside(sensitivePath, parent: canonical) {
+                return "Rejected sensitive host path: '\(rawURL.lastPathComponent)'."
+            }
+        }
+
+        let lastName = rawURL.lastPathComponent.lowercased()
+        let lowerPath = canonical.lowercased()
+        if lowerPath.contains("/playchain")
+            || lastName == "mcp-session.json"
+            || (lastName == "token" && (lowerPath.contains("/vphone") || lowerPath.contains("/macover"))) {
+            return "Rejected protected MacOver credential/session path: '\(rawURL.lastPathComponent)'."
+        }
+        return nil
     }
 
     private static func parseValidatedArgs(from arguments: [String: MCPJSONValue]) -> [String]? {

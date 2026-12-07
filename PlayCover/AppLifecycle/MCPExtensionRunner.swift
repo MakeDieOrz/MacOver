@@ -478,7 +478,7 @@ final class MCPExtensionRunner {
 
     // MARK: - Spatial & Semantic Matching
 
-    private func matchInNodes(
+    func matchInNodes(
         _ nodes: [CompactedUINode],
         viewport: LogicalViewport,
         target: MCPExtensionTarget,

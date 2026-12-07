@@ -34,7 +34,7 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_settings",
-            description: "Read/patch app settings.",
+            description: "Read/patch settings.",
             inputSchema: schema(
                 props: [
                     "op": enumProp(["get", "patch"]),
@@ -48,10 +48,11 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_ui_snapshot",
-            description: "Read screen elements/diff.",
+            description: "Read screen UI/diff.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
+                    "containerID": strProp(),
                     "interactiveOnly": boolProp(),
                     "viewportOnly": boolProp(),
                     "query": strProp(),
@@ -68,10 +69,11 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_act",
-            description: "Tap, input, gesture, key, clipboard.",
+            description: "UI tap, input, gesture, key.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
+                    "containerID": strProp(),
                     "action": enumProp([
                         "tap", "long_press", "input", "swipe", "drag", "pinch",
                         "scroll_to", "menu", "increment", "decrement",
@@ -104,10 +106,11 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_wait",
-            description: "Wait for UI, stable, or MITM.",
+            description: "Wait for UI or MITM state.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
+                    "containerID": strProp(),
                     "condition": enumProp([
                         "textAppears", "textDisappears", "refExists", "networkMatch", "appReady", "uiStable"
                     ]),
@@ -129,6 +132,7 @@ public enum MCPToolRegistry {
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
+                    "containerID": strProp(),
                     "clipRef": strProp(),
                     "rev": intProp(),
                     "clipNorm": objProp(),
@@ -143,7 +147,7 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_network",
-            description: "Inspect, replay, cURL, HAR, WS.",
+            description: "Inspect, replay, HAR, WS.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
@@ -167,7 +171,7 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_network_rules",
-            description: "Manage rules, rewrites, dry-run.",
+            description: "Manage rules and rewrites.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
@@ -190,10 +194,11 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_diagnostics",
-            description: "Runtime/telemetry/shield/crash/compat_report.",
+            description: "App & runtime diagnostics.",
             inputSchema: schema(
                 props: [
                     "bundleID": strProp(),
+                    "containerID": strProp(),
                     "sections": strArrayProp(),
                     "logLines": intProp(),
                     "logFilter": strProp()
@@ -233,7 +238,7 @@ public enum MCPToolRegistry {
         ),
         MCPToolDescriptor(
             name: "macover_cli",
-            description: "Run macover container CLI.",
+            description: "Run container CLI.",
             inputSchema: schema(
                 props: [
                     "args": strArrayProp(),

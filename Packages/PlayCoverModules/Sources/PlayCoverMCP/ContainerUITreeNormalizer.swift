@@ -39,17 +39,26 @@ public struct ContainerKeyCommand: Equatable, Sendable {
 }
 
 public enum ContainerUITreeNormalizer {
+    public static let maxNormalizedNodes = 500
+    public static let maxNormalizedStringLength = 1_024
+    public static let maxScreenshotBase64Bytes = 24 * 1024 * 1024
+
     private static let hardwareButtons: [String: String] = [
         "home": "home",
         "power": "power",
         "lock": "power",
-        "volup": "volup",
-        "volume_up": "volup",
-        "volumeup": "volup",
-        "voldown": "voldown",
-        "volume_down": "voldown",
-        "volumedown": "voldown",
-        "side": "side"
+        "side": "power",
+        "wake": "wake",
+        "mute": "mute",
+        "silent": "mute",
+        "volup": "volume-up",
+        "volume_up": "volume-up",
+        "volumeup": "volume-up",
+        "volume-up": "volume-up",
+        "voldown": "volume-down",
+        "volume_down": "volume-down",
+        "volumedown": "volume-down",
+        "volume-down": "volume-down"
     ]
 
     public static func parseTargetSpecifier(
@@ -98,11 +107,14 @@ public enum ContainerUITreeNormalizer {
             return nil
         }
 
+        let hasExplicitScale = target["coordinate_scale"] != nil
+            || target["scale"] != nil
+            || target["coordinateScale"] != nil
         let scale = numericValue(target["coordinate_scale"] ?? target["scale"] ?? target["coordinateScale"]) ?? 1.0
         if scale > 1.0,
-           width > 600,
-           height > 1000,
-           target["coordinate_scale"] != nil || target["scale"] != nil {
+           hasExplicitScale,
+           max(width, height) > 1000,
+           min(width, height) > 600 {
             return (width / scale, height / scale)
         }
         return (width, height)
@@ -116,16 +128,31 @@ public enum ContainerUITreeNormalizer {
     ) -> RawUITreeSnapshot {
         let resolvedWidth = screenWidth > 0 ? screenWidth : 402
         let resolvedHeight = screenHeight > 0 ? screenHeight : 874
+        let screenSize = (width: resolvedWidth, height: resolvedHeight)
         let obj = treePayload.objectValue ?? [:]
+        var remainingNodes = maxNormalizedNodes
 
         var children: [UITreeNode] = []
         if let roots = obj["roots"]?.arrayValue, !roots.isEmpty {
-            for (idx, rawRoot) in roots.enumerated() {
-                if let node = convertElement(rawRoot, path: "r\(idx)", depth: 0) {
+            for (idx, rawRoot) in roots.enumerated() where remainingNodes > 0 {
+                if let node = convertElement(
+                    rawRoot,
+                    path: "r\(idx)",
+                    depth: 0,
+                    screenSize: screenSize,
+                    remainingNodes: &remainingNodes
+                ) {
                     children.append(node)
                 }
             }
-        } else if let root = obj["root"], let node = convertElement(root, path: "root", depth: 0) {
+        } else if let root = obj["root"],
+                  let node = convertElement(
+                      root,
+                      path: "root",
+                      depth: 0,
+                      screenSize: screenSize,
+                      remainingNodes: &remainingNodes
+                  ) {
             children.append(node)
         } else {
             let flatArray = obj["elements"]?.arrayValue
@@ -133,8 +160,14 @@ public enum ContainerUITreeNormalizer {
                 ?? obj["nodes"]?.arrayValue
                 ?? treePayload.arrayValue
                 ?? []
-            for (idx, item) in flatArray.enumerated() {
-                if let node = convertElement(item, path: "e\(idx)", depth: 0) {
+            for (idx, item) in flatArray.enumerated() where remainingNodes > 0 {
+                if let node = convertElement(
+                    item,
+                    path: "e\(idx)",
+                    depth: 0,
+                    screenSize: screenSize,
+                    remainingNodes: &remainingNodes
+                ) {
                     children.append(node)
                 }
             }
@@ -178,11 +211,11 @@ public enum ContainerUITreeNormalizer {
             ?? []
 
         var children: [UITreeNode] = []
-        for (idx, item) in items.enumerated() {
+        for (idx, item) in items.enumerated() where children.count < maxNormalizedNodes {
             guard let itemObj = item.objectValue else { continue }
-            let text = (itemObj.string("text") ?? itemObj.string("string") ?? itemObj.string("label"))?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let text, !text.isEmpty else { continue }
+            guard let rawText = (itemObj.string("text") ?? itemObj.string("string") ?? itemObj.string("label"))?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  let text = boundedString(rawText) else { continue }
             let rect = extractFrame(from: itemObj, screenWidth: resolvedWidth, screenHeight: resolvedHeight)
                 ?? UITreeRect(x: 0, y: 0, width: resolvedWidth, height: 24)
             children.append(
@@ -222,7 +255,8 @@ public enum ContainerUITreeNormalizer {
     public static func parseScreenshotPayload(_ payload: MCPJSONValue) -> ContainerScreenshotPayload? {
         guard let obj = payload.objectValue else { return nil }
         guard let rawBase64 = obj.string("base64") ?? obj.string("data") ?? obj.string("image"),
-              !rawBase64.isEmpty else {
+              !rawBase64.isEmpty,
+              rawBase64.utf8.count <= maxScreenshotBase64Bytes else {
             return nil
         }
 
@@ -309,22 +343,25 @@ public enum ContainerUITreeNormalizer {
     private static func convertElement(
         _ value: MCPJSONValue,
         path: String,
-        depth: Int
+        depth: Int,
+        screenSize: (width: Double, height: Double),
+        remainingNodes: inout Int
     ) -> UITreeNode? {
-        guard depth <= 32, let obj = value.objectValue else { return nil }
+        guard depth <= 32, remainingNodes > 0, let obj = value.objectValue else { return nil }
+        remainingNodes -= 1
         let rawRole = (obj.string("role") ?? obj.string("type") ?? obj.string("class") ?? "AXGroup")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let role = rawRole.isEmpty ? "AXGroup" : rawRole
+        let role = boundedString(rawRole.isEmpty ? "AXGroup" : rawRole) ?? "AXGroup"
         let label = firstNonEmptyString(in: obj, keys: ["label", "title", "name", "text"])
         let valueText = firstNonEmptyString(in: obj, keys: ["value"])
         let hint = firstNonEmptyString(in: obj, keys: ["hint", "placeholder"])
         let identifier = firstNonEmptyString(in: obj, keys: ["identifier", "id"])
-        let rawID = firstNonEmptyString(in: obj, keys: ["id", "uid", "element_id"]) ?? path
+        let rawID = firstNonEmptyString(in: obj, keys: ["id", "uid", "element_id"]) ?? boundedString(path) ?? path
 
-        let frame = extractFrame(from: obj, screenWidth: 0, screenHeight: 0)
+        let frame = extractFrame(from: obj, screenWidth: screenSize.width, screenHeight: screenSize.height)
             ?? UITreeRect(x: 0, y: 0, width: 0, height: 0)
 
-        let actions = obj.stringArray("actions") ?? []
+        let actions = (obj.stringArray("actions") ?? []).compactMap { boundedString($0) }
         let enabled = resolveEnabled(from: obj)
         let selected = obj.bool("selected") ?? false
         let focused = resolveFocused(from: obj)
@@ -336,8 +373,14 @@ public enum ContainerUITreeNormalizer {
 
         var childNodes: [UITreeNode] = []
         if let rawChildren = obj["children"]?.arrayValue {
-            for (idx, child) in rawChildren.enumerated() {
-                if let converted = convertElement(child, path: "\(path).\(idx)", depth: depth + 1) {
+            for (idx, child) in rawChildren.enumerated() where remainingNodes > 0 {
+                if let converted = convertElement(
+                    child,
+                    path: "\(path).\(idx)",
+                    depth: depth + 1,
+                    screenSize: screenSize,
+                    remainingNodes: &remainingNodes
+                ) {
                     childNodes.append(converted)
                 }
             }
@@ -440,11 +483,20 @@ public enum ContainerUITreeNormalizer {
 
     private static func firstNonEmptyString(in obj: [String: MCPJSONValue], keys: [String]) -> String? {
         for key in keys {
-            if let value = obj.string(key)?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
-                return value
+            if let value = obj.string(key)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let bounded = boundedString(value) {
+                return bounded
             }
         }
         return nil
+    }
+
+    private static func boundedString(_ raw: String, maxLength: Int = maxNormalizedStringLength) -> String? {
+        guard !raw.isEmpty else { return nil }
+        if raw.count <= maxLength {
+            return raw
+        }
+        return String(raw.prefix(maxLength))
     }
 
     private static func numericValue(_ raw: MCPJSONValue?) -> Double? {

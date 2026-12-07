@@ -743,6 +743,7 @@ public final class MCPLoopbackServer: Sendable {
         var stopped: Bool = true
         var preAuthClientFDs: [Int32: Date] = [:]
         var authenticatedClientFDs: Set<Int32> = []
+        var clientTasks: [Int32: Task<Void, Never>] = [:]
     }
 
     private let state = Mutex<State>(State())
@@ -776,7 +777,7 @@ public final class MCPLoopbackServer: Sendable {
     }
 
     public func stop() {
-        let fd = state.withLock { current -> Int32 in
+        let (fd, tasks) = state.withLock { current -> (Int32, [Task<Void, Never>]) in
             current.stopped = true
             let old = current.listenFD
             current.listenFD = -1
@@ -792,7 +793,12 @@ public final class MCPLoopbackServer: Sendable {
             }
             current.preAuthClientFDs.removeAll()
             current.authenticatedClientFDs.removeAll()
-            return old
+            let pendingTasks = Array(current.clientTasks.values)
+            current.clientTasks.removeAll()
+            return (old, pendingTasks)
+        }
+        for task in tasks {
+            task.cancel()
         }
         if fd >= 0 {
             Darwin.shutdown(fd, SHUT_RDWR)
@@ -838,8 +844,18 @@ public final class MCPLoopbackServer: Sendable {
                 Darwin.close(clientFD)
                 continue
             }
-            Task.detached(priority: .userInitiated) { [weak self] in
-                await self?.handleClient(fd: clientFD, expectedToken: token)
+            let task = Task<Void, Never>.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                await self.handleClient(fd: clientFD, expectedToken: token)
+            }
+            state.withLock { current in
+                if !current.stopped
+                    && (current.preAuthClientFDs[clientFD] != nil
+                        || current.authenticatedClientFDs.contains(clientFD)) {
+                    current.clientTasks[clientFD] = task
+                } else {
+                    task.cancel()
+                }
             }
         }
     }
@@ -849,12 +865,14 @@ public final class MCPLoopbackServer: Sendable {
             state.withLock { current in
                 _ = current.preAuthClientFDs.removeValue(forKey: fd)
                 _ = current.authenticatedClientFDs.remove(fd)
+                _ = current.clientTasks.removeValue(forKey: fd)
             }
             Darwin.close(fd)
         }
         var authenticated = false
         do {
-            while let payload = try await readFrameAsync(
+            while !Task.isCancelled,
+                  let payload = try await readFrameAsync(
                 from: fd,
                 maxBytes: authenticated
                     ? MCPFramedSocketIO.maxRequestFrameBytes
@@ -1291,7 +1309,11 @@ public final class MCPBridgeHub: Sendable {
         } catch let cmdError as MCPBridgeCommandError {
             throw cmdError
         } catch {
-            disconnect(bundleID: bundleID)
+            let staleConn = state.withLock { current -> BridgeConnection? in
+                guard current.connections[bundleID] === conn else { return nil }
+                return current.connections.removeValue(forKey: bundleID)
+            }
+            staleConn?.close()
             throw error
         }
     }
