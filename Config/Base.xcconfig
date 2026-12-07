@@ -1,8 +1,8 @@
-// Shared baseline configuration for MacOver, PlayTools, and Plugins (1.2.1)
+// Shared baseline configuration for MacOver, PlayTools, and Plugins (1.2.2)
 
 // Versioning
-MARKETING_VERSION = 1.2.1
-CURRENT_PROJECT_VERSION = 131
+MARKETING_VERSION = 1.2.2
+CURRENT_PROJECT_VERSION = 132
 VERSIONING_SYSTEM = apple-generic
 VERSION_INFO_PREFIX =
 
