@@ -79,7 +79,20 @@ MacOver 是基于 [PlayCover](https://github.com/PlayCover/PlayCover) 和 [PlayT
 
 前往 [GitHub Releases](https://github.com/MakeDieOrz/MacOver/releases) 下载最新 `.dmg`，打开后把 `MacOver.app` 拖进 `/Applications`。
 
-> **Ad-hoc 签名提示**：当前 Release 包使用本地 Ad-hoc 签名，未经过苹果公证。首次打开若提示“已损坏”或“无法验证开发者”，在终端清掉隔离属性后重新打开即可：
+#### 通过 Homebrew 安装与更新
+
+```sh
+brew tap MakeDieOrz/tap
+brew trust --cask MakeDieOrz/tap/macover   # Homebrew 7+ 需要先信任 Cask
+brew install --cask MakeDieOrz/tap/macover
+
+# 后续命令行升级
+brew upgrade --cask MakeDieOrz/tap/macover
+```
+
+若本机已安装 Homebrew，当有新版本弹出时，MacOver 也支持直接在应用内完成 Homebrew 下载校验与自动重启更新（旧版 DMG 安装亦可一键切换为 Homebrew 管理）。
+
+> **Ad-hoc 签名提示**：当前 Release 包使用本地 Ad-hoc 签名，未经过苹果公证。首次打开若提示“已损坏”或“无法验证开发者”，可双击 DMG 内附带的 `Fix-MacOver.command`，或在终端清掉隔离属性后重新打开：
 > ```sh
 > xattr -cr /Applications/MacOver.app
 > ```

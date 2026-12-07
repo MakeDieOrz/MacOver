@@ -79,7 +79,20 @@ CPU エミュレーションを使わず Mac Catalyst と注入ランタイム `
 
 [GitHub Releases](https://github.com/MakeDieOrz/MacOver/releases) から最新の `.dmg` をダウンロードし、`MacOver.app` を `/Applications` にドラッグしてください。
 
-> **Ad-hoc 署名ビルドについて**: 配布 DMG は Apple 公証なしの Ad-hoc 署名です。初回起動時に「壊れている」「開発元を確認できない」と表示された場合は、隔離属性を外してから起動してください。
+#### Homebrew によるインストール・アップデート
+
+```sh
+brew tap MakeDieOrz/tap
+brew trust --cask MakeDieOrz/tap/macover   # Homebrew 7 以降では Cask の信頼設定が必要
+brew install --cask MakeDieOrz/tap/macover
+
+# 後続のアップデート
+brew upgrade --cask MakeDieOrz/tap/macover
+```
+
+Homebrew が導入されている環境では、更新通知ダイアログからそのままアプリ内で Homebrew アップデートを実行できます（DMG から導入した場合もワンクリックで Homebrew 管理へ移行可能）。
+
+> **Ad-hoc 署名ビルドについて**: 配布 DMG は Apple 公証なしの Ad-hoc 署名です。初回起動時に「壊れている」「開発元を確認できない」と表示された場合は、DMG 同梱の `Fix-MacOver.command` を実行するか、隔離属性を外してから起動してください。
 > ```sh
 > xattr -cr /Applications/MacOver.app
 > ```

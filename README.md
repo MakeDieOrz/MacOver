@@ -79,7 +79,20 @@ It executes iOS ARM64 binaries directly through Mac Catalyst and an injected `Pl
 
 Grab the latest DMG from [GitHub Releases](https://github.com/MakeDieOrz/MacOver/releases), open it, and drag `MacOver.app` into `/Applications`.
 
-> **Note on Ad-hoc Builds**: Prebuilt releases are ad-hoc signed rather than Apple notarized. If macOS flags the app on first launch, clear the quarantine attribute and open it again:
+#### Install or Upgrade via Homebrew
+
+```sh
+brew tap MakeDieOrz/tap
+brew trust --cask MakeDieOrz/tap/macover   # Required on Homebrew 7+
+brew install --cask MakeDieOrz/tap/macover
+
+# Later upgrades
+brew upgrade --cask MakeDieOrz/tap/macover
+```
+
+When Homebrew is installed on your Mac, MacOver can also trigger in-app updates (or switch an existing DMG install over to Homebrew Cask) directly from the update prompt.
+
+> **Note on Ad-hoc Builds**: Prebuilt releases are ad-hoc signed rather than Apple notarized. If macOS flags the app on first launch, run the bundled `Fix-MacOver.command` in the DMG or clear the quarantine attribute manually:
 > ```sh
 > xattr -cr /Applications/MacOver.app
 > ```

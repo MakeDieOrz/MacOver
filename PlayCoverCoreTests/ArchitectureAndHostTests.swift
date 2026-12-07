@@ -2343,6 +2343,14 @@ struct ArchitectureAndHostTests {
         )
         #expect(staticAnalysisScript.contains("pwd -P"))
         #expect(staticAnalysisScript.contains("Path(sys.argv[2]).resolve()"))
+
+        let syncWorkflow = try String(
+            contentsOf: repoRoot.appendingPathComponent(".github/workflows/3.sync_homebrew_tap.yml"),
+            encoding: .utf8
+        )
+        #expect(syncWorkflow.contains("published"))
+        #expect(syncWorkflow.contains("MakeDieOrz/homebrew-tap"))
+        #expect(syncWorkflow.contains("macover-release-published"))
     }
 
     @Test
