@@ -2,6 +2,7 @@ import Compression
 import Darwin
 import Foundation
 import MachO
+import MacOverVPhone
 import PlayCoverCore
 import PlayCoverMachO
 
@@ -530,11 +531,16 @@ public final class MCPCLIRunner: Sendable {
     )
 
     private let config: MCPCLIServerConfig
+    private let containerManager: MCContainerManager
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
-    public init(config: MCPCLIServerConfig = MCPCLIServerConfig()) {
+    public init(
+        config: MCPCLIServerConfig = MCPCLIServerConfig(),
+        containerManager: MCContainerManager = MCContainerManager()
+    ) {
         self.config = config
+        self.containerManager = containerManager
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
         self.encoder = enc
@@ -559,6 +565,8 @@ public final class MCPCLIRunner: Sendable {
             timeout = max(timeout, Double(boundedMs) / 1000.0 + 10.0)
         } else if toolName == "macover_ext", arguments.string("op") == "run" {
             timeout = max(timeout, 120.0)
+        } else if toolName == "macover_cli" {
+            timeout = max(timeout, MCPCLICommandExecutor.recommendedTimeoutSeconds(forArguments: arguments))
         }
         return timeout
     }
@@ -693,6 +701,14 @@ public final class MCPCLIRunner: Sendable {
                                 "Specification and examples for authoring custom per-app MacOver MCP commands."
                             ),
                             "mimeType": .string("text/markdown")
+                        ]),
+                        .object([
+                            "uri": .string(MCPCLIGuide.resourceURI),
+                            "name": .string("MacOver Container CLI Reference"),
+                            "description": .string(
+                                "Commands, --format json behavior, and confirmation rules for macover / macover_cli."
+                            ),
+                            "mimeType": .string("text/markdown")
                         ])
                     ])
                 ])
@@ -703,7 +719,13 @@ public final class MCPCLIRunner: Sendable {
                   let uri = params.string("uri") else {
                 return MCPRPCResponse(id: request.id, error: .invalidParams("Missing resource uri"))
             }
-            guard uri == MCPExtensionGuide.resourceURI else {
+            let resourceText: String
+            switch uri {
+            case MCPExtensionGuide.resourceURI:
+                resourceText = MCPExtensionGuide.guideText
+            case MCPCLIGuide.resourceURI:
+                resourceText = MCPCLIGuide.guideText
+            default:
                 return MCPRPCResponse(id: request.id, error: .invalidParams("Unknown resource uri '\(uri)'"))
             }
             return MCPRPCResponse(
@@ -711,9 +733,9 @@ public final class MCPCLIRunner: Sendable {
                 result: .object([
                     "contents": .array([
                         .object([
-                            "uri": .string(MCPExtensionGuide.resourceURI),
+                            "uri": .string(uri),
                             "mimeType": .string("text/markdown"),
-                            "text": .string(MCPExtensionGuide.guideText)
+                            "text": .string(resourceText)
                         ])
                     ])
                 ])
@@ -750,7 +772,7 @@ public final class MCPCLIRunner: Sendable {
                         timeoutSeconds: timeoutSeconds
                     )
                 } catch {
-                    return handleOfflineOrFallback(
+                    return await handleOfflineOrFallback(
                         name: name,
                         arguments: arguments,
                         hostFailureReason: error.localizedDescription
@@ -759,7 +781,7 @@ public final class MCPCLIRunner: Sendable {
             }
         } catch let sessionErr as MCPDaemonSessionFileError {
             if case .insecurePermissions = sessionErr {
-                return handleOfflineOrFallback(
+                return await handleOfflineOrFallback(
                     name: name,
                     arguments: arguments,
                     hostFailureReason: sessionErr.localizedDescription
@@ -768,14 +790,14 @@ public final class MCPCLIRunner: Sendable {
         } catch {
             // Treat missing/unreadable session file as host offline.
         }
-        return handleOfflineOrFallback(name: name, arguments: arguments, hostFailureReason: nil)
+        return await handleOfflineOrFallback(name: name, arguments: arguments, hostFailureReason: nil)
     }
 
     private func handleOfflineOrFallback(
         name: String,
         arguments: [String: MCPJSONValue],
         hostFailureReason: String?
-    ) -> MCPToolCallResult {
+    ) async -> MCPToolCallResult {
         if name == "macover_ext" {
             let op = arguments.string("op") ?? ""
             if op == "guide" {
@@ -812,6 +834,9 @@ public final class MCPCLIRunner: Sendable {
             if op == "list" {
                 return listOfflineInstalledApps(hostFailureReason: hostFailureReason)
             }
+        }
+        if name == "macover_cli", hostFailureReason == nil {
+            return await MCPCLICommandExecutor.execute(arguments: arguments, manager: containerManager)
         }
 
         let detail: String

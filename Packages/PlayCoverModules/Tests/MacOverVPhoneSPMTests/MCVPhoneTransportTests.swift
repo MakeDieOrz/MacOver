@@ -157,6 +157,48 @@ struct MCVPhoneTransportTests {
         #expect(shellResult.output == "uid=0(root) gid=0(wheel)")
     }
 
+    @Test
+    func daemonControllingExtensionEncodesGuestAutomationRPCs() async throws {
+        let daemon = FakeDaemonClient()
+        _ = try await daemon.deviceScreen()
+        _ = try await daemon.uiTree(nested: true, maxElements: 250)
+        _ = try await daemon.uiDescribe()
+        _ = try await daemon.uiOCR()
+        _ = try await daemon.inputTap(x: 100.5, y: 200.5)
+        _ = try await daemon.inputLongPress(x: 50, y: 60, durationSeconds: 1.2)
+        _ = try await daemon.inputSwipe(from: (10, 20), to: (30, 40), seconds: 0.35)
+        _ = try await daemon.inputType(text: "hello", delayMs: 25)
+        _ = try await daemon.inputPaste(text: "你好世界")
+        _ = try await daemon.inputKey(name: "return")
+        _ = try await daemon.inputButton(name: "home")
+        _ = try await daemon.clipboardSet(text: "clip")
+        _ = try await daemon.clipboardGet()
+        _ = try await daemon.screenScreenshot(
+            maxDimension: 512,
+            quality: 0.7,
+            region: MCGuestScreenRegion(x: 0, y: 10, width: 200, height: 300)
+        )
+
+        let calls = daemon.snapshot().rpcCalls
+        #expect(calls.map(\.method) == [
+            "device.screen", "ui.tree", "ui.describe", "ui.ocr",
+            "input.tap", "input.long_press", "input.swipe",
+            "input.type", "input.paste", "input.key", "input.button",
+            "clipboard.set", "clipboard.get", "screen.screenshot"
+        ])
+        let uiTreeCall = calls.first(where: { $0.method == "ui.tree" })
+        #expect(uiTreeCall?.params?["nested"] == .bool(true))
+        #expect(uiTreeCall?.params?["max_elements"] == .integer(250))
+
+        let swipeCall = calls.first(where: { $0.method == "input.swipe" })
+        #expect(swipeCall?.params?["from"] == .array([.number(10), .number(20)]))
+        #expect(swipeCall?.params?["to"] == .array([.number(30), .number(40)]))
+
+        let shotCall = calls.first(where: { $0.method == "screen.screenshot" })
+        #expect(shotCall?.params?["max_dimension"] == .integer(512))
+        #expect(shotCall?.params?["region"]?.objectValue?["height"] == .number(300))
+    }
+
     private func bindUnixSocket(at socketPath: String) throws -> Int32 {
         let serverFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         #expect(serverFD >= 0)

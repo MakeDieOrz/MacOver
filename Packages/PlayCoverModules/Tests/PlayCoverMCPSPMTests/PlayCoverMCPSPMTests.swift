@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import MacOverVPhone
 import PlayCoverCore
 @testable import PlayCoverMCP
 import Testing
@@ -8,7 +9,7 @@ import Testing
 struct PlayCoverMCPSPMTests {
     @Test
     func toolRegistryCountAndTokenBudget() {
-        #expect(MCPToolRegistry.tools.count == 11)
+        #expect(MCPToolRegistry.tools.count == 12)
         let names = Set(MCPToolRegistry.tools.map(\.name))
         #expect(names == [
             "macover_apps",
@@ -21,7 +22,8 @@ struct PlayCoverMCPSPMTests {
             "macover_network_rules",
             "macover_diagnostics",
             "macover_keymap",
-            "macover_ext"
+            "macover_ext",
+            "macover_cli"
         ])
         let estimatedTokens = MCPToolRegistry.estimatedSchemaTokenCount()
         #expect(estimatedTokens <= MCPToolRegistry.maxToolsSchemaTokenBudget)
@@ -172,7 +174,7 @@ struct PlayCoverMCPSPMTests {
         #expect(initResp?.result?["serverInfo"]?["name"]?.stringValue == "macover-mcp")
 
         let listResp = await runner.handleFramePayload(Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.utf8))
-        #expect(listResp?.result?["tools"]?.arrayValue?.count == 11)
+        #expect(listResp?.result?["tools"]?.arrayValue?.count == 12)
 
         let promptsListResp = await runner.handleFramePayload(
             Data(#"{"jsonrpc":"2.0","id":21,"method":"prompts/list"}"#.utf8)
@@ -1688,5 +1690,304 @@ struct PlayCoverMCPSPMTests {
         } else {
             Issue.record("Expected JSON inspection output")
         }
+    }
+
+    @Test
+    func containerUITreeNormalizerHandlesFlatNestedOCRScreenshotAndKeys() {
+        let bare = ContainerUITreeNormalizer.parseTargetSpecifier(
+            bundleID: "com.example.demo",
+            explicitContainerID: nil
+        )
+        #expect(bare.bundleID == "com.example.demo")
+        #expect(bare.containerID == nil)
+
+        let suffixed = ContainerUITreeNormalizer.parseTargetSpecifier(
+            bundleID: "com.example.demo@ctr-1234",
+            explicitContainerID: nil
+        )
+        #expect(suffixed.bundleID == "com.example.demo")
+        #expect(suffixed.containerID == "ctr-1234")
+
+        let overridden = ContainerUITreeNormalizer.parseTargetSpecifier(
+            bundleID: "com.example.demo@ctr-old",
+            explicitContainerID: "ctr-new"
+        )
+        #expect(overridden.bundleID == "com.example.demo")
+        #expect(overridden.containerID == "ctr-new")
+
+        let screenPayload: MCPJSONValue = .object([
+            "point_width": .double(402),
+            "point_height": .double(874)
+        ])
+        let parsedSize = ContainerUITreeNormalizer.parseScreenPointSize(from: screenPayload)
+        #expect(parsedSize?.width == 402)
+        #expect(parsedSize?.height == 874)
+
+        let flatTree: MCPJSONValue = .object([
+            "elements": .array([
+                .object([
+                    "id": .string("btn-1"),
+                    "role": .string("AXButton"),
+                    "label": .string("Sign In"),
+                    "frame": .object([
+                        "x": .double(20), "y": .double(100),
+                        "width": .double(180), "height": .double(44)
+                    ])
+                ]),
+                .object([
+                    "id": .string("btn-disabled"),
+                    "role": .string("AXButton"),
+                    "label": .string("Locked"),
+                    "traits": .string("0x100"),
+                    "frame": .array([.double(20), .double(160), .double(180), .double(44)])
+                ])
+            ])
+        ])
+        let flatSnap = ContainerUITreeNormalizer.normalizeUITree(
+            bundleID: "com.example.demo",
+            treePayload: flatTree,
+            screenWidth: 402,
+            screenHeight: 874
+        )
+        #expect(flatSnap.root.children.count == 2)
+        #expect(flatSnap.root.children.first?.label == "Sign In")
+        #expect(flatSnap.root.children.first?.isInteractive == true)
+        #expect(flatSnap.root.children.last?.enabled == false)
+
+        let nestedTree: MCPJSONValue = .object([
+            "roots": .array([
+                .object([
+                    "id": .string("root-nav"),
+                    "role": .string("AXGroup"),
+                    "frame": .object(["x": .double(0), "y": .double(0), "width": .double(402), "height": .double(874)]),
+                    "children": .array([
+                        .object([
+                            "id": .string("tab-home"),
+                            "type": .string("Button"),
+                            "title": .string("Home"),
+                            "actions": .array([.string("AXPress")]),
+                            "frame": .object(["x": .double(10), "y": .double(800), "w": .double(80), "h": .double(40)])
+                        ])
+                    ])
+                ])
+            ])
+        ])
+        let nestedSnap = ContainerUITreeNormalizer.normalizeUITree(
+            bundleID: "com.example.demo",
+            treePayload: nestedTree,
+            screenWidth: 402,
+            screenHeight: 874
+        )
+        #expect(nestedSnap.root.children.first?.children.first?.label == "Home")
+
+        let ocrSnap = ContainerUITreeNormalizer.normalizeOCR(
+            bundleID: "com.example.demo",
+            ocrPayload: .object([
+                "items": .array([
+                    .object([
+                        "text": .string("Continue"),
+                        "frame": .object([
+                            "x": .double(50), "y": .double(300),
+                            "width": .double(120), "height": .double(36)
+                        ])
+                    ])
+                ])
+            ]),
+            screenWidth: 402,
+            screenHeight: 874
+        )
+        #expect(ocrSnap.source == .ocr)
+        #expect(ocrSnap.root.children.first?.label == "Continue")
+
+        let clamped = ContainerUITreeNormalizer.clampRegion(
+            UITreeRect(x: -10, y: 800, width: 100, height: 200),
+            screenWidth: 402,
+            screenHeight: 874
+        )
+        #expect(clamped == UITreeRect(x: 0, y: 800, width: 90, height: 74))
+
+        let shot = ContainerUITreeNormalizer.parseScreenshotPayload(.object([
+            "base64": .string("AAAA"),
+            "mime_type": .string("jpeg"),
+            "width": .int(1206),
+            "height": .int(2622),
+            "point_width": .double(402),
+            "point_height": .double(874),
+            "coordinate_scale": .double(3)
+        ]))
+        #expect(shot?.mimeType == "image/jpeg")
+        #expect(shot?.pixelWidth == 1206)
+        #expect(shot?.pointWidth == 402)
+
+        #expect(ContainerUITreeNormalizer.buildKeyCommand(key: "home", modifiers: []).method == "input.button")
+        #expect(
+            ContainerUITreeNormalizer.buildKeyCommand(key: "v", modifiers: ["cmd"])
+                == ContainerKeyCommand(method: "input.key", params: ["name": .string("cmd+v")])
+        )
+        #expect(ContainerUITreeNormalizer.shouldUsePaste(for: "你好"))
+        #expect(!ContainerUITreeNormalizer.shouldUsePaste(for: "hello"))
+    }
+
+    @Test
+    func macoverCLITimeoutResourcesAndOfflineExecution() async throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+            .appendingPathComponent("MCPOfflineCLI-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let runtimeRoot = tmpDir.appendingPathComponent("runtime", isDirectory: true)
+        let vphoneRoot = tmpDir.appendingPathComponent("vphone", isDirectory: true)
+        let store = MCContainerStore(runtimeRootURL: runtimeRoot)
+        let toolchain = MCVPhoneToolchainManager(
+            config: MCVPhoneToolchainConfig(runtimeRootURL: runtimeRoot, vphoneRootURL: vphoneRoot),
+            environment: [:],
+            homeDirectory: tmpDir,
+            systemLaunchpadBundlesDirectory: tmpDir.appendingPathComponent("empty", isDirectory: true)
+        )
+        let driver = MCVPhoneBackendDriver(toolchain: toolchain)
+        let manager = MCContainerManager(
+            toolchain: toolchain,
+            store: store,
+            driver: driver,
+            preflightService: MCHostPreflightService(toolchain: toolchain),
+            allocatePort: { 19_400 },
+            generateToken: { String(repeating: "a", count: 64) }
+        )
+
+        let image = MCImageRecord(
+            id: "img-cli-1",
+            references: ["ios:latest"],
+            baseSpec: "ios:26.2",
+            deviceModel: "iPhone17,3",
+            vmDirName: "img-cli-1",
+            parentImageID: nil,
+            layerDigest: "img-cli-1",
+            labels: [:],
+            entrypointApp: nil,
+            defaultCPU: 4,
+            defaultMemoryMB: 4096,
+            defaultDiskGB: 32,
+            createdAt: Date()
+        )
+        try store.saveImage(image)
+        let ctr = MCContainerRecord(
+            id: "ctr-cli-1234",
+            name: "cli-iphone",
+            imageID: image.id,
+            imageReference: "ios:latest",
+            vmName: "ctr-cli-1234",
+            state: .stopped,
+            mode: .headless,
+            cpu: 4,
+            memoryMB: 4096,
+            diskGB: 32,
+            apiPort: nil,
+            socketPath: driver.socketPath(forVMNamed: "ctr-cli-1234"),
+            labels: [:],
+            createdAt: Date(),
+            startedAt: nil,
+            stoppedAt: nil
+        )
+        try store.saveContainer(ctr)
+
+        let sessionDir = tmpDir.appendingPathComponent("mcp-session", isDirectory: true)
+        try fm.createDirectory(
+            at: sessionDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let config = MCPCLIServerConfig(sessionURL: sessionDir.appendingPathComponent("missing-session.json"))
+        let runner = MCPCLIRunner(config: config, containerManager: manager)
+
+        #expect(runner.effectiveRequestTimeoutSeconds(
+            for: "macover_cli",
+            arguments: ["args": .array([.string("ps")])]
+        ) >= 120.0)
+        #expect(runner.effectiveRequestTimeoutSeconds(
+            for: "macover_cli",
+            arguments: ["args": .array([.string("build"), .string("-t"), .string("x"), .string(".")])]
+        ) >= 300.0)
+        #expect(runner.effectiveRequestTimeoutSeconds(
+            for: "macover_cli",
+            arguments: ["args": .array([.string("image"), .string("pull"), .string("ios:26.2")])]
+        ) >= 300.0)
+
+        let resList = await runner.handleFramePayload(
+            Data(#"{"jsonrpc":"2.0","id":31,"method":"resources/list"}"#.utf8)
+        )
+        let uris = resList?.result?["resources"]?.arrayValue?.compactMap { $0["uri"]?.stringValue } ?? []
+        #expect(uris == [MCPExtensionGuide.resourceURI, MCPCLIGuide.resourceURI])
+
+        let cliGuideResp = await runner.handleFramePayload(
+            Data(#"{"jsonrpc":"2.0","id":32,"method":"resources/read","params":{"uri":"macover://guide/cli"}}"#.utf8)
+        )
+        let cliGuideText = cliGuideResp?.result?["contents"]?.arrayValue?.first?["text"]?.stringValue
+        #expect(cliGuideText?.contains("macover_cli") == true)
+
+        let verRes = await runner.dispatchToolCall(
+            name: "macover_cli",
+            arguments: ["args": .array([.string("--version")])]
+        )
+        #expect(verRes.isError != true)
+        if case .text(let verText) = verRes.content.first {
+            #expect(verText.contains("macover "))
+        } else {
+            Issue.record("Expected version JSON response")
+        }
+
+        let psRes = await runner.dispatchToolCall(
+            name: "macover_cli",
+            arguments: ["args": .array([.string("macover"), .string("ps"), .string("-a")])]
+        )
+        #expect(psRes.isError != true)
+        if case .text(let psText) = psRes.content.first {
+            #expect(psText.contains("\"data\""))
+            #expect(psText.contains("ctr-cli-1234"))
+            #expect(psText.contains("cli-iphone"))
+        } else {
+            Issue.record("Expected JSON ps output")
+        }
+
+        let tableRes = await runner.dispatchToolCall(
+            name: "macover_cli",
+            arguments: [
+                "args": .array([.string("image"), .string("ls")]),
+                "format": .string("table")
+            ]
+        )
+        #expect(tableRes.isError != true)
+        if case .text(let tableText) = tableRes.content.first {
+            #expect(tableText.contains("\"stdout\""))
+            #expect(tableText.contains("ios:latest"))
+        } else {
+            Issue.record("Expected table stdout output")
+        }
+
+        for gatedArgs in [
+            ["rm", "ctr-cli-1234"],
+            ["image", "rm", "ios:latest"],
+            ["image", "prune"],
+            ["checkpoint", "restore", "ctr-cli-1234", "snap"],
+            ["checkpoint", "rm", "ctr-cli-1234", "snap"],
+            ["app", "uninstall", "ctr-cli-1234", "com.example.app"],
+            ["exec", "ctr-cli-1234", "--", "id"]
+        ] {
+            let blocked = await runner.dispatchToolCall(
+                name: "macover_cli",
+                arguments: ["args": .array(gatedArgs.map { .string($0) })]
+            )
+            #expect(blocked.isError == true)
+        }
+
+        let rmConfirmed = await runner.dispatchToolCall(
+            name: "macover_cli",
+            arguments: [
+                "args": .array([.string("rm"), .string("ctr-cli-1234")]),
+                "confirmed": .bool(true)
+            ]
+        )
+        #expect(rmConfirmed.isError != true)
+        #expect(try store.listContainers().isEmpty)
     }
 }

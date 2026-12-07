@@ -70,7 +70,8 @@ let package = Package(
                 "PlayCoverCore",
                 "PlayCoverMachO",
                 "PlayCoverKeymapping",
-                "PlayCoverNetwork"
+                "PlayCoverNetwork",
+                "MacOverVPhone"
             ],
             swiftSettings: approachableConcurrencySettings
         ),
@@ -100,7 +101,8 @@ let package = Package(
             dependencies: [
                 "PlayCoverMCP",
                 "PlayCoverCore",
-                "PlayCoverMachO"
+                "PlayCoverMachO",
+                "MacOverVPhone"
             ],
             swiftSettings: approachableConcurrencySettings
         ),
@@ -162,7 +164,8 @@ let package = Package(
                 "PlayCoverCore",
                 "PlayCoverMachO",
                 "PlayCoverKeymapping",
-                "PlayCoverNetwork"
+                "PlayCoverNetwork",
+                "MacOverVPhone"
             ],
             swiftSettings: approachableConcurrencySettings
         )

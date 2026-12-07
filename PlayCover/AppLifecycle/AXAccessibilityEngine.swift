@@ -506,23 +506,43 @@ actor AXAccessibilityEngine {
         pid: pid_t,
         options: ScreenshotCaptureOptions
     ) async throws -> EncodedScreenshotPayload {
-        let clipRect = options.clipRect
-        let maxDim = options.maxDim
-        let format = options.format
-        let quality = options.quality
-        let overlayNodes = options.overlayNodes
         let captured = try await captureWindowCGImage(pid: pid, targetViewport: options.targetViewport)
-        var image = captured.image
-        let winSize = captured.logicalSize
+        return try Self.encodeProcessedCGImage(
+            captured.image,
+            logicalSize: captured.logicalSize,
+            options: options
+        )
+    }
 
+    static func annotateImageData(
+        _ imageData: Data,
+        logicalSize: CGSize,
+        options: ScreenshotCaptureOptions
+    ) throws -> EncodedScreenshotPayload {
+        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw AXBridgeError.screenshotFailed("Failed to decode container screenshot image data")
+        }
+        let resolvedSize = (logicalSize.width > 0 && logicalSize.height > 0)
+            ? logicalSize
+            : CGSize(width: cgImage.width, height: cgImage.height)
+        return try encodeProcessedCGImage(cgImage, logicalSize: resolvedSize, options: options)
+    }
+
+    static func encodeProcessedCGImage(
+        _ initialImage: CGImage,
+        logicalSize winSize: CGSize,
+        options: ScreenshotCaptureOptions
+    ) throws -> EncodedScreenshotPayload {
+        var image = initialImage
         if options.drawGrid {
             image = Self.drawNormalizedGrid(on: image, logicalSize: winSize) ?? image
         }
-        if !overlayNodes.isEmpty {
-            image = Self.drawOverlay(on: image, nodes: overlayNodes, logicalSize: winSize) ?? image
+        if !options.overlayNodes.isEmpty {
+            image = Self.drawOverlay(on: image, nodes: options.overlayNodes, logicalSize: winSize) ?? image
         }
 
-        if let clipRect {
+        if let clipRect = options.clipRect {
             let scaleX = Double(image.width) / max(1.0, winSize.width)
             let scaleY = Double(image.height) / max(1.0, winSize.height)
             let cropBounds = CGRect(
@@ -538,7 +558,7 @@ actor AXAccessibilityEngine {
             image = cropped
         }
 
-        let boundedMaxDim = max(128, min(2048, maxDim))
+        let boundedMaxDim = max(128, min(2048, options.maxDim))
         let maxSide = max(image.width, image.height)
         if maxSide > boundedMaxDim {
             let ratio = Double(boundedMaxDim) / Double(maxSide)
@@ -549,18 +569,18 @@ actor AXAccessibilityEngine {
             }
         }
 
-        let isPNG = format.lowercased() == "png"
+        let isPNG = options.format.lowercased() == "png"
         let utType = isPNG ? UTType.png.identifier : UTType.jpeg.identifier
         let mimeType = isPNG ? "image/png" : "image/jpeg"
         let outData = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(outData, utType as CFString, 1, nil) else {
             throw AXBridgeError.screenshotFailed("Failed to create CGImageDestination")
         }
-        let clampedQuality = min(1.0, max(0.2, quality))
-        let options: [CFString: Any] = isPNG
+        let clampedQuality = min(1.0, max(0.2, options.quality))
+        let props: [CFString: Any] = isPNG
             ? [:]
             : [kCGImageDestinationLossyCompressionQuality: clampedQuality]
-        CGImageDestinationAddImage(dest, image, options as CFDictionary)
+        CGImageDestinationAddImage(dest, image, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else {
             throw AXBridgeError.screenshotFailed("Failed to finalize image encoding")
         }

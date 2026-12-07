@@ -36,6 +36,20 @@ public struct MCVPhoneDaemonEndpoint: Equatable, Sendable {
     }
 }
 
+public struct MCGuestScreenRegion: Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+}
+
 public protocol MCVPhoneDaemonControlling: Sendable {
     func healthStatus() async throws -> MCVPhoneHealthStatus
     func health() async throws -> Bool
@@ -86,6 +100,107 @@ public extension MCVPhoneDaemonControlling {
 
     func crashes() async throws -> MCJSONValue {
         try await crashes(bundleID: nil)
+    }
+
+    func deviceScreen() async throws -> MCJSONValue {
+        try await rpc(method: "device.screen", params: nil)
+    }
+
+    func uiTree(nested: Bool = false, maxElements: Int? = 500) async throws -> MCJSONValue {
+        var params: [String: MCJSONValue] = [:]
+        if nested {
+            params["nested"] = .bool(true)
+        }
+        if let maxElements {
+            params["max_elements"] = .integer(Int64(maxElements))
+        }
+        return try await rpc(method: "ui.tree", params: params.isEmpty ? nil : params)
+    }
+
+    func uiDescribe() async throws -> MCJSONValue {
+        try await rpc(method: "ui.describe", params: nil)
+    }
+
+    func uiOCR() async throws -> MCJSONValue {
+        try await rpc(method: "ui.ocr", params: nil)
+    }
+
+    func inputTap(x: Double, y: Double) async throws -> MCJSONValue {
+        try await rpc(method: "input.tap", params: ["x": .number(x), "y": .number(y)])
+    }
+
+    func inputLongPress(x: Double, y: Double, durationSeconds: Double? = nil) async throws -> MCJSONValue {
+        var params: [String: MCJSONValue] = ["x": .number(x), "y": .number(y)]
+        if let durationSeconds {
+            params["duration"] = .number(durationSeconds)
+        }
+        return try await rpc(method: "input.long_press", params: params)
+    }
+
+    func inputSwipe(
+        from: (Double, Double),
+        to: (Double, Double),
+        seconds: Double? = nil
+    ) async throws -> MCJSONValue {
+        var params: [String: MCJSONValue] = [
+            "from": .array([.number(from.0), .number(from.1)]),
+            "to": .array([.number(to.0), .number(to.1)])
+        ]
+        if let seconds {
+            params["seconds"] = .number(seconds)
+        }
+        return try await rpc(method: "input.swipe", params: params)
+    }
+
+    func inputType(text: String, delayMs: Int? = nil) async throws -> MCJSONValue {
+        var params: [String: MCJSONValue] = ["text": .string(text)]
+        if let delayMs {
+            params["delay_ms"] = .integer(Int64(delayMs))
+        }
+        return try await rpc(method: "input.type", params: params)
+    }
+
+    func inputPaste(text: String) async throws -> MCJSONValue {
+        try await rpc(method: "input.paste", params: ["text": .string(text)])
+    }
+
+    func inputKey(name: String) async throws -> MCJSONValue {
+        try await rpc(method: "input.key", params: ["name": .string(name)])
+    }
+
+    func inputButton(name: String) async throws -> MCJSONValue {
+        try await rpc(method: "input.button", params: ["name": .string(name)])
+    }
+
+    func clipboardGet() async throws -> MCJSONValue {
+        try await rpc(method: "clipboard.get", params: nil)
+    }
+
+    func clipboardSet(text: String) async throws -> MCJSONValue {
+        try await rpc(method: "clipboard.set", params: ["text": .string(text)])
+    }
+
+    func screenScreenshot(
+        maxDimension: Int? = nil,
+        quality: Double? = nil,
+        region: MCGuestScreenRegion? = nil
+    ) async throws -> MCJSONValue {
+        var params: [String: MCJSONValue] = [:]
+        if let maxDimension {
+            params["max_dimension"] = .integer(Int64(maxDimension))
+        }
+        if let quality {
+            params["quality"] = .number(quality)
+        }
+        if let region {
+            params["region"] = .object([
+                "x": .number(region.x),
+                "y": .number(region.y),
+                "width": .number(region.width),
+                "height": .number(region.height)
+            ])
+        }
+        return try await rpc(method: "screen.screenshot", params: params.isEmpty ? nil : params)
     }
 }
 

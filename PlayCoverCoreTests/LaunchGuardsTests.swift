@@ -1,11 +1,117 @@
 import AppKit
 import Foundation
+import MacOverVPhone
 import PlayCoverCore
 import PlayCoverMCP
 import PlayCoverTelemetry
 import Synchronization
 import Testing
 @testable import PlayCover
+
+private final class MockContainerMCPDaemon: MCVPhoneDaemonControlling, @unchecked Sendable {
+    private let lock = Mutex<[(String, [String: MCJSONValue]?)]>([])
+
+    var recordedRPCs: [(String, [String: MCJSONValue]?)] {
+        lock.withLock { $0 }
+    }
+
+    func healthStatus() async throws -> MCVPhoneHealthStatus {
+        MCVPhoneHealthStatus(name: "vphoned", apiVersion: 1, status: "ok")
+    }
+
+    func health() async throws -> Bool { true }
+    func methodsList() async throws -> Set<String> { ["ui.tree", "input.tap", "screen.screenshot"] }
+
+    func rpc(method: String, params: [String: MCJSONValue]?) async throws -> MCJSONValue {
+        lock.withLock { $0.append((method, params)) }
+        switch method {
+        case "device.screen":
+            return .object(["point_width": .number(400), "point_height": .number(800)])
+        case "ui.tree":
+            return .object([
+                "elements": .array([
+                    .object([
+                        "id": .string("play-btn"),
+                        "role": .string("AXButton"),
+                        "label": .string("Play"),
+                        "frame": .object([
+                            "x": .number(100), "y": .number(300),
+                            "width": .number(200), "height": .number(60)
+                        ])
+                    ])
+                ])
+            ])
+        case "screen.screenshot":
+            return .object([
+                "base64": .string("AAAA"),
+                "mime_type": .string("image/jpeg"),
+                "width": .integer(800),
+                "height": .integer(1600),
+                "point_width": .number(400),
+                "point_height": .number(800),
+                "coordinate_scale": .number(2)
+            ])
+        default:
+            return .object(["ok": .bool(true)])
+        }
+    }
+
+    func appsList(filter: String?) async throws -> [MCGuestAppInfo] { [] }
+    func appsRefresh(directory: String?) async throws -> MCJSONValue { .object([:]) }
+    func appInstall(localIPAURL: URL) async throws -> MCJSONValue { .object([:]) }
+    func appLaunch(bundleID: String) async throws {}
+    func appTerminate(bundleID: String) async throws {}
+    func appUninstall(bundleID: String) async throws -> MCJSONValue { .object([:]) }
+    func appInfo(bundleID: String) async throws -> MCJSONValue { .object([:]) }
+    func foregroundApp() async throws -> MCJSONValue { .object(["bundle_id": .string("com.example.vapp")]) }
+    func uploadFile(localURL: URL, guestPath: String, mode: String?) async throws {}
+    func downloadFile(guestPath: String, localURL: URL) async throws {}
+    func spawnProcess(executable: String, arguments: [String], timeoutMs: Int?) async throws -> MCJSONValue {
+        .object([:])
+    }
+    func evalScript(source: String, timeoutMs: Int?) async throws -> MCJSONValue { .object([:]) }
+    func settingGet(domain: String, key: String?) async throws -> MCJSONValue { .object([:]) }
+    func settingSet(domain: String, key: String, value: MCJSONValue, type: String?) async throws -> MCJSONValue {
+        .object([:])
+    }
+    func settingDelete(domain: String, key: String) async throws -> MCJSONValue { .object([:]) }
+    func installCA(pemData: Data, admin: Bool) async throws {}
+    func listCAs() async throws -> MCJSONValue { .array([]) }
+    func removeCA(sha256: String) async throws {}
+    func syslog(seconds: Int) async throws -> String { "com.example.vapp[123]: ready\nother: ignore" }
+    func crashes(bundleID: String?) async throws -> MCJSONValue { .array([.string("crash1.ips")]) }
+    func crashContent(path: String) async throws -> MCJSONValue { .object([:]) }
+}
+
+private final class MockContainerMCPDriver: MCContainerBackendDriver, @unchecked Sendable {
+    let driverName = "mock"
+    let vphoneRootURL: URL
+    let daemon = MockContainerMCPDaemon()
+
+    init(vphoneRootURL: URL) {
+        self.vphoneRootURL = vphoneRootURL
+    }
+
+    func socketPath(forVMNamed vmName: String) -> String {
+        vphoneRootURL.appendingPathComponent("machines/\(vmName)/vphone.sock").path
+    }
+    func prepareBaseVM(_ request: MCPrepareBaseVMRequest) async throws {}
+    func cloneVM(sourceVMName: String, targetVMName: String, newIdentity: Bool) async throws {}
+    func launchVM(_ request: MCVMLaunchRequest) async throws {}
+    func stopVM(vmName: String) async throws {}
+    func pauseVM(vmName: String) async throws {}
+    func resumeVM(vmName: String) async throws {}
+    func deleteVM(vmName: String) async throws {}
+    func rebaseVM(vmName: String, ontoBaseVMName: String) async throws {}
+    func snapshotCreate(vmName: String, snapshotName: String) async throws {}
+    func snapshotList(vmName: String) async throws -> [MCContainerSnapshotRecord] { [] }
+    func snapshotRevert(vmName: String, snapshotName: String) async throws {}
+    func snapshotDelete(vmName: String, snapshotName: String) async throws {}
+    func exportVM(vmName: String, outputArchiveURL: URL, maxCompression: Bool) async throws {}
+    func importVM(archiveURL: URL, targetVMName: String) async throws {}
+    func daemonClient(port: UInt16, token: String) throws -> any MCVPhoneDaemonControlling { daemon }
+    func socketClient() -> any MCVPhoneSocketControlling { MCVPhoneSocketClient() }
+}
 
 @Suite
 struct LaunchGuardsTests {
@@ -503,7 +609,7 @@ struct LaunchGuardsTests {
             ]
         )
         #expect(result.isError != true)
-        #expect(MCPToolRegistry.tools.count == 11)
+        #expect(MCPToolRegistry.tools.count == 12)
         guard case .text(let jsonString) = result.content.first else {
             Issue.record("Expected JSON text block from macover_diagnostics")
             return
@@ -879,5 +985,194 @@ struct LaunchGuardsTests {
         let prevMsg = UpdaterViewModel.formattedPreviousFailureMessage(prevReport)
         #expect(prevMsg.contains("1.2.1"))
         #expect(prevMsg.contains("2"))
+    }
+
+    @MainActor
+    @Test func mcpCoordinatorDrivesContainerAppsEndToEnd() async throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+            .appendingPathComponent("MCPContainerE2E-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let runtimeRoot = tmpDir.appendingPathComponent("runtime", isDirectory: true)
+        let vphoneRoot = tmpDir.appendingPathComponent("vphone", isDirectory: true)
+        let store = MCContainerStore(runtimeRootURL: runtimeRoot)
+        let toolchain = MCVPhoneToolchainManager(
+            config: MCVPhoneToolchainConfig(runtimeRootURL: runtimeRoot, vphoneRootURL: vphoneRoot),
+            environment: [:],
+            homeDirectory: tmpDir,
+            systemLaunchpadBundlesDirectory: tmpDir.appendingPathComponent("empty", isDirectory: true)
+        )
+        let driver = MockContainerMCPDriver(vphoneRootURL: vphoneRoot)
+        let manager = MCContainerManager(
+            toolchain: toolchain,
+            store: store,
+            driver: driver,
+            preflightService: MCHostPreflightService(toolchain: toolchain),
+            allocatePort: { 19_300 },
+            generateToken: { String(repeating: "d", count: 64) }
+        )
+
+        let image = MCImageRecord(
+            id: "img-test",
+            references: ["ios:latest"],
+            baseSpec: "ios:26.2",
+            deviceModel: "iPhone17,3",
+            vmDirName: "img-test",
+            parentImageID: nil,
+            layerDigest: "img-test",
+            labels: [:],
+            entrypointApp: nil,
+            defaultCPU: 4,
+            defaultMemoryMB: 4096,
+            defaultDiskGB: 32,
+            createdAt: Date()
+        )
+        try store.saveImage(image)
+        let ctr = MCContainerRecord(
+            id: "ctr-test1234",
+            name: "test-iphone",
+            imageID: image.id,
+            imageReference: "ios:latest",
+            vmName: "ctr-test1234",
+            state: .running,
+            mode: .gui,
+            cpu: 4,
+            memoryMB: 4096,
+            diskGB: 32,
+            apiPort: 19_300,
+            socketPath: driver.socketPath(forVMNamed: "ctr-test1234"),
+            labels: [:],
+            createdAt: Date(),
+            startedAt: Date(),
+            stoppedAt: nil
+        )
+        try store.saveContainer(ctr)
+        try store.writeRuntimeToken(String(repeating: "d", count: 64), forContainerID: ctr.id)
+        try store.saveContainerApp(MCInstalledContainerAppRecord(
+            bundleIdentifier: "com.example.vapp",
+            name: "VApp",
+            version: "1.0",
+            containerID: ctr.id,
+            containerName: ctr.name,
+            isDedicatedContainer: false,
+            iconFileName: nil,
+            installedAt: Date()
+        ))
+
+        let containerCoordinator = MCContainerRuntimeCoordinator(manager: manager, autoLoad: false)
+        containerCoordinator.reloadStoreSnapshots(reconcile: false)
+        let deps = PlayCoverDependencies(
+            loadInitialData: false,
+            configureDiagnostics: false,
+            containerRuntime: containerCoordinator
+        )
+        let mcp = deps.mcpCoordinator
+
+        let listRes = await mcp.handleToolCall(name: "macover_apps", arguments: ["op": .string("list")])
+        #expect(listRes.isError == nil)
+        if case let .text(text)? = listRes.content.first {
+            #expect(text.contains("com.example.vapp"))
+            #expect(text.contains("\tcontainer\tctr-test1234\trunning"))
+        } else {
+            Issue.record("Expected container app row in macover_apps(list)")
+        }
+
+        let snapRes = await mcp.handleToolCall(
+            name: "macover_ui_snapshot",
+            arguments: ["bundleID": .string("com.example.vapp")]
+        )
+        #expect(snapRes.isError == nil)
+        if case let .text(snapText)? = snapRes.content.first {
+            #expect(snapText.contains("Play"))
+            #expect(snapText.contains("r1e2"))
+        } else {
+            Issue.record("Expected UI snapshot text")
+        }
+
+        let actRes = await mcp.handleToolCall(
+            name: "macover_act",
+            arguments: [
+                "bundleID": .string("com.example.vapp"),
+                "action": .string("tap"),
+                "ref": .string("r1e2"),
+                "settleMs": .int(0),
+                "observe": .string("none")
+            ]
+        )
+        #expect(actRes.isError == nil)
+        let tapCall = driver.daemon.recordedRPCs.first(where: { $0.0 == "input.tap" })
+        #expect(tapCall?.1?["x"] == .number(200))
+        #expect(tapCall?.1?["y"] == .number(330))
+
+        let shotRes = await mcp.handleToolCall(
+            name: "macover_screenshot",
+            arguments: ["bundleID": .string("com.example.vapp")]
+        )
+        #expect(shotRes.isError == nil)
+        #expect(shotRes.content.count == 2)
+
+        let diagRes = await mcp.handleToolCall(
+            name: "macover_diagnostics",
+            arguments: [
+                "bundleID": .string("com.example.vapp@ctr-test1234"),
+                "sections": .array([.string("runtime"), .string("logs"), .string("crash")]),
+                "logFilter": .string("com.example.vapp")
+            ]
+        )
+        #expect(diagRes.isError == nil)
+        if case let .text(diagText)? = diagRes.content.first {
+            #expect(diagText.contains("\"vphone\""))
+            #expect(diagText.contains("ready"))
+            #expect(!diagText.contains("other: ignore"))
+            #expect(diagText.contains("crash1.ips"))
+        } else {
+            Issue.record("Expected diagnostics JSON")
+        }
+
+        let cliPsRes = await mcp.handleToolCall(
+            name: "macover_cli",
+            arguments: ["args": .array([.string("ps"), .string("-a")])]
+        )
+        #expect(cliPsRes.isError != true)
+        if case let .text(psJSON)? = cliPsRes.content.first {
+            #expect(psJSON.contains("ctr-test1234"))
+            #expect(psJSON.contains("test-iphone"))
+            #expect(psJSON.contains("\"data\""))
+        } else {
+            Issue.record("Expected macover_cli ps JSON output")
+        }
+
+        let cliImgRes = await mcp.handleToolCall(
+            name: "macover_cli",
+            arguments: ["args": .array([.string("macover"), .string("image"), .string("ls")])]
+        )
+        #expect(cliImgRes.isError != true)
+        if case let .text(imgJSON)? = cliImgRes.content.first {
+            #expect(imgJSON.contains("ios:latest"))
+        } else {
+            Issue.record("Expected macover_cli image ls JSON output")
+        }
+
+        let cliRmBlocked = await mcp.handleToolCall(
+            name: "macover_cli",
+            arguments: ["args": .array([.string("rm"), .string("ctr-test1234")])]
+        )
+        #expect(cliRmBlocked.isError == true)
+
+        let cliExecBlocked = await mcp.handleToolCall(
+            name: "macover_cli",
+            arguments: ["args": .array([.string("exec"), .string("ctr-test1234"), .string("--"), .string("id")])]
+        )
+        #expect(cliExecBlocked.isError == true)
+
+        mcp.recordToolCall(
+            name: "macover_cli",
+            arguments: ["args": .array([.string("image"), .string("ls")])],
+            startedAt: Date(),
+            result: cliImgRes
+        )
+        #expect(mcp.recentToolCalls.last?.operation == "image ls")
     }
 }

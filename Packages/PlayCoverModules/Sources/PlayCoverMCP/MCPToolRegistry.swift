@@ -13,7 +13,7 @@ public struct MCPToolDescriptor: Equatable, Sendable, Codable {
 }
 
 public enum MCPToolRegistry {
-    public static let maxToolsSchemaTokenBudget = 1_600
+    public static let maxToolsSchemaTokenBudget = 1_700
 
     public static let tools: [MCPToolDescriptor] = [
         MCPToolDescriptor(
@@ -23,6 +23,7 @@ public enum MCPToolRegistry {
                 props: [
                     "op": enumProp(["list", "launch", "stop", "restart", "focus", "inspect_ipa"]),
                     "bundleID": strProp(),
+                    "containerID": strProp(),
                     "path": strProp(),
                     "safeMode": boolProp(),
                     "debugTrace": boolProp(),
@@ -228,6 +229,18 @@ public enum MCPToolRegistry {
                     "region": objProp()
                 ],
                 required: ["op"]
+            )
+        ),
+        MCPToolDescriptor(
+            name: "macover_cli",
+            description: "Run macover container CLI.",
+            inputSchema: schema(
+                props: [
+                    "args": strArrayProp(),
+                    "format": enumProp(["json", "table"]),
+                    "confirmed": boolProp()
+                ],
+                required: ["args"]
             )
         )
     ]

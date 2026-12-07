@@ -44,7 +44,8 @@ nonisolated final class PlayCoverDependencies: Sendable {
     init(
         userDefaults: UserDefaults = .standard,
         loadInitialData: Bool = !ProcessInfo.isRunningUnitTests,
-        configureDiagnostics: Bool = true
+        configureDiagnostics: Bool = true,
+        containerRuntime: MCContainerRuntimeCoordinator? = nil
     ) {
         let hostInitSpan = PerformanceSignpost.beginInterval("HostDependenciesInit")
         defer { PerformanceSignpost.endInterval("HostDependenciesInit", hostInitSpan) }
@@ -87,7 +88,7 @@ nonisolated final class PlayCoverDependencies: Sendable {
         let mcpPreferences = MCPPreferences(userDefaults: userDefaults)
         let mcpExtensionStore = MCPExtensionStore()
         let mcpCoordinator = MCPHostCoordinator(preferences: mcpPreferences, extensionStore: mcpExtensionStore)
-        let containerRuntime = MCContainerRuntimeCoordinator(autoLoad: loadInitialData)
+        let resolvedContainerRuntime = containerRuntime ?? MCContainerRuntimeCoordinator(autoLoad: loadInitialData)
         let telemetryStore = TelemetryStore()
         let telemetryEngine = TelemetryEngineActor(store: telemetryStore)
 
@@ -119,7 +120,7 @@ nonisolated final class PlayCoverDependencies: Sendable {
         self.mcpPreferences = mcpPreferences
         self.mcpExtensionStore = mcpExtensionStore
         self.mcpCoordinator = mcpCoordinator
-        self.containerRuntime = containerRuntime
+        self.containerRuntime = resolvedContainerRuntime
         self.telemetryStore = telemetryStore
         self.telemetryEngine = telemetryEngine
 

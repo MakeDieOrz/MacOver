@@ -1079,6 +1079,16 @@ public final class MCContainerManager: Sendable {
         return try driver.daemonClient(port: port, token: token)
     }
 
+    public func runningDaemonClient(
+        forContainerRef containerRef: String
+    ) throws -> (MCContainerRecord, any MCVPhoneDaemonControlling) {
+        let container = try store.resolveContainer(containerRef)
+        guard container.state == .running else {
+            throw MCRuntimeError.invalidStateTransition(current: container.state, expected: "running")
+        }
+        return (container, try daemonClient(for: container))
+    }
+
     // MARK: - Helpers
 
     public static func allocateEphemeralLoopbackPort() throws -> UInt16 {

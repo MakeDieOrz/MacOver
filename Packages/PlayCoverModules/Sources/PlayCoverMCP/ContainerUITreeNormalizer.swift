@@ -1,0 +1,460 @@
+import Foundation
+
+public struct ContainerScreenshotPayload: Equatable, Sendable {
+    public let base64Data: String
+    public let mimeType: String
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let pointWidth: Double
+    public let pointHeight: Double
+    public let coordinateScale: Double
+
+    public init(
+        base64Data: String,
+        mimeType: String,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        pointWidth: Double,
+        pointHeight: Double,
+        coordinateScale: Double
+    ) {
+        self.base64Data = base64Data
+        self.mimeType = mimeType
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.pointWidth = pointWidth
+        self.pointHeight = pointHeight
+        self.coordinateScale = coordinateScale
+    }
+}
+
+public struct ContainerKeyCommand: Equatable, Sendable {
+    public let method: String
+    public let params: [String: MCPJSONValue]
+
+    public init(method: String, params: [String: MCPJSONValue]) {
+        self.method = method
+        self.params = params
+    }
+}
+
+public enum ContainerUITreeNormalizer {
+    private static let hardwareButtons: [String: String] = [
+        "home": "home",
+        "power": "power",
+        "lock": "power",
+        "volup": "volup",
+        "volume_up": "volup",
+        "volumeup": "volup",
+        "voldown": "voldown",
+        "volume_down": "voldown",
+        "volumedown": "voldown",
+        "side": "side"
+    ]
+
+    public static func parseTargetSpecifier(
+        bundleID rawBundleID: String,
+        explicitContainerID: String?
+    ) -> (bundleID: String, containerID: String?) {
+        let trimmedExplicit = explicitContainerID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedExplicit = (trimmedExplicit?.isEmpty == false) ? trimmedExplicit : nil
+        let trimmedBundle = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let atIndex = trimmedBundle.lastIndex(of: "@") {
+            let candidateBundle = String(trimmedBundle[..<atIndex])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidateContainer = String(trimmedBundle[trimmedBundle.index(after: atIndex)...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !candidateBundle.isEmpty && !candidateContainer.isEmpty {
+                return (candidateBundle, resolvedExplicit ?? candidateContainer)
+            }
+        }
+        return (trimmedBundle, resolvedExplicit)
+    }
+
+    private static let interactiveRoles: Set<String> = [
+        "button", "axbutton", "uibutton", "textfield", "axtextfield", "uitextfield",
+        "searchfield", "axsearchfield", "securetextfield", "textarea", "axtextarea",
+        "switch", "axswitch", "uiswitch", "checkbox", "axcheckbox", "toggle",
+        "slider", "axslider", "uislider", "link", "axlink", "tab", "axtab",
+        "cell", "axcell", "row", "axrow", "menuitem", "axmenuitem",
+        "popupbutton", "axpopupbutton", "radiobutton", "axradiobutton",
+        "stepper", "axstepper", "segmentedcontrol"
+    ]
+
+    public static func parseScreenPointSize(from payload: MCPJSONValue) -> (width: Double, height: Double)? {
+        guard let obj = payload.objectValue else { return nil }
+        let target = obj["screen"]?.objectValue ?? obj
+
+        if let pointWidth = numericValue(target["point_width"] ?? target["pointWidth"]),
+           let pointHeight = numericValue(target["point_height"] ?? target["pointHeight"]),
+           pointWidth > 0, pointHeight > 0 {
+            return (pointWidth, pointHeight)
+        }
+
+        guard let width = numericValue(target["width"]),
+              let height = numericValue(target["height"]),
+              width > 0, height > 0 else {
+            return nil
+        }
+
+        let scale = numericValue(target["coordinate_scale"] ?? target["scale"] ?? target["coordinateScale"]) ?? 1.0
+        if scale > 1.0,
+           width > 600,
+           height > 1000,
+           target["coordinate_scale"] != nil || target["scale"] != nil {
+            return (width / scale, height / scale)
+        }
+        return (width, height)
+    }
+
+    public static func normalizeUITree(
+        bundleID: String,
+        treePayload: MCPJSONValue,
+        screenWidth: Double,
+        screenHeight: Double
+    ) -> RawUITreeSnapshot {
+        let resolvedWidth = screenWidth > 0 ? screenWidth : 402
+        let resolvedHeight = screenHeight > 0 ? screenHeight : 874
+        let obj = treePayload.objectValue ?? [:]
+
+        var children: [UITreeNode] = []
+        if let roots = obj["roots"]?.arrayValue, !roots.isEmpty {
+            for (idx, rawRoot) in roots.enumerated() {
+                if let node = convertElement(rawRoot, path: "r\(idx)", depth: 0) {
+                    children.append(node)
+                }
+            }
+        } else if let root = obj["root"], let node = convertElement(root, path: "root", depth: 0) {
+            children.append(node)
+        } else {
+            let flatArray = obj["elements"]?.arrayValue
+                ?? obj["items"]?.arrayValue
+                ?? obj["nodes"]?.arrayValue
+                ?? treePayload.arrayValue
+                ?? []
+            for (idx, item) in flatArray.enumerated() {
+                if let node = convertElement(item, path: "e\(idx)", depth: 0) {
+                    children.append(node)
+                }
+            }
+        }
+
+        let rootNode = UITreeNode(
+            id: "vphone-root",
+            role: "AXWindow",
+            label: bundleID,
+            enabled: true,
+            frame: UITreeRect(x: 0, y: 0, width: resolvedWidth, height: resolvedHeight),
+            isInteractive: false,
+            children: children
+        )
+        return RawUITreeSnapshot(
+            bundleID: bundleID,
+            pid: 0,
+            width: resolvedWidth,
+            height: resolvedHeight,
+            source: .ax,
+            isCanvasOnlyHint: children.isEmpty,
+            root: rootNode
+        )
+    }
+
+    public static func normalizeOCR(
+        bundleID: String,
+        ocrPayload: MCPJSONValue,
+        screenWidth: Double,
+        screenHeight: Double
+    ) -> RawUITreeSnapshot {
+        let resolvedWidth = screenWidth > 0 ? screenWidth : 402
+        let resolvedHeight = screenHeight > 0 ? screenHeight : 874
+        let obj = ocrPayload.objectValue ?? [:]
+        let items = obj["items"]?.arrayValue
+            ?? obj["observations"]?.arrayValue
+            ?? obj["blocks"]?.arrayValue
+            ?? obj["lines"]?.arrayValue
+            ?? obj["results"]?.arrayValue
+            ?? ocrPayload.arrayValue
+            ?? []
+
+        var children: [UITreeNode] = []
+        for (idx, item) in items.enumerated() {
+            guard let itemObj = item.objectValue else { continue }
+            let text = (itemObj.string("text") ?? itemObj.string("string") ?? itemObj.string("label"))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let text, !text.isEmpty else { continue }
+            let rect = extractFrame(from: itemObj, screenWidth: resolvedWidth, screenHeight: resolvedHeight)
+                ?? UITreeRect(x: 0, y: 0, width: resolvedWidth, height: 24)
+            children.append(
+                UITreeNode(
+                    id: "ocr-\(idx)",
+                    role: "AXStaticText",
+                    label: text,
+                    enabled: true,
+                    frame: rect,
+                    actions: ["AXPress"],
+                    isInteractive: true
+                )
+            )
+        }
+
+        let rootNode = UITreeNode(
+            id: "vphone-ocr-root",
+            role: "AXWindow",
+            label: bundleID,
+            enabled: true,
+            frame: UITreeRect(x: 0, y: 0, width: resolvedWidth, height: resolvedHeight),
+            isInteractive: false,
+            isCanvas: children.isEmpty,
+            children: children
+        )
+        return RawUITreeSnapshot(
+            bundleID: bundleID,
+            pid: 0,
+            width: resolvedWidth,
+            height: resolvedHeight,
+            source: .ocr,
+            isCanvasOnlyHint: true,
+            root: rootNode
+        )
+    }
+
+    public static func parseScreenshotPayload(_ payload: MCPJSONValue) -> ContainerScreenshotPayload? {
+        guard let obj = payload.objectValue else { return nil }
+        guard let rawBase64 = obj.string("base64") ?? obj.string("data") ?? obj.string("image"),
+              !rawBase64.isEmpty else {
+            return nil
+        }
+
+        let rawMime = (obj.string("mime_type") ?? obj.string("mimeType") ?? "image/jpeg").lowercased()
+        let mimeType = rawMime.contains("/") ? rawMime : "image/\(rawMime)"
+        let pixelWidth = obj.int("width") ?? Int((numericValue(obj["width"]) ?? 0).rounded())
+        let pixelHeight = obj.int("height") ?? Int((numericValue(obj["height"]) ?? 0).rounded())
+        let scale = numericValue(obj["coordinate_scale"] ?? obj["scale"] ?? obj["coordinateScale"]) ?? 1.0
+        let pointWidth = numericValue(obj["point_width"] ?? obj["pointWidth"])
+            ?? (pixelWidth > 0 ? Double(pixelWidth) / max(1.0, scale) : 0)
+        let pointHeight = numericValue(obj["point_height"] ?? obj["pointHeight"])
+            ?? (pixelHeight > 0 ? Double(pixelHeight) / max(1.0, scale) : 0)
+
+        return ContainerScreenshotPayload(
+            base64Data: rawBase64,
+            mimeType: mimeType,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            pointWidth: pointWidth,
+            pointHeight: pointHeight,
+            coordinateScale: scale
+        )
+    }
+
+    public static func clampRegion(
+        _ rect: UITreeRect,
+        screenWidth: Double,
+        screenHeight: Double
+    ) -> UITreeRect? {
+        guard screenWidth >= 1, screenHeight >= 1,
+              rect.x.isFinite, rect.y.isFinite, rect.width.isFinite, rect.height.isFinite else {
+            return nil
+        }
+        let minX = max(0, floor(rect.x))
+        let minY = max(0, floor(rect.y))
+        let maxX = min(screenWidth, ceil(rect.x + rect.width))
+        let maxY = min(screenHeight, ceil(rect.y + rect.height))
+        let clampedW = maxX - minX
+        let clampedH = maxY - minY
+        guard clampedW >= 1, clampedH >= 1 else {
+            return nil
+        }
+        return UITreeRect(x: minX, y: minY, width: clampedW, height: clampedH)
+    }
+
+    public static func buildKeyCommand(key: String, modifiers: [String]) -> ContainerKeyCommand {
+        let normalizedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerKey = normalizedKey.lowercased()
+        let cleanedModifiers = modifiers
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+
+        if cleanedModifiers.isEmpty, let buttonName = hardwareButtons[lowerKey] {
+            return ContainerKeyCommand(method: "input.button", params: ["name": .string(buttonName)])
+        }
+
+        let mappedKeyName: String
+        switch lowerKey {
+        case "enter":
+            mappedKeyName = "return"
+        case "esc":
+            mappedKeyName = "escape"
+        case "backspace":
+            mappedKeyName = "delete"
+        default:
+            mappedKeyName = normalizedKey
+        }
+
+        let combo = cleanedModifiers.isEmpty
+            ? mappedKeyName
+            : (cleanedModifiers + [mappedKeyName]).joined(separator: "+")
+        return ContainerKeyCommand(method: "input.key", params: ["name": .string(combo)])
+    }
+
+    public static func shouldUsePaste(for text: String) -> Bool {
+        if text.count > 24 {
+            return true
+        }
+        return !text.allSatisfy { scalar in
+            scalar.isASCII
+        }
+    }
+
+    private static func convertElement(
+        _ value: MCPJSONValue,
+        path: String,
+        depth: Int
+    ) -> UITreeNode? {
+        guard depth <= 32, let obj = value.objectValue else { return nil }
+        let rawRole = (obj.string("role") ?? obj.string("type") ?? obj.string("class") ?? "AXGroup")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let role = rawRole.isEmpty ? "AXGroup" : rawRole
+        let label = firstNonEmptyString(in: obj, keys: ["label", "title", "name", "text"])
+        let valueText = firstNonEmptyString(in: obj, keys: ["value"])
+        let hint = firstNonEmptyString(in: obj, keys: ["hint", "placeholder"])
+        let identifier = firstNonEmptyString(in: obj, keys: ["identifier", "id"])
+        let rawID = firstNonEmptyString(in: obj, keys: ["id", "uid", "element_id"]) ?? path
+
+        let frame = extractFrame(from: obj, screenWidth: 0, screenHeight: 0)
+            ?? UITreeRect(x: 0, y: 0, width: 0, height: 0)
+
+        let actions = obj.stringArray("actions") ?? []
+        let enabled = resolveEnabled(from: obj)
+        let selected = obj.bool("selected") ?? false
+        let focused = resolveFocused(from: obj)
+        let hidden = obj.bool("hidden") ?? (obj.bool("visible") == false)
+        let lowerRole = role.lowercased()
+        let isInteractive = obj.bool("interactive")
+            ?? obj.bool("clickable")
+            ?? (interactiveRoles.contains(lowerRole) || !actions.isEmpty)
+
+        var childNodes: [UITreeNode] = []
+        if let rawChildren = obj["children"]?.arrayValue {
+            for (idx, child) in rawChildren.enumerated() {
+                if let converted = convertElement(child, path: "\(path).\(idx)", depth: depth + 1) {
+                    childNodes.append(converted)
+                }
+            }
+        }
+
+        return UITreeNode(
+            id: rawID,
+            role: role,
+            label: label,
+            value: valueText,
+            hint: hint,
+            identifier: identifier,
+            enabled: enabled,
+            selected: selected,
+            focused: focused,
+            hidden: hidden,
+            frame: frame,
+            actions: actions,
+            isInteractive: isInteractive,
+            children: childNodes
+        )
+    }
+
+    private static func extractFrame(
+        from obj: [String: MCPJSONValue],
+        screenWidth: Double,
+        screenHeight: Double
+    ) -> UITreeRect? {
+        if let frameObj = obj["frame"]?.objectValue ?? obj["rect"]?.objectValue ?? obj["bounds"]?.objectValue {
+            return parseRectObject(frameObj)
+        }
+        if let frameArr = obj["frame"]?.arrayValue ?? obj["rect"]?.arrayValue,
+           frameArr.count == 4,
+           let x = numericValue(frameArr[0]),
+           let y = numericValue(frameArr[1]),
+           let w = numericValue(frameArr[2]),
+           let h = numericValue(frameArr[3]) {
+            return UITreeRect(x: x, y: y, width: w, height: h)
+        }
+        if let direct = parseRectObject(obj) {
+            return direct
+        }
+        if screenWidth > 0, screenHeight > 0,
+           let normObj = obj["norm_frame"]?.objectValue ?? obj["normalized_frame"]?.objectValue,
+           let rect = parseRectObject(normObj) {
+            return UITreeRect(
+                x: rect.x * screenWidth,
+                y: rect.y * screenHeight,
+                width: rect.width * screenWidth,
+                height: rect.height * screenHeight
+            )
+        }
+        return nil
+    }
+
+    private static func parseRectObject(_ obj: [String: MCPJSONValue]) -> UITreeRect? {
+        guard let x = numericValue(obj["x"]),
+              let y = numericValue(obj["y"]),
+              let w = numericValue(obj["width"] ?? obj["w"]),
+              let h = numericValue(obj["height"] ?? obj["h"]) else {
+            return nil
+        }
+        return UITreeRect(x: x, y: y, width: w, height: h)
+    }
+
+    private static func resolveEnabled(from obj: [String: MCPJSONValue]) -> Bool {
+        if let explicit = obj.bool("enabled") {
+            return explicit
+        }
+        if let traits = parseTraitsBitmask(obj["traits"]) {
+            // AX NotEnabled trait bit is 0x100
+            return (traits & 0x100) == 0
+        }
+        return true
+    }
+
+    private static func resolveFocused(from obj: [String: MCPJSONValue]) -> Bool {
+        if let explicit = obj.bool("focused") {
+            return explicit
+        }
+        if let traits = parseTraitsBitmask(obj["traits"]) {
+            return (traits & 0x200000) != 0
+        }
+        return false
+    }
+
+    private static func parseTraitsBitmask(_ raw: MCPJSONValue?) -> UInt64? {
+        guard let raw else { return nil }
+        if let intVal = raw.intValue, intVal >= 0 {
+            return UInt64(intVal)
+        }
+        if let strVal = raw.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            if strVal.lowercased().hasPrefix("0x") {
+                return UInt64(strVal.dropFirst(2), radix: 16)
+            }
+            return UInt64(strVal)
+        }
+        return nil
+    }
+
+    private static func firstNonEmptyString(in obj: [String: MCPJSONValue], keys: [String]) -> String? {
+        for key in keys {
+            if let value = obj.string(key)?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private static func numericValue(_ raw: MCPJSONValue?) -> Double? {
+        guard let raw else { return nil }
+        if let dbl = raw.doubleValue {
+            return dbl
+        }
+        if let intVal = raw.intValue {
+            return Double(intVal)
+        }
+        return nil
+    }
+}
