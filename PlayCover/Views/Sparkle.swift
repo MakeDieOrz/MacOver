@@ -51,6 +51,7 @@ final class UpdaterViewModel {
     var homebrewUpdateErrorMessage: String?
     var homebrewRequiresTapTrust = false
     var lastHomebrewFailureReport: HomebrewUpdateFailureReport?
+    @ObservationIgnored var performUpdateTermination: (@MainActor () async -> Void)?
     @ObservationIgnored private var homebrewUpdateTask: Task<Void, Never>?
 
     var isHomebrewUpdating: Bool {
@@ -419,6 +420,21 @@ final class UpdaterViewModel {
         NSWorkspace.shared.activateFileViewerSelecting([logURL])
     }
 
+    func handOffToHomebrewInstaller() async {
+        homebrewUpdateStage = .handingOffToInstaller
+        showGitHubUpdatePrompt = false
+
+        if let performUpdateTermination {
+            await performUpdateTermination()
+        } else if let delegate = NSApplication.shared.delegate as? AppDelegate {
+            await delegate.terminateForHomebrewUpdateHandoff()
+        } else {
+            AppDelegate.dismissAttachedSheets(in: NSApplication.shared)
+            try? await Task.sleep(for: .milliseconds(250))
+            NSApplication.shared.terminate(nil)
+        }
+    }
+
     private func runInAppHomebrewUpdate(requiresTrustFirst: Bool) {
         guard !ProcessInfo.isRunningUnitTests,
               !isHomebrewUpdating,
@@ -474,8 +490,7 @@ final class UpdaterViewModel {
                 try Task.checkCancellation()
                 self.homebrewUpdateStage = .preparingRelaunch
                 try HomebrewUpdateRunner.launchDetachedApplyHelper(prepared: prepared)
-                self.homebrewUpdateStage = .handingOffToInstaller
-                NSApplication.shared.terminate(nil)
+                await self.handOffToHomebrewInstaller()
             } catch HomebrewUpdateError.cancelled {
                 self.homebrewUpdateStage = .idle
             } catch is CancellationError {

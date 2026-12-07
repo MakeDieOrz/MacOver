@@ -7,6 +7,42 @@ import AppKit
 import Foundation
 import MacOverVPhone
 import Observation
+import Synchronization
+
+nonisolated private final class ContainerStopTimeoutGate: Sendable {
+    private struct State {
+        var didResume = false
+        var tasks: [Task<Void, Never>] = []
+    }
+
+    private let state = Mutex(State())
+
+    func register(_ task: Task<Void, Never>) {
+        let shouldCancel = state.withLock { current -> Bool in
+            if current.didResume { return true }
+            current.tasks.append(task)
+            return false
+        }
+        if shouldCancel {
+            task.cancel()
+        }
+    }
+
+    func finish(continuation: CheckedContinuation<Void, Never>) {
+        let outcome: (Bool, [Task<Void, Never>]) = state.withLock { current in
+            guard !current.didResume else { return (false, []) }
+            current.didResume = true
+            let tasks = current.tasks
+            current.tasks.removeAll()
+            return (true, tasks)
+        }
+        guard outcome.0 else { return }
+        for task in outcome.1 {
+            task.cancel()
+        }
+        continuation.resume()
+    }
+}
 
 struct MCImagePullInput: Sendable {
     var spec: String
@@ -368,16 +404,22 @@ final class MCContainerRuntimeCoordinator {
 
     func stopAllRunningContainers(timeoutSeconds: TimeInterval = 25) async {
         let containerManager = manager
-        let nanos = UInt64(max(1, timeoutSeconds) * 1_000_000_000)
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask {
+        let effectiveTimeout = max(0.05, timeoutSeconds)
+        let nanos = UInt64(effectiveTimeout * 1_000_000_000)
+        let gate = ContainerStopTimeoutGate()
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let stopTask = Task.detached(priority: .utility) {
                 _ = await containerManager.stopAllRunningContainers()
+                gate.finish(continuation: continuation)
             }
-            group.addTask {
+            gate.register(stopTask)
+
+            let timeoutTask = Task.detached(priority: .userInitiated) {
                 try? await Task.sleep(nanoseconds: nanos)
+                gate.finish(continuation: continuation)
             }
-            _ = await group.next()
-            group.cancelAll()
+            gate.register(timeoutTask)
         }
         containers = (try? manager.listContainers(all: true)) ?? containers
     }

@@ -4,6 +4,7 @@
 //
 
 import AppKit
+import Darwin
 import Foundation
 
 @MainActor
@@ -13,6 +14,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     let dependencies: PlayCoverDependencies
     private var isStoppingContainersForTermination = false
+    private var didEnterTerminationFlow = false
+    private var didRunWillTerminateCleanup = false
 
     override convenience init() {
         let defaults: UserDefaults
@@ -93,6 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !ProcessInfo.isRunningUnitTests else { return .terminateNow }
+        didEnterTerminationFlow = true
         if isStoppingContainersForTermination {
             return .terminateLater
         }
@@ -113,6 +117,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         guard !ProcessInfo.isRunningUnitTests else { return }
+        performHostTerminationCleanup()
+    }
+
+    @MainActor
+    func terminateForHomebrewUpdateHandoff() async {
+        guard !ProcessInfo.isRunningUnitTests else { return }
+
+        Self.dismissAttachedSheets(in: NSApplication.shared)
+        try? await Task.sleep(for: .milliseconds(250))
+        NSApplication.shared.terminate(nil)
+
+        try? await Task.sleep(for: .milliseconds(1_500))
+        if !didEnterTerminationFlow {
+            if NSApplication.shared.modalWindow != nil {
+                NSApplication.shared.abortModal()
+            }
+            Self.dismissAttachedSheets(in: NSApplication.shared)
+            for window in NSApplication.shared.windows {
+                window.orderOut(nil)
+            }
+            NSApplication.shared.terminate(nil)
+        }
+
+        try? await Task.sleep(for: .milliseconds(1_000))
+        if !didEnterTerminationFlow {
+            let shouldStop = UserDefaults.standard.object(forKey: Self.stopContainersOnQuitKey) as? Bool ?? true
+            if shouldStop {
+                let active = (try? dependencies.containerRuntime.manager.listContainers(all: false)) ?? []
+                if !active.isEmpty {
+                    await dependencies.containerRuntime.stopAllRunningContainers(timeoutSeconds: 25)
+                }
+            }
+            performHostTerminationCleanup()
+            Darwin.exit(0)
+        }
+    }
+
+    static func dismissAttachedSheets(in application: NSApplication) {
+        for window in application.windows {
+            if let attachedSheet = window.attachedSheet {
+                window.endSheet(attachedSheet, returnCode: .cancel)
+                attachedSheet.orderOut(nil)
+            }
+        }
+    }
+
+    private func performHostTerminationCleanup() {
+        guard !didRunWillTerminateCleanup else { return }
+        didRunWillTerminateCleanup = true
+
         let apps = dependencies.appsVM.apps
         let stillRunningBundleIDs = Set(
             NSWorkspace.shared.runningApplications

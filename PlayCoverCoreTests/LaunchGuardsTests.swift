@@ -87,9 +87,11 @@ private final class MockContainerMCPDriver: MCContainerBackendDriver, @unchecked
     let driverName = "mock"
     let vphoneRootURL: URL
     let daemon = MockContainerMCPDaemon()
+    let stopDelaySeconds: Double
 
-    init(vphoneRootURL: URL) {
+    init(vphoneRootURL: URL, stopDelaySeconds: Double = 0) {
         self.vphoneRootURL = vphoneRootURL
+        self.stopDelaySeconds = stopDelaySeconds
     }
 
     func socketPath(forVMNamed vmName: String) -> String {
@@ -98,7 +100,11 @@ private final class MockContainerMCPDriver: MCContainerBackendDriver, @unchecked
     func prepareBaseVM(_ request: MCPrepareBaseVMRequest) async throws {}
     func cloneVM(sourceVMName: String, targetVMName: String, newIdentity: Bool) async throws {}
     func launchVM(_ request: MCVMLaunchRequest) async throws {}
-    func stopVM(vmName: String) async throws {}
+    func stopVM(vmName: String) async throws {
+        if stopDelaySeconds > 0 {
+            try? await Task.sleep(nanoseconds: UInt64(stopDelaySeconds * 1_000_000_000))
+        }
+    }
     func pauseVM(vmName: String) async throws {}
     func resumeVM(vmName: String) async throws {}
     func deleteVM(vmName: String) async throws {}
@@ -1174,5 +1180,89 @@ struct LaunchGuardsTests {
             result: cliImgRes
         )
         #expect(mcp.recentToolCalls.last?.operation == "image ls")
+    }
+
+    @MainActor
+    @Test func updaterViewModelHandOffDismissesSheetBeforeTermination() async throws {
+        let updater = UpdaterViewModel(startUpdater: false)
+        updater.availableGitHubRelease = GitHubReleaseInfo(
+            tagName: "v1.2.2",
+            version: "1.2.2",
+            title: "v1.2.2",
+            body: "Notes",
+            htmlURL: try #require(URL(string: "https://github.com/MakeDieOrz/MacOver/releases/tag/v1.2.2")),
+            dmgDownloadURL: nil,
+            publishedAt: nil,
+            isPrerelease: false,
+            isDraft: false
+        )
+        updater.presentGitHubUpdatePrompt(target: .mainWindow)
+        #expect(updater.showGitHubUpdatePrompt)
+
+        var invocationCount = 0
+        var promptWasDismissedOnTermination = false
+        var stageOnTermination: HomebrewUpdateStage = .idle
+        updater.performUpdateTermination = {
+            invocationCount += 1
+            promptWasDismissedOnTermination = !updater.showGitHubUpdatePrompt
+            stageOnTermination = updater.homebrewUpdateStage
+        }
+
+        await updater.handOffToHomebrewInstaller()
+        #expect(invocationCount == 1)
+        #expect(promptWasDismissedOnTermination)
+        #expect(stageOnTermination == .handingOffToInstaller)
+        #expect(!updater.showGitHubUpdatePrompt)
+    }
+
+    @MainActor
+    @Test func containerRuntimeStopAllRespectsTimeoutWhenDriverHangs() async throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+            .appendingPathComponent("HungStopTimeout-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let runtimeRoot = tmpDir.appendingPathComponent("runtime", isDirectory: true)
+        let vphoneRoot = tmpDir.appendingPathComponent("vphone", isDirectory: true)
+        let store = MCContainerStore(runtimeRootURL: runtimeRoot)
+        let toolchain = MCVPhoneToolchainManager(
+            config: MCVPhoneToolchainConfig(runtimeRootURL: runtimeRoot, vphoneRootURL: vphoneRoot),
+            environment: [:],
+            homeDirectory: tmpDir,
+            systemLaunchpadBundlesDirectory: tmpDir.appendingPathComponent("empty", isDirectory: true)
+        )
+        let driver = MockContainerMCPDriver(vphoneRootURL: vphoneRoot, stopDelaySeconds: 60)
+        let manager = MCContainerManager(
+            toolchain: toolchain,
+            store: store,
+            driver: driver,
+            preflightService: MCHostPreflightService(toolchain: toolchain)
+        )
+        let ctr = MCContainerRecord(
+            id: "ctr-hung1234",
+            name: "hung-iphone",
+            imageID: "img-test",
+            imageReference: "ios:latest",
+            vmName: "ctr-hung1234",
+            state: .running,
+            mode: .headless,
+            cpu: 4,
+            memoryMB: 4096,
+            diskGB: 32,
+            apiPort: 19_301,
+            socketPath: driver.socketPath(forVMNamed: "ctr-hung1234"),
+            labels: [:],
+            createdAt: Date(),
+            startedAt: Date(),
+            stoppedAt: nil
+        )
+        try store.saveContainer(ctr)
+
+        let coordinator = MCContainerRuntimeCoordinator(manager: manager, autoLoad: false)
+        let startedAt = Date()
+        await coordinator.stopAllRunningContainers(timeoutSeconds: 0.2)
+        let elapsed = Date().timeIntervalSince(startedAt)
+        #expect(elapsed < 2.0)
     }
 }

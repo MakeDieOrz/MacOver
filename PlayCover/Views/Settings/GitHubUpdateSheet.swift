@@ -28,7 +28,10 @@ struct GitHubUpdateSheet: View {
             }
             .padding(MCSpacing.xLarge)
             .frame(width: 560)
-            .interactiveDismissDisabled(updaterViewModel.isHomebrewUpdating)
+            .interactiveDismissDisabled(
+                updaterViewModel.isHomebrewUpdating
+                    && updaterViewModel.homebrewUpdateStage != .handingOffToInstaller
+            )
             .onAppear {
                 updaterViewModel.refreshHomebrewEnvironment()
             }

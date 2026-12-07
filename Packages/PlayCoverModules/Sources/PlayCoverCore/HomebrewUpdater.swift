@@ -655,7 +655,7 @@ public enum HomebrewUpdateScriptBuilder {
         echo "=== MacOver Homebrew Update Helper ($(date -u +"%Y-%m-%dT%H:%M:%SZ")) ==="
         WAITED=0
         while kill -0 "$OLD_PID" 2>/dev/null; do
-          if [ "$WAITED" -ge 225 ]; then
+          if [ "$WAITED" -ge 300 ]; then
             echo "Timed out waiting for MacOver (PID $OLD_PID) to exit."
             write_failure_marker 124
             rm -f "$0"
