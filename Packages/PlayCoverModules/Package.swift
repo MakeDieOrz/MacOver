@@ -21,7 +21,9 @@ let package = Package(
         .library(name: "PlayCoverUI", targets: ["PlayCoverUI"]),
         .library(name: "PlayCoverMCP", targets: ["PlayCoverMCP"]),
         .library(name: "PlayCoverTelemetry", targets: ["PlayCoverTelemetry"]),
-        .executable(name: "macover-mcp", targets: ["macover-mcp"])
+        .library(name: "MacOverVPhone", targets: ["MacOverVPhone"]),
+        .executable(name: "macover-mcp", targets: ["macover-mcp"]),
+        .executable(name: "macover", targets: ["macover"])
     ],
     targets: [
         .target(
@@ -99,6 +101,27 @@ let package = Package(
                 "PlayCoverMCP",
                 "PlayCoverCore",
                 "PlayCoverMachO"
+            ],
+            swiftSettings: approachableConcurrencySettings
+        ),
+        .target(
+            name: "MacOverVPhone",
+            dependencies: ["PlayCoverCore"],
+            swiftSettings: approachableConcurrencySettings
+        ),
+        .executableTarget(
+            name: "macover",
+            dependencies: [
+                "MacOverVPhone",
+                "PlayCoverCore"
+            ],
+            swiftSettings: approachableConcurrencySettings
+        ),
+        .testTarget(
+            name: "MacOverVPhoneSPMTests",
+            dependencies: [
+                "MacOverVPhone",
+                "PlayCoverCore"
             ],
             swiftSettings: approachableConcurrencySettings
         ),

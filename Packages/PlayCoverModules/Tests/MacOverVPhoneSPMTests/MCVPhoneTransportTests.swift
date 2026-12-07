@@ -1,0 +1,428 @@
+//
+//  MCVPhoneTransportTests.swift
+//  MacOverVPhoneSPMTests
+//
+
+import Darwin
+import Foundation
+import MacOverVPhone
+import Network
+import Synchronization
+import Testing
+
+@Suite
+struct MCVPhoneTransportTests {
+    @Test
+    func daemonClientMatchesStrictUpstreamVPhonedWireProtocol() async throws {
+        #expect(throws: MCRuntimeError.nonLoopbackEndpointRejected("192.168.1.50")) {
+            _ = try MCVPhoneDaemonEndpoint(host: "192.168.1.50", port: 1339, token: "abc")
+        }
+
+        let server = try LoopbackMockVPhoned(expectedToken: "deadbeef1234")
+        defer { server.stop() }
+        let port = try await server.start()
+
+        let endpoint = try MCVPhoneDaemonEndpoint(host: "127.0.0.1", port: port, token: "deadbeef1234")
+        let client = MCHTTPVPhoneDaemonClient(endpoint: endpoint)
+
+        let health = try await client.healthStatus()
+        #expect(health.status == "ok")
+        #expect(health.apiVersion == 1)
+        #expect(try await client.health())
+
+        let methods = try await client.methodsList()
+        #expect(methods.contains("apps.list"))
+        #expect(methods.contains("logs.syslog"))
+
+        try await client.appLaunch(bundleID: "com.example.game")
+        try await client.appTerminate(bundleID: "com.example.game")
+        let refreshed = try await client.appsRefresh(directory: nil)
+        #expect(refreshed.objectValue?["directory"]?.stringValue == "/Applications")
+        _ = try await client.settingSet(domain: "com.example.game", key: "env", value: .string("qa"), type: nil)
+
+        let psOut = try await client.spawnProcess(executable: "ps", arguments: ["aux"], timeoutMs: 3000)
+        #expect(psOut.objectValue?["exit_code"]?.intValue == 0)
+
+        await #expect(throws: MCRuntimeError.self) {
+            _ = try await client.spawnProcess(executable: "/bin/sh", arguments: ["-c", "id"], timeoutMs: 1000)
+        }
+
+        let syslogText = try await client.syslog(seconds: 3)
+        #expect(syslogText.contains("SpringBoard"))
+        #expect(syslogText.contains("boot complete"))
+
+        let crashesRes = try await client.crashes(bundleID: nil)
+        #expect(crashesRes.objectValue?["count"]?.intValue == 1)
+
+        // Unknown param triggers upstream HTTP 400 invalid_param structured RPC error
+        await #expect(throws: MCRuntimeError.daemonUnavailable("[invalid_param] Unexpected param key: bogus")) {
+            _ = try await client.rpc(method: "apps.launch", params: ["bogus": .string("1")])
+        }
+
+        let workspace = try MCTempWorkspace()
+        let srcFile = workspace.rootURL.appendingPathComponent("payload.txt")
+        let dstFile = workspace.rootURL.appendingPathComponent("downloaded.txt")
+        try Data("hello-vphoned".utf8).write(to: srcFile)
+
+        try await client.uploadFile(localURL: srcFile, guestPath: "/var/mobile/payload.txt")
+        try await client.downloadFile(guestPath: "/var/mobile/payload.txt", localURL: dstFile)
+        #expect(try Data(contentsOf: dstFile) == Data("hello-vphoned".utf8))
+        #expect(!server.sawOriginHeader)
+    }
+
+    @Test
+    func largeStreamingUploadSanitizedStagingAndTransientGuestRetry() async throws {
+        let server = try LoopbackMockVPhoned(expectedToken: "streamtoken")
+        defer { server.stop() }
+        let port = try await server.start()
+
+        let endpoint = try MCVPhoneDaemonEndpoint(host: "127.0.0.1", port: port, token: "streamtoken")
+        let client = MCHTTPVPhoneDaemonClient(endpoint: endpoint)
+
+        let workspace = try MCTempWorkspace(name: "StreamingTransport")
+        let largeURL = workspace.rootURL.appendingPathComponent("My App (1).ipa")
+        let payload = Data(repeating: 0x5A, count: 2 * 1024 * 1024)
+        try payload.write(to: largeURL)
+
+        server.setTransientDisconnectsBeforeSuccess(1)
+        let installResult = try await client.appInstall(localIPAURL: largeURL)
+        #expect(installResult.objectValue?["bundle_id"]?.stringValue == "com.example.installed")
+        let recordedPath = server.installedPaths.first ?? ""
+        #expect(recordedPath.hasPrefix("/private/var/tmp/macover-"))
+        #expect(recordedPath.hasSuffix("My-App--1-.ipa"))
+        #expect(server.uploadedFileSize(at: recordedPath) == payload.count)
+
+        let downloadedURL = workspace.rootURL.appendingPathComponent("roundtrip.ipa")
+        try await client.downloadFile(guestPath: recordedPath, localURL: downloadedURL)
+        #expect(try Data(contentsOf: downloadedURL) == payload)
+
+        // Connection failure maps to daemonUnavailable with descriptive operation context
+        let deadEndpoint = try MCVPhoneDaemonEndpoint(host: "127.0.0.1", port: 1, token: "streamtoken")
+        let deadClient = MCHTTPVPhoneDaemonClient(endpoint: deadEndpoint)
+        await #expect(throws: MCRuntimeError.self) {
+            _ = try await deadClient.healthStatus()
+        }
+    }
+
+    @Test
+    func unixSocketClientRoundTripsJSONAndShellStream() async throws {
+        let pingSocketPath = "/tmp/mc-sock-ping-\(UUID().uuidString.prefix(8)).sock"
+        defer { unlink(pingSocketPath) }
+
+        let pingFD = try bindUnixSocket(at: pingSocketPath)
+        defer { Darwin.close(pingFD) }
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume()
+                let clientFD = Darwin.accept(pingFD, nil, nil)
+                if clientFD >= 0 {
+                    var buf = [UInt8](repeating: 0, count: 1024)
+                    _ = Darwin.read(clientFD, &buf, buf.count)
+                    let reply = Array("{\"ok\":true}\n".utf8)
+                    _ = reply.withUnsafeBytes { raw in
+                        Darwin.write(clientFD, raw.baseAddress, raw.count)
+                    }
+                    Darwin.close(clientFD)
+                }
+            }
+        }
+
+        let client = MCVPhoneSocketClient()
+        #expect(try client.ping(socketPath: pingSocketPath))
+
+        let shellSocketPath = "/tmp/mc-sock-sh-\(UUID().uuidString.prefix(8)).sock"
+        defer { unlink(shellSocketPath) }
+        let shellFD = try bindUnixSocket(at: shellSocketPath)
+        defer { Darwin.close(shellFD) }
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume()
+                let clientFD = Darwin.accept(shellFD, nil, nil)
+                if clientFD >= 0 {
+                    var buf = [UInt8](repeating: 0, count: 1024)
+                    _ = Darwin.read(clientFD, &buf, buf.count)
+                    let reply = Array("uid=0(root) gid=0(wheel)\n{\"ok\":true,\"exit\":0}\n".utf8)
+                    _ = reply.withUnsafeBytes { raw in
+                        Darwin.write(clientFD, raw.baseAddress, raw.count)
+                    }
+                    Darwin.close(clientFD)
+                }
+            }
+        }
+
+        let shellResult = try client.runShellCommand(socketPath: shellSocketPath, command: "id")
+        #expect(shellResult.exitCode == 0)
+        #expect(shellResult.output == "uid=0(root) gid=0(wheel)")
+    }
+
+    private func bindUnixSocket(at socketPath: String) throws -> Int32 {
+        let serverFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(serverFD >= 0)
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(socketPath.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            for (idx, b) in bytes.enumerated() {
+                raw[idx] = b
+            }
+        }
+        let len = socklen_t(MemoryLayout<sa_family_t>.size + 1 + bytes.count + 1)
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(serverFD, sockPtr, len)
+            }
+        }
+        #expect(bound == 0)
+        #expect(Darwin.listen(serverFD, 1) == 0)
+        return serverFD
+    }
+}
+
+private final class LoopbackMockVPhoned: @unchecked Sendable {
+    private let expectedToken: String
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "LoopbackMockVPhoned")
+    private struct MockState: Sendable {
+        var files: [String: Data] = [:]
+        var sawOrigin = false
+        var transientDisconnectsRemaining = 0
+        var installedPaths: [String] = []
+    }
+
+    private let stateLock = Mutex<MockState>(MockState())
+
+    var sawOriginHeader: Bool {
+        stateLock.withLock { $0.sawOrigin }
+    }
+
+    var installedPaths: [String] {
+        stateLock.withLock { $0.installedPaths }
+    }
+
+    func setTransientDisconnectsBeforeSuccess(_ count: Int) {
+        stateLock.withLock { $0.transientDisconnectsRemaining = count }
+    }
+
+    func uploadedFileSize(at path: String) -> Int? {
+        stateLock.withLock { $0.files[path]?.count }
+    }
+
+    init(expectedToken: String) throws {
+        self.expectedToken = expectedToken
+    }
+
+    func start() async throws -> UInt16 {
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        let newListener = try NWListener(using: params, on: .any)
+        self.listener = newListener
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let resumed = Mutex(false)
+            newListener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if let port = newListener.port?.rawValue {
+                        let first = resumed.withLock { done -> Bool in
+                            guard !done else { return false }
+                            done = true
+                            return true
+                        }
+                        if first {
+                            continuation.resume(returning: port)
+                        }
+                    }
+                case let .failed(err):
+                    let first = resumed.withLock { done -> Bool in
+                        guard !done else { return false }
+                        done = true
+                        return true
+                    }
+                    if first {
+                        continuation.resume(throwing: err)
+                    }
+                default:
+                    break
+                }
+            }
+            newListener.newConnectionHandler = { [weak self] conn in
+                self?.handleConnection(conn)
+            }
+            newListener.start(queue: queue)
+        }
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+    }
+
+    private func handleConnection(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        readHTTPRequest(connection, accumulated: Data())
+    }
+
+    private func readHTTPRequest(_ connection: NWConnection, accumulated: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, _, _ in
+            guard let self, let data, !data.isEmpty else {
+                connection.cancel()
+                return
+            }
+            let buffer = accumulated + data
+            let sep = Data("\r\n\r\n".utf8)
+            guard let headerEnd = buffer.range(of: sep) else {
+                self.readHTTPRequest(connection, accumulated: buffer)
+                return
+            }
+            let headerText = String(data: buffer[..<headerEnd.lowerBound], encoding: .utf8) ?? ""
+            let lines = headerText.components(separatedBy: "\r\n")
+            let requestLine = lines.first ?? ""
+            var headers: [String: String] = [:]
+            for line in lines.dropFirst() {
+                if let colon = line.firstIndex(of: ":") {
+                    let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    headers[key] = val
+                }
+            }
+            if headers["origin"] != nil {
+                self.stateLock.withLock { $0.sawOrigin = true }
+                self.sendResponse(connection, status: "403 Forbidden", body: Data("origin rejected".utf8))
+                return
+            }
+            if headers["authorization"] != "Bearer \(self.expectedToken)" {
+                self.sendResponse(connection, status: "401 Unauthorized", body: Data("bad token".utf8))
+                return
+            }
+
+            let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+            let bodyStart = headerEnd.upperBound
+            if buffer.count - bodyStart < contentLength {
+                self.readHTTPRequest(connection, accumulated: buffer)
+                return
+            }
+            let body = Data(buffer[bodyStart..<(bodyStart + contentLength)])
+            let parts = requestLine.split(separator: " ").map(String.init)
+            let method = parts.first ?? "GET"
+            let target = parts.dropFirst().first ?? "/"
+
+            if method == "GET" && target == "/v1/health" {
+                let json = "{\"name\":\"vphoned\",\"api_version\":1,\"status\":\"ok\",\"capabilities\":[\"apps\"]}"
+                self.sendResponse(connection, status: "200 OK", body: Data(json.utf8))
+            } else if method == "POST" && target == "/v1/rpc" {
+                self.handleRPC(connection, body: body)
+            } else if target.hasPrefix("/v1/files/content") {
+                let comps = URLComponents(string: "http://127.0.0.1\(target)")
+                let pathParam = comps?.queryItems?.first(where: { $0.name == "path" })?.value ?? ""
+                if method == "PUT" {
+                    self.stateLock.withLock { $0.files[pathParam] = body }
+                    self.sendResponse(connection, status: "200 OK", body: Data("{\"ok\":true}".utf8))
+                } else {
+                    let stored = self.stateLock.withLock { $0.files[pathParam] } ?? Data()
+                    self.sendResponse(connection, status: "200 OK", body: stored)
+                }
+            } else {
+                self.sendResponse(connection, status: "404 Not Found", body: Data())
+            }
+        }
+    }
+
+    private func handleRPC(_ connection: NWConnection, body: Data) {
+        guard let req = try? JSONDecoder().decode(MCJSONValue.self, from: body).objectValue,
+              let rpcMethod = req["method"]?.stringValue else {
+            let err = "{\"type\":\"response\",\"error\":{\"code\":\"bad_request\",\"message\":\"Bad JSON\"}}"
+            sendResponse(connection, status: "400 Bad Request", body: Data(err.utf8))
+            return
+        }
+        let params = req["params"]?.objectValue ?? [:]
+        switch rpcMethod {
+        case "methods.list":
+            let json = """
+            {"type":"response","result":{"methods":[{"name":"apps.list","force":false},\
+            {"name":"logs.syslog","force":false}]}}
+            """
+            sendResponse(connection, status: "200 OK", body: Data(json.utf8))
+        case "apps.launch", "apps.terminate":
+            let unknown = Set(params.keys).subtracting(["bundle_id", "url"])
+            guard unknown.isEmpty, params["bundle_id"]?.stringValue != nil else {
+                let key = unknown.first ?? "missing"
+                let err = "{\"type\":\"response\",\"error\":{\"code\":\"invalid_param\"," +
+                    "\"message\":\"Unexpected param key: \(key)\"}}"
+                sendResponse(connection, status: "400 Bad Request", body: Data(err.utf8))
+                return
+            }
+            sendResponse(connection, status: "200 OK", body: Data("{\"type\":\"response\",\"result\":{}}".utf8))
+        case "apps.refresh":
+            guard let dir = params["directory"]?.stringValue, !dir.isEmpty else {
+                let err = "{\"type\":\"response\",\"error\":{\"code\":\"not_found\"," +
+                    "\"message\":\"No bootstrap environment was found\"}}"
+                sendResponse(connection, status: "404 Not Found", body: Data(err.utf8))
+                return
+            }
+            sendResponse(
+                connection,
+                status: "200 OK",
+                body: Data("{\"type\":\"response\",\"result\":{\"directory\":\"\(dir)\"}}".utf8)
+            )
+        case "apps.install":
+            let shouldDrop = stateLock.withLock { state -> Bool in
+                if state.transientDisconnectsRemaining > 0 {
+                    state.transientDisconnectsRemaining -= 1
+                    return true
+                }
+                return false
+            }
+            if shouldDrop {
+                let err = "{\"type\":\"response\",\"error\":{\"code\":\"unavailable\"," +
+                    "\"message\":\"guest not connected\"}}"
+                sendResponse(connection, status: "503 Service Unavailable", body: Data(err.utf8))
+                return
+            }
+            let path = params["path"]?.stringValue ?? ""
+            stateLock.withLock { $0.installedPaths.append(path) }
+            let reply = "{\"type\":\"response\",\"result\":{\"bundle_id\":\"com.example.installed\"}}"
+            sendResponse(connection, status: "200 OK", body: Data(reply.utf8))
+        case "settings.set":
+            let unknown = Set(params.keys).subtracting(["domain", "key", "value", "type"])
+            guard unknown.isEmpty else {
+                let err = "{\"type\":\"response\",\"error\":{\"code\":\"invalid_param\"," +
+                    "\"message\":\"Unexpected settings param\"}}"
+                sendResponse(connection, status: "400 Bad Request", body: Data(err.utf8))
+                return
+            }
+            sendResponse(connection, status: "200 OK", body: Data("{\"type\":\"response\",\"result\":{}}".utf8))
+        case "processes.spawn":
+            let unknown = Set(params.keys).subtracting(["executable", "arguments", "timeout_ms", "max_output_bytes"])
+            guard unknown.isEmpty, params["executable"]?.stringValue != nil else {
+                let err = "{\"type\":\"response\",\"error\":{\"code\":\"invalid_param\"," +
+                    "\"message\":\"Unexpected spawn param\"}}"
+                sendResponse(connection, status: "400 Bad Request", body: Data(err.utf8))
+                return
+            }
+            let reply = "{\"type\":\"response\",\"result\":{\"exit_code\":0,\"stdout\":\"PID 1\"}}"
+            sendResponse(connection, status: "200 OK", body: Data(reply.utf8))
+        case "logs.syslog":
+            let reply = "{\"type\":\"response\",\"result\":{\"entries\":[{\"process\":\"SpringBoard\"," +
+                "\"message\":\"boot complete\"}]}}"
+            sendResponse(connection, status: "200 OK", body: Data(reply.utf8))
+        case "logs.crashes":
+            let reply = "{\"type\":\"response\",\"result\":{\"count\":1,\"crashes\":[]}}"
+            sendResponse(connection, status: "200 OK", body: Data(reply.utf8))
+        default:
+            let err = "{\"type\":\"response\",\"error\":{\"code\":\"not_found\",\"message\":\"Unknown\"}}"
+            sendResponse(connection, status: "400 Bad Request", body: Data(err.utf8))
+        }
+    }
+
+    private func sendResponse(_ connection: NWConnection, status: String, body: Data) {
+        let header = "HTTP/1.1 \(status)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        var payload = Data(header.utf8)
+        payload.append(body)
+        connection.send(content: payload, completion: .contentProcessed { _ in
+            connection.cancel()
+        })
+    }
+}
