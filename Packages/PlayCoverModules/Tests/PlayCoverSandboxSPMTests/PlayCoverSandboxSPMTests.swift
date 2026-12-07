@@ -1080,4 +1080,26 @@ struct PlayCoverSandboxSPMTests {
         )
         #expect(validated == uuidContainerURL.standardizedFileURL.path)
     }
+
+    @Test
+    func sandboxDeniesModulesAndVPhoneAndAllowsScopedSyntheticInput() {
+        let settings = AppSettingsData()
+        let composed = EntitlementsComposer.compose(
+            bundleID: "com.example.lumine",
+            bundleURL: URL(fileURLWithPath: "/Applications/LumineTest.app"),
+            settings: settings,
+            rules: PlayRules()
+        )
+        let sbpl = ((composed["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? [])
+            .joined(separator: "\n")
+
+        #expect(sbpl.contains("app.makedie.MacOver/VPhoneRuntime"))
+        #expect(sbpl.contains("app.makedie.MacOver/Modules"))
+        #expect(sbpl.contains("app.makedie.MacOver/SyntheticInput"))
+        #expect(sbpl.contains(
+            "file-read* file-write* file-write-data file-read-metadata file-test-existence"
+        ))
+        #expect(sbpl.contains("SyntheticInput/com.example.lumine.shm"))
+        #expect(!sbpl.contains("SyntheticInput/com.other.game.shm"))
+    }
 }

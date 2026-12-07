@@ -48,11 +48,13 @@ public struct ButtonModel: Codable {
     public var keyCode: Int
     public var keyName: String
     public var transform: KeyModelTransform
+    public var semanticDescription: String?
 
-    public init(keyCode: Int, keyName: String, transform: KeyModelTransform) {
+    public init(keyCode: Int, keyName: String, transform: KeyModelTransform, semanticDescription: String? = nil) {
         self.keyCode = keyCode
         self.keyName = keyName.isEmpty ? KeyCodeNames.keyCodes[keyCode] ?? "Btn" : keyName
         self.transform = transform
+        self.semanticDescription = semanticDescription
     }
 
     public init(from decoder: Decoder) throws {
@@ -61,7 +63,8 @@ public struct ButtonModel: Codable {
         let keyName = (try? container.decodeIfPresent(String.self, forKey: .keyName)) ?? ""
         let transform = (try? container.decodeIfPresent(KeyModelTransform.self, forKey: .transform))
             ?? KeyModelTransform(size: 5, xCoord: 0, yCoord: 0)
-        self.init(keyCode: keyCode, keyName: keyName, transform: transform)
+        let semanticDescription = try? container.decodeIfPresent(String.self, forKey: .semanticDescription)
+        self.init(keyCode: keyCode, keyName: keyName, transform: transform, semanticDescription: semanticDescription)
     }
 }
 
@@ -78,6 +81,7 @@ public struct JoystickModel: Codable {
     public var keyName: String
     public var transform: KeyModelTransform
     public var mode: JoystickMode
+    public var semanticDescription: String?
 
     public init(upKeyCode: Int,
                 rightKeyCode: Int,
@@ -85,7 +89,8 @@ public struct JoystickModel: Codable {
                 leftKeyCode: Int,
                 keyName: String,
                 transform: KeyModelTransform,
-                mode: JoystickMode) {
+                mode: JoystickMode,
+                semanticDescription: String? = nil) {
         self.upKeyCode = upKeyCode
         self.rightKeyCode = rightKeyCode
         self.downKeyCode = downKeyCode
@@ -93,6 +98,7 @@ public struct JoystickModel: Codable {
         self.keyName = keyName
         self.transform = transform
         self.mode = mode
+        self.semanticDescription = semanticDescription
     }
 
     public init(from decoder: Decoder) throws {
@@ -105,23 +111,27 @@ public struct JoystickModel: Codable {
         let transform = (try? container.decodeIfPresent(KeyModelTransform.self, forKey: .transform))
             ?? KeyModelTransform(size: 5, xCoord: 0, yCoord: 0)
         let mode = (try? container.decodeIfPresent(JoystickMode.self, forKey: .mode)) ?? .FIXED
+        let semanticDescription = try? container.decodeIfPresent(String.self, forKey: .semanticDescription)
         self.init(upKeyCode: upKeyCode,
                   rightKeyCode: rightKeyCode,
                   downKeyCode: downKeyCode,
                   leftKeyCode: leftKeyCode,
                   keyName: keyName,
                   transform: transform,
-                  mode: mode)
+                  mode: mode,
+                  semanticDescription: semanticDescription)
     }
 }
 
 public struct MouseAreaModel: Codable {
     public var keyName: String
     public var transform: KeyModelTransform
+    public var semanticDescription: String?
 
-    public init(keyName: String, transform: KeyModelTransform) {
+    public init(keyName: String, transform: KeyModelTransform, semanticDescription: String? = nil) {
         self.keyName = keyName
         self.transform = transform
+        self.semanticDescription = semanticDescription
     }
 
     public init(from decoder: Decoder) throws {
@@ -129,7 +139,8 @@ public struct MouseAreaModel: Codable {
         let keyName = (try? container.decodeIfPresent(String.self, forKey: .keyName)) ?? "Mouse"
         let transform = (try? container.decodeIfPresent(KeyModelTransform.self, forKey: .transform))
             ?? KeyModelTransform(size: 25, xCoord: 0, yCoord: 0)
-        self.init(keyName: keyName, transform: transform)
+        let semanticDescription = try? container.decodeIfPresent(String.self, forKey: .semanticDescription)
+        self.init(keyName: keyName, transform: transform, semanticDescription: semanticDescription)
     }
 }
 

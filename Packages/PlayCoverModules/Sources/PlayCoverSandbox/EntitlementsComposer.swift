@@ -33,6 +33,9 @@ public enum EntitlementsComposer {
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Certificates",
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/PlayChain",
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Telemetry",
+        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/SyntheticInput",
+        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Modules",
+        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/VPhoneRuntime",
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/VirtualMedia",
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Frameworks/BuiltInPlugins",
         "${HomeDirectory}/Library/Containers/app.makedie.MacOver/PlayTools/UserPlugins",
@@ -468,6 +471,7 @@ public enum EntitlementsComposer {
             if allowTelemetryShm {
                 metadataTemplates.append("\(macOverBase)/Telemetry")
             }
+            metadataTemplates.append("\(macOverBase)/SyntheticInput")
             let metadataFilters = expandedLiterals(for: metadataTemplates)
             if !metadataFilters.isEmpty {
                 sandboxProfile.append("(allow file-read-metadata \(metadataFilters))")
@@ -525,6 +529,18 @@ public enum EntitlementsComposer {
                         "(deny file-write-create (require-all (vnode-type SYMLINK) (require-any \(telemetryFilters))))"
                     )
                 }
+            }
+
+            let syntheticInputFilters = expandedLiterals(for: [
+                "\(macOverBase)/SyntheticInput/${BundleID}.shm"
+            ])
+            if !syntheticInputFilters.isEmpty {
+                let synthOps = "file-read* file-write* file-write-data " +
+                    "file-read-metadata file-test-existence"
+                sandboxProfile.append("(allow \(synthOps) \(syntheticInputFilters))")
+                sandboxProfile.append(
+                    "(deny file-write-create (require-all (vnode-type SYMLINK) (require-any \(syntheticInputFilters))))"
+                )
             }
 
             if allowBuiltInAutomationBridge,

@@ -179,13 +179,13 @@ else
       esac
 
       case "${file}" in
-        Tests/UnitTests/*|ci/run_unit_tests_c.sh|PlayTools/PlayTools/PTCallerAddressMath.*|PlayTools/PlayTools/Subsystems/PTDebugTrace.*|PlayTools/PlayTools/Subsystems/PTRegistration.*|PlayTools/PlayTools/Subsystems/PTInterposeRegistry.*|PlayTools/PlayTools/Subsystems/PTCodeSignParser.*|PlayTools/PlayTools/Subsystems/PTArm64StubMath.*|PlayTools/PlayTools/Subsystems/PTDetectionRules.*|PlayTools/PlayTools/Subsystems/PTMetalLibRewriter.*|Packages/PlayCoverModules/Sources/CPlayCoverNetRules/*)
+        Tests/UnitTests/*|ci/run_unit_tests_c.sh|PlayTools/PlayTools/PTCallerAddressMath.*|PlayTools/PlayTools/Subsystems/PTDebugTrace.*|PlayTools/PlayTools/Subsystems/PTRegistration.*|PlayTools/PlayTools/Subsystems/PTInterposeRegistry.*|PlayTools/PlayTools/Subsystems/PTCodeSignParser.*|PlayTools/PlayTools/Subsystems/PTArm64StubMath.*|PlayTools/PlayTools/Subsystems/PTDetectionRules.*|PlayTools/PlayTools/Subsystems/PTMetalLibRewriter.*|PlayTools/PlayTools/Subsystems/PTSyntheticInputShm.*|Packages/PlayCoverModules/Sources/CPlayCoverNetRules/*|Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/*)
           RUN_C_TESTS=1
           ;;
       esac
 
       case "${file}" in
-        PlayTools/*.c|PlayTools/*.h|PlayTools/*.m|PlayTools/**/*.c|PlayTools/**/*.h|PlayTools/**/*.m|Packages/PlayCoverModules/Sources/CPlayCoverNetRules/*|.clang-format|ci/run_static_analysis.sh)
+        PlayTools/*.c|PlayTools/*.h|PlayTools/*.m|PlayTools/**/*.c|PlayTools/**/*.h|PlayTools/**/*.m|Packages/PlayCoverModules/Sources/CPlayCoverNetRules/*|Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/*|.clang-format|ci/run_static_analysis.sh)
           RUN_STATIC_ANALYSIS=1
           RUN_FORMAT_ONLY=1
           ;;
@@ -231,6 +231,10 @@ else
         Packages/PlayCoverModules/Sources/MacOverVPhone/*|Packages/PlayCoverModules/Sources/macover/*|Packages/PlayCoverModules/Tests/MacOverVPhoneSPMTests/*)
           RUN_SPM_TESTS=1
           SPM_FILTERS+=("MacOverVPhoneSPMTests")
+          ;;
+        Packages/PlayCoverModules/Sources/PlayCoverLumine/*|Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/*|Packages/PlayCoverModules/Tests/PlayCoverLumineSPMTests/*)
+          RUN_SPM_TESTS=1
+          SPM_FILTERS+=("PlayCoverLumineSPMTests")
           ;;
       esac
 

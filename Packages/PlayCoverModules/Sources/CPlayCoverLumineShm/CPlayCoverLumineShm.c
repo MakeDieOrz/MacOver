@@ -1,0 +1,166 @@
+#include "CPlayCoverLumineShm.h"
+
+#include <errno.h>
+#include <stddef.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static bool pc_lumine_pwrite_exact(int fd, const void *buf, size_t count, off_t offset) {
+    const uint8_t *ptr = (const uint8_t *)buf;
+    size_t written = 0U;
+    while (written < count) {
+        ssize_t n = pwrite(fd, ptr + written, count - written, offset + (off_t)written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        written += (size_t)n;
+    }
+    return true;
+}
+
+static bool pc_lumine_pread_exact(int fd, void *buf, size_t count, off_t offset) {
+    uint8_t *ptr = (uint8_t *)buf;
+    size_t total = 0U;
+    while (total < count) {
+        ssize_t n = pread(fd, ptr + total, count - total, offset + (off_t)total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        total += (size_t)n;
+    }
+    return true;
+}
+
+bool pc_lumine_shm_init_file(int fd, int32_t host_pid, uint32_t generation) {
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+    if (st.st_size != (off_t)PT_SYNTH_SHM_SIZE) {
+        if (ftruncate(fd, (off_t)PT_SYNTH_SHM_SIZE) != 0) {
+            return false;
+        }
+    }
+
+    pt_synth_host_page_t host;
+    memset(&host, 0, sizeof(host));
+    host.magic = PT_SYNTH_SHM_MAGIC;
+    host.version = PT_SYNTH_SHM_VERSION;
+    host.host_pid = host_pid;
+    host.active = 0U;
+    host.write_index = 0ULL;
+    host.generation = generation;
+
+    return pc_lumine_pwrite_exact(fd, &host, sizeof(host), 0);
+}
+
+bool pc_lumine_shm_write_slot(int fd, const pt_synth_input_slot_t *slot, bool set_active) {
+    if (fd < 0 || slot == NULL || slot->seq == 0ULL) {
+        return false;
+    }
+
+    uint32_t magic = 0U;
+    uint32_t version = 0U;
+    if (!pc_lumine_pread_exact(fd, &magic, sizeof(magic), 0) ||
+        !pc_lumine_pread_exact(fd, &version, sizeof(version), 4)) {
+        return false;
+    }
+    if (magic != PT_SYNTH_SHM_MAGIC || version != PT_SYNTH_SHM_VERSION) {
+        return false;
+    }
+
+    uint64_t slot_index = (slot->seq - 1ULL) & (uint64_t)(PT_SYNTH_RING_SLOTS - 1U);
+    off_t slot_offset = (off_t)(offsetof(pt_synth_host_page_t, slots) + slot_index * sizeof(pt_synth_input_slot_t));
+
+    if (!pc_lumine_pwrite_exact(fd, slot, sizeof(*slot), slot_offset)) {
+        return false;
+    }
+
+    uint32_t generation = slot->generation;
+    if (!pc_lumine_pwrite_exact(fd, &generation, sizeof(generation), (off_t)offsetof(pt_synth_host_page_t, generation))) {
+        return false;
+    }
+
+    uint64_t write_index = slot->seq;
+    if (!pc_lumine_pwrite_exact(fd, &write_index, sizeof(write_index), (off_t)offsetof(pt_synth_host_page_t, write_index))) {
+        return false;
+    }
+
+    uint32_t active_val = set_active ? 1U : 0U;
+    return pc_lumine_pwrite_exact(fd, &active_val, sizeof(active_val), (off_t)offsetof(pt_synth_host_page_t, active));
+}
+
+bool pc_lumine_shm_read_guest_status(int fd, pt_synth_guest_page_t *out_guest, int max_attempts) {
+    if (fd < 0 || out_guest == NULL) {
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)PT_SYNTH_SHM_SIZE) {
+        return false;
+    }
+
+    const off_t guest_base = (off_t)PT_SYNTH_PAGE_SIZE;
+    const off_t seq_offset = guest_base + (off_t)offsetof(pt_synth_guest_page_t, status_seq);
+    int attempts = (max_attempts > 0) ? max_attempts : 5;
+
+    for (int i = 0; i < attempts; i++) {
+        uint64_t seq1 = 0ULL;
+        if (!pc_lumine_pread_exact(fd, &seq1, sizeof(seq1), seq_offset)) {
+            return false;
+        }
+        if ((seq1 & 1ULL) != 0ULL || seq1 == 0ULL) {
+            continue;
+        }
+
+        pt_synth_guest_page_t candidate;
+        if (!pc_lumine_pread_exact(fd, &candidate, sizeof(candidate), guest_base)) {
+            return false;
+        }
+
+        uint64_t seq2 = 0ULL;
+        if (!pc_lumine_pread_exact(fd, &seq2, sizeof(seq2), seq_offset)) {
+            return false;
+        }
+        if (seq1 == seq2 && candidate.status_seq == seq1) {
+            if (candidate.magic == PT_SYNTH_SHM_MAGIC && candidate.version == PT_SYNTH_SHM_VERSION) {
+                candidate.guard_trip_detail[PT_SYNTH_DETAIL_CAP - 1U] = '\0';
+                *out_guest = candidate;
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+#define PC_CS_OPS_CDHASH 5U
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+
+bool pc_lumine_process_cdhash(int32_t pid, uint8_t out_cdhash[20]) {
+    if (pid <= 0 || out_cdhash == NULL) {
+        return false;
+    }
+    uint8_t buf[20];
+    memset(buf, 0, sizeof(buf));
+    if (csops((pid_t)pid, PC_CS_OPS_CDHASH, buf, sizeof(buf)) != 0) {
+        return false;
+    }
+    memcpy(out_cdhash, buf, sizeof(buf));
+    return true;
+}

@@ -59,6 +59,8 @@
 	<string>Copyright © MacOver Contributors (derived from PlayCover Community Edition)</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>MacOver uses Apple Events to launch Terminal for LLDB debugging and perform authorized repairs.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>MacOver accesses devices on your local network to connect to local or LAN Lumine AI inference endpoints and debugging services.</string>
 	<key>NSSystemAdministrationUsageDescription</key>
 	<string>MacOver needs to read files to save apps</string>
 	<key>SUFeedURL</key>
