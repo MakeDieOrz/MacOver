@@ -173,6 +173,8 @@ jobs:
           DMG_PATH="./output/${DMG_NAME}"
 
           ln -s /Applications "${STAGE_DIR}/Applications"
+          install -m 0644 ci/dmg/README-FirstLaunch.txt "${STAGE_DIR}/README-FirstLaunch.txt"
+          install -m 0755 ci/dmg/Fix-MacOver.command "${STAGE_DIR}/Fix-MacOver.command"
           mkdir -p ./output
           rm -f "${DMG_PATH}" "${DMG_PATH}.sha256"
 

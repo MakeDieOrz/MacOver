@@ -2322,7 +2322,20 @@ struct ArchitectureAndHostTests {
                 + "CoverUseBridge/CoverUseBridge.dylib\" ]"
             #expect(!workflow.contains(legacyBridgeGuard))
             #expect(!workflow.contains("] && codesign"), "\(workflowName) must use if/then instead of && under set -e")
+            #expect(
+                workflow.contains("ci/dmg/README-FirstLaunch.txt"),
+                "\(workflowName) must stage DMG README-FirstLaunch.txt"
+            )
+            #expect(
+                workflow.contains("ci/dmg/Fix-MacOver.command"),
+                "\(workflowName) must stage DMG Fix-MacOver.command"
+            )
         }
+
+        let dmgReadmeURL = repoRoot.appendingPathComponent("ci/dmg/README-FirstLaunch.txt")
+        let dmgFixScriptURL = repoRoot.appendingPathComponent("ci/dmg/Fix-MacOver.command")
+        #expect(FileManager.default.fileExists(atPath: dmgReadmeURL.path))
+        #expect(FileManager.default.isExecutableFile(atPath: dmgFixScriptURL.path))
 
         let staticAnalysisScript = try String(
             contentsOf: repoRoot.appendingPathComponent("ci/run_static_analysis.sh"),
