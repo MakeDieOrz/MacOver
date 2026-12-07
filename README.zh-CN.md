@@ -92,6 +92,22 @@ brew upgrade --cask MakeDieOrz/tap/macover
 
 若本机已安装 Homebrew，当有新版本弹出时，MacOver 也支持直接在应用内完成 Homebrew 下载校验与自动重启更新（旧版 DMG 安装亦可一键切换为 Homebrew 管理）。
 
+#### MCP 与 Agent Skill（`cover-use`）配置
+
+`MacOver.app` 内置了 MCP 服务端（`/Applications/MacOver.app/Contents/MacOS/macover-mcp`）、`macover` CLI（`macover-cli`）以及位于 `/Applications/MacOver.app/Contents/Resources/Skills/` 的 `cover-use` Skill。
+
+可在 **设置 -> MCP** 或 **Studio -> MCP** 中点击 **复制 Skill 安装指令** 或 **软链接安装 Skill…**，或直接向 AI Agent 发送以下指令，使 Skill 随 `MacOver.app` 升级自动更新：
+
+```text
+Install the skill from the /Applications/MacOver.app/Contents/Resources/Skills/ directory using a symbolic link to ensure the skill can be updated along with the application bundle.
+```
+
+手动软链接命令示例：
+
+```sh
+ln -s /Applications/MacOver.app/Contents/Resources/Skills/cover-use ~/.agents/skills/cover-use
+```
+
 > **Ad-hoc 签名提示**：当前 Release 包使用本地 Ad-hoc 签名，未经过苹果公证。首次打开若提示“已损坏”或“无法验证开发者”，可双击 DMG 内附带的 `Fix-MacOver.command`，或在终端清掉隔离属性后重新打开：
 > ```sh
 > xattr -cr /Applications/MacOver.app

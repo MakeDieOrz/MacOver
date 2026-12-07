@@ -1990,4 +1990,109 @@ struct PlayCoverMCPSPMTests {
         #expect(rmConfirmed.isError != true)
         #expect(try store.listContainers().isEmpty)
     }
+
+    @Test
+    func agentSkillLinkerCreatesUpdatesAndGuardsSymlinks() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+            .appendingPathComponent("MCPSkillLinker-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let promptWithoutSlash = MCPAgentSkillLinker.installPrompt(
+            skillsDirectoryPath: "/Applications/MacOver.app/Contents/Resources/Skills"
+        )
+        let promptWithSlash = MCPAgentSkillLinker.installPrompt(
+            skillsDirectoryPath: "/Applications/MacOver.app/Contents/Resources/Skills/"
+        )
+        let expectedPrompt = "Install the skill from the /Applications/MacOver.app/Contents/Resources/Skills/ "
+            + "directory using a symbolic link to ensure the skill can be updated along with the application bundle."
+        #expect(promptWithoutSlash == expectedPrompt)
+        #expect(promptWithSlash == expectedPrompt)
+
+        let fakeBundle = tmpDir.appendingPathComponent("MacOver.app", isDirectory: true)
+        let skillsDir = fakeBundle.appendingPathComponent("Contents/Resources/Skills", isDirectory: true)
+        let coverUseDir = skillsDir.appendingPathComponent("cover-use", isDirectory: true)
+        let refsDir = coverUseDir.appendingPathComponent("references", isDirectory: true)
+        try fm.createDirectory(at: refsDir, withIntermediateDirectories: true)
+        let skillFile = coverUseDir.appendingPathComponent("SKILL.md")
+        try Data("v1".utf8).write(to: skillFile)
+
+        let resolvedDir = MCPAgentSkillLinker.resolveSkillsDirectory(in: fakeBundle)
+        #expect(resolvedDir.standardizedFileURL == skillsDir.standardizedFileURL)
+
+        let agentSkillsDir = tmpDir.appendingPathComponent("agent-skills", isDirectory: true)
+        let linkedURL = try MCPAgentSkillLinker.linkSkill(
+            from: skillsDir,
+            into: agentSkillsDir,
+            protectedBundleURL: fakeBundle
+        )
+        #expect(linkedURL == agentSkillsDir.appendingPathComponent("cover-use"))
+        #expect(try String(contentsOf: linkedURL.appendingPathComponent("SKILL.md"), encoding: .utf8) == "v1")
+
+        // Updating the bundle's SKILL.md is immediately visible through the symlink.
+        try Data("v2".utf8).write(to: skillFile)
+        #expect(try String(contentsOf: linkedURL.appendingPathComponent("SKILL.md"), encoding: .utf8) == "v2")
+
+        // Re-linking over an existing symlink (even dangling) replaces it idempotently.
+        let relinkedURL = try MCPAgentSkillLinker.linkSkill(
+            from: skillsDir,
+            into: linkedURL,
+            protectedBundleURL: fakeBundle
+        )
+        #expect(relinkedURL == linkedURL)
+
+        try fm.removeItem(at: linkedURL)
+        try fm.createSymbolicLink(atPath: linkedURL.path, withDestinationPath: "/tmp/nonexistent-macover-skill")
+        let repairedURL = try MCPAgentSkillLinker.linkSkill(
+            from: skillsDir,
+            into: agentSkillsDir,
+            protectedBundleURL: fakeBundle
+        )
+        #expect(try String(contentsOf: repairedURL.appendingPathComponent("SKILL.md"), encoding: .utf8) == "v2")
+
+        // Existing real directories or files must never be overwritten or deleted.
+        let occupiedSkillsDir = tmpDir.appendingPathComponent("occupied-skills", isDirectory: true)
+        let realCoverUseDir = occupiedSkillsDir.appendingPathComponent("cover-use", isDirectory: true)
+        try fm.createDirectory(at: realCoverUseDir, withIntermediateDirectories: true)
+        let markerFile = realCoverUseDir.appendingPathComponent("custom.txt")
+        try Data("keep".utf8).write(to: markerFile)
+        #expect(throws: Error.self) {
+            try MCPAgentSkillLinker.linkSkill(
+                from: skillsDir,
+                into: occupiedSkillsDir,
+                protectedBundleURL: fakeBundle
+            )
+        }
+        #expect(fm.fileExists(atPath: markerFile.path))
+
+        let regularFileTarget = tmpDir.appendingPathComponent("regular-skills", isDirectory: true)
+        try fm.createDirectory(at: regularFileTarget, withIntermediateDirectories: true)
+        let blockingFile = regularFileTarget.appendingPathComponent("cover-use")
+        try Data("user-file".utf8).write(to: blockingFile)
+        #expect(throws: Error.self) {
+            try MCPAgentSkillLinker.linkSkill(
+                from: skillsDir,
+                into: regularFileTarget,
+                protectedBundleURL: fakeBundle
+            )
+        }
+        #expect(try String(contentsOf: blockingFile, encoding: .utf8) == "user-file")
+
+        // Destinations inside the bundle or Skills directory are rejected.
+        #expect(throws: Error.self) {
+            try MCPAgentSkillLinker.linkSkill(
+                from: skillsDir,
+                into: fakeBundle.appendingPathComponent("Contents/Resources", isDirectory: true),
+                protectedBundleURL: fakeBundle
+            )
+        }
+        #expect(throws: Error.self) {
+            try MCPAgentSkillLinker.linkSkill(
+                from: skillsDir,
+                into: skillsDir,
+                protectedBundleURL: fakeBundle
+            )
+        }
+    }
 }

@@ -20,9 +20,11 @@ struct StudioMCPConsoleView: View {
     let context: MCWorkspaceModuleContext
 
     @State private var copied = false
+    @State private var copiedSkillPrompt = false
     @State private var exportMessage: String?
     @State private var extStatusMessage: String?
     @State private var activityToolFilter = "all"
+    @State private var skillPromptResetTask: Task<Void, Never>?
 
     var body: some View {
         ScrollView {
@@ -40,6 +42,10 @@ struct StudioMCPConsoleView: View {
         .scrollEdgeEffectStyle(.soft, for: .top)
         .background { MCCanvasBackdrop(tone: coordinator.isRunning ? .info : .neutral) }
         .onAppear { coordinator.refreshAXTrustStatus(prompt: false) }
+        .onDisappear {
+            skillPromptResetTask?.cancel()
+            skillPromptResetTask = nil
+        }
         .accessibilityIdentifier("studio.mcp")
     }
 
@@ -233,16 +239,30 @@ struct StudioMCPConsoleView: View {
             systemImage: "puzzlepiece.extension"
         ) {
             MCNoteRow("mcp.ext.console.quickStepsBody")
+            MCNoteRow("settings.mcp.skillSymlinkHint")
             MCRowDivider()
-            HStack(spacing: MCSpacing.small) {
-                Button(action: copyConfig) {
-                    Label(
-                        copied ? "settings.mcp.copied" : "settings.mcp.copyConfig",
-                        systemImage: copied ? "checkmark" : "doc.on.doc"
-                    )
+            VStack(alignment: .leading, spacing: MCSpacing.small) {
+                HStack(spacing: MCSpacing.small) {
+                    Button(action: copyConfig) {
+                        Label(
+                            copied ? "settings.mcp.copied" : "settings.mcp.copyConfig",
+                            systemImage: copied ? "checkmark" : "doc.on.doc"
+                        )
+                    }
+                    Button(action: copySkillPrompt) {
+                        Label(
+                            copiedSkillPrompt ? "settings.mcp.skillPromptCopied" : "settings.mcp.copySkillPrompt",
+                            systemImage: copiedSkillPrompt ? "checkmark" : "sparkles"
+                        )
+                    }
                 }
-                Button(action: exportPlugin) {
-                    Label("settings.mcp.exportPlugin", systemImage: "square.and.arrow.up")
+                HStack(spacing: MCSpacing.small) {
+                    Button(action: linkSkill) {
+                        Label("settings.mcp.linkSkill", systemImage: "link")
+                    }
+                    Button(action: exportPlugin) {
+                        Label("settings.mcp.exportPlugin", systemImage: "square.and.arrow.up")
+                    }
                 }
             }
             .buttonStyle(.mcSecondary)
@@ -325,6 +345,10 @@ struct StudioMCPConsoleView: View {
             : "/Applications/MacOver.app/Contents/MacOS/macover-mcp"
     }
 
+    private static func skillsDirectoryURL() -> URL {
+        MCPAgentSkillLinker.resolveSkillsDirectory(in: Bundle.main.bundleURL)
+    }
+
     private func copyConfig() {
         let payload: [String: Any] = ["mcpServers": ["macover": ["command": Self.cliPath(), "args": [String]()]]]
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
@@ -335,6 +359,59 @@ struct StudioMCPConsoleView: View {
         Task {
             try? await Task.sleep(for: .seconds(2))
             copied = false
+        }
+    }
+
+    private func copySkillPrompt() {
+        let prompt = MCPAgentSkillLinker.installPrompt(skillsDirectoryPath: Self.skillsDirectoryURL().path)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(prompt, forType: .string)
+        skillPromptResetTask?.cancel()
+        copiedSkillPrompt = true
+        skillPromptResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            copiedSkillPrompt = false
+        }
+    }
+
+    private func linkSkill() {
+        let skillsDir = Self.skillsDirectoryURL()
+        let skillEntry = skillsDir
+            .appendingPathComponent(MCPAgentSkillLinker.defaultSkillName, isDirectory: true)
+            .appendingPathComponent("SKILL.md")
+        guard FileManager.default.fileExists(atPath: skillEntry.path) else {
+            exportMessage = MCLocalizer.localized("settings.mcp.skillsMissing", locale: locale)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.showsHiddenFiles = true
+        panel.message = MCLocalizer.localized("settings.mcp.linkSkillPanelMessage", locale: locale)
+        panel.begin { response in
+            guard response == .OK, let targetDir = panel.url else { return }
+            Task { @MainActor in
+                do {
+                    let linkURL = try MCPAgentSkillLinker.linkSkill(
+                        from: skillsDir,
+                        into: targetDir,
+                        protectedBundleURL: Bundle.main.bundleURL
+                    )
+                    let sourcePath = skillsDir
+                        .appendingPathComponent(MCPAgentSkillLinker.defaultSkillName, isDirectory: true)
+                        .standardizedFileURL
+                        .path
+                    exportMessage = String(
+                        format: MCLocalizer.localized("settings.mcp.skillLinkedFormat", locale: locale),
+                        linkURL.path,
+                        sourcePath
+                    )
+                } catch {
+                    exportMessage = error.localizedDescription
+                }
+            }
         }
     }
 

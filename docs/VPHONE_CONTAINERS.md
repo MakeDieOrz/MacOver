@@ -67,7 +67,7 @@ You can inspect live preflight status (`Apple Silicon`, `Research Guests`, `AMFI
 /Applications/MacOver.app/Contents/MacOS/macover-cli
 ```
 
-Optionally link it into `PATH` as `macover` (or trigger linking from **Settings -> Runtime** or **Containers -> Toolchain**):
+Optionally install via Homebrew Cask (`brew install --cask MakeDieOrz/tap/macover`, which exposes `macover` on `PATH` automatically), link it from **Settings -> Runtime** / **Containers -> Toolchain**, or invoke it directly via MCP (`macover_cli`) alongside the symlinked `cover-use` skill (`/Applications/MacOver.app/Contents/Resources/Skills/cover-use`):
 
 ```sh
 sudo ln -sf "/Applications/MacOver.app/Contents/MacOS/macover-cli" /usr/local/bin/macover

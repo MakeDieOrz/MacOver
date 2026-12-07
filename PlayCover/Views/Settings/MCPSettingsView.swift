@@ -9,9 +9,11 @@ struct MCPSettingsView: View {
     @Environment(\.locale) private var locale
 
     @State private var copiedConfig = false
+    @State private var copiedSkillPrompt = false
     @State private var exportMessage: String?
     @State private var extImportMessage: String?
     @State private var copyFeedbackResetTask: Task<Void, Never>?
+    @State private var skillPromptResetTask: Task<Void, Never>?
 
     var body: some View {
         @Bindable var prefs = mcpPreferences
@@ -103,20 +105,39 @@ struct MCPSettingsView: View {
             }
 
             Section("settings.mcp.integrationSection") {
-                HStack(spacing: 12) {
-                    Button {
-                        copyMCPConfigToPasteboard()
-                    } label: {
-                        Label(
-                            copiedConfig ? "settings.mcp.copied" : "settings.mcp.copyConfig",
-                            systemImage: copiedConfig ? "checkmark" : "doc.on.doc"
-                        )
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        Button {
+                            copyMCPConfigToPasteboard()
+                        } label: {
+                            Label(
+                                copiedConfig ? "settings.mcp.copied" : "settings.mcp.copyConfig",
+                                systemImage: copiedConfig ? "checkmark" : "doc.on.doc"
+                            )
+                        }
+
+                        Button {
+                            copySkillPromptToPasteboard()
+                        } label: {
+                            Label(
+                                copiedSkillPrompt ? "settings.mcp.skillPromptCopied" : "settings.mcp.copySkillPrompt",
+                                systemImage: copiedSkillPrompt ? "checkmark" : "sparkles"
+                            )
+                        }
                     }
 
-                    Button {
-                        exportAgentPlugin()
-                    } label: {
-                        Label("settings.mcp.exportPlugin", systemImage: "square.and.arrow.up")
+                    HStack(spacing: 12) {
+                        Button {
+                            linkAgentSkill()
+                        } label: {
+                            Label("settings.mcp.linkSkill", systemImage: "link")
+                        }
+
+                        Button {
+                            exportAgentPlugin()
+                        } label: {
+                            Label("settings.mcp.exportPlugin", systemImage: "square.and.arrow.up")
+                        }
                     }
                 }
 
@@ -127,6 +148,10 @@ struct MCPSettingsView: View {
                 }
 
                 Text("mcp.ext.console.quickStepsBody")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Text("settings.mcp.skillSymlinkHint")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -177,6 +202,8 @@ struct MCPSettingsView: View {
         .onDisappear {
             copyFeedbackResetTask?.cancel()
             copyFeedbackResetTask = nil
+            skillPromptResetTask?.cancel()
+            skillPromptResetTask = nil
         }
     }
 
@@ -187,6 +214,10 @@ struct MCPSettingsView: View {
             return bundled.path
         }
         return "/Applications/MacOver.app/Contents/MacOS/macover-mcp"
+    }
+
+    private func skillsDirectoryURL() -> URL {
+        MCPAgentSkillLinker.resolveSkillsDirectory(in: Bundle.main.bundleURL)
     }
 
     private func copyMCPConfigToPasteboard() {
@@ -208,6 +239,60 @@ struct MCPSettingsView: View {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 guard !Task.isCancelled else { return }
                 copiedConfig = false
+            }
+        }
+    }
+
+    private func copySkillPromptToPasteboard() {
+        let prompt = MCPAgentSkillLinker.installPrompt(skillsDirectoryPath: skillsDirectoryURL().path)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(prompt, forType: .string)
+        skillPromptResetTask?.cancel()
+        copiedSkillPrompt = true
+        skillPromptResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            copiedSkillPrompt = false
+        }
+    }
+
+    private func linkAgentSkill() {
+        let skillsDir = skillsDirectoryURL()
+        let skillEntry = skillsDir
+            .appendingPathComponent(MCPAgentSkillLinker.defaultSkillName, isDirectory: true)
+            .appendingPathComponent("SKILL.md")
+        guard FileManager.default.fileExists(atPath: skillEntry.path) else {
+            exportMessage = MCLocalizer.localized("settings.mcp.skillsMissing", locale: locale)
+            return
+        }
+
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.showsHiddenFiles = true
+        panel.message = MCLocalizer.localized("settings.mcp.linkSkillPanelMessage", locale: locale)
+        panel.begin { response in
+            guard response == .OK, let targetDir = panel.url else { return }
+            Task { @MainActor in
+                do {
+                    let linkURL = try MCPAgentSkillLinker.linkSkill(
+                        from: skillsDir,
+                        into: targetDir,
+                        protectedBundleURL: Bundle.main.bundleURL
+                    )
+                    let sourcePath = skillsDir
+                        .appendingPathComponent(MCPAgentSkillLinker.defaultSkillName, isDirectory: true)
+                        .standardizedFileURL
+                        .path
+                    exportMessage = String(
+                        format: MCLocalizer.localized("settings.mcp.skillLinkedFormat", locale: locale),
+                        linkURL.path,
+                        sourcePath
+                    )
+                } catch {
+                    exportMessage = error.localizedDescription
+                }
             }
         }
     }

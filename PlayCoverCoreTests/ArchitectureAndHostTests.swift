@@ -2224,6 +2224,7 @@ struct ArchitectureAndHostTests {
                         "menubar.mainWindow",
                         "preferences.updates.unsignedDisabledNote",
                         "settings.mcp.exportPluginMissing",
+                        "settings.mcp.skillsMissing",
                         "runtime.preflight.title"
                     ]
                 for requiredKey in requiredEnumKeys {
@@ -2259,6 +2260,7 @@ struct ArchitectureAndHostTests {
         #expect(!pbxproj.contains("$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/MacOS/macover\""))
         #expect(bridgeInputPath.isEmpty == false)
         #expect(pbxproj.contains(bridgeInputPath))
+        #expect(pbxproj.contains("Resources/Skills/cover-use/SKILL.md"))
 
         let mcpConfigMarker = "PRODUCT_BUNDLE_IDENTIFIER = app.makedie.MacOver.MCP;"
         let mcpConfigCount = pbxproj.components(separatedBy: mcpConfigMarker).count - 1
@@ -2315,6 +2317,10 @@ struct ArchitectureAndHostTests {
             #expect(
                 workflow.contains("AgentPlugin/macover-cover-use/plugin.json"),
                 "\(workflowName) missing plugin.json assertion"
+            )
+            #expect(
+                workflow.contains("Skills/cover-use/SKILL.md"),
+                "\(workflowName) missing bundled Skills assertion"
             )
             #expect(!workflow.contains("if [ -f \"${APP}/Contents/Library/HelperTools/PlayCoverHelper\" ]"))
             #expect(!workflow.contains("if [ -f \"${APP}/Contents/MacOS/macover-mcp\" ]"))

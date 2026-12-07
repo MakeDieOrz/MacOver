@@ -493,7 +493,7 @@ public enum MCPAgentPluginExporter {
         }
     }
 
-    private static func canonicalPathForContainment(_ url: URL) -> String {
+    static func canonicalPathForContainment(_ url: URL) -> String {
         let fm = FileManager.default
         if fm.fileExists(atPath: url.path) {
             return url.resolvingSymlinksInPath().standardizedFileURL.path
@@ -516,10 +516,115 @@ public enum MCPAgentPluginExporter {
         return resolved.standardizedFileURL.path
     }
 
-    private static func isSameOrInside(_ childPath: String, parent parentPath: String) -> Bool {
+    static func isSameOrInside(_ childPath: String, parent parentPath: String) -> Bool {
         let normChild = childPath.count > 1 && childPath.hasSuffix("/") ? String(childPath.dropLast()) : childPath
         let normParent = parentPath.count > 1 && parentPath.hasSuffix("/") ? String(parentPath.dropLast()) : parentPath
         return normChild == normParent || normChild.hasPrefix(normParent + "/")
+    }
+}
+
+public enum MCPAgentSkillLinker {
+    public static let defaultSkillName = "cover-use"
+
+    public static func installPrompt(skillsDirectoryPath: String) -> String {
+        let trimmed = skillsDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = trimmed.isEmpty ? "/Applications/MacOver.app/Contents/Resources/Skills/" : trimmed
+        let normalized = base.hasSuffix("/") ? base : base + "/"
+        return "Install the skill from the \(normalized) directory using a symbolic link "
+            + "to ensure the skill can be updated along with the application bundle."
+    }
+
+    public static func resolveSkillsDirectory(in bundleURL: URL) -> URL {
+        let fm = FileManager.default
+        let primary = bundleURL.appendingPathComponent("Contents/Resources/Skills", isDirectory: true)
+        if fm.fileExists(atPath: primary.appendingPathComponent("\(defaultSkillName)/SKILL.md").path) {
+            return primary
+        }
+        let fallback = bundleURL.appendingPathComponent(
+            "Contents/Resources/AgentPlugin/macover-cover-use/skills",
+            isDirectory: true
+        )
+        if fm.fileExists(atPath: fallback.appendingPathComponent("\(defaultSkillName)/SKILL.md").path) {
+            return fallback
+        }
+        return URL(fileURLWithPath: "/Applications/MacOver.app/Contents/Resources/Skills", isDirectory: true)
+    }
+
+    public static func linkSkill(
+        skillName: String = defaultSkillName,
+        from skillsDirectory: URL,
+        into targetDirectory: URL,
+        protectedBundleURL: URL? = Bundle.main.bundleURL
+    ) throws -> URL {
+        guard MCPKeymapNameValidator.isValidName(skillName) else {
+            throw MCPCLIError.invalidDestination("Invalid skill name '\(skillName)'.")
+        }
+
+        let fm = FileManager.default
+        let sourceSkillDir = skillsDirectory
+            .appendingPathComponent(skillName, isDirectory: true)
+            .standardizedFileURL
+        let sourceSkillFile = sourceSkillDir.appendingPathComponent("SKILL.md")
+        guard fm.fileExists(atPath: sourceSkillFile.path) else {
+            throw MCPCLIError.invalidDestination(
+                "Built-in skill '\(skillName)' not found at \(sourceSkillDir.path)."
+            )
+        }
+
+        let cleanTarget = targetDirectory.standardizedFileURL
+        let rawLinkURL: URL = cleanTarget.lastPathComponent == skillName
+            ? cleanTarget
+            : cleanTarget.appendingPathComponent(skillName, isDirectory: false)
+        let linkURL = URL(fileURLWithPath: rawLinkURL.path, isDirectory: false)
+
+        // Canonicalize the parent directory rather than following an existing leaf symlink,
+        // so re-linking an existing symlink pointing into MacOver.app remains idempotent.
+        let canonicalParent = MCPAgentPluginExporter.canonicalPathForContainment(
+            linkURL.deletingLastPathComponent()
+        )
+        let canonicalDest = URL(fileURLWithPath: canonicalParent, isDirectory: true)
+            .appendingPathComponent(linkURL.lastPathComponent)
+            .path
+        let canonicalSkillsDir = MCPAgentPluginExporter.canonicalPathForContainment(skillsDirectory)
+        let canonicalSourceSkill = MCPAgentPluginExporter.canonicalPathForContainment(sourceSkillDir)
+
+        if MCPAgentPluginExporter.isSameOrInside(canonicalDest, parent: canonicalSkillsDir)
+            || MCPAgentPluginExporter.isSameOrInside(canonicalSkillsDir, parent: canonicalDest)
+            || MCPAgentPluginExporter.isSameOrInside(canonicalDest, parent: canonicalSourceSkill)
+            || MCPAgentPluginExporter.isSameOrInside(canonicalSourceSkill, parent: canonicalDest) {
+            throw MCPCLIError.invalidDestination(
+                "Skill link destination cannot overlap the built-in Skills directory."
+            )
+        }
+
+        if let protectedBundleURL {
+            let canonicalBundle = MCPAgentPluginExporter.canonicalPathForContainment(protectedBundleURL)
+            if MCPAgentPluginExporter.isSameOrInside(canonicalDest, parent: canonicalBundle)
+                || MCPAgentPluginExporter.isSameOrInside(canonicalBundle, parent: canonicalDest) {
+                throw MCPCLIError.invalidDestination(
+                    "Skill link destination cannot point inside or overwrite the MacOver application bundle."
+                )
+            }
+        }
+
+        var st = Darwin.stat()
+        if Darwin.lstat(linkURL.path, &st) == 0 {
+            if (st.st_mode & S_IFMT) == S_IFLNK {
+                try fm.removeItem(at: linkURL)
+            } else {
+                throw MCPCLIError.invalidDestination(
+                    "Destination '\(linkURL.path)' already exists and is not a symbolic link. "
+                        + "Remove or rename it first."
+                )
+            }
+        }
+
+        try fm.createDirectory(at: linkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            atPath: linkURL.path,
+            withDestinationPath: sourceSkillDir.path
+        )
+        return linkURL
     }
 }
 

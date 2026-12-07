@@ -92,6 +92,22 @@ brew upgrade --cask MakeDieOrz/tap/macover
 
 Homebrew が導入されている環境では、更新通知ダイアログからそのままアプリ内で Homebrew アップデートを実行できます（DMG から導入した場合もワンクリックで Homebrew 管理へ移行可能）。
 
+#### MCP サーバーと Agent Skill（`cover-use`）の導入
+
+`MacOver.app` には MCP サーバー（`/Applications/MacOver.app/Contents/MacOS/macover-mcp`）、`macover` CLI（`macover-cli`）、および `/Applications/MacOver.app/Contents/Resources/Skills/` 配下の `cover-use` Skill が同梱されています。
+
+**設定 -> MCP** または **Studio -> MCP** の **Skill インストール指示をコピー** / **Skill をシンボリックリンク…** を使うか、次のプロンプトを AI エージェントへそのまま渡すことで、`MacOver.app` の更新に合わせて Skill も自動追従できます：
+
+```text
+Install the skill from the /Applications/MacOver.app/Contents/Resources/Skills/ directory using a symbolic link to ensure the skill can be updated along with the application bundle.
+```
+
+手動でシンボリックリンクを作成する場合：
+
+```sh
+ln -s /Applications/MacOver.app/Contents/Resources/Skills/cover-use ~/.agents/skills/cover-use
+```
+
 > **Ad-hoc 署名ビルドについて**: 配布 DMG は Apple 公証なしの Ad-hoc 署名です。初回起動時に「壊れている」「開発元を確認できない」と表示された場合は、DMG 同梱の `Fix-MacOver.command` を実行するか、隔離属性を外してから起動してください。
 > ```sh
 > xattr -cr /Applications/MacOver.app

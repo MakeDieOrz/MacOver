@@ -92,6 +92,22 @@ brew upgrade --cask MakeDieOrz/tap/macover
 
 When Homebrew is installed on your Mac, MacOver can also trigger in-app updates (or switch an existing DMG install over to Homebrew Cask) directly from the update prompt.
 
+#### MCP Server & Agent Skill (`cover-use`)
+
+MacOver embeds the MCP server (`/Applications/MacOver.app/Contents/MacOS/macover-mcp`), the `macover` CLI (`macover-cli`), and the built-in `cover-use` skill under `/Applications/MacOver.app/Contents/Resources/Skills/`.
+
+In **Settings -> MCP** or **Studio -> MCP**, use **Copy Skill Prompt** or **Link Skill…**, or paste this prompt directly to your AI coding agent so skill updates follow `MacOver.app` upgrades automatically:
+
+```text
+Install the skill from the /Applications/MacOver.app/Contents/Resources/Skills/ directory using a symbolic link to ensure the skill can be updated along with the application bundle.
+```
+
+Manual symlink equivalent:
+
+```sh
+ln -s /Applications/MacOver.app/Contents/Resources/Skills/cover-use ~/.agents/skills/cover-use
+```
+
 > **Note on Ad-hoc Builds**: Prebuilt releases are ad-hoc signed rather than Apple notarized. If macOS flags the app on first launch, run the bundled `Fix-MacOver.command` in the DMG or clear the quarantine attribute manually:
 > ```sh
 > xattr -cr /Applications/MacOver.app
