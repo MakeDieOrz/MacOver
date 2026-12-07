@@ -62,9 +62,12 @@ struct GitHubUpdateSheet: View {
     }
 
     private func releaseNotesSection(release: GitHubReleaseInfo) -> some View {
+        let effectiveLocale = Bundle.main.preferredLocalizations.first
+            ?? Locale.preferredLanguages.first
+            ?? locale.identifier
         let notes = GitHubReleaseUpdateParser.localizedNotesSummary(
             from: release.body,
-            localeIdentifier: locale.identifier
+            localeIdentifier: effectiveLocale
         )
         let displayNotes = notes.isEmpty ? release.title : notes
         return VStack(alignment: .leading, spacing: MCSpacing.xSmall) {
@@ -106,7 +109,10 @@ struct GitHubUpdateSheet: View {
                         icon: "shippingbox.fill",
                         tint: .secondary,
                         titleKey: nil,
-                        bodyKey: "updates.homebrew.managedBanner"
+                        bodyKey: "updates.homebrew.managedBanner",
+                        warningKey: updaterViewModel.homebrewEnvironment.isRunningOutsideApplications
+                            ? "updates.homebrew.outsideApplicationsNote"
+                            : nil
                     )
                 } else {
                     infoCard(
@@ -132,7 +138,11 @@ struct GitHubUpdateSheet: View {
             }
         }
 
-        if let errorMessage = updaterViewModel.homebrewUpdateErrorMessage {
+        let displayedError = updaterViewModel.homebrewUpdateErrorMessage
+            ?? updaterViewModel.lastHomebrewFailureReport.map {
+                UpdaterViewModel.formattedPreviousFailureMessage($0)
+            }
+        if let errorMessage = displayedError {
             HStack(alignment: .top, spacing: MCSpacing.small) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
@@ -200,7 +210,8 @@ struct GitHubUpdateSheet: View {
         icon: String,
         tint: Color,
         titleKey: LocalizedStringKey?,
-        bodyKey: LocalizedStringKey
+        bodyKey: LocalizedStringKey,
+        warningKey: LocalizedStringKey? = nil
     ) -> some View {
         HStack(alignment: .top, spacing: MCSpacing.small) {
             Image(systemName: icon)
@@ -215,6 +226,13 @@ struct GitHubUpdateSheet: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if let warningKey {
+                    Text(warningKey)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 2)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

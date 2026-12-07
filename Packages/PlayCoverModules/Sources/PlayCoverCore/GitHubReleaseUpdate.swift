@@ -46,6 +46,10 @@ public enum MacOverVersionComparator {
         return trimmed
     }
 
+    public static func isValidVersion(_ candidate: String) -> Bool {
+        parseNumericComponents(candidate) != nil
+    }
+
     public static func isNewer(_ candidate: String, than current: String) -> Bool {
         guard let candidateParts = parseNumericComponents(candidate),
               let currentParts = parseNumericComponents(current) else {
@@ -139,6 +143,8 @@ public enum GitHubReleaseUpdateParser {
 
     private static let trailingStripHeadingPrefixes: [String] = [
         "installation & verification",
+        "install & checksum verification",
+        "install & verification",
         "installation",
         "インストールと検証",
         "安装与校验",
@@ -197,6 +203,10 @@ public enum GitHubReleaseUpdateParser {
         )
     }
 
+    public static func hasValidSemver(_ version: String) -> Bool {
+        MacOverVersionComparator.isValidVersion(version)
+    }
+
     public static func localizedNotesSummary(
         from body: String,
         localeIdentifier: String = Locale.preferredLanguages.first ?? Locale.current.identifier
@@ -210,10 +220,12 @@ public enum GitHubReleaseUpdateParser {
         let lowerLocale = localeIdentifier.lowercased()
         let selected: String
         if lowerLocale.hasPrefix("zh") {
-            let prefersTraditional = lowerLocale.contains("hant")
-                || lowerLocale.contains("_tw") || lowerLocale.contains("-tw")
-                || lowerLocale.contains("_hk") || lowerLocale.contains("-hk")
-                || lowerLocale.contains("_mo") || lowerLocale.contains("-mo")
+            let prefersTraditional = !lowerLocale.contains("hans") && (
+                lowerLocale.contains("hant")
+                    || lowerLocale.contains("_tw") || lowerLocale.contains("-tw")
+                    || lowerLocale.contains("_hk") || lowerLocale.contains("-hk")
+                    || lowerLocale.contains("_mo") || lowerLocale.contains("-mo")
+            )
             if prefersTraditional,
                let hantSection = sections.first(where: { sectionHasHeading($0, matchingAny: ["繁體中文", "繁体中文"]) }) {
                 selected = hantSection

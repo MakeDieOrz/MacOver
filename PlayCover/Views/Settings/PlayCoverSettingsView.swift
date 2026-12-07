@@ -49,6 +49,29 @@ struct PlayCoverSettingsView: View {
             }
         }
         .frame(minWidth: 680, minHeight: 440)
+        .background(settingsUpdateSheetHost)
+    }
+
+    private var settingsUpdateSheetHost: some View {
+        Color.clear.sheet(
+            isPresented: Binding(
+                get: {
+                    UpdaterViewModel.shouldPresentGitHubUpdateSheet(
+                        showPrompt: updaterViewModel.showGitHubUpdatePrompt,
+                        target: updaterViewModel.githubUpdatePresentationTarget,
+                        host: .settingsWindow,
+                        hasBlockingSheet: false
+                    )
+                },
+                set: { newValue in
+                    if !newValue {
+                        updaterViewModel.dismissGitHubUpdatePrompt()
+                    }
+                }
+            )
+        ) {
+            GitHubUpdateSheet(updaterViewModel: updaterViewModel)
+        }
     }
 }
 

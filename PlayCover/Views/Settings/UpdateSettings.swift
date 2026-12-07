@@ -110,31 +110,8 @@ struct UpdateSettings: View {
             }
         }
         .formStyle(.grouped)
-        .background(updateSheetHost)
         .onAppear {
             updaterViewModel.refreshHomebrewEnvironment()
-        }
-    }
-
-    private var updateSheetHost: some View {
-        Color.clear.sheet(
-            isPresented: Binding(
-                get: {
-                    UpdaterViewModel.shouldPresentGitHubUpdateSheet(
-                        showPrompt: updaterViewModel.showGitHubUpdatePrompt,
-                        target: updaterViewModel.githubUpdatePresentationTarget,
-                        host: .settingsWindow,
-                        hasBlockingSheet: false
-                    )
-                },
-                set: { newValue in
-                    if !newValue {
-                        updaterViewModel.dismissGitHubUpdatePrompt()
-                    }
-                }
-            )
-        ) {
-            GitHubUpdateSheet(updaterViewModel: updaterViewModel)
         }
     }
 }

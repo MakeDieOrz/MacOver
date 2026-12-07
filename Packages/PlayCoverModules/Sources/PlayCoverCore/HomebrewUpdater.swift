@@ -1,4 +1,5 @@
 import CFNetwork
+import Darwin
 import Foundation
 import Synchronization
 
@@ -14,6 +15,8 @@ public enum HomebrewUpdaterConfig {
         "/opt/homebrew/bin/brew",
         "/usr/local/bin/brew"
     ]
+    public static let cliBinaryName = "macover"
+    public static let caskBinaryTargetPath = "/Applications/MacOver.app/Contents/MacOS/macover-cli"
 
     public static var defaultLogURL: URL {
         let libraryURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first
@@ -104,7 +107,11 @@ public enum HomebrewEnvironmentDetector {
         applicationsDirectory: String = HomebrewUpdaterConfig.applicationsDirectory,
         currentBundlePath: String = Bundle.main.bundleURL.path
     ) -> HomebrewEnvironmentSnapshot {
-        guard let brewPath = candidateBrewPaths.first(where: { fileManager.isExecutableFile(atPath: $0) }) else {
+        let executableCandidates = candidateBrewPaths.filter { fileManager.isExecutableFile(atPath: $0) }
+        guard let brewPath = selectPreferredBrewPath(
+            from: executableCandidates,
+            fileManager: fileManager
+        ) else {
             return HomebrewEnvironmentSnapshot(
                 status: .brewUnavailable,
                 isApplicationsWritable: false,
@@ -115,17 +122,8 @@ public enum HomebrewEnvironmentDetector {
             )
         }
 
-        let prefixPath = URL(fileURLWithPath: brewPath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .path
-
-        let caskroomPath = URL(fileURLWithPath: prefixPath, isDirectory: true)
-            .appendingPathComponent("Caskroom", isDirectory: true)
-            .appendingPathComponent(HomebrewUpdaterConfig.caskToken, isDirectory: true)
-            .path
-
-        let isManaged = directoryHasVisibleEntries(atPath: caskroomPath, fileManager: fileManager)
+        let prefixPath = resolvedBrewPrefix(forBrewPath: brewPath)
+        let isManaged = isManagedByHomebrew(inPrefix: prefixPath, fileManager: fileManager)
         let targetAppPath = URL(fileURLWithPath: applicationsDirectory, isDirectory: true)
             .appendingPathComponent("MacOver.app", isDirectory: true)
             .path
@@ -150,6 +148,54 @@ public enum HomebrewEnvironmentDetector {
         )
     }
 
+    static func resolvedBrewPrefix(forBrewPath brewPath: String) -> String {
+        URL(fileURLWithPath: brewPath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .path
+    }
+
+    private static func selectPreferredBrewPath(
+        from candidates: [String],
+        fileManager: FileManager
+    ) -> String? {
+        guard !candidates.isEmpty else { return nil }
+        let compatible = candidates.filter { isCompatibleBrewCandidate($0, fileManager: fileManager) }
+        let pool = compatible.isEmpty ? candidates : compatible
+        if let managed = pool.first(where: { candidate in
+            isManagedByHomebrew(
+                inPrefix: resolvedBrewPrefix(forBrewPath: candidate),
+                fileManager: fileManager
+            )
+        }) {
+            return managed
+        }
+        return pool.first
+    }
+
+    private static func isCompatibleBrewCandidate(_ brewPath: String, fileManager: FileManager) -> Bool {
+        #if arch(arm64)
+        let standardized = URL(fileURLWithPath: brewPath).standardizedFileURL.path
+        if standardized == "/usr/local/bin/brew" {
+            let prefix = resolvedBrewPrefix(forBrewPath: standardized)
+            return isManagedByHomebrew(inPrefix: prefix, fileManager: fileManager)
+        }
+        #endif
+        return true
+    }
+
+    private static func isManagedByHomebrew(inPrefix prefixPath: String, fileManager: FileManager) -> Bool {
+        let caskroomURL = URL(fileURLWithPath: prefixPath, isDirectory: true)
+            .appendingPathComponent("Caskroom", isDirectory: true)
+            .appendingPathComponent(HomebrewUpdaterConfig.caskToken, isDirectory: true)
+        guard directoryHasVisibleEntries(atPath: caskroomURL.path, fileManager: fileManager) else {
+            return false
+        }
+        var metaIsDir: ObjCBool = false
+        let metaURL = caskroomURL.appendingPathComponent(".metadata", isDirectory: true)
+        return fileManager.fileExists(atPath: metaURL.path, isDirectory: &metaIsDir) && metaIsDir.boolValue
+    }
+
     private static func directoryHasVisibleEntries(atPath path: String, fileManager: FileManager) -> Bool {
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
@@ -162,11 +208,16 @@ public enum HomebrewEnvironmentDetector {
     }
 
     private static func isPathOutsideApplications(_ bundlePath: String, applicationsDirectory: String) -> Bool {
-        let normalizedBundle = URL(fileURLWithPath: bundlePath).standardizedFileURL.path
-        let normalizedAppsDir = URL(fileURLWithPath: applicationsDirectory, isDirectory: true)
-            .standardizedFileURL.path
-        let prefixWithSlash = normalizedAppsDir.hasSuffix("/") ? normalizedAppsDir : normalizedAppsDir + "/"
-        return !normalizedBundle.hasPrefix(prefixWithSlash)
+        let canonicalBundle = URL(fileURLWithPath: bundlePath)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+            .path
+        let canonicalTarget = URL(fileURLWithPath: applicationsDirectory, isDirectory: true)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("MacOver.app", isDirectory: true)
+            .path
+        return canonicalBundle != canonicalTarget
     }
 }
 
@@ -329,13 +380,30 @@ public enum HomebrewProcessEnvironment {
 }
 
 public enum HomebrewCaskParser {
-    public static func tapRepositoryURL(brewPrefix: String) -> URL {
-        URL(fileURLWithPath: brewPrefix, isDirectory: true)
-            .appendingPathComponent(HomebrewUpdaterConfig.tapRepoRelativePath, isDirectory: true)
+    public static func tapRepositoryURL(
+        brewPrefix: String,
+        fileManager: FileManager = .default
+    ) -> URL {
+        let prefixURL = URL(fileURLWithPath: brewPrefix, isDirectory: true)
+        let nestedRepoRoot = prefixURL.appendingPathComponent("Homebrew", isDirectory: true)
+        var isDir: ObjCBool = false
+        if fileManager.fileExists(atPath: nestedRepoRoot.path, isDirectory: &isDir), isDir.boolValue {
+            return nestedRepoRoot.appendingPathComponent(
+                HomebrewUpdaterConfig.tapRepoRelativePath,
+                isDirectory: true
+            )
+        }
+        return prefixURL.appendingPathComponent(
+            HomebrewUpdaterConfig.tapRepoRelativePath,
+            isDirectory: true
+        )
     }
 
-    public static func tapCaskFileURL(brewPrefix: String) -> URL {
-        tapRepositoryURL(brewPrefix: brewPrefix)
+    public static func tapCaskFileURL(
+        brewPrefix: String,
+        fileManager: FileManager = .default
+    ) -> URL {
+        tapRepositoryURL(brewPrefix: brewPrefix, fileManager: fileManager)
             .appendingPathComponent(HomebrewUpdaterConfig.caskRelativePath)
     }
 
@@ -370,6 +438,7 @@ public enum HomebrewUpdateStage: Equatable, Sendable {
 public enum HomebrewUpdateError: Error, Equatable, Sendable {
     case brewUnavailable
     case applicationsNotWritable
+    case binaryPathConflict(path: String)
     case tapTrustRequired(caskName: String)
     case tapVersionLagging(expected: String, found: String?)
     case commandFailed(step: String, exitCode: Int32, tail: String)
@@ -470,6 +539,8 @@ public final class LiveHomebrewProcessExecutor: HomebrewProcessExecutor {
         var pipeClosed = false
         var processTerminated = false
         var terminationStatus: Int32 = -1
+        var wasCancelled = false
+        var started = false
         var continuation: CheckedContinuation<HomebrewCommandResult, Error>?
     }
 
@@ -535,29 +606,54 @@ public final class LiveHomebrewProcessExecutor: HomebrewProcessExecutor {
 
         @Sendable
         func completeIfReady() {
-            let resolved: (CheckedContinuation<HomebrewCommandResult, Error>, HomebrewCommandResult)? =
-                stateMutex.withLock { state in
-                    guard state.pipeClosed,
-                          state.processTerminated,
-                          let continuation = state.continuation else {
-                        return nil
-                    }
-                    state.continuation = nil
-                    let result = HomebrewCommandResult(
-                        exitCode: state.terminationStatus,
-                        output: state.collectedLines.joined(separator: "\n")
-                    )
-                    return (continuation, result)
+            enum Resolution {
+                case cancelled(CheckedContinuation<HomebrewCommandResult, Error>)
+                case success(CheckedContinuation<HomebrewCommandResult, Error>, HomebrewCommandResult)
+            }
+            let resolution: Resolution? = stateMutex.withLock { state in
+                guard state.pipeClosed,
+                      state.processTerminated,
+                      let continuation = state.continuation else {
+                    return nil
                 }
-            if let (continuation, result) = resolved {
+                state.continuation = nil
+                if state.wasCancelled {
+                    return .cancelled(continuation)
+                }
+                let result = HomebrewCommandResult(
+                    exitCode: state.terminationStatus,
+                    output: state.collectedLines.joined(separator: "\n")
+                )
+                return .success(continuation, result)
+            }
+            switch resolution {
+            case let .cancelled(continuation):
+                continuation.resume(throwing: CancellationError())
+            case let .success(continuation, result):
                 continuation.resume(returning: result)
+            case nil:
+                break
             }
         }
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                stateMutex.withLock { state in
+                let shouldCancelImmediately = stateMutex.withLock { state -> Bool in
                     state.continuation = continuation
+                    return state.wasCancelled || Task.isCancelled
+                }
+                if shouldCancelImmediately {
+                    readHandle.readabilityHandler = nil
+                    try? readHandle.close()
+                    try? pipe.fileHandleForWriting.close()
+                    let cont = stateMutex.withLock { state -> CheckedContinuation<HomebrewCommandResult, Error>? in
+                        state.wasCancelled = true
+                        let pending = state.continuation
+                        state.continuation = nil
+                        return pending
+                    }
+                    cont?.resume(throwing: CancellationError())
+                    return
                 }
 
                 readHandle.readabilityHandler = { handle in
@@ -582,6 +678,27 @@ public final class LiveHomebrewProcessExecutor: HomebrewProcessExecutor {
                     completeIfReady()
                 }
 
+                let launchAborted = stateMutex.withLock { state -> Bool in
+                    if state.wasCancelled || Task.isCancelled {
+                        state.wasCancelled = true
+                        return true
+                    }
+                    state.started = true
+                    return false
+                }
+                if launchAborted {
+                    readHandle.readabilityHandler = nil
+                    try? readHandle.close()
+                    try? pipe.fileHandleForWriting.close()
+                    let cont = stateMutex.withLock { state -> CheckedContinuation<HomebrewCommandResult, Error>? in
+                        let pending = state.continuation
+                        state.continuation = nil
+                        return pending
+                    }
+                    cont?.resume(throwing: CancellationError())
+                    return
+                }
+
                 do {
                     try process.run()
                     try? pipe.fileHandleForWriting.close()
@@ -598,8 +715,36 @@ public final class LiveHomebrewProcessExecutor: HomebrewProcessExecutor {
                 }
             }
         } onCancel: {
+            let pidToTerminate = stateMutex.withLock { state -> Int32? in
+                state.wasCancelled = true
+                return state.started ? process.processIdentifier : nil
+            }
             if process.isRunning {
                 process.terminate()
+            }
+            if let pid = pidToTerminate, pid > 0 {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4) {
+                    let stillWaiting = stateMutex.withLock { !$0.processTerminated || !$0.pipeClosed }
+                    guard stillWaiting else { return }
+                    _ = Darwin.kill(pid, SIGKILL)
+                    readHandle.readabilityHandler = nil
+                    try? readHandle.close()
+                    let pending = stateMutex.withLock { state -> CheckedContinuation<HomebrewCommandResult, Error>? in
+                        let cont = state.continuation
+                        state.continuation = nil
+                        return cont
+                    }
+                    pending?.resume(throwing: CancellationError())
+                }
+            } else {
+                readHandle.readabilityHandler = nil
+                try? readHandle.close()
+                let pending = stateMutex.withLock { state -> CheckedContinuation<HomebrewCommandResult, Error>? in
+                    let cont = state.continuation
+                    state.continuation = nil
+                    return cont
+                }
+                pending?.resume(throwing: CancellationError())
             }
         }
     }
@@ -624,7 +769,7 @@ public enum HomebrewUpdateScriptBuilder {
         exec >>"$LOG_FILE" 2>&1
 
         json_escape() {
-          printf '%s' "$1" | tr '\r\t' '  ' | awk '{
+          printf '%s' "$1" | tr '\r\t' '  ' | LC_ALL=C tr -d '\000-\011\013-\037\177' | awk '{
             gsub(/\\/, "\\\\\\\\")
             gsub(/"/, "\\\"")
             if (NR > 1) printf "\\n"
@@ -674,7 +819,14 @@ public enum HomebrewUpdateScriptBuilder {
 
         if [ "$STATUS" -eq 0 ]; then
           echo "Homebrew apply succeeded; launching /Applications/MacOver.app"
-          /usr/bin/open -a "/Applications/MacOver.app" >/dev/null 2>&1 || true
+          OPEN_OUTPUT="$(/usr/bin/open -a "/Applications/MacOver.app" 2>&1)"
+          OPEN_STATUS=$?
+          if [ "$OPEN_STATUS" -ne 0 ]; then
+            echo "Failed to relaunch /Applications/MacOver.app (exit $OPEN_STATUS): $OPEN_OUTPUT"
+            echo "Note: For ad-hoc builds, macOS Gatekeeper may require Fix-MacOver.command or opening /Applications."
+            write_failure_marker "$OPEN_STATUS"
+            STATUS="$OPEN_STATUS"
+          fi
         else
           echo "Homebrew apply failed with exit code $STATUS"
           write_failure_marker "$STATUS"
@@ -700,6 +852,7 @@ public enum HomebrewUpdateRunner {
         return lower.contains("untrusted tap") || lower.contains("brew trust")
     }
 
+    @concurrent
     public static func trustCask(
         snapshot: HomebrewEnvironmentSnapshot,
         executor: any HomebrewProcessExecutor = LiveHomebrewProcessExecutor(),
@@ -730,6 +883,7 @@ public enum HomebrewUpdateRunner {
         }
     }
 
+    @concurrent
     public static func prepareUpdate(
         snapshot: HomebrewEnvironmentSnapshot,
         targetVersion: String,
@@ -744,9 +898,10 @@ public enum HomebrewUpdateRunner {
         guard snapshot.isApplicationsWritable else {
             throw HomebrewUpdateError.applicationsNotWritable
         }
+        try validateNoConflictingBinaryLink(brewPrefix: brewPrefix, fileManager: fileManager)
 
         let env = HomebrewProcessEnvironment.build(brewPrefix: brewPrefix)
-        let tapRepoURL = HomebrewCaskParser.tapRepositoryURL(brewPrefix: brewPrefix)
+        let tapRepoURL = HomebrewCaskParser.tapRepositoryURL(brewPrefix: brewPrefix, fileManager: fileManager)
 
         if !fileManager.fileExists(atPath: tapRepoURL.path) {
             onStageChange(.tappingRepository)
@@ -807,10 +962,11 @@ public enum HomebrewUpdateRunner {
         try Task.checkCancellation()
         onStageChange(.checkingTapVersion)
 
-        let caskURL = HomebrewCaskParser.tapCaskFileURL(brewPrefix: brewPrefix)
+        let caskURL = HomebrewCaskParser.tapCaskFileURL(brewPrefix: brewPrefix, fileManager: fileManager)
         let caskSource = try? String(contentsOf: caskURL, encoding: .utf8)
         let parsedVersion = caskSource.flatMap { HomebrewCaskParser.parseVersion(from: $0) }
         guard let tapVersion = parsedVersion,
+              GitHubReleaseUpdateParser.hasValidSemver(tapVersion),
               !MacOverVersionComparator.isNewer(targetVersion, than: tapVersion) else {
             throw HomebrewUpdateError.tapVersionLagging(expected: targetVersion, found: parsedVersion)
         }
@@ -908,6 +1064,52 @@ public enum HomebrewUpdateRunner {
             throw HomebrewUpdateError.helperLaunchFailed(
                 "Detached helper launcher exited with status \(spawner.terminationStatus)."
             )
+        }
+    }
+
+    static func validateNoConflictingBinaryLink(
+        brewPrefix: String,
+        fileManager: FileManager
+    ) throws {
+        let prefixURL = URL(fileURLWithPath: brewPrefix, isDirectory: true)
+        let binDirURL = prefixURL.appendingPathComponent("bin", isDirectory: true)
+        let targetBinaryURL = binDirURL.appendingPathComponent(HomebrewUpdaterConfig.cliBinaryName)
+
+        var binDirStat = Darwin.stat()
+        if Darwin.lstat(binDirURL.path, &binDirStat) == 0 {
+            if !fileManager.isWritableFile(atPath: binDirURL.path) {
+                throw HomebrewUpdateError.binaryPathConflict(path: targetBinaryURL.path)
+            }
+        } else if fileManager.fileExists(atPath: prefixURL.path),
+                  !fileManager.isWritableFile(atPath: prefixURL.path) {
+            throw HomebrewUpdateError.binaryPathConflict(path: targetBinaryURL.path)
+        }
+
+        var st = Darwin.stat()
+        guard Darwin.lstat(targetBinaryURL.path, &st) == 0 else {
+            return
+        }
+        guard (st.st_mode & S_IFMT) == S_IFLNK,
+              let destination = try? fileManager.destinationOfSymbolicLink(atPath: targetBinaryURL.path) else {
+            throw HomebrewUpdateError.binaryPathConflict(path: targetBinaryURL.path)
+        }
+
+        let resolvedDest = URL(fileURLWithPath: destination, relativeTo: binDirURL)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+            .path
+        let allowedAppBinary = URL(fileURLWithPath: HomebrewUpdaterConfig.caskBinaryTargetPath)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+            .path
+        let allowedCaskroomPrefix = prefixURL
+            .appendingPathComponent("Caskroom/\(HomebrewUpdaterConfig.caskToken)", isDirectory: true)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+            .path + "/"
+
+        if resolvedDest != allowedAppBinary && !resolvedDest.hasPrefix(allowedCaskroomPrefix) {
+            throw HomebrewUpdateError.binaryPathConflict(path: targetBinaryURL.path)
         }
     }
 

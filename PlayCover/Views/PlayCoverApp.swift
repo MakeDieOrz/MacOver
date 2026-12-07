@@ -30,6 +30,13 @@ struct PlayCoverApp: App {
                 EmptyView()
             } else {
                 MacOverShellRouter()
+                    .onAppear {
+                        NSWindow.allowsAutomaticWindowTabbing = false
+                        let appDelegate = self.appDelegate
+                        updaterViewModel.performUpdateTermination = {
+                            await appDelegate.terminateForHomebrewUpdateHandoff()
+                        }
+                    }
                     .environment(deps)
                     .environment(deps.installVM)
                     .environment(deps.downloadVM)
@@ -52,9 +59,6 @@ struct PlayCoverApp: App {
                     .environment(deps.containerRuntime)
                     .environment(updaterViewModel)
                     .environment(navState)
-                    .onAppear {
-                        NSWindow.allowsAutomaticWindowTabbing = false
-                    }
             }
         }
         .defaultSize(width: 1280, height: 800)
@@ -73,6 +77,12 @@ struct PlayCoverApp: App {
                 EmptyView()
             } else {
                 PlayCoverSettingsView(updaterViewModel: updaterViewModel)
+                    .onAppear {
+                        let appDelegate = self.appDelegate
+                        updaterViewModel.performUpdateTermination = {
+                            await appDelegate.terminateForHomebrewUpdateHandoff()
+                        }
+                    }
                     .environment(deps)
                     .environment(deps.appsVM)
                     .environment(deps.storeVM)

@@ -203,10 +203,12 @@ struct StudioShellChrome: ViewModifier {
     }
 
     private var updateSheetHost: some View {
-        let blocked = navState.isRuntimeSetupShown
-            || navState.isInstallContainerIPASheetShown
-            || keyCoverObserved.isKeyCoverUnlockingPromptShown
-            || alertPresenter.activeRequest != nil
+        let blocked = !(updaterViewModel?.isHomebrewUpdating ?? false) && (
+            navState.isRuntimeSetupShown
+                || navState.isInstallContainerIPASheetShown
+                || keyCoverObserved.isKeyCoverUnlockingPromptShown
+                || alertPresenter.activeRequest != nil
+        )
         return Color.clear.sheet(
             isPresented: Binding(
                 get: {

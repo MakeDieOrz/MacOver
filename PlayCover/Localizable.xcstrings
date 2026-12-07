@@ -147376,6 +147376,137 @@
         }
       }
     },
+    "updates.homebrew.errorBinaryConflict" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يوجد ملف أو ارتباط متعارض عند %@ يمنع التحديث عبر Homebrew. يرجى إزالته أو إعادة تسميته أو استخدام ملف DMG."
+          }
+        },
+        "ca" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ja existeix un fitxer o enllaç en conflicte a %@ que impedeix l'actualització amb Homebrew. Elimineu-lo o canvieu-ne el nom, o feu servir el DMG."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der findes allerede en modstridende fil eller lænke på %@, som blokerer Homebrew-opdateringen. Fjern eller omdøb den, eller brug DMG."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eine widersprüchliche Datei oder Verknüpfung unter %@ blockiert das Homebrew-Update. Entfernen oder benennen Sie sie um oder nutzen Sie das DMG."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A conflicting file or symlink already exists at %@ and would block the Homebrew update. Remove or rename it first, or update via the DMG installer."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ya existe un archivo o enlace en conflicto en %@ que bloquea la actualización de Homebrew. Elimínalo o renómbralo, o usa el instalador DMG."
+          }
+        },
+        "fa" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "یک فایل یا پیوند متعارض در %@ وجود دارد که مانع به‌روزرسانی Homebrew می‌شود. آن را حذف یا تغییر نام دهید، یا از نصب‌کننده DMG استفاده کنید."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Un fichier ou lien symbolique en conflit existe déjà à l’emplacement %@ et bloque la mise à jour Homebrew. Supprimez-le, renommez-le ou utilisez le DMG."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ पर पहले से एक परस्पर-विरोधी फ़ाइल या सिमलिंक मौजूद है जो Homebrew अपडेट को रोक रहा है। कृपया उसे हटाएं या नाम बदलें, या DMG से अपडेट करें।"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "File atau symlink yang berkonflik sudah ada di %@ dan memblokir pembaruan Homebrew. Hapus atau ganti namanya dulu, atau perbarui lewat pemasang DMG."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Un file o collegamento in conflitto è già presente in %@ e blocca l'aggiornamento Homebrew. Rimuovilo o rinominalo, oppure usa il pacchetto DMG."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ に競合するファイルまたはシンボリックリンクがすでに存在するため、Homebrew 更新を実行できません。削除または名前を変更するか、DMG から更新してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 경로에 충돌하는 파일 또는 심볼릭 링크가 있어 Homebrew 업데이트를 진행할 수 없습니다. 먼저 제거하거나 이름을 바꾼 뒤 다시 시도하거나 DMG로 업데이트하세요."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Já existe um arquivo ou link conflitante em %@ que impede a atualização pelo Homebrew. Remova-o ou renomeie-o antes, ou use o instalador DMG."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Există deja un fișier sau o legătură în conflict la %@ care blochează actualizarea Homebrew. Șterge-l, redenumește-l sau folosește pachetul DMG."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Конфликтующий файл или символьная ссылка в %@ мешает обновлению через Homebrew. Удалите или переименуйте его либо установите обновление из DMG."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ konumunda çakışan bir dosya veya sembolik bağlantı olduğundan Homebrew güncellemesi engelleniyor. Önce kaldırın veya yeniden adlandırın ya da DMG kullanın."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Конфліктний файл або символічне посилання за шляхом %@ блокує оновлення Homebrew. Видаліть чи перейменуйте його, або оновіться через DMG."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Đã tồn tại tệp hoặc liên kết tượng trưng xung đột tại %@ làm chặn cập nhật Homebrew. Hãy xóa hoặc đổi tên trước, hoặc cập nhật bằng DMG."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "路径 %@ 处已存在冲突文件或符号链接，会导致 Homebrew 更新失败。请先移除或重命名该文件，或改用 DMG 安装包更新。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "路徑 %@ 處已存在衝突檔案或符號連結，會導致 Homebrew 更新失敗。請先移除或重新命名該檔案，或改用 DMG 安裝檔更新。"
+          }
+        }
+      }
+    },
     "updates.homebrew.errorCommandFailed" : {
       "extractionState" : "manual",
       "localizations" : {

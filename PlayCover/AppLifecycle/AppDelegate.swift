@@ -11,6 +11,7 @@ import Foundation
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let showLowPowerModeAlertKey = "ShowLowPowerModeAlert"
     static let stopContainersOnQuitKey = "stopContainersOnQuit"
+    static weak var shared: AppDelegate?
 
     let dependencies: PlayCoverDependencies
     private var isStoppingContainersForTermination = false
@@ -30,6 +31,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     init(dependencies: PlayCoverDependencies) {
         self.dependencies = dependencies
         super.init()
+        if !ProcessInfo.isRunningUnitTests || Self.shared == nil {
+            Self.shared = self
+        }
     }
 
     var showLowPowerModeAlert: Bool {

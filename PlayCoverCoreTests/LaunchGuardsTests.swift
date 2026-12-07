@@ -981,6 +981,23 @@ struct LaunchGuardsTests {
         #expect(cmdMsg.contains("brew fetch"))
         #expect(cmdMsg.contains("1"))
 
+        let conflictMsg = UpdaterViewModel.localizedHomebrewErrorMessage(
+            for: .binaryPathConflict(path: "/opt/homebrew/bin/macover")
+        )
+        #expect(conflictMsg.contains("/opt/homebrew/bin/macover"))
+
+        // Generation guard rejects stale callbacks after cancel/new run
+        let gen1 = updater.beginGenerationForTesting()
+        updater.applyUpdateStage(.syncingTap, generation: gen1)
+        #expect(updater.homebrewUpdateStage == .syncingTap)
+        let gen2 = updater.beginGenerationForTesting()
+        updater.applyUpdateStage(.checkingTapVersion, generation: gen1)
+        #expect(updater.homebrewUpdateStage == .syncingTap)
+        updater.applyUpdateStage(.downloadingPackage, generation: gen2)
+        #expect(updater.homebrewUpdateStage == .downloadingPackage)
+        updater.cancelHomebrewUpdate()
+        #expect(!updater.isHomebrewUpdating)
+
         let prevReport = HomebrewUpdateFailureReport(
             targetVersion: "1.2.1",
             exitCode: 2,
@@ -1213,6 +1230,8 @@ struct LaunchGuardsTests {
         #expect(promptWasDismissedOnTermination)
         #expect(stageOnTermination == .handingOffToInstaller)
         #expect(!updater.showGitHubUpdatePrompt)
+        // If termination returns without exiting, handOffToHomebrewInstaller recovers out of busy state
+        #expect(!updater.isHomebrewUpdating)
     }
 
     @MainActor

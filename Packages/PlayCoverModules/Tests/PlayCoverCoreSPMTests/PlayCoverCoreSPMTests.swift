@@ -1152,6 +1152,31 @@ struct PlayCoverCoreSPMTests {
         #expect(!zhNotes.contains("shasum"))
         #expect(!zhNotes.contains("日本語セクション"))
 
+        let hansTWNotes = GitHubReleaseUpdateParser.localizedNotesSummary(
+            from: """
+            ## English
+
+            Hello
+
+            ---
+            ## 简体中文
+
+            简体内容
+
+            ### Install & Checksum Verification
+            shasum -a 256 Foo.dmg
+
+            ---
+            ## 繁體中文
+
+            繁體內容
+            """,
+            localeIdentifier: "zh-Hans-TW"
+        )
+        #expect(hansTWNotes.contains("简体内容"))
+        #expect(!hansTWNotes.contains("繁體內容"))
+        #expect(!hansTWNotes.contains("shasum"))
+
         let enNotes = GitHubReleaseUpdateParser.localizedNotesSummary(
             from: rawNotes,
             localeIdentifier: "en_US"
@@ -1784,9 +1809,23 @@ struct PlayCoverCoreSPMTests {
         #expect(!notManaged.isRunningOutsideApplications)
         #expect(notManaged.canPerformInAppHomebrewUpdate)
 
-        // State 1: visible version directory in Caskroom -> managedByHomebrew
+        // State 1: visible version directory without .metadata is still unmanaged
         try fm.createDirectory(
             at: caskroomDir.appendingPathComponent("1.2.0", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        let orphanCaskroom = HomebrewEnvironmentDetector.detect(
+            fileManager: fm,
+            candidateBrewPaths: [fakeBrew.path],
+            applicationsDirectory: appsDir.path,
+            currentBundlePath: appsDir.appendingPathComponent("MacOver.app").path
+        )
+        #expect(orphanCaskroom.status == .brewAvailableNotManaged(brewPath: fakeBrew.path, prefixPath: prefixDir.path))
+        #expect(!orphanCaskroom.isManagedByHomebrew)
+
+        // With .metadata present -> managedByHomebrew
+        try fm.createDirectory(
+            at: caskroomDir.appendingPathComponent(".metadata/1.2.0", isDirectory: true),
             withIntermediateDirectories: true
         )
         let managed = HomebrewEnvironmentDetector.detect(
@@ -1797,6 +1836,15 @@ struct PlayCoverCoreSPMTests {
         )
         #expect(managed.status == .managedByHomebrew(brewPath: fakeBrew.path, prefixPath: prefixDir.path))
         #expect(managed.isManagedByHomebrew)
+
+        // Exact /Applications/MacOver.app check: sibling/nested paths inside /Applications count as outside
+        let siblingBundle = HomebrewEnvironmentDetector.detect(
+            fileManager: fm,
+            candidateBrewPaths: [fakeBrew.path],
+            applicationsDirectory: appsDir.path,
+            currentBundlePath: appsDir.appendingPathComponent("MacOver Backup.app").path
+        )
+        #expect(siblingBundle.isRunningOutsideApplications)
     }
 
     @Test
@@ -1855,6 +1903,46 @@ struct PlayCoverCoreSPMTests {
         #expect(script.contains("kill -0 \"$OLD_PID\""))
         #expect(script.contains("write_failure_marker"))
         #expect(script.contains("relaunch_app"))
+        #expect(script.contains("OPEN_OUTPUT=\"$(/usr/bin/open -a \"/Applications/MacOver.app\" 2>&1)\""))
+        #expect(script.contains("STATUS=\"$OPEN_STATUS\""))
+
+        // Classic /usr/local/Homebrew repository path detection
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+            .appendingPathComponent("HomebrewTapPath-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+        let usrLocalPrefix = tmpDir.appendingPathComponent("usr/local", isDirectory: true)
+        let nestedRepoRoot = usrLocalPrefix.appendingPathComponent("Homebrew", isDirectory: true)
+        try? fm.createDirectory(at: nestedRepoRoot, withIntermediateDirectories: true)
+        let resolvedUsrLocalTap = HomebrewCaskParser.tapRepositoryURL(
+            brewPrefix: usrLocalPrefix.path,
+            fileManager: fm
+        )
+        #expect(resolvedUsrLocalTap.path == nestedRepoRoot
+            .appendingPathComponent("Library/Taps/makedieorz/homebrew-tap")
+            .path)
+    }
+
+    @Test
+    func liveHomebrewExecutorThrowsCancellationErrorWithoutHanging() async throws {
+        let executor = LiveHomebrewProcessExecutor()
+        let task = Task {
+            try await executor.run(
+                executablePath: "/bin/sh",
+                arguments: ["-c", "sleep 30"],
+                environment: [:],
+                onOutputLine: { _ in }
+            )
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        task.cancel()
+        var didThrowCancel = false
+        do {
+            _ = try await task.value
+        } catch is CancellationError {
+            didThrowCancel = true
+        }
+        #expect(didThrowCancel)
     }
 
     @Test
@@ -1965,7 +2053,28 @@ struct PlayCoverCoreSPMTests {
         }
         #expect(caughtLagError == .tapVersionLagging(expected: "1.2.1", found: "1.2.0"))
 
-        // 5. Real /bin/sh helper script failure escaping + HomebrewUpdateFailureStore round-trip
+        // 5. Binary path conflict pre-check (<prefix>/bin/macover)
+        let prefixBinDir = prefixDir.appendingPathComponent("bin", isDirectory: true)
+        try fm.createDirectory(at: prefixBinDir, withIntermediateDirectories: true)
+        let conflictBinURL = prefixBinDir.appendingPathComponent("macover")
+        try Data("#!/bin/sh\necho conflict\n".utf8).write(to: conflictBinURL)
+        var caughtConflictPath: String?
+        do {
+            _ = try await HomebrewUpdateRunner.prepareUpdate(
+                snapshot: snapshot,
+                targetVersion: "1.2.0",
+                executor: passPullExec,
+                fileManager: fm,
+                onStageChange: { _ in },
+                onLogLine: { _ in }
+            )
+        } catch let HomebrewUpdateError.binaryPathConflict(path) {
+            caughtConflictPath = path
+        }
+        #expect(caughtConflictPath == conflictBinURL.path)
+        try fm.removeItem(at: conflictBinURL)
+
+        // 6. Real /bin/sh helper script failure escaping + HomebrewUpdateFailureStore round-trip
         let scriptURL = tmpDir.appendingPathComponent("apply-update.sh")
         let fakeBrewURL = tmpDir.appendingPathComponent("fake-brew.sh")
         let logURL = tmpDir.appendingPathComponent("logs/homebrew-update.log")
@@ -1975,7 +2084,7 @@ struct PlayCoverCoreSPMTests {
 
         let fakeBrewScript = #"""
         #!/bin/sh
-        printf 'line1 "quoted" \\path\n'
+        printf 'line1 "quoted" \001control\\path\n'
         printf 'line2 error detail\n' >&2
         exit 42
         """#

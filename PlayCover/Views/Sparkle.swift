@@ -53,6 +53,8 @@ final class UpdaterViewModel {
     var lastHomebrewFailureReport: HomebrewUpdateFailureReport?
     @ObservationIgnored var performUpdateTermination: (@MainActor () async -> Void)?
     @ObservationIgnored private var homebrewUpdateTask: Task<Void, Never>?
+    @ObservationIgnored private var updateRunGeneration: Int = 0
+    @ObservationIgnored private var pendingManualPresentationTarget: GitHubUpdatePresentationTarget?
 
     var isHomebrewUpdating: Bool {
         switch homebrewUpdateStage {
@@ -114,7 +116,7 @@ final class UpdaterViewModel {
     }
 
     var canCheckGitHubReleases: Bool {
-        !isCheckingGitHubUpdates && !ProcessInfo.isRunningUnitTests
+        !isCheckingGitHubUpdates && !isHomebrewUpdating && !ProcessInfo.isRunningUnitTests
     }
 
     var effectiveCanCheckForUpdates: Bool {
@@ -165,6 +167,7 @@ final class UpdaterViewModel {
            let failureReport = HomebrewUpdateFailureStore.consumeLastFailure() {
             self.lastHomebrewFailureReport = failureReport
             let failureText = Self.formattedPreviousFailureMessage(failureReport)
+            self.homebrewUpdateErrorMessage = failureText
             self.githubUpdateStatusIsError = true
             self.githubUpdateStatusMessage = failureText
             Task { @MainActor in
@@ -241,7 +244,24 @@ final class UpdaterViewModel {
         preferred: GitHubUpdatePresentationTarget?
     ) -> GitHubUpdatePresentationTarget {
         if let preferred {
-            return preferred
+            if preferred == .settingsWindow {
+                return .settingsWindow
+            }
+            let app = NSApplication.shared
+            let hasVisibleMain = app.windows.contains { win in
+                let isSettings = win.identifier?.rawValue.localizedCaseInsensitiveContains("settings") == true
+                return win.isVisible && !isSettings && win.canBecomeMain
+            }
+            if !hasVisibleMain {
+                let hasVisibleSettings = app.windows.contains { win in
+                    let isSettings = win.identifier?.rawValue.localizedCaseInsensitiveContains("settings") == true
+                    return win.isVisible && isSettings
+                }
+                if hasVisibleSettings {
+                    return .settingsWindow
+                }
+            }
+            return .mainWindow
         }
         let app = NSApplication.shared
         if app.keyWindow?.identifier?.rawValue.localizedCaseInsensitiveContains("settings") == true {
@@ -266,15 +286,27 @@ final class UpdaterViewModel {
         presentationTarget: GitHubUpdatePresentationTarget? = nil
     ) {
         guard !ProcessInfo.isRunningUnitTests else { return }
-        guard currentCheckTask == nil else {
-            if userInitiated, availableGitHubRelease != nil {
+        guard !isHomebrewUpdating else {
+            if userInitiated {
                 githubUpdatePresentationTarget = resolvePresentationTarget(preferred: presentationTarget)
                 showGitHubUpdatePrompt = true
             }
             return
         }
+        guard currentCheckTask == nil else {
+            if userInitiated {
+                if availableGitHubRelease != nil {
+                    githubUpdatePresentationTarget = resolvePresentationTarget(preferred: presentationTarget)
+                    showGitHubUpdatePrompt = true
+                } else {
+                    pendingManualPresentationTarget = resolvePresentationTarget(preferred: presentationTarget)
+                }
+            }
+            return
+        }
 
         isCheckingGitHubUpdates = true
+        pendingManualPresentationTarget = userInitiated ? resolvePresentationTarget(preferred: presentationTarget) : nil
         if userInitiated {
             githubUpdateStatusMessage = nil
             githubUpdateStatusIsError = false
@@ -285,6 +317,7 @@ final class UpdaterViewModel {
             defer {
                 self.isCheckingGitHubUpdates = false
                 self.currentCheckTask = nil
+                self.pendingManualPresentationTarget = nil
             }
 
             guard let releaseURL = GitHubReleaseUpdateParser.latestReleaseAPIURL else { return }
@@ -310,6 +343,9 @@ final class UpdaterViewModel {
                     )
                 }
                 self.githubLastCheckedAt = Date()
+                let wasManual = userInitiated || self.pendingManualPresentationTarget != nil
+                let resolvedTarget = self.pendingManualPresentationTarget
+                    ?? self.resolvePresentationTarget(preferred: presentationTarget)
 
                 if let release = try GitHubReleaseUpdateParser.parseLatestRelease(from: data),
                    MacOverVersionComparator.isNewer(release.version, than: self.currentAppVersion) {
@@ -320,26 +356,27 @@ final class UpdaterViewModel {
                         release.tagName
                     )
                     let skippedTag = self.userDefaults.string(forKey: Self.skippedGitHubTagKey)
-                    if userInitiated || skippedTag != release.tagName {
-                        self.githubUpdatePresentationTarget = self.resolvePresentationTarget(
-                            preferred: presentationTarget
-                        )
+                    if wasManual || skippedTag != release.tagName {
+                        self.githubUpdatePresentationTarget = resolvedTarget
                         self.showGitHubUpdatePrompt = true
                     }
                 } else {
                     self.availableGitHubRelease = nil
-                    self.githubUpdateStatusIsError = false
-                    let upToDateText = String(
-                        format: NSLocalizedString("updates.github.statusUpToDate", comment: ""),
-                        self.currentAppVersion
-                    )
-                    self.githubUpdateStatusMessage = upToDateText
-                    if userInitiated {
-                        PlayCoverDiagnostics.showToast(toastType: .notice, toastDetails: upToDateText)
+                    if wasManual || self.lastHomebrewFailureReport == nil {
+                        self.githubUpdateStatusIsError = false
+                        let upToDateText = String(
+                            format: NSLocalizedString("updates.github.statusUpToDate", comment: ""),
+                            self.currentAppVersion
+                        )
+                        self.githubUpdateStatusMessage = upToDateText
+                        if wasManual {
+                            PlayCoverDiagnostics.showToast(toastType: .notice, toastDetails: upToDateText)
+                        }
                     }
                 }
             } catch {
-                guard userInitiated else { return }
+                let wasManual = userInitiated || self.pendingManualPresentationTarget != nil
+                guard wasManual else { return }
                 let failText = String(
                     format: NSLocalizedString("updates.github.statusFailed", comment: ""),
                     error.localizedDescription
@@ -408,6 +445,7 @@ final class UpdaterViewModel {
 
     func cancelHomebrewUpdate() {
         guard homebrewUpdateStage != .handingOffToInstaller else { return }
+        updateRunGeneration &+= 1
         homebrewUpdateTask?.cancel()
         homebrewUpdateTask = nil
         homebrewRequiresTapTrust = false
@@ -426,13 +464,35 @@ final class UpdaterViewModel {
 
         if let performUpdateTermination {
             await performUpdateTermination()
-        } else if let delegate = NSApplication.shared.delegate as? AppDelegate {
+        } else if let delegate = AppDelegate.shared ?? (NSApplication.shared.delegate as? AppDelegate) {
             await delegate.terminateForHomebrewUpdateHandoff()
         } else {
             AppDelegate.dismissAttachedSheets(in: NSApplication.shared)
             try? await Task.sleep(for: .milliseconds(250))
             NSApplication.shared.terminate(nil)
         }
+
+        if homebrewUpdateStage == .handingOffToInstaller {
+            let reason = NSLocalizedString("updates.homebrew.errorHelperLaunchFailed", comment: "")
+            let msg = String(format: reason, "MacOver could not terminate automatically")
+            homebrewUpdateErrorMessage = msg
+            homebrewUpdateStage = .failed(msg)
+        }
+    }
+
+    func applyUpdateStage(_ stage: HomebrewUpdateStage, generation: Int) {
+        guard updateRunGeneration == generation else { return }
+        homebrewUpdateStage = stage
+    }
+
+    func appendHomebrewLogLine(_ line: String, generation: Int) {
+        guard updateRunGeneration == generation else { return }
+        appendHomebrewLogLine(line)
+    }
+
+    func beginGenerationForTesting() -> Int {
+        updateRunGeneration &+= 1
+        return updateRunGeneration
     }
 
     private func runInAppHomebrewUpdate(requiresTrustFirst: Bool) {
@@ -443,6 +503,9 @@ final class UpdaterViewModel {
             return
         }
 
+        updateRunGeneration &+= 1
+        let generation = updateRunGeneration
+        homebrewUpdateTask?.cancel()
         homebrewUpdateErrorMessage = nil
         homebrewRequiresTapTrust = false
         if !requiresTrustFirst {
@@ -453,7 +516,11 @@ final class UpdaterViewModel {
 
         homebrewUpdateTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.homebrewUpdateTask = nil }
+            defer {
+                if self.updateRunGeneration == generation {
+                    self.homebrewUpdateTask = nil
+                }
+            }
 
             do {
                 if requiresTrustFirst {
@@ -461,12 +528,12 @@ final class UpdaterViewModel {
                         snapshot: snapshot,
                         onStageChange: { [weak self] stage in
                             Task { @MainActor [weak self] in
-                                self?.homebrewUpdateStage = stage
+                                self?.applyUpdateStage(stage, generation: generation)
                             }
                         },
                         onLogLine: { [weak self] line in
                             Task { @MainActor [weak self] in
-                                self?.appendHomebrewLogLine(line)
+                                self?.appendHomebrewLogLine(line, generation: generation)
                             }
                         }
                     )
@@ -477,36 +544,47 @@ final class UpdaterViewModel {
                     targetVersion: release.version,
                     onStageChange: { [weak self] stage in
                         Task { @MainActor [weak self] in
-                            self?.homebrewUpdateStage = stage
+                            self?.applyUpdateStage(stage, generation: generation)
                         }
                     },
                     onLogLine: { [weak self] line in
                         Task { @MainActor [weak self] in
-                            self?.appendHomebrewLogLine(line)
+                            self?.appendHomebrewLogLine(line, generation: generation)
                         }
                     }
                 )
 
                 try Task.checkCancellation()
+                guard self.updateRunGeneration == generation else { return }
                 self.homebrewUpdateStage = .preparingRelaunch
                 try HomebrewUpdateRunner.launchDetachedApplyHelper(prepared: prepared)
                 await self.handOffToHomebrewInstaller()
             } catch HomebrewUpdateError.cancelled {
-                self.homebrewUpdateStage = .idle
+                if self.updateRunGeneration == generation {
+                    self.homebrewUpdateStage = .idle
+                }
             } catch is CancellationError {
-                self.homebrewUpdateStage = .idle
+                if self.updateRunGeneration == generation {
+                    self.homebrewUpdateStage = .idle
+                }
             } catch HomebrewUpdateError.tapTrustRequired {
-                self.homebrewRequiresTapTrust = true
-                self.homebrewUpdateErrorMessage = nil
-                self.homebrewUpdateStage = .idle
+                if self.updateRunGeneration == generation {
+                    self.homebrewRequiresTapTrust = true
+                    self.homebrewUpdateErrorMessage = nil
+                    self.homebrewUpdateStage = .idle
+                }
             } catch let error as HomebrewUpdateError {
-                let message = Self.localizedHomebrewErrorMessage(for: error)
-                self.homebrewUpdateErrorMessage = message
-                self.homebrewUpdateStage = .failed(message)
+                if self.updateRunGeneration == generation {
+                    let message = Self.localizedHomebrewErrorMessage(for: error)
+                    self.homebrewUpdateErrorMessage = message
+                    self.homebrewUpdateStage = .failed(message)
+                }
             } catch {
-                let message = error.localizedDescription
-                self.homebrewUpdateErrorMessage = message
-                self.homebrewUpdateStage = .failed(message)
+                if self.updateRunGeneration == generation {
+                    let message = error.localizedDescription
+                    self.homebrewUpdateErrorMessage = message
+                    self.homebrewUpdateStage = .failed(message)
+                }
             }
         }
     }
@@ -524,6 +602,11 @@ final class UpdaterViewModel {
             return NSLocalizedString("updates.homebrew.errorUnavailable", comment: "")
         case .applicationsNotWritable:
             return NSLocalizedString("updates.homebrew.errorNotWritable", comment: "")
+        case let .binaryPathConflict(path):
+            return String(
+                format: NSLocalizedString("updates.homebrew.errorBinaryConflict", comment: ""),
+                path
+            )
         case let .tapTrustRequired(caskName):
             return String(
                 format: NSLocalizedString("updates.homebrew.errorTrustRequired", comment: ""),
