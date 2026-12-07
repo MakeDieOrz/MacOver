@@ -50,35 +50,6 @@ public enum EntitlementsComposer {
         "${HomeDirectory}/Library/Containers/io.playcover.PlayCover/Data"
     ]
 
-    public static let tccServices: [String] = [
-        "kTCCServiceAddressBook",
-        "kTCCServiceCalendar",
-        "kTCCServiceReminders",
-        "kTCCServiceLiverpool",
-        "kTCCServiceUbiquity",
-        "kTCCServiceShareKit",
-        "kTCCServicePhotos",
-        "kTCCServicePhotosAdd",
-        "kTCCServiceMicrophone",
-        "kTCCServiceCamera",
-        "kTCCServiceMediaLibrary",
-        "kTCCServiceSiri",
-        "kTCCServiceLocation"
-    ]
-
-    public static let allowedSpecificEntitlementKeys: Set<String> = [
-        "com.apple.developer.applesignin",
-        "com.apple.developer.associated-domains",
-        "com.apple.developer.game-center",
-        "com.apple.developer.icloud-container-identifiers",
-        "com.apple.developer.icloud-services",
-        "com.apple.developer.in-app-payments",
-        "com.apple.developer.ubiquity-container-identifiers",
-        "com.apple.developer.ubiquity-kvstore-identifier",
-        "aps-environment",
-        "keychain-access-groups"
-    ]
-
     public static let protectedAncestorRoots: Set<String> = [
         "/",
         "/System",
@@ -132,46 +103,6 @@ public enum EntitlementsComposer {
         if settings.effectiveAllowNetworkServerEntitlement {
             base["com.apple.security.network.server"] = true
         }
-    }
-
-    public static func isSafeKeychainAccessGroup(_ rawGroup: String) -> Bool {
-        let trimmed = rawGroup.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed == rawGroup, trimmed.count <= 256 else {
-            return false
-        }
-        guard !trimmed.contains("..") else {
-            return false
-        }
-        let allowedChars = trimmed.unicodeScalars.allSatisfy { scalar in
-            let v = scalar.value
-            return (v >= 0x30 && v <= 0x39)
-                || (v >= 0x41 && v <= 0x5A)
-                || (v >= 0x61 && v <= 0x7A)
-                || v == 0x2E // .
-                || v == 0x2D // -
-                || v == 0x5F // _
-        }
-        guard allowedChars else {
-            return false
-        }
-        if HelperSecurityValidator.isReservedBundleIdentifier(trimmed) {
-            return false
-        }
-        // Strip leading Team ID / AppIdentifierPrefix components (e.g. "ABCDE12345.app.makedie.MacOver")
-        // and reject any dot-suffix matching a reserved bundle identifier.
-        let components = trimmed.split(separator: ".", omittingEmptySubsequences: false)
-        guard components.allSatisfy({ !$0.isEmpty }) else {
-            return false
-        }
-        if components.count > 1 {
-            for startIdx in 1..<components.count {
-                let suffix = components[startIdx...].joined(separator: ".")
-                if HelperSecurityValidator.isReservedBundleIdentifier(suffix) {
-                    return false
-                }
-            }
-        }
-        return true
     }
 
     public static func declaredApplicationGroups(from dict: [String: Any]) -> [String] {
@@ -399,8 +330,6 @@ public enum EntitlementsComposer {
         targetBundleURL: URL? = nil,
         settings: AppSettingsData,
         rules: PlayRules,
-        isPlaySignActive: Bool,
-        specificEntitlements: [String: Any]? = nil,
         declaredGroups: [String] = [],
         temporaryDirectoryPath: String = FileManager.default.temporaryDirectory.path,
         allowBuiltInAutomationBridge: Bool = false
@@ -412,27 +341,6 @@ public enum EntitlementsComposer {
         applyOptInEntitlements(&base, settings: settings)
         if allowBuiltInAutomationBridge || settings.enableAutomationBridge {
             base["com.apple.security.network.server"] = true
-        }
-
-        if isPlaySignActive {
-            if settings.effectiveAllowPlaySignTCCBypass {
-                base["com.apple.private.tcc.allow"] = tccServices
-            }
-            if let specific = specificEntitlements {
-                for (key, value) in specific where allowedSpecificEntitlementKeys.contains(key) {
-                    if key == "keychain-access-groups" {
-                        guard let groups = value as? [String] else {
-                            continue
-                        }
-                        let filtered = groups.filter { isSafeKeychainAccessGroup($0) }
-                        if !filtered.isEmpty {
-                            base[key] = filtered
-                        }
-                    } else {
-                        base[key] = value
-                    }
-                }
-            }
         }
 
         let isValidGuestBundle = HelperSecurityValidator.validateGuestBundleIdentifier(bundleID)

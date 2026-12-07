@@ -110,8 +110,6 @@ nonisolated class Entitlements {
             }
         }
 
-        let isPlaySignActive = SystemConfig.isPlaySignActive
-        let specificEntitlements = isPlaySignActive ? (try [String: Any].read(app.entitlements)) : nil
         let declaredGroups = declaredApplicationGroups(from: app.entitlements)
 
         return EntitlementsComposer.compose(
@@ -120,8 +118,6 @@ nonisolated class Entitlements {
             targetBundleURL: targetBundleURL,
             settings: app.settings.settings,
             rules: rules,
-            isPlaySignActive: isPlaySignActive,
-            specificEntitlements: specificEntitlements,
             declaredGroups: declaredGroups,
             allowBuiltInAutomationBridge: allowBuiltInAutomationBridge
         )

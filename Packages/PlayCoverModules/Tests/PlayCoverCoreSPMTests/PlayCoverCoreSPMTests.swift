@@ -1568,8 +1568,16 @@ struct PlayCoverCoreSPMTests {
         #expect(decoded.allowNetworkServerEntitlement == true)
         #expect(decoded.allowDeviceMediaEntitlements == true)
         #expect(decoded.allowPersonalInfoEntitlements == true)
-        #expect(decoded.allowPlaySignTCCBypass == true)
         #expect(decoded.allowHostUserFolders == false)
+
+        // Legacy plist keys such as allowPlaySignTCCBypass decode cleanly without error.
+        let legacyPlist: [String: Any] = [
+            "bundleIdentifier": "com.example.legacykeys",
+            "allowPlaySignTCCBypass": true
+        ]
+        let legacyData = try PropertyListSerialization.data(fromPropertyList: legacyPlist, format: .xml, options: 0)
+        let decodedLegacy = try PropertyListDecoder().decode(AppSettingsData.self, from: legacyData)
+        #expect(decodedLegacy.bundleIdentifier == "com.example.legacykeys")
 
         var changed = decoded
         changed.allowNetworkServerEntitlement = false

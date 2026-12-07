@@ -214,17 +214,6 @@ struct StudioAdvancedCards: View {
                 requiresRestart: true,
                 isLocked: !hasPlayTools
             )
-            MCRowDivider()
-            MCToggleRow(
-                titleKey: "settings.toggle.allowPlaySignTCC",
-                isOn: lockedBinding(
-                    effective: settings.settings.effectiveAllowPlaySignTCCBypass,
-                    stored: $settings.settings.allowPlaySignTCCBypass
-                ),
-                detailKey: "settings.toggle.allowPlaySignTCC.help",
-                requiresRestart: true,
-                isLocked: !hasPlayTools || isStrict
-            )
             if isStrict {
                 MCNoteRow("strict.lockedByMode.sandboxPermissions", systemImage: "lock.fill")
             }

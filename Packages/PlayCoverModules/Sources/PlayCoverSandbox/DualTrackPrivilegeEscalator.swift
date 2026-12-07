@@ -7,7 +7,6 @@ import Synchronization
 public enum DualTrackPrivilegeEscalator {
     public static let helperMachServiceName = "app.makedie.MacOver.Helper"
     public static let helperDaemonPlistName = "app.makedie.MacOver.Helper.plist"
-    public static let amfiBootArgs = "amfi_get_out_of_my_way=0x1 ipc_control_port_options=0"
 
     public static func selectTrack(
         macOS13OrNewer: Bool,
@@ -94,122 +93,6 @@ public enum DualTrackPrivilegeEscalator {
             .map { shellSingleQuoted($0) }
             .joined(separator: " ")
         return "do shell script \"\(appleScriptEscaped(shellCommand))\" with administrator privileges"
-    }
-
-    public static func parseSIPDisabled(from csrOutput: String) -> Bool {
-        var filesystemDisabled = false
-        var debuggingDisabled = false
-        for rawLine in csrOutput.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if line == "system integrity protection status: disabled."
-                || line == "system integrity protection status: disabled" {
-                return true
-            }
-            if line == "filesystem protections: disabled" {
-                filesystemDisabled = true
-            } else if line == "debugging restrictions: disabled" {
-                debuggingDisabled = true
-            }
-        }
-        return filesystemDisabled && debuggingDisabled
-    }
-
-    public static func parseNVRAMWritable(from csrOutput: String) -> Bool {
-        if parseSIPDisabled(from: csrOutput) {
-            return true
-        }
-        for rawLine in csrOutput.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if line == "nvram protections: disabled" {
-                return true
-            }
-        }
-        return false
-    }
-
-    public static func bootArgTokens(from rawOutput: String) -> [String] {
-        var trimmed = rawOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("kern.bootargs:") {
-            trimmed = String(trimmed.dropFirst("kern.bootargs:".count))
-        } else if trimmed.hasPrefix("boot-args") {
-            let remainder = trimmed.dropFirst("boot-args".count)
-            if remainder.isEmpty || remainder.first?.isWhitespace == true {
-                trimmed = String(remainder)
-            }
-        }
-        return trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-    }
-
-    public static func hasAMFIBootArg(in rawOutput: String) -> Bool {
-        let tokens = bootArgTokens(from: rawOutput)
-        return tokens.contains("amfi_get_out_of_my_way=1") || tokens.contains("amfi_get_out_of_my_way=0x1")
-    }
-
-    public static func mergedAMFIBootArgs(existingOutput: String?) -> String {
-        var tokens = existingOutput.map { bootArgTokens(from: $0) } ?? []
-        if let idx = tokens.firstIndex(where: { $0.hasPrefix("amfi_get_out_of_my_way=") }) {
-            let current = tokens[idx]
-            if current != "amfi_get_out_of_my_way=1" && current != "amfi_get_out_of_my_way=0x1" {
-                tokens[idx] = "amfi_get_out_of_my_way=0x1"
-            }
-        } else {
-            tokens.append("amfi_get_out_of_my_way=0x1")
-        }
-
-        if let idx = tokens.firstIndex(where: { $0.hasPrefix("ipc_control_port_options=") }) {
-            tokens[idx] = "ipc_control_port_options=0"
-        } else {
-            tokens.append("ipc_control_port_options=0")
-        }
-        return tokens.joined(separator: " ")
-    }
-
-    public static func preFlightStatus() -> PrivilegePreFlightStatus {
-        let csrOutput = (try? runReadOnlyProcess("/usr/bin/csrutil", arguments: ["status"])) ?? ""
-        let sipDisabled = parseSIPDisabled(from: csrOutput)
-
-        let nvramResult = try? runReadOnlyProcess("/usr/sbin/nvram", arguments: ["boot-args"])
-        let amfiInNVRAM = nvramResult.map { hasAMFIBootArg(in: $0) } ?? false
-
-        // Without SIP NVRAM bypass, modifying boot-args fails even with root privileges.
-        let nvramWritable = parseNVRAMWritable(from: csrOutput)
-
-        let sysctlOutput = (try? runReadOnlyProcess("/usr/sbin/sysctl", arguments: ["kern.bootargs"])) ?? ""
-        let amfiInRunningOS = hasAMFIBootArg(in: sysctlOutput)
-
-        return PrivilegePreFlightStatus(
-            sipDisabled: sipDisabled,
-            nvramWritable: nvramWritable,
-            amfiDisabledInNVRAM: amfiInNVRAM,
-            amfiDisabledInRunningOS: amfiInRunningOS
-        )
-    }
-
-    public static func enableAMFIBootArgs() async throws {
-        let status = preFlightStatus()
-        if status.amfiDisabledInNVRAM {
-            return
-        }
-        guard status.nvramWritable else {
-            throw PlayCoverError.privilegeEscalationFailed(
-                "System Integrity Protection NVRAM protections are active. " +
-                "Disable SIP or NVRAM protection in Recovery OS before configuring AMFI boot-args."
-            )
-        }
-
-        switch activeTrack() {
-        case .xpcHelper:
-            try await callXPCHelper { proxy, done in
-                proxy.configureAMFIBootArgs(completion: done)
-            }
-        case .appleScriptGUI:
-            let existing = try? runReadOnlyProcess("/usr/sbin/nvram", arguments: ["boot-args"])
-            let merged = mergedAMFIBootArgs(existingOutput: existing)
-            try await executeAppleScriptAdminCommand(
-                binary: "/usr/sbin/nvram",
-                arguments: ["boot-args=\(merged)"]
-            )
-        }
     }
 
     public static func defaultManagedAppsDirectory(userHomeRoot: String) -> URL {
@@ -378,31 +261,5 @@ public enum DualTrackPrivilegeEscalator {
                 throw PlayCoverError.privilegeEscalationFailed(message)
             }
         }
-    }
-
-    private static func runReadOnlyProcess(_ binary: String, arguments: [String]) throws -> String {
-        let process = Process()
-        let pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: binary)
-        process.arguments = arguments
-        process.standardOutput = pipe
-        process.standardError = pipe
-        defer {
-            try? pipe.fileHandleForReading.close()
-            try? pipe.fileHandleForWriting.close()
-        }
-        try process.run()
-        try? pipe.fileHandleForWriting.close()
-        let data = try pipe.fileHandleForReading.readToEnd() ?? Data()
-        process.waitUntilExit()
-        let output = String(data: data, encoding: .utf8) ?? ""
-        if process.terminationStatus != 0 {
-            throw PlayCoverError.shellExecutionFailed(
-                binary: binary,
-                status: process.terminationStatus,
-                output: output
-            )
-        }
-        return output
     }
 }

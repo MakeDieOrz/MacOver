@@ -275,13 +275,11 @@ nonisolated final class AppLaunchFingerprintStore: Sendable {
         feed("allowDeviceMedia=\(settings.effectiveAllowDeviceMediaEntitlements ? 1 : 0)")
         feed("allowPersonalInfo=\(settings.effectiveAllowPersonalInfoEntitlements ? 1 : 0)")
         feed("allowNetworkServer=\(settings.effectiveAllowNetworkServerEntitlement ? 1 : 0)")
-        feed("allowPlaySignTCC=\(settings.effectiveAllowPlaySignTCCBypass ? 1 : 0)")
         feed("builtInBridge=\(allowBuiltInAutomationBridge ? 1 : 0)")
         feed("discordEnable=\(settings.discordActivity.enable)")
         if settings.discordActivity.enable {
             feed("tmpDir=\(FileManager.default.temporaryDirectory.path)")
         }
-        feed("playSign=\(SystemConfig.isPlaySignActive)")
         feed(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")
         feedStamp(PlayTools.fileStamp(for: appEntitlementsURL))
 

@@ -32,17 +32,6 @@ private final class PlayCoverHelperClientSession: NSObject, PlayCoverHelperProto
         super.init()
     }
 
-    func configureAMFIBootArgs(completion: @escaping (NSError?) -> Void) {
-        do {
-            let existing = try? runToolCapturingOutput("/usr/sbin/nvram", arguments: ["boot-args"])
-            let merged = DualTrackPrivilegeEscalator.mergedAMFIBootArgs(existingOutput: existing)
-            try runTool("/usr/sbin/nvram", arguments: ["boot-args=\(merged)"])
-            completion(nil)
-        } catch {
-            completion(error as NSError)
-        }
-    }
-
     func repairContainerPermissions(at path: String, completion: @escaping (NSError?) -> Void) {
         do {
             try HelperSecurityValidator.repairContainerPermissionsSecurely(

@@ -51,11 +51,11 @@ struct PlayCoverSandboxSPMTests {
         #expect(DualTrackPrivilegeEscalator.shellSingleQuoted("a'b") == "'a'\"'\"'b'")
 
         let script = DualTrackPrivilegeEscalator.buildAppleScriptPrivilegeCommand(
-            binary: "/usr/sbin/nvram",
-            arguments: ["boot-args=amfi_get_out_of_my_way=1"]
+            binary: "/usr/bin/tccutil",
+            arguments: ["reset", "All", "com.example.app"]
         )
         #expect(script.contains("with administrator privileges"))
-        _ = DualTrackPrivilegeEscalator.preFlightStatus()
+        #expect(script.contains("/usr/bin/tccutil"))
     }
 
     @Test
@@ -124,19 +124,12 @@ struct PlayCoverSandboxSPMTests {
             bundleURL: bundleURL,
             settings: settings,
             rules: rules,
-            isPlaySignActive: true,
-            specificEntitlements: [
-                "com.apple.developer.game-center": true,
-                "com.apple.security.app-sandbox": false,
-                "com.apple.private.security.no-sandbox": true,
-                "com.example.custom": true
-            ],
             declaredGroups: appGroups,
             temporaryDirectoryPath: "/var/folders/tmp"
         )
 
         #expect(composed["com.apple.security.app-sandbox"] as? Bool == true)
-        #expect(composed["com.apple.developer.game-center"] as? Bool == true)
+        #expect(composed["com.apple.private.tcc.allow"] == nil)
         #expect(composed["com.apple.private.security.no-sandbox"] == nil)
         #expect(composed["com.example.custom"] == nil)
         let sbpl = (composed["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? []
@@ -174,9 +167,7 @@ struct PlayCoverSandboxSPMTests {
             bundleURL: sourceURL,
             targetBundleURL: targetURL,
             settings: strictSettings,
-            rules: noPlaySignRules,
-            isPlaySignActive: false,
-            specificEntitlements: ["com.example.secret": true]
+            rules: noPlaySignRules
         )
         #expect(composedStrict["com.apple.security.app-sandbox"] as? Bool == true)
         #expect(composedStrict["com.apple.private.tcc.allow"] == nil)
@@ -195,15 +186,9 @@ struct PlayCoverSandboxSPMTests {
             bundleID: "com.devsisters.ck",
             bundleURL: targetURL,
             settings: crSettings,
-            rules: PlayRules(),
-            isPlaySignActive: false
+            rules: PlayRules()
         )
         #expect(crComposed["com.apple.security.app-sandbox"] as? Bool == true)
-    }
-
-    @Test
-    func systemConfigAMFICheckRunsInProcessWithoutSubprocess() {
-        _ = SystemConfig.isRunningAMFIEnabled()
     }
 
     @Test
@@ -272,9 +257,10 @@ struct PlayCoverSandboxSPMTests {
             bundleID: "com.example.secretscope",
             bundleURL: URL(fileURLWithPath: "/Applications/SecretScope.app"),
             settings: settings,
-            rules: PlayRules(),
-            isPlaySignActive: true
+            rules: PlayRules()
         )
+        #expect(composed["com.apple.private.tcc.allow"] == nil)
+        #expect(composed["com.apple.private.security.no-sandbox"] == nil)
         let sbpl = ((composed["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? [])
             .joined(separator: "\n")
 
@@ -306,12 +292,6 @@ struct PlayCoverSandboxSPMTests {
 
     @Test
     func entitlementsComposerStripsDangerousTCCAndBlocksReservedBundleID() {
-        #expect(!EntitlementsComposer.tccServices.contains("kTCCServiceAll"))
-        #expect(!EntitlementsComposer.tccServices.contains("kTCCServiceSystemPolicyAllFiles"))
-        #expect(!EntitlementsComposer.tccServices.contains("kTCCServiceAccessibility"))
-        #expect(!EntitlementsComposer.tccServices.contains("kTCCServicePostEvent"))
-        #expect(!EntitlementsComposer.tccServices.contains("kTCCServiceAppleEvents"))
-
         var spoofSettings = AppSettingsData()
         spoofSettings.bundleIdentifier = "app.makedie.MacOver"
         let rules = PlayRules(
@@ -322,9 +302,10 @@ struct PlayCoverSandboxSPMTests {
             bundleURL: URL(fileURLWithPath: "/Applications/Spoof.app"),
             settings: spoofSettings,
             rules: rules,
-            isPlaySignActive: true,
             declaredGroups: ["group.com.example.test"]
         )
+        #expect(composed["com.apple.private.tcc.allow"] == nil)
+        #expect(composed["com.apple.private.security.no-sandbox"] == nil)
         #expect(composed["com.apple.security.app-sandbox"] as? Bool == true)
         let sbpl = ((composed["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? [])
             .joined(separator: "\n")
@@ -411,49 +392,7 @@ struct PlayCoverSandboxSPMTests {
     }
 
     @Test
-    func dualTrackPrivilegeEscalatorStrictSIPParsingAndNVRAMMerge() {
-        #expect(!DualTrackPrivilegeEscalator.parseSIPDisabled(
-            from: "System Integrity Protection status: enabled."
-        ))
-        let partialCustomSIP = """
-        System Integrity Protection status: unknown (Custom Configuration).
-
-        Configuration:
-        \tDebugging Restrictions: disabled
-        \tFilesystem Protections: enabled
-        """
-        #expect(!DualTrackPrivilegeEscalator.parseSIPDisabled(from: partialCustomSIP))
-        #expect(DualTrackPrivilegeEscalator.parseSIPDisabled(
-            from: "System Integrity Protection status: disabled."
-        ))
-        let bothDisabledCustomSIP = """
-        System Integrity Protection status: unknown (Custom Configuration).
-        \tFilesystem Protections: disabled
-        \tDebugging Restrictions: disabled
-        """
-        #expect(DualTrackPrivilegeEscalator.parseSIPDisabled(from: bothDisabledCustomSIP))
-        #expect(DualTrackPrivilegeEscalator.parseNVRAMWritable(
-            from: "System Integrity Protection status: unknown (Custom Configuration).\n\tNVRAM Protections: disabled\n"
-        ))
-        #expect(!DualTrackPrivilegeEscalator.parseNVRAMWritable(
-            from: "System Integrity Protection status: enabled.\n\tNVRAM Protections: enabled\n"
-        ))
-
-        #expect(DualTrackPrivilegeEscalator.hasAMFIBootArg(in: "kern.bootargs: keepsyms=1 amfi_get_out_of_my_way=1"))
-        #expect(DualTrackPrivilegeEscalator.hasAMFIBootArg(in: "boot-args\tamfi_get_out_of_my_way=0x1"))
-        #expect(!DualTrackPrivilegeEscalator.hasAMFIBootArg(in: "kern.bootargs: amfi_get_out_of_my_way=10"))
-
-        let merged = DualTrackPrivilegeEscalator.mergedAMFIBootArgs(existingOutput: "boot-args\tkeepsyms=1 -v")
-        #expect(merged == "keepsyms=1 -v amfi_get_out_of_my_way=0x1 ipc_control_port_options=0")
-
-        let mergedAlready = DualTrackPrivilegeEscalator.mergedAMFIBootArgs(
-            existingOutput: "boot-args\t-v amfi_get_out_of_my_way=1"
-        )
-        #expect(mergedAlready == "-v amfi_get_out_of_my_way=1 ipc_control_port_options=0")
-    }
-
-    @Test
-    func entitlementsComposerKeymappingSymlinkDenyAndKeychainGroupHardening() throws {
+    func entitlementsComposerKeymappingSymlinkDenyAndTelemetryChecks() throws {
         var settings = AppSettingsData()
         settings.bypass = true
         let rules = PlayRules(
@@ -465,41 +404,15 @@ struct PlayCoverSandboxSPMTests {
 
         let bundleURL = URL(fileURLWithPath: "/tmp/com.example.game.app")
 
-        // Non-[String] keychain-access-groups must be dropped without falling through
-        let nonArrayComposed = EntitlementsComposer.compose(
+        let composed = EntitlementsComposer.compose(
             bundleID: "com.example.game",
             bundleURL: bundleURL,
             settings: settings,
-            rules: rules,
-            isPlaySignActive: true,
-            specificEntitlements: ["keychain-access-groups": "ABCDE12345.app.makedie.MacOver"]
+            rules: rules
         )
-        #expect(nonArrayComposed["keychain-access-groups"] == nil)
-
-        // TeamID-prefixed reserved groups, wildcards, and macro placeholders must be filtered out
-        let filteredComposed = EntitlementsComposer.compose(
-            bundleID: "com.example.game",
-            bundleURL: bundleURL,
-            settings: settings,
-            rules: rules,
-            isPlaySignActive: true,
-            specificEntitlements: [
-                "keychain-access-groups": [
-                    "*",
-                    "ABCDE12345.*",
-                    "ABCDE12345.app.makedie.MacOver",
-                    "ABCDE12345.io.playcover.PlayCover",
-                    "ABCDE12345.com.apple.keychain",
-                    "$(AppIdentifierPrefix)app.makedie.MacOver",
-                    "ABCDE12345.com.example.game"
-                ]
-            ]
-        )
-        #expect(filteredComposed["keychain-access-groups"] as? [String] == ["ABCDE12345.com.example.game"])
-
         // Keymapping/<BundleID> must get a trailing SBPL symlink-create deny rule (last-match-wins)
         // wrapping multiple firmlink subpath aliases inside (require-any ...).
-        let sbpl = try #require(filteredComposed["com.apple.security.temporary-exception.sbpl"] as? [String])
+        let sbpl = try #require(composed["com.apple.security.temporary-exception.sbpl"] as? [String])
         let playChainKeyAllowed = sbpl.contains {
             $0.contains("file-read*") && $0.contains("/PlayChain/com.example.game.key")
         }
@@ -529,7 +442,6 @@ struct PlayCoverSandboxSPMTests {
                 allow: nil,
                 bypass: nil
             ),
-            isPlaySignActive: true,
             temporaryDirectoryPath: "/tmp"
         )
         let strictSBPL = strictComposed["com.apple.security.temporary-exception.sbpl"] as? [String] ?? []
@@ -617,7 +529,6 @@ struct PlayCoverSandboxSPMTests {
             bundleURL: appURL,
             settings: settings,
             rules: rules,
-            isPlaySignActive: true,
             temporaryDirectoryPath: "/tmp"
         )
         let defaultSBPL = defaultComposed["com.apple.security.temporary-exception.sbpl"] as? [String] ?? []
@@ -637,7 +548,6 @@ struct PlayCoverSandboxSPMTests {
             bundleURL: appURL,
             settings: settings,
             rules: rules,
-            isPlaySignActive: true,
             temporaryDirectoryPath: "/tmp",
             allowBuiltInAutomationBridge: true
         )
@@ -733,8 +643,7 @@ struct PlayCoverSandboxSPMTests {
             bundleID: "com.example.playchain",
             bundleURL: URL(fileURLWithPath: "/Applications/PlayChainTest.app"),
             settings: settings,
-            rules: PlayRules(),
-            isPlaySignActive: true
+            rules: PlayRules()
         )
         let sbpl = (composed["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? []
         let playChainDenyIdx = try #require(sbpl.firstIndex {
@@ -868,8 +777,7 @@ struct PlayCoverSandboxSPMTests {
                 bundleID: "com.example.sim",
                 bundleURL: URL(fileURLWithPath: "/Applications/Sim.app"),
                 settings: settings,
-                rules: PlayRules(),
-                isPlaySignActive: true
+                rules: PlayRules()
             )
             let sbpl = ((composed["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? [])
                 .joined(separator: "\n")
@@ -895,8 +803,7 @@ struct PlayCoverSandboxSPMTests {
             bundleID: "com.example.symchain",
             bundleURL: URL(fileURLWithPath: "/Applications/SymChain.app"),
             settings: settings,
-            rules: PlayRules(),
-            isPlaySignActive: true
+            rules: PlayRules()
         )
         let sbpl = ((composed["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? [])
             .joined(separator: "\n")
@@ -964,14 +871,13 @@ struct PlayCoverSandboxSPMTests {
     }
 
     @Test
-    func entitlementsComposerGatesHostFoldersTCCAndAddsTelemetryAppGroupSymlinkDenies() {
+    func entitlementsComposerGatesHostFoldersAndAddsTelemetryAppGroupSymlinkDenies() {
         let defaultSettings = AppSettingsData()
         let composedDefault = EntitlementsComposer.compose(
             bundleID: "com.example.leastpriv",
             bundleURL: URL(fileURLWithPath: "/Applications/LeastPriv.app"),
             settings: defaultSettings,
             rules: PlayRules(),
-            isPlaySignActive: true,
             declaredGroups: ["group.com.example.shared"]
         )
         // Host user folders remain isolated by default, while runtime compatibility entitlements stay on.
@@ -983,7 +889,7 @@ struct PlayCoverSandboxSPMTests {
         #expect(composedDefault["com.apple.security.device.microphone"] as? Bool == true)
         #expect(composedDefault["com.apple.security.personal-information.location"] as? Bool == true)
         #expect(composedDefault["com.apple.security.network.server"] as? Bool == true)
-        #expect((composedDefault["com.apple.private.tcc.allow"] as? [String])?.isEmpty == false)
+        #expect(composedDefault["com.apple.private.tcc.allow"] == nil)
 
         let sbpl = ((composedDefault["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? [])
             .joined(separator: "\n")
@@ -998,13 +904,11 @@ struct PlayCoverSandboxSPMTests {
         optOutSettings.allowDeviceMediaEntitlements = false
         optOutSettings.allowPersonalInfoEntitlements = false
         optOutSettings.allowNetworkServerEntitlement = false
-        optOutSettings.allowPlaySignTCCBypass = false
         let composedOptOut = EntitlementsComposer.compose(
             bundleID: "com.example.optout",
             bundleURL: URL(fileURLWithPath: "/Applications/OptOut.app"),
             settings: optOutSettings,
-            rules: PlayRules(),
-            isPlaySignActive: true
+            rules: PlayRules()
         )
         #expect(composedOptOut["com.apple.security.files.downloads.read-write"] == nil)
         #expect(composedOptOut["com.apple.security.device.camera"] == nil)
@@ -1019,7 +923,6 @@ struct PlayCoverSandboxSPMTests {
             bundleURL: URL(fileURLWithPath: "/Applications/Bridge.app"),
             settings: bridgeSettings,
             rules: PlayRules(),
-            isPlaySignActive: true,
             allowBuiltInAutomationBridge: true
         )
         #expect(composedBridge["com.apple.security.network.server"] as? Bool == true)
@@ -1027,13 +930,11 @@ struct PlayCoverSandboxSPMTests {
         var strictSettings = AppSettingsData()
         strictSettings.strictEmulationMode = true
         strictSettings.allowHostUserFolders = true
-        strictSettings.allowPlaySignTCCBypass = true
         let composedStrict = EntitlementsComposer.compose(
             bundleID: "com.example.strict",
             bundleURL: URL(fileURLWithPath: "/Applications/Strict.app"),
             settings: strictSettings,
-            rules: PlayRules(),
-            isPlaySignActive: true
+            rules: PlayRules()
         )
         #expect(composedStrict["com.apple.security.files.downloads.read-write"] == nil)
         #expect(composedStrict["com.apple.private.tcc.allow"] == nil)
@@ -1045,8 +946,7 @@ struct PlayCoverSandboxSPMTests {
             bundleID: "com.example.optin",
             bundleURL: URL(fileURLWithPath: "/Applications/OptIn.app"),
             settings: optInSettings,
-            rules: PlayRules(),
-            isPlaySignActive: true
+            rules: PlayRules()
         )
         #expect(composedOptIn["com.apple.security.files.downloads.read-write"] as? Bool == true)
         #expect(composedOptIn["com.apple.security.assets.movies.read-write"] as? Bool == true)

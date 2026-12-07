@@ -106,7 +106,6 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
     public var allowDeviceMediaEntitlements = true
     public var allowPersonalInfoEntitlements = true
     public var allowNetworkServerEntitlement = true
-    public var allowPlaySignTCCBypass = true
 
     public init() {}
 
@@ -277,9 +276,6 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         allowNetworkServerEntitlement = (try? container.decodeIfPresent(
             Bool.self, forKey: .allowNetworkServerEntitlement
         )) ?? true
-        allowPlaySignTCCBypass = (try? container.decodeIfPresent(
-            Bool.self, forKey: .allowPlaySignTCCBypass
-        )) ?? true
     }
 
     private static func decodeFloat<K: CodingKey>(
@@ -402,10 +398,6 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
 
     public var effectiveAllowNetworkServerEntitlement: Bool {
         allowNetworkServerEntitlement
-    }
-
-    public var effectiveAllowPlaySignTCCBypass: Bool {
-        strictEmulationMode ? false : allowPlaySignTCCBypass
     }
 
     public var effectiveCustomScaler: Double {
@@ -646,8 +638,7 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         if effectiveAllowHostUserFolders != snapshot.effectiveAllowHostUserFolders ||
             effectiveAllowDeviceMediaEntitlements != snapshot.effectiveAllowDeviceMediaEntitlements ||
             effectiveAllowPersonalInfoEntitlements != snapshot.effectiveAllowPersonalInfoEntitlements ||
-            effectiveAllowNetworkServerEntitlement != snapshot.effectiveAllowNetworkServerEntitlement ||
-            effectiveAllowPlaySignTCCBypass != snapshot.effectiveAllowPlaySignTCCBypass {
+            effectiveAllowNetworkServerEntitlement != snapshot.effectiveAllowNetworkServerEntitlement {
             changed.append(.sandboxPermissions)
         }
         return changed
