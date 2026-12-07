@@ -3,9 +3,11 @@
 //  PlayCover
 //
 
-import PlayCoverSandbox
+import AppKit
+import MacOverVPhone
 import Sparkle
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct PlayCoverSettingsView: View {
     var updaterViewModel: UpdaterViewModel
@@ -18,7 +20,7 @@ struct PlayCoverSettingsView: View {
             }
 
             Tab("settings.tab.signing", systemImage: "lock.shield") {
-                SigningSettingsTab()
+                MCRuntimeSettingsTab()
             }
 
             Tab("preferences.tab.updates", systemImage: "square.and.arrow.down") {
@@ -68,52 +70,89 @@ private struct GeneralSettingsTab: View {
     }
 }
 
-private struct SigningSettingsTab: View {
-    @State private var status: PrivilegePreFlightStatus?
-    @State private var showGuide = false
+private struct MCRuntimeSettingsTab: View {
+    @Environment(MCContainerRuntimeCoordinator.self) private var runtime
+    @Environment(\.locale) private var locale
+    @AppStorage(AppDelegate.stopContainersOnQuitKey) private var stopContainersOnQuit = true
+    @State private var report: MCHostPreflightReport?
+    @State private var showPreflightInspector = false
 
     var body: some View {
         Form {
-            Section("signing.guide.title") {
-                LabeledContent("configSigning.info.SIPHeader") {
-                    if let status {
-                        Text(status.sipDisabled ? "state.disabled" : "state.enabled")
+            Section("runtime.preflight.title") {
+                LabeledContent("runtime.engine.catalyst.title") {
+                    Text("runtime.engine.catalyst.badge")
+                        .fontWeight(.medium)
+                        .foregroundStyle(.green)
+                }
+                LabeledContent("runtime.preflight.researchGuests") {
+                    if let report {
+                        Text(LocalizedStringKey(report.researchGuestsAllowed ? "state.enabled" : "state.disabled"))
                             .fontWeight(.medium)
-                            .foregroundStyle(status.sipDisabled ? .orange : .green)
+                            .foregroundStyle(report.researchGuestsAllowed ? .green : .orange)
                     } else {
                         ProgressView().controlSize(.small)
                     }
                 }
-                LabeledContent("configSigning.info.AMFIHeader") {
-                    if let status {
-                        Text(status.amfiDisabledInRunningOS
-                             ? "state.disabled"
-                             : (status.amfiDisabledInNVRAM ? "state.pendingReboot" : "state.enabled"))
-                            .fontWeight(.medium)
-                            .foregroundStyle(
-                                status.amfiDisabledInRunningOS
-                                    ? .blue
-                                    : (status.amfiDisabledInNVRAM ? .orange : .secondary)
-                            )
+                LabeledContent("runtime.preflight.vphoneBundle") {
+                    if let report {
+                        Text(
+                            verbatim: report.bundle?.bundlePath
+                                ?? MCLocalizer.localized("runtime.preflight.bundleMissing", locale: locale)
+                        )
+                        .font(.caption)
+                        .foregroundStyle(report.bundle != nil ? Color.primary : Color.orange)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                     } else {
                         ProgressView().controlSize(.small)
                     }
                 }
-                Button("menubar.configSigning") {
-                    showGuide = true
+                HStack(spacing: 10) {
+                    Button("runtime.preflight.openInspector") {
+                        showPreflightInspector = true
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button("containers.toolchain.selectBundle") {
+                        chooseBundle()
+                    }
+
+                    Button("containers.cli.copyCommand") {
+                        runtime.cliSymlinkCommand.copyToClipBoard()
+                    }
                 }
-                .buttonStyle(.borderedProminent)
+            }
+
+            Section("containers.tab.containers") {
+                Toggle("settings.runtime.stopContainersOnQuit", isOn: $stopContainersOnQuit)
+                Text("settings.runtime.stopContainersOnQuit.note")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .task(id: showGuide) {
-            let refreshed = await Task.detached(priority: .utility) {
-                SystemConfig.preFlightStatus()
-            }.value
-            status = refreshed
+        .task(id: showPreflightInspector) {
+            let service = MCHostPreflightService()
+            report = await service.check(runCLIPreflight: false)
         }
-        .sheet(isPresented: $showGuide) {
-            SigningGuideView(isSigningSetupShown: $showGuide)
+        .sheet(isPresented: $showPreflightInspector) {
+            MCHostPreflightView(isPresented: $showPreflightInspector)
+        }
+    }
+
+    private func chooseBundle() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.bundle, .unixExecutable]
+        if panel.runModal() == .OK, let url = panel.url {
+            Task {
+                await runtime.selectBundle(at: url)
+                let service = MCHostPreflightService()
+                report = await service.check(runCLIPreflight: false)
+            }
         }
     }
 }

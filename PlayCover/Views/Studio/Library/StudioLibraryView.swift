@@ -5,11 +5,13 @@
 //  1.1 App Library: command/filter bar, pinned running rack, Card Grid or Telemetry Table.
 //
 
+import MacOverVPhone
 import SwiftUI
 
 struct StudioLibraryView: View {
     @Environment(AppsVM.self) private var appsVM
     @Environment(AppNavigationState.self) private var navState
+    @Environment(MCContainerRuntimeCoordinator.self) private var containerRuntime
 
     @Bindable var shell: StudioShellState
 
@@ -22,13 +24,43 @@ struct StudioLibraryView: View {
         appsVM.filteredApps.filter { shell.resolvedScope.includes($0) }
     }
 
+    private var filteredContainerApps: [MCInstalledContainerAppRecord] {
+        let query = navState.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            return containerRuntime.installedApps
+        }
+        return containerRuntime.installedApps.filter { app in
+            app.name.localizedCaseInsensitiveContains(query)
+                || app.bundleIdentifier.localizedCaseInsensitiveContains(query)
+                || app.containerName.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private var scopedContainerApps: [MCInstalledContainerAppRecord] {
+        filteredContainerApps.filter { app in
+            shell.resolvedScope.includesContainerApp(app, container: containerRuntime.container(for: app))
+        }
+    }
+
+    private var visibleScopes: [StudioLibraryScope] {
+        let showRuntimeScopes = containerRuntime.isVPhoneInstalled || !containerRuntime.installedApps.isEmpty
+        if showRuntimeScopes {
+            return StudioLibraryScope.allCases
+        }
+        return StudioLibraryScope.allCases.filter { $0 != .container && $0 != .native }
+    }
+
     private var chips: [MCFilterChip] {
-        StudioLibraryScope.allCases.map { scope in
-            MCFilterChip(
+        visibleScopes.map { scope in
+            let nativeCount = appsVM.filteredApps.filter { scope.includes($0) }.count
+            let containerCount = filteredContainerApps.filter { app in
+                scope.includesContainerApp(app, container: containerRuntime.container(for: app))
+            }.count
+            return MCFilterChip(
                 id: scope.rawValue,
                 titleKey: scope.titleKey,
                 systemImage: scope.systemImage,
-                count: appsVM.filteredApps.filter { scope.includes($0) }.count
+                count: nativeCount + containerCount
             )
         }
     }
@@ -42,21 +74,76 @@ struct StudioLibraryView: View {
                 chips: chips,
                 selection: $shell.libraryScope
             ) {
-                Picker("sidebar.layoutPicker", selection: $shell.libraryLayout) {
-                    Label("studio.library.layout.cards", systemImage: "square.grid.2x2")
-                        .tag(StudioLibraryLayout.cards)
-                    Label("studio.library.layout.telemetry", systemImage: "tablecells")
-                        .tag(StudioLibraryLayout.telemetry)
+                HStack(spacing: MCSpacing.small) {
+                    if containerRuntime.isVPhoneInstalled {
+                        Button {
+                            navState.pendingImportIPATrigger = UUID()
+                        } label: {
+                            Label("studio.library.importNative", systemImage: "plus.app")
+                        }
+                        .buttonStyle(.mcSecondary)
+
+                        Button {
+                            navState.isInstallContainerIPASheetShown = true
+                        } label: {
+                            Label("studio.library.installToContainer", systemImage: "shippingbox.fill")
+                        }
+                        .buttonStyle(.mcProminent)
+                    } else {
+                        Button {
+                            navState.pendingImportIPATrigger = UUID()
+                        } label: {
+                            Label("playapp.importIPA", systemImage: "plus.app")
+                        }
+                        .buttonStyle(.mcProminent)
+                    }
+
+                    Picker("sidebar.layoutPicker", selection: $shell.libraryLayout) {
+                        Label("studio.library.layout.cards", systemImage: "square.grid.2x2")
+                            .tag(StudioLibraryLayout.cards)
+                        Label("studio.library.layout.telemetry", systemImage: "tablecells")
+                            .tag(StudioLibraryLayout.telemetry)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelStyle(.iconOnly)
+                    .labelsHidden()
+                    .fixedSize()
                 }
-                .pickerStyle(.segmented)
-                .labelStyle(.iconOnly)
-                .labelsHidden()
-                .fixedSize()
             }
             .padding(.horizontal, MCSpacing.xLarge)
             .padding(.vertical, MCSpacing.medium)
 
             Divider().opacity(0.5)
+
+            if containerRuntime.isBusy, let busyAction = containerRuntime.busyAction {
+                HStack(spacing: MCSpacing.small) {
+                    ProgressView().controlSize(.small)
+                    Text(verbatim: busyAction)
+                        .font(MCTypography.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, MCSpacing.xLarge)
+                .padding(.vertical, MCSpacing.xSmall)
+                .background(Color.accentColor.opacity(0.08))
+            } else if let error = containerRuntime.lastError, !error.isEmpty {
+                HStack(spacing: MCSpacing.small) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(verbatim: error)
+                        .font(MCTypography.caption)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                    Button("button.Dismiss") {
+                        containerRuntime.lastError = nil
+                    }
+                    .buttonStyle(.plain)
+                    .font(MCTypography.caption)
+                }
+                .padding(.horizontal, MCSpacing.xLarge)
+                .padding(.vertical, MCSpacing.xSmall)
+                .background(Color.red.opacity(0.10))
+            }
 
             content
         }
@@ -68,6 +155,13 @@ struct StudioLibraryView: View {
         .onAppear {
             appsVM.searchText = navState.searchText
             appsVM.applyFilter()
+            normalizeLibraryScopeIfNeeded()
+        }
+        .onChange(of: containerRuntime.isVPhoneInstalled) { _, _ in
+            normalizeLibraryScopeIfNeeded()
+        }
+        .onChange(of: containerRuntime.installedApps.isEmpty) { _, _ in
+            normalizeLibraryScopeIfNeeded()
         }
         .alert("alert.app.preferences", isPresented: Binding(
             get: { clearPrefsApp != nil },
@@ -103,21 +197,41 @@ struct StudioLibraryView: View {
 
     @ViewBuilder
     private var content: some View {
-        if appsVM.updatingApps && appsVM.apps.isEmpty {
+        if appsVM.updatingApps && appsVM.apps.isEmpty && containerRuntime.installedApps.isEmpty {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if appsVM.apps.isEmpty {
+        } else if appsVM.apps.isEmpty && containerRuntime.installedApps.isEmpty {
             MCEmptyState(
                 systemImage: "square.and.arrow.down.on.square",
                 titleKey: "playapp.noSources.title",
                 messageKey: "studio.library.empty.message"
             ) {
-                Button("playapp.importIPA") {
-                    navState.pendingImportIPATrigger = UUID()
+                if containerRuntime.isVPhoneInstalled {
+                    HStack(spacing: MCSpacing.small) {
+                        Button {
+                            navState.isInstallContainerIPASheetShown = true
+                        } label: {
+                            Label("studio.library.installToContainer", systemImage: "shippingbox.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button {
+                            navState.pendingImportIPATrigger = UUID()
+                        } label: {
+                            Label("studio.library.importNative", systemImage: "plus.app")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                } else {
+                    Button {
+                        navState.pendingImportIPATrigger = UUID()
+                    } label: {
+                        Label("playapp.importIPA", systemImage: "plus.app")
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
-                .buttonStyle(.borderedProminent)
             }
-        } else if scopedApps.isEmpty {
+        } else if scopedApps.isEmpty && scopedContainerApps.isEmpty {
             MCEmptyState(
                 systemImage: "line.3.horizontal.decrease.circle",
                 titleKey: "studio.library.noMatches.title",
@@ -127,6 +241,7 @@ struct StudioLibraryView: View {
         } else if shell.libraryLayout == .telemetry {
             StudioTelemetryTable(
                 apps: scopedApps,
+                containerApps: scopedContainerApps,
                 shell: shell,
                 onClearPreferences: { clearPrefsApp = $0 },
                 onClearPlayChain: { clearPlayChainApp = $0 }
@@ -147,6 +262,14 @@ struct StudioLibraryView: View {
                         }
                     }
                     LazyVGrid(columns: gridColumns, spacing: MCSpacing.medium) {
+                        ForEach(scopedContainerApps) { app in
+                            StudioContainerAppCard(
+                                app: app,
+                                container: containerRuntime.container(for: app),
+                                shell: shell
+                            )
+                            .id(app.id)
+                        }
                         ForEach(scopedApps) { app in
                             StudioAppCard(
                                 app: app,
@@ -171,6 +294,13 @@ struct StudioLibraryView: View {
                     proxy.scrollTo(newID, anchor: .center)
                 }
             }
+        }
+    }
+
+    private func normalizeLibraryScopeIfNeeded() {
+        let shouldHideRuntimeScopes = !containerRuntime.isVPhoneInstalled && containerRuntime.installedApps.isEmpty
+        if shouldHideRuntimeScopes && (shell.resolvedScope == .container || shell.resolvedScope == .native) {
+            shell.libraryScope = StudioLibraryScope.all.rawValue
         }
     }
 }

@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import MacOverVPhone
 import Observation
 import SwiftUI
 
@@ -71,6 +72,8 @@ enum StudioLibraryLayout: String, CaseIterable, Hashable {
 
 enum StudioLibraryScope: String, CaseIterable, Hashable {
     case all
+    case native
+    case container
     case running
     case attention
     case strict
@@ -80,6 +83,8 @@ enum StudioLibraryScope: String, CaseIterable, Hashable {
     var systemImage: String {
         switch self {
         case .all: return "square.grid.2x2"
+        case .native: return "macwindow"
+        case .container: return "shippingbox.fill"
         case .running: return "play.circle"
         case .attention: return "exclamationmark.triangle"
         case .strict: return "lock.shield"
@@ -88,10 +93,30 @@ enum StudioLibraryScope: String, CaseIterable, Hashable {
 
     func includes(_ app: PlayApp) -> Bool {
         switch self {
-        case .all: return true
+        case .all, .native: return true
+        case .container: return false
         case .running: return app.isRunning || app.isBusy
         case .attention: return !app.hasPlayToolsCached || app.pixelBudgetRatioCached >= 1
         case .strict: return app.strictEmulationModeCached
+        }
+    }
+
+    func includesContainerApp(
+        _ app: MCInstalledContainerAppRecord,
+        container: MCContainerRecord?
+    ) -> Bool {
+        switch self {
+        case .all, .container:
+            return true
+        case .native:
+            return false
+        case .running:
+            guard let state = container?.state else { return false }
+            return state == .running || state == .booting || state == .paused
+        case .attention:
+            return container == nil || container?.state == .failed
+        case .strict:
+            return app.isDedicatedContainer
         }
     }
 }

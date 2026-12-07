@@ -49,6 +49,7 @@ struct PlayCoverApp: App {
                     .environment(deps.mcpCoordinator)
                     .environment(deps.mcpPreferences)
                     .environment(deps.mcpExtensionStore)
+                    .environment(deps.containerRuntime)
                     .environment(updaterViewModel)
                     .environment(navState)
                     .onAppear {
@@ -85,6 +86,7 @@ struct PlayCoverApp: App {
                     .environment(deps.mcpCoordinator)
                     .environment(deps.mcpPreferences)
                     .environment(deps.mcpExtensionStore)
+                    .environment(deps.containerRuntime)
                     .environment(updaterViewModel)
                     .environment(navState)
             }
@@ -98,6 +100,7 @@ struct PlayCoverApp: App {
             PlayCoverMenuBarExtraContent()
                 .environment(deps)
                 .environment(deps.appsVM)
+                .environment(deps.containerRuntime)
         }
     }
 }

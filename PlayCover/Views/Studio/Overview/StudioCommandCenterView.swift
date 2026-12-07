@@ -5,7 +5,7 @@
 //  Command Center: system readiness hero, telemetry, running rack and module tiles.
 //
 
-import PlayCoverSandbox
+import MacOverVPhone
 import PlayCoverTelemetry
 import SwiftUI
 
@@ -24,7 +24,7 @@ struct StudioCommandCenterView: View {
     let registry: MCWorkspaceModuleRegistry
 
     @AppStorage(StudioWorkspaceSettingsKeys.showPlannedModules) private var showPlannedModules = true
-    @State private var signingStatus: PrivilegePreFlightStatus?
+    @State private var vphoneReport: MCHostPreflightReport?
     @State private var playToolsInstalled: Bool?
 
     private var readinessInput: StudioReadinessInput {
@@ -34,18 +34,18 @@ struct StudioCommandCenterView: View {
             appsOverPixelBudget: appsVM.apps.filter { $0.pixelBudgetRatioCached >= 1 }.count,
             playToolsInstalled: playToolsInstalled,
             appInApplicationsFolder: !integrity.integrityOff,
-            signing: signingPosture,
+            runtimePosture: runtimePosture,
             enabledSources: storeVM.sourcesList.filter(\.isEnabled).count,
             invalidSources: storeVM.sourcesList.filter { $0.isEnabled && Self.isInvalid($0.status) }.count,
             activityInProgress: installVM.inProgress || downloadVM.inProgress
         )
     }
 
-    private var signingPosture: StudioSigningPosture {
-        guard let signingStatus else { return .checking }
-        if signingStatus.sipDisabled && signingStatus.amfiDisabledInRunningOS { return .native }
-        if signingStatus.sipDisabled && signingStatus.amfiDisabledInNVRAM { return .rebootPending }
-        return .playChain
+    private var runtimePosture: MCRuntimePosture {
+        guard let vphoneReport else { return .checking }
+        if vphoneReport.isReady { return .catalystAndVPhoneReady }
+        if vphoneReport.bundle == nil { return .catalystOnly }
+        return .vphoneNeedsSetup
     }
 
     private static func isInvalid(_ status: SourceValidation) -> Bool {
@@ -78,10 +78,11 @@ struct StudioCommandCenterView: View {
         }
         .scrollEdgeEffectStyle(.soft, for: .top)
         .background { MCCanvasBackdrop(tone: readiness.tone == .positive ? .accent : readiness.tone) }
-        .task(id: navState.isSigningSetupShown) {
-            async let signing = Task.detached(priority: .utility) { SystemConfig.preFlightStatus() }.value
+        .task(id: navState.isRuntimeSetupShown) {
+            let service = MCHostPreflightService()
+            async let preflight = service.check(runCLIPreflight: false)
             async let runtime = Task.detached(priority: .utility) { (try? PlayTools.isInstalled()) ?? false }.value
-            signingStatus = await signing
+            vphoneReport = await preflight
             playToolsInstalled = await runtime
         }
     }
@@ -126,7 +127,8 @@ struct StudioCommandCenterView: View {
                     apps: appsVM.apps,
                     storeVM: storeVM,
                     mitm: mitm,
-                    telemetryStore: dependencies.telemetryStore
+                    telemetryStore: dependencies.telemetryStore,
+                    containerRuntime: dependencies.containerRuntime
                 )) { metric in
                     MCTelemetryTile(metric: metric, action: tileAction(for: metric.id))
                 }
@@ -190,9 +192,17 @@ enum StudioOverviewMetrics {
         apps: [PlayApp],
         storeVM: StoreVM,
         mitm: MITMProxyCoordinator,
-        telemetryStore: TelemetryStore? = nil
+        telemetryStore: TelemetryStore? = nil,
+        containerRuntime: MCContainerRuntimeCoordinator? = nil
     ) -> [MCMetric] {
         let running = apps.filter(\.isRunning).count
+        let containerApps = containerRuntime?.installedApps ?? []
+        let runningContainerApps = containerApps.filter { app in
+            guard let state = containerRuntime?.container(for: app)?.state else { return false }
+            return state == .running || state == .booting
+        }.count
+        let totalInstalled = apps.count + containerApps.count
+        let totalRunning = running + runningContainerApps
         let attention = apps.filter { !$0.hasPlayToolsCached || $0.pixelBudgetRatioCached >= 1 }.count
         let averageLoad = apps.isEmpty ? 0 : apps.map(\.pixelBudgetRatioCached).reduce(0, +) / Double(apps.count)
         let loadTone: MCTone = averageLoad >= 1 ? .critical : (averageLoad >= 0.75 ? .caution : .positive)
@@ -207,14 +217,14 @@ enum StudioOverviewMetrics {
         let netRateText = MCTelemetryFormatter.rate(agg.rxBytesPerSec + agg.txBytesPerSec)
         return [
             MCMetric(
-                id: "installed", titleKey: "studio.metric.installed", value: "\(apps.count)",
+                id: "installed", titleKey: "studio.metric.installed", value: "\(totalInstalled)",
                 captionKey: "studio.metric.installed.caption", tone: .accent, systemImage: "square.grid.2x2"
             ),
             MCMetric(
-                id: "running", titleKey: "studio.metric.running", value: "\(running)",
-                unit: "/\(apps.count)", captionKey: "studio.metric.running.caption",
-                tone: running > 0 ? .positive : .neutral, systemImage: "play.circle",
-                progress: apps.isEmpty ? 0 : Double(running) / Double(apps.count),
+                id: "running", titleKey: "studio.metric.running", value: "\(totalRunning)",
+                unit: "/\(totalInstalled)", captionKey: "studio.metric.running.caption",
+                tone: totalRunning > 0 ? .positive : .neutral, systemImage: "play.circle",
+                progress: totalInstalled == 0 ? 0 : Double(totalRunning) / Double(totalInstalled),
                 sparkline: cpuSeries.count >= 2 ? cpuSeries : nil
             ),
             MCMetric(
@@ -328,12 +338,20 @@ struct StudioReadinessHero: View {
                 Label("playapp.importIPA", systemImage: "plus.app")
             }
             .buttonStyle(.borderedProminent)
+            if dependencies.containerRuntime.isVPhoneInstalled {
+                Button {
+                    navState.isInstallContainerIPASheetShown = true
+                } label: {
+                    Label("studio.library.installToContainer", systemImage: "shippingbox.fill")
+                }
+                .buttonStyle(.bordered)
+            }
             Menu {
                 Button("sidebar.ipaLibrary", systemImage: "arrow.down.circle") {
                     shell.navigate(to: .store(nil), navState: navState)
                 }
-                Button("menubar.configSigning", systemImage: "signature") {
-                    navState.isSigningSetupShown = true
+                Button("runtime.preflight.title", systemImage: "checkmark.shield") {
+                    navState.isRuntimeSetupShown = true
                 }
                 Button("menubar.log.copy", systemImage: "document.on.document") {
                     dependencies.log.logdata.copyToClipBoard()

@@ -57,7 +57,8 @@ final class AppNavigationState {
     var selectedStoreApp: SourceAppsData?
     var showInspector: Bool = true
     var isDrawerAvailable: Bool = true
-    var isSigningSetupShown: Bool = false
+    var isRuntimeSetupShown: Bool = false
+    var isInstallContainerIPASheetShown: Bool = false
     var searchText: String = ""
     var pendingImportIPATrigger: UUID?
 

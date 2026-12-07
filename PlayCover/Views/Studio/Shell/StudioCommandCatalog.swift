@@ -111,6 +111,16 @@ enum StudioCoreCommands: MCWorkspaceModuleProvider {
                 keywords: ["install", "ipa", "add"], shortcut: "⌘O"
             ) { navState.pendingImportIPATrigger = UUID() }
         ]
+        if deps.containerRuntime.isVPhoneInstalled {
+            commands.append(
+                MCCommand(
+                    id: "action.installContainerIPA",
+                    title: localized("studio.library.installToContainer", locale: locale),
+                    systemImage: "shippingbox.fill",
+                    keywords: ["container", "vphone", "ipa", "install"]
+                ) { navState.isInstallContainerIPASheetShown = true }
+            )
+        }
         if navState.isDrawerAvailable {
             commands.append(
                 MCCommand(
@@ -122,10 +132,10 @@ enum StudioCoreCommands: MCWorkspaceModuleProvider {
         }
         commands.append(contentsOf: [
             MCCommand(
-                id: "action.signing", title: localized("menubar.configSigning", locale: locale),
-                systemImage: "signature",
-                keywords: ["sip", "amfi", "signing"]
-            ) { navState.isSigningSetupShown = true },
+                id: "action.signing", title: localized("runtime.preflight.title", locale: locale),
+                systemImage: "checkmark.shield",
+                keywords: ["runtime", "vphone", "preflight", "sip"]
+            ) { navState.isRuntimeSetupShown = true },
             MCCommand(
                 id: "action.mcp",
                 title: localized(

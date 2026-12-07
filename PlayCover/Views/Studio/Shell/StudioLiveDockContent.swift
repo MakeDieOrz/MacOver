@@ -63,6 +63,26 @@ enum StudioCoreDockItems: MCWorkspaceModuleProvider {
             makeContent: { context in AnyView(StudioRunningDockChips(context: context)) }
         ))
         registry.register(dockItem: MCDockItemDescriptor(
+            id: "core.containers",
+            order: 15,
+            isVisible: { deps in deps.containerRuntime.runningContainerCount > 0 },
+            makeContent: { context in
+                AnyView(Button {
+                    context.navigate(.module(MCContainerRuntimeModule.moduleID))
+                } label: {
+                    MCDockChip(tone: .positive) {
+                        Image(systemName: "shippingbox.fill")
+                        Text(verbatim: "\(context.dependencies.containerRuntime.runningContainerCount)")
+                            .font(MCTypography.captionMono)
+                        if !context.isCompact {
+                            Text("studio.dock.containers")
+                        }
+                    }
+                }
+                .buttonStyle(.plain))
+            }
+        ))
+        registry.register(dockItem: MCDockItemDescriptor(
             id: "core.activity",
             order: 20,
             isVisible: { deps in deps.installVM.inProgress || deps.downloadVM.inProgress },

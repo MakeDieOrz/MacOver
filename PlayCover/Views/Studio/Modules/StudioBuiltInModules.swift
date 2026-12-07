@@ -17,6 +17,7 @@ extension MCWorkspaceModuleRegistry {
         StudioCoreDrawerSlots.self,
         StudioCoreDockItems.self,
         StudioCoreCommands.self,
+        MCContainerRuntimeModule.self,
         StudioTelemetryMonitorModule.self,
         StudioNetworkWorkbenchModule.self,
         StudioDiagnosticsConsoleModule.self,
@@ -27,6 +28,41 @@ extension MCWorkspaceModuleRegistry {
 
     static func standard() -> MCWorkspaceModuleRegistry {
         MCWorkspaceModuleRegistry(providers: standardProviders)
+    }
+}
+
+enum MCContainerRuntimeModule: MCWorkspaceModuleProvider {
+    static let moduleID = "containers.runtime"
+
+    static func register(into registry: MCWorkspaceModuleRegistry) {
+        registry.register(module: MCWorkspaceModuleDescriptor(
+            id: moduleID,
+            titleKey: "studio.module.containers_runtime.title",
+            subtitleKey: "studio.module.containers_runtime.subtitle",
+            systemImage: "shippingbox.fill",
+            order: 2,
+            availability: .available,
+            badge: { dependencies in
+                let running = dependencies.containerRuntime.runningContainerCount
+                return running > 0 ? running : nil
+            },
+            overviewMetric: { dependencies in
+                let runtime = dependencies.containerRuntime
+                let total = runtime.containers.count
+                let running = runtime.runningContainerCount
+                let imagesCount = runtime.images.count
+                return MCMetric(
+                    id: "containers.runtime",
+                    titleKey: "studio.module.containers_runtime.title",
+                    value: "\(running)/\(total)",
+                    captionKey: "studio.module.containers_runtime.imagesCount",
+                    captionValue: "\(imagesCount)",
+                    tone: running > 0 ? .positive : .neutral,
+                    systemImage: "shippingbox.fill"
+                )
+            },
+            makeDetail: { context in AnyView(MCContainerWorkspaceView(context: context)) }
+        ))
     }
 }
 

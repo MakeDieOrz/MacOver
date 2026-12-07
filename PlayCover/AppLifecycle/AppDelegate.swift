@@ -9,8 +9,10 @@ import Foundation
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let showLowPowerModeAlertKey = "ShowLowPowerModeAlert"
+    static let stopContainersOnQuitKey = "stopContainersOnQuit"
 
     let dependencies: PlayCoverDependencies
+    private var isStoppingContainersForTermination = false
 
     override convenience init() {
         let defaults: UserDefaults
@@ -87,6 +89,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !ProcessInfo.isRunningUnitTests else { return .terminateNow }
+        if isStoppingContainersForTermination {
+            return .terminateLater
+        }
+        let shouldStop = UserDefaults.standard.object(forKey: Self.stopContainersOnQuitKey) as? Bool ?? true
+        guard shouldStop else { return .terminateNow }
+
+        let active = (try? dependencies.containerRuntime.manager.listContainers(all: false)) ?? []
+        guard !active.isEmpty else { return .terminateNow }
+
+        isStoppingContainersForTermination = true
+        let runtime = dependencies.containerRuntime
+        Task { @MainActor in
+            await runtime.stopAllRunningContainers(timeoutSeconds: 25)
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {

@@ -27,6 +27,7 @@ struct StudioCommandBar: ToolbarContent {
 private struct StudioToolbarActions: View {
     @Environment(AppsVM.self) private var appsVM
     @Environment(AppNavigationState.self) private var navState
+    @Environment(MCContainerRuntimeCoordinator.self) private var containerRuntime: MCContainerRuntimeCoordinator?
     @Environment(UpdaterViewModel.self) private var updaterViewModel: UpdaterViewModel?
 
     let shell: StudioShellState
@@ -55,6 +56,14 @@ private struct StudioToolbarActions: View {
             Label("playapp.add", systemImage: "plus")
         }
         .help("playapp.add")
+        if containerRuntime?.isVPhoneInstalled == true {
+            Button {
+                navState.isInstallContainerIPASheetShown = true
+            } label: {
+                Label("studio.library.installToContainer", systemImage: "shippingbox.fill")
+            }
+            .help("studio.library.installToContainer")
+        }
         Button {
             navState.showInspector.toggle()
         } label: {

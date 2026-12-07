@@ -5,7 +5,7 @@
 //  Registry-driven glass navigation rail (replaces the 1.0-style sidebar list).
 //
 
-import PlayCoverSandbox
+import MacOverVPhone
 import SwiftUI
 
 struct StudioRail: View {
@@ -109,20 +109,20 @@ private struct StudioRailFooter: View {
     @Environment(AppNavigationState.self) private var navState
     @Environment(\.mcRailExpanded) private var isExpanded
 
-    @State private var signing: PrivilegePreFlightStatus?
+    @State private var vphoneReport: MCHostPreflightReport?
 
-    private var signingTone: MCTone {
-        guard let signing else { return .neutral }
-        if signing.sipDisabled && signing.amfiDisabledInRunningOS { return .info }
-        if signing.sipDisabled && signing.amfiDisabledInNVRAM { return .caution }
-        return .positive
+    private var runtimeTone: MCTone {
+        guard let vphoneReport else { return .neutral }
+        if vphoneReport.isReady { return .positive }
+        if vphoneReport.bundle == nil { return .positive }
+        return .info
     }
 
-    private var signingKey: String {
-        guard let signing else { return "studio.readiness.checking" }
-        if signing.sipDisabled && signing.amfiDisabledInRunningOS { return "signing.capsule.native" }
-        if signing.sipDisabled && signing.amfiDisabledInNVRAM { return "signing.capsule.reboot" }
-        return "signing.capsule.playchain"
+    private var runtimeKey: String {
+        guard let vphoneReport else { return "studio.readiness.checking" }
+        if vphoneReport.isReady { return "runtime.capsule.dualReady" }
+        if vphoneReport.bundle == nil { return "runtime.capsule.catalystReady" }
+        return "runtime.capsule.vphoneSetup"
     }
 
     var body: some View {
@@ -130,8 +130,8 @@ private struct StudioRailFooter: View {
             ? AnyLayout(HStackLayout(spacing: MCSpacing.xSmall))
             : AnyLayout(VStackLayout(spacing: MCSpacing.xSmall))
         layout {
-            footerButton("checkmark.shield.fill", titleKey: signingKey, tint: signingTone.color) {
-                navState.isSigningSetupShown = true
+            footerButton("checkmark.shield.fill", titleKey: runtimeKey, tint: runtimeTone.color) {
+                navState.isRuntimeSetupShown = true
             }
             SettingsLink {
                 StudioRailFooterIcon(systemImage: "gearshape", tint: Color.primary.opacity(0.78))
@@ -141,9 +141,10 @@ private struct StudioRailFooter: View {
             .accessibilityLabel(Text("studio.rail.settings"))
         }
         .frame(maxWidth: .infinity)
-        .task(id: navState.isSigningSetupShown) {
+        .task(id: navState.isRuntimeSetupShown) {
             guard !ProcessInfo.isRunningUnitTests else { return }
-            signing = await Task.detached(priority: .utility) { SystemConfig.preFlightStatus() }.value
+            let service = MCHostPreflightService()
+            vphoneReport = await service.check(runCLIPreflight: false)
         }
     }
 

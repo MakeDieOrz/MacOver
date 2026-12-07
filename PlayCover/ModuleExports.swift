@@ -1,3 +1,4 @@
+@_exported import MacOverVPhone
 @_exported import PlayCoverCore
 @_exported import PlayCoverInstaller
 @_exported import PlayCoverKeymapping

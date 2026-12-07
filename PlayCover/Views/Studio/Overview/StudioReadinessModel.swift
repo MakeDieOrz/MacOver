@@ -7,12 +7,12 @@
 
 import Foundation
 
-/// Signing posture reduced to what readiness cares about.
-enum StudioSigningPosture: Equatable {
+/// Dual-engine runtime posture reduced to what readiness cares about.
+enum MCRuntimePosture: Equatable {
     case checking
-    case playChain
-    case native
-    case rebootPending
+    case catalystAndVPhoneReady
+    case catalystOnly
+    case vphoneNeedsSetup
 }
 
 /// Inputs captured from live dependencies; kept as plain values so scoring is unit-testable.
@@ -22,7 +22,7 @@ struct StudioReadinessInput: Equatable {
     var appsOverPixelBudget = 0
     var playToolsInstalled: Bool?
     var appInApplicationsFolder = true
-    var signing: StudioSigningPosture = .checking
+    var runtimePosture: MCRuntimePosture = .checking
     var enabledSources = 0
     var invalidSources = 0
     var activityInProgress = false
@@ -59,7 +59,7 @@ struct StudioReadinessModel: Equatable {
         [
             runtimeCheck(input, locale: locale),
             locationCheck(input, locale: locale),
-            signingCheck(input, locale: locale),
+            runtimePostureCheck(input, locale: locale),
             compatibilityCheck(input, locale: locale),
             sourcesCheck(input, locale: locale),
             activityCheck(input, locale: locale)
@@ -99,26 +99,26 @@ struct StudioReadinessModel: Equatable {
         )
     }
 
-    private static func signingCheck(_ input: StudioReadinessInput, locale: Locale) -> MCStatusCheck {
+    private static func runtimePostureCheck(_ input: StudioReadinessInput, locale: Locale) -> MCStatusCheck {
         let tone: MCTone
         let detailKey: String
-        switch input.signing {
+        switch input.runtimePosture {
         case .checking:
             tone = .neutral
             detailKey = "studio.readiness.checking"
-        case .playChain:
+        case .catalystAndVPhoneReady:
             tone = .positive
-            detailKey = "signing.capsule.playchain"
-        case .native:
+            detailKey = "runtime.capsule.dualReady"
+        case .catalystOnly:
+            tone = .positive
+            detailKey = "runtime.capsule.catalystReady"
+        case .vphoneNeedsSetup:
             tone = .info
-            detailKey = "signing.capsule.native"
-        case .rebootPending:
-            tone = .caution
-            detailKey = "signing.capsule.reboot"
+            detailKey = "runtime.capsule.vphoneSetup"
         }
         return MCStatusCheck(
             id: "signing", titleKey: "studio.readiness.signing", detail: localized(detailKey, locale: locale),
-            tone: tone, systemImage: "signature"
+            tone: tone, systemImage: "checkmark.shield"
         )
     }
 

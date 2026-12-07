@@ -152,7 +152,8 @@ struct StudioShellChrome: ViewModifier {
                 guard trigger != nil else { return }
                 StudioIPAInstaller.selectAndInstall(dependencies)
             }
-            .background(signingSheetHost)
+            .background(runtimeSetupSheetHost)
+            .background(installContainerSheetHost)
             .background(keyCoverSheetHost)
             .background(updateSheetHost)
             .background(alertSheetHost)
@@ -170,10 +171,25 @@ struct StudioShellChrome: ViewModifier {
             }
     }
 
-    private var signingSheetHost: some View {
+    private var installContainerSheetHost: some View {
         @Bindable var navState = navState
-        return Color.clear.sheet(isPresented: $navState.isSigningSetupShown) {
-            SigningGuideView(isSigningSetupShown: $navState.isSigningSetupShown)
+        return Color.clear.sheet(isPresented: $navState.isInstallContainerIPASheetShown) {
+            MCInstallToContainerSheet(
+                isPresented: $navState.isInstallContainerIPASheetShown,
+                onOpenContainers: {
+                    shell.navigate(to: .module(MCContainerRuntimeModule.moduleID), navState: navState)
+                },
+                onInstalled: {
+                    shell.navigate(to: .library, navState: navState)
+                }
+            )
+        }
+    }
+
+    private var runtimeSetupSheetHost: some View {
+        @Bindable var navState = navState
+        return Color.clear.sheet(isPresented: $navState.isRuntimeSetupShown) {
+            MCHostPreflightView(isPresented: $navState.isRuntimeSetupShown)
         }
     }
 
@@ -187,7 +203,8 @@ struct StudioShellChrome: ViewModifier {
     }
 
     private var updateSheetHost: some View {
-        let blocked = navState.isSigningSetupShown
+        let blocked = navState.isRuntimeSetupShown
+            || navState.isInstallContainerIPASheetShown
             || keyCoverObserved.isKeyCoverUnlockingPromptShown
             || alertPresenter.activeRequest != nil
         return Color.clear.sheet(

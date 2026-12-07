@@ -4,6 +4,7 @@
 //
 
 import AppKit
+import MacOverVPhone
 import SwiftUI
 
 struct PlayCoverMenuView: Commands {
@@ -21,8 +22,8 @@ struct PlayCoverMenuView: Commands {
             }
             .keyboardShortcut("L", modifiers: [.command, .option])
 
-            Button("menubar.configSigning", systemImage: "signature") {
-                navState.isSigningSetupShown = true
+            Button("runtime.preflight.title", systemImage: "checkmark.shield") {
+                navState.isRuntimeSetupShown = true
             }
         }
     }
@@ -190,6 +191,7 @@ struct PlayCoverMenuBarExtraContent: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(PlayCoverDependencies.self) var dependencies
     @Environment(AppsVM.self) var appsVM
+    @Environment(MCContainerRuntimeCoordinator.self) var containerRuntime: MCContainerRuntimeCoordinator?
 
     private var runningApps: [PlayApp] {
         appsVM.apps.filter(\.isRunning)
@@ -217,6 +219,23 @@ struct PlayCoverMenuBarExtraContent: View {
                         }
                         .disabled(!app.isRunning || app.isBusy)
                     }
+                }
+            }
+        }
+
+        if let runtime = containerRuntime, !runtime.activeContainers.isEmpty {
+            Divider()
+            Section("containers.tab.containers") {
+                ForEach(runtime.activeContainers) { ctr in
+                    Menu("\(ctr.name) (\(ctr.state.rawValue))") {
+                        Button("containers.action.stop") {
+                            Task { await runtime.stopContainer(id: ctr.id) }
+                        }
+                        .disabled(runtime.isBusy)
+                    }
+                }
+                Button("containers.action.stopAll") {
+                    Task { await runtime.stopAllRunningContainers(timeoutSeconds: 25) }
                 }
             }
         }
