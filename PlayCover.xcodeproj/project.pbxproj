@@ -134,7 +134,14 @@
 		AA5100022F00003000623C15 /* AppNavigationState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110022F00003000623C15 /* AppNavigationState.swift */; };
 		AA5100042F00003000623C15 /* AppIconView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110042F00003000623C15 /* AppIconView.swift */; };
 		AA5100052F00003000623C15 /* GlassToastStack.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5110052F00003000623C15 /* GlassToastStack.swift */; };
-		AA51000C2F00003000623C15 /* SigningGuideView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51100C2F00003000623C15 /* SigningGuideView.swift */; };
+		AA72F8012F00080000623C15 /* MCHostPreflightView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F8022F00080000623C15 /* MCHostPreflightView.swift */; };
+		AA72F8212F00090000623C15 /* MCContainerWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F8222F00090000623C15 /* MCContainerWorkspaceView.swift */; };
+		AA72F8232F00090000623C15 /* MCContainerSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F8242F00090000623C15 /* MCContainerSheets.swift */; };
+		AA72F8252F00090000623C15 /* MCContainerRuntimeCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F8262F00090000623C15 /* MCContainerRuntimeCoordinator.swift */; };
+		AA72F8042F00080000623C15 /* MacOverCLIMain.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA72F8052F00080000623C15 /* MacOverCLIMain.swift */; };
+		AA72F8102F00080000623C15 /* MacOverVPhone in Frameworks */ = {isa = PBXBuildFile; productRef = AA72F8112F00080000623C15 /* MacOverVPhone */; };
+		AA72F8122F00080000623C15 /* MacOverVPhone in Frameworks */ = {isa = PBXBuildFile; productRef = AA72F8132F00080000623C15 /* MacOverVPhone */; };
+		AA72F8142F00080000623C15 /* PlayCoverCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA72F8152F00080000623C15 /* PlayCoverCore */; };
 		AA72A0212F00001000623C15 /* PlayCoverCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA72A0112F00001000623C15 /* PlayCoverCore */; };
 		AA72A0222F00001000623C15 /* PlayCoverMachO in Frameworks */ = {isa = PBXBuildFile; productRef = AA72A0122F00001000623C15 /* PlayCoverMachO */; };
 		AA72A0232F00001000623C15 /* PlayCoverKeymapping in Frameworks */ = {isa = PBXBuildFile; productRef = AA72A0132F00001000623C15 /* PlayCoverKeymapping */; };
@@ -221,6 +228,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = AA72C0402F00006000623C15;
 			remoteInfo = "macover-mcp";
+		};
+		AA72F8302F00080000623C15 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 8783CFEF26B8C52D00171041 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AA72F8402F00080000623C15;
+			remoteInfo = "macover-cli";
 		};
 /* End PBXContainerItemProxy section */
 
@@ -367,7 +381,10 @@
 		AA5110022F00003000623C15 /* AppNavigationState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNavigationState.swift; sourceTree = "<group>"; };
 		AA5110042F00003000623C15 /* AppIconView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppIconView.swift; sourceTree = "<group>"; };
 		AA5110052F00003000623C15 /* GlassToastStack.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassToastStack.swift; sourceTree = "<group>"; };
-		AA51100C2F00003000623C15 /* SigningGuideView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SigningGuideView.swift; sourceTree = "<group>"; };
+		AA72F8022F00080000623C15 /* MCHostPreflightView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCHostPreflightView.swift; sourceTree = "<group>"; };
+		AA72F8222F00090000623C15 /* MCContainerWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCContainerWorkspaceView.swift; sourceTree = "<group>"; };
+		AA72F8242F00090000623C15 /* MCContainerSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCContainerSheets.swift; sourceTree = "<group>"; };
+		AA72F8262F00090000623C15 /* MCContainerRuntimeCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCContainerRuntimeCoordinator.swift; sourceTree = "<group>"; };
 		AA72A0312F00001000623C15 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		AA72A0372F00001000623C15 /* PlayCoverDependencies.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayCoverDependencies.swift; sourceTree = "<group>"; };
 		AA72A0392F00001000623C15 /* MITMProxyCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MITMProxyCoordinator.swift; sourceTree = "<group>"; };
@@ -393,6 +410,8 @@
 		AA72C0142F00006000623C15 /* MCPSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPSettingsView.swift; sourceTree = "<group>"; };
 		AA72C0152F00006000623C15 /* MacOverMCPMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacOverMCPMain.swift; sourceTree = "<group>"; };
 		AA72C0162F00006000623C15 /* macover-mcp */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "macover-mcp"; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA72F8052F00080000623C15 /* MacOverCLIMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacOverCLIMain.swift; sourceTree = "<group>"; };
+		AA72F8072F00080000623C15 /* macover-cli */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "macover-cli"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -412,6 +431,7 @@
 				AA72A0272F00001000623C15 /* PlayCoverInstaller in Frameworks */,
 				AA72C0052F00006000623C15 /* PlayCoverMCP in Frameworks */,
 				AA72D0052F00007000623C15 /* PlayCoverTelemetry in Frameworks */,
+				AA72F8102F00080000623C15 /* MacOverVPhone in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -445,6 +465,15 @@
 				AA72C0072F00006000623C15 /* PlayCoverMCP in Frameworks */,
 				AA72C0082F00006000623C15 /* PlayCoverCore in Frameworks */,
 				AA72C0092F00006000623C15 /* PlayCoverMachO in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA72F8422F00080000623C15 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA72F8122F00080000623C15 /* MacOverVPhone in Frameworks */,
+				AA72F8142F00080000623C15 /* PlayCoverCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -653,7 +682,7 @@
 				365AFB0728847B75008B3542 /* Sparkle.swift */,
 				AA5120012F00003000623C15 /* Root */,
 				AA5120022F00003000623C15 /* Components */,
-				AA5120052F00003000623C15 /* Signing */,
+				AA72F8032F00080000623C15 /* Runtime */,
 				36B26B95288C722500859EFD /* Settings */,
 				B6603E1228E2257800DEFA3F /* Uninstaller.swift */,
 				ABDAD80529893CF900DC164F /* KeyCoverSetupViews.swift */,
@@ -713,6 +742,7 @@
 				6EE8264F28E8AB2B003935BC /* DownloadVM.swift */,
 				6E66B0BE289DE6240099B907 /* StoreVM.swift */,
 				53F4D29F26C43C690020167C /* Log.swift */,
+				AA72F8262F00090000623C15 /* MCContainerRuntimeCoordinator.swift */,
 			);
 			path = ViewModel;
 			sourceTree = "<group>";
@@ -764,12 +794,22 @@
 			path = Components;
 			sourceTree = "<group>";
 		};
-		AA5120052F00003000623C15 /* Signing */ = {
+		AA72F8032F00080000623C15 /* Runtime */ = {
 			isa = PBXGroup;
 			children = (
-				AA51100C2F00003000623C15 /* SigningGuideView.swift */,
+				AA72F8022F00080000623C15 /* MCHostPreflightView.swift */,
+				AA72F8222F00090000623C15 /* MCContainerWorkspaceView.swift */,
+				AA72F8242F00090000623C15 /* MCContainerSheets.swift */,
 			);
-			path = Signing;
+			path = Runtime;
+			sourceTree = "<group>";
+		};
+		AA72F8062F00080000623C15 /* MacOverCLI */ = {
+			isa = PBXGroup;
+			children = (
+				AA72F8052F00080000623C15 /* MacOverCLIMain.swift */,
+			);
+			path = MacOverCLI;
 			sourceTree = "<group>";
 		};
 		8783CFEE26B8C52D00171041 = {
@@ -780,6 +820,7 @@
 				8783CFF926B8C52D00171041 /* PlayCover */,
 				AA72B0152F00002000623C15 /* PlayCoverHelper */,
 				AA72C0172F00006000623C15 /* PlayCoverMCPCLI */,
+				AA72F8062F00080000623C15 /* MacOverCLI */,
 				AA71A05E2F00000500623C15 /* PlayCoverMachOTests */,
 				AA71A05F2F00000500623C15 /* PlayCoverCoreTests */,
 				AA71A0202F00000200623C15 /* PlayTools.xcodeproj */,
@@ -839,6 +880,7 @@
 				8783CFF726B8C52D00171041 /* MacOver.app */,
 				AA72B0142F00002000623C15 /* PlayCoverHelper */,
 				AA72C0162F00006000623C15 /* macover-mcp */,
+				AA72F8072F00080000623C15 /* macover-cli */,
 				AA71A0522F00000500623C15 /* PlayCoverMachOTests.xctest */,
 				AA71A0532F00000500623C15 /* PlayCoverCoreTests.xctest */,
 			);
@@ -935,6 +977,7 @@
 				AA71A0282F00000200623C15 /* Embed PlayTools */,
 				AA72B0602F00002000623C15 /* Embed Privileged Helper */,
 				AA72C0602F00006000623C15 /* Embed MCP CLI */,
+				AA72F8602F00080000623C15 /* Embed MacOver CLI */,
 				AAC28F222899A05B005057FB /* Codesign sparkle */,
 				36E7AB27288A0B64004C0C3A /* SwiftLint */,
 			);
@@ -944,6 +987,7 @@
 				AA71A0252F00000200623C15 /* PBXTargetDependency */,
 				AA72B0312F00002000623C15 /* PBXTargetDependency */,
 				AA72C0312F00006000623C15 /* PBXTargetDependency */,
+				AA72F8312F00080000623C15 /* PBXTargetDependency */,
 			);
 			name = PlayCover;
 			packageProductDependencies = (
@@ -958,6 +1002,7 @@
 				AA72A0172F00001000623C15 /* PlayCoverInstaller */,
 				AA72C0212F00006000623C15 /* PlayCoverMCP */,
 				AA72D0212F00007000623C15 /* PlayCoverTelemetry */,
+				AA72F8112F00080000623C15 /* MacOverVPhone */,
 			);
 			productName = PlayCover;
 			productReference = 8783CFF726B8C52D00171041 /* MacOver.app */;
@@ -1040,6 +1085,26 @@
 			productReference = AA72C0162F00006000623C15 /* macover-mcp */;
 			productType = "com.apple.product-type.tool";
 		};
+		AA72F8402F00080000623C15 /* macover-cli */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA72F8502F00080000623C15 /* Build configuration list for PBXNativeTarget "macover-cli" */;
+			buildPhases = (
+				AA72F8412F00080000623C15 /* Sources */,
+				AA72F8422F00080000623C15 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = "macover-cli";
+			packageProductDependencies = (
+				AA72F8132F00080000623C15 /* MacOverVPhone */,
+				AA72F8152F00080000623C15 /* PlayCoverCore */,
+			);
+			productName = "macover-cli";
+			productReference = AA72F8072F00080000623C15 /* macover-cli */;
+			productType = "com.apple.product-type.tool";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -1066,6 +1131,9 @@
 						CreatedOnToolsVersion = 15.0;
 					};
 					AA72C0402F00006000623C15 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+					AA72F8402F00080000623C15 = {
 						CreatedOnToolsVersion = 15.0;
 					};
 				};
@@ -1117,6 +1185,7 @@
 				8783CFF626B8C52D00171041 /* PlayCover */,
 				AA72B0402F00002000623C15 /* PlayCoverHelper */,
 				AA72C0402F00006000623C15 /* macover-mcp */,
+				AA72F8402F00080000623C15 /* macover-cli */,
 				AA71A06A2F00000500623C15 /* PlayCoverMachOTests */,
 				AA71A06B2F00000500623C15 /* PlayCoverCoreTests */,
 			);
@@ -1222,7 +1291,6 @@
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverSandbox/EntitlementsComposer.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverSandbox/HelperSecurityValidator.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverSandbox/PlayCoverHelperProtocol.swift",
-				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverSandbox/SystemConfig.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverUI/AlertPresenter.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverUI/InstallVM.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverUI/ModifierKeyObserver.swift",
@@ -1253,6 +1321,21 @@
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverTelemetry/TelemetryModels.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/PlayCoverTelemetry/TelemetryStore.swift",
 				"$(SRCROOT)/Packages/PlayCoverModules/Sources/macover-mcp/main.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/MacOverVPhone/MCContainerBackendDriver.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/MacOverVPhone/MCContainerManager.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/MacOverVPhone/MCContainerModels.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/MacOverVPhone/MCContainerStore.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/MacOverVPhone/MCCoverfileBuilder.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/MacOverVPhone/MCCoverfileParser.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/MacOverVPhone/MCHostPreflightService.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/MacOverVPhone/MCIPASliceNormalizer.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/MacOverVPhone/MCVPhoneCLIExecutor.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/MacOverVPhone/MCVPhoneDaemonClient.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/MacOverVPhone/MCVPhoneSocketClient.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/MacOverVPhone/MCVPhoneToolchainManager.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/MacOverVPhone/MacOverCLIRunner.swift",
+				"$(SRCROOT)/Packages/PlayCoverModules/Sources/macover/main.swift",
+				"$(SRCROOT)/MacOverCLI/MacOverCLIMain.swift",
 				"$(SRCROOT)/PlayCover/Views/DesignSystem/MCBudgetMeter.swift",
 				"$(SRCROOT)/PlayCover/Views/DesignSystem/MCButtonStyles.swift",
 				"$(SRCROOT)/PlayCover/Views/DesignSystem/MCCharts.swift",
@@ -1337,6 +1420,7 @@
 				"$(SRCROOT)/PlayCover/ViewModel/DownloadVM.swift",
 				"$(SRCROOT)/PlayCover/ViewModel/KeymapViewVM.swift",
 				"$(SRCROOT)/PlayCover/ViewModel/Log.swift",
+				"$(SRCROOT)/PlayCover/ViewModel/MCContainerRuntimeCoordinator.swift",
 				"$(SRCROOT)/PlayCover/ViewModel/StoreVM.swift",
 				"$(SRCROOT)/PlayCover/Views/Components/AppIconView.swift",
 				"$(SRCROOT)/PlayCover/Views/Components/GlassToastStack.swift",
@@ -1362,7 +1446,9 @@
 				"$(SRCROOT)/PlayCover/Views/Settings/UninstallSettings.swift",
 				"$(SRCROOT)/PlayCover/Views/Settings/UpdateSettings.swift",
 				"$(SRCROOT)/PlayCover/Views/Settings/GitHubUpdateSheet.swift",
-				"$(SRCROOT)/PlayCover/Views/Signing/SigningGuideView.swift",
+				"$(SRCROOT)/PlayCover/Views/Runtime/MCHostPreflightView.swift",
+				"$(SRCROOT)/PlayCover/Views/Runtime/MCContainerWorkspaceView.swift",
+				"$(SRCROOT)/PlayCover/Views/Runtime/MCContainerSheets.swift",
 				"$(SRCROOT)/PlayCover/Views/Sparkle.swift",
 				"$(SRCROOT)/PlayCover/Views/Uninstaller.swift",
 				"$(SRCROOT)/PlayCover/Views/Studio/Library/StudioAppCard.swift",
@@ -1477,6 +1563,27 @@
 			shellPath = /bin/zsh;
 			shellScript = "set -euo pipefail\n\nSRC_BIN=\"${BUILT_PRODUCTS_DIR}/macover-mcp\"\nDST_DIR=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/MacOS\"\nDST_BIN=\"${DST_DIR}/macover-mcp\"\n\nif [ ! -f \"${SRC_BIN}\" ]; then\n  echo \"error: macover-mcp binary missing at ${SRC_BIN}\" >&2\n  exit 1\nfi\n\nmkdir -p \"${DST_DIR}\" \"${DERIVED_FILE_DIR}\"\nditto \"${SRC_BIN}\" \"${DST_BIN}\"\nchmod 755 \"${DST_BIN}\"\n\ntouch \"${DST_BIN}\" \"${DERIVED_FILE_DIR}/embed_mcp_cli.stamp\"\n";
 		};
+		AA72F8602F00080000623C15 /* Embed MacOver CLI */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/macover-cli",
+			);
+			name = "Embed MacOver CLI";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/MacOS/macover-cli",
+				"$(DERIVED_FILE_DIR)/embed_macover_cli.stamp",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/zsh;
+			shellScript = "set -euo pipefail\n\nSRC_BIN=\"${BUILT_PRODUCTS_DIR}/macover-cli\"\nDST_DIR=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/MacOS\"\nDST_BIN=\"${DST_DIR}/macover-cli\"\n\nif [ ! -f \"${SRC_BIN}\" ]; then\n  echo \"error: macover-cli binary missing at ${SRC_BIN}\" >&2\n  exit 1\nfi\n\nmkdir -p \"${DST_DIR}\" \"${DERIVED_FILE_DIR}\"\nditto \"${SRC_BIN}\" \"${DST_BIN}\"\nchmod 755 \"${DST_BIN}\"\n\ntouch \"${DST_BIN}\" \"${DERIVED_FILE_DIR}/embed_macover_cli.stamp\"\n";
+		};
 		AAC28F222899A05B005057FB /* Codesign sparkle */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;
@@ -1490,10 +1597,12 @@
 				"$(BUILT_PRODUCTS_DIR)/$(FRAMEWORKS_FOLDER_PATH)/Sparkle.framework/Versions/B/Sparkle",
 				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Library/HelperTools/PlayCoverHelper",
 				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/MacOS/macover-mcp",
+				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/MacOS/macover-cli",
 				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/BuiltInPlugins/CoverUseBridge/CoverUseBridge.dylib",
 				"$(DERIVED_FILE_DIR)/embed_playtools.stamp",
 				"$(DERIVED_FILE_DIR)/embed_helper.stamp",
 				"$(DERIVED_FILE_DIR)/embed_mcp_cli.stamp",
+				"$(DERIVED_FILE_DIR)/embed_macover_cli.stamp",
 			);
 			name = "Codesign sparkle";
 			outputFileListPaths = (
@@ -1503,7 +1612,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -euo pipefail\n\nIDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY_NAME:-}\"\nRAW_IDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY:-}\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" != \"YES\" ] || [ -z \"${RAW_IDENTITY}\" ] || [ \"${RAW_IDENTITY}\" = \"-\" ] || [ -z \"${IDENTITY}\" ] || [ \"${IDENTITY}\" = \"-\" ] || [ \"${IDENTITY}\" = \"Sign to Run Locally\" ]; then\n    echo \"Skipping Codesign sparkle (CODE_SIGNING_ALLOWED=${CODE_SIGNING_ALLOWED:-NO}, identity='${IDENTITY}', raw='${RAW_IDENTITY}')\"\n    mkdir -p \"${DERIVED_FILE_DIR}\"\n    touch \"${DERIVED_FILE_DIR}/codesign_sparkle.stamp\"\n    exit 0\nfi\n\necho \"Signing identity ${IDENTITY}\"\nFW_DIR=\"${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}\"\nHELPER_BIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/Library/HelperTools/PlayCoverHelper\"\nMCP_BIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/MacOS/macover-mcp\"\nBRIDGE_BIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/Resources/BuiltInPlugins/CoverUseBridge/CoverUseBridge.dylib\"\n\ntest -x \"${HELPER_BIN}\"\ntest -x \"${MCP_BIN}\"\ntest -f \"${BRIDGE_BIN}\"\n\ncodesign --verbose --force -o runtime --sign \"${IDENTITY}\" \"${HELPER_BIN}\"\ncodesign --verbose --force -o runtime --sign \"${IDENTITY}\" \"${MCP_BIN}\"\ncodesign --verbose --force --sign \"${IDENTITY}\" \"${BRIDGE_BIN}\"\n\ncodesign --verbose --force --deep --sign \"${IDENTITY}\" \"${FW_DIR}/PlayTools.framework/PlugIns/AKInterface.bundle\"\ncodesign --verbose --force --deep --sign \"${IDENTITY}\" \"${FW_DIR}/PlayTools.framework\"\n\nLOCATION=\"${FW_DIR}/Sparkle.framework\"\nif [ -d \"${LOCATION}\" ]; then\n    echo \"Sparkle Signing location ${LOCATION}\"\n    codesign -f -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/Autoupdate\"\n    codesign -f -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/Updater.app\"\n    codesign -f -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/XPCServices/Downloader.xpc\"\n    codesign -f -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/XPCServices/Installer.xpc\"\n    codesign -f -o runtime -s \"${IDENTITY}\" \"${LOCATION}\"\nfi\n\nmkdir -p \"${DERIVED_FILE_DIR}\"\ntouch \"${DERIVED_FILE_DIR}/codesign_sparkle.stamp\"\n";
+			shellScript = "set -euo pipefail\n\nIDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY_NAME:-}\"\nRAW_IDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY:-}\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" != \"YES\" ] || [ -z \"${RAW_IDENTITY}\" ] || [ \"${RAW_IDENTITY}\" = \"-\" ] || [ -z \"${IDENTITY}\" ] || [ \"${IDENTITY}\" = \"-\" ] || [ \"${IDENTITY}\" = \"Sign to Run Locally\" ]; then\n    echo \"Skipping Codesign sparkle (CODE_SIGNING_ALLOWED=${CODE_SIGNING_ALLOWED:-NO}, identity='${IDENTITY}', raw='${RAW_IDENTITY}')\"\n    mkdir -p \"${DERIVED_FILE_DIR}\"\n    touch \"${DERIVED_FILE_DIR}/codesign_sparkle.stamp\"\n    exit 0\nfi\n\necho \"Signing identity ${IDENTITY}\"\nFW_DIR=\"${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}\"\nHELPER_BIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/Library/HelperTools/PlayCoverHelper\"\nMCP_BIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/MacOS/macover-mcp\"\nCLI_BIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/MacOS/macover-cli\"\nBRIDGE_BIN=\"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/Resources/BuiltInPlugins/CoverUseBridge/CoverUseBridge.dylib\"\n\ntest -x \"${HELPER_BIN}\"\ntest -x \"${MCP_BIN}\"\ntest -x \"${CLI_BIN}\"\ntest -f \"${BRIDGE_BIN}\"\n\ncodesign --verbose --force -o runtime --sign \"${IDENTITY}\" \"${HELPER_BIN}\"\ncodesign --verbose --force -o runtime --sign \"${IDENTITY}\" \"${MCP_BIN}\"\ncodesign --verbose --force -o runtime --sign \"${IDENTITY}\" \"${CLI_BIN}\"\ncodesign --verbose --force --sign \"${IDENTITY}\" \"${BRIDGE_BIN}\"\n\ncodesign --verbose --force --deep --sign \"${IDENTITY}\" \"${FW_DIR}/PlayTools.framework/PlugIns/AKInterface.bundle\"\ncodesign --verbose --force --deep --sign \"${IDENTITY}\" \"${FW_DIR}/PlayTools.framework\"\n\nLOCATION=\"${FW_DIR}/Sparkle.framework\"\nif [ -d \"${LOCATION}\" ]; then\n    echo \"Sparkle Signing location ${LOCATION}\"\n    codesign -f -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/Autoupdate\"\n    codesign -f -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/Updater.app\"\n    codesign -f -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/XPCServices/Downloader.xpc\"\n    codesign -f -o runtime -s \"${IDENTITY}\" \"${LOCATION}/Versions/B/XPCServices/Installer.xpc\"\n    codesign -f -o runtime -s \"${IDENTITY}\" \"${LOCATION}\"\nfi\n\nmkdir -p \"${DERIVED_FILE_DIR}\"\ntouch \"${DERIVED_FILE_DIR}/codesign_sparkle.stamp\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -1561,7 +1670,10 @@
 				AA5100022F00003000623C15 /* AppNavigationState.swift in Sources */,
 				AA5100042F00003000623C15 /* AppIconView.swift in Sources */,
 				AA5100052F00003000623C15 /* GlassToastStack.swift in Sources */,
-				AA51000C2F00003000623C15 /* SigningGuideView.swift in Sources */,
+				AA72F8012F00080000623C15 /* MCHostPreflightView.swift in Sources */,
+				AA72F8212F00090000623C15 /* MCContainerWorkspaceView.swift in Sources */,
+				AA72F8232F00090000623C15 /* MCContainerSheets.swift in Sources */,
+				AA72F8252F00090000623C15 /* MCContainerRuntimeCoordinator.swift in Sources */,
 				BB11D637DCEE2349B4845917 /* StudioSourceManagerPopover.swift in Sources */,
 				BB11DAE9CDEA7B2342A700FD /* StudioAppContextMenu.swift in Sources */,
 				BB113816DD8E54900367AD31 /* StudioTrafficViews.swift in Sources */,
@@ -1683,6 +1795,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AA72F8412F00080000623C15 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA72F8042F00080000623C15 /* MacOverCLIMain.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -1710,6 +1830,11 @@
 			isa = PBXTargetDependency;
 			target = AA72C0402F00006000623C15 /* macover-mcp */;
 			targetProxy = AA72C0302F00006000623C15 /* PBXContainerItemProxy */;
+		};
+		AA72F8312F00080000623C15 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AA72F8402F00080000623C15 /* macover-cli */;
+			targetProxy = AA72F8302F00080000623C15 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1995,6 +2120,51 @@
 			};
 			name = Nightly;
 		};
+		AA72F8512F00080000623C15 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = AA71A0422F00000400623C15 /* App.xcconfig */;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				ENABLE_HARDENED_RUNTIME = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = app.makedie.MacOver.CLI;
+				PRODUCT_NAME = "macover-cli";
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		AA72F8522F00080000623C15 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = AA71A0422F00000400623C15 /* App.xcconfig */;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "Developer ID Application";
+				CODE_SIGN_STYLE = Manual;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = app.makedie.MacOver.CLI;
+				PRODUCT_NAME = "macover-cli";
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		AA72F8532F00080000623C15 /* Nightly */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = AA71A0422F00000400623C15 /* App.xcconfig */;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "Developer ID Application";
+				CODE_SIGN_STYLE = Manual;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = app.makedie.MacOver.CLI;
+				PRODUCT_NAME = "macover-cli";
+				SKIP_INSTALL = YES;
+			};
+			name = Nightly;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -2054,6 +2224,16 @@
 				AA72C0512F00006000623C15 /* Debug */,
 				AA72C0522F00006000623C15 /* Release */,
 				AA72C0532F00006000623C15 /* Nightly */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA72F8502F00080000623C15 /* Build configuration list for PBXNativeTarget "macover-cli" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA72F8512F00080000623C15 /* Debug */,
+				AA72F8522F00080000623C15 /* Release */,
+				AA72F8532F00080000623C15 /* Nightly */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
@@ -2167,6 +2347,21 @@
 			isa = XCSwiftPackageProductDependency;
 			package = AA72A0012F00001000623C15 /* XCLocalSwiftPackageReference "Packages/PlayCoverModules" */;
 			productName = PlayCoverTelemetry;
+		};
+		AA72F8112F00080000623C15 /* MacOverVPhone */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA72A0012F00001000623C15 /* XCLocalSwiftPackageReference "Packages/PlayCoverModules" */;
+			productName = MacOverVPhone;
+		};
+		AA72F8132F00080000623C15 /* MacOverVPhone */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA72A0012F00001000623C15 /* XCLocalSwiftPackageReference "Packages/PlayCoverModules" */;
+			productName = MacOverVPhone;
+		};
+		AA72F8152F00080000623C15 /* PlayCoverCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA72A0012F00001000623C15 /* XCLocalSwiftPackageReference "Packages/PlayCoverModules" */;
+			productName = PlayCoverCore;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import MacOverVPhone
 import PlayCoverCore
 import PlayCoverMCP
 import PlayCoverUI
@@ -96,6 +97,7 @@ private final class StudioFixture {
             .environment(deps.mcpCoordinator)
             .environment(deps.mcpPreferences)
             .environment(deps.mcpExtensionStore)
+            .environment(deps.containerRuntime)
             .environment(navState)
             .environment(\.locale, Locale(identifier: "en"))
     }
@@ -245,13 +247,16 @@ struct StudioUITests {
         }
         let sidebarIDs = registry.sidebarModules(in: .modules).map(\.id)
         #expect(sidebarIDs == [
+            MCContainerRuntimeModule.moduleID,
             StudioTelemetryMonitorModule.moduleID,
             StudioNetworkWorkbenchModule.moduleID,
             StudioDiagnosticsConsoleModule.moduleID,
             StudioMCPServerModule.moduleID
         ])
         #expect(registry.drawerSlots.map(\.id) == ["core.activity", "core.traffic"])
-        #expect(registry.dockItems.map(\.id) == ["core.running", "core.activity", "core.mcp", "core.mitm"])
+        #expect(registry.dockItems.map(\.id) == [
+            "core.running", "core.containers", "core.activity", "core.mcp", "core.mitm"
+        ])
         #expect(registry.commandSources.map(\.id) == ["core.navigation", "core.apps", "core.actions"])
         #expect(registry.settingsSlots.map(\.id) == ["studio.workspace"])
     }
@@ -291,19 +296,26 @@ struct StudioUITests {
     func readinessModelScoresHealthyAndDegradedSystems() {
         let healthy = StudioReadinessModel(input: StudioReadinessInput(
             installedApps: 3, playToolsInstalled: true, appInApplicationsFolder: true,
-            signing: .playChain, enabledSources: 1
+            runtimePosture: .catalystAndVPhoneReady, enabledSources: 1
         ))
         #expect(healthy.score == 1)
         #expect(healthy.tone == .positive)
         #expect(healthy.attentionCount == 0)
         #expect(healthy.headlineKey == "studio.readiness.headline.ready")
 
+        let catalystOnly = StudioReadinessModel(input: StudioReadinessInput(
+            installedApps: 2, playToolsInstalled: true, appInApplicationsFolder: true,
+            runtimePosture: .catalystOnly, enabledSources: 1
+        ))
+        #expect(catalystOnly.tone == .positive)
+        #expect(catalystOnly.attentionCount == 0)
+
         let degraded = StudioReadinessModel(input: StudioReadinessInput(
             installedApps: 3, appsMissingPlayTools: 1, playToolsInstalled: false,
-            appInApplicationsFolder: false, signing: .rebootPending, enabledSources: 2, invalidSources: 1
+            appInApplicationsFolder: false, runtimePosture: .vphoneNeedsSetup, enabledSources: 2, invalidSources: 1
         ))
         #expect(degraded.tone == .critical)
-        #expect(degraded.attentionCount == 5)
+        #expect(degraded.attentionCount == 4)
         #expect(degraded.score < healthy.score)
         #expect(degraded.checks.count == 6)
     }
@@ -333,6 +345,9 @@ struct StudioUITests {
         fixture.navState.sidebarDestination = .storeAll
         shell.adopt(from: fixture.navState)
         #expect(shell.destination == .store(nil))
+        #expect(StudioLibraryScope.all.includes(fixture.apps[0]))
+        #expect(StudioLibraryScope.native.includes(fixture.apps[0]))
+        #expect(!StudioLibraryScope.container.includes(fixture.apps[0]))
         #expect(StudioLibraryScope.attention.includes(fixture.apps[1]))
         #expect(StudioLibraryScope.strict.includes(fixture.apps[2]))
         #expect(!StudioLibraryScope.running.includes(fixture.apps[1]))
@@ -367,6 +382,7 @@ struct StudioUITests {
             ("library_cards", .library, .cards),
             ("library_telemetry", .library, .telemetry),
             ("store", .store(nil), .cards),
+            ("module_containers", .module(MCContainerRuntimeModule.moduleID), .cards),
             ("module_monitor", .module(StudioTelemetryMonitorModule.moduleID), .cards),
             ("module_network", .module(StudioNetworkWorkbenchModule.moduleID), .cards),
             ("module_diagnostics", .module(StudioDiagnosticsConsoleModule.moduleID), .cards),
@@ -509,6 +525,238 @@ struct StudioUITests {
         #expect(coordinator.recentToolCalls.last?.isError == (total - 1).isMultiple(of: 2))
     }
 
+    @Test
+    func containerRuntimeCoordinatorManagesLifecycleAndRendersWorkspace() async throws {
+        let fixture = try StudioFixture()
+        defer { fixture.cleanup() }
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MCUIContainer-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let vphoneRoot = tempRoot.appendingPathComponent("vphone", isDirectory: true)
+        let runtimeRoot = tempRoot.appendingPathComponent("runtime", isDirectory: true)
+        let toolchain = MCVPhoneToolchainManager(
+            config: MCVPhoneToolchainConfig(runtimeRootURL: runtimeRoot, vphoneRootURL: vphoneRoot),
+            environment: [:],
+            homeDirectory: tempRoot,
+            systemLaunchpadBundlesDirectory: tempRoot.appendingPathComponent("empty-bundles", isDirectory: true)
+        )
+        let driver = OfflineUIStubDriver(vphoneRootURL: vphoneRoot)
+        let manager = MCContainerManager(
+            toolchain: toolchain,
+            store: MCContainerStore(runtimeRootURL: runtimeRoot),
+            driver: driver,
+            preflightService: MCHostPreflightService(toolchain: toolchain),
+            allocatePort: { 19_200 },
+            generateToken: { String(repeating: "c", count: 64) }
+        )
+        let coordinator = MCContainerRuntimeCoordinator(manager: manager, autoLoad: false)
+
+        let image = await coordinator.pullImage(MCImagePullInput(spec: "ios:26.2-jb", tag: "ui:v1"))
+        #expect(image != nil)
+        let ctr = await coordinator.runContainer(options: MCContainerRunOptions(
+            createOptions: MCContainerCreateOptions(imageReference: "ui:v1", name: "ui-ctr")
+        ))
+        #expect(ctr?.state == .running)
+        #expect(coordinator.runningContainerCount == 1)
+
+        if let cid = ctr?.id {
+            await coordinator.pauseContainer(id: cid)
+            #expect(coordinator.containers.first { $0.id == cid }?.state == .paused)
+            await coordinator.unpauseContainer(id: cid)
+            #expect(coordinator.containers.first { $0.id == cid }?.state == .running)
+            await coordinator.loadLogs(containerID: cid, crashesOnly: false)
+            #expect(!coordinator.selectedLogs.isEmpty)
+            await coordinator.stopContainer(id: cid)
+            #expect(coordinator.runningContainerCount == 0)
+            await coordinator.createCheckpoint(containerID: cid, name: "snap1")
+            #expect(coordinator.snapshotsByContainerID[cid]?.first?.name == "snap1")
+            let committed = await coordinator.commitContainer(id: cid, newTag: "ui:committed")
+            #expect(committed != nil)
+        }
+
+        let syntheticIPA = tempRoot.appendingPathComponent("Synthetic.ipa")
+        try Data("zip-stub".utf8).write(to: syntheticIPA)
+        let installedApp = await coordinator.installIPAIntoLibrary(
+            ipaURL: syntheticIPA,
+            targetContainerID: nil,
+            isolatedContainer: false,
+            baseImageRef: "ui:v1"
+        )
+        #expect(installedApp != nil)
+        #expect(coordinator.installedApps.count == 1)
+        if let installedApp {
+            await coordinator.launchLibraryContainerApp(installedApp)
+            #expect(coordinator.container(for: installedApp)?.state == .running)
+        }
+
+        let shell = StudioShellState(userDefaults: fixture.defaults)
+        let libraryView = fixture.inject(
+            StudioLibraryView(shell: shell)
+                .environment(coordinator)
+        )
+        assertRendered(
+            libraryView,
+            StudioRenderSpec(
+                name: "library_with_container_apps",
+                size: NSSize(width: 1120, height: 760),
+                appearance: .darkAqua
+            )
+        )
+
+        if let installedApp {
+            await coordinator.uninstallLibraryContainerApp(installedApp, removeDedicatedContainer: false)
+            #expect(coordinator.installedApps.isEmpty)
+        }
+
+        shell.navigate(to: .module(MCContainerRuntimeModule.moduleID), navState: fixture.navState)
+        let ctx = MCWorkspaceModuleContext(
+            dependencies: fixture.deps,
+            navigate: { _ in },
+            openWorkbench: { _, _ in }
+        )
+        let workspaceView = fixture.inject(
+            MCContainerWorkspaceView(context: ctx)
+                .environment(coordinator)
+        )
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            assertRendered(
+                workspaceView,
+                StudioRenderSpec(
+                    name: "containers_workspace_\(appearance.rawValue)",
+                    size: NSSize(width: 1120, height: 760),
+                    appearance: appearance
+                )
+            )
+        }
+    }
+
+    @Test
+    func missingVPhoneHidesContainerCommandsAndStoppingDedicatedAppStopsContainer() async throws {
+        let fixture = try StudioFixture()
+        defer { fixture.cleanup() }
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MCUIMissingVPhone-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let vphoneRoot = tempRoot.appendingPathComponent("vphone", isDirectory: true)
+        let runtimeRoot = tempRoot.appendingPathComponent("runtime", isDirectory: true)
+        let toolchain = MCVPhoneToolchainManager(
+            config: MCVPhoneToolchainConfig(runtimeRootURL: runtimeRoot, vphoneRootURL: vphoneRoot),
+            environment: [:],
+            homeDirectory: tempRoot,
+            systemLaunchpadBundlesDirectory: tempRoot.appendingPathComponent("no-bundles", isDirectory: true)
+        )
+        let driver = OfflineUIStubDriver(vphoneRootURL: vphoneRoot)
+        let manager = MCContainerManager(
+            toolchain: toolchain,
+            store: MCContainerStore(runtimeRootURL: runtimeRoot),
+            driver: driver,
+            preflightService: MCHostPreflightService(toolchain: toolchain),
+            allocatePort: { 19_250 },
+            generateToken: { String(repeating: "d", count: 64) }
+        )
+        let coordinator = MCContainerRuntimeCoordinator(manager: manager, autoLoad: false)
+        await coordinator.refreshAll(runCLIPreflight: false, reconcile: false)
+        #expect(!coordinator.isVPhoneInstalled)
+
+        let shell = StudioShellState(userDefaults: fixture.defaults)
+        let registry = MCWorkspaceModuleRegistry.standard()
+        let cmdCtx = MCCommandContext(
+            dependencies: fixture.deps,
+            navState: fixture.navState,
+            modules: registry.modules,
+            locale: Locale(identifier: "en"),
+            navigate: { _ in },
+            openApp: { _ in },
+            openSettings: {}
+        )
+        let actionIDs = StudioCoreCommands.actionCommands(cmdCtx).map(\.id)
+        #expect(!actionIDs.contains("action.installContainerIPA"))
+
+        let libraryNoVPhone = fixture.inject(
+            StudioLibraryView(shell: shell)
+                .environment(coordinator)
+        )
+        assertRendered(
+            libraryNoVPhone,
+            StudioRenderSpec(name: "library_without_vphone", size: NSSize(width: 1120, height: 760), appearance: .aqua)
+        )
+
+        let sheetNoVPhone = fixture.inject(
+            MCInstallToContainerSheet(
+                isPresented: .constant(true),
+                onOpenContainers: {},
+                onInstalled: {}
+            )
+            .environment(coordinator)
+        )
+        assertRendered(
+            sheetNoVPhone,
+            StudioRenderSpec(
+                name: "install_sheet_without_vphone",
+                size: NSSize(width: 520, height: 480),
+                appearance: .aqua
+            )
+        )
+
+        // Stopping a dedicated-container app also stops its dedicated container
+        let syntheticIPA = tempRoot.appendingPathComponent("Dedicated.ipa")
+        try Data("zip-stub".utf8).write(to: syntheticIPA)
+        _ = await coordinator.pullImage(MCImagePullInput(spec: "ios:26.2-jb", tag: "ui:base"))
+        let dedicatedApp = await coordinator.installIPAIntoLibrary(
+            ipaURL: syntheticIPA,
+            targetContainerID: nil,
+            isolatedContainer: true,
+            baseImageRef: "ui:base"
+        )
+        #expect(dedicatedApp?.isDedicatedContainer == true)
+        if let dedicatedApp {
+            await coordinator.launchLibraryContainerApp(dedicatedApp)
+            #expect(coordinator.container(for: dedicatedApp)?.state == .running)
+
+            // Dual-runtime List (telemetry) view renders both native and container instances
+            #expect(StudioLibraryScope.container.includesContainerApp(
+                dedicatedApp,
+                container: coordinator.container(for: dedicatedApp)
+            ))
+            #expect(!StudioLibraryScope.native.includesContainerApp(
+                dedicatedApp,
+                container: coordinator.container(for: dedicatedApp)
+            ))
+            shell.libraryLayout = .telemetry
+            shell.libraryScope = StudioLibraryScope.all.rawValue
+            let dualListView = fixture.inject(
+                StudioLibraryView(shell: shell)
+                    .environment(coordinator)
+            )
+            for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                assertRendered(
+                    dualListView,
+                    StudioRenderSpec(
+                        name: "library_list_dual_runtime_\(appearance.rawValue)",
+                        size: NSSize(width: 1120, height: 760),
+                        appearance: appearance
+                    )
+                )
+            }
+            shell.libraryScope = StudioLibraryScope.container.rawValue
+            assertRendered(
+                dualListView,
+                StudioRenderSpec(
+                    name: "library_list_container_only",
+                    size: NSSize(width: 1120, height: 760),
+                    appearance: .darkAqua
+                )
+            )
+
+            await coordinator.terminateLibraryContainerApp(dedicatedApp)
+            #expect(coordinator.container(for: dedicatedApp)?.state == .stopped)
+        }
+    }
+
     @discardableResult
     private func assertRendered<Content: View>(_ view: Content, _ spec: StudioRenderSpec) -> StudioRenderResult {
         let result = StudioRenderer.render(view, spec: spec)
@@ -518,4 +766,90 @@ struct StudioUITests {
         return result
     }
 }
+}
+
+private final class OfflineUIStubDaemon: MCVPhoneDaemonControlling, @unchecked Sendable {
+    func healthStatus() async throws -> MCVPhoneHealthStatus {
+        MCVPhoneHealthStatus(status: "ok")
+    }
+    func health() async throws -> Bool { true }
+    func methodsList() async throws -> Set<String> { ["apps.list"] }
+    func rpc(method: String, params: [String: MCJSONValue]?) async throws -> MCJSONValue { .object([:]) }
+    func appsList(filter: String?) async throws -> [MCGuestAppInfo] { [] }
+    func appsRefresh(directory: String?) async throws -> MCJSONValue { .object([:]) }
+    func appInstall(localIPAURL: URL) async throws -> MCJSONValue { .object([:]) }
+    func appLaunch(bundleID: String) async throws {}
+    func appTerminate(bundleID: String) async throws {}
+    func appUninstall(bundleID: String) async throws -> MCJSONValue { .object([:]) }
+    func appInfo(bundleID: String) async throws -> MCJSONValue { .object([:]) }
+    func foregroundApp() async throws -> MCJSONValue { .object([:]) }
+    func uploadFile(localURL: URL, guestPath: String, mode: String?) async throws {}
+    func downloadFile(guestPath: String, localURL: URL) async throws {}
+    func spawnProcess(executable: String, arguments: [String], timeoutMs: Int?) async throws -> MCJSONValue {
+        .object(["stdout": .string("ok")])
+    }
+    func evalScript(source: String, timeoutMs: Int?) async throws -> MCJSONValue { .object([:]) }
+    func settingGet(domain: String, key: String?) async throws -> MCJSONValue { .object([:]) }
+    func settingSet(domain: String, key: String, value: MCJSONValue, type: String?) async throws -> MCJSONValue {
+        .object([:])
+    }
+    func settingDelete(domain: String, key: String) async throws -> MCJSONValue { .object([:]) }
+    func installCA(pemData: Data, admin: Bool) async throws {}
+    func listCAs() async throws -> MCJSONValue { .array([]) }
+    func removeCA(sha256: String) async throws {}
+    func syslog(seconds: Int) async throws -> String { "SpringBoard: UI stub syslog" }
+    func crashes(bundleID: String?) async throws -> MCJSONValue { .array([]) }
+    func crashContent(path: String) async throws -> MCJSONValue { .object([:]) }
+}
+
+private final class OfflineUIStubSocket: MCVPhoneSocketControlling, @unchecked Sendable {
+    func sendRequest(
+        socketPath: String,
+        payload: [String: MCJSONValue],
+        timeoutSeconds: TimeInterval
+    ) throws -> MCJSONValue {
+        .object(["ok": .bool(true)])
+    }
+    func ping(socketPath: String) throws -> Bool { true }
+    func runShellCommand(
+        socketPath: String,
+        command: String,
+        program: String?,
+        timeoutSeconds: TimeInterval
+    ) throws -> MCVPhoneShellResult {
+        MCVPhoneShellResult(output: "ok", exitCode: 0)
+    }
+}
+
+private final class OfflineUIStubDriver: MCContainerBackendDriver, @unchecked Sendable {
+    let driverName = "ui-stub"
+    let vphoneRootURL: URL
+    private let daemon = OfflineUIStubDaemon()
+    private let socket = OfflineUIStubSocket()
+
+    init(vphoneRootURL: URL) {
+        self.vphoneRootURL = vphoneRootURL
+    }
+
+    func socketPath(forVMNamed vmName: String) -> String {
+        machinesDirectoryURL.appendingPathComponent("\(vmName)/vphone.sock").path
+    }
+    func prepareBaseVM(_ request: MCPrepareBaseVMRequest) async throws {}
+    func cloneVM(sourceVMName: String, targetVMName: String, newIdentity: Bool) async throws {}
+    func launchVM(_ request: MCVMLaunchRequest) async throws {}
+    func stopVM(vmName: String) async throws {}
+    func pauseVM(vmName: String) async throws {}
+    func resumeVM(vmName: String) async throws {}
+    func deleteVM(vmName: String) async throws {}
+    func rebaseVM(vmName: String, ontoBaseVMName: String) async throws {}
+    func snapshotCreate(vmName: String, snapshotName: String) async throws {}
+    func snapshotList(vmName: String) async throws -> [MCContainerSnapshotRecord] {
+        [MCContainerSnapshotRecord(name: "snap1")]
+    }
+    func snapshotRevert(vmName: String, snapshotName: String) async throws {}
+    func snapshotDelete(vmName: String, snapshotName: String) async throws {}
+    func exportVM(vmName: String, outputArchiveURL: URL, maxCompression: Bool) async throws {}
+    func importVM(archiveURL: URL, targetVMName: String) async throws {}
+    func daemonClient(port: UInt16, token: String) throws -> any MCVPhoneDaemonControlling { daemon }
+    func socketClient() -> any MCVPhoneSocketControlling { socket }
 }

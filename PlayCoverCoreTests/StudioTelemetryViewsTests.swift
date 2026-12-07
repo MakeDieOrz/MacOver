@@ -83,6 +83,7 @@ private final class StudioTelemetryFixture {
             .environment(deps.mcpCoordinator)
             .environment(deps.mcpPreferences)
             .environment(deps.mcpExtensionStore)
+            .environment(deps.containerRuntime)
             .environment(navState)
             .environment(\.locale, Locale(identifier: "en"))
     }

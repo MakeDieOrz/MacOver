@@ -228,10 +228,14 @@ else
           RUN_SPM_TESTS=1
           SPM_FILTERS+=("PlayCoverCoreSPMTests")
           ;;
+        Packages/PlayCoverModules/Sources/MacOverVPhone/*|Packages/PlayCoverModules/Sources/macover/*|Packages/PlayCoverModules/Tests/MacOverVPhoneSPMTests/*)
+          RUN_SPM_TESTS=1
+          SPM_FILTERS+=("MacOverVPhoneSPMTests")
+          ;;
       esac
 
       case "${file}" in
-        PlayCover/*|PlayCoverTests/*|PlayCoverHelper/*|PlayCover.xcodeproj/*)
+        PlayCover/*|PlayCoverTests/*|PlayCoverHelper/*|PlayCoverMCPCLI/*|MacOverCLI/*|PlayCover.xcodeproj/*)
           RUN_XCODE_TESTS=1
           ;;
         Config/*.xcconfig)

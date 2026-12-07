@@ -222,9 +222,9 @@ struct WorkspaceUISnapshotTests {
 
     private func captureAuxiliaryScreens(context: DemoContext) {
         captureWindow(
-            SigningGuideView(isSigningSetupShown: .constant(true)),
+            MCHostPreflightView(isPresented: .constant(true)),
             spec: CaptureSpec(
-                name: "08_signing_guide_sheet", windowTitle: "Signing & PlayChain Mode",
+                name: "08_runtime_preflight_sheet", windowTitle: "Dual-Engine Runtime Preflight",
                 size: NSSize(width: 640, height: 540), appearance: .aqua, toolbarStyle: .unified, delay: 0.25
             )
         )
@@ -415,6 +415,7 @@ struct WorkspaceUISnapshotTests {
             .environment(deps.mcpCoordinator)
             .environment(deps.mcpPreferences)
             .environment(deps.mcpExtensionStore)
+            .environment(deps.containerRuntime)
             .environment(context.navState)
     }
 

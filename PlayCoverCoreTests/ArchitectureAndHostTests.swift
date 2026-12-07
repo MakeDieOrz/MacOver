@@ -395,12 +395,12 @@ struct ArchitectureAndHostTests {
 
         #expect(DualTrackPrivilegeEscalator.shellSingleQuoted("a'b\\c") == "'a'\"'\"'b\\c'")
         let script = DualTrackPrivilegeEscalator.buildAppleScriptPrivilegeCommand(
-            binary: "/usr/sbin/nvram",
-            arguments: ["boot-args=amfi_get_out_of_my_way=0x1 ipc_control_port_options=0"]
+            binary: "/usr/bin/tccutil",
+            arguments: ["reset", "All", "com.example.demo"]
         )
         #expect(script.contains("with administrator privileges"))
-        #expect(script.contains("/usr/sbin/nvram"))
-        #expect(script.contains("amfi_get_out_of_my_way=0x1"))
+        #expect(script.contains("/usr/bin/tccutil"))
+        #expect(script.contains("com.example.demo"))
 
         #expect(!DualTrackPrivilegeEscalator.hasDeveloperIDIdentity(teamIdentifier: nil, leafCommonName: nil))
         #expect(!DualTrackPrivilegeEscalator.hasDeveloperIDIdentity(teamIdentifier: "", leafCommonName: "Developer ID Application: Foo (ABC1234567)"))
@@ -2224,7 +2224,7 @@ struct ArchitectureAndHostTests {
                         "menubar.mainWindow",
                         "preferences.updates.unsignedDisabledNote",
                         "settings.mcp.exportPluginMissing",
-                        "signing.wizard.nvramProtectedNote"
+                        "runtime.preflight.title"
                     ]
                 for requiredKey in requiredEnumKeys {
                     let entry = strings[requiredKey] as? [String: Any]
@@ -2255,12 +2255,24 @@ struct ArchitectureAndHostTests {
             + "BuiltInPlugins/CoverUseBridge/CoverUseBridge.dylib"
         #expect(pbxproj.contains("$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Library/HelperTools/PlayCoverHelper"))
         #expect(pbxproj.contains("$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/MacOS/macover-mcp"))
+        #expect(pbxproj.contains("$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/MacOS/macover-cli"))
+        #expect(!pbxproj.contains("$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/MacOS/macover\""))
+        #expect(bridgeInputPath.isEmpty == false)
         #expect(pbxproj.contains(bridgeInputPath))
 
         let mcpConfigMarker = "PRODUCT_BUNDLE_IDENTIFIER = app.makedie.MacOver.MCP;"
         let mcpConfigCount = pbxproj.components(separatedBy: mcpConfigMarker).count - 1
         #expect(mcpConfigCount == 3, "Expected Debug/Release/Nightly configs for macover-mcp")
         for chunk in pbxproj.components(separatedBy: mcpConfigMarker).dropLast() {
+            let recentWindow = String(chunk.suffix(320))
+            #expect(recentWindow.contains("CREATE_INFOPLIST_SECTION_IN_BINARY = YES;"))
+            #expect(recentWindow.contains("GENERATE_INFOPLIST_FILE = YES;"))
+        }
+
+        let cliConfigMarker = "PRODUCT_BUNDLE_IDENTIFIER = app.makedie.MacOver.CLI;"
+        let cliConfigCount = pbxproj.components(separatedBy: cliConfigMarker).count - 1
+        #expect(cliConfigCount == 3, "Expected Debug/Release/Nightly configs for macover-cli")
+        for chunk in pbxproj.components(separatedBy: cliConfigMarker).dropLast() {
             let recentWindow = String(chunk.suffix(320))
             #expect(recentWindow.contains("CREATE_INFOPLIST_SECTION_IN_BINARY = YES;"))
             #expect(recentWindow.contains("GENERATE_INFOPLIST_FILE = YES;"))
@@ -2286,6 +2298,15 @@ struct ArchitectureAndHostTests {
             )
             #expect(workflow.contains("test -x \"${HELPER_BIN}\""), "\(workflowName) missing PlayCoverHelper assertion")
             #expect(workflow.contains("test -x \"${MCP_CLI_BIN}\""), "\(workflowName) missing macover-mcp assertion")
+            #expect(workflow.contains("test -x \"${CLI_BIN}\""), "\(workflowName) missing macover-cli assertion")
+            #expect(
+                workflow.contains("Contents/MacOS/macover-cli"),
+                "\(workflowName) must embed CLI as macover-cli"
+            )
+            #expect(
+                workflow.contains("test ! \"${PLAYCOVER_BIN}\" -ef \"${CLI_BIN}\""),
+                "\(workflowName) missing inode collision guard"
+            )
             #expect(
                 workflow.contains("test -f \"${COVER_BRIDGE_BIN}\""),
                 "\(workflowName) missing CoverUseBridge assertion"
@@ -2329,104 +2350,66 @@ struct ArchitectureAndHostTests {
     }
 
     @Test
-    func signingGuideParsesCustomSIPCSRUtilStatusAccurately() throws {
-        let customAppleInternalOnly = """
+    func hostPreflightParsesResearchGuestsAndEscalatorPolicyAccurately() throws {
+        let optionAOutput = """
         System Integrity Protection status: enabled (Custom Configuration).
 
         Configuration:
             Apple Internal: disabled
             Kext Signing: enabled
             Filesystem Protections: enabled
-            Debugging Restrictions: enabled
+            Debugging Restrictions: disabled
             DTrace Restrictions: enabled
             NVRAM Protections: enabled
-            BaseSystem Verification: enabled
+            Research Guests: enabled
         """
-        let parsedAppleInternalOnly = SigningGuideView.parseCSRUtilStatus(customAppleInternalOnly)
-        #expect(!parsedAppleInternalOnly.sipDisabled)
-        #expect(!parsedAppleInternalOnly.nvramWritable)
+        let flagsA = MCHostPreflightService.parseCSRStatus(optionAOutput)
+        #expect(flagsA.debuggingRestrictionsDisabled)
+        #expect(flagsA.researchGuestsAllowed)
+        #expect(!flagsA.sipFullyDisabled)
 
-        let customNVRAMOnly = """
-        System Integrity Protection status: enabled (Custom Configuration).
-            Filesystem Protections: enabled
-            Debugging Restrictions: enabled
-            NVRAM Protections: disabled
-        """
-        let parsedNVRAMOnly = SigningGuideView.parseCSRUtilStatus(customNVRAMOnly)
-        #expect(!parsedNVRAMOnly.sipDisabled)
-        #expect(parsedNVRAMOnly.nvramWritable)
-
-        let customFSAndDebug = """
-        System Integrity Protection status: enabled (Custom Configuration).
-            Filesystem Protections: disabled
-            Debugging Restrictions: disabled
-            NVRAM Protections: enabled
-        """
-        let parsedFSAndDebug = SigningGuideView.parseCSRUtilStatus(customFSAndDebug)
-        #expect(parsedFSAndDebug.sipDisabled)
-        #expect(!parsedFSAndDebug.nvramWritable)
-
-        let globalDisabled = "System Integrity Protection status: disabled."
-        let parsedGlobal = SigningGuideView.parseCSRUtilStatus(globalDisabled)
-        #expect(parsedGlobal.sipDisabled)
-        #expect(parsedGlobal.nvramWritable)
-
-        let copyCommand = SigningGuideView.buildSafeAMFICopyCommand()
-        #expect(copyCommand.contains("nvram boot-args"))
-        #expect(copyCommand.contains("amfi_get_out_of_my_way=0x1"))
-        #expect(copyCommand.contains("amfi_get_out_of_my_way=[^[:space:]]*"))
-        #expect(copyCommand.contains("ipc_control_port_options=[^[:space:]]*"))
-
-        func runSimulatedAMFICommand(existingBootArgs: String?) throws -> String {
-            let process = Process()
-            let pipe = Pipe()
-            defer {
-                try? pipe.fileHandleForReading.close()
-                try? pipe.fileHandleForWriting.close()
-            }
-            process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            let nvramStub = existingBootArgs == nil
-                ? "nvram() { return 1; }; "
-                : "nvram() { printf '%s\\n' \"$TEST_NVRAM_OUT\"; }; "
-            let script = nvramStub
-                + "sudo() { if [ \"$1\" = \"nvram\" ]; then printf '%s' \"$2\"; fi; return 0; }; "
-                + "reboot() { return 0; }; "
-                + copyCommand
-            process.arguments = ["-c", script]
-            var env = ProcessInfo.processInfo.environment
-            if let existingBootArgs {
-                env["TEST_NVRAM_OUT"] = existingBootArgs
-            }
-            process.environment = env
-            process.standardOutput = pipe
-            process.standardError = pipe
-            try process.run()
-            try? pipe.fileHandleForWriting.close()
-            let data = try pipe.fileHandleForReading.readToEnd() ?? Data()
-            process.waitUntilExit()
-            #expect(process.terminationStatus == 0)
-            return String(decoding: data, as: UTF8.self)
-        }
-
-        #expect(
-            try runSimulatedAMFICommand(existingBootArgs: nil)
-                == "boot-args=amfi_get_out_of_my_way=0x1 ipc_control_port_options=0"
+        let reportA = MCHostPreflightService.evaluatePreflight(
+            MCHostPreflightService.MCHostPreflightInput(
+                isPhysicalAppleSilicon: true,
+                isNestedVM: false,
+                csrActiveConfig: nil,
+                csrUtilOutput: optionAOutput,
+                bootArgs: "",
+                bundle: MCVPhoneBundleInfo(
+                    bundlePath: "/tmp/VPhone.bundle",
+                    cliPath: "/tmp/VPhone.bundle/Contents/MacOS/vphone-cli",
+                    vmPath: nil,
+                    version: "2.19.0",
+                    cliSHA256: "abc",
+                    source: .explicitSelection
+                ),
+                vphoneRootPath: "/tmp/.vphone",
+                vphoneRootSameAPFSVolume: true,
+                cliPreflightPassed: true,
+                cliPreflightSummary: nil
+            )
         )
-        #expect(
-            try runSimulatedAMFICommand(
-                existingBootArgs: "boot-args\tamfi_get_out_of_my_way=0x1 ipc_control_port_options=0"
-            ) == "boot-args=amfi_get_out_of_my_way=0x1 ipc_control_port_options=0"
+        #expect(reportA.amfiPolicy == .escalatorReady)
+        #expect(reportA.isReady)
+
+        let mask = MCHostPreflightService.csrAllowResearchGuestsMask
+            | MCHostPreflightService.csrAllowTaskForPIDMask
+        let nestedReport = MCHostPreflightService.evaluatePreflight(
+            MCHostPreflightService.MCHostPreflightInput(
+                isPhysicalAppleSilicon: true,
+                isNestedVM: true,
+                csrActiveConfig: mask,
+                csrUtilOutput: "",
+                bootArgs: "",
+                bundle: nil,
+                vphoneRootPath: "/tmp/.vphone",
+                vphoneRootSameAPFSVolume: true,
+                cliPreflightPassed: nil,
+                cliPreflightSummary: nil
+            )
         )
-        #expect(
-            try runSimulatedAMFICommand(
-                existingBootArgs: "boot-args\t-v amfi_get_out_of_my_way=1 keepsyms=1 ipc_control_port_options=0x2"
-            ) == "boot-args=-v keepsyms=1 amfi_get_out_of_my_way=0x1 ipc_control_port_options=0"
-        )
-        #expect(
-            try runSimulatedAMFICommand(
-                existingBootArgs: "boot-args\tmy_amfi_get_out_of_my_way=1 -v"
-            ) == "boot-args=my_amfi_get_out_of_my_way=1 -v amfi_get_out_of_my_way=0x1 ipc_control_port_options=0"
-        )
+        #expect(!nestedReport.isReady)
+        #expect(nestedReport.issues.contains { $0.contains("Nested virtualization") })
     }
 
     @Test

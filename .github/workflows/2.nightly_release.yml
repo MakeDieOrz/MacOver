@@ -88,6 +88,7 @@ jobs:
           HELPER_BIN="${APP}/Contents/Library/HelperTools/PlayCoverHelper"
           HELPER_PLIST="${APP}/Contents/Library/LaunchDaemons/app.makedie.MacOver.Helper.plist"
           MCP_CLI_BIN="${APP}/Contents/MacOS/macover-mcp"
+          CLI_BIN="${APP}/Contents/MacOS/macover-cli"
           COVER_BRIDGE_BIN="${APP}/Contents/Resources/BuiltInPlugins/CoverUseBridge/CoverUseBridge.dylib"
           COVER_BRIDGE_MANIFEST="${APP}/Contents/Resources/BuiltInPlugins/CoverUseBridge/PluginManifest.json"
           AGENT_PLUGIN_JSON="${APP}/Contents/Resources/AgentPlugin/macover-cover-use/plugin.json"
@@ -98,6 +99,8 @@ jobs:
           test -x "${AKINTERFACE_BIN}"
           test -x "${HELPER_BIN}"
           test -x "${MCP_CLI_BIN}"
+          test -x "${CLI_BIN}"
+          test ! "${PLAYCOVER_BIN}" -ef "${CLI_BIN}"
           test -f "${COVER_BRIDGE_BIN}"
           test -f "${COVER_BRIDGE_MANIFEST}"
           test -f "${AGENT_PLUGIN_JSON}"
@@ -107,8 +110,10 @@ jobs:
           python3 -m json.tool "${AGENT_PLUGIN_JSON}" >/dev/null
           python3 -m json.tool "${AGENT_MCP_CONFIG}" >/dev/null
           otool -s __TEXT __info_plist "${MCP_CLI_BIN}" | grep -F "Contents of (__TEXT,__info_plist)" >/dev/null
+          otool -s __TEXT __info_plist "${CLI_BIN}" | grep -F "Contents of (__TEXT,__info_plist)" >/dev/null
           xcrun vtool -show-build "${PLAYCOVER_BIN}" | grep -F "minos 26.0" >/dev/null
           xcrun vtool -show-build "${MCP_CLI_BIN}" | grep -F "minos 26.0" >/dev/null
+          xcrun vtool -show-build "${CLI_BIN}" | grep -F "minos 26.0" >/dev/null
           xcrun vtool -show-build "${COVER_BRIDGE_BIN}" | grep -F "minos 26.0" >/dev/null
           xcrun vtool -show-build "${HELPER_BIN}" | grep -F "minos 26.0" >/dev/null
           xcrun vtool -show-build "${PLAYTOOLS_BIN}" | grep -F "minos 26.0" >/dev/null
@@ -135,8 +140,10 @@ jobs:
 
           codesign --force --sign - "${HELPER_BIN}"
           codesign --force --sign - "${MCP_CLI_BIN}"
+          codesign --force --sign - "${CLI_BIN}"
           codesign --force --sign - "${COVER_BRIDGE_BIN}"
           codesign -dv "${MCP_CLI_BIN}" 2>&1 | grep -F "Identifier=app.makedie.MacOver.MCP" >/dev/null
+          codesign -dv "${CLI_BIN}" 2>&1 | grep -F "Identifier=app.makedie.MacOver.CLI" >/dev/null
 
           codesign --force --sign - --entitlements PlayCover/PlayCoverRelease.entitlements "${APP}"
           codesign --verify --deep --strict --verbose=2 "${APP}"

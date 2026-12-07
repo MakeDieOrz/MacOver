@@ -109,6 +109,7 @@ private final class StudioLayoutFixture {
             .environment(deps.mcpCoordinator)
             .environment(deps.mcpPreferences)
             .environment(deps.mcpExtensionStore)
+            .environment(deps.containerRuntime)
             .environment(navState)
             .environment(\.locale, Locale(identifier: "en"))
             .environment(\.mcForceHighContrast, highContrast)
