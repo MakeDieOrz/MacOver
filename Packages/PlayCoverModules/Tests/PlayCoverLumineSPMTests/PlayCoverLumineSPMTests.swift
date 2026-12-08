@@ -1221,4 +1221,64 @@ struct PlayCoverLumineSPMTests {
 
         #expect(managed.stopGracefully(waitSeconds: 3.0) == 0)
     }
+
+    @Test
+    func localMLXMemoryGateExemptsPrereleaseHostOrRuntimeAndEnforcesStable() throws {
+        #expect(LumineExternalRuntimeManager.isPrereleaseVersion("1.3.0-alpha1"))
+        #expect(LumineExternalRuntimeManager.isPrereleaseVersion("0.2.0-mock.1"))
+        #expect(LumineExternalRuntimeManager.isPrereleaseVersion("1.3.0-beta.2+134"))
+        #expect(LumineExternalRuntimeManager.isPrereleaseVersion("v1.3.0-rc1"))
+
+        #expect(!LumineExternalRuntimeManager.isPrereleaseVersion("1.3.0"))
+        #expect(!LumineExternalRuntimeManager.isPrereleaseVersion("1.2.3"))
+        #expect(!LumineExternalRuntimeManager.isPrereleaseVersion("1.3.0+134"))
+        #expect(!LumineExternalRuntimeManager.isPrereleaseVersion("1.3.0-"))
+        #expect(!LumineExternalRuntimeManager.isPrereleaseVersion(""))
+        #expect(!LumineExternalRuntimeManager.isPrereleaseVersion(nil))
+
+        let sixteenGB: UInt64 = 16 * 1024 * 1024 * 1024
+        let twentyFourGB: UInt64 = 24 * 1024 * 1024 * 1024
+
+        #expect(
+            throws: LumineRuntimeInstallError.insufficientUnifiedMemory(
+                availableBytes: sixteenGB,
+                minimumBytes: twentyFourGB
+            )
+        ) {
+            try LumineExternalRuntimeManager.validateLocalMLXMemory(
+                physicalMemoryBytes: sixteenGB,
+                hostVersion: "1.3.0",
+                runtimeVersion: "1.0.0"
+            )
+        }
+
+        #expect(
+            throws: LumineRuntimeInstallError.insufficientUnifiedMemory(
+                availableBytes: sixteenGB,
+                minimumBytes: twentyFourGB
+            )
+        ) {
+            try LumineExternalRuntimeManager.validateLocalMLXMemory(
+                physicalMemoryBytes: sixteenGB,
+                hostVersion: nil,
+                runtimeVersion: nil
+            )
+        }
+
+        try LumineExternalRuntimeManager.validateLocalMLXMemory(
+            physicalMemoryBytes: sixteenGB,
+            hostVersion: "1.3.0-alpha1",
+            runtimeVersion: "1.0.0"
+        )
+        try LumineExternalRuntimeManager.validateLocalMLXMemory(
+            physicalMemoryBytes: sixteenGB,
+            hostVersion: "1.3.0",
+            runtimeVersion: "0.2.0-mock.1"
+        )
+        try LumineExternalRuntimeManager.validateLocalMLXMemory(
+            physicalMemoryBytes: twentyFourGB,
+            hostVersion: "1.3.0",
+            runtimeVersion: "1.0.0"
+        )
+    }
 }

@@ -227,9 +227,28 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
         try mutableModelsURL.setResourceValues(values)
     }
 
+    public static func isPrereleaseVersion(_ version: String?) -> Bool {
+        guard let raw = version?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return false
+        }
+        let withoutBuild = raw.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first
+            .map(String.init) ?? raw
+        guard let hyphenIdx = withoutBuild.firstIndex(of: "-") else {
+            return false
+        }
+        let prereleasePart = withoutBuild[withoutBuild.index(after: hyphenIdx)...]
+        return !prereleasePart.isEmpty
+    }
+
     public static func validateLocalMLXMemory(
-        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        hostVersion: String? = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+        runtimeVersion: String? = nil
     ) throws {
+        if isPrereleaseVersion(hostVersion) || isPrereleaseVersion(runtimeVersion) {
+            return
+        }
         guard physicalMemoryBytes >= minimumLocalMLXMemoryBytes else {
             throw LumineRuntimeInstallError.insufficientUnifiedMemory(
                 availableBytes: physicalMemoryBytes,

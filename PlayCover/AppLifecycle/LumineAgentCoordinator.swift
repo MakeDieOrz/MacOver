@@ -498,9 +498,14 @@ final class LumineAgentCoordinator {
     ) async throws -> (client: LumineWireClient, process: LumineManagedProcess?) {
         switch endpoint.kind {
         case .local:
-            try LumineExternalRuntimeManager.validateLocalMLXMemory()
             let installInfo = try runtimeManager.resolveCurrentRuntime()
             runtimeInstallInfo = installInfo
+            try LumineExternalRuntimeManager.validateLocalMLXMemory(
+                runtimeVersion: installInfo.version
+            )
+            if ProcessInfo.processInfo.physicalMemory < LumineExternalRuntimeManager.minimumLocalMLXMemoryBytes {
+                appendEvent("Exempted 24 GB memory gate for pre-release host/runtime (\(installInfo.version))")
+            }
             let process = try LumineSubprocessLauncher.launch(
                 options: LumineSubprocessLauncher.LaunchOptions(
                     runtimeInfo: installInfo,
