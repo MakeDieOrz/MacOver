@@ -17,14 +17,42 @@ enum GitHubUpdatePresentationTarget: Equatable, Sendable {
     case settingsWindow
 }
 
+nonisolated final class MacOverSparkleUpdaterDelegate: NSObject, SPUUpdaterDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var allowedChannelsStorage: Set<String>
+
+    init(channel: MacOverReleaseChannel) {
+        self.allowedChannelsStorage = channel.sparkleAllowedChannels
+        super.init()
+    }
+
+    var currentAllowedChannels: Set<String> {
+        lock.withLock { allowedChannelsStorage }
+    }
+
+    func updateChannel(_ channel: MacOverReleaseChannel) {
+        lock.withLock {
+            allowedChannelsStorage = channel.sparkleAllowedChannels
+        }
+    }
+
+    func allowedChannels(for updater: SPUUpdater) -> Set<String> {
+        _ = updater
+        return currentAllowedChannels
+    }
+}
+
 // Manages Sparkle updates (when EdDSA-configured) or GitHub Releases update checks for ad-hoc builds.
 @MainActor
 @Observable
 final class UpdaterViewModel {
     private static let autoCheckGitHubKey = "autoCheckGitHubUpdates"
     private static let skippedGitHubTagKey = "skippedGitHubReleaseTag"
+    private static let releaseChannelKey = "macover.updates.releaseChannel"
+    private static let lastAutoResignStampKey = "macover.localSigning.lastAutoResignStamp"
 
     @ObservationIgnored private let updaterController: SPUStandardUpdaterController
+    @ObservationIgnored private let sparkleDelegate: MacOverSparkleUpdaterDelegate
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private var canCheckForUpdatesObservation: NSKeyValueObservation?
     @ObservationIgnored private var automaticallyChecksObservation: NSKeyValueObservation?
@@ -67,7 +95,24 @@ final class UpdaterViewModel {
     }
 
     var canUseHomebrewUpdate: Bool {
-        homebrewEnvironment.canPerformInAppHomebrewUpdate
+        homebrewEnvironment.canPerformInAppHomebrewUpdate && (availableGitHubRelease?.isPrerelease != true)
+    }
+
+    var releaseChannel: MacOverReleaseChannel {
+        didSet {
+            guard releaseChannel != oldValue else { return }
+            userDefaults.set(releaseChannel.rawValue, forKey: Self.releaseChannelKey)
+            sparkleDelegate.updateChannel(releaseChannel)
+            if !isHomebrewUpdating {
+                availableGitHubRelease = nil
+                githubUpdateStatusMessage = nil
+                githubUpdateStatusIsError = false
+            }
+        }
+    }
+
+    func currentSparkleAllowedChannels() -> Set<String> {
+        sparkleDelegate.currentAllowedChannels
     }
 
     var shouldUseSparkleUpdater: Bool {
@@ -171,6 +216,17 @@ final class UpdaterViewModel {
         let hasPublicEDKey = Self.hasConfiguredPublicEDKey(in: resolvedInfo)
         self.isUpdateVerificationConfigured = hasPublicEDKey
 
+        let resolvedChannel: MacOverReleaseChannel
+        if let rawChannel = userDefaults.string(forKey: Self.releaseChannelKey),
+           let parsedChannel = MacOverReleaseChannel(rawValue: rawChannel) {
+            resolvedChannel = parsedChannel
+        } else {
+            resolvedChannel = MacOverReleaseChannel.defaultChannel(forVersion: self.currentAppVersion)
+        }
+        self.releaseChannel = resolvedChannel
+        let delegate = MacOverSparkleUpdaterDelegate(channel: resolvedChannel)
+        self.sparkleDelegate = delegate
+
         let detectedHomebrew = ProcessInfo.isRunningUnitTests
             ? HomebrewEnvironmentSnapshot(
                 status: .brewUnavailable,
@@ -186,7 +242,7 @@ final class UpdaterViewModel {
         // Keep Sparkle inactive when SUPublicEDKey is absent or when managed by Homebrew.
         updaterController = SPUStandardUpdaterController(
             startingUpdater: effectiveStartUpdater,
-            updaterDelegate: nil,
+            updaterDelegate: delegate,
             userDriverDelegate: nil)
 
         if !ProcessInfo.isRunningUnitTests,
@@ -251,7 +307,123 @@ final class UpdaterViewModel {
             }
         }
         if !ProcessInfo.isRunningUnitTests {
-            refreshLocalSigningStatus()
+            if startUpdater {
+                attemptStartupAutoResignIfNeeded(bundle: bundle, infoDictionary: resolvedInfo)
+            } else {
+                refreshLocalSigningStatus()
+            }
+        }
+    }
+
+    static func shouldAutoResignOnStartup(
+        status: LocalSigningStatusSnapshot,
+        runningBundlePath: String,
+        currentStamp: String,
+        lastAttemptedStamp: String?
+    ) -> Bool {
+        guard case .certificateReadyNeedsResign = status.state,
+              status.isAppWritable,
+              !currentStamp.isEmpty,
+              currentStamp != lastAttemptedStamp else {
+            return false
+        }
+        let normalizedRunning = URL(fileURLWithPath: runningBundlePath).standardizedFileURL.path
+        let normalizedTarget = URL(fileURLWithPath: status.appPath).standardizedFileURL.path
+        return normalizedRunning == normalizedTarget && normalizedTarget.hasPrefix("/Applications/")
+    }
+
+    private func currentBundleAutoResignStamp(
+        bundle: Bundle,
+        infoDictionary: [String: Any]?
+    ) -> String {
+        let shortVer = (infoDictionary?["CFBundleShortVersionString"] as? String) ?? currentAppVersion
+        let buildVer = (infoDictionary?["CFBundleVersion"] as? String) ?? "0"
+        let exePath = bundle.bundleURL.appendingPathComponent("Contents/MacOS/MacOver").path
+        let attrs = try? FileManager.default.attributesOfItem(atPath: exePath)
+        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        return "\(shortVer)-\(buildVer)-\(Int64(mtime))-\(size)"
+    }
+
+    private func attemptStartupAutoResignIfNeeded(
+        bundle: Bundle,
+        infoDictionary: [String: Any]?
+    ) {
+        let targetPath = resolvedLocalSigningTargetPath
+        let runningPath = bundle.bundleURL.standardizedFileURL.path
+        let stamp = currentBundleAutoResignStamp(bundle: bundle, infoDictionary: infoDictionary)
+        let lastStamp = userDefaults.string(forKey: Self.lastAutoResignStampKey)
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let status = await Task.detached(priority: .utility) {
+                LocalCodeSigningManager.inspectStatus(appPath: targetPath)
+            }.value
+            self.localSigningStatus = status
+
+            guard Self.shouldAutoResignOnStartup(
+                status: status,
+                runningBundlePath: runningPath,
+                currentStamp: stamp,
+                lastAttemptedStamp: lastStamp
+            ) else {
+                return
+            }
+
+            // Record attempt stamp first so a failure or relaunch can never loop.
+            self.userDefaults.set(stamp, forKey: Self.lastAutoResignStampKey)
+            self.isUpdatingLocalSigning = true
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try LocalCodeSigningManager.resignApp(at: targetPath)
+                }.value
+                let updated = await Task.detached(priority: .utility) {
+                    LocalCodeSigningManager.inspectStatus(appPath: targetPath)
+                }.value
+                self.localSigningStatus = updated
+                self.isUpdatingLocalSigning = false
+                if updated.isAppSignedWithLocalCert {
+                    Self.launchDetachedRelaunchHelper(appPath: targetPath)
+                    await self.performRelaunchTermination()
+                }
+            } catch {
+                self.isUpdatingLocalSigning = false
+                self.localSigningMessage = error.localizedDescription
+                self.localSigningMessageIsError = true
+            }
+        }
+    }
+
+    private static func launchDetachedRelaunchHelper(appPath: String) {
+        let pidString = String(getpid())
+        let script = """
+        OLD_PID="$1"
+        APP_PATH="$2"
+        WAITED=0
+        while kill -0 "$OLD_PID" 2>/dev/null && [ "$WAITED" -lt 150 ]; do
+          sleep 0.1
+          WAITED=$((WAITED + 1))
+        done
+        /usr/bin/open -a "$APP_PATH" >/dev/null 2>&1 || true
+        """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", script, "macover-resign-relaunch", pidString, appPath]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+    }
+
+    private func performRelaunchTermination() async {
+        if let performUpdateTermination {
+            await performUpdateTermination()
+        } else if let delegate = AppDelegate.shared ?? (NSApplication.shared.delegate as? AppDelegate) {
+            await delegate.terminateForHomebrewUpdateHandoff()
+        } else {
+            AppDelegate.dismissAttachedSheets(in: NSApplication.shared)
+            try? await Task.sleep(for: .milliseconds(200))
+            NSApplication.shared.terminate(nil)
         }
     }
 
@@ -430,7 +602,7 @@ final class UpdaterViewModel {
                 self.pendingManualPresentationTarget = nil
             }
 
-            guard let releaseURL = GitHubReleaseUpdateParser.latestReleaseAPIURL else { return }
+            guard let releaseURL = GitHubReleaseUpdateParser.allReleasesAPIURL else { return }
             var request = URLRequest(
                 url: releaseURL,
                 cachePolicy: .reloadIgnoringLocalCacheData,
@@ -457,8 +629,15 @@ final class UpdaterViewModel {
                 let resolvedTarget = self.pendingManualPresentationTarget
                     ?? self.resolvePresentationTarget(preferred: presentationTarget)
 
-                if let release = try GitHubReleaseUpdateParser.parseLatestRelease(from: data),
-                   MacOverVersionComparator.isNewer(release.version, than: self.currentAppVersion) {
+                let parsedReleases = try GitHubReleaseUpdateParser.parseReleases(
+                    from: data,
+                    channel: self.releaseChannel
+                )
+                if let release = GitHubReleaseUpdateParser.selectBestUpdate(
+                    from: parsedReleases,
+                    channel: self.releaseChannel,
+                    currentVersion: self.currentAppVersion
+                ) {
                     self.availableGitHubRelease = release
                     self.githubUpdateStatusIsError = false
                     self.githubUpdateStatusMessage = String(

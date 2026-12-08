@@ -64,7 +64,7 @@
 	<key>NSSystemAdministrationUsageDescription</key>
 	<string>MacOver needs to read files to save apps</string>
 	<key>SUFeedURL</key>
-	<string>https://raw.githubusercontent.com/MakeDieOrz/MacOver/update/appcast.xml</string>
+	<string>https://raw.githubusercontent.com/MakeDieOrz/homebrew-tap/main/appcast/macover.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>YhDAdZ6F2kBYV7HccaFD5tFzjJXy7g+u2sT4mPe81sI=</string>
 	<key>UTExportedTypeDeclarations</key>

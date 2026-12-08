@@ -34,7 +34,32 @@ public struct GitHubReleaseInfo: Codable, Equatable, Sendable {
     }
 }
 
+public enum MacOverReleaseChannel: String, Codable, CaseIterable, Identifiable, Sendable {
+    case stable
+    case prerelease
+
+    public var id: String { rawValue }
+
+    public var sparkleAllowedChannels: Set<String> {
+        switch self {
+        case .stable:
+            return []
+        case .prerelease:
+            return ["prerelease"]
+        }
+    }
+
+    public static func defaultChannel(forVersion version: String) -> MacOverReleaseChannel {
+        MacOverVersionComparator.isPrerelease(version) ? .prerelease : .stable
+    }
+}
+
 public enum MacOverVersionComparator {
+    private enum PrereleaseSegment: Equatable {
+        case number(Int)
+        case text(String)
+    }
+
     public static func normalizeVersion(_ raw: String) -> String {
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
@@ -46,24 +71,116 @@ public enum MacOverVersionComparator {
         return trimmed
     }
 
+    public static func normalizeFullVersion(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            trimmed.removeFirst()
+        }
+        if let buildIdx = trimmed.firstIndex(of: "+") {
+            trimmed = String(trimmed[..<buildIdx])
+        }
+        return trimmed
+    }
+
+    public static func isPrerelease(_ raw: String) -> Bool {
+        let full = normalizeFullVersion(raw)
+        guard let dashIdx = full.firstIndex(of: "-") else {
+            return false
+        }
+        return !full[full.index(after: dashIdx)...].isEmpty
+    }
+
     public static func isValidVersion(_ candidate: String) -> Bool {
         parseNumericComponents(candidate) != nil
     }
 
-    public static func isNewer(_ candidate: String, than current: String) -> Bool {
-        guard let candidateParts = parseNumericComponents(candidate),
-              let currentParts = parseNumericComponents(current) else {
-            return false
+    public static func compare(_ lhs: String, _ rhs: String) -> ComparisonResult? {
+        guard let lhsCore = parseNumericComponents(lhs),
+              let rhsCore = parseNumericComponents(rhs) else {
+            return nil
         }
-        let maxCount = max(candidateParts.count, currentParts.count)
+        let maxCount = max(lhsCore.count, rhsCore.count)
         for idx in 0..<maxCount {
-            let lhs = idx < candidateParts.count ? candidateParts[idx] : 0
-            let rhs = idx < currentParts.count ? currentParts[idx] : 0
-            if lhs != rhs {
-                return lhs > rhs
+            let lVal = idx < lhsCore.count ? lhsCore[idx] : 0
+            let rVal = idx < rhsCore.count ? rhsCore[idx] : 0
+            if lVal != rVal {
+                return lVal < rVal ? .orderedAscending : .orderedDescending
             }
         }
-        return false
+        return comparePrerelease(extractPrerelease(lhs), extractPrerelease(rhs))
+    }
+
+    public static func isNewer(_ candidate: String, than current: String) -> Bool {
+        compare(candidate, current) == .orderedDescending
+    }
+
+    private static func extractPrerelease(_ raw: String) -> String? {
+        let full = normalizeFullVersion(raw)
+        guard let dashIdx = full.firstIndex(of: "-") else { return nil }
+        let suffix = String(full[full.index(after: dashIdx)...])
+        return suffix.isEmpty ? nil : suffix
+    }
+
+    private static func comparePrerelease(_ lhs: String?, _ rhs: String?) -> ComparisonResult {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return .orderedSame
+        case (nil, .some):
+            return .orderedDescending
+        case (.some, nil):
+            return .orderedAscending
+        case let (.some(lhsTag), .some(rhsTag)):
+            let lhsSegments = tokenizePrerelease(lhsTag)
+            let rhsSegments = tokenizePrerelease(rhsTag)
+            let minLen = min(lhsSegments.count, rhsSegments.count)
+            for idx in 0..<minLen {
+                let cmp = compareSegment(lhsSegments[idx], rhsSegments[idx])
+                if cmp != .orderedSame {
+                    return cmp
+                }
+            }
+            if lhsSegments.count == rhsSegments.count {
+                return .orderedSame
+            }
+            return lhsSegments.count < rhsSegments.count ? .orderedAscending : .orderedDescending
+        }
+    }
+
+    private static func tokenizePrerelease(_ prerelease: String) -> [PrereleaseSegment] {
+        var result: [PrereleaseSegment] = []
+        for dotPart in prerelease.split(separator: ".", omittingEmptySubsequences: true) {
+            var idx = dotPart.startIndex
+            while idx < dotPart.endIndex {
+                let isDigits = dotPart[idx].isNumber
+                var end = dotPart.index(after: idx)
+                while end < dotPart.endIndex && dotPart[end].isNumber == isDigits {
+                    end = dotPart.index(after: end)
+                }
+                let slice = String(dotPart[idx..<end])
+                if isDigits, let num = Int(slice) {
+                    result.append(.number(num))
+                } else {
+                    result.append(.text(slice.lowercased()))
+                }
+                idx = end
+            }
+        }
+        return result
+    }
+
+    private static func compareSegment(_ lhs: PrereleaseSegment, _ rhs: PrereleaseSegment) -> ComparisonResult {
+        switch (lhs, rhs) {
+        case let (.number(a), .number(b)):
+            if a == b { return .orderedSame }
+            return a < b ? .orderedAscending : .orderedDescending
+        case (.number, .text):
+            return .orderedAscending
+        case (.text, .number):
+            return .orderedDescending
+        case let (.text(a), .text(b)):
+            if a == b { return .orderedSame }
+            return a < b ? .orderedAscending : .orderedDescending
+        }
     }
 
     private static func parseNumericComponents(_ raw: String) -> [Int]? {
@@ -128,12 +245,18 @@ public enum GitHubReleaseNotesBlock: Equatable, Sendable {
 public enum GitHubReleaseUpdateParser {
     public static let latestReleaseAPIURLString =
         "https://api.github.com/repos/MakeDieOrz/MacOver/releases/latest"
+    public static let allReleasesAPIURLString =
+        "https://api.github.com/repos/MakeDieOrz/MacOver/releases?per_page=30"
 
     public static let repositoryWebBaseURL =
         URL(string: "https://github.com/MakeDieOrz/MacOver")
 
     public static var latestReleaseAPIURL: URL? {
         URL(string: latestReleaseAPIURLString)
+    }
+
+    public static var allReleasesAPIURL: URL? {
+        URL(string: allReleasesAPIURLString)
     }
 
     private struct FenceState {
@@ -157,9 +280,51 @@ public enum GitHubReleaseUpdateParser {
 
     public static func parseLatestRelease(from data: Data) throws -> GitHubReleaseInfo? {
         let raw = try JSONDecoder().decode(GitHubRawRelease.self, from: data)
+        return parseRawRelease(raw, allowPrerelease: false)
+    }
+
+    public static func parseReleases(
+        from data: Data,
+        channel: MacOverReleaseChannel
+    ) throws -> [GitHubReleaseInfo] {
+        let rawList = try JSONDecoder().decode([GitHubRawRelease].self, from: data)
+        let allowPre = (channel == .prerelease)
+        let parsed = rawList.compactMap { parseRawRelease($0, allowPrerelease: allowPre) }
+        return parsed.sorted { lhs, rhs in
+            if let cmp = MacOverVersionComparator.compare(lhs.version, rhs.version), cmp != .orderedSame {
+                return cmp == .orderedDescending
+            }
+            let lDate = lhs.publishedAt ?? .distantPast
+            let rDate = rhs.publishedAt ?? .distantPast
+            return lDate > rDate
+        }
+    }
+
+    public static func selectBestUpdate(
+        from releases: [GitHubReleaseInfo],
+        channel: MacOverReleaseChannel,
+        currentVersion: String
+    ) -> GitHubReleaseInfo? {
+        let eligible = releases.filter { !$0.isDraft && (channel == .prerelease || !$0.isPrerelease) }
+        guard let highest = eligible.max(by: { lhs, rhs in
+            let cmp = MacOverVersionComparator.compare(lhs.version, rhs.version)
+            if let cmp, cmp != .orderedSame {
+                return cmp == .orderedAscending
+            }
+            return (lhs.publishedAt ?? .distantPast) < (rhs.publishedAt ?? .distantPast)
+        }) else {
+            return nil
+        }
+        return MacOverVersionComparator.isNewer(highest.version, than: currentVersion) ? highest : nil
+    }
+
+    private static func parseRawRelease(
+        _ raw: GitHubRawRelease,
+        allowPrerelease: Bool
+    ) -> GitHubReleaseInfo? {
         let isDraft = raw.draft ?? false
         let isPrerelease = raw.prerelease ?? false
-        if isDraft || isPrerelease {
+        if isDraft || (isPrerelease && !allowPrerelease) {
             return nil
         }
         guard let htmlURL = URL(string: raw.htmlURL),
@@ -167,8 +332,10 @@ public enum GitHubReleaseUpdateParser {
             return nil
         }
 
-        let normalizedVersion = MacOverVersionComparator.normalizeVersion(raw.tagName)
-        guard !normalizedVersion.isEmpty else { return nil }
+        let normalizedVersion = MacOverVersionComparator.normalizeFullVersion(raw.tagName)
+        guard !normalizedVersion.isEmpty, MacOverVersionComparator.isValidVersion(normalizedVersion) else {
+            return nil
+        }
 
         let dmgURL = (raw.assets ?? []).compactMap { asset -> URL? in
             guard asset.name.lowercased().hasSuffix(".dmg"),

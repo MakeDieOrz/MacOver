@@ -248,6 +248,11 @@ jobs:
           EOF
           )"
 
+          CHANNEL_LINE=""
+          if [[ "${{ env.TAG_NAME }}" == *-* ]]; then
+            CHANNEL_LINE="      <sparkle:channel>prerelease</sparkle:channel>"
+          fi
+
           cat > ./output/appcast.xml <<EOF
           <?xml version="1.0" encoding="utf-8"?>
           <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:dc="http://purl.org/dc/elements/1.1/">
@@ -260,6 +265,7 @@ jobs:
                 <sparkle:shortVersionString>${SHORT_VER}</sparkle:shortVersionString>
                 <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
                 <enclosure url="https://github.com/MakeDieOrz/MacOver/releases/download/${{ env.TAG_NAME }}/${DMG_NAME}" length="${DMG_LEN}" type="application/octet-stream" sparkle:edSignature="${ED_SIG}" />
+          ${CHANNEL_LINE}
               </item>
             </channel>
           </rss>

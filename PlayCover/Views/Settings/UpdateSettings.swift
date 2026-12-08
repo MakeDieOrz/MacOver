@@ -27,6 +27,18 @@ struct UpdateSettings: View {
                     )
                 }
 
+                Picker("updates.channel.label", selection: $updaterViewModel.releaseChannel) {
+                    Text("updates.channel.stable").tag(MacOverReleaseChannel.stable)
+                    Text("updates.channel.prerelease").tag(MacOverReleaseChannel.prerelease)
+                }
+
+                if updaterViewModel.releaseChannel == .prerelease {
+                    Text("updates.channel.prereleaseNote")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 HStack(spacing: MCSpacing.medium) {
                     Button("preferences.button.checkForUpdates") {
                         updaterViewModel.checkForUpdates(presentationTarget: .settingsWindow)

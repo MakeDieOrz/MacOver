@@ -21,7 +21,7 @@ concurrency:
 jobs:
   sync-tap:
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease)
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.draft
     steps:
       - name: Detect sync credentials
         id: auth
@@ -146,21 +146,106 @@ jobs:
           print(f"Updated homebrew-tap/Casks/macover.rb to version {version} (sha256 {sha256}).")
           PY
 
+      - name: Sync homebrew-tap/appcast/macover.xml
+        if: steps.auth.outputs.has_deploy_key == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+          DC_NS = "http://purl.org/dc/elements/1.1/"
+          ET.register_namespace("sparkle", SPARKLE_NS)
+          ET.register_namespace("dc", DC_NS)
+
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "MakeDieOrz-MacOver-appcast-sync",
+          }
+          token = os.environ.get("GH_TOKEN", "").strip()
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          req = urllib.request.Request(
+              "https://api.github.com/repos/MakeDieOrz/MacOver/releases?per_page=30",
+              headers=headers,
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              releases = json.loads(resp.read().decode("utf-8"))
+
+          collected = []
+          for release in releases:
+              if release.get("draft"):
+                  continue
+              assets = {a.get("name"): a for a in release.get("assets") or []}
+              appcast_asset = assets.get("appcast.xml")
+              if not appcast_asset:
+                  continue
+              url = appcast_asset.get("browser_download_url")
+              if not url:
+                  continue
+              asset_req = urllib.request.Request(url, headers={"User-Agent": "MakeDieOrz-MacOver-appcast-sync"})
+              with urllib.request.urlopen(asset_req, timeout=30) as aresp:
+                  xml_bytes = aresp.read()
+              doc = ET.fromstring(xml_bytes)
+              item = doc.find("./channel/item")
+              if item is None:
+                  continue
+              channel_el = item.find(f"{{{SPARKLE_NS}}}channel")
+              if release.get("prerelease"):
+                  if channel_el is None:
+                      channel_el = ET.SubElement(item, f"{{{SPARKLE_NS}}}channel")
+                  channel_el.text = "prerelease"
+              elif channel_el is not None:
+                  item.remove(channel_el)
+
+              ver_el = item.find(f"{{{SPARKLE_NS}}}version")
+              try:
+                  build_num = int((ver_el.text or "0").strip()) if ver_el is not None else 0
+              except ValueError:
+                  build_num = 0
+              pub_date = str(release.get("published_at") or "")
+              collected.append((build_num, pub_date, item))
+
+          collected.sort(key=lambda row: (row[0], row[1]), reverse=True)
+
+          rss = ET.Element("rss", {"version": "2.0"})
+          channel = ET.SubElement(rss, "channel")
+          title = ET.SubElement(channel, "title")
+          title.text = "MacOver Updates"
+          for _, _, item in collected:
+              channel.append(item)
+
+          ET.indent(rss, space="  ")
+          xml_out = '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(rss, encoding="unicode") + "\n"
+          out_path = Path("homebrew-tap/appcast/macover.xml")
+          out_path.parent.mkdir(parents=True, exist_ok=True)
+          out_path.write_text(xml_out, encoding="utf-8")
+          print(f"Updated {out_path} with {len(collected)} item(s).")
+          PY
+
       - name: Validate Cask syntax & push to MakeDieOrz/homebrew-tap
         if: steps.auth.outputs.has_deploy_key == 'true'
         run: |
           set -euo pipefail
           ruby -c homebrew-tap/Casks/macover.rb
+          python3 -c 'import xml.etree.ElementTree as ET; ET.parse("homebrew-tap/appcast/macover.xml")'
           cd homebrew-tap
-          if git diff --quiet Casks/macover.rb; then
+          if [ -z "$(git status --porcelain Casks/macover.rb appcast/macover.xml)" ]; then
             echo "No changes to push."
             exit 0
           fi
           VERSION="$(sed -nE 's/^[[:space:]]*version[[:space:]]+"([^"]+)".*/\1/p' Casks/macover.rb | head -n1)"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Casks/macover.rb
-          git commit -m "chore(cask): update macover to ${VERSION}"
+          git add Casks/macover.rb appcast/macover.xml
+          git commit -m "chore: sync MacOver cask (${VERSION}) and Sparkle appcast"
           git push origin main
 
       - name: Fallback dispatch via HOMEBREW_TAP_TOKEN

@@ -2385,6 +2385,59 @@ struct ArchitectureAndHostTests {
 
         let configuredUpdater = UpdaterViewModel(startUpdater: false)
         #expect(configuredUpdater.isUpdateVerificationConfigured)
+
+        let feedURL = try #require(Bundle.main.infoDictionary?["SUFeedURL"] as? String)
+        #expect(feedURL == "https://raw.githubusercontent.com/MakeDieOrz/homebrew-tap/main/appcast/macover.xml")
+
+        let suiteName = "app.makedie.MacOver.updater-channel.\(UUID().uuidString)"
+        let channelDefaults = try #require(UserDefaults(suiteName: suiteName))
+        channelDefaults.removePersistentDomain(forName: suiteName)
+        defer { channelDefaults.removePersistentDomain(forName: suiteName) }
+
+        let alphaUpdater = UpdaterViewModel(
+            startUpdater: false,
+            infoDictionary: ["CFBundleShortVersionString": "1.3.0-alpha1", "SUPublicEDKey": configuredKey],
+            userDefaults: channelDefaults
+        )
+        #expect(alphaUpdater.releaseChannel == .prerelease)
+        #expect(alphaUpdater.currentSparkleAllowedChannels() == ["prerelease"])
+
+        alphaUpdater.releaseChannel = .stable
+        #expect(alphaUpdater.currentSparkleAllowedChannels().isEmpty)
+
+        let persistedUpdater = UpdaterViewModel(
+            startUpdater: false,
+            infoDictionary: ["CFBundleShortVersionString": "1.3.0-alpha1", "SUPublicEDKey": configuredKey],
+            userDefaults: channelDefaults
+        )
+        #expect(persistedUpdater.releaseChannel == .stable)
+
+        let needsResign = LocalSigningStatusSnapshot(
+            state: .certificateReadyNeedsResign(sha1: "9946600CC3C1CDC16BBF242FF06D680ED0E93D63"),
+            identitySHA1: "9946600CC3C1CDC16BBF242FF06D680ED0E93D63",
+            appPath: "/Applications/MacOver.app",
+            appSignatureSummary: "ad-hoc",
+            isAppSignedWithLocalCert: false,
+            isAppWritable: true
+        )
+        #expect(UpdaterViewModel.shouldAutoResignOnStartup(
+            status: needsResign,
+            runningBundlePath: "/Applications/MacOver.app",
+            currentStamp: "1.3.0-135-100-200",
+            lastAttemptedStamp: nil
+        ))
+        #expect(!UpdaterViewModel.shouldAutoResignOnStartup(
+            status: needsResign,
+            runningBundlePath: "/Applications/MacOver.app",
+            currentStamp: "1.3.0-135-100-200",
+            lastAttemptedStamp: "1.3.0-135-100-200"
+        ))
+        #expect(!UpdaterViewModel.shouldAutoResignOnStartup(
+            status: needsResign,
+            runningBundlePath: "/tmp/DerivedData/MacOver.app",
+            currentStamp: "1.3.0-135-100-200",
+            lastAttemptedStamp: nil
+        ))
     }
 
     @Test

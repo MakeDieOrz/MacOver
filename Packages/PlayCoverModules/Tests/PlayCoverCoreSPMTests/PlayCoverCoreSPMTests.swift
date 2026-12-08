@@ -1103,6 +1103,81 @@ struct PlayCoverCoreSPMTests {
     }
 
     @Test
+    func prereleaseSemverAndReleaseChannelSelection() throws {
+        #expect(MacOverVersionComparator.normalizeFullVersion(" v1.3.0-alpha2+135 ") == "1.3.0-alpha2")
+        #expect(MacOverVersionComparator.isPrerelease("1.3.0-alpha1"))
+        #expect(!MacOverVersionComparator.isPrerelease("1.3.0"))
+        #expect(!MacOverVersionComparator.isPrerelease("1.3.0+135"))
+
+        #expect(MacOverReleaseChannel.defaultChannel(forVersion: "1.3.0-alpha1") == .prerelease)
+        #expect(MacOverReleaseChannel.defaultChannel(forVersion: "1.2.3") == .stable)
+        #expect(MacOverReleaseChannel.stable.sparkleAllowedChannels.isEmpty)
+        #expect(MacOverReleaseChannel.prerelease.sparkleAllowedChannels == ["prerelease"])
+
+        #expect(MacOverVersionComparator.isNewer("1.3.0-alpha1", than: "1.2.3"))
+        #expect(MacOverVersionComparator.isNewer("1.3.0-alpha2", than: "1.3.0-alpha1"))
+        #expect(MacOverVersionComparator.isNewer("1.3.0-alpha10", than: "1.3.0-alpha2"))
+        #expect(MacOverVersionComparator.isNewer("1.3.0-beta.1", than: "1.3.0-alpha10"))
+        #expect(MacOverVersionComparator.isNewer("1.3.0-rc1", than: "1.3.0-beta.1"))
+        #expect(MacOverVersionComparator.isNewer("1.3.0", than: "1.3.0-alpha1"))
+        #expect(!MacOverVersionComparator.isNewer("1.2.3", than: "1.3.0-alpha1"))
+
+        let releasesJSON = """
+        [
+          {
+            "tag_name": "v1.3.0-draft",
+            "draft": true,
+            "prerelease": true,
+            "html_url": "https://github.com/MakeDieOrz/MacOver/releases/tag/v1.3.0-draft",
+            "assets": []
+          },
+          {
+            "tag_name": "v1.3.0-alpha2",
+            "draft": false,
+            "prerelease": true,
+            "html_url": "https://github.com/MakeDieOrz/MacOver/releases/tag/v1.3.0-alpha2",
+            "published_at": "2026-12-08T12:00:00Z",
+            "assets": []
+          },
+          {
+            "tag_name": "v1.2.3",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/MakeDieOrz/MacOver/releases/tag/v1.2.3",
+            "published_at": "2026-12-07T12:00:00Z",
+            "assets": []
+          }
+        ]
+        """
+        let stableList = try GitHubReleaseUpdateParser.parseReleases(
+            from: Data(releasesJSON.utf8),
+            channel: .stable
+        )
+        #expect(stableList.map(\.tagName) == ["v1.2.3"])
+
+        let preList = try GitHubReleaseUpdateParser.parseReleases(
+            from: Data(releasesJSON.utf8),
+            channel: .prerelease
+        )
+        #expect(preList.map(\.tagName) == ["v1.3.0-alpha2", "v1.2.3"])
+
+        #expect(
+            GitHubReleaseUpdateParser.selectBestUpdate(
+                from: preList,
+                channel: .stable,
+                currentVersion: "1.3.0-alpha1"
+            ) == nil
+        )
+        #expect(
+            GitHubReleaseUpdateParser.selectBestUpdate(
+                from: preList,
+                channel: .prerelease,
+                currentVersion: "1.3.0-alpha1"
+            )?.tagName == "v1.3.0-alpha2"
+        )
+    }
+
+    @Test
     func gitHubReleaseNotesMarkdownParsingAndInlineRendering() throws {
         // 1. Multi-language extraction ignores `---` inside code fences and trailing whitespace after `---`
         let rawNotes = """

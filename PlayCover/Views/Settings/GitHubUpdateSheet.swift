@@ -57,6 +57,9 @@ struct GitHubUpdateSheet: View {
                 .foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
+            if release.isPrerelease {
+                MCStatusPill("updates.channel.prereleaseBadge", tone: .caution)
+            }
             MCStatusPill(verbatim: release.tagName, tone: .accent, systemImage: "arrow.down.circle.fill")
         }
     }
