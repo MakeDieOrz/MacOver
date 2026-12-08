@@ -287,6 +287,8 @@ struct StudioLumineAgentView: View {
             }
             MCRowDivider()
             MCNoteRow("lumine.takeover.shortcutNote", tone: .info, systemImage: "hand.raised")
+            MCRowDivider()
+            MCNoteRow("lumine.runtime.backgroundWindowNote", tone: .caution, systemImage: "macwindow")
         }
     }
 

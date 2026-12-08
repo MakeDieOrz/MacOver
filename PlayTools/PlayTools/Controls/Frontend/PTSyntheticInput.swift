@@ -51,6 +51,14 @@ public final class PTSyntheticInput: @unchecked Sendable {
         stateLock.withLock { attached }
     }
 
+    public var shouldBlockPhysicalInput: Bool {
+        #if targetEnvironment(macCatalyst)
+        return pt_synth_is_agent_active()
+        #else
+        return stateLock.withLock { attached }
+        #endif
+    }
+
     public var lastConsumedSeq: UInt64 {
         stateLock.withLock { consumedSeq }
     }
@@ -89,12 +97,32 @@ public final class PTSyntheticInput: @unchecked Sendable {
     private func pollOnTouchQueue() {
         #if targetEnvironment(macCatalyst)
         let activeNow = pt_synth_is_agent_active()
-        let isAttached = stateLock.withLock { attached }
-        if !activeNow && !isAttached {
-            idlePollCounter &+= 1
-            if (idlePollCounter % 8) != 0 {
-                return
+        let wasAttached = stateLock.withLock { attached }
+        if !activeNow {
+            if wasAttached {
+                var releaseSlot = [UInt8](repeating: 0, count: 96)
+                let slotCount = releaseSlot.count
+                let gotFinal = releaseSlot.withUnsafeMutableBufferPointer { buf -> Bool in
+                    guard let base = buf.baseAddress else { return false }
+                    return pt_synth_poll_slot_bytes(base, slotCount)
+                }
+                let finalSeq: UInt64
+                if gotFinal {
+                    finalSeq = releaseSlot.withUnsafeBytes {
+                        $0.loadUnaligned(fromByteOffset: 0, as: UInt64.self)
+                    }
+                } else {
+                    finalSeq = stateLock.withLock { consumedSeq }
+                }
+                releaseAllOnTouchQueue(seq: finalSeq)
+            } else {
+                idlePollCounter &+= 1
             }
+            return
+        }
+
+        if !wasAttached {
+            enterAgentControlOnTouchQueue()
         }
 
         var slotBytes = [UInt8](repeating: 0, count: 96)
@@ -105,9 +133,6 @@ public final class PTSyntheticInput: @unchecked Sendable {
         }
 
         guard hasSlot else {
-            if isAttached && !activeNow {
-                releaseAllOnTouchQueue(seq: stateLock.withLock { consumedSeq })
-            }
             return
         }
 
@@ -207,6 +232,24 @@ public final class PTSyntheticInput: @unchecked Sendable {
         } else {
             mode.dispatchSyntheticOtherButton(id: buttonID, pressed: isDown)
         }
+    }
+
+    private func enterAgentControlOnTouchQueue() {
+        EventAdapters.sharedKeyboardState.releaseHeldKeys()
+        ActionDispatcher.invalidateActions()
+        linearCameraSwipe.end()
+        let currentSeq = stateLock.withLock { () -> UInt64 in
+            attached = true
+            heldKeyCodes = []
+            heldMouseButtons = 0
+            virtualCursorPoint = nil
+            return consumedSeq
+        }
+        #if targetEnvironment(macCatalyst)
+        pt_synth_publish_status(mode.current.syntheticWireCode, true, currentSeq)
+        #else
+        _ = currentSeq
+        #endif
     }
 
     private func releaseAllOnTouchQueue(seq: UInt64) {

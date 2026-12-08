@@ -25,6 +25,7 @@ extern "C" {
 #define PT_SYNTH_RING_SLOTS 32U
 #define PT_SYNTH_MAX_KEYS 16U
 #define PT_SYNTH_DETAIL_CAP 128U
+#define PT_SYNTH_HEARTBEAT_TIMEOUT_NS 800000000ULL
 
 #define PT_SYNTH_CMD_FLAG_ACTIVE (1U << 0)
 #define PT_SYNTH_CMD_FLAG_RELEASE_ALL (1U << 1)
@@ -73,7 +74,8 @@ typedef struct {
     uint64_t write_index;
     uint32_t generation;
     uint32_t _pad_hdr;
-    uint8_t _hdr_reserved[32];
+    uint64_t heartbeat_ns;
+    uint8_t _hdr_reserved[24];
     pt_synth_input_slot_t slots[PT_SYNTH_RING_SLOTS];
     uint8_t _page0_pad[960];
 } pt_synth_host_page_t;
@@ -128,6 +130,8 @@ PT_SYNTH_VISIBILITY bool pt_synthetic_input_poll_slot_fields(uint64_t *out_seq,
                                                               uint8_t *out_key_count,
                                                               uint16_t *out_key_codes);
 PT_SYNTH_VISIBILITY bool pt_synthetic_input_is_agent_active(void);
+PT_SYNTH_VISIBILITY bool pt_synthetic_input_is_agent_active_at_ns(uint64_t now_ns);
+PT_SYNTH_VISIBILITY uint64_t pt_synthetic_input_heartbeat_timeout_ns(void);
 PT_SYNTH_VISIBILITY void pt_synthetic_input_publish_status(uint8_t actual_mode,
                                                            bool agent_attached,
                                                            uint64_t last_consumed_seq);

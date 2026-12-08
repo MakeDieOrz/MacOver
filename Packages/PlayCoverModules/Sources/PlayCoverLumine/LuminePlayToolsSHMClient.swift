@@ -90,6 +90,23 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
         }
     }
 
+    public func setAgentActive(_ active: Bool) throws {
+        try lock.withLock {
+            try ensureOpenLocked()
+            guard pc_lumine_shm_set_active(fd, active) else {
+                throw LumineSHMError.shmWriteFailed(shmFileURL.path)
+            }
+        }
+    }
+
+    @discardableResult
+    public func sendHeartbeat() -> Bool {
+        lock.withLock {
+            guard fd >= 0 else { return false }
+            return pc_lumine_shm_touch_heartbeat(fd)
+        }
+    }
+
     public func setControlMode(_ mode: LumineControlMode) async throws {
         let idleSlice = LuminePreparedSlice(
             desiredMode: mode,

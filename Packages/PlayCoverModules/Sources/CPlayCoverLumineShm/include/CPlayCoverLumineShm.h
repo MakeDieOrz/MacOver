@@ -16,6 +16,7 @@ extern "C" {
 #define PT_SYNTH_RING_SLOTS 32U
 #define PT_SYNTH_MAX_KEYS 16U
 #define PT_SYNTH_DETAIL_CAP 128U
+#define PT_SYNTH_HEARTBEAT_TIMEOUT_NS 800000000ULL
 
 #define PT_SYNTH_CMD_FLAG_ACTIVE (1U << 0)
 #define PT_SYNTH_CMD_FLAG_RELEASE_ALL (1U << 1)
@@ -64,7 +65,8 @@ typedef struct {
     uint64_t write_index;
     uint32_t generation;
     uint32_t _pad_hdr;
-    uint8_t _hdr_reserved[32];
+    uint64_t heartbeat_ns;
+    uint8_t _hdr_reserved[24];
     pt_synth_input_slot_t slots[PT_SYNTH_RING_SLOTS];
     uint8_t _page0_pad[960];
 } pt_synth_host_page_t;
@@ -100,6 +102,8 @@ _Static_assert(sizeof(pt_synth_shm_v1_t) == PT_SYNTH_SHM_SIZE, "pt_synth_shm_v1_
 
 bool pc_lumine_shm_init_file(int fd, int32_t host_pid, uint32_t generation);
 bool pc_lumine_shm_write_slot(int fd, const pt_synth_input_slot_t *slot, bool set_active);
+bool pc_lumine_shm_set_active(int fd, bool set_active);
+bool pc_lumine_shm_touch_heartbeat(int fd);
 bool pc_lumine_shm_read_guest_status(int fd, pt_synth_guest_page_t *out_guest, int max_attempts);
 bool pc_lumine_process_cdhash(int32_t pid, uint8_t out_cdhash[20]);
 

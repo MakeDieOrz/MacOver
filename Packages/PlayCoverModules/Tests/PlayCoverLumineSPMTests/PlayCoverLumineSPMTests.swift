@@ -474,6 +474,21 @@ struct PlayCoverLumineSPMTests {
 
         let client = LuminePlayToolsSHMClient(bundleID: "com.example.testgame", baseDirectoryURL: baseDir)
         try client.openAndInitialize()
+        try client.setAgentActive(true)
+
+        let fdCheck = Darwin.open(client.shmFileURL.path, O_RDONLY | O_NOFOLLOW)
+        #expect(fdCheck >= 0)
+        var initialHost = pt_synth_host_page_t()
+        let initialRead = withUnsafeMutableBytes(of: &initialHost) { raw -> ssize_t in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.pread(fdCheck, base, MemoryLayout<pt_synth_host_page_t>.size, 0)
+        }
+        _ = Darwin.close(fdCheck)
+        #expect(initialRead == MemoryLayout<pt_synth_host_page_t>.size)
+        #expect(initialHost.active == 1)
+        #expect(initialHost.heartbeat_ns > 0)
+
+        #expect(client.sendHeartbeat())
 
         let slice = LuminePreparedSlice(
             desiredMode: .cameraRotate,
@@ -504,6 +519,7 @@ struct PlayCoverLumineSPMTests {
         #expect(hostRead == MemoryLayout<pt_synth_host_page_t>.size)
         #expect(hostPage.magic == PT_SYNTH_SHM_MAGIC)
         #expect(hostPage.active == 1)
+        #expect(hostPage.heartbeat_ns >= initialHost.heartbeat_ns)
         #expect(hostPage.write_index == 1)
         #expect(hostPage.slots.0.dx == 12.5)
 
@@ -533,6 +549,17 @@ struct PlayCoverLumineSPMTests {
         #expect(feedback.actualMode == .textInput)
         #expect(feedback.guardTripReason == .storeKit)
         #expect(feedback.guardTripDetail == "SKPaymentQueue.addPayment:")
+
+        client.releaseAllInputsSync()
+        var releasedHost = pt_synth_host_page_t()
+        let releasedRead = withUnsafeMutableBytes(of: &releasedHost) { raw -> ssize_t in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.pread(fd, base, MemoryLayout<pt_synth_host_page_t>.size, 0)
+        }
+        #expect(releasedRead == MemoryLayout<pt_synth_host_page_t>.size)
+        #expect(releasedHost.active == 0)
+        #expect(releasedHost.heartbeat_ns == 0)
+        #expect(!client.sendHeartbeat())
 
         // Symlink trap check
         let linkTarget = baseDir.appendingPathComponent("evil.txt")

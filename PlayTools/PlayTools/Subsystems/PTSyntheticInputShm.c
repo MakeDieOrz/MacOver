@@ -11,12 +11,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <mach/mach_time.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef PT_UNIT_TEST
@@ -36,29 +36,8 @@ static _Atomic bool s_payment_guard_tripped = false;
 static _Atomic uint32_t s_guard_tripped_generation = 0U;
 static _Atomic uint64_t s_status_seq = 2ULL;
 
-static _Atomic uint32_t s_tb_numer = 0U;
-static _Atomic uint32_t s_tb_denom = 0U;
-
 static uint64_t pt_synth_continuous_ns_now(void) {
-    uint32_t denom = atomic_load_explicit(&s_tb_denom, memory_order_acquire);
-    uint32_t numer = atomic_load_explicit(&s_tb_numer, memory_order_relaxed);
-    if (denom == 0U) {
-        mach_timebase_info_data_t tb = {0, 0};
-        if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.denom > 0U) {
-            numer = tb.numer;
-            denom = tb.denom;
-        } else {
-            numer = 1U;
-            denom = 1U;
-        }
-        atomic_store_explicit(&s_tb_numer, numer, memory_order_relaxed);
-        atomic_store_explicit(&s_tb_denom, denom, memory_order_release);
-    }
-    uint64_t ticks = mach_continuous_time();
-    if (numer == denom) {
-        return ticks;
-    }
-    return (ticks / denom) * numer;
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
 }
 
 static bool pt_is_valid_synth_bundle_id(const char *bundle_id) {
@@ -274,7 +253,11 @@ __attribute__((visibility("hidden"))) bool pt_synthetic_input_poll_slot_fields(u
     return true;
 }
 
-__attribute__((visibility("hidden"))) bool pt_synthetic_input_is_agent_active(void) {
+__attribute__((visibility("hidden"))) uint64_t pt_synthetic_input_heartbeat_timeout_ns(void) {
+    return PT_SYNTH_HEARTBEAT_TIMEOUT_NS;
+}
+
+__attribute__((visibility("hidden"))) bool pt_synthetic_input_is_agent_active_at_ns(uint64_t now_ns) {
     pt_synth_shm_v1_t *base = atomic_load_explicit(&s_synth_shm_base, memory_order_acquire);
     if (base == NULL) {
         return false;
@@ -292,7 +275,19 @@ __attribute__((visibility("hidden"))) bool pt_synthetic_input_is_agent_active(vo
             return false;
         }
     }
+    uint64_t hb_ns = base->host.heartbeat_ns;
+    if (hb_ns == 0ULL) {
+        return false;
+    }
+    uint64_t elapsed_ns = (now_ns > hb_ns) ? (now_ns - hb_ns) : 0ULL;
+    if (elapsed_ns > PT_SYNTH_HEARTBEAT_TIMEOUT_NS) {
+        return false;
+    }
     return true;
+}
+
+__attribute__((visibility("hidden"))) bool pt_synthetic_input_is_agent_active(void) {
+    return pt_synthetic_input_is_agent_active_at_ns(pt_synth_continuous_ns_now());
 }
 
 __attribute__((visibility("hidden"))) void pt_synthetic_input_publish_status(uint8_t actual_mode,

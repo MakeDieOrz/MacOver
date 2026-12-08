@@ -173451,127 +173451,127 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "أي إدخال بشري يوقف Lumine فوراً؛ Cmd+Shift+. للإيقاف الطارئ"
+            "value" : "يتم عزل لوحة المفاتيح والفأرة داخل اللعبة أثناء عمل Lumine في الخلفية؛ اضغط Cmd+Shift+. من أي نافذة للإيقاف الطارئ الفوري."
           }
         },
         "ca" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Qualsevol entrada humana pausa Lumine a l'instant; Cmd+Shift+. aturada d'emergència"
+            "value" : "El teclat i el ratolí del joc queden aïllats mentre Lumine s'executa en segon pla; prem Cmd+Shift+. a qualsevol finestra per aturar-lo d'emergència."
           }
         },
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ethvert menneskeligt input pauser øjeblikkeligt; Cmd+Shift+. udløser nødstop"
+            "value" : "Spillets mus og tastatur isoleres, mens Lumine kører i baggrunden; tryk Cmd+Shift+. overalt for øjeblikkeligt nødstop."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Jede menschliche Eingabe pausiert Lumine sofort; Cmd+Shift+. löst den Not-Stopp aus"
+            "value" : "Maus und Tastatur im Spiel sind isoliert, während Lumine im Hintergrund läuft; Cmd+Shift+. löst überall einen sofortigen Not-Stopp aus."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Any human key or pointer input pauses Lumine instantly; Cmd+Shift+. triggers emergency stop"
+            "value" : "Game mouse and keyboard are isolated while Lumine runs in the background; press Cmd+Shift+. anywhere for instant emergency stop."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Cualquier entrada humana pausa Lumine al instante; Cmd+Shift+. detiene de emergencia"
+            "value" : "El ratón y el teclado del juego quedan aislados mientras Lumine se ejecuta en segundo plano; pulsa Cmd+Shift+. en cualquier ventana para detenerlo de inmediato."
           }
         },
         "fa" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "هرگونه ورودی کاربر فوراً عامل را متوقف می‌کند؛ Cmd+Shift+. توقف اضطراری است"
+            "value" : "در هنگام اجرای Lumine در پس‌زمینه، ماوس و صفحه‌کلید بازی ایزوله می‌شوند؛ برای توقف اضطراری فوری، Cmd+Shift+. را در هر پنجره‌ای فشار دهید."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Toute saisie humaine met en pause immédiatement ; Cmd+Shift+. déclenche l’arrêt d’urgence"
+            "value" : "La souris et le clavier du jeu sont isolés lorsque Lumine tourne en arrière-plan ; appuyez sur Cmd+Shift+. n’importe où pour un arrêt d’urgence immédiat."
           }
         },
         "hi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "कोई भी मानव इनपुट Lumine को तुरंत रोकता है; Cmd+Shift+. आपातकालीन स्टॉप है"
+            "value" : "बैकग्राउंड में Lumine चलने के दौरान गेम के माउस और कीबोर्ड अलग रखे जाते हैं; तुरंत आपातकालीन रोक के लिए कहीं भी Cmd+Shift+. दबाएं।"
           }
         },
         "id" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Input manusia langsung menjeda Lumine; Cmd+Shift+. memicu henti darurat"
+            "value" : "Mouse dan keyboard game diisolasi saat Lumine berjalan di latar belakang; tekan Cmd+Shift+. di mana saja untuk berhenti darurat seketika."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Qualsiasi input umano mette subito in pausa Lumine; Cmd+Shift+. attiva lo stop d'emergenza"
+            "value" : "Mouse e tastiera del gioco sono isolati mentre Lumine è in esecuzione in background; premi Cmd+Shift+. ovunque per l’arresto di emergenza immediato."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "人間のキーボード・マウス操作で即座に一時停止し、Cmd+Shift+. で緊急停止します"
+            "value" : "Lumine のバックグラウンド実行中はゲーム側の物理キーボード・マウスが遮断されます。どのウィンドウでも Cmd+Shift+. で即時緊急停止します。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "사용자의 키보드/마우스 입력 시 즉시 일시 정지되며 Cmd+Shift+. 로 긴급 중지합니다"
+            "value" : "Lumine가 백그라운드에서 실행되는 동안 게임 내 물리 키보드와 마우스가 차단됩니다. 어느 창에서든 Cmd+Shift+.을 누르면 즉시 긴급 정지합니다."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Qualquer entrada humana pausa o Lumine na hora; Cmd+Shift+. aciona parada de emergência"
+            "value" : "Mouse e teclado do jogo ficam isolados enquanto o Lumine roda em segundo plano; pressione Cmd+Shift+. em qualquer lugar para parada de emergência imediata."
           }
         },
         "ro" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Orice interacțiune umană oprește instant agentul; Cmd+Shift+. oprire de urgență"
+            "value" : "Mouse-ul și tastatura jocului sunt izolate cât timp Lumine rulează în fundal; apasă Cmd+Shift+. oriunde pentru oprire de urgență imediată."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Любой ввод пользователя мгновенно ставит агента на паузу; Cmd+Shift+. — экстренная остановка"
+            "value" : "Физические мышь и клавиатура в игре изолируются, пока Lumine работает в фоне; нажмите Cmd+Shift+. в любом окне для мгновенной аварийной остановки."
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Herhangi bir insan girişi Lumine'i anında duraklatır; Cmd+Shift+. acil durdurmadır"
+            "value" : "Lumine arka planda çalışırken oyunun fare ve klavyesi yalıtılır; anında acil durdurma için herhangi bir pencerede Cmd+Shift+. tuşlarına basın."
           }
         },
         "uk" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Будь-яке втручання користувача миттєво призупиняє агента; Cmd+Shift+. — аварійна зупинка"
+            "value" : "Фізичні миша та клавіатура в грі ізолюються, поки Lumine працює у фоні; натисніть Cmd+Shift+. у будь-якому вікні для миттєвої аварійної зупинки."
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mọi thao tác người dùng đều tạm dừng ngay; Cmd+Shift+. dừng khẩn cấp"
+            "value" : "Chuột và bàn phím vật lý trong game được cách ly khi Lumine chạy nền; nhấn Cmd+Shift+. ở bất kỳ cửa sổ nào để dừng khẩn cấp ngay lập tức."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "任意人工键鼠输入会立即暂停并交还控制权；Cmd+Shift+. 紧急停止"
+            "value" : "Lumine 运行期间会屏蔽游戏内物理键鼠，你可在其他窗口自由操作；任意窗口按 Cmd+Shift+. 立即急停并归还控制权。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "任意人工鍵鼠輸入會立即暫停並交還控制權；Cmd+Shift+. 緊急停止"
+            "value" : "Lumine 執行期間會屏蔽遊戲內實體鍵鼠，你可在其他視窗自由操作；任意視窗按 Cmd+Shift+. 立即急停並歸還控制權。"
           }
         }
       }
@@ -177240,6 +177240,137 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "預覽版（Mock）"
+          }
+        }
+      }
+    },
+    "lumine.runtime.backgroundWindowNote" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "اترك نافذة اللعبة غير مصغّرة. تعمل النوافذ في الخلفية بشكل طبيعي، لكن التصغير إلى شريط Dock يوقف إطارات ScreenCaptureKit."
+          }
+        },
+        "ca" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No minimitzis la finestra del joc. Les finestres en segon pla funcionen amb normalitat, però minimitzar al Dock atura la captura de ScreenCaptureKit."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hold spilvinduet uminimeret. Baggrundsvinduer virker normalt, men minimering til Dock pauser ScreenCaptureKit-billeder."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lasse das Spielfenster nicht minimiert. Hintergrundfenster funktionieren normal, aber das Minimieren ins Dock pausiert ScreenCaptureKit-Frames."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep the game window unminimized. Background windows work normally, but minimizing to the Dock pauses ScreenCaptureKit frames."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No minimices la ventana del juego. Las ventanas en segundo plano funcionan con normalidad, pero minimizar al Dock pausa los fotogramas de ScreenCaptureKit."
+          }
+        },
+        "fa" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "پنجره بازی را کوچک (Minimize) نکنید. پنجره‌های پس‌زمینه عادی کار می‌کنند، اما کوچک کردن به Dock فریم‌های ScreenCaptureKit را متوقف می‌کند."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ne réduisez pas la fenêtre du jeu dans le Dock. Les fenêtres en arrière-plan fonctionnent normalement, mais la réduction interrompt la capture ScreenCaptureKit."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "गेम विंडो को मिनिमाइज़ न करें। बैकग्राउंड विंडो सामान्य रूप से काम करती हैं, लेकिन Dock में मिनिमाइज़ करने से ScreenCaptureKit फ्रेम रुक जाते हैं।"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jangan minimalkan jendela game. Jendela di latar belakang berjalan normal, tetapi mengecilkan ke Dock menjeda frame ScreenCaptureKit."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Non ridurre a icona la finestra del gioco. Le finestre in background funzionano normalmente, ma la riduzione nel Dock sospende i fotogrammi ScreenCaptureKit."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ゲームウィンドウは Dock に最小化しないでください。背面のウィンドウのままなら動作しますが、最小化すると ScreenCaptureKit の画面取得が停止します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "게임 창을 Dock으로 최소화하지 마세요. 백그라운드 창 상태에서는 정상 동작하지만 최소화하면 ScreenCaptureKit 프레임 캡처가 일시 중지됩니다."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Não minimize a janela do jogo no Dock. Janelas em segundo plano funcionam normalmente, mas minimizar pausa os quadros do ScreenCaptureKit."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nu minimiza fereastra jocului în Dock. Ferestrele din fundal funcționează normal, dar minimizarea oprește cadrele ScreenCaptureKit."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не сворачивайте окно игры в Dock. Окно в фоне работает нормально, но сворачивание приостанавливает захват кадров ScreenCaptureKit."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oyun penceresini Dock'a simge durumuna küçültmeyin. Arka plan pencereleri normal çalışır, ancak küçültmek ScreenCaptureKit karelerini duraklatır."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не згортайте вікно гри в Dock. Вікно у фоні працює нормально, але згортання призупиняє захоплення кадрів ScreenCaptureKit."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Không thu nhỏ cửa sổ game xuống Dock. Cửa sổ chạy nền vẫn hoạt động bình thường, nhưng thu nhỏ sẽ tạm dừng khung hình ScreenCaptureKit."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "游戏窗口可置于后台运行，但请勿最小化到程序坞（最小化后 macOS 会暂停画面采集与渲染）。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "遊戲視窗可置於背景執行，但請勿最小化到 Dock（最小化後 macOS 會暫停畫面擷取與算繪）。"
           }
         }
       }

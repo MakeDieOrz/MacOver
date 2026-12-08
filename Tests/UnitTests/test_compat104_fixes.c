@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "PTArm64StubMath.h"
 #include "PTCallerAddressMath.h"
@@ -2171,6 +2172,16 @@ static void test_lumine_synthetic_input_shm_and_payment_guard(void) {
     page.host.version = PT_SYNTH_SHM_VERSION;
     page.host.generation = 1U;
     page.host.active = 1U;
+    assert(!pt_synthetic_input_is_agent_active_at_ns(1000000000ULL));
+
+    page.host.heartbeat_ns = 1000000000ULL;
+    uint64_t timeout_ns = pt_synthetic_input_heartbeat_timeout_ns();
+    assert(timeout_ns == PT_SYNTH_HEARTBEAT_TIMEOUT_NS);
+    assert(pt_synthetic_input_is_agent_active_at_ns(1000000000ULL + 200000000ULL));
+    assert(pt_synthetic_input_is_agent_active_at_ns(1000000000ULL + timeout_ns));
+    assert(!pt_synthetic_input_is_agent_active_at_ns(1000000000ULL + timeout_ns + 1ULL));
+
+    page.host.heartbeat_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     assert(pt_synthetic_input_is_agent_active());
 
     for (uint64_t seq = 1ULL; seq <= 35ULL; seq++) {
@@ -2218,6 +2229,7 @@ static void test_lumine_synthetic_input_shm_and_payment_guard(void) {
     assert(strcmp(page.guest.guard_trip_detail, "SKPaymentQueue.addPayment:") == 0);
 
     page.host.generation = 2U;
+    page.host.heartbeat_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     uint64_t idx = 35ULL & (PT_SYNTH_RING_SLOTS - 1U);
     memset(&page.host.slots[idx], 0, sizeof(page.host.slots[idx]));
     page.host.slots[idx].seq = 36ULL;

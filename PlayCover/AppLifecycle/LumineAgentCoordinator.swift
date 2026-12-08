@@ -125,6 +125,7 @@ final class LumineAgentCoordinator {
     @ObservationIgnored private let abortGate = LumineAbortGate()
 
     @ObservationIgnored private var loopTask: Task<Void, Never>?
+    @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
     @ObservationIgnored private var managedProcess: LumineManagedProcess?
     @ObservationIgnored private var activeSHMClient: LuminePlayToolsSHMClient?
     @ObservationIgnored private var activeWireClient: LumineWireClient?
@@ -238,6 +239,10 @@ final class LumineAgentCoordinator {
     nonisolated static func isVPhoneBundleIdentifier(_ bundleID: String) -> Bool {
         let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return lower.contains("vphone")
+    }
+
+    nonisolated static func takeoverMonitorMode(usesSHMExecutor: Bool) -> LumineTakeoverMonitorMode {
+        usesSHMExecutor ? .emergencyStopOnly : .fullHumanTakeover
     }
 
     var selectedEndpoint: LumineEndpoint? {
@@ -368,6 +373,7 @@ final class LumineAgentCoordinator {
 
             let shmClient = LuminePlayToolsSHMClient(bundleID: trimmedBundleID)
             try shmClient.openAndInitialize()
+            try shmClient.setAgentActive(true)
             activeSHMClient = shmClient
             activeWireClient = wireClient
 
@@ -378,7 +384,16 @@ final class LumineAgentCoordinator {
             try await capture.start(pid: pid)
             abortGate.arm(shmClient: shmClient)
 
-            try takeoverMonitor.start { [weak self] reason in
+            heartbeatTask?.cancel()
+            heartbeatTask = Task.detached(priority: .userInitiated) { [abortGate] in
+                while !Task.isCancelled && !abortGate.isAborted {
+                    _ = shmClient.sendHeartbeat()
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+            }
+
+            let monitorMode = Self.takeoverMonitorMode(usesSHMExecutor: true)
+            try takeoverMonitor.start(mode: monitorMode) { [weak self] reason in
                 // Triggered directly on background CGEventTap thread for < 1 ms SHM release.
                 self?.abortGate.tripAndReleaseImmediately()
                 Task { @MainActor [weak self] in
@@ -437,6 +452,8 @@ final class LumineAgentCoordinator {
     func prepareForHostTermination() {
         abortGate.tripAndReleaseImmediately()
         takeoverMonitor.stop()
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
         loopTask?.cancel()
         loopTask = nil
         activeSHMClient?.releaseAllInputsSync()
@@ -682,6 +699,10 @@ final class LumineAgentCoordinator {
         sessionState = .stopping
         abortGate.tripAndReleaseImmediately()
         takeoverMonitor.stop()
+
+        let currentHeartbeat = heartbeatTask
+        heartbeatTask = nil
+        currentHeartbeat?.cancel()
 
         let currentTask = loopTask
         loopTask = nil

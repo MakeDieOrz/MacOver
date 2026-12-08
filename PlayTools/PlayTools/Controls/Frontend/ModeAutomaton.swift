@@ -14,6 +14,9 @@ public class ModeAutomaton {
     nonisolated(unsafe) private static var modeBeforeEditor: ControlModeLiteral?
 
     static public func onOption() -> Bool {
+        if PTSyntheticInput.shared.shouldBlockPhysicalInput {
+            return true
+        }
         if mode == .editor || mode == .textInput {
             return false
         }

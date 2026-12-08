@@ -88,7 +88,7 @@ public final class ControlMode: Equatable, @unchecked Sendable {
             object: nil,
             queue: .main
         ) { _ in
-            if PlaySettings.shared.keymapping {
+            if PlaySettings.shared.keymapping && !PTSyntheticInput.shared.shouldBlockPhysicalInput {
                 ActionDispatcher.invalidateActions()
             }
         }
@@ -155,7 +155,7 @@ public final class ControlMode: Equatable, @unchecked Sendable {
         controller.handlerQueue = PlayInput.touchQueue
         EventAdapters.sharedControllerState.registerController(controller)
         controller.extendedGamepad?.valueChangedHandler = { [weak self] profile, element in
-            guard let self else { return }
+            guard let self, !PTSyntheticInput.shared.shouldBlockPhysicalInput else { return }
             let adapter = self.stateLock.withLock { self.controllerAdapter }
             adapter?.handleValueChanged(profile, element)
         }
@@ -208,6 +208,9 @@ public final class ControlMode: Equatable, @unchecked Sendable {
     private func setupKeyboard() {
         AKInterface.shared?.setupKeyboard(
             keyboard: { [weak self] keycode, pressed, isRepeat, ctrlModified in
+                if PTSyntheticInput.shared.shouldBlockPhysicalInput {
+                    return true
+                }
                 guard let self else { return false }
                 let adapter = self.stateLock.withLock { self.keyboardAdapter }
                 return adapter?.handleKey(
@@ -217,12 +220,20 @@ public final class ControlMode: Equatable, @unchecked Sendable {
                     ctrlModified: ctrlModified
                 ) ?? false
             },
-            swapMode: ModeAutomaton.onOption
+            swapMode: {
+                if PTSyntheticInput.shared.shouldBlockPhysicalInput {
+                    return true
+                }
+                return ModeAutomaton.onOption()
+            }
         )
     }
 
     private func setupScrollWheel() {
         AKInterface.shared?.setupScrollWheel({ [weak self] deltaX, deltaY in
+            if PTSyntheticInput.shared.shouldBlockPhysicalInput {
+                return true
+            }
             guard let self else { return false }
             let adapter = self.stateLock.withLock { self.mouseAdapter }
             return adapter?.handleScrollWheel(deltaX: deltaX, deltaY: deltaY) ?? false
@@ -231,18 +242,27 @@ public final class ControlMode: Equatable, @unchecked Sendable {
 
     private func setupMouseButtons() {
         AKInterface.shared?.setupMouseButton(left: true, right: false, { [weak self] _, pressed in
+            if PTSyntheticInput.shared.shouldBlockPhysicalInput {
+                return true
+            }
             guard let self else { return false }
             let adapter = self.stateLock.withLock { self.mouseAdapter }
             return adapter?.handleLeftButton(pressed: pressed) ?? false
         })
 
         AKInterface.shared?.setupMouseButton(left: false, right: false, { [weak self] id, pressed in
+            if PTSyntheticInput.shared.shouldBlockPhysicalInput {
+                return true
+            }
             guard let self else { return false }
             let adapter = self.stateLock.withLock { self.mouseAdapter }
             return adapter?.handleOtherButton(id: id, pressed: pressed) ?? false
         })
 
         AKInterface.shared?.setupMouseButton(left: false, right: true, { [weak self] id, pressed in
+            if PTSyntheticInput.shared.shouldBlockPhysicalInput {
+                return true
+            }
             guard let self else { return false }
             let adapter = self.stateLock.withLock { self.mouseAdapter }
             return adapter?.handleOtherButton(id: id, pressed: pressed) ?? false
@@ -280,6 +300,9 @@ public final class ControlMode: Equatable, @unchecked Sendable {
         var consumed = true
 
         AKInterface.shared?.setupMouseMoved({ [weak self] deltaX, deltaY in
+            if PTSyntheticInput.shared.shouldBlockPhysicalInput {
+                return true
+            }
             let nowNs = DispatchTime.now().uptimeNanoseconds
             guard let flushed = coalescer.ingest(
                 deltaX: deltaX,

@@ -196,6 +196,42 @@ struct LumineHostIntegrationTests {
             deltaFromPrevious: 0
         )
         #expect(stopChord == .emergencyStop)
+
+        #expect(LumineAgentCoordinator.takeoverMonitorMode(usesSHMExecutor: true) == .emergencyStopOnly)
+        #expect(LumineAgentCoordinator.takeoverMonitorMode(usesSHMExecutor: false) == .fullHumanTakeover)
+
+        // In SHM background mode (.emergencyStopOnly), global mouse/keyboard events do NOT stop the agent.
+        let bgKey = LumineHumanTakeoverMonitor.evaluateTakeover(
+            .init(userData: 0, eventType: .keyDown, keyCode: Int64(kVK_ANSI_W), flags: [], deltaFromPrevious: 0),
+            mode: .emergencyStopOnly
+        )
+        let bgLeftClick = LumineHumanTakeoverMonitor.evaluateTakeover(
+            .init(userData: 0, eventType: .leftMouseDown, keyCode: 0, flags: [], deltaFromPrevious: 0),
+            mode: .emergencyStopOnly
+        )
+        let bgMouseMove = LumineHumanTakeoverMonitor.evaluateTakeover(
+            .init(userData: 0, eventType: .mouseMoved, keyCode: 0, flags: [], deltaFromPrevious: 50.0),
+            mode: .emergencyStopOnly
+        )
+        let bgScroll = LumineHumanTakeoverMonitor.evaluateTakeover(
+            .init(userData: 0, eventType: .scrollWheel, keyCode: 0, flags: [], deltaFromPrevious: 0),
+            mode: .emergencyStopOnly
+        )
+        let bgEmergencyStop = LumineHumanTakeoverMonitor.evaluateTakeover(
+            .init(
+                userData: 0,
+                eventType: .keyDown,
+                keyCode: Int64(kVK_ANSI_Period),
+                flags: [.maskCommand, .maskShift],
+                deltaFromPrevious: 0
+            ),
+            mode: .emergencyStopOnly
+        )
+        #expect(bgKey == nil)
+        #expect(bgLeftClick == nil)
+        #expect(bgMouseMove == nil)
+        #expect(bgScroll == nil)
+        #expect(bgEmergencyStop == .emergencyStop)
     }
 
     @Test

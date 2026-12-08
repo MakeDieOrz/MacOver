@@ -4,7 +4,12 @@
 #include <stddef.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+
+static uint64_t pc_lumine_monotonic_ns_now(void) {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+}
 
 static bool pc_lumine_pwrite_exact(int fd, const void *buf, size_t count, off_t offset) {
     const uint8_t *ptr = (const uint8_t *)buf;
@@ -102,8 +107,64 @@ bool pc_lumine_shm_write_slot(int fd, const pt_synth_input_slot_t *slot, bool se
         return false;
     }
 
+    uint64_t hb_ns = set_active ? pc_lumine_monotonic_ns_now() : 0ULL;
+    if (!pc_lumine_pwrite_exact(fd, &hb_ns, sizeof(hb_ns), (off_t)offsetof(pt_synth_host_page_t, heartbeat_ns))) {
+        return false;
+    }
+
     uint32_t active_val = set_active ? 1U : 0U;
     return pc_lumine_pwrite_exact(fd, &active_val, sizeof(active_val), (off_t)offsetof(pt_synth_host_page_t, active));
+}
+
+bool pc_lumine_shm_set_active(int fd, bool set_active) {
+    if (fd < 0) {
+        return false;
+    }
+    uint32_t magic = 0U;
+    uint32_t version = 0U;
+    if (!pc_lumine_pread_exact(fd, &magic, sizeof(magic), 0) ||
+        !pc_lumine_pread_exact(fd, &version, sizeof(version), 4)) {
+        return false;
+    }
+    if (magic != PT_SYNTH_SHM_MAGIC || version != PT_SYNTH_SHM_VERSION) {
+        return false;
+    }
+
+    if (set_active) {
+        uint64_t hb_ns = pc_lumine_monotonic_ns_now();
+        if (!pc_lumine_pwrite_exact(fd, &hb_ns, sizeof(hb_ns), (off_t)offsetof(pt_synth_host_page_t, heartbeat_ns))) {
+            return false;
+        }
+        uint32_t active_val = 1U;
+        return pc_lumine_pwrite_exact(fd, &active_val, sizeof(active_val), (off_t)offsetof(pt_synth_host_page_t, active));
+    }
+
+    uint32_t active_val = 0U;
+    if (!pc_lumine_pwrite_exact(fd, &active_val, sizeof(active_val), (off_t)offsetof(pt_synth_host_page_t, active))) {
+        return false;
+    }
+    uint64_t zero_hb = 0ULL;
+    return pc_lumine_pwrite_exact(fd, &zero_hb, sizeof(zero_hb), (off_t)offsetof(pt_synth_host_page_t, heartbeat_ns));
+}
+
+bool pc_lumine_shm_touch_heartbeat(int fd) {
+    if (fd < 0) {
+        return false;
+    }
+    uint32_t magic = 0U;
+    uint32_t version = 0U;
+    uint32_t active_val = 0U;
+    if (!pc_lumine_pread_exact(fd, &magic, sizeof(magic), 0) ||
+        !pc_lumine_pread_exact(fd, &version, sizeof(version), 4) ||
+        !pc_lumine_pread_exact(fd, &active_val, sizeof(active_val), (off_t)offsetof(pt_synth_host_page_t, active))) {
+        return false;
+    }
+    if (magic != PT_SYNTH_SHM_MAGIC || version != PT_SYNTH_SHM_VERSION || active_val == 0U) {
+        return false;
+    }
+
+    uint64_t hb_ns = pc_lumine_monotonic_ns_now();
+    return pc_lumine_pwrite_exact(fd, &hb_ns, sizeof(hb_ns), (off_t)offsetof(pt_synth_host_page_t, heartbeat_ns));
 }
 
 bool pc_lumine_shm_read_guest_status(int fd, pt_synth_guest_page_t *out_guest, int max_attempts) {

@@ -17,6 +17,11 @@ nonisolated enum LumineTakeoverReason: String, Sendable {
     case emergencyStop
 }
 
+nonisolated enum LumineTakeoverMonitorMode: String, Sendable, Equatable {
+    case emergencyStopOnly
+    case fullHumanTakeover
+}
+
 nonisolated enum LumineTakeoverError: Error, LocalizedError, Sendable {
     case inputMonitoringDenied
     case eventTapCreationFailed
@@ -43,8 +48,17 @@ nonisolated final class LumineHumanTakeoverMonitor: @unchecked Sendable {
     private var tapRunLoop: CFRunLoop?
     private var tapThread: Thread?
     private var callback: TakeoverCallback?
+    private var monitorMode: LumineTakeoverMonitorMode = .emergencyStopOnly
     private var lastMousePoint: CGPoint?
     private var triggered = false
+
+    struct EventSnapshot: Sendable {
+        let userData: Int64
+        let eventType: CGEventType
+        let keyCode: Int64
+        let flags: CGEventFlags
+        let deltaFromPrevious: CGFloat
+    }
 
     deinit {
         stop()
@@ -59,6 +73,38 @@ nonisolated final class LumineHumanTakeoverMonitor: @unchecked Sendable {
         CGRequestListenEventAccess()
     }
 
+    static func evaluateTakeover(
+        _ event: EventSnapshot,
+        mode: LumineTakeoverMonitorMode
+    ) -> LumineTakeoverReason? {
+        guard event.userData != syntheticEventTag else {
+            return nil
+        }
+
+        if event.eventType == .keyDown {
+            let isStopChord = event.keyCode == Int64(kVK_ANSI_Period)
+                && event.flags.contains(.maskCommand)
+                && event.flags.contains(.maskShift)
+            if isStopChord {
+                return .emergencyStop
+            }
+            return mode == .fullHumanTakeover ? .humanInput : nil
+        }
+
+        guard mode == .fullHumanTakeover else {
+            return nil
+        }
+
+        switch event.eventType {
+        case .leftMouseDown, .rightMouseDown, .leftMouseDragged, .rightMouseDragged, .scrollWheel:
+            return .humanInput
+        case .mouseMoved:
+            return event.deltaFromPrevious > mouseMoveTakeoverThresholdPixels ? .humanInput : nil
+        default:
+            return nil
+        }
+    }
+
     static func shouldTriggerTakeover(
         userData: Int64,
         eventType: CGEventType,
@@ -66,42 +112,42 @@ nonisolated final class LumineHumanTakeoverMonitor: @unchecked Sendable {
         flags: CGEventFlags,
         deltaFromPrevious: CGFloat
     ) -> LumineTakeoverReason? {
-        guard userData != syntheticEventTag else {
-            return nil
-        }
-
-        if eventType == .keyDown {
-            let isStopChord = keyCode == Int64(kVK_ANSI_Period)
-                && flags.contains(.maskCommand)
-                && flags.contains(.maskShift)
-            return isStopChord ? .emergencyStop : .humanInput
-        }
-
-        switch eventType {
-        case .leftMouseDown, .rightMouseDown, .leftMouseDragged, .rightMouseDragged, .scrollWheel:
-            return .humanInput
-        case .mouseMoved:
-            return deltaFromPrevious > mouseMoveTakeoverThresholdPixels ? .humanInput : nil
-        default:
-            return nil
-        }
+        evaluateTakeover(
+            EventSnapshot(
+                userData: userData,
+                eventType: eventType,
+                keyCode: keyCode,
+                flags: flags,
+                deltaFromPrevious: deltaFromPrevious
+            ),
+            mode: .fullHumanTakeover
+        )
     }
 
-    func start(onTakeover: @escaping TakeoverCallback) throws {
+    func start(
+        mode: LumineTakeoverMonitorMode = .emergencyStopOnly,
+        onTakeover: @escaping TakeoverCallback
+    ) throws {
         guard Self.hasInputMonitoringPermission() else {
             throw LumineTakeoverError.inputMonitoringDenied
         }
 
         stop()
 
-        let maskBits: UInt64 =
-            (1 << CGEventType.keyDown.rawValue)
-            | (1 << CGEventType.leftMouseDown.rawValue)
-            | (1 << CGEventType.rightMouseDown.rawValue)
-            | (1 << CGEventType.mouseMoved.rawValue)
-            | (1 << CGEventType.leftMouseDragged.rawValue)
-            | (1 << CGEventType.rightMouseDragged.rawValue)
-            | (1 << CGEventType.scrollWheel.rawValue)
+        let maskBits: UInt64
+        switch mode {
+        case .emergencyStopOnly:
+            maskBits = (1 << CGEventType.keyDown.rawValue)
+        case .fullHumanTakeover:
+            maskBits =
+                (1 << CGEventType.keyDown.rawValue)
+                | (1 << CGEventType.leftMouseDown.rawValue)
+                | (1 << CGEventType.rightMouseDown.rawValue)
+                | (1 << CGEventType.mouseMoved.rawValue)
+                | (1 << CGEventType.leftMouseDragged.rawValue)
+                | (1 << CGEventType.rightMouseDragged.rawValue)
+                | (1 << CGEventType.scrollWheel.rawValue)
+        }
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
@@ -127,6 +173,7 @@ nonisolated final class LumineHumanTakeoverMonitor: @unchecked Sendable {
             eventTap = tap
             runLoopSource = source
             callback = onTakeover
+            monitorMode = mode
             lastMousePoint = nil
             triggered = false
         }
@@ -211,12 +258,16 @@ nonisolated final class LumineHumanTakeoverMonitor: @unchecked Sendable {
             return dist
         }
 
-        guard let reason = Self.shouldTriggerTakeover(
-            userData: userData,
-            eventType: type,
-            keyCode: keyCode,
-            flags: event.flags,
-            deltaFromPrevious: delta
+        let currentMode = lock.withLock { monitorMode }
+        guard let reason = Self.evaluateTakeover(
+            EventSnapshot(
+                userData: userData,
+                eventType: type,
+                keyCode: keyCode,
+                flags: event.flags,
+                deltaFromPrevious: delta
+            ),
+            mode: currentMode
         ) else {
             return
         }
