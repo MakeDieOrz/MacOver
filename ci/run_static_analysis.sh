@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 
-DERIVED_DATA="${REPO_ROOT}/.build/playtools-analyze-dd"
+DERIVED_DATA="${REPO_ROOT}/.build/fast-check/dd-playtools"
 DERIVED_DATA_EXPLICIT=0
 CHECK_FORMAT=0
 CLEAN_CACHE=0
@@ -95,10 +95,18 @@ if [[ "${CHECK_FORMAT}" -eq 1 ]]; then
   fi
 fi
 
-ANALYZE_CACHE_ARGS=()
-if [[ -n "${COMPILATION_CACHE_CAS_PATH:-}" ]]; then
-  ANALYZE_CACHE_ARGS+=("COMPILATION_CACHE_CAS_PATH=${COMPILATION_CACHE_CAS_PATH}")
-fi
+SHARED_CAS_PATH="${COMPILATION_CACHE_CAS_PATH:-$HOME/.cache/macover-xcode-cas}"
+SHARED_CAS_LIMIT="${MACOVER_XCODE_CAS_LIMIT:-4G}"
+SHARED_MODULE_CACHE="${MACOVER_XCODE_MODULE_CACHE:-$HOME/Library/Developer/Xcode/DerivedData/ModuleCache.noindex}"
+SHARED_SDK_STAT_CACHE_DIR="${MACOVER_XCODE_SDK_STAT_CACHE_DIR:-$HOME/Library/Developer/Xcode/DerivedData}"
+mkdir -p "${SHARED_CAS_PATH}" "${SHARED_MODULE_CACHE}" "${SHARED_SDK_STAT_CACHE_DIR}"
+
+ANALYZE_CACHE_ARGS=(
+  "COMPILATION_CACHE_CAS_PATH=${SHARED_CAS_PATH}"
+  "COMPILATION_CACHE_LIMIT_SIZE=${SHARED_CAS_LIMIT}"
+  "MODULE_CACHE_DIR=${SHARED_MODULE_CACHE}"
+  "SDK_STAT_CACHE_DIR=${SHARED_SDK_STAT_CACHE_DIR}"
+)
 
 echo "==> Running Clang Static Analyzer on PlayTools (Mac Catalyst arm64)..."
 xcodebuild \

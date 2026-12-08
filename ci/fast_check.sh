@@ -64,14 +64,18 @@ if [[ -z "${DEVELOPER_DIR:-}" ]]; then
 fi
 
 export COMPILATION_CACHE_CAS_PATH="${MACOVER_XCODE_CAS:-$HOME/.cache/macover-xcode-cas}"
+export COMPILATION_CACHE_LIMIT_SIZE="${MACOVER_XCODE_CAS_LIMIT:-4G}"
+export MACOVER_XCODE_CAS_MAX_MB="${MACOVER_XCODE_CAS_MAX_MB:-4096}"
+export MACOVER_XCODE_MODULE_CACHE="${MACOVER_XCODE_MODULE_CACHE:-$HOME/Library/Developer/Xcode/DerivedData/ModuleCache.noindex}"
+export MACOVER_XCODE_SDK_STAT_CACHE_DIR="${MACOVER_XCODE_SDK_STAT_CACHE_DIR:-$HOME/Library/Developer/Xcode/DerivedData}"
 export MACOVER_HARNESS_CACHE="${MACOVER_HARNESS_CACHE:-$HOME/.cache/macover-harness-build-cache}"
-mkdir -p "${COMPILATION_CACHE_CAS_PATH}" "${MACOVER_HARNESS_CACHE}"
+mkdir -p "${COMPILATION_CACHE_CAS_PATH}" "${MACOVER_HARNESS_CACHE}" "${MACOVER_XCODE_MODULE_CACHE}" "${MACOVER_XCODE_SDK_STAT_CACHE_DIR}"
 
 CACHE_ROOT="${REPO_ROOT}/.build/fast-check"
 SWIFTLINT_CACHE_ROOT="${CACHE_ROOT}/swiftlint-root"
 SWIFTLINT_CACHE_PT="${CACHE_ROOT}/swiftlint-pt"
-ANALYZE_DD="${CACHE_ROOT}/dd-analyze"
 PT_DD="${CACHE_ROOT}/dd-playtools"
+ANALYZE_DD="${PT_DD}"
 TESTS_DD="${CACHE_ROOT}/dd-tests"
 mkdir -p "${CACHE_ROOT}" "${SWIFTLINT_CACHE_ROOT}" "${SWIFTLINT_CACHE_PT}"
 
@@ -297,7 +301,7 @@ elif [[ "${RUN_HARNESS}" == "always" ]]; then
   fi
 fi
 
-echo "==> Mode: ${MODE} | DEVELOPER_DIR=${DEVELOPER_DIR:-$(xcode-select -p)} | CAS=${COMPILATION_CACHE_CAS_PATH}"
+echo "==> Mode: ${MODE} | DEVELOPER_DIR=${DEVELOPER_DIR:-$(xcode-select -p)} | CAS=${COMPILATION_CACHE_CAS_PATH} (limit=${COMPILATION_CACHE_LIMIT_SIZE})"
 
 OVERALL_START="$(now_ms)"
 JOB_NAMES=()
@@ -384,6 +388,7 @@ prepare_cloned_spm_dir() {
 run_xcode_tests_job() {
   local local_spm
   local_spm="$(prepare_cloned_spm_dir)"
+  find "${TESTS_DD}/Logs/Test" -maxdepth 1 -name '*.xcresult' -exec rm -rf {} + 2>/dev/null || true
   CI=true xcodebuild \
     -workspace "${REPO_ROOT}/PlayCover.xcworkspace" \
     -scheme PlayCoverTests \
@@ -394,6 +399,9 @@ run_xcode_tests_job() {
     COMPILATION_CACHE_CAS_PATH="${COMPILATION_CACHE_CAS_PATH}" \
     COMPILATION_CACHE_ENABLE_CACHING=YES \
     COMPILATION_CACHE_KEEP_CAS_DIRECTORY=YES \
+    COMPILATION_CACHE_LIMIT_SIZE="${COMPILATION_CACHE_LIMIT_SIZE}" \
+    MODULE_CACHE_DIR="${MACOVER_XCODE_MODULE_CACHE}" \
+    SDK_STAT_CACHE_DIR="${MACOVER_XCODE_SDK_STAT_CACHE_DIR}" \
     CLANG_ENABLE_PREFIX_MAPPING=YES \
     CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES \
     SWIFT_ENABLE_PREFIX_MAPPING=YES \
@@ -419,6 +427,9 @@ run_harness_job() {
       COMPILATION_CACHE_CAS_PATH="${COMPILATION_CACHE_CAS_PATH}" \
       COMPILATION_CACHE_ENABLE_CACHING=YES \
       COMPILATION_CACHE_KEEP_CAS_DIRECTORY=YES \
+      COMPILATION_CACHE_LIMIT_SIZE="${COMPILATION_CACHE_LIMIT_SIZE}" \
+      MODULE_CACHE_DIR="${MACOVER_XCODE_MODULE_CACHE}" \
+      SDK_STAT_CACHE_DIR="${MACOVER_XCODE_SDK_STAT_CACHE_DIR}" \
       CLANG_ENABLE_PREFIX_MAPPING=YES \
       CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES \
       SWIFT_ENABLE_PREFIX_MAPPING=YES \
@@ -478,6 +489,28 @@ if [[ "${FAILURES}" -eq 0 && "${RUN_HARNESS_FLAG}" -eq 1 ]]; then
     FAILURES=$((FAILURES + 1))
   fi
 fi
+
+prune_cas_if_needed() {
+  [[ -d "${COMPILATION_CACHE_CAS_PATH}" ]] || return 0
+  local max_kb=$(( MACOVER_XCODE_CAS_MAX_MB * 1024 ))
+  local cas_kb
+  cas_kb="$(du -sk "${COMPILATION_CACHE_CAS_PATH}" 2>/dev/null | awk '{print $1}')"
+  [[ -n "${cas_kb}" ]] || return 0
+  if (( cas_kb > max_kb )); then
+    local dev_dir="${DEVELOPER_DIR:-$(xcode-select -p 2>/dev/null || echo /Applications/Xcode.app/Contents/Developer)}"
+    local llvm_cas="${dev_dir}/Toolchains/XcodeDefault.xctoolchain/usr/bin/llvm-cas"
+    if [[ -x "${llvm_cas}" && -d "${COMPILATION_CACHE_CAS_PATH}/builtin" ]]; then
+      "${llvm_cas}" --cas "${COMPILATION_CACHE_CAS_PATH}/builtin" --prune >/dev/null 2>&1 || true
+      cas_kb="$(du -sk "${COMPILATION_CACHE_CAS_PATH}" 2>/dev/null | awk '{print $1}')"
+    fi
+    if (( cas_kb > max_kb )); then
+      echo "==> CAS cache ($(( cas_kb / 1024 )) MB) exceeded ${MACOVER_XCODE_CAS_MAX_MB} MB limit; resetting ${COMPILATION_CACHE_CAS_PATH}..."
+      rm -rf "${COMPILATION_CACHE_CAS_PATH}/builtin" "${COMPILATION_CACHE_CAS_PATH}/generic"
+    fi
+  fi
+}
+
+prune_cas_if_needed
 
 OVERALL_END="$(now_ms)"
 echo "==> fast_check.sh finished in $(fmt_duration "${OVERALL_START}" "${OVERALL_END}") (failures=${FAILURES})"
