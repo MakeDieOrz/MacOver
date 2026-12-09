@@ -56,6 +56,7 @@ nonisolated enum LumineCoordinatorError: Error, LocalizedError, Equatable, Senda
     case appNotRunning(String)
     case endpointNotFound(String)
     case alreadyRunning
+    case localModelNotReady
 
     var errorDescription: String? {
         switch self {
@@ -69,6 +70,8 @@ nonisolated enum LumineCoordinatorError: Error, LocalizedError, Equatable, Senda
             return "Lumine inference endpoint '\(id)' was not found."
         case .alreadyRunning:
             return "A Lumine 2 session is already active."
+        case .localModelNotReady:
+            return "No verified local Lumine model found. Download and convert a model in Studio -> Lumine first."
         }
     }
 }
@@ -111,7 +114,11 @@ final class LumineAgentCoordinator {
     static let endpointsDefaultsKey = "lumine.endpoints.v1"
     static let selectedEndpointDefaultsKey = "lumine.selectedEndpointID.v1"
     static let selectedTemplateDefaultsKey = "lumine.selectedTemplateID.v1"
+    static let customPromptTemplatesDefaultsKey = "lumine.customPromptTemplates.v1"
     static let runtimeChannelDefaultsKey = "Lumine.RuntimeChannel.v1"
+    static let selectedLocalModelPathDefaultsKey = "lumine.selectedLocalModelPath.v1"
+    static let selectedQuantProfileDefaultsKey = "lumine.selectedQuantProfile.v1"
+    static let hfEndpointOverrideDefaultsKey = "lumine.hfEndpointOverride.v1"
     static let localRuntimeEndpointID = "local-mlx"
 
     @ObservationIgnored weak var dependencies: PlayCoverDependencies?
@@ -119,6 +126,7 @@ final class LumineAgentCoordinator {
     @ObservationIgnored private let secretStore: any LumineSecretStoring
     @ObservationIgnored private let consentStore: LuminePrivacyConsentStore
     @ObservationIgnored private let runtimeManager: LumineExternalRuntimeManager
+    @ObservationIgnored private let weightManager: LumineModelWeightManager
     @ObservationIgnored private let restartTracker = LumineRestartBackoffTracker()
     @ObservationIgnored private let capture = LumineSCStreamCapture()
     @ObservationIgnored private let takeoverMonitor = LumineHumanTakeoverMonitor()
@@ -126,14 +134,21 @@ final class LumineAgentCoordinator {
 
     @ObservationIgnored private var loopTask: Task<Void, Never>?
     @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
+    @ObservationIgnored private var modelPreparationTask: Task<Void, Never>?
     @ObservationIgnored private var managedProcess: LumineManagedProcess?
     @ObservationIgnored private var activeSHMClient: LuminePlayToolsSHMClient?
     @ObservationIgnored private var activeWireClient: LumineWireClient?
     @ObservationIgnored private var activeEvalRecorder: LumineEvalRecorder?
     @ObservationIgnored private var lastObservedGuardGeneration: UInt64 = 0
+    @ObservationIgnored private var activeModelName: String = "lumine-2"
+    @ObservationIgnored private var activeFramePreset: LumineFramePreset = .local544p
 
     private(set) var sessionState: LumineSessionState = .idle
     private(set) var endpoints: [LumineEndpoint] = []
+    private(set) var customPromptTemplates: [LumineGamePromptTemplate] = []
+    private(set) var activeSessionPromptSHA256: String?
+    private(set) var activeSessionInstruction: String?
+    private(set) var activeSessionTemplateID: String?
     var selectedEndpointID: String {
         didSet {
             userDefaults.set(selectedEndpointID, forKey: Self.selectedEndpointDefaultsKey)
@@ -167,6 +182,38 @@ final class LumineAgentCoordinator {
             userDefaults.set(selectedRuntimeChannel.rawValue, forKey: Self.runtimeChannelDefaultsKey)
         }
     }
+    private(set) var availableWeightManifests: [LumineWeightManifest] = []
+    private(set) var verifiedIndexURL: URL?
+    private(set) var installedLocalModels: [LumineLocalModelRecord] = []
+    private(set) var quantRecommendation: LumineQuantRecommendation?
+    private(set) var modelPreparationProgress: LumineModelPreparationProgress?
+    private(set) var isPreparingModel: Bool = false
+    private(set) var modelPreparationMessage: String?
+    private(set) var modelPreparationError: String?
+    var selectedLocalModelPath: String? {
+        didSet {
+            if let selectedLocalModelPath, !selectedLocalModelPath.isEmpty {
+                userDefaults.set(selectedLocalModelPath, forKey: Self.selectedLocalModelPathDefaultsKey)
+            } else {
+                userDefaults.removeObject(forKey: Self.selectedLocalModelPathDefaultsKey)
+            }
+        }
+    }
+    var selectedQuantProfile: LumineQuantProfile {
+        didSet {
+            userDefaults.set(selectedQuantProfile.rawValue, forKey: Self.selectedQuantProfileDefaultsKey)
+        }
+    }
+    var hfEndpointOverride: String {
+        didSet {
+            let trimmed = hfEndpointOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                userDefaults.removeObject(forKey: Self.hfEndpointOverrideDefaultsKey)
+            } else {
+                userDefaults.set(trimmed, forKey: Self.hfEndpointOverrideDefaultsKey)
+            }
+        }
+    }
     private(set) var recentEvents: [String] = []
 
     var runtimeTrustStore: LuminePinnedTrustStore {
@@ -175,6 +222,17 @@ final class LumineAgentCoordinator {
 
     var isRunning: Bool {
         sessionState.isRunning
+    }
+
+    var availablePromptTemplates: [LumineGamePromptTemplate] {
+        LuminePromptCatalog.builtInTemplates + customPromptTemplates
+    }
+
+    var hasPendingPromptChangeWhileRunning: Bool {
+        guard isRunning else { return false }
+        let curInstr = currentInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeInstr = (activeSessionInstruction ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return curInstr != activeInstr || selectedTemplateID != activeSessionTemplateID
     }
 
     init(
@@ -187,11 +245,13 @@ final class LumineAgentCoordinator {
         self.userDefaults = userDefaults
         self.secretStore = secretStore
         self.consentStore = consentStore ?? LuminePrivacyConsentStore(userDefaults: userDefaults)
+        let resolvedModelsRoot = modelsRootURL ?? LumineExternalRuntimeManager.defaultModelsRootURL()
         self.runtimeManager = LumineExternalRuntimeManager(
             runtimeRootURL: runtimeRootURL,
-            modelsRootURL: modelsRootURL,
+            modelsRootURL: resolvedModelsRoot,
             trustStore: .production
         )
+        self.weightManager = LumineModelWeightManager(modelsRootURL: resolvedModelsRoot)
 
         let rawChannel = userDefaults.string(forKey: Self.runtimeChannelDefaultsKey) ?? ""
         self.selectedRuntimeChannel = LumineRuntimeChannel(rawValue: rawChannel) ?? .stable
@@ -199,12 +259,38 @@ final class LumineAgentCoordinator {
             ?? Self.localRuntimeEndpointID
         self.selectedTemplateID = userDefaults.string(forKey: Self.selectedTemplateDefaultsKey)
             ?? "generic-action-rpg"
+        self.selectedLocalModelPath = userDefaults.string(forKey: Self.selectedLocalModelPathDefaultsKey)
+        let rawQuant = userDefaults.string(forKey: Self.selectedQuantProfileDefaultsKey) ?? ""
+        self.selectedQuantProfile = LumineQuantProfile(rawValue: rawQuant) ?? .auto
+        self.hfEndpointOverride = userDefaults.string(forKey: Self.hfEndpointOverrideDefaultsKey) ?? ""
 
+        loadPersistedCustomPromptTemplates()
         loadPersistedEndpoints()
         if !endpoints.contains(where: { $0.id == selectedEndpointID }) {
             self.selectedEndpointID = endpoints.first?.id ?? Self.localRuntimeEndpointID
         }
         refreshEnvironmentStatus()
+    }
+
+    @discardableResult
+    func importSchemaPromptTemplate(from fileURL: URL) throws -> LumineGamePromptTemplate {
+        let data = try Data(contentsOf: fileURL)
+        let imported = try LuminePromptCatalog.loadSchemaTemplate(from: data)
+        var updated = customPromptTemplates.filter { $0.id != imported.id }
+        updated.append(imported)
+        customPromptTemplates = updated
+        persistCustomPromptTemplates()
+        selectedTemplateID = imported.id
+        appendEvent("Imported prompt template '\(imported.displayName)' (\(imported.id))")
+        return imported
+    }
+
+    func removeCustomPromptTemplate(id: String) {
+        customPromptTemplates.removeAll { $0.id == id }
+        persistCustomPromptTemplates()
+        if selectedTemplateID == id {
+            selectedTemplateID = "generic-action-rpg"
+        }
     }
 
     @discardableResult
@@ -228,11 +314,131 @@ final class LumineAgentCoordinator {
             runtimeInstallInfo = installed
             runtimeInstallMessage = "Installed Lumine \(installed.version)"
             appendEvent("Installed verified Lumine runtime \(installed.version) (\(targetChannel.rawValue))")
+            reloadCachedWeightCatalogAndModels()
+            await refreshQuantRecommendation()
             return installed
         } catch {
             runtimeInstallMessage = error.localizedDescription
             appendEvent("Runtime install failed: \(error.localizedDescription)")
             throw error
+        }
+    }
+
+    func refreshWeightCatalog(
+        channel: LumineRuntimeChannel? = nil,
+        customIndexURL: URL? = nil
+    ) async throws {
+        let targetChannel = channel ?? selectedRuntimeChannel
+        let options = LumineExternalRuntimeManager.SignedIndexInstallOptions(
+            channel: targetChannel,
+            indexURL: customIndexURL
+        )
+        let fetched = try await runtimeManager.fetchVerifiedIndex(options: options)
+        verifiedIndexURL = fetched.indexURL
+        availableWeightManifests = fetched.index.weights ?? []
+        appendEvent("Refreshed signed weights catalog (\(availableWeightManifests.count) model(s))")
+    }
+
+    func refreshQuantRecommendation() async {
+        guard let info = runtimeInstallInfo,
+              !info.version.lowercased().contains("mock") else {
+            quantRecommendation = nil
+            return
+        }
+        if let recommendation = try? await LumineSubprocessLauncher.recommendQuant(runtimeInfo: info) {
+            quantRecommendation = recommendation
+        }
+    }
+
+    func startModelPreparation(modelId: String) {
+        guard !isPreparingModel else { return }
+        modelPreparationError = nil
+        modelPreparationMessage = nil
+
+        modelPreparationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isPreparingModel = true
+            defer {
+                self.isPreparingModel = false
+                self.modelPreparationTask = nil
+            }
+
+            do {
+                let runtime = try self.runtimeManager.resolveCurrentRuntime()
+                self.runtimeInstallInfo = runtime
+                if runtime.version.lowercased().contains("mock") {
+                    throw LumineRuntimeInstallError.runtimeCheckFailed(
+                        "Switch runtime channel to Beta or Stable to convert real weights."
+                    )
+                }
+
+                if self.verifiedIndexURL == nil || self.availableWeightManifests.isEmpty {
+                    try await self.refreshWeightCatalog()
+                }
+                guard let indexURL = self.verifiedIndexURL,
+                      let manifest = self.availableWeightManifests.first(where: { $0.modelId == modelId }) else {
+                    throw LumineWeightManagerError.invalidModelManifest(
+                        "Model '\(modelId)' not found in signed index.json"
+                    )
+                }
+
+                let endpointTrimmed = self.hfEndpointOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                let prepReq = LumineModelPreparationRequest(
+                    manifest: manifest,
+                    verifiedIndexURL: indexURL,
+                    runtimeInfo: runtime,
+                    quantProfile: self.selectedQuantProfile,
+                    hfEndpoint: endpointTrimmed.isEmpty ? nil : endpointTrimmed
+                )
+                self.appendEvent("Preparing weights for \(manifest.modelId) (\(self.selectedQuantProfile.rawValue))")
+                let summary = try await self.weightManager.prepareModel(request: prepReq) { progress in
+                    Task { @MainActor [weak self] in
+                        self?.modelPreparationProgress = progress
+                    }
+                }
+                self.reloadCachedWeightCatalogAndModels()
+                self.selectedLocalModelPath = summary.outputDir
+                self.modelPreparationMessage = "Ready: \(summary.quant) (\(summary.verifiedFileCount) files verified)"
+                self.appendEvent("Converted \(manifest.modelId) -> \(summary.quant)")
+            } catch is CancellationError {
+                self.modelPreparationError = nil
+                self.modelPreparationMessage = "Download paused; partial shards preserved for resume."
+                if let current = self.modelPreparationProgress {
+                    self.modelPreparationProgress = LumineModelPreparationProgress(
+                        phase: .cancelled,
+                        modelId: current.modelId,
+                        currentFile: current.currentFile,
+                        completedFiles: current.completedFiles,
+                        totalFiles: current.totalFiles,
+                        downloadedBytes: current.downloadedBytes,
+                        totalBytes: current.totalBytes,
+                        fractionCompleted: current.fractionCompleted,
+                        detail: "Paused"
+                    )
+                }
+                self.appendEvent("Paused weight preparation (partial files preserved)")
+            } catch {
+                self.modelPreparationError = error.localizedDescription
+                self.appendEvent("Weight preparation failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func cancelModelPreparation() {
+        modelPreparationTask?.cancel()
+    }
+
+    func deleteLocalModel(_ record: LumineLocalModelRecord) {
+        modelPreparationError = nil
+        do {
+            try weightManager.deleteLocalModel(at: record.directoryURL)
+            if selectedLocalModelPath == record.directoryPath {
+                selectedLocalModelPath = nil
+            }
+            reloadCachedWeightCatalogAndModels()
+            appendEvent("Removed local model \(record.id)")
+        } catch {
+            modelPreparationError = error.localizedDescription
         }
     }
 
@@ -253,6 +459,31 @@ final class LumineAgentCoordinator {
         screenRecordingGranted = LumineSCStreamCapture.hasScreenRecordingPermission()
         inputMonitoringGranted = LumineHumanTakeoverMonitor.hasInputMonitoringPermission()
         runtimeInstallInfo = try? runtimeManager.resolveCurrentRuntime()
+        reloadCachedWeightCatalogAndModels()
+        if !ProcessInfo.isRunningUnitTests,
+           let info = runtimeInstallInfo,
+           !info.version.lowercased().contains("mock"),
+           quantRecommendation == nil {
+            Task { @MainActor [weak self] in
+                await self?.refreshQuantRecommendation()
+            }
+        }
+    }
+
+    private func reloadCachedWeightCatalogAndModels() {
+        if let cached = try? runtimeManager.loadCachedVerifiedIndex() {
+            verifiedIndexURL = cached.indexURL
+            availableWeightManifests = cached.index.weights ?? []
+        } else {
+            verifiedIndexURL = nil
+            availableWeightManifests = []
+        }
+        installedLocalModels = weightManager.scanInstalledModels()
+        if let selectedLocalModelPath,
+           installedLocalModels.contains(where: { $0.directoryPath == selectedLocalModelPath }) {
+            return
+        }
+        selectedLocalModelPath = installedLocalModels.first?.directoryPath
     }
 
     func requestScreenRecordingPermission() {
@@ -347,7 +578,10 @@ final class LumineAgentCoordinator {
         }
 
         let chosenTemplateID = templateID ?? selectedTemplateID
-        let template = LuminePromptCatalog.template(withID: chosenTemplateID)
+        let template = LuminePromptCatalog.template(
+            withID: chosenTemplateID,
+            customTemplates: customPromptTemplates
+        )
         let effectiveInstruction = instruction ?? currentInstruction
         let keymap = loadActiveKeymap(for: app)
         let renderedPrompt = LuminePromptCatalog.renderSystemPrompt(
@@ -380,6 +614,9 @@ final class LumineAgentCoordinator {
             _ = try await wireClient.reset()
             let promptSession = LumineSystemPromptSession()
             promptSession.startOrVerifySession(renderedPrompt: renderedPrompt)
+            activeSessionPromptSHA256 = promptSession.activeSHA256
+            activeSessionInstruction = effectiveInstruction
+            activeSessionTemplateID = chosenTemplateID
 
             try await capture.start(pid: pid)
             abortGate.arm(shmClient: shmClient)
@@ -419,6 +656,8 @@ final class LumineAgentCoordinator {
             let framePreset: LumineFramePreset = configuredEndpoint.isRemoteNetworkEndpoint
                 ? .remote720p
                 : .local544p
+            activeModelName = configuredEndpoint.modelName
+            activeFramePreset = framePreset
 
             loopTask = Task { [weak self] in
                 await self?.runControlLoop(ControlLoopConfig(
@@ -449,11 +688,60 @@ final class LumineAgentCoordinator {
         appendEvent("Stopped: \(reason)")
     }
 
+    func applyPromptChangeWithReset() async throws {
+        guard isRunning,
+              let wireClient = activeWireClient,
+              let shmClient = activeSHMClient,
+              let bundleID = activeBundleID,
+              let app = dependencies?.appsVM.apps.first(where: { $0.info.bundleIdentifier == bundleID }) else {
+            return
+        }
+
+        let currentTask = loopTask
+        loopTask = nil
+        currentTask?.cancel()
+        await shmClient.releaseAllInputs()
+        _ = try await wireClient.reset()
+
+        let template = LuminePromptCatalog.template(
+            withID: selectedTemplateID,
+            customTemplates: customPromptTemplates
+        )
+        let effectiveInstruction = currentInstruction
+        let renderedPrompt = LuminePromptCatalog.renderSystemPrompt(
+            template: template,
+            keymap: loadActiveKeymap(for: app),
+            instruction: effectiveInstruction
+        )
+        let promptSession = LumineSystemPromptSession()
+        promptSession.startOrVerifySession(renderedPrompt: renderedPrompt)
+
+        activeSessionPromptSHA256 = promptSession.activeSHA256
+        activeSessionInstruction = effectiveInstruction
+        activeSessionTemplateID = selectedTemplateID
+        appendEvent("Applied updated prompt after explicit POST /reset")
+
+        let modelName = activeModelName
+        let preset = activeFramePreset
+        loopTask = Task { [weak self] in
+            await self?.runControlLoop(ControlLoopConfig(
+                wireClient: wireClient,
+                shmClient: shmClient,
+                renderedPrompt: renderedPrompt,
+                modelName: modelName,
+                framePreset: preset,
+                promptSession: promptSession
+            ))
+        }
+    }
+
     func prepareForHostTermination() {
         abortGate.tripAndReleaseImmediately()
         takeoverMonitor.stop()
         heartbeatTask?.cancel()
         heartbeatTask = nil
+        modelPreparationTask?.cancel()
+        modelPreparationTask = nil
         loopTask?.cancel()
         loopTask = nil
         activeSHMClient?.releaseAllInputsSync()
@@ -461,6 +749,9 @@ final class LumineAgentCoordinator {
         managedProcess = nil
         activeSHMClient = nil
         activeWireClient = nil
+        activeSessionPromptSHA256 = nil
+        activeSessionInstruction = nil
+        activeSessionTemplateID = nil
         sessionState = .idle
     }
 
@@ -510,6 +801,25 @@ final class LumineAgentCoordinator {
         }
     }
 
+    nonisolated static func buildLocalLaunchConfiguration(
+        runtimeInfo: LumineRuntimeInstallInfo,
+        selectedModelDir: String?,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) throws -> (additionalArguments: [String], handshakeTimeoutSeconds: TimeInterval) {
+        if runtimeInfo.version.lowercased().contains("mock") {
+            return ([], 10.0)
+        }
+        guard let trimmedModel = selectedModelDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmedModel.isEmpty else {
+            throw LumineCoordinatorError.localModelNotReady
+        }
+        var args = ["--model-dir", trimmedModel]
+        if physicalMemoryBytes < LumineExternalRuntimeManager.minimumLocalMLXMemoryBytes {
+            args.append("--allow-low-memory")
+        }
+        return (args, 180.0)
+    }
+
     private func prepareWireClient(
         for endpoint: LumineEndpoint
     ) async throws -> (client: LumineWireClient, process: LumineManagedProcess?) {
@@ -523,17 +833,27 @@ final class LumineAgentCoordinator {
             if ProcessInfo.processInfo.physicalMemory < LumineExternalRuntimeManager.minimumLocalMLXMemoryBytes {
                 appendEvent("Exempted 24 GB memory gate for pre-release host/runtime (\(installInfo.version))")
             }
-            let process = try LumineSubprocessLauncher.launch(
-                options: LumineSubprocessLauncher.LaunchOptions(
-                    runtimeInfo: installInfo,
-                    runtimeRootURL: runtimeManager.runtimeRootURL
-                ),
-                onStderrEvent: { [weak self] event in
-                    Task { @MainActor [weak self] in
-                        self?.appendEvent("[\(event.event)] \(event.message ?? "")")
-                    }
-                }
+            let launchConfig = try Self.buildLocalLaunchConfiguration(
+                runtimeInfo: installInfo,
+                selectedModelDir: selectedLocalModelPath
             )
+            let runtimeRoot = runtimeManager.runtimeRootURL
+            let process = try await Task.detached(priority: .userInitiated) {
+                try LumineSubprocessLauncher.launch(
+                    options: LumineSubprocessLauncher.LaunchOptions(
+                        runtimeInfo: installInfo,
+                        runtimeRootURL: runtimeRoot,
+                        additionalArguments: launchConfig.additionalArguments,
+                        handshakeTimeoutSeconds: launchConfig.handshakeTimeoutSeconds
+                    ),
+                    onStderrEvent: { [weak self] event in
+                        let summary = event.detail ?? event.message ?? ""
+                        Task { @MainActor [weak self] in
+                            self?.appendEvent("[\(event.event)] \(summary)")
+                        }
+                    }
+                )
+            }.value
             let client = LumineWireClient(
                 endpoint: process.endpoint,
                 secretStore: secretStore,
@@ -723,7 +1043,15 @@ final class LumineAgentCoordinator {
         }
         restartTracker.reset()
         guestMode = .off
+        activeSessionPromptSHA256 = nil
+        activeSessionInstruction = nil
+        activeSessionTemplateID = nil
         sessionState = finalState
+    }
+
+    func activeKeymapName(for app: PlayApp) -> String {
+        let kmName = app.keymapping.keymapConfig.defaultKm.deletingPathExtension().lastPathComponent
+        return Keymapping.isValidKeymapName(kmName) ? kmName : "default"
     }
 
     private func resolvedRunningPID(for app: PlayApp) -> pid_t? {
@@ -735,9 +1063,22 @@ final class LumineAgentCoordinator {
     }
 
     private func loadActiveKeymap(for app: PlayApp) -> Keymap? {
-        let kmName = app.keymapping.keymapConfig.defaultKm.deletingPathExtension().lastPathComponent
-        let safeName = Keymapping.isValidKeymapName(kmName) ? kmName : "default"
-        return app.keymapping.getKeymap(name: safeName)
+        app.keymapping.getKeymap(name: activeKeymapName(for: app))
+    }
+
+    private func loadPersistedCustomPromptTemplates() {
+        guard let data = userDefaults.data(forKey: Self.customPromptTemplatesDefaultsKey),
+              let decoded = try? JSONDecoder().decode([LumineGamePromptTemplate].self, from: data) else {
+            customPromptTemplates = []
+            return
+        }
+        customPromptTemplates = decoded
+    }
+
+    private func persistCustomPromptTemplates() {
+        if let data = try? JSONEncoder().encode(customPromptTemplates) {
+            userDefaults.set(data, forKey: Self.customPromptTemplatesDefaultsKey)
+        }
     }
 
     private func makeEvalSessionDirectory(bundleID: String) -> URL {

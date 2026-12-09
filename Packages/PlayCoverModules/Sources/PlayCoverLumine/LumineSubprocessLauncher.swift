@@ -191,6 +191,37 @@ public final class LumineManagedProcess: @unchecked Sendable {
 }
 
 public enum LumineSubprocessLauncher {
+    public struct ConvertWeightsOptions: Sendable {
+        public let runtimeInfo: LumineRuntimeInstallInfo
+        public let sourceDirectoryURL: URL
+        public let destinationDirectoryURL: URL
+        public let quantProfile: LumineQuantProfile
+        public let verifiedSourceManifestURL: URL
+        public let modelID: String
+        public let deleteSourceShards: Bool
+        public let verifyLiveProcessCDHash: Bool
+
+        public init(
+            runtimeInfo: LumineRuntimeInstallInfo,
+            sourceDirectoryURL: URL,
+            destinationDirectoryURL: URL,
+            quantProfile: LumineQuantProfile = .auto,
+            verifiedSourceManifestURL: URL,
+            modelID: String,
+            deleteSourceShards: Bool = true,
+            verifyLiveProcessCDHash: Bool = true
+        ) {
+            self.runtimeInfo = runtimeInfo
+            self.sourceDirectoryURL = sourceDirectoryURL
+            self.destinationDirectoryURL = destinationDirectoryURL
+            self.quantProfile = quantProfile
+            self.verifiedSourceManifestURL = verifiedSourceManifestURL
+            self.modelID = modelID
+            self.deleteSourceShards = deleteSourceShards
+            self.verifyLiveProcessCDHash = verifyLiveProcessCDHash
+        }
+    }
+
     public struct LaunchOptions: Sendable {
         public var runtimeInfo: LumineRuntimeInstallInfo
         public var runtimeRootURL: URL
@@ -220,7 +251,8 @@ public enum LumineSubprocessLauncher {
         options: LaunchOptions,
         onStderrEvent: (@Sendable (LumineStderrEvent) -> Void)? = nil
     ) throws -> LumineManagedProcess {
-        let exePath = options.runtimeInfo.executableURL.path
+        let executableURL = options.runtimeInfo.executableURL
+        let exePath = executableURL.path
         let bearerToken = generateRandomHexToken(byteCount: 32)
         let hostPID = getpid()
 
@@ -261,47 +293,26 @@ public enum LumineSubprocessLauncher {
             throw LumineLaunchError.spawnFailed(errno)
         }
 
-        var fileActions: posix_spawn_file_actions_t?
-        posix_spawn_file_actions_init(&fileActions)
-        defer { posix_spawn_file_actions_destroy(&fileActions) }
-
-        posix_spawn_file_actions_adddup2(&fileActions, stdinPipe[0], STDIN_FILENO)
-        posix_spawn_file_actions_adddup2(&fileActions, stdoutPipe[1], STDOUT_FILENO)
-        posix_spawn_file_actions_adddup2(&fileActions, stderrPipe[1], STDERR_FILENO)
-        posix_spawn_file_actions_addclose(&fileActions, stdinPipe[1])
-        posix_spawn_file_actions_addclose(&fileActions, stdoutPipe[0])
-        posix_spawn_file_actions_addclose(&fileActions, stderrPipe[0])
-
-        var attr: posix_spawnattr_t?
-        posix_spawnattr_init(&attr)
-        defer { posix_spawnattr_destroy(&attr) }
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_START_SUSPENDED))
-
-        let cArgs = args.map { strdup($0) }
-        defer { cArgs.forEach { if let p = $0 { free(p) } } }
-        var argv = cArgs
-        argv.append(nil)
-
-        let minimalEnv = buildMinimalEnvironment()
-        let cEnv = minimalEnv.map { strdup($0) }
-        defer { cEnv.forEach { if let p = $0 { free(p) } } }
-        var envp = cEnv
-        envp.append(nil)
-
-        var childPID: pid_t = 0
-        let spawnRC = exePath.withCString { cPath in
-            argv.withUnsafeMutableBufferPointer { argvBuf in
-                envp.withUnsafeMutableBufferPointer { envBuf in
-                    posix_spawn(
-                        &childPID,
-                        cPath,
-                        &fileActions,
-                        &attr,
-                        argvBuf.baseAddress,
-                        envBuf.baseAddress
-                    )
-                }
-            }
+        let spawnSpec = SuspendedSpawnSpec(
+            executablePath: exePath,
+            arguments: args,
+            environment: buildMinimalEnvironment(),
+            stdinReadFD: stdinPipe[0],
+            stdinWriteFDToClose: stdinPipe[1],
+            stdoutWriteFD: stdoutPipe[1],
+            stdoutReadFDToClose: stdoutPipe[0],
+            stderrWriteFD: stderrPipe[1],
+            stderrReadFDToClose: stderrPipe[0],
+            expectedCDHashHex: options.verifyLiveProcessCDHash ? options.runtimeInfo.cdhashHex : nil
+        )
+        let childPID: pid_t
+        do {
+            childPID = try spawnSuspendedAndVerifyCDHash(spawnSpec)
+        } catch {
+            closeIfOpen(stdinPipe)
+            closeIfOpen(stdoutPipe)
+            closeIfOpen(stderrPipe)
+            throw error
         }
 
         // Parent closes child-side pipe ends immediately.
@@ -309,39 +320,11 @@ public enum LumineSubprocessLauncher {
         _ = Darwin.close(stdoutPipe[1])
         _ = Darwin.close(stderrPipe[1])
 
-        guard spawnRC == 0, childPID > 0 else {
-            _ = Darwin.close(stdinPipe[1])
-            _ = Darwin.close(stdoutPipe[0])
-            _ = Darwin.close(stderrPipe[0])
-            throw LumineLaunchError.spawnFailed(spawnRC)
-        }
-
-        if options.verifyLiveProcessCDHash {
-            let liveCDHash = LumineRuntimeVerifier.inspectRunningProcessCDHash(pid: childPID)
-            if liveCDHash != options.runtimeInfo.cdhashHex {
-                _ = Darwin.kill(childPID, SIGKILL)
-                var status: Int32 = 0
-                _ = waitpid(childPID, &status, 0)
-                _ = Darwin.close(stdinPipe[1])
-                _ = Darwin.close(stdoutPipe[0])
-                _ = Darwin.close(stderrPipe[0])
-                throw LumineLaunchError.cdhashVerificationFailed(
-                    expected: options.runtimeInfo.cdhashHex,
-                    actual: liveCDHash
-                )
-            }
-        }
-
-        // CDHash verified while suspended -> resume child with SIGCONT.
-        _ = Darwin.kill(childPID, SIGCONT)
-
         // Inject Bearer token on stdin line 1 ONLY (kept open for lifetime of child).
         let tokenLineData = Data((bearerToken + "\n").utf8)
         let writeOK = writeTokenLine(fd: stdinPipe[1], data: tokenLineData)
         guard writeOK else {
-            _ = Darwin.kill(childPID, SIGKILL)
-            var status: Int32 = 0
-            _ = waitpid(childPID, &status, 0)
+            terminateAndReap(pid: childPID)
             _ = Darwin.close(stdinPipe[1])
             _ = Darwin.close(stdoutPipe[0])
             _ = Darwin.close(stderrPipe[0])
@@ -362,9 +345,7 @@ public enum LumineSubprocessLauncher {
             }
             handshake = decoded
         } catch {
-            _ = Darwin.kill(childPID, SIGKILL)
-            var status: Int32 = 0
-            _ = waitpid(childPID, &status, 0)
+            terminateAndReap(pid: childPID)
             _ = Darwin.close(stdinPipe[1])
             _ = Darwin.close(stdoutPipe[0])
             _ = Darwin.close(stderrPipe[0])
@@ -392,9 +373,7 @@ public enum LumineSubprocessLauncher {
                 allowInsecureLANHTTP: false
             )
         } else {
-            _ = Darwin.kill(childPID, SIGKILL)
-            var status: Int32 = 0
-            _ = waitpid(childPID, &status, 0)
+            terminateAndReap(pid: childPID)
             _ = Darwin.close(stdinPipe[1])
             _ = Darwin.close(stderrPipe[0])
             throw LumineLaunchError.invalidHandshake("Neither unixSocket nor port present")
@@ -409,6 +388,424 @@ public enum LumineSubprocessLauncher {
             stderrReadFD: stderrPipe[0],
             onStderrEvent: onStderrEvent
         )
+    }
+
+    public static func recommendQuant(
+        runtimeInfo: LumineRuntimeInstallInfo,
+        verifyLiveProcessCDHash: Bool = true,
+        timeoutSeconds: TimeInterval = 15.0
+    ) async throws -> LumineQuantRecommendation {
+        let exePath = runtimeInfo.executableURL.path
+        let result = try await runOfflineCLI(
+            executablePath: exePath,
+            arguments: [exePath, "--recommend-quant"],
+            expectedCDHash: verifyLiveProcessCDHash ? runtimeInfo.cdhashHex : nil,
+            timeoutSeconds: timeoutSeconds,
+            onStderrEvent: nil
+        )
+        guard result.exitCode == 0 else {
+            let detail = result.lastErrorDetail.isEmpty ? result.stderrText : result.lastErrorDetail
+            throw LumineWeightManagerError.subprocessFailed(
+                command: "--recommend-quant",
+                exitCode: result.exitCode,
+                detail: detail
+            )
+        }
+        guard let line = lastNonEmptyLine(in: result.stdoutData),
+              let recommendation = try? JSONDecoder().decode(LumineQuantRecommendation.self, from: line),
+              recommendation.zeroDerivativeDistribution,
+              !recommendation.supportedQuants.isEmpty else {
+            let raw = String(data: result.stdoutData, encoding: .utf8) ?? "<binary>"
+            throw LumineWeightManagerError.invalidSubprocessOutput(
+                command: "--recommend-quant",
+                detail: raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
+        return recommendation
+    }
+
+    public static func convertWeights(
+        options: ConvertWeightsOptions,
+        onProgressEvent: (@Sendable (LumineStderrEvent) -> Void)? = nil
+    ) async throws -> LumineWeightConversionSummary {
+        try validateNonOverlappingDirectories(
+            source: options.sourceDirectoryURL,
+            destination: options.destinationDirectoryURL
+        )
+
+        let exePath = options.runtimeInfo.executableURL.path
+        var args = [
+            exePath,
+            "--convert-weights",
+            "--src", options.sourceDirectoryURL.path,
+            "--dst", options.destinationDirectoryURL.path,
+            "--quant", options.quantProfile.rawValue,
+            "--verify-source-manifest", options.verifiedSourceManifestURL.path,
+            "--model-id", options.modelID
+        ]
+        if options.deleteSourceShards {
+            args.append("--delete-source-shards")
+        }
+
+        let result = try await runOfflineCLI(
+            executablePath: exePath,
+            arguments: args,
+            expectedCDHash: options.verifyLiveProcessCDHash ? options.runtimeInfo.cdhashHex : nil,
+            timeoutSeconds: nil,
+            onStderrEvent: onProgressEvent
+        )
+        guard result.exitCode == 0 else {
+            let detail = result.lastErrorDetail.isEmpty ? result.stderrText : result.lastErrorDetail
+            throw LumineWeightManagerError.subprocessFailed(
+                command: "--convert-weights",
+                exitCode: result.exitCode,
+                detail: detail
+            )
+        }
+        guard let line = lastNonEmptyLine(in: result.stdoutData),
+              let summary = try? JSONDecoder().decode(LumineWeightConversionSummary.self, from: line),
+              summary.verifiedFileCount >= 1,
+              FileManager.default.fileExists(atPath: summary.weightsSha256Path) else {
+            let raw = String(data: result.stdoutData, encoding: .utf8) ?? "<binary>"
+            throw LumineWeightManagerError.invalidSubprocessOutput(
+                command: "--convert-weights",
+                detail: raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
+        return summary
+    }
+
+    private struct SuspendedSpawnSpec {
+        let executablePath: String
+        let arguments: [String]
+        let environment: [String]
+        let stdinReadFD: Int32
+        let stdinWriteFDToClose: Int32
+        let stdoutWriteFD: Int32
+        let stdoutReadFDToClose: Int32
+        let stderrWriteFD: Int32
+        let stderrReadFDToClose: Int32
+        let expectedCDHashHex: String?
+    }
+
+    private struct OfflineCLIResult {
+        let exitCode: Int32
+        let stdoutData: Data
+        let stderrText: String
+        let lastErrorDetail: String
+    }
+
+    private static func spawnSuspendedAndVerifyCDHash(_ spec: SuspendedSpawnSpec) throws -> pid_t {
+        var fileActions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&fileActions)
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+
+        if spec.stdinReadFD >= 0 {
+            posix_spawn_file_actions_adddup2(&fileActions, spec.stdinReadFD, STDIN_FILENO)
+            if spec.stdinWriteFDToClose >= 0 {
+                posix_spawn_file_actions_addclose(&fileActions, spec.stdinWriteFDToClose)
+            }
+        } else {
+            posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        }
+        posix_spawn_file_actions_adddup2(&fileActions, spec.stdoutWriteFD, STDOUT_FILENO)
+        posix_spawn_file_actions_adddup2(&fileActions, spec.stderrWriteFD, STDERR_FILENO)
+        if spec.stdoutReadFDToClose >= 0 {
+            posix_spawn_file_actions_addclose(&fileActions, spec.stdoutReadFDToClose)
+        }
+        if spec.stderrReadFDToClose >= 0 {
+            posix_spawn_file_actions_addclose(&fileActions, spec.stderrReadFDToClose)
+        }
+
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_START_SUSPENDED))
+
+        let cArgs = spec.arguments.map { strdup($0) }
+        defer { cArgs.forEach { if let p = $0 { free(p) } } }
+        var argv = cArgs
+        argv.append(nil)
+
+        let cEnv = spec.environment.map { strdup($0) }
+        defer { cEnv.forEach { if let p = $0 { free(p) } } }
+        var envp = cEnv
+        envp.append(nil)
+
+        var childPID: pid_t = 0
+        let spawnRC = spec.executablePath.withCString { cPath in
+            argv.withUnsafeMutableBufferPointer { argvBuf in
+                envp.withUnsafeMutableBufferPointer { envBuf in
+                    posix_spawn(
+                        &childPID,
+                        cPath,
+                        &fileActions,
+                        &attr,
+                        argvBuf.baseAddress,
+                        envBuf.baseAddress
+                    )
+                }
+            }
+        }
+
+        guard spawnRC == 0, childPID > 0 else {
+            throw LumineLaunchError.spawnFailed(spawnRC)
+        }
+
+        if let expectedCDHash = spec.expectedCDHashHex {
+            let liveCDHash = LumineRuntimeVerifier.inspectRunningProcessCDHash(pid: childPID)
+            if liveCDHash != expectedCDHash {
+                terminateAndReap(pid: childPID)
+                throw LumineLaunchError.cdhashVerificationFailed(
+                    expected: expectedCDHash,
+                    actual: liveCDHash
+                )
+            }
+        }
+
+        // CDHash verified while suspended -> resume child with SIGCONT.
+        _ = Darwin.kill(childPID, SIGCONT)
+        return childPID
+    }
+
+    private static func runOfflineCLI(
+        executablePath: String,
+        arguments: [String],
+        expectedCDHash: String?,
+        timeoutSeconds: TimeInterval?,
+        onStderrEvent: (@Sendable (LumineStderrEvent) -> Void)?
+    ) async throws -> OfflineCLIResult {
+        var stdoutPipe: [Int32] = [-1, -1]
+        var stderrPipe: [Int32] = [-1, -1]
+        guard pipe(&stdoutPipe) == 0, pipe(&stderrPipe) == 0 else {
+            closeIfOpen(stdoutPipe)
+            closeIfOpen(stderrPipe)
+            throw LumineLaunchError.spawnFailed(errno)
+        }
+
+        let spec = SuspendedSpawnSpec(
+            executablePath: executablePath,
+            arguments: arguments,
+            environment: buildOfflineMinimalEnvironment(),
+            stdinReadFD: -1,
+            stdinWriteFDToClose: -1,
+            stdoutWriteFD: stdoutPipe[1],
+            stdoutReadFDToClose: stdoutPipe[0],
+            stderrWriteFD: stderrPipe[1],
+            stderrReadFDToClose: stderrPipe[0],
+            expectedCDHashHex: expectedCDHash
+        )
+        let childPID: pid_t
+        do {
+            childPID = try spawnSuspendedAndVerifyCDHash(spec)
+        } catch {
+            closeIfOpen(stdoutPipe)
+            closeIfOpen(stderrPipe)
+            throw error
+        }
+
+        _ = Darwin.close(stdoutPipe[1])
+        _ = Darwin.close(stderrPipe[1])
+
+        let stdoutFD = stdoutPipe[0]
+        let stderrFD = stderrPipe[0]
+
+        let stdoutTask = Task.detached(priority: .utility) { () -> Data in
+            defer { _ = Darwin.close(stdoutFD) }
+            return readAllBytes(fd: stdoutFD)
+        }
+
+        let stderrTask = Task.detached(priority: .utility) { () -> (String, String) in
+            defer { _ = Darwin.close(stderrFD) }
+            return streamJSONLines(fd: stderrFD, onEvent: onStderrEvent)
+        }
+
+        let exitCode = try await withTaskCancellationHandler {
+            try await waitForChildExit(pid: childPID, timeoutSeconds: timeoutSeconds)
+        } onCancel: {
+            terminateGracefullyThenKill(pid: childPID, graceSeconds: 1.5)
+        }
+
+        let stdoutData = await stdoutTask.value
+        let (stderrText, lastErrorDetail) = await stderrTask.value
+        if Task.isCancelled {
+            throw CancellationError()
+        }
+        return OfflineCLIResult(
+            exitCode: exitCode,
+            stdoutData: stdoutData,
+            stderrText: stderrText,
+            lastErrorDetail: lastErrorDetail
+        )
+    }
+
+    private static func waitForChildExit(pid: pid_t, timeoutSeconds: TimeInterval?) async throws -> Int32 {
+        try await Task.detached(priority: .utility) {
+            let deadline = timeoutSeconds.map { Date().addingTimeInterval(max(0.5, $0)) }
+            var status: Int32 = 0
+            while true {
+                if Task.isCancelled {
+                    terminateGracefullyThenKill(pid: pid, graceSeconds: 1.5)
+                    throw CancellationError()
+                }
+                let rc = waitpid(pid, &status, WNOHANG)
+                if rc == pid {
+                    return decodeProcessStatus(status)
+                }
+                if rc < 0 && errno == ECHILD {
+                    return 0
+                }
+                if let deadline, Date() >= deadline {
+                    terminateGracefullyThenKill(pid: pid, graceSeconds: 0.5)
+                    throw LumineLaunchError.handshakeTimeout
+                }
+                usleep(25_000)
+            }
+        }.value
+    }
+
+    private static func streamJSONLines(
+        fd: Int32,
+        onEvent: (@Sendable (LumineStderrEvent) -> Void)?
+    ) -> (rawText: String, lastErrorDetail: String) {
+        let decoder = JSONDecoder()
+        var pending = Data()
+        var rawLines: [String] = []
+        var lastError = ""
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let cap = buffer.count
+
+        func processLine(_ lineData: Data) {
+            guard !lineData.isEmpty else { return }
+            if let text = String(data: lineData, encoding: .utf8) {
+                rawLines.append(text)
+            }
+            if let event = try? decoder.decode(LumineStderrEvent.self, from: lineData) {
+                if event.level == "error" || event.event == "error" {
+                    let msg = event.message ?? ""
+                    let detail = event.detail ?? ""
+                    if !msg.isEmpty {
+                        lastError = msg
+                    } else if !detail.isEmpty {
+                        lastError = detail
+                    }
+                }
+                onEvent?(event)
+            }
+        }
+
+        while true {
+            let n = buffer.withUnsafeMutableBytes { raw -> ssize_t in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, cap)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
+            pending.append(buffer, count: Int(n))
+            while let nlIdx = pending.firstIndex(of: 0x0A) {
+                let lineData = Data(pending[..<nlIdx])
+                pending.removeSubrange(...nlIdx)
+                processLine(lineData)
+            }
+        }
+        processLine(pending)
+        let joined = rawLines.suffix(16).joined(separator: "\n")
+        return (joined, lastError)
+    }
+
+    private static func readAllBytes(fd: Int32) -> Data {
+        var result = Data()
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        let cap = buffer.count
+        while true {
+            let n = buffer.withUnsafeMutableBytes { raw -> ssize_t in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, cap)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
+            result.append(buffer, count: Int(n))
+        }
+        return result
+    }
+
+    private static func lastNonEmptyLine(in data: Data) -> Data? {
+        let lines = data.split(separator: 0x0A, omittingEmptySubsequences: true)
+        for sub in lines.reversed() {
+            let trimmed = String(data: Data(sub), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let trimmed, !trimmed.isEmpty {
+                return Data(trimmed.utf8)
+            }
+        }
+        return nil
+    }
+
+    private static func decodeProcessStatus(_ status: Int32) -> Int32 {
+        if (status & 0x7f) == 0 {
+            return (status >> 8) & 0xff
+        }
+        return 128 + (status & 0x7f)
+    }
+
+    private static func terminateAndReap(pid: pid_t) {
+        _ = Darwin.kill(pid, SIGKILL)
+        var status: Int32 = 0
+        _ = waitpid(pid, &status, 0)
+    }
+
+    private static func terminateGracefullyThenKill(pid: pid_t, graceSeconds: TimeInterval) {
+        _ = Darwin.kill(pid, SIGTERM)
+        let deadline = Date().addingTimeInterval(max(0.1, graceSeconds))
+        var status: Int32 = 0
+        while Date() < deadline {
+            let rc = waitpid(pid, &status, WNOHANG)
+            if rc == pid || (rc < 0 && errno == ECHILD) {
+                return
+            }
+            usleep(20_000)
+        }
+        _ = Darwin.kill(pid, SIGKILL)
+        _ = waitpid(pid, &status, 0)
+    }
+
+    private static func validateNonOverlappingDirectories(source: URL, destination: URL) throws {
+        let srcPath = source.standardizedFileURL.path
+        let dstPath = destination.standardizedFileURL.path
+        if srcPath == dstPath {
+            throw LumineWeightManagerError.subprocessFailed(
+                command: "--convert-weights",
+                exitCode: 2,
+                detail: "Source and destination directories must differ"
+            )
+        }
+        let srcPrefix = srcPath.hasSuffix("/") ? srcPath : srcPath + "/"
+        let dstPrefix = dstPath.hasSuffix("/") ? dstPath : dstPath + "/"
+        if dstPath.hasPrefix(srcPrefix) || srcPath.hasPrefix(dstPrefix) {
+            throw LumineWeightManagerError.subprocessFailed(
+                command: "--convert-weights",
+                exitCode: 2,
+                detail: "Source and destination directories must not overlap"
+            )
+        }
+    }
+
+    private static func buildOfflineMinimalEnvironment() -> [String] {
+        var env: [String] = []
+        let allowKeys = ["HOME", "TMPDIR", "PATH"]
+        let current = ProcessInfo.processInfo.environment
+        for key in allowKeys {
+            if let value = current[key] {
+                env.append("\(key)=\(value)")
+            }
+        }
+        return env
     }
 
     private static func generateRandomHexToken(byteCount: Int) -> String {

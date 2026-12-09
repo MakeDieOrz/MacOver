@@ -30,6 +30,7 @@ public struct LumineRuntimeInstallInfo: Equatable, Sendable {
 
 public enum LumineRuntimeChannel: String, Codable, Sendable, CaseIterable, Identifiable {
     case stable
+    case beta
     case preview
 
     public var id: String { rawValue }
@@ -38,6 +39,8 @@ public enum LumineRuntimeChannel: String, Codable, Sendable, CaseIterable, Ident
         switch self {
         case .stable:
             return LumineExternalRuntimeManager.defaultStableIndexURL
+        case .beta:
+            return LumineExternalRuntimeManager.defaultBetaIndexURL
         case .preview:
             return LumineExternalRuntimeManager.defaultPreviewIndexURL
         }
@@ -47,6 +50,8 @@ public enum LumineRuntimeChannel: String, Codable, Sendable, CaseIterable, Ident
         switch self {
         case .stable:
             return ["stable"]
+        case .beta:
+            return ["stable", "beta"]
         case .preview:
             return ["stable", "beta", "mock"]
         }
@@ -126,12 +131,21 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
     public static let minimumLocalMLXMemoryBytes: UInt64 = 24 * 1024 * 1024 * 1024
     public static let defaultStableIndexURLString =
         "https://github.com/MakeDieOrz/MacOver-Lumine/releases/latest/download/index.json"
+    public static let defaultBetaIndexURLString =
+        "https://github.com/MakeDieOrz/MacOver-Lumine/releases/download/v0.3.0-beta.2/index.json"
     public static let defaultPreviewIndexURLString =
         "https://github.com/MakeDieOrz/MacOver-Lumine/releases/download/v0.2.0-mock.1/index.json"
 
     public static var defaultStableIndexURL: URL {
         guard let url = URL(string: defaultStableIndexURLString) else {
             preconditionFailure("Invalid built-in stable Lumine index URL")
+        }
+        return url
+    }
+
+    public static var defaultBetaIndexURL: URL {
+        guard let url = URL(string: defaultBetaIndexURLString) else {
+            preconditionFailure("Invalid built-in beta Lumine index URL")
         }
         return url
     }
@@ -208,6 +222,14 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
 
     public var runDirectoryURL: URL {
         runtimeRootURL.appendingPathComponent("run", isDirectory: true)
+    }
+
+    public var verifiedIndexURL: URL {
+        runtimeRootURL.appendingPathComponent("index.json", isDirectory: false)
+    }
+
+    public var verifiedIndexSignatureURL: URL {
+        runtimeRootURL.appendingPathComponent("index.json.sig", isDirectory: false)
     }
 
     public func ensureDirectoriesExist() throws {
@@ -289,6 +311,7 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
         let entry = try selectCompatibleEntry(from: index, options: options)
         try Self.validateSafeVersionSegment(entry.version)
         try ensureDirectoriesExist()
+        try persistVerifiedIndex(indexData: indexData, signatureData: indexSigData)
 
         let existingDir = versionsRootURL.appendingPathComponent(entry.version, isDirectory: true)
         if FileManager.default.fileExists(atPath: existingDir.path) {
@@ -395,6 +418,41 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
         try updateCurrentSymlink(toVersion: manifest.version)
 
         return try buildInstallInfo(directoryURL: destinationDir, manifest: manifest)
+    }
+
+    public func fetchVerifiedIndex(
+        options: SignedIndexInstallOptions = SignedIndexInstallOptions(),
+        fetcher: any LumineRuntimeDataFetching = URLSessionLumineRuntimeFetcher()
+    ) async throws -> (index: LumineReleaseIndex, indexURL: URL) {
+        let indexURL = try Self.requireHTTPSURL(options.indexURL)
+        let sigURL = try Self.requireHTTPSURL(
+            options.indexSignatureURL ?? indexURL.appendingPathExtension("sig")
+        )
+        let indexData = try await fetcher.fetchData(from: indexURL)
+        let indexSigData = try await fetcher.fetchData(from: sigURL)
+        let index = try LumineRuntimeVerifier.verifySignedIndex(
+            indexData: indexData,
+            signatureData: indexSigData,
+            trustStore: trustStore,
+            now: options.now
+        )
+        try ensureDirectoriesExist()
+        try persistVerifiedIndex(indexData: indexData, signatureData: indexSigData)
+        return (index, verifiedIndexURL)
+    }
+
+    public func loadCachedVerifiedIndex(
+        now: Date = Date()
+    ) throws -> (index: LumineReleaseIndex, indexURL: URL) {
+        let indexData = try Self.readRegularFileNoFollow(at: verifiedIndexURL)
+        let indexSigData = try Self.readRegularFileNoFollow(at: verifiedIndexSignatureURL)
+        let index = try LumineRuntimeVerifier.verifySignedIndex(
+            indexData: indexData,
+            signatureData: indexSigData,
+            trustStore: trustStore,
+            now: now
+        )
+        return (index, verifiedIndexURL)
     }
 
     public func resolveCurrentRuntime(
@@ -704,5 +762,55 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
 
     private static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func persistVerifiedIndex(indexData: Data, signatureData: Data) throws {
+        for url in [verifiedIndexURL, verifiedIndexSignatureURL] {
+            var st = stat()
+            if lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+                throw LumineVerificationError.symlinkRejected(url.path)
+            }
+        }
+        try indexData.write(to: verifiedIndexURL, options: .atomic)
+        try signatureData.write(to: verifiedIndexSignatureURL, options: .atomic)
+    }
+
+    private static func readRegularFileNoFollow(at url: URL) throws -> Data {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            if errno == ELOOP {
+                throw LumineVerificationError.symlinkRejected(url.path)
+            }
+            if errno == ENOENT {
+                throw LumineRuntimeInstallError.manifestMissing(url.path)
+            }
+            throw LumineVerificationError.fileIOFailed(url.path, errno)
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            throw LumineVerificationError.fileIOFailed(url.path, errno)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw LumineVerificationError.symlinkRejected(url.path)
+        }
+
+        var result = Data()
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        let cap = buffer.count
+        while true {
+            let n = buffer.withUnsafeMutableBytes { raw -> ssize_t in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, cap)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw LumineVerificationError.fileIOFailed(url.path, errno)
+            }
+            if n == 0 { break }
+            result.append(buffer, count: Int(n))
+        }
+        return result
     }
 }

@@ -1308,4 +1308,657 @@ struct PlayCoverLumineSPMTests {
             runtimeVersion: "1.0.0"
         )
     }
+
+    @Test
+    func betaChannelInstallPersistsVerifiedIndexWithWeightsAndVerifiesMetallib() async throws {
+        #expect(
+            LumineRuntimeChannel.beta.defaultIndexURL.absoluteString ==
+                "https://github.com/MakeDieOrz/MacOver-Lumine/releases/download/v0.3.0-beta.2/index.json"
+        )
+        #expect(LumineRuntimeChannel.beta.allowedManifestChannels == ["stable", "beta"])
+
+        struct StaticMockFetcher: LumineRuntimeDataFetching {
+            let responses: [String: Data]
+
+            func fetchData(from url: URL) async throws -> Data {
+                if let hit = responses[url.absoluteString] {
+                    return hit
+                }
+                throw LumineRuntimeInstallError.downloadFailed(url.absoluteString, statusCode: 404)
+            }
+        }
+
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LumineBetaIndexTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        let srcC = workDir.appendingPathComponent("mini_beta.c")
+        let miniBin = workDir.appendingPathComponent("macover-lumine-server")
+        try Data("int main(void) { return 0; }\n".utf8).write(to: srcC)
+
+        let compile = Process()
+        compile.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        compile.arguments = [srcC.path, "-o", miniBin.path]
+        try compile.run()
+        compile.waitUntilExit()
+        try #require(compile.terminationStatus == 0)
+
+        let sign = Process()
+        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        sign.arguments = ["--force", "--sign", "-", "--options", "runtime", miniBin.path]
+        try sign.run()
+        sign.waitUntilExit()
+        try #require(sign.terminationStatus == 0)
+
+        let exeInfo = try LumineRuntimeVerifier.inspectStaticExecutable(at: miniBin)
+        let privKey = Curve25519.Signing.PrivateKey()
+        let keyId = "beta-key-v1"
+        let trustStore = try LuminePinnedTrustStore(keys: [
+            LuminePublicKeyRecord(
+                keyId: keyId,
+                role: .current,
+                publicKeyBase64: privKey.publicKey.rawRepresentation.base64EncodedString()
+            )
+        ])
+
+        let bundleDir = workDir.appendingPathComponent("bundle/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+        let bundledExe = bundleDir.appendingPathComponent("macover-lumine-server")
+        try FileManager.default.copyItem(at: miniBin, to: bundledExe)
+        let metallibBytes = Data("metallib-beta-payload-v0.3.0-beta.2".utf8)
+        let bundledMetallib = bundleDir.appendingPathComponent("mlx.metallib")
+        try metallibBytes.write(to: bundledMetallib)
+
+        let (binSha, binSize) = try LumineRuntimeVerifier.sha256AndSizeNoFollow(at: bundledExe.path)
+        let (metSha, metSize) = try LumineRuntimeVerifier.sha256AndSizeNoFollow(at: bundledMetallib.path)
+        let weightEntry = LumineWeightManifest(
+            modelId: "LumineResearch/Lumine2",
+            sourceRepo: "https://huggingface.co/LumineResearch/Lumine2",
+            revision: "64536d015fde3c5b519b05b314ada4c64beb646f",
+            quant: "bf16",
+            dirName: "Lumine2-64536d01-bf16",
+            minMemoryGB: 24,
+            actionDfaSha256: String(repeating: "a", count: 64),
+            shards: [
+                LumineWeightShard(path: "config.json", sha256: String(repeating: "b", count: 64), size: 12)
+            ]
+        )
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+
+        let manifest = LumineRuntimeManifest(
+            id: "lumine",
+            version: "0.3.0-beta.2",
+            protocolVersion: "1.0",
+            minHostVersion: "1.2.2",
+            keyId: keyId,
+            metallibSha256: metSha,
+            executables: [LumineManifestExecutable(path: "bin/macover-lumine-server", cdhash: exeInfo.cdhashHex)],
+            files: [
+                LumineManifestFileEntry(path: "bin/macover-lumine-server", sha256: binSha, size: binSize, mode: "0755"),
+                LumineManifestFileEntry(path: "bin/mlx.metallib", sha256: metSha, size: metSize, mode: "0644")
+            ],
+            weights: [weightEntry]
+        )
+        let manifestData = try encoder.encode(manifest)
+        let manifestSigData = try encoder.encode(LumineSignatureEnvelope(
+            algorithm: "ed25519",
+            keyId: keyId,
+            signature: try privKey.signature(for: manifestData).base64EncodedString()
+        ))
+
+        let archiveURL = workDir.appendingPathComponent("beta.tar.gz")
+        let tar = Process()
+        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        tar.arguments = ["-czf", archiveURL.path, "-C", workDir.appendingPathComponent("bundle").path, "bin"]
+        try tar.run()
+        tar.waitUntilExit()
+        try #require(tar.terminationStatus == 0)
+        let archiveData = try Data(contentsOf: archiveURL)
+        let (archiveSha, archiveSize) = try LumineRuntimeVerifier.sha256AndSizeNoFollow(at: archiveURL.path)
+        let (manifestSha, _) = try LumineRuntimeVerifier.sha256AndSizeNoFollow(
+            at: {
+                let p = workDir.appendingPathComponent("m.json")
+                try manifestData.write(to: p)
+                return p.path
+            }()
+        )
+
+        let base = "https://beta.lumine.test/v0.3.0-beta.2"
+        let indexObj = LumineReleaseIndex(
+            id: "lumine",
+            keyId: keyId,
+            generatedAt: "2026-12-08T00:00:00Z",
+            notAfter: "2028-12-08T00:00:00Z",
+            latest: "0.3.0-beta.2",
+            versions: [
+                LumineReleaseVersionEntry(
+                    version: "0.3.0-beta.2",
+                    protocolVersion: "1.0",
+                    minHostVersion: "1.2.2",
+                    archiveUrl: "\(base)/runtime.tar.gz",
+                    archiveSha256: archiveSha,
+                    archiveSize: archiveSize,
+                    manifestUrl: "\(base)/manifest.json",
+                    manifestSigUrl: "\(base)/manifest.json.sig",
+                    manifestSha256: manifestSha,
+                    cdhashes: [exeInfo.cdhashHex],
+                    channel: "beta"
+                )
+            ],
+            weights: [weightEntry]
+        )
+        let indexData = try encoder.encode(indexObj)
+        let indexSigData = try encoder.encode(LumineSignatureEnvelope(
+            algorithm: "ed25519",
+            keyId: keyId,
+            signature: try privKey.signature(for: indexData).base64EncodedString()
+        ))
+
+        let runtimeRoot = workDir.appendingPathComponent("runtime", isDirectory: true)
+        let modelsRoot = workDir.appendingPathComponent("models", isDirectory: true)
+        let manager = LumineExternalRuntimeManager(
+            runtimeRootURL: runtimeRoot,
+            modelsRootURL: modelsRoot,
+            trustStore: trustStore
+        )
+
+        let opts = LumineExternalRuntimeManager.SignedIndexInstallOptions(
+            channel: .beta,
+            indexURL: URL(string: "\(base)/index.json"),
+            hostVersion: "1.3.0-alpha2",
+            requireHardenedRuntime: true
+        )
+        let installed = try await manager.installFromSignedIndex(
+            options: opts,
+            fetcher: StaticMockFetcher(responses: [
+                "\(base)/index.json": indexData,
+                "\(base)/index.json.sig": indexSigData,
+                "\(base)/manifest.json": manifestData,
+                "\(base)/manifest.json.sig": manifestSigData,
+                "\(base)/runtime.tar.gz": archiveData
+            ])
+        )
+        #expect(installed.version == "0.3.0-beta.2")
+        #expect(installed.metallibSha256 == metSha)
+
+        // Cached verified index.json persists outside versions/ with weights[].
+        let cached = try manager.loadCachedVerifiedIndex()
+        #expect(cached.indexURL == manager.verifiedIndexURL)
+        #expect(cached.index.weights?.count == 1)
+        #expect(cached.index.weights?.first?.modelId == "LumineResearch/Lumine2")
+
+        // Tampering cached index.json on disk must be caught by loadCachedVerifiedIndex.
+        try Data("{\"tampered\":true}".utf8).write(to: manager.verifiedIndexURL, options: .atomic)
+        #expect(throws: Error.self) {
+            _ = try manager.loadCachedVerifiedIndex()
+        }
+    }
+
+    @Test
+    func weightDownloaderSupportsHFEndpointResumesPartialShardsAndChecksDiskSpace() async throws {
+        defer { LumineMockURLProtocol.handler = nil }
+
+        let manifest = LumineWeightManifest(
+            modelId: "LumineResearch/Lumine2",
+            revision: "64536d015fde3c5b519b05b314ada4c64beb646f",
+            quant: "bf16",
+            minMemoryGB: 24,
+            actionDfaSha256: String(repeating: "a", count: 64),
+            shards: [
+                LumineWeightShard(path: "config.json", sha256: String(repeating: "b", count: 64), size: 16),
+                LumineWeightShard(path: "nested/model.safetensors", sha256: String(repeating: "c", count: 64), size: 32)
+            ]
+        )
+        #expect(manifest.modelSlug == "Lumine2")
+        #expect(manifest.shortRevision8 == "64536d01")
+        #expect(manifest.stagingDirectoryName() == ".staging-Lumine2-64536d01")
+        #expect(manifest.targetDirectoryName(quant: "q6") == "Lumine2-64536d01-q6")
+
+        let defaultURL = try LumineModelWeightManager.resolveShardURL(
+            manifest: manifest,
+            shardPath: "nested/model.safetensors",
+            hfEndpoint: nil
+        )
+        let rev = "64536d015fde3c5b519b05b314ada4c64beb646f"
+        #expect(
+            defaultURL.absoluteString ==
+                "https://huggingface.co/LumineResearch/Lumine2/resolve/\(rev)/nested/model.safetensors"
+        )
+
+        let mirrorURL = try LumineModelWeightManager.resolveShardURL(
+            manifest: manifest,
+            shardPath: "config.json",
+            hfEndpoint: "https://hf-mirror.example/"
+        )
+        #expect(
+            mirrorURL.absoluteString ==
+                "https://hf-mirror.example/LumineResearch/Lumine2/resolve/\(rev)/config.json"
+        )
+
+        #expect(throws: LumineWeightManagerError.self) {
+            _ = try LumineModelWeightManager.resolveShardURL(
+                manifest: manifest,
+                shardPath: "config.json",
+                hfEndpoint: "http://insecure-mirror.example"
+            )
+        }
+        #expect(throws: LumineWeightManagerError.self) {
+            _ = try LumineModelWeightManager.resolveShardURL(
+                manifest: manifest,
+                shardPath: "../secret.bin",
+                hfEndpoint: nil
+            )
+        }
+
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LumineWeightDownloadTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        let fullPayload = Data("0123456789ABCDEF-partial-resume-payload-end".utf8)
+        let fullSHA = SHA256.hash(data: fullPayload).map { String(format: "%02x", $0) }.joined()
+        let dstURL = workDir.appendingPathComponent("shard.safetensors")
+        let partURL = URL(fileURLWithPath: dstURL.path + ".part")
+
+        // Write prefix bytes into .part to verify Range resume!
+        let prefixCount = 16
+        try fullPayload.prefix(prefixCount).write(to: partURL)
+
+        nonisolated(unsafe) var sawRangeHeader: String?
+        nonisolated(unsafe) var requestCount = 0
+        LumineMockURLProtocol.handler = { req in
+            requestCount += 1
+            sawRangeHeader = req.value(forHTTPHeaderField: "Range")
+            let url = try #require(req.url)
+            if sawRangeHeader == "bytes=\(prefixCount)-" {
+                let slice = Data(fullPayload.dropFirst(prefixCount))
+                let rangeVal = "bytes \(prefixCount)-\(fullPayload.count - 1)/\(fullPayload.count)"
+                let resp = try #require(HTTPURLResponse(
+                    url: url,
+                    statusCode: 206,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Range": rangeVal]
+                ))
+                return (resp, slice)
+            }
+            let resp = try #require(
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)
+            )
+            return (resp, fullPayload)
+        }
+
+        let downloader = URLSessionResumableShardDownloader(configuration: Self.makeMockSessionConfig())
+        let shardURL = try #require(
+            URL(string: "https://huggingface.co/LumineResearch/Lumine2/resolve/rev/shard.safetensors")
+        )
+        let req = LumineShardDownloadRequest(
+            url: shardURL,
+            destinationURL: dstURL,
+            partURL: partURL,
+            expectedSize: Int64(fullPayload.count),
+            expectedSHA256: fullSHA,
+            relativePath: "shard.safetensors"
+        )
+        try await downloader.downloadShard(req) { _ in }
+        #expect(sawRangeHeader == "bytes=\(prefixCount)-")
+        #expect(requestCount == 1)
+        #expect(try Data(contentsOf: dstURL) == fullPayload)
+        #expect(!FileManager.default.fileExists(atPath: partURL.path))
+
+        // Re-running with valid destination file skips network completely!
+        try await downloader.downloadShard(req) { _ in }
+        #expect(requestCount == 1)
+
+        // Insufficient disk space check rejects early.
+        let spaceManager = LumineModelWeightManager(
+            modelsRootURL: workDir,
+            shardDownloader: downloader,
+            availableDiskSpaceProvider: { _ in 8 }
+        )
+        let stagingDir = workDir.appendingPathComponent(".staging-test", isDirectory: true)
+        #expect(throws: LumineWeightManagerError.insufficientDiskSpace(availableBytes: 8, requiredBytes: 80)) {
+            try spaceManager.checkDiskSpace(for: manifest, stagingDir: stagingDir)
+        }
+    }
+
+    @Test
+    func modelPreparationOrchestratesRecommendQuantConvertWeightsAndScansLocalModels() async throws {
+        struct MockShardDownloader: LumineShardDownloading {
+            let files: [String: Data]
+            func downloadShard(
+                _ request: LumineShardDownloadRequest,
+                onBytesUpdated: @escaping @Sendable (Int64) -> Void
+            ) async throws {
+                let data = files[request.relativePath] ?? Data()
+                try FileManager.default.createDirectory(
+                    at: request.destinationURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try data.write(to: request.destinationURL, options: .atomic)
+                onBytesUpdated(Int64(data.count))
+            }
+        }
+
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LumineModelPrepTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        // Compile a tiny mock C executable implementing --recommend-quant and --convert-weights --delete-source-shards.
+        let fakeDFA = String(repeating: "d", count: 64)
+        let cSource = """
+        #include <stdio.h>
+        #include <string.h>
+        #include <stdlib.h>
+        #include <sys/stat.h>
+
+        static void write_file(const char *path, const char *content) {
+            FILE *f = fopen(path, "wb");
+            if (!f) exit(10);
+            fwrite(content, 1, strlen(content), f);
+            fclose(f);
+        }
+
+        int main(int argc, char **argv) {
+            if (argc >= 2 && strcmp(argv[1], "--recommend-quant") == 0) {
+                printf("{\\"physicalMemoryGB\\":64,\\"recommendedQuant\\":\\"q8\\","
+                       "\\"supportedQuants\\":[\\"bf16\\",\\"q8\\",\\"q6\\",\\"mixed_4_6\\"],"
+                       "\\"zeroDerivativeDistribution\\":true}\\n");
+                return 0;
+            }
+            const char *src = NULL;
+            const char *dst = NULL;
+            const char *quant = "q8";
+            const char *manifest = NULL;
+            const char *model_id = NULL;
+            int delete_shards = 0;
+            for (int i = 1; i < argc; i++) {
+                if (strcmp(argv[i], "--src") == 0 && i + 1 < argc) src = argv[++i];
+                else if (strcmp(argv[i], "--dst") == 0 && i + 1 < argc) dst = argv[++i];
+                else if (strcmp(argv[i], "--quant") == 0 && i + 1 < argc) quant = argv[++i];
+                else if (strcmp(argv[i], "--verify-source-manifest") == 0 && i + 1 < argc) manifest = argv[++i];
+                else if (strcmp(argv[i], "--model-id") == 0 && i + 1 < argc) model_id = argv[++i];
+                else if (strcmp(argv[i], "--delete-source-shards") == 0) delete_shards = 1;
+            }
+            if (!src || !dst || !manifest || !model_id || !delete_shards) return 2;
+            mkdir(dst, 0755);
+
+            fprintf(stderr,
+                    "{\\"ts\\":\\"2026-12-08T14:00:00Z\\",\\"level\\":\\"info\\","
+                    "\\"event\\":\\"loadingModel\\",\\"detail\\":\\"converting_shard 1/1\\",\\"progress\\":0.5}\\n");
+            fflush(stderr);
+
+            char buf[2048];
+            snprintf(buf, sizeof(buf), "%s/config.json", dst);
+            char cfg[512];
+            snprintf(cfg, sizeof(cfg),
+                     "{\\"lumine_quant_profile\\":\\"%s\\",\\"lumine_source_model\\":\\"%s\\","
+                     "\\"lumine_source_revision\\":\\"64536d015fde3c5b519b05b314ada4c64beb646f\\"}",
+                     quant, model_id);
+            write_file(buf, cfg);
+
+            snprintf(buf, sizeof(buf), "%s/tokenizer.json", dst);
+            write_file(buf, "{}");
+            snprintf(buf, sizeof(buf), "%s/action_dfa.bin", dst);
+            write_file(buf, "DFA");
+            snprintf(buf, sizeof(buf), "%s/model-00001-of-00001.safetensors", dst);
+            write_file(buf, "QUANT");
+
+            char shaPath[2048];
+            snprintf(shaPath, sizeof(shaPath), "%s/weights.sha256", dst);
+            write_file(shaPath, "0000000000000000000000000000000000000000000000000000000000000000  config.json\\n");
+
+            char cmd[4096];
+            snprintf(cmd, sizeof(cmd), "/bin/rm -rf '%s'", src);
+            system(cmd);
+
+            printf("{\\"actionDfaSha256\\":\\"%s\\",\\"deletedSource\\":true,\\"outputBytes\\":123,"
+                   "\\"outputDir\\":\\"%s\\",\\"quant\\":\\"%s\\",\\"quantizedTensorCount\\":4,"
+                   "\\"shardCount\\":1,\\"tensorCount\\":6,\\"verifiedFileCount\\":5,"
+                   "\\"weightsSha256Path\\":\\"%s\\"}\\n",
+                "\(fakeDFA)", dst, quant, shaPath);
+            return 0;
+        }
+        """
+        let srcPath = workDir.appendingPathComponent("mock_lumine.c")
+        let binPath = workDir.appendingPathComponent("macover-lumine-server")
+        try Data(cSource.utf8).write(to: srcPath)
+
+        let clang = Process()
+        clang.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        clang.arguments = [srcPath.path, "-o", binPath.path]
+        try clang.run()
+        clang.waitUntilExit()
+        try #require(clang.terminationStatus == 0)
+
+        let sign = Process()
+        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        sign.arguments = ["--force", "--sign", "-", "--options", "runtime", binPath.path]
+        try sign.run()
+        sign.waitUntilExit()
+        try #require(sign.terminationStatus == 0)
+
+        let exeInfo = try LumineRuntimeVerifier.inspectStaticExecutable(at: binPath)
+        let runtimeInfo = LumineRuntimeInstallInfo(
+            version: "0.3.0-beta.2",
+            directoryURL: workDir,
+            executableURL: binPath,
+            cdhashHex: exeInfo.cdhashHex,
+            metallibSha256: nil,
+            isDebugOverride: false
+        )
+
+        let cfgBytes = Data("{\"architectures\":[\"Qwen3_5\"]}".utf8)
+        let shardBytes = Data("SOURCE_SHARD".utf8)
+        let cfgSha = SHA256.hash(data: cfgBytes).map { String(format: "%02x", $0) }.joined()
+        let shardSha = SHA256.hash(data: shardBytes).map { String(format: "%02x", $0) }.joined()
+
+        let manifest = LumineWeightManifest(
+            modelId: "LumineResearch/Lumine2",
+            revision: "64536d015fde3c5b519b05b314ada4c64beb646f",
+            quant: "bf16",
+            minMemoryGB: 24,
+            actionDfaSha256: fakeDFA,
+            shards: [
+                LumineWeightShard(path: "config.json", sha256: cfgSha, size: cfgBytes.count),
+                LumineWeightShard(path: "model.safetensors", sha256: shardSha, size: shardBytes.count)
+            ]
+        )
+
+        let indexURL = workDir.appendingPathComponent("index.json")
+        try Data("{\"weights\":[]}".utf8).write(to: indexURL)
+
+        let modelsRoot = workDir.appendingPathComponent("Models", isDirectory: true)
+        let weightManager = LumineModelWeightManager(
+            modelsRootURL: modelsRoot,
+            shardDownloader: MockShardDownloader(files: [
+                "config.json": cfgBytes,
+                "model.safetensors": shardBytes
+            ]),
+            availableDiskSpaceProvider: { _ in 500_000_000_000 }
+        )
+
+        let rec = try await LumineSubprocessLauncher.recommendQuant(runtimeInfo: runtimeInfo)
+        #expect(rec.recommendedQuant == "q8")
+        #expect(rec.zeroDerivativeDistribution)
+
+        nonisolated(unsafe) var observedPhases: [LumineModelPreparationPhase] = []
+        nonisolated(unsafe) var observedConvertingProgress: Double?
+        let summary = try await weightManager.prepareModel(
+            request: LumineModelPreparationRequest(
+                manifest: manifest,
+                verifiedIndexURL: indexURL,
+                runtimeInfo: runtimeInfo,
+                quantProfile: .auto
+            )
+        ) { progress in
+            observedPhases.append(progress.phase)
+            if progress.phase == .converting && progress.fractionCompleted > 0.90 {
+                observedConvertingProgress = progress.fractionCompleted
+            }
+        }
+
+        #expect(summary.quant == "q8")
+        #expect(summary.deletedSource)
+        #expect(observedPhases.contains(.recommendingQuant))
+        #expect(observedPhases.contains(.downloading))
+        #expect(observedPhases.contains(.converting))
+        #expect(observedPhases.contains(.completed))
+        #expect(abs((observedConvertingProgress ?? 0) - 0.95) < 0.0001)
+        #expect(!FileManager.default.fileExists(atPath: weightManager.stagingDirectoryURL(for: manifest).path))
+
+        let scanned = weightManager.scanInstalledModels()
+        #expect(scanned.count == 1)
+        #expect(scanned.first?.modelId == "LumineResearch/Lumine2")
+        #expect(scanned.first?.quant == "q8")
+
+        // Delete outside modelsRoot must be rejected.
+        #expect(throws: LumineWeightManagerError.self) {
+            try weightManager.deleteLocalModel(at: workDir)
+        }
+
+        try weightManager.deleteLocalModel(at: URL(fileURLWithPath: summary.outputDir))
+        #expect(weightManager.scanInstalledModels().isEmpty)
+    }
+
+    @Test
+    func liveCDNBetaReleaseInstallAndRecommendQuantWhenEnabled() async throws {
+        guard ProcessInfo.processInfo.environment["MACOVER_LUMINE_LIVE_CDN_TEST"] == "1" else {
+            return
+        }
+
+        let runtimeRoot = URL(fileURLWithPath: "/tmp/lm-beta-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        let modelsRoot = runtimeRoot.appendingPathComponent("Models", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: runtimeRoot) }
+
+        let manager = LumineExternalRuntimeManager(
+            runtimeRootURL: runtimeRoot,
+            modelsRootURL: modelsRoot,
+            trustStore: .production
+        )
+        let options = LumineExternalRuntimeManager.SignedIndexInstallOptions(
+            channel: .beta,
+            hostVersion: "1.3.0-alpha2",
+            requireHardenedRuntime: true
+        )
+        let installed = try await manager.installFromSignedIndex(options: options)
+        #expect(installed.version == "0.3.0-beta.2")
+        #expect(installed.cdhashHex == "1de97063faecf4e8ff77eb12c6b785eb4a9ee57d")
+        #expect(installed.metallibSha256 == "11efa9fc3ae633e06b44f11c1fa2ba4987b6a78ecc46124e82275c01c0ea2ea8")
+
+        let cached = try manager.loadCachedVerifiedIndex()
+        let modelIDs = Set((cached.index.weights ?? []).map(\.modelId))
+        #expect(modelIDs.contains("LumineResearch/Lumine2"))
+        #expect(modelIDs.contains("LumineResearch/Lumine2-EN"))
+
+        let rec = try await LumineSubprocessLauncher.recommendQuant(
+            runtimeInfo: installed,
+            verifyLiveProcessCDHash: true
+        )
+        #expect(rec.zeroDerivativeDistribution)
+        #expect(!rec.recommendedQuant.isEmpty)
+        #expect(rec.supportedQuants.contains(rec.recommendedQuant))
+    }
+
+    @Test
+    func builtInTemplatesIncludeWutheringWavesAndArknightsEndfieldWithSchemaImportVerification() throws {
+        let wuwaCN = LuminePromptCatalog.recommendedTemplate(forBundleID: "com.kurogame.mingchao")
+        let wuwaGlobal = LuminePromptCatalog.recommendedTemplate(forBundleID: "com.kurogame.wutheringwaves.global")
+        #expect(wuwaCN.id == "wuthering-waves")
+        #expect(wuwaGlobal.id == "wuthering-waves")
+        #expect(wuwaGlobal.canonicalBody.contains("Resonance Skill: E"))
+        #expect(wuwaGlobal.canonicalBody.contains("Echo Skill: Q"))
+        #expect(wuwaGlobal.canonicalBody.contains("Resonance Liberation"))
+
+        let endfieldCN = LuminePromptCatalog.recommendedTemplate(forBundleID: "com.hypergryph.endfield")
+        let endfieldGlobal = LuminePromptCatalog.recommendedTemplate(forBundleID: "com.gryphline.endfield")
+        #expect(endfieldCN.id == "arknights-endfield")
+        #expect(endfieldGlobal.id == "arknights-endfield")
+        #expect(endfieldGlobal.canonicalBody.contains("Squad Battle Skills"))
+        #expect(endfieldGlobal.canonicalBody.contains("Combo Skill"))
+        #expect(endfieldGlobal.canonicalBody.contains("Long Press 1, 2, 3, or 4"))
+        #expect(endfieldGlobal.canonicalBody.contains("AIC Factory Mode"))
+
+        let canonicalPrompt = """
+        Control custom RPG cleanly.
+        Move: {{KEY_MOVE_FORWARD}}
+        Attack: {{KEY_ATTACK}}
+
+        {{INSTRUCTION_FOOTER}}
+        """
+        let expectedSHA = LumineSystemPromptSession.sha256Hex(canonicalPrompt)
+
+        func makeSchemaJSON(sha256: String, prompt: String) throws -> Data {
+            let obj: [String: Any] = [
+                "schemaVersion": "1.0",
+                "id": "custom-rpg-v1",
+                "name": "Custom RPG",
+                "genre": "action-rpg",
+                "license": "Apache-2.0",
+                "canonicalSystemPrompt": prompt,
+                "immutability": [
+                    "canonicalSystemPromptSha256": sha256,
+                    "encoding": "utf-8",
+                    "newlineNormalization": "lf",
+                    "sessionFreezePolicy": "render_once_at_session_start_and_freeze_bytes_until_explicit_reset",
+                    "mutationConsequence": "Triggers system_prompt_changed",
+                    "forbiddenDynamicInjections": ["mode", "ocr"]
+                ],
+                "keymapSlots": [
+                    [
+                        "slot": "move_forward",
+                        "placeholder": "{{KEY_MOVE_FORWARD}}",
+                        "semanticRole": "Move forward",
+                        "defaultKey": "W"
+                    ],
+                    [
+                        "slot": "attack",
+                        "placeholder": "{{KEY_ATTACK}}",
+                        "semanticRole": "Attack",
+                        "defaultKey": "LMB"
+                    ]
+                ],
+                "instructionFooter": [
+                    "placeholder": "{{INSTRUCTION_FOOTER}}",
+                    "tagName": "instruction",
+                    "placement": "end_of_system_message",
+                    "format": "<instruction>{{TASK_INSTRUCTION}}</instruction>",
+                    "exampleInstruction": "Clear enemies",
+                    "forbidInUserMessage": true
+                ]
+            ]
+            return try JSONSerialization.data(withJSONObject: obj)
+        }
+
+        let validData = try makeSchemaJSON(sha256: expectedSHA, prompt: canonicalPrompt)
+        let loaded = try LuminePromptCatalog.loadSchemaTemplate(from: validData)
+        #expect(loaded.id == "custom-rpg-v1")
+        #expect(loaded.displayName == "Custom RPG")
+        #expect(loaded.canonicalBody.contains("Move: W"))
+        #expect(loaded.canonicalBody.contains("Attack: LMB"))
+        #expect(!loaded.canonicalBody.contains("{{INSTRUCTION_FOOTER}}"))
+
+        let tamperedData = try makeSchemaJSON(
+            sha256: String(repeating: "0", count: 64),
+            prompt: canonicalPrompt
+        )
+        #expect(
+            throws: LuminePromptTemplateError.sha256Mismatch(
+                expected: String(repeating: "0", count: 64),
+                actual: expectedSHA
+            )
+        ) {
+            _ = try LuminePromptCatalog.loadSchemaTemplate(from: tamperedData)
+        }
+
+        let forbiddenPrompt = "Bad template with <think>secret</think>\n{{INSTRUCTION_FOOTER}}"
+        let forbiddenSHA = LumineSystemPromptSession.sha256Hex(forbiddenPrompt)
+        let forbiddenData = try makeSchemaJSON(sha256: forbiddenSHA, prompt: forbiddenPrompt)
+        #expect(throws: LuminePromptTemplateError.self) {
+            _ = try LuminePromptCatalog.loadSchemaTemplate(from: forbiddenData)
+        }
+    }
 }

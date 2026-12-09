@@ -484,7 +484,77 @@ public struct LumineStderrEvent: Codable, Sendable, Equatable {
     public let progress: Double?
     public let reason: String?
     public let code: LumineErrorDetail.Code?
-    public let message: String
+    public let message: String?
+    public let detail: String?
+    public let exitCode: Int32?
+
+    enum CodingKeys: String, CodingKey {
+        case ts
+        case level
+        case event
+        case turn
+        case latencyMs
+        case state
+        case pid
+        case progress
+        case reason
+        case code
+        case message
+        case detail
+        case exitCode
+    }
+
+    public init(
+        ts: String,
+        level: String,
+        event: String,
+        turn: Int? = nil,
+        latencyMs: Double? = nil,
+        state: String? = nil,
+        pid: Int32? = nil,
+        progress: Double? = nil,
+        reason: String? = nil,
+        code: LumineErrorDetail.Code? = nil,
+        message: String? = nil,
+        detail: String? = nil,
+        exitCode: Int32? = nil
+    ) {
+        self.ts = ts
+        self.level = level
+        self.event = event
+        self.turn = turn
+        self.latencyMs = latencyMs
+        self.state = state
+        self.pid = pid
+        self.progress = progress
+        self.reason = reason
+        self.code = code
+        self.message = message
+        self.detail = detail
+        self.exitCode = exitCode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let tsString = try? container.decode(String.self, forKey: .ts) {
+            self.ts = tsString
+        } else {
+            let tsEpoch = try container.decode(Double.self, forKey: .ts)
+            self.ts = String(tsEpoch)
+        }
+        self.level = try container.decode(String.self, forKey: .level)
+        self.event = try container.decode(String.self, forKey: .event)
+        self.turn = try container.decodeIfPresent(Int.self, forKey: .turn)
+        self.latencyMs = try container.decodeIfPresent(Double.self, forKey: .latencyMs)
+        self.state = try container.decodeIfPresent(String.self, forKey: .state)
+        self.pid = try container.decodeIfPresent(Int32.self, forKey: .pid)
+        self.progress = try container.decodeIfPresent(Double.self, forKey: .progress)
+        self.reason = try container.decodeIfPresent(String.self, forKey: .reason)
+        self.code = try container.decodeIfPresent(LumineErrorDetail.Code.self, forKey: .code)
+        self.message = try container.decodeIfPresent(String.self, forKey: .message)
+        self.detail = try container.decodeIfPresent(String.self, forKey: .detail)
+        self.exitCode = try container.decodeIfPresent(Int32.self, forKey: .exitCode)
+    }
 }
 
 public enum LumineExitCode: Int32, Sendable, Equatable {

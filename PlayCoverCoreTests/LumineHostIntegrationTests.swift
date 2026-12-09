@@ -257,4 +257,181 @@ struct LumineHostIntegrationTests {
         #expect((st.st_mode & 0o777) == 0o600)
         #expect(st.st_size == 8192)
     }
+
+    @MainActor
+    @Test
+    func coordinatorPersistsBetaChannelQuantAndDiscoversConvertedLocalModels() throws {
+        let suiteName = "app.makedie.MacOver.lumine.mo0009.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LumineHostModelTest-\(UUID().uuidString)", isDirectory: true)
+        let runtimeRoot = tempRoot.appendingPathComponent("runtime", isDirectory: true)
+        let modelsRoot = tempRoot.appendingPathComponent("models", isDirectory: true)
+        let convertedDir = modelsRoot.appendingPathComponent("Lumine2-64536d01-q6", isDirectory: true)
+        try FileManager.default.createDirectory(at: convertedDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        try Data("{\"lumine_quant_profile\":\"q6\",\"lumine_source_model\":\"LumineResearch/Lumine2\"}".utf8)
+            .write(to: convertedDir.appendingPathComponent("config.json"))
+        try Data("{}".utf8).write(to: convertedDir.appendingPathComponent("tokenizer.json"))
+        try Data("DFA".utf8).write(to: convertedDir.appendingPathComponent("action_dfa.bin"))
+        try Data("SHA".utf8).write(to: convertedDir.appendingPathComponent("weights.sha256"))
+        try Data("TENSORS".utf8).write(to: convertedDir.appendingPathComponent("model-00001-of-00001.safetensors"))
+
+        let secretStore = InMemoryLumineSecretStore()
+        let consentStore = LuminePrivacyConsentStore(userDefaults: defaults)
+        let coordinator = LumineAgentCoordinator(
+            userDefaults: defaults,
+            secretStore: secretStore,
+            consentStore: consentStore,
+            runtimeRootURL: runtimeRoot,
+            modelsRootURL: modelsRoot
+        )
+
+        coordinator.selectedRuntimeChannel = .beta
+        coordinator.selectedQuantProfile = .q6
+        coordinator.hfEndpointOverride = "https://hf-mirror.com"
+        #expect(coordinator.installedLocalModels.count == 1)
+        #expect(coordinator.selectedLocalModelPath == convertedDir.path)
+
+        let reloaded = LumineAgentCoordinator(
+            userDefaults: defaults,
+            secretStore: secretStore,
+            consentStore: consentStore,
+            runtimeRootURL: runtimeRoot,
+            modelsRootURL: modelsRoot
+        )
+        #expect(reloaded.selectedRuntimeChannel == .beta)
+        #expect(reloaded.selectedQuantProfile == .q6)
+        #expect(reloaded.hfEndpointOverride == "https://hf-mirror.com")
+        #expect(reloaded.installedLocalModels.first?.modelId == "LumineResearch/Lumine2")
+
+        let betaRuntime = LumineRuntimeInstallInfo(
+            version: "0.3.0-beta.2",
+            directoryURL: runtimeRoot,
+            executableURL: runtimeRoot.appendingPathComponent("bin/macover-lumine-server"),
+            cdhashHex: String(repeating: "a", count: 40),
+            metallibSha256: nil,
+            isDebugOverride: false
+        )
+        let mockRuntime = LumineRuntimeInstallInfo(
+            version: "0.2.0-mock.1",
+            directoryURL: runtimeRoot,
+            executableURL: runtimeRoot.appendingPathComponent("bin/macover-lumine-mock"),
+            cdhashHex: String(repeating: "b", count: 40),
+            metallibSha256: nil,
+            isDebugOverride: false
+        )
+
+        #expect(throws: LumineCoordinatorError.localModelNotReady) {
+            _ = try LumineAgentCoordinator.buildLocalLaunchConfiguration(
+                runtimeInfo: betaRuntime,
+                selectedModelDir: nil
+            )
+        }
+
+        let launch32G = try LumineAgentCoordinator.buildLocalLaunchConfiguration(
+            runtimeInfo: betaRuntime,
+            selectedModelDir: convertedDir.path,
+            physicalMemoryBytes: 32 * 1024 * 1024 * 1024
+        )
+        #expect(launch32G.additionalArguments == ["--model-dir", convertedDir.path])
+        #expect(launch32G.handshakeTimeoutSeconds == 180.0)
+
+        let launch16G = try LumineAgentCoordinator.buildLocalLaunchConfiguration(
+            runtimeInfo: betaRuntime,
+            selectedModelDir: convertedDir.path,
+            physicalMemoryBytes: 16 * 1024 * 1024 * 1024
+        )
+        #expect(launch16G.additionalArguments == ["--model-dir", convertedDir.path, "--allow-low-memory"])
+
+        let launchMock = try LumineAgentCoordinator.buildLocalLaunchConfiguration(
+            runtimeInfo: mockRuntime,
+            selectedModelDir: nil
+        )
+        #expect(launchMock.additionalArguments.isEmpty)
+        #expect(launchMock.handshakeTimeoutSeconds == 10.0)
+    }
+
+    @MainActor
+    @Test
+    func coordinatorImportsSchemaPromptTemplateAndPersistsKeymapSemantics() throws {
+        let suiteName = "app.makedie.MacOver.lumine.mo0006.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LuminePromptSchemaTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let promptBody = "Endfield custom test.\nBattle Skill: {{KEY_SKILL}}\n{{INSTRUCTION_FOOTER}}"
+        let promptSHA = LumineSystemPromptSession.sha256Hex(promptBody)
+        let schemaObj: [String: Any] = [
+            "schemaVersion": "1.0",
+            "id": "endfield-custom-test",
+            "name": "Endfield Custom Test",
+            "genre": "tactical-rpg",
+            "license": "Apache-2.0",
+            "canonicalSystemPrompt": promptBody,
+            "immutability": [
+                "canonicalSystemPromptSha256": promptSHA,
+                "encoding": "utf-8",
+                "newlineNormalization": "lf",
+                "sessionFreezePolicy": "render_once_at_session_start_and_freeze_bytes_until_explicit_reset",
+                "mutationConsequence": "Reset required",
+                "forbiddenDynamicInjections": ["mode", "ocr"]
+            ],
+            "keymapSlots": [
+                [
+                    "slot": "battle_skill",
+                    "placeholder": "{{KEY_SKILL}}",
+                    "semanticRole": "Squad Battle Skill",
+                    "defaultKey": "1"
+                ]
+            ],
+            "instructionFooter": [
+                "placeholder": "{{INSTRUCTION_FOOTER}}",
+                "tagName": "instruction",
+                "placement": "end_of_system_message",
+                "format": "<instruction>{{TASK_INSTRUCTION}}</instruction>",
+                "exampleInstruction": "Complete combat encounter",
+                "forbidInUserMessage": true
+            ]
+        ]
+        let fileURL = tempDir.appendingPathComponent("endfield-custom.json")
+        try JSONSerialization.data(withJSONObject: schemaObj).write(to: fileURL)
+
+        let secretStore = InMemoryLumineSecretStore()
+        let consentStore = LuminePrivacyConsentStore(userDefaults: defaults)
+        let coordinator = LumineAgentCoordinator(
+            userDefaults: defaults,
+            secretStore: secretStore,
+            consentStore: consentStore
+        )
+
+        #expect(coordinator.availablePromptTemplates.contains(where: { $0.id == "arknights-endfield" }))
+        #expect(coordinator.availablePromptTemplates.contains(where: { $0.id == "wuthering-waves" }))
+
+        let imported = try coordinator.importSchemaPromptTemplate(from: fileURL)
+        #expect(imported.id == "endfield-custom-test")
+        #expect(coordinator.selectedTemplateID == "endfield-custom-test")
+        #expect(coordinator.availablePromptTemplates.contains(where: { $0.id == "endfield-custom-test" }))
+
+        let reloaded = LumineAgentCoordinator(
+            userDefaults: defaults,
+            secretStore: secretStore,
+            consentStore: consentStore
+        )
+        #expect(reloaded.selectedTemplateID == "endfield-custom-test")
+        #expect(reloaded.customPromptTemplates.first?.id == "endfield-custom-test")
+
+        reloaded.removeCustomPromptTemplate(id: "endfield-custom-test")
+        #expect(reloaded.customPromptTemplates.isEmpty)
+        #expect(reloaded.selectedTemplateID == "generic-action-rpg")
+    }
 }

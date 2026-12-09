@@ -111,6 +111,147 @@ public struct LumineWeightManifest: Codable, Sendable, Equatable {
         self.draftVocabSha256 = draftVocabSha256
         self.shards = shards
     }
+
+    public var modelSlug: String {
+        let rawLast = modelId
+            .split(separator: "/")
+            .last
+            .map(String.init)
+            ?? dirName
+            ?? "model"
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+        let sanitized = String(rawLast.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" })
+        let trimmed = sanitized.trimmingCharacters(in: CharacterSet(charactersIn: ".-"))
+        return trimmed.isEmpty ? "model" : trimmed
+    }
+
+    public var shortRevision8: String {
+        String(revision.prefix(8))
+    }
+
+    public var totalBytes: Int64 {
+        shards.reduce(Int64(0)) { $0 + Int64(max(0, $1.size)) }
+    }
+
+    public func stagingDirectoryName() -> String {
+        ".staging-\(modelSlug)-\(shortRevision8)"
+    }
+
+    public func targetDirectoryName(quant targetQuant: String) -> String {
+        "\(modelSlug)-\(shortRevision8)-\(targetQuant)"
+    }
+}
+
+public enum LumineQuantProfile: String, Codable, Sendable, CaseIterable, Identifiable {
+    case auto
+    case q8
+    case q6
+    case mixed46 = "mixed_4_6"
+    case bf16
+
+    public var id: String { rawValue }
+
+    public static var concreteProfiles: [LumineQuantProfile] {
+        [.q8, .q6, .mixed46, .bf16]
+    }
+}
+
+public struct LumineQuantRecommendation: Codable, Sendable, Equatable {
+    public let physicalMemoryGB: Int
+    public let recommendedQuant: String
+    public let supportedQuants: [String]
+    public let zeroDerivativeDistribution: Bool
+
+    public init(
+        physicalMemoryGB: Int,
+        recommendedQuant: String,
+        supportedQuants: [String],
+        zeroDerivativeDistribution: Bool
+    ) {
+        self.physicalMemoryGB = physicalMemoryGB
+        self.recommendedQuant = recommendedQuant
+        self.supportedQuants = supportedQuants
+        self.zeroDerivativeDistribution = zeroDerivativeDistribution
+    }
+
+    public var recommendedProfile: LumineQuantProfile {
+        LumineQuantProfile(rawValue: recommendedQuant) ?? .mixed46
+    }
+}
+
+public struct LumineWeightConversionSummary: Codable, Sendable, Equatable {
+    public let outputDir: String
+    public let quant: String
+    public let shardCount: Int
+    public let tensorCount: Int
+    public let quantizedTensorCount: Int
+    public let outputBytes: Int64
+    public let actionDfaSha256: String
+    public let weightsSha256Path: String
+    public let verifiedFileCount: Int
+    public let deletedSource: Bool
+
+    public init(
+        outputDir: String,
+        quant: String,
+        shardCount: Int,
+        tensorCount: Int,
+        quantizedTensorCount: Int,
+        outputBytes: Int64,
+        actionDfaSha256: String,
+        weightsSha256Path: String,
+        verifiedFileCount: Int,
+        deletedSource: Bool
+    ) {
+        self.outputDir = outputDir
+        self.quant = quant
+        self.shardCount = shardCount
+        self.tensorCount = tensorCount
+        self.quantizedTensorCount = quantizedTensorCount
+        self.outputBytes = outputBytes
+        self.actionDfaSha256 = actionDfaSha256
+        self.weightsSha256Path = weightsSha256Path
+        self.verifiedFileCount = verifiedFileCount
+        self.deletedSource = deletedSource
+    }
+}
+
+public struct LumineLocalModelRecord: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let directoryPath: String
+    public let modelId: String
+    public let revision: String?
+    public let quant: String
+    public let totalBytes: Int64
+    public let shardCount: Int
+    public let hasWeightsSha256: Bool
+    public let hasActionDFA: Bool
+
+    public var directoryURL: URL {
+        URL(fileURLWithPath: directoryPath, isDirectory: true)
+    }
+
+    public init(
+        id: String,
+        directoryPath: String,
+        modelId: String,
+        revision: String?,
+        quant: String,
+        totalBytes: Int64,
+        shardCount: Int,
+        hasWeightsSha256: Bool,
+        hasActionDFA: Bool
+    ) {
+        self.id = id
+        self.directoryPath = directoryPath
+        self.modelId = modelId
+        self.revision = revision
+        self.quant = quant
+        self.totalBytes = totalBytes
+        self.shardCount = shardCount
+        self.hasWeightsSha256 = hasWeightsSha256
+        self.hasActionDFA = hasActionDFA
+    }
 }
 
 public struct LumineRuntimeManifest: Codable, Sendable, Equatable {

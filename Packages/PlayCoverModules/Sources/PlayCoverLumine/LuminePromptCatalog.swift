@@ -2,11 +2,74 @@ import CryptoKit
 import Foundation
 import PlayCoverKeymapping
 
+public enum LuminePromptTemplateError: Error, LocalizedError, Equatable, Sendable {
+    case unsupportedSchemaVersion(String)
+    case sha256Mismatch(expected: String, actual: String)
+    case forbiddenContent(String)
+    case invalidTemplate(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedSchemaVersion(let ver):
+            return "Unsupported Lumine prompt schema version '\(ver)' (expected 1.0)."
+        case .sha256Mismatch(let expected, let actual):
+            return "Prompt template SHA-256 mismatch (expected \(expected), got \(actual))."
+        case .forbiddenContent(let detail):
+            return "Rejected prompt template with forbidden content: \(detail)."
+        case .invalidTemplate(let detail):
+            return "Invalid Lumine prompt template: \(detail)."
+        }
+    }
+}
+
+public struct LumineSchemaPromptImmutability: Codable, Sendable, Equatable {
+    public let canonicalSystemPromptSha256: String
+    public let encoding: String
+    public let newlineNormalization: String
+    public let sessionFreezePolicy: String
+    public let mutationConsequence: String
+    public let forbiddenDynamicInjections: [String]
+}
+
+public struct LumineSchemaPromptKeymapSlot: Codable, Sendable, Equatable {
+    public let slot: String
+    public let placeholder: String
+    public let semanticRole: String
+    public let defaultKey: String
+    public let allowEmpty: Bool?
+}
+
+public struct LumineSchemaPromptInstructionFooter: Codable, Sendable, Equatable {
+    public let placeholder: String
+    public let tagName: String
+    public let placement: String
+    public let format: String
+    public let exampleInstruction: String
+    public let forbidInUserMessage: Bool
+}
+
+public struct LumineSchemaPromptTemplate: Codable, Sendable, Equatable {
+    public let schemaVersion: String
+    public let id: String
+    public let name: String
+    public let genre: String
+    public let description: String?
+    public let license: String
+    public let canonicalSystemPrompt: String
+    public let immutability: LumineSchemaPromptImmutability
+    public let keymapSlots: [LumineSchemaPromptKeymapSlot]
+    public let instructionFooter: LumineSchemaPromptInstructionFooter
+}
+
 public struct LumineGamePromptTemplate: Identifiable, Codable, Sendable, Equatable {
     public let id: String
     public let displayName: String
     public let bundleIDPrefixes: [String]
     public let canonicalBody: String
+
+    public var canonicalSHA256: String {
+        LumineSystemPromptSession.sha256Hex(canonicalBody)
+    }
 
     public init(
         id: String,
@@ -62,6 +125,53 @@ public enum LuminePromptCatalog {
             """
         ),
         LumineGamePromptTemplate(
+            id: "wuthering-waves",
+            displayName: "鸣潮 / Wuthering Waves",
+            bundleIDPrefixes: ["com.kurogame.mingchao", "com.kurogame.wutheringwaves.global"],
+            canonicalBody: """
+            You are an autonomous visual agent controlling Wuthering Waves at 5 Hz with 30 Hz slices.
+
+            Core control conventions:
+            - Move forward/back/strafe: W / S / A / D | Sprint or Perfect Dodge: Shift / RB
+            - Jump / Wall-run: Space | Normal or Heavy Attack: LB | Lock-on Target: MMB
+            - Resonance Skill: E | Echo Skill: Q | Resonance Liberation (Ultimate): R
+            - Utility / Grapple: T | Utility Wheel: Tab | Aim Mode: G
+            - Interact / Absorb Echo / Collect: F | Map: M | Resonator swap slots: 1, 2, 3
+            - Hold Alt alone to switch into cursor mode for menus, map, or UI confirmation.
+
+            Observation & action rules:
+            - Each user turn provides exactly one video frame with zero accompanying text.
+            - Infer camera-lock vs pointer mode and Concerto/Forte gauges strictly from screen pixels.
+            - Output one action block containing mouse movement (dx dy wheel) and six 33.3 ms slices.
+            """
+        ),
+        LumineGamePromptTemplate(
+            id: "arknights-endfield",
+            displayName: "明日方舟：终末地 / Arknights: Endfield",
+            bundleIDPrefixes: ["com.hypergryph.endfield", "com.gryphline.endfield"],
+            canonicalBody: """
+            You are an autonomous visual agent controlling Arknights: Endfield at 5 Hz with 30 Hz slices.
+
+            Core control conventions (Exploration, 4-Operator Combat & AIC):
+            - Movement & Exploration: W / A / S / D | Jump: Space
+            - Dodge / Perfect Dodge (evade red attack flashes to restore Skill Points): Shift or RB
+            - Basic Attack & Final Strike (builds enemy Stagger & recovers SP): LB
+            - Squad Battle Skills (1 shared SP bar, no cooldown): 1, 2, 3, 4
+            - Combo Skill (0-cost QTE synergy icon on stagger or elemental infliction): E
+            - Ultimate Skill (when operator portrait ring is charged): Long Press 1, 2, 3, or 4
+            - Cycle active operator: ` | Lock-on Target: MMB | Switch Target: Mouse Wheel
+            - Interact / Gather / Dialogue: F | Map: M | Mission Journal: J | Track Objective: V
+            - Operator Screen: C | Inventory: B | Pause / Settings: Esc
+            - AIC Factory Mode: Toggle building menu Tab | Top View Caps Lock | Facilities Z | Stash X
+            - Hold Alt alone to switch into cursor mode for menus, squad UI, or factory placement.
+
+            Observation & action rules:
+            - Each user turn provides exactly one video frame with zero accompanying text.
+            - Read shared 3-bar SP, Combo Skill QTE prompts, charged Ultimates, and cursor state from pixels.
+            - Output one action block containing mouse movement (dx dy wheel) and six 33.3 ms slices.
+            """
+        ),
+        LumineGamePromptTemplate(
             id: "generic-action-rpg",
             displayName: "Generic 3D Action-RPG",
             bundleIDPrefixes: [],
@@ -82,18 +192,83 @@ public enum LuminePromptCatalog {
         )
     ]
 
-    public static func template(withID id: String) -> LumineGamePromptTemplate {
-        builtInTemplates.first(where: { $0.id == id }) ?? builtInTemplates[2]
+    private static let fallbackTemplate = LumineGamePromptTemplate(
+        id: "generic-action-rpg",
+        displayName: "Generic 3D Action-RPG",
+        bundleIDPrefixes: [],
+        canonicalBody: "You are an autonomous visual agent observing a game at 5 Hz with 30 Hz slices."
+    )
+
+    public static func template(
+        withID id: String,
+        customTemplates: [LumineGamePromptTemplate] = []
+    ) -> LumineGamePromptTemplate {
+        let all = builtInTemplates + customTemplates
+        return all.first(where: { $0.id == id })
+            ?? builtInTemplates.first(where: { $0.id == "generic-action-rpg" })
+            ?? fallbackTemplate
     }
 
-    public static func recommendedTemplate(forBundleID bundleID: String) -> LumineGamePromptTemplate {
+    public static func recommendedTemplate(
+        forBundleID bundleID: String,
+        customTemplates: [LumineGamePromptTemplate] = []
+    ) -> LumineGamePromptTemplate {
         let lower = bundleID.lowercased()
-        if let matched = builtInTemplates.first(where: { tmpl in
+        let all = builtInTemplates + customTemplates
+        if let matched = all.first(where: { tmpl in
             tmpl.bundleIDPrefixes.contains { lower.hasPrefix($0.lowercased()) }
         }) {
             return matched
         }
-        return builtInTemplates[2]
+        return builtInTemplates.first(where: { $0.id == "generic-action-rpg" })
+            ?? fallbackTemplate
+    }
+
+    public static func loadSchemaTemplate(from data: Data) throws -> LumineGamePromptTemplate {
+        let decoded: LumineSchemaPromptTemplate
+        do {
+            decoded = try JSONDecoder().decode(LumineSchemaPromptTemplate.self, from: data)
+        } catch {
+            throw LuminePromptTemplateError.invalidTemplate(error.localizedDescription)
+        }
+        guard decoded.schemaVersion == "1.0" else {
+            throw LuminePromptTemplateError.unsupportedSchemaVersion(decoded.schemaVersion)
+        }
+        guard !decoded.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !decoded.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LuminePromptTemplateError.invalidTemplate("Template id and name must not be empty")
+        }
+        guard decoded.instructionFooter.forbidInUserMessage else {
+            throw LuminePromptTemplateError.forbiddenContent("instructionFooter.forbidInUserMessage must be true")
+        }
+
+        let normalizedRaw = decoded.canonicalSystemPrompt.replacingOccurrences(of: "\r\n", with: "\n")
+        let actualSHA = LumineSystemPromptSession.sha256Hex(normalizedRaw)
+        let expectedSHA = decoded.immutability.canonicalSystemPromptSha256.lowercased()
+        guard actualSHA == expectedSHA else {
+            throw LuminePromptTemplateError.sha256Mismatch(expected: expectedSHA, actual: actualSHA)
+        }
+        let lowerPrompt = normalizedRaw.lowercased()
+        if lowerPrompt.contains("<think>") || lowerPrompt.contains("</think>") {
+            throw LuminePromptTemplateError.forbiddenContent("Native <think> tag is prohibited in SASH templates")
+        }
+
+        var body = normalizedRaw
+        for slot in decoded.keymapSlots {
+            body = body.replacingOccurrences(of: slot.placeholder, with: slot.defaultKey)
+        }
+        body = body.replacingOccurrences(of: decoded.instructionFooter.placeholder, with: "")
+        body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else {
+            throw LuminePromptTemplateError.invalidTemplate("Resolved canonical body is empty")
+        }
+
+        return LumineGamePromptTemplate(
+            id: decoded.id,
+            displayName: decoded.name,
+            bundleIDPrefixes: [],
+            canonicalBody: body
+        )
     }
 
     public static func extractKeymapSemantics(from keymap: Keymap) -> [String] {
