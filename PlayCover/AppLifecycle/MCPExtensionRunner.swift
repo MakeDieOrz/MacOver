@@ -25,7 +25,8 @@ final class MCPExtensionRunner {
         _ target: MCPExtensionTarget,
         app: PlayApp,
         pid: pid_t,
-        args: [String: MCPJSONValue] = [:]
+        args: [String: MCPJSONValue] = [:],
+        fastOCR: Bool = false
     ) async throws -> ResolvedTarget {
         let bundleID = app.info.bundleIdentifier
         let viewport = coordinator.currentLogicalViewport(for: app)
@@ -95,7 +96,8 @@ final class MCPExtensionRunner {
                    let ocrNodes = try? await MCPVisualPerceptionEngine.recognizeTextNodes(
                        image: captured.image,
                        logicalSize: captured.logicalSize,
-                       regionNorm: effectiveArea
+                       regionNorm: effectiveArea,
+                       fast: fastOCR
                    ) {
                     let ocrRaw = RawUITreeSnapshot(
                         bundleID: bundleID,
@@ -437,7 +439,8 @@ final class MCPExtensionRunner {
                 }
             } else if let target = step.target {
                 do {
-                    _ = try await resolveTarget(target, app: app, pid: pid, args: args)
+                    let useFastOCR = Self.canUseFastOCR(for: target, args: args)
+                    _ = try await resolveTarget(target, app: app, pid: pid, args: args, fastOCR: useFastOCR)
                     return
                 } catch is CancellationError {
                     throw CancellationError()
@@ -448,7 +451,8 @@ final class MCPExtensionRunner {
                 let needle = MCPExtensionValidator.interpolate(waitTextRaw, args: args)
                 let target = MCPExtensionTarget(text: needle)
                 do {
-                    _ = try await resolveTarget(target, app: app, pid: pid, args: args)
+                    let useFastOCR = Self.canUseFastOCR(for: target, args: args)
+                    _ = try await resolveTarget(target, app: app, pid: pid, args: args, fastOCR: useFastOCR)
                     return
                 } catch is CancellationError {
                     throw CancellationError()
@@ -474,6 +478,18 @@ final class MCPExtensionRunner {
             }
             try await Task.sleep(nanoseconds: 250_000_000)
         }
+    }
+
+    private static func canUseFastOCR(
+        for target: MCPExtensionTarget,
+        args: [String: MCPJSONValue]
+    ) -> Bool {
+        let queries = [target.text, target.near]
+            .compactMap { $0.map { MCPExtensionValidator.interpolate($0, args: args) } }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !queries.isEmpty else { return false }
+        return queries.allSatisfy { $0.allSatisfy(\.isASCII) }
     }
 
     // MARK: - Spatial & Semantic Matching

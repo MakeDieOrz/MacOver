@@ -51,12 +51,16 @@ public actor LumineWireClient {
     private let decoder = JSONDecoder()
     private let encoder: JSONEncoder = {
         let enc = JSONEncoder()
-        enc.outputFormatting = [.sortedKeys]
+        enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return enc
     }()
 
     private var pinnedSystemPromptSHA256: String?
+    private var cachedPromptText: String?
+    private var cachedPromptSHA256: String?
     private var overrideBearerToken: String?
+    private var cachedSecretToken: String?
+    private var didLoadSecretToken = false
 
     public init(
         endpoint: LumineEndpoint,
@@ -82,6 +86,8 @@ public actor LumineWireClient {
 
     public func setBearerToken(_ token: String?) {
         self.overrideBearerToken = token
+        self.cachedSecretToken = nil
+        self.didLoadSecretToken = false
     }
 
     public func health() async throws -> LumineHealthResponse {
@@ -130,7 +136,15 @@ public actor LumineWireClient {
             throw LumineWireError.privacyConsentRequired(endpoint.fingerprint)
         }
 
-        let promptHash = Self.sha256Hex(systemPrompt)
+        let promptHash: String
+        if let cachedPromptText, let cachedPromptSHA256, cachedPromptText == systemPrompt {
+            promptHash = cachedPromptSHA256
+        } else {
+            let computed = Self.sha256Hex(systemPrompt)
+            cachedPromptText = systemPrompt
+            cachedPromptSHA256 = computed
+            promptHash = computed
+        }
         if let activeHash = pinnedSystemPromptSHA256, activeHash != promptHash {
             throw LumineWireError.systemPromptChangedRequiresReset
         }
@@ -177,7 +191,18 @@ public actor LumineWireClient {
         if let overrideBearerToken, !overrideBearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return overrideBearerToken
         }
-        return try? secretStore.loadToken(forAccount: endpoint.fingerprint)
+        if didLoadSecretToken {
+            return cachedSecretToken
+        }
+        let loaded = try? secretStore.loadToken(forAccount: endpoint.fingerprint)
+        if let loaded {
+            cachedSecretToken = loaded
+            didLoadSecretToken = true
+        } else {
+            cachedSecretToken = nil
+            didLoadSecretToken = false
+        }
+        return loaded
     }
 
     private func throwIfHTTPError(status: Int, data: Data) throws {
@@ -186,6 +211,8 @@ public actor LumineWireClient {
         let message = parsedError?.effectiveMessage ?? (String(data: data, encoding: .utf8) ?? "")
         switch status {
         case 401:
+            cachedSecretToken = nil
+            didLoadSecretToken = false
             throw LumineWireError.unauthorized
         case 400:
             throw LumineWireError.badRequest(message)
@@ -246,6 +273,13 @@ public actor LumineWireClient {
         }
     }
 
+    private static let unixSocketQueue = DispatchQueue(
+        label: "app.makedie.MacOver.LumineUnixSocket",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private static let headerEndSeparator = Data("\r\n\r\n".utf8)
+
     private func performUnixSocketHTTP(
         socketPath: String,
         method: String,
@@ -253,15 +287,22 @@ public actor LumineWireClient {
         bearerToken: String?,
         bodyData: Data?
     ) async throws -> (Int, Data) {
-        try await Task.detached(priority: .userInitiated) {
-            try Self.performBlockingUnixSocketHTTP(
-                socketPath: socketPath,
-                method: method,
-                path: path,
-                bearerToken: bearerToken,
-                bodyData: bodyData
-            )
-        }.value
+        try await withCheckedThrowingContinuation { continuation in
+            Self.unixSocketQueue.async {
+                do {
+                    let result = try Self.performBlockingUnixSocketHTTP(
+                        socketPath: socketPath,
+                        method: method,
+                        path: path,
+                        bearerToken: bearerToken,
+                        bodyData: bodyData
+                    )
+                    continuation.resume(returning: result)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     private static func performBlockingUnixSocketHTTP(
@@ -322,30 +363,84 @@ public actor LumineWireClient {
             headers.append("Content-Type: application/json")
             headers.append("Content-Length: \(body.count)")
         }
-        var rawRequest = Data((headers.joined(separator: "\r\n") + "\r\n\r\n").utf8)
-        rawRequest.append(body)
+        let headerData = Data((headers.joined(separator: "\r\n") + "\r\n\r\n").utf8)
 
-        try writeAll(fd: fd, data: rawRequest)
+        try writeAllParts(fd: fd, header: headerData, body: body)
 
         var responseData = Data()
-        var buffer = [UInt8](repeating: 0, count: 8192)
-        let bufferCount = buffer.count
-        while true {
-            let n = buffer.withUnsafeMutableBytes { raw -> ssize_t in
-                guard let base = raw.baseAddress else { return -1 }
-                return Darwin.read(fd, base, bufferCount)
+        responseData.reserveCapacity(16_384)
+        let readChunkSize = 16_384
+        try withUnsafeTemporaryAllocation(byteCount: readChunkSize, alignment: 16) { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                throw LumineWireError.transportError("Failed to allocate unix socket read buffer")
             }
-            if n < 0 {
-                if errno == EINTR { continue }
-                throw LumineWireError.transportError("read() on unix socket failed: errno=\(errno)")
+            while true {
+                let n = Darwin.read(fd, base, readChunkSize)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw LumineWireError.transportError("read() on unix socket failed: errno=\(errno)")
+                }
+                if n == 0 {
+                    break
+                }
+                responseData.append(base, count: Int(n))
             }
-            if n == 0 {
-                break
-            }
-            responseData.append(buffer, count: Int(n))
         }
 
         return try parseRawHTTPResponse(responseData)
+    }
+
+    private static func writeAllParts(fd: Int32, header: Data, body: Data) throws {
+        if body.isEmpty {
+            try writeAll(fd: fd, data: header)
+            return
+        }
+        try header.withUnsafeBytes { hRaw in
+            try body.withUnsafeBytes { bRaw in
+                guard let hBase = hRaw.baseAddress, let bBase = bRaw.baseAddress else { return }
+                var hOffset = 0
+                var bOffset = 0
+                while hOffset < header.count || bOffset < body.count {
+                    var vectors: (iovec, iovec) = (iovec(), iovec())
+                    var iovCount: Int32 = 0
+                    if hOffset < header.count {
+                        vectors.0 = iovec(
+                            iov_base: UnsafeMutableRawPointer(mutating: hBase.advanced(by: hOffset)),
+                            iov_len: header.count - hOffset
+                        )
+                        vectors.1 = iovec(
+                            iov_base: UnsafeMutableRawPointer(mutating: bBase.advanced(by: bOffset)),
+                            iov_len: body.count - bOffset
+                        )
+                        iovCount = 2
+                    } else {
+                        vectors.0 = iovec(
+                            iov_base: UnsafeMutableRawPointer(mutating: bBase.advanced(by: bOffset)),
+                            iov_len: body.count - bOffset
+                        )
+                        iovCount = 1
+                    }
+                    let written = withUnsafeMutablePointer(to: &vectors) { tuplePtr in
+                        tuplePtr.withMemoryRebound(to: iovec.self, capacity: 2) { iovPtr in
+                            Darwin.writev(fd, iovPtr, iovCount)
+                        }
+                    }
+                    if written < 0 {
+                        if errno == EINTR { continue }
+                        throw LumineWireError.transportError("writev() failed: errno=\(errno)")
+                    }
+                    var remaining = written
+                    if hOffset < header.count {
+                        let hTake = min(remaining, header.count - hOffset)
+                        hOffset += hTake
+                        remaining -= hTake
+                    }
+                    if remaining > 0 {
+                        bOffset += remaining
+                    }
+                }
+            }
+        }
     }
 
     private static func writeAll(fd: Int32, data: Data) throws {
@@ -364,8 +459,7 @@ public actor LumineWireClient {
     }
 
     private static func parseRawHTTPResponse(_ data: Data) throws -> (Int, Data) {
-        let separator = Data("\r\n\r\n".utf8)
-        guard let headerEndRange = data.range(of: separator) else {
+        guard let headerEndRange = data.range(of: headerEndSeparator) else {
             throw LumineWireError.invalidResponse("Missing HTTP header terminator")
         }
         let headerData = data[..<headerEndRange.lowerBound]

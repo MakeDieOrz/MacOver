@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct LumineRecordedTurn: Codable, Sendable, Equatable {
@@ -51,7 +52,15 @@ public final class LumineEvalRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private let encoder = JSONEncoder()
     private let isoFormatter = ISO8601DateFormatter()
+    private var turnsFD: Int32 = -1
     private var recordedCount = 0
+
+    deinit {
+        if turnsFD >= 0 {
+            _ = Darwin.close(turnsFD)
+            turnsFD = -1
+        }
+    }
 
     public init(
         sessionDirectory: URL,
@@ -66,9 +75,11 @@ public final class LumineEvalRecorder: @unchecked Sendable {
         self.metadataFileURL = sessionDirectory.appendingPathComponent("episode.json", isDirectory: false)
 
         try FileManager.default.createDirectory(at: framesDirectory, withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: turnsFileURL.path) {
-            FileManager.default.createFile(atPath: turnsFileURL.path, contents: Data())
+        let fd = Darwin.open(turnsFileURL.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        self.turnsFD = fd
 
         let meta: [String: String] = [
             "schemaVersion": "1.0",
@@ -96,7 +107,7 @@ public final class LumineEvalRecorder: @unchecked Sendable {
             let index = recordedCount
             let fileName = String(format: "frames/frame_%04d.jpg", index)
             let frameURL = sessionDirectory.appendingPathComponent(fileName, isDirectory: false)
-            try jpegData.write(to: frameURL, options: .atomic)
+            try Self.writeFileDirectly(jpegData, to: frameURL)
 
             let entry = LumineRecordedTurn(
                 frameIndex: index,
@@ -113,13 +124,41 @@ public final class LumineEvalRecorder: @unchecked Sendable {
             )
             var lineData = try encoder.encode(entry)
             lineData.append(0x0A)
-            let handle = try FileHandle(forWritingTo: turnsFileURL)
-            defer { try? handle.close() }
-            try handle.seekToEnd()
-            try handle.write(contentsOf: lineData)
+            if turnsFD < 0 {
+                let reopened = Darwin.open(turnsFileURL.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+                guard reopened >= 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                turnsFD = reopened
+            }
+            try Self.writeAll(fd: turnsFD, data: lineData)
 
             recordedCount += 1
             return true
+        }
+    }
+
+    private static func writeFileDirectly(_ data: Data, to url: URL) throws {
+        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { _ = Darwin.close(fd) }
+        try writeAll(fd: fd, data: data)
+    }
+
+    private static func writeAll(fd: Int32, data: Data) throws {
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < raw.count {
+                let written = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                offset += written
+            }
         }
     }
 

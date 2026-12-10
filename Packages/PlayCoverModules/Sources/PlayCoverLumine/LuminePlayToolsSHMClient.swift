@@ -37,6 +37,7 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
     public let shmFileURL: URL
     private let lock = NSLock()
     private var fd: Int32 = -1
+    private var mapped: UnsafeMutablePointer<pt_synth_shm_v1_t>?
     private var seq: UInt64 = 0
     private var generation: UInt32 = 1
 
@@ -84,7 +85,8 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
             }
             try ensureOpenLocked()
             generation &+= 1
-            guard pc_lumine_shm_init_file(fd, getpid(), generation) else {
+            guard let ptr = try ensureMappedLocked(initializeIfUndersized: true),
+                  pc_lumine_shm_init_mapped(ptr, getpid(), generation) else {
                 throw LumineSHMError.shmInitFailed(shmFileURL.path)
             }
         }
@@ -93,7 +95,8 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
     public func setAgentActive(_ active: Bool) throws {
         try lock.withLock {
             try ensureOpenLocked()
-            guard pc_lumine_shm_set_active(fd, active) else {
+            guard let ptr = try ensureMappedLocked(initializeIfUndersized: false),
+                  pc_lumine_shm_set_active_mapped(ptr, active) else {
                 throw LumineSHMError.shmWriteFailed(shmFileURL.path)
             }
         }
@@ -102,8 +105,8 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
     @discardableResult
     public func sendHeartbeat() -> Bool {
         lock.withLock {
-            guard fd >= 0 else { return false }
-            return pc_lumine_shm_touch_heartbeat(fd)
+            guard let ptr = mapped else { return false }
+            return pc_lumine_shm_touch_heartbeat_mapped(ptr)
         }
     }
 
@@ -126,11 +129,18 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
     }
 
     public func applySlice(_ slice: LuminePreparedSlice) async throws {
+        try applySliceSync(slice)
+    }
+
+    public func applySliceSync(_ slice: LuminePreparedSlice) throws {
         try lock.withLock {
             try ensureOpenLocked()
+            guard let ptr = try ensureMappedLocked(initializeIfUndersized: true) else {
+                throw LumineSHMError.shmInitFailed(shmFileURL.path)
+            }
             if seq == 0 {
                 generation &+= 1
-                guard pc_lumine_shm_init_file(fd, getpid(), generation) else {
+                guard pc_lumine_shm_init_mapped(ptr, getpid(), generation) else {
                     throw LumineSHMError.shmInitFailed(shmFileURL.path)
                 }
             }
@@ -141,8 +151,8 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
                 flags: Self.flags(for: slice, active: true),
                 slice: slice
             )
-            let ok = withUnsafePointer(to: &rawSlot) { ptr in
-                pc_lumine_shm_write_slot(fd, ptr, true)
+            let ok = withUnsafePointer(to: &rawSlot) { slotPtr in
+                pc_lumine_shm_write_slot_mapped(ptr, slotPtr, true)
             }
             guard ok else {
                 throw LumineSHMError.shmWriteFailed(shmFileURL.path)
@@ -152,7 +162,8 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
 
     public func releaseAllInputsSync() {
         lock.withLock {
-            guard fd >= 0 || (try? ensureOpenLocked()) != nil else { return }
+            guard fd >= 0 || (try? ensureOpenLocked()) != nil,
+                  let ptr = try? ensureMappedLocked(initializeIfUndersized: false) else { return }
             generation &+= 1
             seq &+= 1
             let releaseSlice = LuminePreparedSlice(
@@ -176,8 +187,8 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
                 flags: flags,
                 slice: releaseSlice
             )
-            _ = withUnsafePointer(to: &rawSlot) { ptr in
-                pc_lumine_shm_write_slot(fd, ptr, false)
+            _ = withUnsafePointer(to: &rawSlot) { slotPtr in
+                pc_lumine_shm_write_slot_mapped(ptr, slotPtr, false)
             }
         }
     }
@@ -195,14 +206,16 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
                     return nil
                 }
             }
+            guard let ptr = try? ensureMappedLocked(initializeIfUndersized: false) else {
+                return nil
+            }
             var guest = pt_synth_guest_page_t()
-            guard pc_lumine_shm_read_guest_status(fd, &guest, 5) else {
+            guard pc_lumine_shm_read_guest_status_mapped(ptr, &guest, 5) else {
                 return nil
             }
             let detail = withUnsafeBytes(of: &guest.guard_trip_detail) { raw -> String in
-                let bytes = Array(raw)
-                let end = bytes.firstIndex(of: 0) ?? bytes.count
-                return String(bytes: bytes[..<end], encoding: .utf8) ?? ""
+                let end = raw.firstIndex(of: 0) ?? raw.count
+                return String(bytes: raw.prefix(end), encoding: .utf8) ?? ""
             }
             return LumineGuestFeedback(
                 guestPID: guest.guest_pid,
@@ -218,11 +231,36 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
 
     public func closeDescriptor() {
         lock.withLock {
+            if let mapped {
+                pc_lumine_shm_unmap(mapped)
+                self.mapped = nil
+            }
             if fd >= 0 {
                 _ = Darwin.close(fd)
                 fd = -1
             }
         }
+    }
+
+    private func ensureMappedLocked(initializeIfUndersized: Bool) throws -> UnsafeMutablePointer<pt_synth_shm_v1_t>? {
+        if let mapped {
+            return mapped
+        }
+        try ensureOpenLocked()
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw LumineSHMError.nonRegularFile(shmFileURL.path)
+        }
+        if st.st_size < off_t(PT_SYNTH_SHM_SIZE) {
+            guard initializeIfUndersized, ftruncate(fd, off_t(PT_SYNTH_SHM_SIZE)) == 0 else {
+                return nil
+            }
+        }
+        guard let ptr = pc_lumine_shm_map(fd) else {
+            return nil
+        }
+        self.mapped = ptr
+        return ptr
     }
 
     private func ensureOpenLocked() throws {

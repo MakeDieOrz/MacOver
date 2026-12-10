@@ -105,6 +105,16 @@ bool pc_lumine_shm_write_slot(int fd, const pt_synth_input_slot_t *slot, bool se
 bool pc_lumine_shm_set_active(int fd, bool set_active);
 bool pc_lumine_shm_touch_heartbeat(int fd);
 bool pc_lumine_shm_read_guest_status(int fd, pt_synth_guest_page_t *out_guest, int max_attempts);
+
+pt_synth_shm_v1_t *pc_lumine_shm_map(int fd);
+void pc_lumine_shm_unmap(pt_synth_shm_v1_t *mapped);
+bool pc_lumine_shm_init_mapped(pt_synth_shm_v1_t *mapped, int32_t host_pid, uint32_t generation);
+bool pc_lumine_shm_write_slot_mapped(pt_synth_shm_v1_t *mapped, const pt_synth_input_slot_t *slot, bool set_active);
+bool pc_lumine_shm_set_active_mapped(pt_synth_shm_v1_t *mapped, bool set_active);
+bool pc_lumine_shm_touch_heartbeat_mapped(pt_synth_shm_v1_t *mapped);
+bool pc_lumine_shm_read_guest_status_mapped(const pt_synth_shm_v1_t *mapped, pt_synth_guest_page_t *out_guest,
+                                            int max_attempts);
+
 bool pc_lumine_process_cdhash(int32_t pid, uint8_t out_cdhash[20]);
 
 #ifdef __cplusplus

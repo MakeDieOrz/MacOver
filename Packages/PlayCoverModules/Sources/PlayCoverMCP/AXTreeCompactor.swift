@@ -624,21 +624,42 @@ public final class UITreeRevisionStore: Sendable {
         rawSnapshot: RawUITreeSnapshot,
         query: UISnapshotQuery
     ) -> (current: CompactedUISnapshot, previous: CompactedUISnapshot?) {
-        state.withLock { storage in
-            var history = storage[rawSnapshot.bundleID] ?? BundleHistory()
-            let rev = history.nextRevision
-            let prev = history.snapshots.last
-            let compacted = AXTreeCompactor.compact(snapshot: rawSnapshot, query: query, revision: rev)
-            if compacted.scopeNotFound {
-                return (compacted, prev)
+        let initialRev = state.withLock { storage -> Int in
+            (storage[rawSnapshot.bundleID] ?? BundleHistory()).nextRevision
+        }
+        var currentCompacted = AXTreeCompactor.compact(snapshot: rawSnapshot, query: query, revision: initialRev)
+        var committedRev = initialRev
+
+        while true {
+            enum CommitResult {
+                case done(CompactedUISnapshot, CompactedUISnapshot?)
+                case retry(Int)
             }
-            history.nextRevision = rev + 1
-            history.snapshots.append(compacted)
-            if history.snapshots.count > maxHistoryPerApp {
-                history.snapshots.removeFirst(history.snapshots.count - maxHistoryPerApp)
+            let commit = state.withLock { storage -> CommitResult in
+                var history = storage[rawSnapshot.bundleID] ?? BundleHistory()
+                let liveRev = history.nextRevision
+                let prev = history.snapshots.last
+                if liveRev != committedRev {
+                    return .retry(liveRev)
+                }
+                if currentCompacted.scopeNotFound {
+                    return .done(currentCompacted, prev)
+                }
+                history.nextRevision = liveRev + 1
+                history.snapshots.append(currentCompacted)
+                if history.snapshots.count > maxHistoryPerApp {
+                    history.snapshots.removeFirst(history.snapshots.count - maxHistoryPerApp)
+                }
+                storage[rawSnapshot.bundleID] = history
+                return .done(currentCompacted, prev)
             }
-            storage[rawSnapshot.bundleID] = history
-            return (compacted, prev)
+            switch commit {
+            case let .done(curr, prev):
+                return (curr, prev)
+            case let .retry(nextRev):
+                committedRev = nextRev
+                currentCompacted = AXTreeCompactor.compact(snapshot: rawSnapshot, query: query, revision: nextRev)
+            }
         }
     }
 

@@ -46,6 +46,8 @@ public enum LumineVirtualCursorCompositor {
         public let drewVirtualCursor: Bool
     }
 
+    private static let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB)
+
     private static let arrowPolygon: [CGPoint] = [
         CGPoint(x: 0.00, y: 0.00),
         CGPoint(x: 0.00, y: 18.0),
@@ -64,7 +66,7 @@ public enum LumineVirtualCursorCompositor {
         cursorNormY: Double = 0.5,
         jpegQuality: Double = 0.85
     ) throws -> CompositedFrame {
-        guard let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+        guard let srgbSpace = srgbColorSpace else {
             throw LumineCompositorError.colorSpaceUnavailable
         }
 
@@ -85,7 +87,7 @@ public enum LumineVirtualCursorCompositor {
             throw LumineCompositorError.bitmapCreationFailed
         }
 
-        context.interpolationQuality = .high
+        context.interpolationQuality = (sourceImage.width == width && sourceImage.height == height) ? .none : .high
         context.draw(sourceImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
         if drawCursor {

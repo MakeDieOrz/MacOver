@@ -247,6 +247,8 @@ public enum LumineRuntimeVerifier {
         }
 
         // Verify SHA-256 and byte length of every declared file using O_NOFOLLOW.
+        var verifiedDigests: [String: String] = [:]
+        verifiedDigests.reserveCapacity(manifest.files.count)
         for entry in manifest.files {
             let fileURL = stagingDir.appendingPathComponent(entry.path, isDirectory: false)
             let (digest, byteCount) = try sha256AndSizeNoFollow(at: fileURL.path)
@@ -260,6 +262,7 @@ public enum LumineRuntimeVerifier {
                     actual: digest
                 )
             }
+            verifiedDigests[entry.path] = digest
         }
 
         if let expectedMetallib = manifest.metallibSha256?.lowercased(), !expectedMetallib.isEmpty {
@@ -269,8 +272,13 @@ public enum LumineRuntimeVerifier {
             guard let metallibEntry else {
                 throw LumineVerificationError.missingManifestFile("mlx.metallib")
             }
-            let metallibURL = stagingDir.appendingPathComponent(metallibEntry.path, isDirectory: false)
-            let (actualMetallibHash, _) = try sha256AndSizeNoFollow(at: metallibURL.path)
+            let actualMetallibHash: String
+            if let cachedDigest = verifiedDigests[metallibEntry.path] {
+                actualMetallibHash = cachedDigest
+            } else {
+                let metallibURL = stagingDir.appendingPathComponent(metallibEntry.path, isDirectory: false)
+                actualMetallibHash = try sha256AndSizeNoFollow(at: metallibURL.path).0
+            }
             if actualMetallibHash != expectedMetallib {
                 throw LumineVerificationError.metallibHashMismatch(
                     expected: expectedMetallib,
@@ -427,21 +435,22 @@ public enum LumineRuntimeVerifier {
         }
 
         var hasher = SHA256()
-        var buffer = [UInt8](repeating: 0, count: 65_536)
-        let bufferSize = buffer.count
+        let bufferSize = 65_536
         var total = 0
-        while true {
-            let n = buffer.withUnsafeMutableBytes { raw -> ssize_t in
-                guard let base = raw.baseAddress else { return -1 }
-                return Darwin.read(fd, base, bufferSize)
+        try withUnsafeTemporaryAllocation(byteCount: bufferSize, alignment: 16) { raw in
+            guard let base = raw.baseAddress else {
+                throw LumineVerificationError.fileIOFailed(path, ENOMEM)
             }
-            if n < 0 {
-                if errno == EINTR { continue }
-                throw LumineVerificationError.fileIOFailed(path, errno)
+            while true {
+                let n = Darwin.read(fd, base, bufferSize)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw LumineVerificationError.fileIOFailed(path, errno)
+                }
+                if n == 0 { break }
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: Int(n)))
+                total += Int(n)
             }
-            if n == 0 { break }
-            hasher.update(data: Data(bytes: &buffer, count: Int(n)))
-            total += Int(n)
         }
         let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         return (hex, total)

@@ -299,7 +299,7 @@ public struct LumineChatCompletionRequest: Codable, Sendable, Equatable {
         }
         let header = uri[..<commaIdx]
         let payload = uri[uri.index(after: commaIdx)...]
-        return header.hasSuffix(";base64") && !payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return header.hasSuffix(";base64") && payload.contains(where: { !$0.isWhitespace && !$0.isNewline })
     }
 }
 

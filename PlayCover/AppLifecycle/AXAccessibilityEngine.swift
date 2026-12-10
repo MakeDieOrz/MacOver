@@ -1,10 +1,12 @@
 import ApplicationServices
 import CoreGraphics
+import CoreImage
 import CoreText
+import CoreVideo
 import Foundation
 import ImageIO
 import PlayCoverMCP
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 nonisolated enum AXBridgeError: LocalizedError, Sendable {
@@ -73,8 +75,219 @@ nonisolated struct ScreenshotCaptureOptions: Sendable {
     }
 }
 
+nonisolated private final class PooledWindowStream: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    let pid: pid_t
+    let windowID: CGWindowID
+    let windowFrame: CGRect
+
+    private static let sharedCIContext: CIContext = {
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        return CIContext(options: [
+            .workingColorSpace: srgb,
+            .outputColorSpace: srgb,
+            .useSoftwareRenderer: false
+        ])
+    }()
+    private static let sharedColorSpace: CGColorSpace = {
+        CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    }()
+
+    private let lock = NSLock()
+    private let sampleQueue: DispatchQueue
+    private var stream: SCStream?
+    private var latestBuffer: CVPixelBuffer?
+    private var latestTimestampNs: UInt64 = 0
+    private var cachedCGImage: (timestampNs: UInt64, image: CGImage)?
+    private var closed = false
+
+    init(pid: pid_t, windowID: CGWindowID, windowFrame: CGRect) {
+        self.pid = pid
+        self.windowID = windowID
+        self.windowFrame = windowFrame
+        self.sampleQueue = DispatchQueue(
+            label: "app.makedie.MacOver.AXStreamPool.\(pid)",
+            qos: .userInitiated
+        )
+        super.init()
+    }
+
+    func start(window: SCWindow) async throws {
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let config = SCStreamConfiguration()
+        config.scalesToFit = true
+        config.width = max(1, Int(window.frame.width.rounded()))
+        config.height = max(1, Int(window.frame.height.rounded()))
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 15)
+        config.showsCursor = false
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.colorSpaceName = CGColorSpace.sRGB
+        config.queueDepth = 2
+        config.capturesAudio = false
+
+        let created = SCStream(filter: filter, configuration: config, delegate: self)
+        try created.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+        let shouldAbort: Bool = lock.withLock {
+            if closed { return true }
+            stream = created
+            return false
+        }
+        if shouldAbort { return }
+        try await created.startCapture()
+    }
+
+    func freshCGImage(maxAgeNs: UInt64 = 250_000_000) -> CGImage? {
+        enum State {
+            case unavailable
+            case cached(CGImage)
+            case raw(CVPixelBuffer, UInt64)
+        }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let state: State = lock.withLock {
+            guard !closed, latestTimestampNs > 0, nowNs &- latestTimestampNs <= maxAgeNs else {
+                return .unavailable
+            }
+            if let cached = cachedCGImage, cached.timestampNs == latestTimestampNs {
+                return .cached(cached.image)
+            }
+            if let buf = latestBuffer {
+                return .raw(buf, latestTimestampNs)
+            }
+            return .unavailable
+        }
+        switch state {
+        case .unavailable:
+            return nil
+        case .cached(let img):
+            return img
+        case .raw(let buf, let ts):
+            let ciImg = CIImage(cvImageBuffer: buf)
+            let extent = ciImg.extent
+            guard !extent.isEmpty,
+                  let rendered = Self.sharedCIContext.createCGImage(
+                      ciImg,
+                      from: extent,
+                      format: .BGRA8,
+                      colorSpace: Self.sharedColorSpace
+                  ) else {
+                return nil
+            }
+            lock.withLock {
+                if latestTimestampNs == ts {
+                    cachedCGImage = (ts, rendered)
+                }
+            }
+            return rendered
+        }
+    }
+
+    func stop() async {
+        let active: SCStream? = lock.withLock {
+            closed = true
+            let s = stream
+            stream = nil
+            latestBuffer = nil
+            cachedCGImage = nil
+            return s
+        }
+        if let active {
+            try? await active.stopCapture()
+        }
+    }
+
+    func stream(
+        _ stream: SCStream,
+        didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+        of type: SCStreamOutputType
+    ) {
+        guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(
+            sampleBuffer,
+            createIfNecessary: false
+        ) as? [[SCStreamFrameInfo: Any]],
+           let statusRaw = attachments.first?[.status] as? Int,
+           let status = SCFrameStatus(rawValue: statusRaw),
+           status != .complete {
+            return
+        }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        lock.withLock {
+            guard !closed, self.stream === stream else { return }
+            latestBuffer = pixelBuffer
+            latestTimestampNs = nowNs
+            cachedCGImage = nil
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError _: Error) {
+        lock.withLock {
+            if self.stream === stream {
+                self.stream = nil
+                latestBuffer = nil
+                cachedCGImage = nil
+            }
+        }
+    }
+}
+
+nonisolated private struct ViewportMetricsCacheKey: Hashable, Sendable {
+    let pid: pid_t
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+}
+
+nonisolated private struct CachedViewportMetrics: Sendable {
+    let contentFrame: CGRect?
+    let titlebarHeight: Double?
+    let timestampNs: UInt64
+}
+
+nonisolated private final class SendableCFBox<Value>: @unchecked Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
+}
+
 actor AXAccessibilityEngine {
     private var elementCache: [String: [String: AXUIElement]] = [:]
+    private var pidByBundleID: [String: pid_t] = [:]
+    private var manualAXConfiguredPIDs: Set<pid_t> = []
+    private var viewportMetricsCache: [ViewportMetricsCacheKey: CachedViewportMetrics] = [:]
+    private var streamPool: [pid_t: PooledWindowStream] = [:]
+    private var streamIdleTasks: [pid_t: Task<Void, Never>] = [:]
+    private var warmingPIDs: Set<pid_t> = []
+
+    private static let sharedSRGBColorSpace: CGColorSpace = {
+        CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    }()
+    private static let overlayFontBox = SendableCFBox<CTFont>(CTFontCreateWithName("Menlo-Bold" as CFString, 11, nil))
+    private static let gridFontBox = SendableCFBox<CTFont>(CTFontCreateWithName("Menlo-Bold" as CFString, 10, nil))
+    private static var overlayFont: CTFont { overlayFontBox.value }
+    private static var gridFont: CTFont { gridFontBox.value }
+    private static let overlayWhiteCGColor = CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+    private static let gridTextCGColor = CGColor(red: 0.15, green: 0.85, blue: 1.0, alpha: 0.9)
+    private static let nodeAttributesBox = SendableCFBox<CFArray>([
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        kAXTitleAttribute,
+        kAXDescriptionAttribute,
+        kAXValueAttribute,
+        kAXIdentifierAttribute,
+        kAXEnabledAttribute,
+        kAXSelectedAttribute,
+        kAXFocusedAttribute,
+        kAXPositionAttribute,
+        kAXSizeAttribute,
+        kAXChildrenAttribute
+    ] as CFArray)
+    private static let childContentAttributesBox = SendableCFBox<CFArray>([
+        kAXPositionAttribute,
+        kAXSizeAttribute,
+        kAXRoleAttribute
+    ] as CFArray)
+    private static var nodeAttributesCFArray: CFArray { nodeAttributesBox.value }
+    private static var childContentAttributesCFArray: CFArray { childContentAttributesBox.value }
 
     static nonisolated func isProcessTrusted(prompt: Bool = false) -> Bool {
         let options = ["AXTrustedCheckOptionPrompt": prompt] as CFDictionary
@@ -83,6 +296,30 @@ actor AXAccessibilityEngine {
 
     func clearCache(for bundleID: String) {
         elementCache.removeValue(forKey: bundleID)
+        if let pid = pidByBundleID.removeValue(forKey: bundleID) {
+            manualAXConfiguredPIDs.remove(pid)
+            viewportMetricsCache = viewportMetricsCache.filter { $0.key.pid != pid }
+            evictPooledStream(for: pid)
+        }
+    }
+
+    private func evictPooledStream(for pid: pid_t) {
+        streamIdleTasks.removeValue(forKey: pid)?.cancel()
+        warmingPIDs.remove(pid)
+        if let pooled = streamPool.removeValue(forKey: pid) {
+            Task.detached(priority: .utility) {
+                await pooled.stop()
+            }
+        }
+    }
+
+    private func scheduleStreamIdleEviction(for pid: pid_t) {
+        streamIdleTasks[pid]?.cancel()
+        streamIdleTasks[pid] = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard !Task.isCancelled else { return }
+            await self?.evictPooledStream(for: pid)
+        }
     }
 
     static nonisolated func resolveContentViewportMapping(
@@ -163,11 +400,15 @@ actor AXAccessibilityEngine {
 
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 1.0)
-        _ = AXUIElementSetAttributeValue(
-            appElement,
-            "AXManualAccessibility" as CFString,
-            kCFBooleanTrue
-        )
+        pidByBundleID[bundleID] = pid
+        if !manualAXConfiguredPIDs.contains(pid) {
+            _ = AXUIElementSetAttributeValue(
+                appElement,
+                "AXManualAccessibility" as CFString,
+                kCFBooleanTrue
+            )
+            manualAXConfiguredPIDs.insert(pid)
+        }
 
         var windows = copyAttribute(appElement, kAXWindowsAttribute) as? [AXUIElement] ?? []
         if windows.isEmpty,
@@ -280,9 +521,24 @@ actor AXAccessibilityEngine {
         var titlebarHeight: Double?
         let children = copyAttribute(window, kAXChildrenAttribute) as? [AXUIElement] ?? []
         for child in children {
-            guard let childRect = readFrame(child) else { continue }
+            var valuesRef: CFArray?
+            let batchErr = AXUIElementCopyMultipleAttributeValues(
+                child,
+                Self.childContentAttributesCFArray,
+                [],
+                &valuesRef
+            )
+            let childRect: UITreeRect?
+            let role: String
+            if batchErr == .success, let arr = valuesRef as? [AnyObject], arr.count == 3 {
+                childRect = decodeFrame(posVal: arr[0], sizeVal: arr[1])
+                role = (arr[2] as? String) ?? ""
+            } else {
+                childRect = readFrame(child)
+                role = (copyAttribute(child, kAXRoleAttribute) as? String) ?? ""
+            }
+            guard let childRect else { continue }
             let cgRect = CGRect(x: childRect.x, y: childRect.y, width: childRect.width, height: childRect.height)
-            let role = (copyAttribute(child, kAXRoleAttribute) as? String) ?? ""
             if role == kAXToolbarRole || role == kAXButtonRole {
                 let bottomOffset = Double(cgRect.maxY - windowFrame.minY)
                 if bottomOffset > 0, bottomOffset <= 80.0 {
@@ -310,6 +566,17 @@ actor AXAccessibilityEngine {
         pid: pid_t,
         windowFrame: CGRect
     ) -> (contentFrame: CGRect?, titlebarHeight: Double?) {
+        let key = ViewportMetricsCacheKey(
+            pid: pid,
+            x: Int(windowFrame.origin.x.rounded()),
+            y: Int(windowFrame.origin.y.rounded()),
+            width: Int(windowFrame.width.rounded()),
+            height: Int(windowFrame.height.rounded())
+        )
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if let cached = viewportMetricsCache[key], nowNs &- cached.timestampNs < 5_000_000_000 {
+            return (cached.contentFrame, cached.titlebarHeight)
+        }
         guard Self.isProcessTrusted(prompt: false) else {
             return (nil, nil)
         }
@@ -331,7 +598,13 @@ actor AXAccessibilityEngine {
             } ?? .greatestFiniteMagnitude
             return ld < rd
         } ?? windows[0]
-        return extractWindowContentMetrics(from: matched, windowFrame: windowFrame)
+        let metrics = extractWindowContentMetrics(from: matched, windowFrame: windowFrame)
+        viewportMetricsCache[key] = CachedViewportMetrics(
+            contentFrame: metrics.contentFrame,
+            titlebarHeight: metrics.titlebarHeight,
+            timestampNs: nowNs
+        )
+        return metrics
     }
 
     private func buildNode(
@@ -353,31 +626,72 @@ actor AXAccessibilityEngine {
         let nodeID = "ax-\(context.nodeCounter)"
         context.nodeMap[nodeID] = element
 
-        let rawRole = (copyAttribute(element, kAXRoleAttribute) as? String) ?? "AXGroup"
-        let subrole = copyAttribute(element, kAXSubroleAttribute) as? String
-        let title = copyAttribute(element, kAXTitleAttribute) as? String
-        let desc = copyAttribute(element, kAXDescriptionAttribute) as? String
-        let label = (title?.isEmpty == false ? title : desc)
-        let valueStr = stringifyValue(copyAttribute(element, kAXValueAttribute))
-        let identifier = copyAttribute(element, kAXIdentifierAttribute) as? String
-        let enabled = (copyAttribute(element, kAXEnabledAttribute) as? Bool) ?? true
-        let selected = (copyAttribute(element, kAXSelectedAttribute) as? Bool) ?? false
-        let focused = (copyAttribute(element, kAXFocusedAttribute) as? Bool) ?? false
-        let absFrame = readFrame(element) ?? UITreeRect(x: 0, y: 0, width: 0, height: 0)
+        var batchValuesRef: CFArray?
+        let batchStatus = AXUIElementCopyMultipleAttributeValues(
+            element,
+            Self.nodeAttributesCFArray,
+            [],
+            &batchValuesRef
+        )
+        let rawRole: String
+        let subrole: String?
+        let label: String?
+        let valueStr: String?
+        let identifier: String?
+        let enabled: Bool
+        let selected: Bool
+        let focused: Bool
+        let absFrame: UITreeRect
+        let axChildren: [AXUIElement]
+
+        if batchStatus == .success, let arr = batchValuesRef as? [AnyObject], arr.count == 12 {
+            rawRole = (arr[0] as? String) ?? "AXGroup"
+            subrole = arr[1] as? String
+            let title = arr[2] as? String
+            let desc = arr[3] as? String
+            label = (title?.isEmpty == false ? title : desc)
+            valueStr = stringifyValue(arr[4])
+            identifier = arr[5] as? String
+            enabled = (arr[6] as? Bool) ?? true
+            selected = (arr[7] as? Bool) ?? false
+            focused = (arr[8] as? Bool) ?? false
+            absFrame = decodeFrame(posVal: arr[9], sizeVal: arr[10]) ?? UITreeRect(x: 0, y: 0, width: 0, height: 0)
+            axChildren = (arr[11] as? [AXUIElement]) ?? []
+        } else {
+            rawRole = (copyAttribute(element, kAXRoleAttribute) as? String) ?? "AXGroup"
+            subrole = copyAttribute(element, kAXSubroleAttribute) as? String
+            let title = copyAttribute(element, kAXTitleAttribute) as? String
+            let desc = copyAttribute(element, kAXDescriptionAttribute) as? String
+            label = (title?.isEmpty == false ? title : desc)
+            valueStr = stringifyValue(copyAttribute(element, kAXValueAttribute))
+            identifier = copyAttribute(element, kAXIdentifierAttribute) as? String
+            enabled = (copyAttribute(element, kAXEnabledAttribute) as? Bool) ?? true
+            selected = (copyAttribute(element, kAXSelectedAttribute) as? Bool) ?? false
+            focused = (copyAttribute(element, kAXFocusedAttribute) as? Bool) ?? false
+            absFrame = readFrame(element) ?? UITreeRect(x: 0, y: 0, width: 0, height: 0)
+            axChildren = copyAttribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        }
+
         let relFrame = UITreeRect(
             x: (absFrame.x - originFrame.x) * context.scaleX,
             y: (absFrame.y - originFrame.y) * context.scaleY,
             width: absFrame.width * context.scaleX,
             height: absFrame.height * context.scaleY
         )
-        let actions = copyActions(element)
+        let actions: [String]
+        switch rawRole {
+        case kAXScrollBarRole, kAXSplitterRole,
+             "AXValueIndicator", "AXRulerMarker", "AXLayoutArea":
+            actions = []
+        default:
+            actions = copyActions(element)
+        }
         let interactive = isInteractiveAX(role: rawRole, actions: actions)
         if interactive {
             context.hasInteractive = true
         }
         let isList = rawRole == kAXListRole || rawRole == kAXTableRole || rawRole == kAXOutlineRole
 
-        let axChildren = copyAttribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
         var children: [UITreeNode] = []
         children.reserveCapacity(axChildren.count)
         for child in axChildren {
@@ -451,10 +765,50 @@ actor AXAccessibilityEngine {
         }
     }
 
+    private func isWarmStreamStillValid(_ warmStream: PooledWindowStream, pid: pid_t) -> Bool {
+        guard let infoList = CGWindowListCopyWindowInfo(
+            [.optionIncludingWindow],
+            warmStream.windowID
+        ) as? [[String: Any]],
+            let winInfo = infoList.first else {
+            return false
+        }
+        guard (winInfo[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid else {
+            return false
+        }
+        let isOnscreen = (winInfo[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+        guard isOnscreen,
+              let boundsDict = winInfo[kCGWindowBounds as String] as? NSDictionary,
+              let currentBounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
+            return false
+        }
+        let tol: CGFloat = 1.0
+        return abs(currentBounds.origin.x - warmStream.windowFrame.origin.x) <= tol
+            && abs(currentBounds.origin.y - warmStream.windowFrame.origin.y) <= tol
+            && abs(currentBounds.width - warmStream.windowFrame.width) <= tol
+            && abs(currentBounds.height - warmStream.windowFrame.height) <= tol
+    }
+
     func captureWindowCGImage(
         pid: pid_t,
         targetViewport: CGSize? = nil
     ) async throws -> (image: CGImage, logicalSize: CGSize) {
+        if let warmStream = streamPool[pid] {
+            if isWarmStreamStillValid(warmStream, pid: pid) {
+                if let freshRaw = warmStream.freshCGImage() {
+                    scheduleStreamIdleEviction(for: pid)
+                    return cropWindowImage(
+                        rawImage: freshRaw,
+                        pid: pid,
+                        windowFrame: warmStream.windowFrame,
+                        targetViewport: targetViewport
+                    )
+                }
+            } else {
+                evictPooledStream(for: pid)
+            }
+        }
+
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         let matchingWindows = content.windows.filter {
             $0.owningApplication?.processID == pid && $0.frame.width > 20 && $0.frame.height > 20
@@ -472,6 +826,23 @@ actor AXAccessibilityEngine {
             throw AXBridgeError.noWindow(pid)
         }
 
+        if let warmStream = streamPool[pid] {
+            if warmStream.windowID == targetWindow.windowID,
+               warmStream.windowFrame == targetWindow.frame,
+               let freshRaw = warmStream.freshCGImage() {
+                scheduleStreamIdleEviction(for: pid)
+                return cropWindowImage(
+                    rawImage: freshRaw,
+                    pid: pid,
+                    windowFrame: targetWindow.frame,
+                    targetViewport: targetViewport
+                )
+            }
+            if warmStream.windowID != targetWindow.windowID || warmStream.windowFrame != targetWindow.frame {
+                evictPooledStream(for: pid)
+            }
+        }
+
         let filter = SCContentFilter(desktopIndependentWindow: targetWindow)
         let config = SCStreamConfiguration()
         config.scalesToFit = true
@@ -484,9 +855,24 @@ actor AXAccessibilityEngine {
             contentFilter: filter,
             configuration: config
         )
-        let metrics = queryWindowContentMetrics(pid: pid, windowFrame: targetWindow.frame)
-        let mapping = Self.resolveContentViewportMapping(
+        warmWindowStreamIfNeeded(pid: pid, window: targetWindow)
+        return cropWindowImage(
+            rawImage: rawImage,
+            pid: pid,
             windowFrame: targetWindow.frame,
+            targetViewport: targetViewport
+        )
+    }
+
+    private func cropWindowImage(
+        rawImage: CGImage,
+        pid: pid_t,
+        windowFrame: CGRect,
+        targetViewport: CGSize?
+    ) -> (image: CGImage, logicalSize: CGSize) {
+        let metrics = queryWindowContentMetrics(pid: pid, windowFrame: windowFrame)
+        let mapping = Self.resolveContentViewportMapping(
+            windowFrame: windowFrame,
             imagePixelSize: CGSize(width: rawImage.width, height: rawImage.height),
             axContentFrame: metrics.contentFrame,
             axTitlebarHeight: metrics.titlebarHeight,
@@ -502,12 +888,51 @@ actor AXAccessibilityEngine {
         return (rawImage, mapping.mappedLogicalSize)
     }
 
+    private func warmWindowStreamIfNeeded(pid: pid_t, window: SCWindow) {
+        guard CGPreflightScreenCaptureAccess(),
+              streamPool[pid] == nil,
+              !warmingPIDs.contains(pid) else {
+            return
+        }
+        warmingPIDs.insert(pid)
+        let pooled = PooledWindowStream(
+            pid: pid,
+            windowID: window.windowID,
+            windowFrame: window.frame
+        )
+        Task { [weak self] in
+            do {
+                try await pooled.start(window: window)
+                await self?.registerWarmedStream(pooled, pid: pid)
+            } catch {
+                await self?.finishWarmAttempt(pid: pid, failedStream: pooled)
+            }
+        }
+    }
+
+    private func registerWarmedStream(_ pooled: PooledWindowStream, pid: pid_t) {
+        guard warmingPIDs.remove(pid) != nil else {
+            Task.detached(priority: .utility) { await pooled.stop() }
+            return
+        }
+        if let existing = streamPool.removeValue(forKey: pid) {
+            Task.detached(priority: .utility) { await existing.stop() }
+        }
+        streamPool[pid] = pooled
+        scheduleStreamIdleEviction(for: pid)
+    }
+
+    private func finishWarmAttempt(pid: pid_t, failedStream: PooledWindowStream) {
+        warmingPIDs.remove(pid)
+        Task.detached(priority: .utility) { await failedStream.stop() }
+    }
+
     func captureWindowScreenshot(
         pid: pid_t,
         options: ScreenshotCaptureOptions
     ) async throws -> EncodedScreenshotPayload {
         let captured = try await captureWindowCGImage(pid: pid, targetViewport: options.targetViewport)
-        return try Self.encodeProcessedCGImage(
+        return try await Self.encodeProcessedCGImage(
             captured.image,
             logicalSize: captured.logicalSize,
             options: options
@@ -527,47 +952,114 @@ actor AXAccessibilityEngine {
         let resolvedSize = (logicalSize.width > 0 && logicalSize.height > 0)
             ? logicalSize
             : CGSize(width: cgImage.width, height: cgImage.height)
-        return try encodeProcessedCGImage(cgImage, logicalSize: resolvedSize, options: options)
+        return try await encodeProcessedCGImage(cgImage, logicalSize: resolvedSize, options: options)
     }
 
-    static func encodeProcessedCGImage(
+    private struct OverlayRenderSpec {
+        let nodes: [CompactedUINode]
+        let canvasWidth: Int
+        let canvasHeight: Int
+        let logicalOrigin: CGPoint
+        let logicalSize: CGSize
+    }
+
+    private struct GridRenderSpec {
+        let canvasWidth: Int
+        let canvasHeight: Int
+        let fullLogicalSize: CGSize
+        let logicalClip: CGRect
+    }
+
+    @concurrent
+    nonisolated static func encodeProcessedCGImage(
         _ initialImage: CGImage,
         logicalSize winSize: CGSize,
         options: ScreenshotCaptureOptions
-    ) throws -> EncodedScreenshotPayload {
-        var image = initialImage
-        if options.drawGrid {
-            image = Self.drawNormalizedGrid(on: image, logicalSize: winSize) ?? image
-        }
-        if !options.overlayNodes.isEmpty {
-            image = Self.drawOverlay(on: image, nodes: options.overlayNodes, logicalSize: winSize) ?? image
-        }
-
+    ) async throws -> EncodedScreenshotPayload {
+        var workingImage = initialImage
+        let logicalClip: CGRect
         if let clipRect = options.clipRect {
-            let scaleX = Double(image.width) / max(1.0, winSize.width)
-            let scaleY = Double(image.height) / max(1.0, winSize.height)
+            let scaleX = Double(initialImage.width) / max(1.0, winSize.width)
+            let scaleY = Double(initialImage.height) / max(1.0, winSize.height)
+            let fullBounds = CGRect(x: 0, y: 0, width: initialImage.width, height: initialImage.height)
             let cropBounds = CGRect(
                 x: clipRect.x * scaleX,
                 y: clipRect.y * scaleY,
                 width: clipRect.width * scaleX,
                 height: clipRect.height * scaleY
-            ).intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            ).intersection(fullBounds)
             guard !cropBounds.isNull, cropBounds.width >= 2, cropBounds.height >= 2,
-                  let cropped = image.cropping(to: cropBounds) else {
+                  let cropped = initialImage.cropping(to: cropBounds) else {
                 throw AXBridgeError.screenshotFailed("Requested clipRect lies outside captured window bounds")
             }
-            image = cropped
+            workingImage = cropped
+            logicalClip = CGRect(
+                x: cropBounds.minX / scaleX,
+                y: cropBounds.minY / scaleY,
+                width: cropBounds.width / scaleX,
+                height: cropBounds.height / scaleY
+            )
+        } else {
+            logicalClip = CGRect(origin: .zero, size: winSize)
         }
 
         let boundedMaxDim = max(128, min(2048, options.maxDim))
-        let maxSide = max(image.width, image.height)
+        let maxSide = max(workingImage.width, workingImage.height)
+        let targetW: Int
+        let targetH: Int
         if maxSide > boundedMaxDim {
             let ratio = Double(boundedMaxDim) / Double(maxSide)
-            let targetW = max(1, Int((Double(image.width) * ratio).rounded()))
-            let targetH = max(1, Int((Double(image.height) * ratio).rounded()))
-            if let resized = Self.resize(image: image, width: targetW, height: targetH) {
-                image = resized
+            targetW = max(1, Int((Double(workingImage.width) * ratio).rounded()))
+            targetH = max(1, Int((Double(workingImage.height) * ratio).rounded()))
+        } else {
+            targetW = workingImage.width
+            targetH = workingImage.height
+        }
+
+        let needsResize = (targetW != workingImage.width || targetH != workingImage.height)
+        let finalImage: CGImage
+        if !options.drawGrid && options.overlayNodes.isEmpty && !needsResize {
+            finalImage = workingImage
+        } else {
+            let colorSpace = workingImage.colorSpace ?? sharedSRGBColorSpace
+            guard let ctx = CGContext(
+                data: nil,
+                width: targetW,
+                height: targetH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                throw AXBridgeError.screenshotFailed("Failed to allocate screenshot bitmap context")
             }
+            ctx.interpolationQuality = needsResize ? .high : .none
+            ctx.draw(workingImage, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+
+            if options.drawGrid {
+                drawNormalizedGrid(
+                    in: ctx,
+                    spec: GridRenderSpec(
+                        canvasWidth: targetW,
+                        canvasHeight: targetH,
+                        fullLogicalSize: winSize,
+                        logicalClip: logicalClip
+                    )
+                )
+            }
+            if !options.overlayNodes.isEmpty {
+                drawOverlay(
+                    in: ctx,
+                    spec: OverlayRenderSpec(
+                        nodes: options.overlayNodes,
+                        canvasWidth: targetW,
+                        canvasHeight: targetH,
+                        logicalOrigin: logicalClip.origin,
+                        logicalSize: logicalClip.size
+                    )
+                )
+            }
+            finalImage = ctx.makeImage() ?? workingImage
         }
 
         let isPNG = options.format.lowercased() == "png"
@@ -581,7 +1073,7 @@ actor AXAccessibilityEngine {
         let props: [CFString: Any] = isPNG
             ? [:]
             : [kCGImageDestinationLossyCompressionQuality: clampedQuality]
-        CGImageDestinationAddImage(dest, image, props as CFDictionary)
+        CGImageDestinationAddImage(dest, finalImage, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else {
             throw AXBridgeError.screenshotFailed("Failed to finalize image encoding")
         }
@@ -589,8 +1081,8 @@ actor AXAccessibilityEngine {
         return EncodedScreenshotPayload(
             base64Data: (outData as Data).base64EncodedString(),
             mimeType: mimeType,
-            pixelWidth: image.width,
-            pixelHeight: image.height,
+            pixelWidth: finalImage.width,
+            pixelHeight: finalImage.height,
             logicalWidth: winSize.width,
             logicalHeight: winSize.height
         )
@@ -627,9 +1119,9 @@ actor AXAccessibilityEngine {
         return list
     }
 
-    private func readFrame(_ element: AXUIElement) -> UITreeRect? {
-        guard let posVal = copyAttribute(element, kAXPositionAttribute),
-              let sizeVal = copyAttribute(element, kAXSizeAttribute),
+    private func decodeFrame(posVal: AnyObject?, sizeVal: AnyObject?) -> UITreeRect? {
+        guard let posVal,
+              let sizeVal,
               CFGetTypeID(posVal) == AXValueGetTypeID(),
               CFGetTypeID(sizeVal) == AXValueGetTypeID() else {
             return nil
@@ -643,6 +1135,13 @@ actor AXAccessibilityEngine {
             return nil
         }
         return UITreeRect(x: point.x, y: point.y, width: size.width, height: size.height)
+    }
+
+    private func readFrame(_ element: AXUIElement) -> UITreeRect? {
+        decodeFrame(
+            posVal: copyAttribute(element, kAXPositionAttribute),
+            sizeVal: copyAttribute(element, kAXSizeAttribute)
+        )
     }
 
     private func stringifyValue(_ value: CFTypeRef?) -> String? {
@@ -676,56 +1175,35 @@ actor AXAccessibilityEngine {
         }
     }
 
-    private static func resize(image: CGImage, width: Int, height: Int) -> CGImage? {
-        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
-        ctx.interpolationQuality = .high
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        return ctx.makeImage()
-    }
-
     private static func drawOverlay(
-        on image: CGImage,
-        nodes: [CompactedUINode],
-        logicalSize: CGSize
-    ) -> CGImage? {
-        let width = image.width
-        let height = image.height
-        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        let scaleX = Double(width) / max(1.0, logicalSize.width)
-        let scaleY = Double(height) / max(1.0, logicalSize.height)
+        in ctx: CGContext,
+        spec: OverlayRenderSpec
+    ) {
+        let scaleX = Double(spec.canvasWidth) / max(1.0, Double(spec.logicalSize.width))
+        let scaleY = Double(spec.canvasHeight) / max(1.0, Double(spec.logicalSize.height))
+        ctx.saveGState()
         ctx.setLineWidth(2.0)
+        let attrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): overlayFont,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): overlayWhiteCGColor
+        ]
 
-        for node in nodes.prefix(40) where !node.frame.isEmpty {
-            let flippedY = Double(height) - (node.frame.y + node.frame.height) * scaleY
+        for node in spec.nodes.prefix(40) where !node.frame.isEmpty {
+            let localX = node.frame.x - Double(spec.logicalOrigin.x)
+            let localY = node.frame.y - Double(spec.logicalOrigin.y)
+            let flippedY = Double(spec.canvasHeight) - (localY + node.frame.height) * scaleY
             let rect = CGRect(
-                x: node.frame.x * scaleX,
+                x: localX * scaleX,
                 y: flippedY,
                 width: node.frame.width * scaleX,
                 height: node.frame.height * scaleY
             )
+            guard rect.maxX >= 0,
+                  rect.minX <= Double(spec.canvasWidth),
+                  rect.maxY >= 0,
+                  rect.minY <= Double(spec.canvasHeight) else {
+                continue
+            }
             ctx.setStrokeColor(red: 0.95, green: 0.25, blue: 0.2, alpha: 0.9)
             ctx.stroke(rect)
 
@@ -733,77 +1211,66 @@ actor AXAccessibilityEngine {
             ctx.setFillColor(red: 0.95, green: 0.25, blue: 0.2, alpha: 0.9)
             ctx.fill(badgeRect)
 
-            let font = CTFontCreateWithName("Menlo-Bold" as CFString, 11, nil)
-            let attrs: [NSAttributedString.Key: Any] = [
-                NSAttributedString.Key(kCTFontAttributeName as String): font,
-                NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(
-                    red: 1, green: 1, blue: 1, alpha: 1
-                )
-            ]
-            let attrStr = CFAttributedStringCreate(nil, node.ref as CFString, attrs as CFDictionary)
-            if let attrStr {
+            if let attrStr = CFAttributedStringCreate(nil, node.ref as CFString, attrs as CFDictionary) {
                 let line = CTLineCreateWithAttributedString(attrStr)
                 ctx.textPosition = CGPoint(x: badgeRect.minX + 4, y: badgeRect.minY + 4)
                 CTLineDraw(line, ctx)
             }
         }
-        return ctx.makeImage()
+        ctx.restoreGState()
     }
 
     private static func drawNormalizedGrid(
-        on image: CGImage,
-        logicalSize _: CGSize
-    ) -> CGImage? {
-        let width = image.width
-        let height = image.height
-        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        in ctx: CGContext,
+        spec: GridRenderSpec
+    ) {
+        let clipW = max(1.0, Double(spec.logicalClip.width))
+        let clipH = max(1.0, Double(spec.logicalClip.height))
+        let scaleX = Double(spec.canvasWidth) / clipW
+        let scaleY = Double(spec.canvasHeight) / clipH
+
+        ctx.saveGState()
         ctx.setLineWidth(1.0)
         ctx.setLineDash(phase: 0, lengths: [4, 4])
         ctx.setStrokeColor(red: 0.2, green: 0.75, blue: 1.0, alpha: 0.45)
 
-        let font = CTFontCreateWithName("Menlo-Bold" as CFString, 10, nil)
         let attrs: [NSAttributedString.Key: Any] = [
-            NSAttributedString.Key(kCTFontAttributeName as String): font,
-            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(
-                red: 0.15, green: 0.85, blue: 1.0, alpha: 0.9
-            )
+            NSAttributedString.Key(kCTFontAttributeName as String): gridFont,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): gridTextCGColor
         ]
 
         for step in 1...9 {
             let frac = Double(step) / 10.0
-            let px = CGFloat(frac * Double(width))
-            let py = CGFloat((1.0 - frac) * Double(height))
+            let fullLogX = frac * Double(spec.fullLogicalSize.width)
+            let fullLogY = frac * Double(spec.fullLogicalSize.height)
+            let px = CGFloat((fullLogX - Double(spec.logicalClip.minX)) * scaleX)
+            let py = CGFloat(Double(spec.canvasHeight) - (fullLogY - Double(spec.logicalClip.minY)) * scaleY)
 
-            ctx.move(to: CGPoint(x: px, y: 0))
-            ctx.addLine(to: CGPoint(x: px, y: CGFloat(height)))
-            ctx.strokePath()
-
-            ctx.move(to: CGPoint(x: 0, y: py))
-            ctx.addLine(to: CGPoint(x: CGFloat(width), y: py))
-            ctx.strokePath()
+            if px >= 0 && px <= CGFloat(spec.canvasWidth) {
+                ctx.move(to: CGPoint(x: px, y: 0))
+                ctx.addLine(to: CGPoint(x: px, y: CGFloat(spec.canvasHeight)))
+                ctx.strokePath()
+            }
+            if py >= 0 && py <= CGFloat(spec.canvasHeight) {
+                ctx.move(to: CGPoint(x: 0, y: py))
+                ctx.addLine(to: CGPoint(x: CGFloat(spec.canvasWidth), y: py))
+                ctx.strokePath()
+            }
 
             let label = String(format: "%.1f", frac)
             if let attr = CFAttributedStringCreate(nil, label as CFString, attrs as CFDictionary) {
                 let line = CTLineCreateWithAttributedString(attr)
-                ctx.textPosition = CGPoint(x: px + 2, y: CGFloat(height) - 14)
-                CTLineDraw(line, ctx)
-                ctx.textPosition = CGPoint(x: 4, y: py + 2)
-                CTLineDraw(line, ctx)
+                if px >= 0 && px <= CGFloat(spec.canvasWidth) {
+                    ctx.textPosition = CGPoint(x: px + 2, y: CGFloat(spec.canvasHeight) - 14)
+                    CTLineDraw(line, ctx)
+                }
+                if py >= 0 && py <= CGFloat(spec.canvasHeight) {
+                    ctx.textPosition = CGPoint(x: 4, y: py + 2)
+                    CTLineDraw(line, ctx)
+                }
             }
         }
-        return ctx.makeImage()
+        ctx.restoreGState()
     }
 
     func sendKeyboardEvent(pid: pid_t, key: String, modifiers: [String]) throws {

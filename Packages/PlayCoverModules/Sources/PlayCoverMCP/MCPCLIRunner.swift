@@ -722,8 +722,13 @@ public final class MCPCLIRunner: Sendable {
     private let config: MCPCLIServerConfig
     private let containerManager: MCContainerManager
     private let isMCPEnabledOffline: @Sendable () -> Bool
+    private let persistentClient = MCPPersistentLoopbackClient()
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+
+    deinit {
+        persistentClient.close()
+    }
 
     public init(
         config: MCPCLIServerConfig = MCPCLIServerConfig(),
@@ -963,22 +968,20 @@ public final class MCPCLIRunner: Sendable {
     public func dispatchToolCall(name: String, arguments: [String: MCPJSONValue]) async -> MCPToolCallResult {
         do {
             let session = try MCPDaemonSessionFile.read(from: config.sessionURL)
-            if session.isHostProcessAlive {
-                do {
-                    let timeoutSeconds = effectiveRequestTimeoutSeconds(for: name, arguments: arguments)
-                    return try MCPLoopbackClient.call(
-                        session: session,
-                        toolName: name,
-                        arguments: arguments,
-                        timeoutSeconds: timeoutSeconds
-                    )
-                } catch {
-                    return await handleOfflineOrFallback(
-                        name: name,
-                        arguments: arguments,
-                        hostFailureReason: error.localizedDescription
-                    )
-                }
+            do {
+                let timeoutSeconds = effectiveRequestTimeoutSeconds(for: name, arguments: arguments)
+                return try persistentClient.call(
+                    session: session,
+                    toolName: name,
+                    arguments: arguments,
+                    timeoutSeconds: timeoutSeconds
+                )
+            } catch {
+                return await handleOfflineOrFallback(
+                    name: name,
+                    arguments: arguments,
+                    hostFailureReason: error.localizedDescription
+                )
             }
         } catch let sessionErr as MCPDaemonSessionFileError {
             if case .insecurePermissions = sessionErr {

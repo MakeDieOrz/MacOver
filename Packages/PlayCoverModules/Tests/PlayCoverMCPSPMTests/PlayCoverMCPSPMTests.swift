@@ -2251,4 +2251,106 @@ struct PlayCoverMCPSPMTests {
             )
         }
     }
+
+    @Test
+    func wave2BPersistentLoopbackClientAndDecodableBridge() async throws {
+        let counter = AtomicCounterBox()
+        let server1 = MCPLoopbackServer { toolName, _ in
+            let idx = counter.next()
+            return .text("\(toolName)#\(idx)")
+        }
+        let (port1, token1) = try server1.start()
+        let client = MCPPersistentLoopbackClient()
+        defer {
+            client.close()
+            server1.stop()
+        }
+
+        let session1 = MCPDaemonSession(port: port1, token: token1, pid: getpid(), version: "1.0")
+        for step in 1...5 {
+            let reply = try client.call(session: session1, toolName: "macover_apps", arguments: [:])
+            #expect(reply.content.first == .text("macover_apps#\(step)"))
+        }
+
+        // Restart server on a new port & token and verify transparent reconnect
+        server1.stop()
+        let server2 = MCPLoopbackServer { toolName, _ in
+            .text("reconnected:\(toolName)")
+        }
+        let (port2, token2) = try server2.start()
+        defer { server2.stop() }
+        let session2 = MCPDaemonSession(port: port2, token: token2, pid: getpid(), version: "1.0")
+        let reconnected = try client.call(session: session2, toolName: "macover_apps", arguments: [:])
+        #expect(reconnected.content.first == .text("reconnected:macover_apps"))
+
+        // Verify writev + single-alloc & >1MB chunked readFrame over loopback TCP
+        let (listenFD, framePort) = try MCPFramedSocketIO.createLoopbackListener()
+        defer { Darwin.close(listenFD) }
+        let largePayload = Data((0..<(1_200_000)).map { UInt8($0 & 0xFF) })
+        let smallPayload = Data("hello-wave-2b".utf8)
+        let senderTask = Task.detached { () throws in
+            let fd = try MCPFramedSocketIO.connectLoopback(port: framePort, timeoutSeconds: 5.0)
+            defer { Darwin.close(fd) }
+            try MCPFramedSocketIO.writeFrame(smallPayload, to: fd)
+            try MCPFramedSocketIO.writeFrame(largePayload, to: fd)
+        }
+        let acceptedFD = Darwin.accept(listenFD, nil, nil)
+        #expect(acceptedFD >= 0)
+        defer { if acceptedFD >= 0 { Darwin.close(acceptedFD) } }
+        let gotSmall = try MCPFramedSocketIO.readFrame(from: acceptedFD)
+        let gotLarge = try MCPFramedSocketIO.readFrame(from: acceptedFD)
+        try await senderTask.value
+        #expect(gotSmall == smallPayload)
+        #expect(gotLarge == largePayload)
+
+        // Verify concurrent UITreeRevisionStore.record produces strictly monotonic revisions 1...8
+        let revStore = UITreeRevisionStore(maxHistoryPerApp: 16)
+        let raw = RawUITreeSnapshot(
+            bundleID: "com.test.rev",
+            pid: 1,
+            width: 800,
+            height: 600,
+            source: .bridge,
+            root: UITreeNode(
+                id: "win",
+                role: "window",
+                frame: UITreeRect(x: 0, y: 0, width: 800, height: 600),
+                children: [
+                    UITreeNode(
+                        id: "btn",
+                        role: "button",
+                        label: "OK",
+                        frame: UITreeRect(x: 10, y: 10, width: 80, height: 32),
+                        actions: ["tap"],
+                        isInteractive: true
+                    )
+                ]
+            )
+        )
+        let revisions = await withTaskGroup(of: Int.self, returning: [Int].self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    revStore.record(rawSnapshot: raw, query: UISnapshotQuery()).current.revision
+                }
+            }
+            var collected: [Int] = []
+            for await rev in group {
+                collected.append(rev)
+            }
+            return collected.sorted()
+        }
+        #expect(revisions == Array(1...8))
+    }
+}
+
+private final class AtomicCounterBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func next() -> Int {
+        lock.withLock {
+            value += 1
+            return value
+        }
+    }
 }

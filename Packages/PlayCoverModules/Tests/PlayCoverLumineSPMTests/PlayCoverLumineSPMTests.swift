@@ -1961,4 +1961,127 @@ struct PlayCoverLumineSPMTests {
             _ = try LuminePromptCatalog.loadSchemaTemplate(from: forbiddenData)
         }
     }
+
+    @Test
+    func wave1ShmMmapSafetyAndSlotWriteThroughputBenchmark() async throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent(
+            "lumine-shm-mmap-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        // 1. Undersized file safety: pollFeedback on empty/undersized file must return nil cleanly (no SIGBUS)
+        let bundleID = "com.example.mmapbench"
+        let undersizedURL = tmpDir.appendingPathComponent("\(bundleID).shm")
+        try Data(repeating: 0, count: 64).write(to: undersizedURL)
+
+        let readerClient = LuminePlayToolsSHMClient(bundleID: bundleID, baseDirectoryURL: tmpDir)
+        let emptyFeedback = await readerClient.pollFeedback()
+        #expect(emptyFeedback == nil)
+        readerClient.closeDescriptor()
+
+        // 2. Full mmap write throughput benchmark: 10,000 slices
+        let writerClient = LuminePlayToolsSHMClient(bundleID: "com.example.mmapfast", baseDirectoryURL: tmpDir)
+        try writerClient.openAndInitialize()
+        defer { writerClient.closeDescriptor() }
+
+        let slice = LuminePreparedSlice(
+            desiredMode: .cameraRotate,
+            keyCodes: [0x1A, 0x04],
+            mouseButtons: 1,
+            dx: 12.5,
+            dy: -3.25,
+            wheel: 0,
+            cursorNormX: 0.5,
+            cursorNormY: 0.5,
+            hasCursorPos: false,
+            linearCamera: true,
+            endCameraSwipe: false,
+            cameraScale: 1.0
+        )
+
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<10_000 {
+            try await writerClient.applySlice(slice)
+        }
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+        print("[BENCH] Lumine mmap SHM 10,000 applySlice calls: \(String(format: "%.2f", elapsedMs)) ms")
+        #expect(elapsedMs < 2_000.0)
+
+        var readGuest = pt_synth_guest_page_t()
+        let fd = Darwin.open(writerClient.shmFileURL.path, O_RDONLY | O_CLOEXEC)
+        #expect(fd >= 0)
+        defer { if fd >= 0 { _ = Darwin.close(fd) } }
+        var hostHeader = pt_synth_host_page_t()
+        let readCount = withUnsafeMutableBytes(of: &hostHeader) { raw in
+            Darwin.pread(fd, raw.baseAddress, MemoryLayout<pt_synth_host_page_t>.size, 0)
+        }
+        #expect(readCount == MemoryLayout<pt_synth_host_page_t>.size)
+        #expect(hostHeader.magic == PT_SYNTH_SHM_MAGIC)
+        #expect(hostHeader.write_index == 10_000)
+        _ = pc_lumine_shm_read_guest_status(fd, &readGuest, 1)
+    }
+
+    @Test
+    func sliceSchedulerPastDeadlineAndPipelinedPlayerStopAndAnalyzerUnchangedFrame() async throws {
+        // 1. waitUntilMachTicks with a deadline already in the past must return immediately without underflow
+        await LumineSliceScheduler.waitUntilMachTicks(1) { false }
+
+        // 2. LuminePipelinedSlicePlayer.stopAndRelease cancels remaining slices cleanly
+        final class RecordingExecutor: LumineInputExecutor, @unchecked Sendable {
+            private let lock = NSLock()
+            var applied = 0
+            var released = 0
+            func setControlMode(_ mode: LumineControlMode) async throws {}
+            func applySlice(_ slice: LuminePreparedSlice) async throws {
+                lock.withLock { applied += 1 }
+            }
+            func releaseAllInputs() async {
+                lock.withLock { released += 1 }
+            }
+            func pollFeedback() async -> LumineGuestFeedback? { nil }
+            func snapshot() -> (applied: Int, released: Int) {
+                lock.withLock { (applied, released) }
+            }
+        }
+
+        let exec = RecordingExecutor()
+        let player = LuminePipelinedSlicePlayer(executor: exec) { false }
+        let slice = LuminePreparedSlice(
+            desiredMode: .cameraRotate,
+            keyCodes: [26],
+            mouseButtons: 0,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+            cursorNormX: 0.5,
+            cursorNormY: 0.5,
+            hasCursorPos: false,
+            linearCamera: false,
+            endCameraSwipe: false,
+            cameraScale: 1.0
+        )
+        player.enqueue(Array(repeating: slice, count: 6))
+        #expect(player.hasPendingSlices)
+        player.stopAndRelease()
+        #expect(!player.hasPendingSlices)
+        try await Task.sleep(for: .milliseconds(90))
+        let snap = exec.snapshot()
+        #expect(snap.released >= 1)
+        #expect(snap.applied <= 1)
+
+        // 3. LumineFrameAnalyzer.recordUnchangedFrame advances static count & detects loading screen
+        let analyzer = LumineFrameAnalyzer(loadingStaticFramesRequired: 3)
+        let darkFrame = try Self.makeSampleImage(red: 0.01, green: 0.01, blue: 0.01)
+        let f1 = analyzer.analyze(image: darkFrame)
+        #expect(!f1.isLoadingScreen)
+        let f2 = try #require(analyzer.recordUnchangedFrame())
+        #expect(!f2.isLoadingScreen)
+        #expect(f2.isNoProgress)
+        let f3 = try #require(analyzer.recordUnchangedFrame())
+        #expect(f3.isLoadingScreen)
+        #expect(f3.isNoProgress)
+    }
 }

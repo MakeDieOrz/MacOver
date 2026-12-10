@@ -39,8 +39,14 @@ public final class LumineFrameAnalyzer: @unchecked Sendable {
     private let loadingVarianceThreshold: Double
     private let loadingStaticFramesRequired: Int
 
+    private static let grayColorSpace = CGColorSpace(name: CGColorSpace.genericGrayGamma2_2)
+
     private var previousThumbnail: [UInt8]?
+    private var lastLuminanceVariance: Double?
     private var consecutiveLowVarianceStaticFrames = 0
+    private var aFloatBuffer = [Float](repeating: 0, count: thumbnailPixelCount)
+    private var bFloatBuffer = [Float](repeating: 0, count: thumbnailPixelCount)
+    private var diffFloatBuffer = [Float](repeating: 0, count: thumbnailPixelCount)
 
     public init(
         sceneCutThreshold: Double = LumineFrameAnalyzer.defaultSceneCutThreshold,
@@ -56,6 +62,7 @@ public final class LumineFrameAnalyzer: @unchecked Sendable {
 
     public func reset() {
         previousThumbnail = nil
+        lastLuminanceVariance = nil
         consecutiveLowVarianceStaticFrames = 0
     }
 
@@ -74,6 +81,7 @@ public final class LumineFrameAnalyzer: @unchecked Sendable {
         }
         let hadPrevious = (previousThumbnail != nil)
         previousThumbnail = thumbnail
+        lastLuminanceVariance = variance
 
         let isSceneCut = hadPrevious && delta >= sceneCutThreshold
         let isNoProgress = hadPrevious && delta < noProgressThreshold
@@ -94,9 +102,26 @@ public final class LumineFrameAnalyzer: @unchecked Sendable {
         )
     }
 
+    public func recordUnchangedFrame() -> LumineFrameAnalysis? {
+        guard let variance = lastLuminanceVariance else { return nil }
+        if variance <= loadingVarianceThreshold {
+            consecutiveLowVarianceStaticFrames += 1
+        } else {
+            consecutiveLowVarianceStaticFrames = 0
+        }
+        let isLoadingScreen = consecutiveLowVarianceStaticFrames >= loadingStaticFramesRequired
+        return LumineFrameAnalysis(
+            meanAbsoluteDelta: 0.0,
+            luminanceVariance: variance,
+            isSceneCut: false,
+            isNoProgress: true,
+            isLoadingScreen: isLoadingScreen
+        )
+    }
+
     public func extractGrayscaleThumbnail(from image: CGImage) -> [UInt8] {
         var grayBytes = [UInt8](repeating: 0, count: Self.thumbnailPixelCount)
-        guard let graySpace = CGColorSpace(name: CGColorSpace.genericGrayGamma2_2) else {
+        guard let graySpace = Self.grayColorSpace else {
             return grayBytes
         }
         grayBytes.withUnsafeMutableBytes { rawPtr in
@@ -120,30 +145,36 @@ public final class LumineFrameAnalyzer: @unchecked Sendable {
         return grayBytes
     }
 
+    private func ensureScratchCapacity(_ count: Int) {
+        if aFloatBuffer.count < count {
+            aFloatBuffer = [Float](repeating: 0, count: count)
+            bFloatBuffer = [Float](repeating: 0, count: count)
+            diffFloatBuffer = [Float](repeating: 0, count: count)
+        }
+    }
+
     private func computeNormalizedL1Delta(lhs: [UInt8], rhs: [UInt8]) -> Double {
         let count = min(lhs.count, rhs.count)
         guard count > 0 else { return 0.0 }
-        var aFloat = [Float](repeating: 0, count: count)
-        var bFloat = [Float](repeating: 0, count: count)
-        var diff = [Float](repeating: 0, count: count)
-        vDSP_vfltu8(lhs, 1, &aFloat, 1, vDSP_Length(count))
-        vDSP_vfltu8(rhs, 1, &bFloat, 1, vDSP_Length(count))
-        vDSP_vsub(bFloat, 1, aFloat, 1, &diff, 1, vDSP_Length(count))
-        vDSP_vabs(diff, 1, &diff, 1, vDSP_Length(count))
+        ensureScratchCapacity(count)
+        vDSP_vfltu8(lhs, 1, &aFloatBuffer, 1, vDSP_Length(count))
+        vDSP_vfltu8(rhs, 1, &bFloatBuffer, 1, vDSP_Length(count))
+        vDSP_vsub(bFloatBuffer, 1, aFloatBuffer, 1, &diffFloatBuffer, 1, vDSP_Length(count))
+        vDSP_vabs(diffFloatBuffer, 1, &diffFloatBuffer, 1, vDSP_Length(count))
         var sum: Float = 0
-        vDSP_sve(diff, 1, &sum, vDSP_Length(count))
+        vDSP_sve(diffFloatBuffer, 1, &sum, vDSP_Length(count))
         return Double(sum) / (Double(count) * 255.0)
     }
 
     private func computeLuminanceVariance(_ bytes: [UInt8]) -> Double {
         guard !bytes.isEmpty else { return 0.0 }
         let count = bytes.count
-        var floats = [Float](repeating: 0, count: count)
-        vDSP_vfltu8(bytes, 1, &floats, 1, vDSP_Length(count))
+        ensureScratchCapacity(count)
+        vDSP_vfltu8(bytes, 1, &aFloatBuffer, 1, vDSP_Length(count))
         var mean: Float = 0
         var meanSquare: Float = 0
-        vDSP_meanv(floats, 1, &mean, vDSP_Length(count))
-        vDSP_measqv(floats, 1, &meanSquare, vDSP_Length(count))
+        vDSP_meanv(aFloatBuffer, 1, &mean, vDSP_Length(count))
+        vDSP_measqv(aFloatBuffer, 1, &meanSquare, vDSP_Length(count))
         return max(0.0, Double(meanSquare - mean * mean))
     }
 }

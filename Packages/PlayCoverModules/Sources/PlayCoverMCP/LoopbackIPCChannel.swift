@@ -545,16 +545,52 @@ public enum MCPFramedSocketIO {
             throw MCPSocketError.protocolError("Frame too large: \(data.count)")
         }
         var lenBE = UInt32(data.count).bigEndian
-        let headerWritten = withUnsafeBytes(of: &lenBE) { rawBuf -> Bool in
-            writeAll(fd: fd, base: rawBuf.baseAddress, count: rawBuf.count)
+        let wrote = withUnsafeBytes(of: &lenBE) { hdrBuf -> Bool in
+            data.withUnsafeBytes { bodyBuf -> Bool in
+                guard let hdrPtr = hdrBuf.baseAddress else { return false }
+                let hdrLen = hdrBuf.count
+                let bodyLen = bodyBuf.count
+                if bodyLen == 0 {
+                    return writeAll(fd: fd, base: hdrPtr, count: hdrLen)
+                }
+                guard let bodyPtr = bodyBuf.baseAddress else { return false }
+                var hdrOff = 0
+                var bodyOff = 0
+                while hdrOff < hdrLen || bodyOff < bodyLen {
+                    var iovs: [iovec] = []
+                    if hdrOff < hdrLen {
+                        iovs.append(iovec(
+                            iov_base: UnsafeMutableRawPointer(mutating: hdrPtr.advanced(by: hdrOff)),
+                            iov_len: hdrLen - hdrOff
+                        ))
+                    }
+                    if bodyOff < bodyLen {
+                        iovs.append(iovec(
+                            iov_base: UnsafeMutableRawPointer(mutating: bodyPtr.advanced(by: bodyOff)),
+                            iov_len: bodyLen - bodyOff
+                        ))
+                    }
+                    let n = iovs.withUnsafeMutableBufferPointer { buf in
+                        Darwin.writev(fd, buf.baseAddress, Int32(buf.count))
+                    }
+                    if n <= 0 {
+                        if n < 0 && errno == EINTR { continue }
+                        return false
+                    }
+                    var remaining = n
+                    if hdrOff < hdrLen {
+                        let advanceHdr = min(remaining, hdrLen - hdrOff)
+                        hdrOff += advanceHdr
+                        remaining -= advanceHdr
+                    }
+                    if remaining > 0 {
+                        bodyOff += remaining
+                    }
+                }
+                return true
+            }
         }
-        guard headerWritten else {
-            throw MCPSocketError.socketFailed(String(cString: strerror(errno)))
-        }
-        let bodyWritten = data.withUnsafeBytes { rawBuf -> Bool in
-            writeAll(fd: fd, base: rawBuf.baseAddress, count: rawBuf.count)
-        }
-        guard bodyWritten else {
+        guard wrote else {
             throw MCPSocketError.socketFailed(String(cString: strerror(errno)))
         }
     }
@@ -579,7 +615,21 @@ public enum MCPFramedSocketIO {
             throw MCPSocketError.protocolError("Invalid frame length: \(length)")
         }
 
-        let chunkSize = min(length, 64 * 1024)
+        if length <= 1_048_576 {
+            var payload = Data(count: length)
+            let bodyRead = payload.withUnsafeMutableBytes { rawBuf -> Int in
+                readExact(fd: fd, base: rawBuf.baseAddress, count: length)
+            }
+            if bodyRead != length {
+                if bodyRead < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    throw MCPSocketError.timeout
+                }
+                throw MCPSocketError.protocolError("Truncated frame payload")
+            }
+            return payload
+        }
+
+        let chunkSize = 64 * 1024
         var payload = Data()
         payload.reserveCapacity(chunkSize)
         var scratch = [UInt8](repeating: 0, count: chunkSize)
@@ -870,20 +920,20 @@ public final class MCPLoopbackServer: Sendable {
             Darwin.close(fd)
         }
         var authenticated = false
+        MCPFramedSocketIO.configureSocket(fd, timeoutSeconds: Self.preAuthTimeoutSeconds)
         do {
             while !Task.isCancelled,
                   let payload = try await readFrameAsync(
                 from: fd,
                 maxBytes: authenticated
                     ? MCPFramedSocketIO.maxRequestFrameBytes
-                    : MCPFramedSocketIO.maxPreAuthFrameBytes,
-                timeoutSeconds: authenticated ? Self.postAuthTimeoutSeconds : Self.preAuthTimeoutSeconds
+                    : MCPFramedSocketIO.maxPreAuthFrameBytes
             ) {
                 let envelope = try JSONDecoder().decode(MCPIPCRequestEnvelope.self, from: payload)
                 guard MCPTokenAuth.constantTimeEquals(envelope.token, expectedToken) else {
                     let denied = MCPIPCResponseEnvelope(ok: false, errorMessage: "Unauthorized daemon token")
                     let encoded = try JSONEncoder().encode(denied)
-                    try await writeFrameAsync(encoded, to: fd, timeoutSeconds: Self.preAuthTimeoutSeconds)
+                    try await writeFrameAsync(encoded, to: fd)
                     return
                 }
                 if !authenticated {
@@ -899,30 +949,31 @@ public final class MCPLoopbackServer: Sendable {
                     guard promoted else {
                         let busy = MCPIPCResponseEnvelope(ok: false, errorMessage: "Daemon client limit reached")
                         if let encoded = try? JSONEncoder().encode(busy) {
-                            try? await writeFrameAsync(encoded, to: fd, timeoutSeconds: Self.preAuthTimeoutSeconds)
+                            try? await writeFrameAsync(encoded, to: fd)
                         }
                         return
                     }
                     authenticated = true
+                    MCPFramedSocketIO.configureSocket(fd, timeoutSeconds: Self.postAuthTimeoutSeconds)
                 }
                 let result = await handler(envelope.toolName, envelope.arguments)
                 let reply = MCPIPCResponseEnvelope(ok: true, result: result)
                 let encoded = try JSONEncoder().encode(reply)
-                try await writeFrameAsync(encoded, to: fd, timeoutSeconds: Self.postAuthTimeoutSeconds)
+                try await writeFrameAsync(encoded, to: fd)
             }
         } catch {
             if let encoded = try? JSONEncoder().encode(
                 MCPIPCResponseEnvelope(ok: false, errorMessage: error.localizedDescription)
             ) {
-                try? await writeFrameAsync(encoded, to: fd, timeoutSeconds: Self.preAuthTimeoutSeconds)
+                MCPFramedSocketIO.configureSocket(fd, timeoutSeconds: Self.preAuthTimeoutSeconds)
+                try? await writeFrameAsync(encoded, to: fd)
             }
         }
     }
 
-    private func readFrameAsync(from fd: Int32, maxBytes: Int, timeoutSeconds: Double) async throws -> Data? {
+    private func readFrameAsync(from fd: Int32, maxBytes: Int) async throws -> Data? {
         try await withCheckedThrowingContinuation { continuation in
             clientIOQueue.async {
-                MCPFramedSocketIO.configureSocket(fd, timeoutSeconds: timeoutSeconds)
                 do {
                     let payload = try MCPFramedSocketIO.readFrame(from: fd, maxBytes: maxBytes)
                     continuation.resume(returning: payload)
@@ -933,10 +984,9 @@ public final class MCPLoopbackServer: Sendable {
         }
     }
 
-    private func writeFrameAsync(_ data: Data, to fd: Int32, timeoutSeconds: Double) async throws {
+    private func writeFrameAsync(_ data: Data, to fd: Int32) async throws {
         try await withCheckedThrowingContinuation { continuation in
             clientIOQueue.async {
-                MCPFramedSocketIO.configureSocket(fd, timeoutSeconds: timeoutSeconds)
                 do {
                     try MCPFramedSocketIO.writeFrame(data, to: fd)
                     continuation.resume()
@@ -945,6 +995,200 @@ public final class MCPLoopbackServer: Sendable {
                 }
             }
         }
+    }
+}
+
+public final class MCPPersistentLoopbackClient: Sendable {
+    private struct CachedConnection: Sendable {
+        var fd: Int32
+        var port: UInt16
+        var pid: Int32
+        var token: String
+        var lastVerifiedAliveNs: UInt64
+        var lastTimeoutSeconds: Double
+    }
+
+    private let ioLock = Mutex<CachedConnection?>(nil)
+    private static let aliveTTLNs: UInt64 = 1_000_000_000
+
+    public init() {}
+
+    deinit {
+        close()
+    }
+
+    public func close() {
+        let old = ioLock.withLock { state -> Int32 in
+            let fd = state?.fd ?? -1
+            state = nil
+            return fd
+        }
+        if old >= 0 {
+            Darwin.shutdown(old, SHUT_RDWR)
+            Darwin.close(old)
+        }
+    }
+
+    public func call(
+        session: MCPDaemonSession,
+        toolName: String,
+        arguments: [String: MCPJSONValue],
+        timeoutSeconds: Double = 65.0
+    ) throws -> MCPToolCallResult {
+        let request = MCPIPCRequestEnvelope(token: session.token, toolName: toolName, arguments: arguments)
+        let reqData = try JSONEncoder().encode(request)
+
+        return try ioLock.withLock { state in
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let canReuse = state.map { conn in
+                conn.fd >= 0 && conn.port == session.port && conn.pid == session.pid && conn.token == session.token
+            } ?? false
+
+            if canReuse, var existing = state, Self.isSocketAliveForReuse(existing.fd) {
+                if nowNs &- existing.lastVerifiedAliveNs > Self.aliveTTLNs {
+                    guard session.isHostProcessAlive else {
+                        Darwin.close(existing.fd)
+                        state = nil
+                        throw MCPSocketError.connectFailed(
+                            "Host process identity verification failed for pid \(session.pid)"
+                        )
+                    }
+                    existing.lastVerifiedAliveNs = nowNs
+                }
+                if existing.lastTimeoutSeconds != timeoutSeconds {
+                    MCPFramedSocketIO.configureSocket(existing.fd, timeoutSeconds: timeoutSeconds)
+                    existing.lastTimeoutSeconds = timeoutSeconds
+                }
+                state = existing
+                let allowRetry = Self.isIdempotentToolCall(toolName: toolName, arguments: arguments)
+                do {
+                    return try Self.performExchange(
+                        fd: existing.fd,
+                        reqData: reqData,
+                        allowRetryOnDisconnect: allowRetry
+                    )
+                } catch ReusedExchangeError.disconnectedBeforeReply {
+                    Darwin.close(existing.fd)
+                    state = nil
+                } catch {
+                    Darwin.close(existing.fd)
+                    state = nil
+                    throw error
+                }
+            } else if let stale = state, stale.fd >= 0 {
+                Darwin.close(stale.fd)
+                state = nil
+            }
+
+            guard session.isHostProcessAlive else {
+                throw MCPSocketError.connectFailed("Host process identity verification failed for pid \(session.pid)")
+            }
+            let fd = try MCPFramedSocketIO.connectLoopback(port: session.port, timeoutSeconds: timeoutSeconds)
+            let conn = CachedConnection(
+                fd: fd,
+                port: session.port,
+                pid: session.pid,
+                token: session.token,
+                lastVerifiedAliveNs: DispatchTime.now().uptimeNanoseconds,
+                lastTimeoutSeconds: timeoutSeconds
+            )
+            state = conn
+            do {
+                return try Self.performExchange(fd: fd, reqData: reqData, allowRetryOnDisconnect: false)
+            } catch {
+                Darwin.close(fd)
+                state = nil
+                throw error
+            }
+        }
+    }
+
+    private enum ReusedExchangeError: Error {
+        case disconnectedBeforeReply
+    }
+
+    private static func isSocketAliveForReuse(_ fd: Int32) -> Bool {
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let rc = Darwin.poll(&pfd, 1, 0)
+        if rc == 0 {
+            return true
+        }
+        if rc < 0 {
+            return errno == EINTR
+        }
+        if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+            return false
+        }
+        if (pfd.revents & Int16(POLLIN)) != 0 {
+            // An idle request/response connection must have neither EOF nor unconsumed bytes.
+            var probe: UInt8 = 0
+            let peeked = Darwin.recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT)
+            if peeked >= 0 {
+                return false
+            }
+            return errno == EAGAIN || errno == EWOULDBLOCK
+        }
+        return true
+    }
+
+    private static func isIdempotentToolCall(
+        toolName: String,
+        arguments: [String: MCPJSONValue]
+    ) -> Bool {
+        switch toolName {
+        case "macover_ui_snapshot", "macover_screenshot", "macover_wait":
+            return true
+        case "macover_apps", "macover_settings", "macover_network",
+             "macover_network_rules", "macover_diagnostics", "macover_keymap", "macover_ext":
+            guard let actionVal = arguments["action"] else {
+                return true
+            }
+            guard case .string(let action) = actionVal else {
+                return false
+            }
+            let readOnlyActions: Set<String> = [
+                "list", "get", "status", "inspect", "summary",
+                "read", "ping", "health", "info", "search", "tail", "version"
+            ]
+            return readOnlyActions.contains(action.lowercased())
+        default:
+            return false
+        }
+    }
+
+    private static func performExchange(
+        fd: Int32,
+        reqData: Data,
+        allowRetryOnDisconnect: Bool
+    ) throws -> MCPToolCallResult {
+        do {
+            try MCPFramedSocketIO.writeFrame(reqData, to: fd)
+        } catch let socketErr as MCPSocketError {
+            if allowRetryOnDisconnect, case .socketFailed = socketErr {
+                throw ReusedExchangeError.disconnectedBeforeReply
+            }
+            throw socketErr
+        }
+        let respData: Data?
+        do {
+            respData = try MCPFramedSocketIO.readFrame(from: fd)
+        } catch let socketErr as MCPSocketError {
+            if allowRetryOnDisconnect, case .socketFailed = socketErr {
+                throw ReusedExchangeError.disconnectedBeforeReply
+            }
+            throw socketErr
+        }
+        guard let respData else {
+            if allowRetryOnDisconnect {
+                throw ReusedExchangeError.disconnectedBeforeReply
+            }
+            throw MCPSocketError.protocolError("Empty response from MacOver host")
+        }
+        let response = try JSONDecoder().decode(MCPIPCResponseEnvelope.self, from: respData)
+        guard response.ok, let result = response.result else {
+            throw MCPSocketError.protocolError(response.errorMessage ?? "Host rejected request")
+        }
+        return result
     }
 }
 
@@ -1021,12 +1265,18 @@ public final class MCPBridgeHub: Sendable {
         var hasLiveViewport: Bool
     }
 
+    private struct RawBridgeResponseEnvelope<T: Decodable>: Decodable {
+        let ok: Bool?
+        let error: String?
+        let result: T?
+    }
+
     private final class BridgeConnection: Sendable {
         let bundleID: String
         let pid: Int32
         let fd: Int32
         let viewport: Mutex<ViewportState>
-        let ioLock = Mutex<Void>(())
+        let ioLock = Mutex<Double>(-1)
         let closed = Mutex<Bool>(false)
         private let fdCloseInitiated = Mutex<Bool>(false)
 
@@ -1088,11 +1338,58 @@ public final class MCPBridgeHub: Sendable {
         }
 
         func request(method: String, params: [String: MCPJSONValue], timeoutSeconds: Double) throws -> MCPJSONValue {
-            try ioLock.withLock { _ in
+            let respData = try requestRawResponseData(
+                method: method,
+                params: params,
+                timeoutSeconds: timeoutSeconds
+            )
+            let decoded = try JSONDecoder().decode(MCPJSONValue.self, from: respData)
+            guard let obj = decoded.objectValue else {
+                throw MCPSocketError.protocolError("Bridge response is not a JSON object")
+            }
+            if obj.bool("ok") == false {
+                let msg = obj.string("error") ?? "Bridge command failed"
+                throw MCPBridgeCommandError.rejected(msg)
+            }
+            let result = obj["result"] ?? .object([:])
+            updateViewportIfPresent(from: result, method: method)
+            return result
+        }
+
+        func requestDecodable<T: Decodable & Sendable>(
+            method: String,
+            params: [String: MCPJSONValue],
+            as _: T.Type,
+            timeoutSeconds: Double
+        ) throws -> T {
+            let respData = try requestRawResponseData(
+                method: method,
+                params: params,
+                timeoutSeconds: timeoutSeconds
+            )
+            let envelope = try JSONDecoder().decode(RawBridgeResponseEnvelope<T>.self, from: respData)
+            if envelope.ok == false {
+                throw MCPBridgeCommandError.rejected(envelope.error ?? "Bridge command failed")
+            }
+            guard let result = envelope.result else {
+                throw MCPSocketError.protocolError("Bridge response missing decoded result")
+            }
+            return result
+        }
+
+        private func requestRawResponseData(
+            method: String,
+            params: [String: MCPJSONValue],
+            timeoutSeconds: Double
+        ) throws -> Data {
+            try ioLock.withLock { lastTimeout in
                 if closed.withLock({ $0 }) {
                     throw MCPSocketError.connectFailed("Bridge connection closed")
                 }
-                MCPFramedSocketIO.configureSocket(fd, timeoutSeconds: timeoutSeconds)
+                if lastTimeout != timeoutSeconds {
+                    MCPFramedSocketIO.configureSocket(fd, timeoutSeconds: timeoutSeconds)
+                    lastTimeout = timeoutSeconds
+                }
                 let reqID = UUID().uuidString
                 let envelope: [String: MCPJSONValue] = [
                     "id": .string(reqID),
@@ -1106,17 +1403,7 @@ public final class MCPBridgeHub: Sendable {
                     closed.withLock { $0 = true }
                     throw MCPSocketError.connectFailed("Bridge connection EOF")
                 }
-                let decoded = try JSONDecoder().decode(MCPJSONValue.self, from: respData)
-                guard let obj = decoded.objectValue else {
-                    throw MCPSocketError.protocolError("Bridge response is not a JSON object")
-                }
-                if obj.bool("ok") == false {
-                    let msg = obj.string("error") ?? "Bridge command failed"
-                    throw MCPBridgeCommandError.rejected(msg)
-                }
-                let result = obj["result"] ?? .object([:])
-                updateViewportIfPresent(from: result, method: method)
-                return result
+                return respData
             }
         }
 
@@ -1315,6 +1602,48 @@ public final class MCPBridgeHub: Sendable {
             }
             staleConn?.close()
             throw error
+        }
+    }
+
+    public func sendRequestDecodableAsync<T: Decodable & Sendable>(
+        bundleID: String,
+        method: String,
+        params: [String: MCPJSONValue] = [:],
+        as type: T.Type,
+        timeoutSeconds: Double = 15.0
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            rpcQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(throwing: MCPSocketError.connectFailed("MCPBridgeHub deallocated"))
+                    return
+                }
+                do {
+                    guard let conn = self.state.withLock({ $0.connections[bundleID] }) else {
+                        throw MCPSocketError.connectFailed("CoverUseBridge is not connected for \(bundleID)")
+                    }
+                    do {
+                        let result = try conn.requestDecodable(
+                            method: method,
+                            params: params,
+                            as: type,
+                            timeoutSeconds: timeoutSeconds
+                        )
+                        continuation.resume(returning: result)
+                    } catch let cmdError as MCPBridgeCommandError {
+                        throw cmdError
+                    } catch {
+                        let staleConn = self.state.withLock { current -> BridgeConnection? in
+                            guard current.connections[bundleID] === conn else { return nil }
+                            return current.connections.removeValue(forKey: bundleID)
+                        }
+                        staleConn?.close()
+                        throw error
+                    }
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
     }
 

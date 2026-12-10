@@ -40,6 +40,10 @@ struct MCPToolCallRecord: Identifiable, Sendable, Equatable {
     }
 }
 
+nonisolated private struct WebDOMNodesResponse: Decodable, Sendable {
+    let nodes: [UITreeNode]?
+}
+
 @MainActor
 @Observable
 final class MCPHostCoordinator {
@@ -61,6 +65,7 @@ final class MCPHostCoordinator {
     @ObservationIgnored private let revisionStore = UITreeRevisionStore()
     @ObservationIgnored private lazy var extensionRunner = MCPExtensionRunner(coordinator: self)
     @ObservationIgnored private let expectedExecutablePaths = Mutex<[String: String]>([:])
+    @ObservationIgnored private var lastAppsExecutableSignature: [String] = []
     @ObservationIgnored private let diagnosticsQueue = DispatchQueue(
         label: "app.makedie.MacOver.MCPHostCoordinator.diagnostics",
         qos: .utility,
@@ -231,7 +236,10 @@ final class MCPHostCoordinator {
     }
 
     func syncBridgeState() {
-        connectedBridgeBundleIDs = bridgeHub.connectedBundleIDs()
+        let nextIDs = bridgeHub.connectedBundleIDs()
+        if nextIDs != connectedBridgeBundleIDs {
+            connectedBridgeBundleIDs = nextIDs
+        }
         cacheExpectedExecutablePaths()
     }
 
@@ -1194,73 +1202,20 @@ final class MCPHostCoordinator {
         case "detail":
             guard let idStr = args.string("id"),
                   let targetID = UUID(uuidString: idStr),
-                  let entry = mitm.entries(for: bundleID).first(where: { $0.id == targetID }) else {
+                  let entry = mitm.entry(id: targetID, for: bundleID) else {
                 return .text("MITM entry not found for id: \(args.string("id") ?? "")", isError: true)
             }
-            let reqHeaders = HeaderRedactor.redact(headers: entry.requestHeaders, allowSensitiveHeaders: allowSecrets)
-            let respHeaders = HeaderRedactor.redact(headers: entry.responseHeaders, allowSensitiveHeaders: allowSecrets)
-            let safeURL = HeaderRedactor.redactURL(entry.urlString, allowSensitiveHeaders: allowSecrets)
             let maxBytes = args.int("maxBodyBytes") ?? BodyExtractor.defaultMaxBodyBytes
             let jsonPath = args.string("jsonPath")
             let grep = args.string("grep")
-            let reqBody = BodyExtractor.extract(
-                rawData: entry.requestBody,
-                headers: entry.requestHeaders,
+            let detailObj = await Self.buildNetworkDetailPayload(
+                entry: entry,
+                allowSecrets: allowSecrets,
                 maxBodyBytes: maxBytes,
                 jsonPath: jsonPath,
-                grep: grep,
-                redactSensitive: !allowSecrets
+                grep: grep
             )
-            let respBody = BodyExtractor.extract(
-                rawData: entry.responseBody,
-                headers: entry.responseHeaders,
-                maxBodyBytes: maxBytes,
-                jsonPath: jsonPath,
-                grep: grep,
-                redactSensitive: !allowSecrets
-            )
-            let queryParams: [MCPJSONValue] = MITMQueryParser.queryItems(for: safeURL).map { item in
-                .object(["name": .string(item.name), "value": .string(item.value)])
-            }
-            let appliedMutations: [MCPJSONValue] = entry.appliedMutations.map { mut in
-                .object([
-                    "ruleID": .string(mut.ruleID.uuidString),
-                    "ruleName": .string(mut.ruleName),
-                    "phase": .string(mut.phase),
-                    "actionType": .string(mut.actionType),
-                    "summary": .string(mut.summary)
-                ])
-            }
-            let origReqHeaders: MCPJSONValue = entry.originalRequestHeaders.map { raw in
-                .object(HeaderRedactor.redact(headers: raw, allowSensitiveHeaders: allowSecrets)
-                    .mapValues { .string($0) })
-            } ?? .null
-            let origRespHeaders: MCPJSONValue = entry.originalResponseHeaders.map { raw in
-                .object(HeaderRedactor.redact(headers: raw, allowSensitiveHeaders: allowSecrets)
-                    .mapValues { .string($0) })
-            } ?? .null
-            return .json(.object([
-                "id": .string(entry.id.uuidString),
-                "method": .string(entry.method),
-                "url": .string(safeURL),
-                "status": entry.statusCode.map { .int($0) } ?? .null,
-                "disposition": .string(entry.disposition.rawValue),
-                "durationMs": .double(entry.durationMs),
-                "sensitiveRedacted": .bool(!allowSecrets),
-                "matchedRule": entry.matchedRule.map { .string($0) } ?? .null,
-                "matchedRuleIndex": entry.matchedRuleIndex.map { .int($0) } ?? .null,
-                "isReplayed": .bool(entry.isReplayed),
-                "isWebSocket": .bool(entry.isWebSocket),
-                "queryParams": .array(queryParams),
-                "appliedMutations": .array(appliedMutations),
-                "requestHeaders": .object(reqHeaders.mapValues { .string($0) }),
-                "responseHeaders": .object(respHeaders.mapValues { .string($0) }),
-                "originalRequestHeaders": origReqHeaders,
-                "originalResponseHeaders": origRespHeaders,
-                "requestBody": reqBody.map { .string($0.text) } ?? .null,
-                "responseBody": respBody.map { .string($0.text) } ?? .null,
-                "error": entry.errorDescription.map { .string($0) } ?? .null
-            ]))
+            return .json(.object(detailObj))
 
         case "replay":
             guard let idStr = args.string("id"), let targetID = UUID(uuidString: idStr) else {
@@ -1293,7 +1248,7 @@ final class MCPHostCoordinator {
         case "curl":
             guard let idStr = args.string("id"),
                   let targetID = UUID(uuidString: idStr),
-                  let entry = mitm.entries(for: bundleID).first(where: { $0.id == targetID }) else {
+                  let entry = mitm.entry(id: targetID, for: bundleID) else {
                 return .text("MITM entry not found for id: \(args.string("id") ?? "")", isError: true)
             }
             let safeEntry = makeSafeCurlEntry(entry, allowSecrets: allowSecrets)
@@ -1301,7 +1256,13 @@ final class MCPHostCoordinator {
 
         case "export_har":
             do {
-                let harData = try mitm.exportHAR(for: bundleID, redactSensitive: !allowSecrets)
+                let captureStore = mitm.existingCaptureStore(for: bundleID)
+                let fallbackEntries = captureStore == nil ? mitm.entries(for: bundleID) : []
+                let harData = try await Self.buildHARDataOffMainActor(
+                    captureStore: captureStore,
+                    fallbackEntries: fallbackEntries,
+                    redactSensitive: !allowSecrets
+                )
                 if let rawPath = args.string("exportPath"), !rawPath.isEmpty {
                     guard let destURL = validateExportPath(rawPath) else {
                         return .text(
@@ -2887,9 +2848,21 @@ final class MCPHostCoordinator {
         }
 
         // Transparent multi-engine cascade for preferred == "auto":
-        // 1. Host AX if granted and rich enough
+        // 1. Guest CoverUseBridge UIKit + optional WKWebView DOM if bridge is connected (>100x faster)
         var bestNativeSnap: RawUITreeSnapshot?
         var bestFromBridge = false
+        var mutatedBridgeCache = false
+        if hasBridge, let bridgeSnap = try? await fetchBridgeTreeWithWebDOM(bundleID: bundleID) {
+            mutatedBridgeCache = true
+            bestNativeSnap = bridgeSnap
+            bestFromBridge = true
+            let bridgeCount = AXTreeCompactor.meaningfulInteractiveCount(in: bridgeSnap.root)
+            if bridgeCount >= 2 && !bridgeSnap.isCanvasOnlyHint {
+                return (bridgeSnap, true)
+            }
+        }
+
+        // 2. Host AX if granted and rich enough
         if axReady,
            let axSnap = try? await axEngine.captureTree(
                pid: pid,
@@ -2897,26 +2870,16 @@ final class MCPHostCoordinator {
                targetViewport: targetVP,
                cacheElements: !transient
            ) {
-            bestNativeSnap = axSnap
-            if AXTreeCompactor.meaningfulInteractiveCount(in: axSnap.root) >= 2 && !axSnap.isCanvasOnlyHint {
-                return (axSnap, false)
-            }
-        }
-
-        // 2. Guest CoverUseBridge UIKit + optional WKWebView DOM if bridge is connected
-        var mutatedBridgeCache = false
-        if hasBridge, let bridgeSnap = try? await fetchBridgeTreeWithWebDOM(bundleID: bundleID) {
-            mutatedBridgeCache = true
-            let bridgeCount = AXTreeCompactor.meaningfulInteractiveCount(in: bridgeSnap.root)
-            if bridgeCount >= 2 && !bridgeSnap.isCanvasOnlyHint {
-                return (bridgeSnap, true)
+            let axCount = AXTreeCompactor.meaningfulInteractiveCount(in: axSnap.root)
+            if axCount >= 2 && !axSnap.isCanvasOnlyHint {
+                return (axSnap, mutatedBridgeCache)
             }
             let currentBestCount = bestNativeSnap.map {
                 AXTreeCompactor.meaningfulInteractiveCount(in: $0.root)
             } ?? -1
-            if bestNativeSnap == nil || bridgeCount > currentBestCount {
-                bestNativeSnap = bridgeSnap
-                bestFromBridge = true
+            if bestNativeSnap == nil || axCount > currentBestCount {
+                bestNativeSnap = axSnap
+                bestFromBridge = false
             }
         }
 
@@ -3005,16 +2968,20 @@ final class MCPHostCoordinator {
     }
 
     private func fetchBridgeTreeWithWebDOM(bundleID: String) async throws -> RawUITreeSnapshot {
-        let result = try await bridgeHub.sendRequestAsync(bundleID: bundleID, method: "get_ui_tree")
-        let data = try JSONEncoder().encode(result)
-        var snap = try JSONDecoder().decode(RawUITreeSnapshot.self, from: data)
+        var snap = try await bridgeHub.sendRequestDecodableAsync(
+            bundleID: bundleID,
+            method: "get_ui_tree",
+            as: RawUITreeSnapshot.self
+        )
         bridgeHub.updateViewport(for: bundleID, width: snap.width, height: snap.height, isLive: true)
 
         if Self.containsEmptyWebNode(snap.root),
-           let webResp = try? await bridgeHub.sendRequestAsync(bundleID: bundleID, method: "get_web_dom"),
-           let webNodesVal = webResp.objectValue?["nodes"],
-           let webData = try? JSONEncoder().encode(webNodesVal),
-           let webNodes = try? JSONDecoder().decode([UITreeNode].self, from: webData),
+           let webResp = try? await bridgeHub.sendRequestDecodableAsync(
+               bundleID: bundleID,
+               method: "get_web_dom",
+               as: WebDOMNodesResponse.self
+           ),
+           let webNodes = webResp.nodes,
            !webNodes.isEmpty {
             let splicedRoot = Self.splicingWebNodes(webNodes, into: snap.root)
             snap = RawUITreeSnapshot(
@@ -3162,6 +3129,9 @@ final class MCPHostCoordinator {
 
     private func cacheExpectedExecutablePaths() {
         guard let apps = dependencies?.appsVM.apps else { return }
+        let signature = apps.map(\.executable.path)
+        guard signature != lastAppsExecutableSignature else { return }
+        lastAppsExecutableSignature = signature
         var map: [String: String] = [:]
         map.reserveCapacity(apps.count)
         for app in apps where !app.info.bundleIdentifier.isEmpty {
@@ -4180,5 +4150,88 @@ final class MCPHostCoordinator {
         case let .object(dict):
             return .object(dict.mapValues { toMCJSON($0) })
         }
+    }
+
+    @concurrent
+    private nonisolated static func buildHARDataOffMainActor(
+        captureStore: TrafficCaptureStore?,
+        fallbackEntries: [MITMCaptureEntry],
+        redactSensitive: Bool
+    ) async throws -> Data {
+        if let captureStore {
+            return try captureStore.exportHAR(redactSensitive: redactSensitive)
+        }
+        return try HARExporter.export(entries: fallbackEntries, redactSensitive: redactSensitive)
+    }
+
+    @concurrent
+    private nonisolated static func buildNetworkDetailPayload(
+        entry: MITMCaptureEntry,
+        allowSecrets: Bool,
+        maxBodyBytes: Int,
+        jsonPath: String?,
+        grep: String?
+    ) async -> [String: MCPJSONValue] {
+        let reqHeaders = HeaderRedactor.redact(headers: entry.requestHeaders, allowSensitiveHeaders: allowSecrets)
+        let respHeaders = HeaderRedactor.redact(headers: entry.responseHeaders, allowSensitiveHeaders: allowSecrets)
+        let safeURL = HeaderRedactor.redactURL(entry.urlString, allowSensitiveHeaders: allowSecrets)
+        let reqBody = BodyExtractor.extract(
+            rawData: entry.requestBody,
+            headers: entry.requestHeaders,
+            maxBodyBytes: maxBodyBytes,
+            jsonPath: jsonPath,
+            grep: grep,
+            redactSensitive: !allowSecrets
+        )
+        let respBody = BodyExtractor.extract(
+            rawData: entry.responseBody,
+            headers: entry.responseHeaders,
+            maxBodyBytes: maxBodyBytes,
+            jsonPath: jsonPath,
+            grep: grep,
+            redactSensitive: !allowSecrets
+        )
+        let queryParams: [MCPJSONValue] = MITMQueryParser.queryItems(for: safeURL).map { item in
+            .object(["name": .string(item.name), "value": .string(item.value)])
+        }
+        let appliedMutations: [MCPJSONValue] = entry.appliedMutations.map { mut in
+            .object([
+                "ruleID": .string(mut.ruleID.uuidString),
+                "ruleName": .string(mut.ruleName),
+                "phase": .string(mut.phase),
+                "actionType": .string(mut.actionType),
+                "summary": .string(mut.summary)
+            ])
+        }
+        let origReqHeaders: MCPJSONValue = entry.originalRequestHeaders.map { raw in
+            .object(HeaderRedactor.redact(headers: raw, allowSensitiveHeaders: allowSecrets)
+                .mapValues { .string($0) })
+        } ?? .null
+        let origRespHeaders: MCPJSONValue = entry.originalResponseHeaders.map { raw in
+            .object(HeaderRedactor.redact(headers: raw, allowSensitiveHeaders: allowSecrets)
+                .mapValues { .string($0) })
+        } ?? .null
+        return [
+            "id": .string(entry.id.uuidString),
+            "method": .string(entry.method),
+            "url": .string(safeURL),
+            "status": entry.statusCode.map { .int($0) } ?? .null,
+            "disposition": .string(entry.disposition.rawValue),
+            "durationMs": .double(entry.durationMs),
+            "sensitiveRedacted": .bool(!allowSecrets),
+            "matchedRule": entry.matchedRule.map { .string($0) } ?? .null,
+            "matchedRuleIndex": entry.matchedRuleIndex.map { .int($0) } ?? .null,
+            "isReplayed": .bool(entry.isReplayed),
+            "isWebSocket": .bool(entry.isWebSocket),
+            "queryParams": .array(queryParams),
+            "appliedMutations": .array(appliedMutations),
+            "requestHeaders": .object(reqHeaders.mapValues { .string($0) }),
+            "responseHeaders": .object(respHeaders.mapValues { .string($0) }),
+            "originalRequestHeaders": origReqHeaders,
+            "originalResponseHeaders": origRespHeaders,
+            "requestBody": reqBody.map { .string($0.text) } ?? .null,
+            "responseBody": respBody.map { .string($0.text) } ?? .null,
+            "error": entry.errorDescription.map { .string($0) } ?? .null
+        ]
     }
 }

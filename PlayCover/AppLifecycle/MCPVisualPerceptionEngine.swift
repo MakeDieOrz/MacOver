@@ -3,10 +3,37 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import PlayCoverMCP
+import Synchronization
 import UniformTypeIdentifiers
 import Vision
 
 nonisolated enum MCPVisualPerceptionEngine {
+    private static let sharedRGBColorSpace = CGColorSpaceCreateDeviceRGB()
+    private static let sharedGrayColorSpace = CGColorSpaceCreateDeviceGray()
+    private static let fftSetupCache = Mutex<[Int: FFTSetup]>([:])
+
+    private struct OCRCacheKey: Equatable, Hashable, Sendable {
+        let frameHash: UInt64
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let bytesPerRow: Int
+        let fast: Bool
+        let cropX: Double
+        let cropY: Double
+        let cropW: Double
+        let cropH: Double
+        let logicalWidthInt: Int
+        let logicalHeightInt: Int
+    }
+
+    private struct OCRCacheEntry: Sendable {
+        let key: OCRCacheKey
+        let nodes: [UITreeNode]
+    }
+
+    private static let ocrCache = Mutex<[OCRCacheEntry]>([])
+    private static let maxOCRCacheEntries = 8
+
     static func recognizeTextNodes(
         image: CGImage,
         logicalSize: CGSize,
@@ -32,6 +59,28 @@ nonisolated enum MCPVisualPerceptionEngine {
             targetImage = image
         }
 
+        let cacheKey = OCRCacheKey(
+            frameHash: fastImageSampleHash(targetImage),
+            pixelWidth: targetImage.width,
+            pixelHeight: targetImage.height,
+            bytesPerRow: targetImage.bytesPerRow,
+            fast: fast,
+            cropX: cropNorm.x,
+            cropY: cropNorm.y,
+            cropW: cropNorm.w,
+            cropH: cropNorm.h,
+            logicalWidthInt: Int(logicalSize.width.rounded()),
+            logicalHeightInt: Int(logicalSize.height.rounded())
+        )
+        if let cached = ocrCache.withLock({ entries -> [UITreeNode]? in
+            guard let idx = entries.firstIndex(where: { $0.key == cacheKey }) else { return nil }
+            let hit = entries.remove(at: idx)
+            entries.append(hit)
+            return hit.nodes
+        }) {
+            return cached
+        }
+
         let boxes: [(text: String, box: CGRect)] = try await Task.detached(priority: .userInitiated) {
             try recognizeTextSynchronously(in: targetImage, fast: fast)
         }.value
@@ -46,7 +95,7 @@ nonisolated enum MCPVisualPerceptionEngine {
             return lhs.box.minX < rhs.box.minX
         }
 
-        return sorted.enumerated().map { idx, item in
+        let nodes = sorted.enumerated().map { idx, item in
             let b = item.box
             let normX = cropNorm.x + b.origin.x * cropNorm.w
             let normY = cropNorm.y + (1.0 - b.origin.y - b.height) * cropNorm.h
@@ -67,6 +116,100 @@ nonisolated enum MCPVisualPerceptionEngine {
                 isInteractive: true
             )
         }
+
+        ocrCache.withLock { entries in
+            entries.removeAll { $0.key == cacheKey }
+            entries.append(OCRCacheEntry(key: cacheKey, nodes: nodes))
+            if entries.count > maxOCRCacheEntries {
+                entries.removeFirst(entries.count - maxOCRCacheEntries)
+            }
+        }
+        return nodes
+    }
+
+    private static func fastImageSampleHash(_ image: CGImage) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        @inline(__always)
+        func mix(_ value: UInt64) {
+            hash ^= value
+            hash &*= 1_099_511_628_211
+        }
+        mix(UInt64(image.width))
+        mix(UInt64(image.height))
+        mix(UInt64(image.bytesPerRow))
+
+        let sampleW = 128
+        let sampleH = 64
+        let bytesPerRow = sampleW
+        let byteCount = sampleH * bytesPerRow
+        var drewSample = false
+        withUnsafeTemporaryAllocation(byteCount: byteCount, alignment: 16) { raw in
+            guard let base = raw.baseAddress else { return }
+            memset(base, 0, byteCount)
+            guard let ctx = CGContext(
+                data: base,
+                width: sampleW,
+                height: sampleH,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ) else {
+                return
+            }
+            ctx.interpolationQuality = .medium
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+            drewSample = true
+            let wordCount = byteCount / MemoryLayout<UInt64>.size
+            base.withMemoryRebound(to: UInt64.self, capacity: wordCount) { words in
+                for i in 0..<wordCount {
+                    mix(words[i])
+                }
+            }
+        }
+        if drewSample {
+            return hash
+        }
+
+        if let cfData = image.dataProvider?.data {
+            let len = CFDataGetLength(cfData)
+            mix(UInt64(len))
+            let width = image.width
+            let height = image.height
+            let bpr = image.bytesPerRow
+            let bpp = max(1, image.bitsPerPixel / 8)
+            if let ptr = CFDataGetBytePtr(cfData), len > 0, width > 0, height > 0, bpr > 0 {
+                let cols = min(64, width)
+                let rows = min(32, height)
+                let rowStep = max(1, height / rows)
+                let colStep = max(1, width / cols)
+                var y = 0
+                while y < height {
+                    let rowBase = y * bpr
+                    guard rowBase < len else { break }
+                    var x = 0
+                    while x < width {
+                        let colOff = x * bpp
+                        guard colOff < bpr else { break }
+                        let off = rowBase + colOff
+                        guard off < len else { break }
+                        if off + 8 <= len && colOff + 8 <= bpr {
+                            var word: UInt64 = 0
+                            memcpy(&word, ptr.advanced(by: off), 8)
+                            mix(word)
+                        } else {
+                            let avail = min(bpp, min(len - off, bpr - colOff))
+                            for b in 0..<avail {
+                                mix(UInt64(ptr[off + b]))
+                            }
+                        }
+                        x += colStep
+                    }
+                    y += rowStep
+                }
+            }
+        }
+        return hash
     }
 
     private static func recognizeTextSynchronously(
@@ -210,6 +353,13 @@ nonisolated enum MCPVisualPerceptionEngine {
         var bestBox: (x: Int, y: Int, w: Int, h: Int)?
 
         let searchPatch = GrayImagePatch(values: searchGray, width: searchW, height: searchH, norm: 1.0)
+        let integralTables = IntegralTables.build(values: searchGray, width: searchW, height: searchH)
+        let preparedFFT = PreparedSearchFFT.build(
+            values: searchGray,
+            width: searchW,
+            height: searchH
+        )
+
         for scale in [1.0, 0.85, 1.15] {
             let tw = max(4, Int((fullW * scale).rounded()))
             let th = max(4, Int((fullH * scale).rounded()))
@@ -224,7 +374,18 @@ nonisolated enum MCPVisualPerceptionEngine {
                 height: th,
                 norm: tmplZeroMean.norm
             )
-            if let hit = findBestNCCPatch(search: searchPatch, tmpl: tmplPatch), hit.score > bestScore {
+            let hit: (x: Int, y: Int, score: Double)?
+            if let preparedFFT {
+                hit = findBestNCCPatchFFT(
+                    searchFFT: preparedFFT,
+                    integrals: integralTables,
+                    searchSize: (searchW, searchH),
+                    tmpl: tmplPatch
+                )
+            } else {
+                hit = findBestNCCPatch(search: searchPatch, tmpl: tmplPatch)
+            }
+            if let hit, hit.score > bestScore {
                 bestScore = hit.score
                 bestBox = (hit.x, hit.y, tw, th)
             }
@@ -249,14 +410,13 @@ nonisolated enum MCPVisualPerceptionEngine {
     }
 
     private static func downsampleCGImage(_ image: CGImage, width: Int, height: Int) -> CGImage? {
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil,
             width: width,
             height: height,
             bitsPerComponent: 8,
             bytesPerRow: 0,
-            space: colorSpace,
+            space: sharedRGBColorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
             return nil
@@ -270,14 +430,13 @@ nonisolated enum MCPVisualPerceptionEngine {
         let count = width * height
         guard count > 0 else { return nil }
         var bytes = [UInt8](repeating: 0, count: count)
-        let graySpace = CGColorSpaceCreateDeviceGray()
         guard let ctx = CGContext(
             data: &bytes,
             width: width,
             height: height,
             bitsPerComponent: 8,
             bytesPerRow: width,
-            space: graySpace,
+            space: sharedGrayColorSpace,
             bitmapInfo: CGImageAlphaInfo.none.rawValue
         ) else {
             return nil
@@ -310,6 +469,227 @@ nonisolated enum MCPVisualPerceptionEngine {
         let width: Int
         let height: Int
         let norm: Float
+    }
+
+    private struct IntegralTables {
+        let stride: Int
+        let sum: [Double]
+        let sumSq: [Double]
+
+        static func build(values: [Float], width: Int, height: Int) -> IntegralTables {
+            let stride = width + 1
+            let total = (height + 1) * stride
+            var sum = [Double](repeating: 0, count: total)
+            var sumSq = [Double](repeating: 0, count: total)
+
+            values.withUnsafeBufferPointer { srcBuf in
+                sum.withUnsafeMutableBufferPointer { sumBuf in
+                    sumSq.withUnsafeMutableBufferPointer { sqBuf in
+                        guard let src = srcBuf.baseAddress,
+                              let sPtr = sumBuf.baseAddress,
+                              let sqPtr = sqBuf.baseAddress else {
+                            return
+                        }
+                        for y in 0..<height {
+                            var rowSum = 0.0
+                            var rowSq = 0.0
+                            let srcRow = y * width
+                            let prevRow = y * stride
+                            let curRow = (y + 1) * stride
+                            for x in 0..<width {
+                                let v = Double(src[srcRow + x])
+                                rowSum += v
+                                rowSq += v * v
+                                sPtr[curRow + x + 1] = sPtr[prevRow + x + 1] + rowSum
+                                sqPtr[curRow + x + 1] = sqPtr[prevRow + x + 1] + rowSq
+                            }
+                        }
+                    }
+                }
+            }
+            return IntegralTables(stride: stride, sum: sum, sumSq: sumSq)
+        }
+    }
+
+    private static func acquireFFTSetup(maxLog2: Int) -> FFTSetup? {
+        fftSetupCache.withLock { cache in
+            if let existing = cache[maxLog2] { return existing }
+            guard let created = vDSP_create_fftsetup(vDSP_Length(maxLog2), FFTRadix(kFFTRadix2)) else {
+                return nil
+            }
+            cache[maxLog2] = created
+            return created
+        }
+    }
+
+    private struct PreparedSearchFFT {
+        let fftW: Int
+        let fftH: Int
+        let log2W: vDSP_Length
+        let log2H: vDSP_Length
+        let fftSetup: FFTSetup
+        let searchReal: [Float]
+        let searchImag: [Float]
+
+        static func build(
+            values: [Float],
+            width: Int,
+            height: Int
+        ) -> PreparedSearchFFT? {
+            let (fftW, log2W) = nextPow2(max(4, width))
+            let (fftH, log2H) = nextPow2(max(4, height))
+            let maxLog2 = Int(max(log2W, log2H))
+            guard let setup = acquireFFTSetup(maxLog2: maxLog2) else { return nil }
+
+            let total = fftW * fftH
+            var real = [Float](repeating: 0, count: total)
+            var imag = [Float](repeating: 0, count: total)
+            values.withUnsafeBufferPointer { srcBuf in
+                real.withUnsafeMutableBufferPointer { dstBuf in
+                    guard let src = srcBuf.baseAddress, let dst = dstBuf.baseAddress else { return }
+                    for y in 0..<height {
+                        dst.advanced(by: y * fftW).update(from: src.advanced(by: y * width), count: width)
+                    }
+                }
+            }
+            var didFFT = false
+            real.withUnsafeMutableBufferPointer { rBuf in
+                imag.withUnsafeMutableBufferPointer { iBuf in
+                    guard let rr = rBuf.baseAddress, let ii = iBuf.baseAddress else { return }
+                    var split = DSPSplitComplex(realp: rr, imagp: ii)
+                    vDSP_fft2d_zip(setup, &split, 1, 0, log2W, log2H, FFTDirection(kFFTDirection_Forward))
+                    didFFT = true
+                }
+            }
+            guard didFFT else { return nil }
+            return PreparedSearchFFT(
+                fftW: fftW,
+                fftH: fftH,
+                log2W: log2W,
+                log2H: log2H,
+                fftSetup: setup,
+                searchReal: real,
+                searchImag: imag
+            )
+        }
+
+        private static func nextPow2(_ n: Int) -> (Int, vDSP_Length) {
+            var p = 1
+            var l: vDSP_Length = 0
+            while p < n {
+                p <<= 1
+                l += 1
+            }
+            return (p, l)
+        }
+    }
+
+    private static func findBestNCCPatchFFT(
+        searchFFT: PreparedSearchFFT,
+        integrals: IntegralTables,
+        searchSize: (width: Int, height: Int),
+        tmpl: GrayImagePatch
+    ) -> (x: Int, y: Int, score: Double)? {
+        let maxX = searchSize.width - tmpl.width
+        let maxY = searchSize.height - tmpl.height
+        guard maxX >= 0, maxY >= 0 else { return nil }
+
+        let total = searchFFT.fftW * searchFFT.fftH
+        var tReal = [Float](repeating: 0, count: total)
+        var tImag = [Float](repeating: 0, count: total)
+
+        tmpl.values.withUnsafeBufferPointer { srcBuf in
+            tReal.withUnsafeMutableBufferPointer { dstBuf in
+                guard let src = srcBuf.baseAddress, let dst = dstBuf.baseAddress else { return }
+                for y in 0..<tmpl.height {
+                    let rowDst = dst.advanced(by: y * searchFFT.fftW)
+                    let rowSrc = src.advanced(by: y * tmpl.width)
+                    rowDst.update(from: rowSrc, count: tmpl.width)
+                }
+            }
+        }
+
+        tReal.withUnsafeMutableBufferPointer { trBuf in
+            tImag.withUnsafeMutableBufferPointer { tiBuf in
+                guard let tr = trBuf.baseAddress, let ti = tiBuf.baseAddress else { return }
+                var tSplit = DSPSplitComplex(realp: tr, imagp: ti)
+                vDSP_fft2d_zip(
+                    searchFFT.fftSetup,
+                    &tSplit,
+                    1,
+                    0,
+                    searchFFT.log2W,
+                    searchFFT.log2H,
+                    FFTDirection(kFFTDirection_Forward)
+                )
+
+                // Frequency-domain cross-correlation: F(S) * conj(F(T))
+                searchFFT.searchReal.withUnsafeBufferPointer { srBuf in
+                    searchFFT.searchImag.withUnsafeBufferPointer { siBuf in
+                        guard let sr = srBuf.baseAddress, let si = siBuf.baseAddress else { return }
+                        for i in 0..<total {
+                            let sR = sr[i]
+                            let sI = si[i]
+                            let kR = tr[i]
+                            let kI = ti[i]
+                            tr[i] = sR * kR + sI * kI
+                            ti[i] = sI * kR - sR * kI
+                        }
+                    }
+                }
+                vDSP_fft2d_zip(
+                    searchFFT.fftSetup,
+                    &tSplit,
+                    1,
+                    0,
+                    searchFFT.log2W,
+                    searchFFT.log2H,
+                    FFTDirection(kFFTDirection_Inverse)
+                )
+            }
+        }
+
+        let invScale = 1.0 / Double(total)
+        let n = Double(tmpl.width * tmpl.height)
+        let stride = integrals.stride
+        var bestX = 0
+        var bestY = 0
+        var bestScore = -1.0
+
+        tReal.withUnsafeBufferPointer { corrBuf in
+            integrals.sum.withUnsafeBufferPointer { sBuf in
+                integrals.sumSq.withUnsafeBufferPointer { sqBuf in
+                    guard let corr = corrBuf.baseAddress,
+                          let sumPtr = sBuf.baseAddress,
+                          let sqPtr = sqBuf.baseAddress else {
+                        return
+                    }
+                    for y0 in 0...maxY {
+                        let y1 = y0 + tmpl.height
+                        let r0 = y0 * stride
+                        let r1 = y1 * stride
+                        let corrRow = y0 * searchFFT.fftW
+                        for x0 in 0...maxX {
+                            let x1 = x0 + tmpl.width
+                            let sum = sumPtr[r1 + x1] - sumPtr[r0 + x1] - sumPtr[r1 + x0] + sumPtr[r0 + x0]
+                            let sumSq = sqPtr[r1 + x1] - sqPtr[r0 + x1] - sqPtr[r1 + x0] + sqPtr[r0 + x0]
+                            let variance = max(0.0, sumSq - (sum * sum) / n)
+                            let patchNorm = sqrt(variance)
+                            guard patchNorm > 1e-3 else { continue }
+                            let dot = Double(corr[corrRow + x0]) * invScale
+                            let score = dot / (patchNorm * Double(tmpl.norm))
+                            if score > bestScore {
+                                bestScore = score
+                                bestX = x0
+                                bestY = y0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return (bestX, bestY, bestScore)
     }
 
     private static func findBestNCCPatch(

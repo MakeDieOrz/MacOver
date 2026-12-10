@@ -108,6 +108,29 @@ nonisolated private final class LumineAbortGate: @unchecked Sendable {
     }
 }
 
+nonisolated private struct LumineControlLoopConfig: Sendable {
+    let sessionGeneration: UInt64
+    let wireClient: LumineWireClient
+    let shmClient: LuminePlayToolsSHMClient
+    let capture: LumineSCStreamCapture
+    let abortGate: LumineAbortGate
+    let slicePlayer: LuminePipelinedSlicePlayer
+    let evalRecorder: LumineEvalRecorder?
+    let renderedPrompt: String
+    let modelName: String
+    let framePreset: LumineFramePreset
+    let promptSession: LumineSystemPromptSession
+    let initialGuardGeneration: UInt64
+}
+
+nonisolated private struct LumineTurnMetricsUpdate: Sendable {
+    let guestMode: LumineControlMode
+    let frameDelta: Double
+    let latencyMs: Double?
+    let thought: String?
+    let slicesSummary: String
+}
+
 @MainActor
 @Observable
 final class LumineAgentCoordinator {
@@ -132,13 +155,22 @@ final class LumineAgentCoordinator {
     @ObservationIgnored private let takeoverMonitor = LumineHumanTakeoverMonitor()
     @ObservationIgnored private let abortGate = LumineAbortGate()
 
+    private nonisolated static let evalRecordQueue = DispatchQueue(
+        label: "app.makedie.MacOver.LumineEvalRecorder",
+        qos: .utility
+    )
+
     @ObservationIgnored private var loopTask: Task<Void, Never>?
     @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
     @ObservationIgnored private var modelPreparationTask: Task<Void, Never>?
+    @ObservationIgnored private var envRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var envRefreshGeneration: UInt64 = 0
+    @ObservationIgnored private var sessionGeneration: UInt64 = 0
     @ObservationIgnored private var managedProcess: LumineManagedProcess?
     @ObservationIgnored private var activeSHMClient: LuminePlayToolsSHMClient?
     @ObservationIgnored private var activeWireClient: LumineWireClient?
     @ObservationIgnored private var activeEvalRecorder: LumineEvalRecorder?
+    @ObservationIgnored private var activeSlicePlayer: LuminePipelinedSlicePlayer?
     @ObservationIgnored private var lastObservedGuardGeneration: UInt64 = 0
     @ObservationIgnored private var activeModelName: String = "lumine-2"
     @ObservationIgnored private var activeFramePreset: LumineFramePreset = .local544p
@@ -458,32 +490,68 @@ final class LumineAgentCoordinator {
     func refreshEnvironmentStatus() {
         screenRecordingGranted = LumineSCStreamCapture.hasScreenRecordingPermission()
         inputMonitoringGranted = LumineHumanTakeoverMonitor.hasInputMonitoringPermission()
-        runtimeInstallInfo = try? runtimeManager.resolveCurrentRuntime()
-        reloadCachedWeightCatalogAndModels()
-        if !ProcessInfo.isRunningUnitTests,
-           let info = runtimeInstallInfo,
-           !info.version.lowercased().contains("mock"),
-           quantRecommendation == nil {
-            Task { @MainActor [weak self] in
-                await self?.refreshQuantRecommendation()
+        if ProcessInfo.isRunningUnitTests {
+            runtimeInstallInfo = try? runtimeManager.resolveCurrentRuntime()
+            reloadCachedWeightCatalogAndModels()
+            return
+        }
+        envRefreshGeneration &+= 1
+        let generation = envRefreshGeneration
+        let runtimeMgr = runtimeManager
+        let weightMgr = weightManager
+        envRefreshTask?.cancel()
+        envRefreshTask = Task.detached(priority: .utility) { [weak self] in
+            let resolvedRuntime = try? runtimeMgr.resolveCurrentRuntime()
+            let cachedIndex = try? runtimeMgr.loadCachedVerifiedIndex()
+            let models = weightMgr.scanInstalledModels()
+            let srGranted = LumineSCStreamCapture.hasScreenRecordingPermission()
+            let imGranted = LumineHumanTakeoverMonitor.hasInputMonitoringPermission()
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.envRefreshGeneration == generation else { return }
+                self.screenRecordingGranted = srGranted
+                self.inputMonitoringGranted = imGranted
+                self.runtimeInstallInfo = resolvedRuntime
+                self.applyWeightCatalogAndModels(cachedIndex: cachedIndex, models: models)
+                if !ProcessInfo.isRunningUnitTests,
+                   let info = resolvedRuntime,
+                   !info.version.lowercased().contains("mock"),
+                   self.quantRecommendation == nil {
+                    Task { @MainActor [weak self] in
+                        await self?.refreshQuantRecommendation()
+                    }
+                }
             }
         }
     }
 
     private func reloadCachedWeightCatalogAndModels() {
-        if let cached = try? runtimeManager.loadCachedVerifiedIndex() {
-            verifiedIndexURL = cached.indexURL
-            availableWeightManifests = cached.index.weights ?? []
+        envRefreshGeneration &+= 1
+        envRefreshTask?.cancel()
+        envRefreshTask = nil
+        applyWeightCatalogAndModels(
+            cachedIndex: try? runtimeManager.loadCachedVerifiedIndex(),
+            models: weightManager.scanInstalledModels()
+        )
+    }
+
+    private func applyWeightCatalogAndModels(
+        cachedIndex: (index: LumineReleaseIndex, indexURL: URL)?,
+        models: [LumineLocalModelRecord]
+    ) {
+        if let cachedIndex {
+            verifiedIndexURL = cachedIndex.indexURL
+            availableWeightManifests = cachedIndex.index.weights ?? []
         } else {
             verifiedIndexURL = nil
             availableWeightManifests = []
         }
-        installedLocalModels = weightManager.scanInstalledModels()
+        installedLocalModels = models
         if let selectedLocalModelPath,
-           installedLocalModels.contains(where: { $0.directoryPath == selectedLocalModelPath }) {
+           models.contains(where: { $0.directoryPath == selectedLocalModelPath }) {
             return
         }
-        selectedLocalModelPath = installedLocalModels.first?.directoryPath
+        selectedLocalModelPath = models.first?.directoryPath
     }
 
     func requestScreenRecordingPermission() {
@@ -618,7 +686,13 @@ final class LumineAgentCoordinator {
             activeSessionInstruction = effectiveInstruction
             activeSessionTemplateID = chosenTemplateID
 
-            try await capture.start(pid: pid)
+            let framePreset: LumineFramePreset = configuredEndpoint.isRemoteNetworkEndpoint
+                ? .remote720p
+                : .local544p
+            activeModelName = configuredEndpoint.modelName
+            activeFramePreset = framePreset
+
+            try await capture.start(pid: pid, preset: framePreset)
             abortGate.arm(shmClient: shmClient)
 
             heartbeatTask?.cancel()
@@ -650,24 +724,33 @@ final class LumineAgentCoordinator {
                 activeEvalRecorder = nil
             }
 
+            let slicePlayer = LuminePipelinedSlicePlayer(
+                executor: shmClient,
+                shouldAbort: { [abortGate] in abortGate.isAborted }
+            )
+            activeSlicePlayer = slicePlayer
+
+            sessionGeneration &+= 1
+            let activeSessionGen = sessionGeneration
             sessionState = .running
             appendEvent("Started Lumine 2 on \(trimmedBundleID) via \(configuredEndpoint.displayName)")
 
-            let framePreset: LumineFramePreset = configuredEndpoint.isRemoteNetworkEndpoint
-                ? .remote720p
-                : .local544p
-            activeModelName = configuredEndpoint.modelName
-            activeFramePreset = framePreset
-
-            loopTask = Task { [weak self] in
-                await self?.runControlLoop(ControlLoopConfig(
-                    wireClient: wireClient,
-                    shmClient: shmClient,
-                    renderedPrompt: renderedPrompt,
-                    modelName: configuredEndpoint.modelName,
-                    framePreset: framePreset,
-                    promptSession: promptSession
-                ))
+            let loopConfig = LumineControlLoopConfig(
+                sessionGeneration: activeSessionGen,
+                wireClient: wireClient,
+                shmClient: shmClient,
+                capture: capture,
+                abortGate: abortGate,
+                slicePlayer: slicePlayer,
+                evalRecorder: activeEvalRecorder,
+                renderedPrompt: renderedPrompt,
+                modelName: configuredEndpoint.modelName,
+                framePreset: framePreset,
+                promptSession: promptSession,
+                initialGuardGeneration: lastObservedGuardGeneration
+            )
+            loopTask = Task.detached(priority: .userInitiated) { [weak self] in
+                await Self.executeControlLoop(loopConfig, coordinator: self)
             }
         } catch {
             await cleanupActiveSession(finalState: .error(error.localizedDescription))
@@ -697,9 +780,12 @@ final class LumineAgentCoordinator {
             return
         }
 
+        sessionGeneration &+= 1
+        let activeSessionGen = sessionGeneration
         let currentTask = loopTask
         loopTask = nil
         currentTask?.cancel()
+        activeSlicePlayer?.stopAndRelease()
         await shmClient.releaseAllInputs()
         _ = try await wireClient.reset()
 
@@ -721,21 +807,33 @@ final class LumineAgentCoordinator {
         activeSessionTemplateID = selectedTemplateID
         appendEvent("Applied updated prompt after explicit POST /reset")
 
-        let modelName = activeModelName
-        let preset = activeFramePreset
-        loopTask = Task { [weak self] in
-            await self?.runControlLoop(ControlLoopConfig(
-                wireClient: wireClient,
-                shmClient: shmClient,
-                renderedPrompt: renderedPrompt,
-                modelName: modelName,
-                framePreset: preset,
-                promptSession: promptSession
-            ))
+        let slicePlayer = activeSlicePlayer ?? LuminePipelinedSlicePlayer(
+            executor: shmClient,
+            shouldAbort: { [abortGate] in abortGate.isAborted }
+        )
+        activeSlicePlayer = slicePlayer
+
+        let loopConfig = LumineControlLoopConfig(
+            sessionGeneration: activeSessionGen,
+            wireClient: wireClient,
+            shmClient: shmClient,
+            capture: capture,
+            abortGate: abortGate,
+            slicePlayer: slicePlayer,
+            evalRecorder: activeEvalRecorder,
+            renderedPrompt: renderedPrompt,
+            modelName: activeModelName,
+            framePreset: activeFramePreset,
+            promptSession: promptSession,
+            initialGuardGeneration: lastObservedGuardGeneration
+        )
+        loopTask = Task.detached(priority: .userInitiated) { [weak self] in
+            await Self.executeControlLoop(loopConfig, coordinator: self)
         }
     }
 
     func prepareForHostTermination() {
+        sessionGeneration &+= 1
         abortGate.tripAndReleaseImmediately()
         takeoverMonitor.stop()
         heartbeatTask?.cancel()
@@ -744,9 +842,14 @@ final class LumineAgentCoordinator {
         modelPreparationTask = nil
         loopTask?.cancel()
         loopTask = nil
+        activeSlicePlayer?.stopAndRelease()
+        activeSlicePlayer = nil
+        Self.evalRecordQueue.sync {}
         activeSHMClient?.releaseAllInputsSync()
-        _ = managedProcess?.stopGracefully(waitSeconds: 1.5)
-        managedProcess = nil
+        if let proc = managedProcess {
+            managedProcess = nil
+            _ = proc.stopGracefully(waitSeconds: 1.5)
+        }
         activeSHMClient = nil
         activeWireClient = nil
         activeSessionPromptSHA256 = nil
@@ -882,9 +985,40 @@ final class LumineAgentCoordinator {
         let promptSession: LumineSystemPromptSession
     }
 
-    private func runControlLoop(_ config: ControlLoopConfig) async {
+    private func applyTurnMetrics(_ update: LumineTurnMetricsUpdate, expectedGeneration: UInt64? = nil) {
+        if let expectedGeneration, expectedGeneration != sessionGeneration {
+            return
+        }
+        turnCount += 1
+        guestMode = update.guestMode
+        lastFrameDelta = update.frameDelta
+        lastLatencyMs = update.latencyMs
+        lastThought = update.thought
+        lastSlicesSummary = update.slicesSummary
+    }
+
+    private func handleGuardTripFeedback(
+        generation: UInt64,
+        detail: String,
+        expectedSessionGeneration: UInt64? = nil
+    ) async {
+        if let expectedSessionGeneration, expectedSessionGeneration != sessionGeneration {
+            return
+        }
+        lastObservedGuardGeneration = generation
+        paymentGuardAlert = detail
+        await pauseSession(reason: "Payment or Auth Guard tripped")
+    }
+
+    nonisolated private static func executeControlLoop(
+        _ config: LumineControlLoopConfig,
+        coordinator: LumineAgentCoordinator?
+    ) async {
         let wireClient = config.wireClient
         let shmClient = config.shmClient
+        let capture = config.capture
+        let abortGate = config.abortGate
+        let slicePlayer = config.slicePlayer
         let renderedPrompt = config.renderedPrompt
         let modelName = config.modelName
         let framePreset = config.framePreset
@@ -893,44 +1027,86 @@ final class LumineAgentCoordinator {
         let frameAnalyzer = LumineFrameAnalyzer()
         let continuity = LumineActionContinuity()
         var useActionOnly = true
+        var guardGen = config.initialGuardGeneration
+
+        var lastFrameSeq: UInt64 = 0
+        var lastDrawCursor = false
+        var lastCursorX: Double = -1
+        var lastCursorY: Double = -1
+        var cachedRenderedFrame: LumineVirtualCursorCompositor.CompositedFrame?
+        var cachedAnalysis: LumineFrameAnalysis?
 
         while !Task.isCancelled && !abortGate.isAborted {
             let tickStartNs = DispatchTime.now().uptimeNanoseconds
 
             if let feedback = await shmClient.pollFeedback() {
-                guestMode = feedback.actualMode
                 if feedback.guardTripReason != .none,
-                   feedback.guardTripGeneration > lastObservedGuardGeneration {
-                    lastObservedGuardGeneration = feedback.guardTripGeneration
+                   feedback.guardTripGeneration > guardGen {
+                    guardGen = feedback.guardTripGeneration
                     abortGate.tripAndReleaseImmediately()
                     let detail = feedback.guardTripDetail.isEmpty
                         ? feedback.guardTripReason.descriptionText
                         : "\(feedback.guardTripReason.descriptionText): \(feedback.guardTripDetail)"
-                    paymentGuardAlert = detail
-                    await pauseSession(reason: "Payment or Auth Guard tripped")
+                    await MainActor.run {
+                        Task {
+                            await coordinator?.handleGuardTripFeedback(
+                                generation: guardGen,
+                                detail: detail,
+                                expectedSessionGeneration: config.sessionGeneration
+                            )
+                        }
+                    }
                     return
                 }
                 if feedback.actualMode == .textInput {
+                    slicePlayer.stopAndRelease()
+                    await MainActor.run {
+                        if coordinator?.sessionGeneration == config.sessionGeneration {
+                            coordinator?.guestMode = feedback.actualMode
+                        }
+                    }
                     try? await Task.sleep(for: .milliseconds(100))
                     continue
                 }
             }
 
             if let streamErr = capture.consumeStreamError() {
-                await cleanupActiveSession(finalState: .error(streamErr.localizedDescription))
+                await MainActor.run {
+                    Task {
+                        await coordinator?.cleanupActiveSession(
+                            finalState: .error(streamErr.localizedDescription),
+                            expectedGeneration: config.sessionGeneration
+                        )
+                    }
+                }
                 return
             }
 
-            guard let captured = capture.latestFrame() else {
+            guard let (captured, isNewFrame) = capture.latestFrame(afterSequence: lastFrameSeq) else {
                 try? await Task.sleep(for: .milliseconds(50))
                 continue
             }
 
-            let analysis = frameAnalyzer.analyze(image: captured.image)
-            lastFrameDelta = analysis.meanAbsoluteDelta
+            let analysis: LumineFrameAnalysis
+            if isNewFrame || cachedAnalysis == nil {
+                analysis = frameAnalyzer.analyze(image: captured.image)
+                cachedAnalysis = analysis
+            } else if let unchanged = frameAnalyzer.recordUnchangedFrame() {
+                analysis = unchanged
+                cachedAnalysis = unchanged
+            } else {
+                analysis = frameAnalyzer.analyze(image: captured.image)
+                cachedAnalysis = analysis
+            }
+
             if analysis.isLoadingScreen {
+                lastFrameSeq = captured.sequence
                 continuity.update(from: nil, hasThought: false, frameAnalysis: analysis)
+                slicePlayer.stopAndRelease()
                 await shmClient.releaseAllInputs()
+                await MainActor.run {
+                    coordinator?.lastFrameDelta = analysis.meanAbsoluteDelta
+                }
                 try? await Task.sleep(for: .milliseconds(200))
                 continue
             }
@@ -944,16 +1120,34 @@ final class LumineAgentCoordinator {
 
             do {
                 let drawCursor = (safetyGuard.currentDesiredMode == .arbitraryClick)
-                let frame = try LumineVirtualCursorCompositor.renderFrame(
-                    from: captured.image,
-                    preset: framePreset,
-                    drawCursor: drawCursor,
-                    cursorNormX: safetyGuard.virtualCursorNormX,
-                    cursorNormY: safetyGuard.virtualCursorNormY
-                )
+                let curX = safetyGuard.virtualCursorNormX
+                let curY = safetyGuard.virtualCursorNormY
+                let frame: LumineVirtualCursorCompositor.CompositedFrame
+                if !isNewFrame,
+                   let cached = cachedRenderedFrame,
+                   lastDrawCursor == drawCursor,
+                   abs(lastCursorX - curX) < 1e-6,
+                   abs(lastCursorY - curY) < 1e-6 {
+                    frame = cached
+                } else {
+                    frame = try LumineVirtualCursorCompositor.renderFrame(
+                        from: captured.image,
+                        preset: framePreset,
+                        drawCursor: drawCursor,
+                        cursorNormX: curX,
+                        cursorNormY: curY
+                    )
+                    cachedRenderedFrame = frame
+                    lastDrawCursor = drawCursor
+                    lastCursorX = curX
+                    lastCursorY = curY
+                }
+                lastFrameSeq = captured.sequence
 
-                if let contSlice = continuity.continuationSlice(), !abortGate.isAborted {
-                    try? await shmClient.applySlice(contSlice)
+                if !slicePlayer.hasPendingSlices,
+                   let contSlice = continuity.continuationSlice(),
+                   !abortGate.isAborted {
+                    _ = try? shmClient.applySliceSync(contSlice)
                 }
 
                 let response = try await wireClient.chatCompletions(
@@ -972,35 +1166,63 @@ final class LumineAgentCoordinator {
                 let slices = safetyGuard.sanitizeTurn(parsed, cursorReferenceSize: frame.pixelSize)
                 continuity.update(from: slices.last, hasThought: parsed.hasThought, frameAnalysis: analysis)
 
-                turnCount += 1
-                lastLatencyMs = response.latencyMs
-                lastThought = parsed.thought
-                lastSlicesSummary = parsed.slices.map { $0.tokens.joined(separator: "+") }.joined(separator: " | ")
-                guestMode = safetyGuard.currentDesiredMode
-
-                if let recorder = activeEvalRecorder {
-                    _ = try? recorder.record(
-                        jpegData: frame.jpegData,
-                        latencyMs: response.latencyMs ?? 0,
-                        controlMode: safetyGuard.currentDesiredMode.label,
-                        meanAbsoluteDelta: analysis.meanAbsoluteDelta,
-                        parsedTurn: parsed
-                    )
+                let summary = parsed.slices.map { $0.tokens.joined(separator: "+") }.joined(separator: " | ")
+                let metrics = LumineTurnMetricsUpdate(
+                    guestMode: safetyGuard.currentDesiredMode,
+                    frameDelta: analysis.meanAbsoluteDelta,
+                    latencyMs: response.latencyMs,
+                    thought: parsed.thought,
+                    slicesSummary: summary
+                )
+                Task { @MainActor in
+                    coordinator?.applyTurnMetrics(metrics, expectedGeneration: config.sessionGeneration)
                 }
 
-                _ = try await LumineSliceScheduler.executeSlices(
-                    slices,
-                    executor: shmClient,
-                    shouldAbort: { [abortGate] in abortGate.isAborted || Task.isCancelled }
-                )
+                // Non-blocking enqueue overlaps 6-slice 200ms execution with Turn T+1 capture/inference.
+                slicePlayer.enqueue(slices)
+
+                if let recorder = config.evalRecorder {
+                    let frameJPEG = frame.jpegData
+                    let latency = response.latencyMs ?? 0
+                    let desiredMode = safetyGuard.currentDesiredMode.label
+                    let meanDelta = analysis.meanAbsoluteDelta
+                    evalRecordQueue.async {
+                        _ = try? recorder.record(
+                            jpegData: frameJPEG,
+                            latencyMs: latency,
+                            controlMode: desiredMode,
+                            meanAbsoluteDelta: meanDelta,
+                            parsedTurn: parsed
+                        )
+                    }
+                }
             } catch LumineWireError.slotBusy {
                 try? await Task.sleep(for: .milliseconds(50))
             } catch LumineWireError.actionOnlyViolation {
                 useActionOnly = false
-                appendEvent("Disabled action_only after server 409 violation; retrying cleanly")
+                Task { @MainActor in
+                    coordinator?.appendEvent("Disabled action_only after server 409 violation; retrying cleanly")
+                }
+            } catch is CancellationError {
+                return
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                return
             } catch {
-                await cleanupActiveSession(finalState: .error(error.localizedDescription))
-                appendEvent("Control loop stopped: \(error.localizedDescription)")
+                if Task.isCancelled || abortGate.isAborted {
+                    return
+                }
+                let message = error.localizedDescription
+                await MainActor.run {
+                    Task {
+                        let cleaned = await coordinator?.cleanupActiveSession(
+                            finalState: .error(message),
+                            expectedGeneration: config.sessionGeneration
+                        ) ?? false
+                        if cleaned {
+                            coordinator?.appendEvent("Control loop stopped: \(message)")
+                        }
+                    }
+                }
                 return
             }
 
@@ -1015,7 +1237,15 @@ final class LumineAgentCoordinator {
         }
     }
 
-    private func cleanupActiveSession(finalState: LumineSessionState) async {
+    @discardableResult
+    private func cleanupActiveSession(
+        finalState: LumineSessionState,
+        expectedGeneration: UInt64? = nil
+    ) async -> Bool {
+        if let expectedGeneration, expectedGeneration != sessionGeneration {
+            return false
+        }
+        sessionGeneration &+= 1
         sessionState = .stopping
         abortGate.tripAndReleaseImmediately()
         takeoverMonitor.stop()
@@ -1028,6 +1258,16 @@ final class LumineAgentCoordinator {
         loopTask = nil
         currentTask?.cancel()
 
+        let slicePlayer = activeSlicePlayer
+        activeSlicePlayer = nil
+        slicePlayer?.stopAndRelease()
+
+        await withCheckedContinuation { continuation in
+            Self.evalRecordQueue.async {
+                continuation.resume()
+            }
+        }
+
         await capture.stop()
         if let shm = activeSHMClient {
             await shm.releaseAllInputs()
@@ -1038,8 +1278,10 @@ final class LumineAgentCoordinator {
         abortGate.disarm()
 
         if let proc = managedProcess {
-            _ = proc.stopGracefully(waitSeconds: 2.0)
             managedProcess = nil
+            await Task.detached(priority: .utility) {
+                _ = proc.stopGracefully(waitSeconds: 2.0)
+            }.value
         }
         restartTracker.reset()
         guestMode = .off
@@ -1047,6 +1289,7 @@ final class LumineAgentCoordinator {
         activeSessionInstruction = nil
         activeSessionTemplateID = nil
         sessionState = finalState
+        return true
     }
 
     func activeKeymapName(for app: PlayApp) -> String {

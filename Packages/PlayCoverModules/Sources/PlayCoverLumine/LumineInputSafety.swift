@@ -442,21 +442,214 @@ public enum LumineSliceScheduler {
         return executed
     }
 
-    private static func waitUntilMachTicks(_ deadline: UInt64, shouldAbort: @escaping @Sendable () -> Bool) async {
-        let now = mach_absolute_time()
-        guard deadline > now else { return }
-        // Run short mach_wait_until off the cooperative pool so callers can still cancel promptly.
-        await Task.detached(priority: .userInitiated) {
-            var current = mach_absolute_time()
-            let chunkTicks = nanosecondsToMachTicks(5_000_000)
-            while current < deadline {
-                if Task.isCancelled || shouldAbort() {
-                    return
-                }
-                let step = min(deadline, current &+ chunkTicks)
-                mach_wait_until(step)
-                current = mach_absolute_time()
+    static func waitUntilMachTicks(_ deadline: UInt64, shouldAbort: @escaping @Sendable () -> Bool) async {
+        while true {
+            let now = mach_absolute_time()
+            if now >= deadline || Task.isCancelled || shouldAbort() {
+                return
             }
-        }.value
+            let remainingTicks = deadline - now
+            let fiveMsTicks = nanosecondsToMachTicks(5_000_000)
+            if remainingTicks <= fiveMsTicks {
+                let remainingNs = machTicksToNanoseconds(remainingTicks)
+                if remainingNs > 0 {
+                    try? await Task.sleep(for: .nanoseconds(Int64(remainingNs)))
+                }
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    private static func machTicksToNanoseconds(_ ticks: UInt64) -> UInt64 {
+        let numer = UInt64(timebaseInfo.numer)
+        let denom = UInt64(timebaseInfo.denom)
+        if numer == denom {
+            return ticks
+        }
+        let (product, overflow) = ticks.multipliedReportingOverflow(by: numer)
+        if overflow {
+            return (ticks / denom) * numer
+        }
+        return product / denom
+    }
+}
+
+public final class LuminePipelinedSlicePlayer: @unchecked Sendable {
+    private let executor: any LumineInputExecutor
+    private let shouldAbort: @Sendable () -> Bool
+    private let queue = DispatchQueue(label: "app.makedie.MacOver.LumineSlicePlayer", qos: .userInteractive)
+    private let stateLock = NSLock()
+    private let executionLock = NSLock()
+    private var pendingSlices: [LuminePreparedSlice] = []
+    private var nextIndex: Int = 0
+    private var generation: UInt64 = 0
+    private var timer: DispatchSourceTimer?
+    private var pendingAsyncTail: Task<Void, Never>?
+
+    public var hasPendingSlices: Bool {
+        stateLock.withLock {
+            nextIndex < pendingSlices.count
+        }
+    }
+
+    public init(
+        executor: any LumineInputExecutor,
+        shouldAbort: @escaping @Sendable () -> Bool
+    ) {
+        self.executor = executor
+        self.shouldAbort = shouldAbort
+    }
+
+    deinit {
+        stateLock.withLock {
+            generation &+= 1
+            pendingSlices.removeAll()
+            timer?.setEventHandler {}
+            timer?.cancel()
+            timer = nil
+            pendingAsyncTail?.cancel()
+            pendingAsyncTail = nil
+        }
+    }
+
+    public func enqueue(_ slices: [LuminePreparedSlice]) {
+        guard !slices.isEmpty else { return }
+        if shouldAbort() {
+            stopAndRelease()
+            return
+        }
+
+        let (firstSlice, currentGen, hasMore) = stateLock.withLock { () -> (LuminePreparedSlice, UInt64, Bool) in
+            generation &+= 1
+            pendingSlices = slices
+            nextIndex = 1
+            return (slices[0], generation, slices.count > 1)
+        }
+
+        dispatchSlice(firstSlice, expectedGeneration: currentGen)
+
+        if hasMore {
+            scheduleTimer(generation: currentGen)
+        } else {
+            stateLock.withLock {
+                guard generation == currentGen else { return }
+                timer?.setEventHandler {}
+                timer?.cancel()
+                timer = nil
+            }
+        }
+    }
+
+    public func stopAndRelease() {
+        let releasedGen = stateLock.withLock { () -> UInt64 in
+            generation &+= 1
+            pendingSlices.removeAll(keepingCapacity: true)
+            nextIndex = 0
+            timer?.setEventHandler {}
+            timer?.cancel()
+            timer = nil
+            return generation
+        }
+        if let shmClient = executor as? LuminePlayToolsSHMClient {
+            executionLock.withLock {
+                let valid = stateLock.withLock { generation == releasedGen }
+                guard valid else { return }
+                shmClient.releaseAllInputsSync()
+            }
+            return
+        }
+        enqueueNonSHMWork(expectedGeneration: releasedGen, checkAbort: false) { exec in
+            await exec.releaseAllInputs()
+        }
+    }
+
+    private func enqueueNonSHMWork(
+        expectedGeneration: UInt64,
+        checkAbort: Bool,
+        work: @escaping @Sendable (any LumineInputExecutor) async -> Void
+    ) {
+        let exec = executor
+        stateLock.withLock {
+            let prev = pendingAsyncTail
+            let created = Task.detached(priority: .userInitiated) { [weak self] in
+                if let prev {
+                    await prev.value
+                }
+                if let self {
+                    let valid = self.stateLock.withLock { self.generation == expectedGeneration }
+                    guard valid, !checkAbort || !self.shouldAbort() else { return }
+                }
+                await work(exec)
+            }
+            pendingAsyncTail = created
+        }
+    }
+
+    private func scheduleTimer(generation expectedGen: UInt64) {
+        stateLock.withLock {
+            guard generation == expectedGen else { return }
+            timer?.setEventHandler {}
+            timer?.cancel()
+
+            let source = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+            source.schedule(
+                deadline: .now() + .nanoseconds(Int(LumineSliceScheduler.sliceIntervalNs)),
+                repeating: .nanoseconds(Int(LumineSliceScheduler.sliceIntervalNs)),
+                leeway: .milliseconds(1)
+            )
+            source.setEventHandler { [weak self] in
+                self?.fireTimerTick(expectedGeneration: expectedGen)
+            }
+            timer = source
+            source.resume()
+        }
+    }
+
+    private func fireTimerTick(expectedGeneration: UInt64) {
+        if shouldAbort() {
+            stopAndRelease()
+            return
+        }
+        let nextSlice: LuminePreparedSlice? = stateLock.withLock {
+            guard generation == expectedGeneration else { return nil }
+            guard nextIndex < pendingSlices.count else {
+                pendingSlices.removeAll(keepingCapacity: true)
+                nextIndex = 0
+                timer?.setEventHandler {}
+                timer?.cancel()
+                timer = nil
+                return nil
+            }
+            let slice = pendingSlices[nextIndex]
+            nextIndex += 1
+            if nextIndex >= pendingSlices.count {
+                pendingSlices.removeAll(keepingCapacity: true)
+                nextIndex = 0
+                timer?.setEventHandler {}
+                timer?.cancel()
+                timer = nil
+            }
+            return slice
+        }
+        if let nextSlice {
+            dispatchSlice(nextSlice, expectedGeneration: expectedGeneration)
+        }
+    }
+
+    private func dispatchSlice(_ slice: LuminePreparedSlice, expectedGeneration: UInt64) {
+        if let shmClient = executor as? LuminePlayToolsSHMClient {
+            executionLock.withLock {
+                let valid = stateLock.withLock { generation == expectedGeneration }
+                guard valid, !shouldAbort() else { return }
+                _ = try? shmClient.applySliceSync(slice)
+            }
+            return
+        }
+        let stillValid = stateLock.withLock { generation == expectedGeneration }
+        guard stillValid, !shouldAbort() else { return }
+        enqueueNonSHMWork(expectedGeneration: expectedGeneration, checkAbort: true) { exec in
+            try? await exec.applySlice(slice)
+        }
     }
 }

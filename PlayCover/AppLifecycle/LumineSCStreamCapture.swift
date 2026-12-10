@@ -10,6 +10,7 @@ import CoreImage
 import CoreMedia
 import CoreVideo
 import Foundation
+import PlayCoverLumine
 @preconcurrency import ScreenCaptureKit
 
 nonisolated enum LumineCaptureError: Error, LocalizedError, Sendable {
@@ -37,6 +38,21 @@ nonisolated final class LumineSCStreamCapture: NSObject, SCStreamOutput, SCStrea
         let image: CGImage
         let timestampNs: UInt64
         let logicalSize: CGSize
+        let sequence: UInt64
+
+        init(image: CGImage, timestampNs: UInt64, logicalSize: CGSize, sequence: UInt64 = 0) {
+            self.image = image
+            self.timestampNs = timestampNs
+            self.logicalSize = logicalSize
+            self.sequence = sequence
+        }
+    }
+
+    private struct RawBufferedSample: @unchecked Sendable {
+        let pixelBuffer: CVPixelBuffer
+        let sequence: UInt64
+        let timestampNs: UInt64
+        let windowFrame: CGRect
     }
 
     private static let sharedColorSpace: CGColorSpace = {
@@ -51,6 +67,8 @@ nonisolated final class LumineSCStreamCapture: NSObject, SCStreamOutput, SCStrea
     private let ciContext: CIContext
 
     private var activeStream: SCStream?
+    private var latestRawBuffer: RawBufferedSample?
+    private var frameSequence: UInt64 = 0
     private var latestCapturedFrame: CapturedFrame?
     private var targetWindowFrame: CGRect = .zero
     private var lastStreamError: Error?
@@ -75,7 +93,72 @@ nonisolated final class LumineSCStreamCapture: NSObject, SCStreamOutput, SCStrea
     }
 
     func latestFrame() -> CapturedFrame? {
-        stateLock.withLock { latestCapturedFrame }
+        latestFrame(afterSequence: 0)?.frame
+    }
+
+    func latestFrame(afterSequence lastSeq: UInt64) -> (frame: CapturedFrame, isNew: Bool)? {
+        enum Lookup {
+            case empty
+            case cached(CapturedFrame)
+            case raw(RawBufferedSample)
+        }
+
+        let lookup: Lookup = stateLock.withLock {
+            if let cached = latestCapturedFrame,
+               latestRawBuffer?.sequence == cached.sequence || latestRawBuffer == nil {
+                return .cached(cached)
+            }
+            if let raw = latestRawBuffer {
+                return .raw(raw)
+            }
+            return .empty
+        }
+
+        switch lookup {
+        case .empty:
+            return nil
+        case .cached(let frame):
+            return (frame, frame.sequence != lastSeq)
+        case .raw(let raw):
+            let ciImage = CIImage(cvImageBuffer: raw.pixelBuffer)
+            let extent = ciImage.extent
+            guard !extent.isEmpty,
+                  let rawImage = ciContext.createCGImage(
+                      ciImage,
+                      from: extent,
+                      format: .BGRA8,
+                      colorSpace: Self.sharedColorSpace
+                  ) else {
+                return nil
+            }
+
+            let mapping = AXAccessibilityEngine.resolveContentViewportMapping(
+                windowFrame: raw.windowFrame,
+                imagePixelSize: CGSize(width: rawImage.width, height: rawImage.height)
+            )
+            var cropped = rawImage
+            let cropRect = mapping.cropPixelRect.integral
+            if cropRect.width >= 32,
+               cropRect.height >= 32,
+               cropRect.maxX <= CGFloat(rawImage.width),
+               cropRect.maxY <= CGFloat(rawImage.height),
+               let piece = rawImage.cropping(to: cropRect) {
+                cropped = piece
+            }
+
+            let captured = CapturedFrame(
+                image: cropped,
+                timestampNs: raw.timestampNs,
+                logicalSize: mapping.contentLogicalSize,
+                sequence: raw.sequence
+            )
+            stateLock.withLock {
+                if latestRawBuffer?.sequence == raw.sequence {
+                    latestCapturedFrame = captured
+                }
+            }
+            return (captured, captured.sequence != lastSeq)
+        }
     }
 
     func consumeStreamError() -> Error? {
@@ -86,7 +169,7 @@ nonisolated final class LumineSCStreamCapture: NSObject, SCStreamOutput, SCStrea
         }
     }
 
-    func start(pid: pid_t) async throws {
+    func start(pid: pid_t, preset: LumineFramePreset = .local544p) async throws {
         guard Self.hasScreenRecordingPermission() else {
             throw LumineCaptureError.screenRecordingPermissionDenied
         }
@@ -103,15 +186,18 @@ nonisolated final class LumineSCStreamCapture: NSObject, SCStreamOutput, SCStrea
             throw LumineCaptureError.windowNotFound(pid)
         }
 
-        let backingScale = await MainActor.run {
-            let rawScale = NSScreen.main?.backingScaleFactor ?? 2.0
-            return min(2.0, max(1.0, rawScale))
-        }
-
-        let pixelWidth = max(128, min(2560, Int((targetWindow.frame.width * backingScale).rounded())))
-        let pixelHeight = max(128, min(1600, Int((targetWindow.frame.height * backingScale).rounded())))
+        let maxWidth = Double(max(128, min(2560, Int(preset.pixelSize.width))))
+        let maxHeight = Double(max(128, min(1600, Int(preset.pixelSize.height))))
+        let winW = max(1.0, Double(targetWindow.frame.width))
+        let winH = max(1.0, Double(targetWindow.frame.height))
+        let fitScale = min(maxWidth / winW, maxHeight / winH)
+        let rawPixelWidth = max(128, Int((winW * fitScale).rounded()))
+        let rawPixelHeight = max(128, Int((winH * fitScale).rounded()))
+        let pixelWidth = max(128, min(2560, rawPixelWidth & ~1))
+        let pixelHeight = max(128, min(1600, rawPixelHeight & ~1))
 
         let config = SCStreamConfiguration()
+        config.scalesToFit = true
         config.width = pixelWidth
         config.height = pixelHeight
         config.minimumFrameInterval = CMTime(value: 1, timescale: 5)
@@ -127,6 +213,8 @@ nonisolated final class LumineSCStreamCapture: NSObject, SCStreamOutput, SCStrea
 
         stateLock.withLock {
             targetWindowFrame = targetWindow.frame
+            latestRawBuffer = nil
+            frameSequence = 0
             latestCapturedFrame = nil
             lastStreamError = nil
             activeStream = stream
@@ -139,6 +227,7 @@ nonisolated final class LumineSCStreamCapture: NSObject, SCStreamOutput, SCStrea
         let streamToStop: SCStream? = stateLock.withLock {
             let current = activeStream
             activeStream = nil
+            latestRawBuffer = nil
             latestCapturedFrame = nil
             return current
         }
@@ -153,48 +242,33 @@ nonisolated final class LumineSCStreamCapture: NSObject, SCStreamOutput, SCStrea
         of type: SCStreamOutputType
     ) {
         guard type == .screen,
-              CMSampleBufferIsValid(sampleBuffer),
-              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+              CMSampleBufferIsValid(sampleBuffer) else {
+            return
+        }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(
+            sampleBuffer,
+            createIfNecessary: false
+        ) as? [[SCStreamFrameInfo: Any]],
+           let statusRaw = attachments.first?[.status] as? Int,
+           let status = SCFrameStatus(rawValue: statusRaw),
+           status != .complete {
+            return
+        }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
         }
 
-        let ciImage = CIImage(cvImageBuffer: pixelBuffer)
-        let extent = ciImage.extent
-        guard !extent.isEmpty,
-              let rawImage = ciContext.createCGImage(
-                  ciImage,
-                  from: extent,
-                  format: .BGRA8,
-                  colorSpace: Self.sharedColorSpace
-              ) else {
-            return
-        }
-
-        let winFrame = stateLock.withLock { targetWindowFrame }
-        let mapping = AXAccessibilityEngine.resolveContentViewportMapping(
-            windowFrame: winFrame,
-            imagePixelSize: CGSize(width: rawImage.width, height: rawImage.height)
-        )
-
-        var cropped = rawImage
-        let cropRect = mapping.cropPixelRect.integral
-        if cropRect.width >= 32,
-           cropRect.height >= 32,
-           cropRect.maxX <= CGFloat(rawImage.width),
-           cropRect.maxY <= CGFloat(rawImage.height),
-           let piece = rawImage.cropping(to: cropRect) {
-            cropped = piece
-        }
-
-        let captured = CapturedFrame(
-            image: cropped,
-            timestampNs: DispatchTime.now().uptimeNanoseconds,
-            logicalSize: mapping.contentLogicalSize
-        )
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         stateLock.withLock {
-            if activeStream === stream {
-                latestCapturedFrame = captured
-            }
+            guard activeStream === stream else { return }
+            frameSequence &+= 1
+            latestRawBuffer = RawBufferedSample(
+                pixelBuffer: pixelBuffer,
+                sequence: frameSequence,
+                timestampNs: nowNs,
+                windowFrame: targetWindowFrame
+            )
+            latestCapturedFrame = nil
         }
     }
 
