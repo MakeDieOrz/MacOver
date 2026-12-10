@@ -396,7 +396,7 @@ public final class TrafficCaptureStore: Sendable {
         }
     }
 
-    public func exportHAR(appVersion: String = "1.3.0-alpha3", redactSensitive: Bool = true) throws -> Data {
+    public func exportHAR(appVersion: String = "1.3.0-beta1", redactSensitive: Bool = true) throws -> Data {
         try HARExporter.export(entries: entries(), appVersion: appVersion, redactSensitive: redactSensitive)
     }
 
