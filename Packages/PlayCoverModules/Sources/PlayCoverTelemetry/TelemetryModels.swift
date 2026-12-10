@@ -84,6 +84,25 @@ public struct ProcessTier0Metrics: Codable, Equatable, Sendable {
         self.idleWakeupsPerSec = idleWakeupsPerSec
         self.activeSocketCount = activeSocketCount
     }
+
+    public func isSemanticallyEqual(to other: ProcessTier0Metrics) -> Bool {
+        pid == other.pid
+            && cpuPercent == other.cpuPercent
+            && hostCPUPercent == other.hostCPUPercent
+            && threadCount == other.threadCount
+            && physFootprintBytes == other.physFootprintBytes
+            && peakFootprintBytes == other.peakFootprintBytes
+            && spoofedRamBytes == other.spoofedRamBytes
+            && jetsamUsageRatio == other.jetsamUsageRatio
+            && jetsamPressure == other.jetsamPressure
+            && diskReadBytesPerSec == other.diskReadBytesPerSec
+            && diskWriteBytesPerSec == other.diskWriteBytesPerSec
+            && logicalWriteBytesTotal == other.logicalWriteBytesTotal
+            && neuralFootprintBytes == other.neuralFootprintBytes
+            && interruptWakeupsPerSec == other.interruptWakeupsPerSec
+            && idleWakeupsPerSec == other.idleWakeupsPerSec
+            && activeSocketCount == other.activeSocketCount
+    }
 }
 
 public struct HostGPUMetrics: Codable, Equatable, Sendable {
@@ -117,6 +136,17 @@ public struct HostGPUMetrics: Codable, Equatable, Sendable {
         self.allocSystemMemoryBytes = allocSystemMemoryBytes
         self.hostThermalState = hostThermalState
         self.hostMemoryPressure = hostMemoryPressure
+    }
+
+    public func isSemanticallyEqual(to other: HostGPUMetrics) -> Bool {
+        acceleratorName == other.acceleratorName
+            && deviceUtilizationPercent == other.deviceUtilizationPercent
+            && rendererUtilizationPercent == other.rendererUtilizationPercent
+            && tilerUtilizationPercent == other.tilerUtilizationPercent
+            && inUseSystemMemoryBytes == other.inUseSystemMemoryBytes
+            && allocSystemMemoryBytes == other.allocSystemMemoryBytes
+            && hostThermalState == other.hostThermalState
+            && hostMemoryPressure == other.hostMemoryPressure
     }
 }
 
@@ -599,5 +629,28 @@ public struct AppTelemetrySnapshot: Codable, Equatable, Sendable, Identifiable {
         self.network = network
         self.lastLaunchDurationMs = lastLaunchDurationMs
         self.usedFastPathLaunch = usedFastPathLaunch
+    }
+
+    public func isSemanticallyEqual(to other: AppTelemetrySnapshot) -> Bool {
+        guard bundleID == other.bundleID,
+              pid == other.pid,
+              tier1 == other.tier1,
+              shieldDomains == other.shieldDomains,
+              totalShieldHits == other.totalShieldHits,
+              securityProbesPerSec == other.securityProbesPerSec,
+              probeIntensity == other.probeIntensity,
+              network == other.network,
+              lastLaunchDurationMs == other.lastLaunchDurationMs,
+              usedFastPathLaunch == other.usedFastPathLaunch else {
+            return false
+        }
+        switch (tier0, other.tier0) {
+        case (nil, nil):
+            return true
+        case let (lhs?, rhs?):
+            return lhs.isSemanticallyEqual(to: rhs)
+        default:
+            return false
+        }
     }
 }

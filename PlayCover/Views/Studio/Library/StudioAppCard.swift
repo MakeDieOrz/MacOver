@@ -109,10 +109,11 @@ struct StudioAppCard: View {
             HStack(spacing: MCSpacing.xSmall) {
                 MCStatusPill(status.titleKey, tone: status.tone, systemImage: status.systemImage, compact: true)
                 Spacer(minLength: MCSpacing.xxSmall)
-                actionButtons
-                    .opacity(isHovered || isSelected || app.isBusy ? 1 : 0)
-                    .allowsHitTesting(isHovered || isSelected || app.isBusy)
+                if isHovered || isSelected || app.isBusy {
+                    actionButtons
+                }
             }
+            .frame(minHeight: 24)
         }
         .padding(MCSpacing.medium)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -310,10 +311,11 @@ struct StudioContainerAppCard: View {
             HStack(spacing: MCSpacing.xSmall) {
                 MCStatusPill(status.titleKey, tone: status.tone, systemImage: status.systemImage, compact: true)
                 Spacer(minLength: MCSpacing.xxSmall)
-                actionButtons
-                    .opacity(isHovered || isAppBusy ? 1 : 0)
-                    .allowsHitTesting(isHovered || isAppBusy)
+                if isHovered || isAppBusy {
+                    actionButtons
+                }
             }
+            .frame(minHeight: 24)
         }
         .padding(MCSpacing.medium)
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -104,43 +104,89 @@ struct StudioStoreView: View {
         return isConnected == true && hasEnabledConfiguredSources && baseApps.isEmpty && isResolvingSources
     }
 
-    private func installedApp(for entry: SourceAppsData) -> PlayApp? {
-        appsVM.apps.first(where: { $0.info.bundleIdentifier == entry.bundleID })
+    private var installedByBundleID: [String: PlayApp] {
+        var map: [String: PlayApp] = [:]
+        map.reserveCapacity(appsVM.apps.count)
+        for app in appsVM.apps {
+            let bid = app.info.bundleIdentifier
+            if !bid.isEmpty, map[bid] == nil {
+                map[bid] = app
+            }
+        }
+        return map
     }
 
-    private func state(for entry: SourceAppsData) -> StudioCatalogState {
-        StudioCatalogState(entry: entry, installed: installedApp(for: entry))
+    private func state(for entry: SourceAppsData, installedByID: [String: PlayApp]) -> StudioCatalogState {
+        StudioCatalogState(entry: entry, installed: installedByID[entry.bundleID])
     }
 
-    private var visibleApps: [SourceAppsData] {
+    private struct StoreCatalogSummary {
+        let chips: [MCFilterChip]
+        let installedCount: Int
+        let updatesCount: Int
+        let visibleEntries: [(entry: SourceAppsData, state: StudioCatalogState)]
+    }
+
+    private func computeSummary(installedByID: [String: PlayApp]) -> StoreCatalogSummary {
         let query = navState.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedScope = StudioStoreScope(rawValue: scope) ?? .all
-        return baseApps.filter { entry in
-            (query.isEmpty || entry.name.localizedCaseInsensitiveContains(query)
-                || entry.bundleID.localizedCaseInsensitiveContains(query))
-                && state(for: entry).matches(resolvedScope)
-        }
-    }
+        var notInstalledCount = 0
+        var installedCount = 0
+        var updatesCount = 0
+        var visibleEntries: [(entry: SourceAppsData, state: StudioCatalogState)] = []
+        let sources = baseApps
+        visibleEntries.reserveCapacity(sources.count)
 
-    private var chips: [MCFilterChip] {
-        StudioStoreScope.allCases.map { item in
+        for entry in sources {
+            let catState = state(for: entry, installedByID: installedByID)
+            if catState == .notInstalled {
+                notInstalledCount += 1
+            } else {
+                installedCount += 1
+                if catState == .newer {
+                    updatesCount += 1
+                }
+            }
+            if catState.matches(resolvedScope),
+               query.isEmpty
+               || entry.name.localizedCaseInsensitiveContains(query)
+               || entry.bundleID.localizedCaseInsensitiveContains(query) {
+                visibleEntries.append((entry, catState))
+            }
+        }
+
+        let scopeCounts: [StudioStoreScope: Int] = [
+            .all: sources.count,
+            .notInstalled: notInstalledCount,
+            .installed: installedCount,
+            .updates: updatesCount
+        ]
+        let chipList = StudioStoreScope.allCases.map { item in
             MCFilterChip(
                 id: item.rawValue,
                 titleKey: item.titleKey,
-                count: baseApps.filter { state(for: $0).matches(item) }.count
+                count: scopeCounts[item, default: 0]
             )
         }
+        return StoreCatalogSummary(
+            chips: chipList,
+            installedCount: installedCount,
+            updatesCount: updatesCount,
+            visibleEntries: visibleEntries
+        )
     }
 
     var body: some View {
         @Bindable var navState = navState
+        let installedMap = installedByBundleID
+        let summary = computeSummary(installedByID: installedMap)
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: MCSpacing.medium) {
-                telemetryStrip
+                telemetryStrip(installed: summary.installedCount, updates: summary.updatesCount)
                 MCCommandSearchBar(
                     text: $navState.searchText,
                     promptKey: "studio.store.searchPrompt",
-                    chips: chips,
+                    chips: summary.chips,
                     selection: $scope
                 ) {
                     Button {
@@ -165,7 +211,7 @@ struct StudioStoreView: View {
             .padding(.horizontal, MCSpacing.xLarge)
             .padding(.vertical, MCSpacing.medium)
             Divider().opacity(0.5)
-            content
+            content(visibleEntries: summary.visibleEntries, installedByID: installedMap)
         }
         .background { MCCanvasBackdrop(tone: .info) }
         .task { await checkConnectivity(resolveSources: false) }
@@ -177,10 +223,8 @@ struct StudioStoreView: View {
         }
     }
 
-    private var telemetryStrip: some View {
+    private func telemetryStrip(installed: Int, updates: Int) -> some View {
         let enabled = storeVM.sourcesList.filter(\.isEnabled).count
-        let installed = baseApps.filter { state(for: $0) != .notInstalled }.count
-        let updates = baseApps.filter { state(for: $0) == .newer }.count
         let columns = [GridItem(.adaptive(minimum: 140), spacing: MCSpacing.small)]
         return LazyVGrid(columns: columns, spacing: MCSpacing.small) {
             MCTelemetryTile(metric: MCMetric(
@@ -203,7 +247,10 @@ struct StudioStoreView: View {
     }
 
     @ViewBuilder
-    private var content: some View {
+    private func content(
+        visibleEntries: [(entry: SourceAppsData, state: StudioCatalogState)],
+        installedByID: [String: PlayApp]
+    ) -> some View {
         if isInitialLoading {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if isConnected == false {
@@ -238,7 +285,7 @@ struct StudioStoreView: View {
                         .buttonStyle(.mcSecondary)
                 }
             }
-        } else if visibleApps.isEmpty {
+        } else if visibleEntries.isEmpty {
             MCEmptyState(
                 systemImage: "line.3.horizontal.decrease.circle",
                 titleKey: "studio.library.noMatches.title",
@@ -248,13 +295,19 @@ struct StudioStoreView: View {
         } else {
             ScrollView {
                 LazyVStack(spacing: MCSpacing.xxSmall) {
-                    ForEach(visibleApps, id: \.self) { entry in
+                    ForEach(visibleEntries, id: \.entry) { item in
                         StudioCatalogRow(
-                            entry: entry,
-                            state: state(for: entry),
-                            isSelected: navState.selectedStoreApp == entry,
-                            onSelect: { navState.selectedStoreApp = entry },
-                            onDownload: { startDownload(for: entry) }
+                            entry: item.entry,
+                            state: item.state,
+                            isSelected: navState.selectedStoreApp == item.entry,
+                            onSelect: { navState.selectedStoreApp = item.entry },
+                            onDownload: {
+                                startDownload(
+                                    for: item.entry,
+                                    catalogState: item.state,
+                                    installedByID: installedByID
+                                )
+                            }
                         )
                     }
                 }
@@ -277,14 +330,18 @@ struct StudioStoreView: View {
         }
     }
 
-    private func startDownload(for entry: SourceAppsData) {
+    private func startDownload(
+        for entry: SourceAppsData,
+        catalogState: StudioCatalogState? = nil,
+        installedByID: [String: PlayApp]? = nil
+    ) {
         guard let url = URL(string: entry.link) else { return }
         guard !downloadVM.inProgress else {
             PlayCoverDiagnostics.reportError(PlayCoverError.waitDownload)
             return
         }
-        let catalogState = state(for: entry)
-        let warning: String? = catalogState == .notInstalled ? nil : catalogState.titleKey
+        let resolvedState = catalogState ?? state(for: entry, installedByID: installedByID ?? installedByBundleID)
+        let warning: String? = resolvedState == .notInstalled ? nil : resolvedState.titleKey
         let deps = dependencies
         Task {
             let resolvedURL = await RedirectHandler.resolveDirectDownloadURL(for: url)

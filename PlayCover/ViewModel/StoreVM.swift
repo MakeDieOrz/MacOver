@@ -62,11 +62,15 @@ class StoreVM {
     }
 
     func updateSourcesApps() {
-        sourcesApps.removeAll()
-        let enabledSources: [SourceJSON] = getEnabledSources()
+        var nextApps: [SourceAppsData] = []
+        var seenBundleIDs: Set<String> = []
+        let enabledSources = getEnabledSources()
         for source in enabledSources {
-            appendSourceData(source)
+            for app in source.data where seenBundleIDs.insert(app.bundleID).inserted {
+                nextApps.append(app)
+            }
         }
+        sourcesApps = nextApps
     }
 
     //
@@ -145,22 +149,42 @@ class StoreVM {
 
             let snapshot = sourcesList.map { (id: $0.id, source: $0.source) }
             sourcesData.removeAll()
-
             for item in snapshot {
-                if Task.isCancelled { return }
                 updateSourceStatus(id: item.id, status: .checking)
-                let (sourceJson, sourceState) = await getSourceData(
-                    sourceLink: item.source,
-                    sourceId: item.id,
-                    isConnected: isConnected
-                )
-                if Task.isCancelled { return }
-                guard sourcesList.contains(where: { $0.id == item.id }) else { continue }
-                updateSourceStatus(id: item.id, status: sourceState)
+            }
+
+            let fetched = await withTaskGroup(
+                of: (Int, UUID, SourceJSON?, SourceValidation).self
+            ) { group -> [(Int, UUID, SourceJSON?, SourceValidation)] in
+                for (index, item) in snapshot.enumerated() {
+                    group.addTask { [item] in
+                        let (sourceJson, sourceState) = await Self.fetchAndValidateSource(
+                            url: Self.normalizeSourceURL(item.source),
+                            sourceId: item.id,
+                            isConnected: isConnected
+                        )
+                        return (index, item.id, sourceJson, sourceState)
+                    }
+                }
+                var collected: [(Int, UUID, SourceJSON?, SourceValidation)] = []
+                collected.reserveCapacity(snapshot.count)
+                for await result in group {
+                    collected.append(result)
+                }
+                return collected.sorted { $0.0 < $1.0 }
+            }
+            if Task.isCancelled { return }
+
+            var nextSourcesData: [SourceJSON] = []
+            nextSourcesData.reserveCapacity(fetched.count)
+            for (_, id, sourceJson, sourceState) in fetched {
+                guard sourcesList.contains(where: { $0.id == id }) else { continue }
+                updateSourceStatus(id: id, status: sourceState)
                 if sourceState == .valid, let sourceJson {
-                    sourcesData.append(sourceJson)
+                    nextSourcesData.append(sourceJson)
                 }
             }
+            sourcesData = nextSourcesData
         }
     }
 
@@ -229,10 +253,11 @@ class StoreVM {
     }
 
     static func fetchAndValidateSource(
-        url: URL,
+        url: URL?,
         sourceId: UUID = UUID(),
         isConnected: Bool? = nil
     ) async -> (SourceJSON?, SourceValidation) {
+        guard let url else { return (nil, .badurl) }
         let dataToDecode: Data
         if url.isFileURL {
             do {
@@ -287,21 +312,6 @@ class StoreVM {
     }
 
     //
-    private func getSourceData(
-        sourceLink: String,
-        sourceId: UUID,
-        isConnected: Bool
-    ) async -> (SourceJSON?, SourceValidation) {
-        guard let url = Self.normalizeSourceURL(sourceLink) else { return (nil, .badurl) }
-        return await Self.fetchAndValidateSource(url: url, sourceId: sourceId, isConnected: isConnected)
-    }
-
-    //
-    private func appendSourceData(_ source: SourceJSON) {
-        for app in source.data where !sourcesApps.contains(where: { $0.bundleID == app.bundleID }) {
-            sourcesApps.append(app)
-        }
-    }
 
 }
 

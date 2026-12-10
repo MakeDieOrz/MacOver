@@ -7,6 +7,7 @@
 //
 
 import SwiftUI
+import Synchronization
 
 struct MCGlassModifier<GlassShape: InsettableShape>: ViewModifier {
     @Environment(\.colorSchemeContrast) private var contrast
@@ -129,7 +130,12 @@ extension View {
 
 /// Resolves a localization key against the bundle matching SwiftUI's `\.locale`
 /// (Foundation would otherwise fall back to the process language).
-enum MCLocalizer {
+nonisolated enum MCLocalizer {
+    private static let mainBundle = Bundle.main
+    private static let mainLocalizations = Bundle.main.localizations
+    private static let defaultPreferredLocalization = Bundle.main.preferredLocalizations.first
+    private static let bundleCache = Mutex<[String: Bundle]>([:])
+
     static func localized(_ key: String, locale: Locale) -> String {
         bundle(for: locale).localizedString(forKey: key, value: nil, table: nil)
     }
@@ -149,28 +155,58 @@ enum MCLocalizer {
     }
 
     private static func bundle(for locale: Locale) -> Bundle {
-        let main = Bundle.main
-        guard let language = Bundle.preferredLocalizations(
-            from: main.localizations,
-            forPreferences: [locale.identifier]
-        ).first,
-            language != main.preferredLocalizations.first,
-            let path = main.path(forResource: language, ofType: "lproj"),
-            let bundle = Bundle(path: path) else {
-            return main
+        let key = locale.identifier
+        return bundleCache.withLock { cache in
+            if let existing = cache[key] {
+                return existing
+            }
+            let resolved: Bundle
+            if let language = Bundle.preferredLocalizations(
+                from: mainLocalizations,
+                forPreferences: [key]
+            ).first,
+               language != defaultPreferredLocalization,
+               let path = mainBundle.path(forResource: language, ofType: "lproj"),
+               let lprojBundle = Bundle(path: path) {
+                resolved = lprojBundle
+            } else {
+                resolved = mainBundle
+            }
+            if cache.count >= 64 {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[key] = resolved
+            return resolved
         }
-        return bundle
     }
 }
 
 /// Numeric formatting for telemetry readouts.
-enum MCTelemetryFormatter {
+nonisolated enum MCTelemetryFormatter {
+    private static let units = ["B", "KB", "MB", "GB", "TB", "PB"]
+
     static func bytes(_ count: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(min(count, UInt64(Int64.max))), countStyle: .memory)
+        formatScaled(count, base: 1024.0)
     }
 
     static func fileBytes(_ count: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(min(count, UInt64(Int64.max))), countStyle: .file)
+        formatScaled(count, base: 1000.0)
+    }
+
+    private static func formatScaled(_ count: UInt64, base: Double) -> String {
+        if count < UInt64(base) {
+            return "\(count) B"
+        }
+        var value = Double(count)
+        var unitIdx = 0
+        while value >= base && unitIdx < units.count - 1 {
+            value /= base
+            unitIdx += 1
+        }
+        if value >= 100.0 {
+            return String(format: "%.0f %@", value, units[unitIdx])
+        }
+        return String(format: "%.1f %@", value, units[unitIdx])
     }
 
     static func rate(_ bytesPerSec: UInt64) -> String {

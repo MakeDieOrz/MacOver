@@ -43,7 +43,8 @@ public enum ProcessRusageSampler {
         pid: Int32,
         previous: PreviousProcessSample?,
         spoofedRamBytes: UInt64,
-        now: Date = Date()
+        now: Date = Date(),
+        includeSocketCount: Bool = false
     ) -> (metrics: ProcessTier0Metrics, current: PreviousProcessSample)? {
         guard pid > 0 else { return nil }
 
@@ -124,7 +125,7 @@ public enum ProcessRusageSampler {
             neuralFootprintBytes: rusage.ri_neural_footprint,
             interruptWakeupsPerSec: irqWakeupsPerSec,
             idleWakeupsPerSec: idleWakeupsPerSec,
-            activeSocketCount: sampleSocketCount(pid: pid)
+            activeSocketCount: includeSocketCount ? sampleSocketCount(pid: pid) : nil
         )
 
         let current = PreviousProcessSample(

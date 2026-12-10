@@ -106,10 +106,15 @@ extension MCWorkspaceModuleDescriptor {
 }
 
 private struct StudioRailFooter: View {
+    @Environment(PlayCoverDependencies.self) private var dependencies
     @Environment(AppNavigationState.self) private var navState
     @Environment(\.mcRailExpanded) private var isExpanded
 
-    @State private var vphoneReport: MCHostPreflightReport?
+    @State private var hadShownSetupSheet = false
+
+    private var vphoneReport: MCHostPreflightReport? {
+        dependencies.containerRuntime.preflightReport
+    }
 
     private var runtimeTone: MCTone {
         guard let vphoneReport else { return .neutral }
@@ -143,8 +148,9 @@ private struct StudioRailFooter: View {
         .frame(maxWidth: .infinity)
         .task(id: navState.isRuntimeSetupShown) {
             guard !ProcessInfo.isRunningUnitTests else { return }
-            let service = MCHostPreflightService()
-            vphoneReport = await service.check(runCLIPreflight: false)
+            let shouldForce = hadShownSetupSheet && !navState.isRuntimeSetupShown
+            hadShownSetupSheet = navState.isRuntimeSetupShown
+            await dependencies.containerRuntime.refreshPreflightIfNeeded(force: shouldForce)
         }
     }
 

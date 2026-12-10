@@ -7,6 +7,7 @@
 //
 
 import AppKit
+import ImageIO
 import PlayCoverCore
 import PlayCoverNetwork
 import SwiftUI
@@ -91,6 +92,102 @@ enum StudioTrafficModel {
     static func allowRule(for host: String) -> String { "@@||\(host)^" }
     static func mitmRule(for host: String) -> String { "DOMAIN-SUFFIX,\(host),MITM" }
     static func noMitmRule(for host: String) -> String { "DOMAIN-SUFFIX,\(host),NO-MITM" }
+
+    static func filterCounts(for entries: [MITMCaptureEntry]) -> [StudioTrafficFilter: Int] {
+        var decrypted = 0
+        var direct = 0
+        var rewritten = 0
+        var blocked = 0
+        var websocket = 0
+        var tunnel = 0
+        var error = 0
+        for entry in entries {
+            switch entry.disposition {
+            case .decrypted, .forwarded:
+                decrypted += 1
+            case .rewritten:
+                decrypted += 1
+                rewritten += 1
+            case .redirected:
+                decrypted += 1
+                rewritten += 1
+            case .direct:
+                direct += 1
+            case .mocked:
+                rewritten += 1
+            case .blocked, .mocked200:
+                blocked += 1
+            case .tunnel:
+                tunnel += 1
+            case .error:
+                error += 1
+            }
+            if entry.isMetadataOnly && entry.disposition != .direct {
+                direct += 1
+            }
+            if !entry.appliedMutations.isEmpty
+                && entry.disposition != .rewritten
+                && entry.disposition != .redirected
+                && entry.disposition != .mocked {
+                rewritten += 1
+            }
+            if entry.isWebSocket {
+                websocket += 1
+            }
+        }
+        return [
+            .all: entries.count,
+            .decrypted: decrypted,
+            .direct: direct,
+            .rewritten: rewritten,
+            .blocked: blocked,
+            .websocket: websocket,
+            .tunnel: tunnel,
+            .error: error
+        ]
+    }
+}
+
+private final class StudioTrafficFilterMemo {
+    private var lastCount: Int = -1
+    private var lastFirstID: UUID?
+    private var lastLastID: UUID?
+    private var lastRevision: UInt64 = 0
+    private var lastFilter: StudioTrafficFilter = .all
+    private var lastQuery: String = ""
+    private var cachedVisible: [MITMCaptureEntry] = []
+    private var cachedCounts: [StudioTrafficFilter: Int] = [:]
+    private var countsValid = false
+
+    func resolve(
+        entries: [MITMCaptureEntry],
+        revision: UInt64 = 0,
+        filter: StudioTrafficFilter,
+        query: String
+    ) -> (visible: [MITMCaptureEntry], counts: [StudioTrafficFilter: Int]) {
+        let count = entries.count
+        let firstID = entries.first?.id
+        let lastID = entries.last?.id
+        let entriesSame = revision == lastRevision
+            && count == lastCount
+            && firstID == lastFirstID
+            && lastID == lastLastID
+        if !entriesSame || !countsValid {
+            cachedCounts = StudioTrafficModel.filterCounts(for: entries)
+            countsValid = true
+        }
+        if entriesSame && filter == lastFilter && query == lastQuery {
+            return (cachedVisible, cachedCounts)
+        }
+        lastRevision = revision
+        lastCount = count
+        lastFirstID = firstID
+        lastLastID = lastID
+        lastFilter = filter
+        lastQuery = query
+        cachedVisible = StudioTrafficModel.filtered(entries, filter: filter, query: query)
+        return (cachedVisible, cachedCounts)
+    }
 }
 
 /// Table + detail for a list of captured entries.
@@ -101,6 +198,7 @@ struct StudioTrafficBrowser: View {
     @Environment(PlayCoverDependencies.self) private var dependencies
 
     let entries: [MITMCaptureEntry]
+    var captureRevision: UInt64 = 0
     /// When non-nil, clear/export act on this app's capture store.
     var bundleID: String?
     var compact = false
@@ -110,20 +208,29 @@ struct StudioTrafficBrowser: View {
     @State private var selectedID: MITMCaptureEntry.ID?
     @State private var showClearConfirm = false
     @State private var replayTarget: MITMCaptureEntry?
+    @State private var filterMemo = StudioTrafficFilterMemo()
 
     var body: some View {
-        let visible = StudioTrafficModel.filtered(
-            entries,
-            filter: StudioTrafficFilter(rawValue: filter) ?? .all,
+        let activeFilter = StudioTrafficFilter(rawValue: filter) ?? .all
+        let memoized = filterMemo.resolve(
+            entries: entries,
+            revision: captureRevision,
+            filter: activeFilter,
             query: query
         )
+        let visible = memoized.visible
         let selectedEntry = visible.first { $0.id == selectedID }
+        let chipCounts = memoized.counts
         VStack(spacing: 0) {
             MCCommandSearchBar(
                 text: $query,
                 promptKey: "mitm.monitor.search",
                 chips: StudioTrafficFilter.allCases.map { item in
-                    MCFilterChip(id: item.rawValue, titleKey: item.titleKey, count: entries.filter(item.matches).count)
+                    MCFilterChip(
+                        id: item.rawValue,
+                        titleKey: item.titleKey,
+                        count: chipCounts[item, default: 0]
+                    )
                 },
                 selection: $filter
             ) {
@@ -404,6 +511,10 @@ struct StudioTrafficDetail: View {
 
     @State private var tab: StudioTrafficDetailTab = .request
     @State private var showHex = false
+    @State private var decodedKey: String = ""
+    @State private var decodedFormatted: FormattedHTTPBody?
+    @State private var decodedHex: String?
+    @State private var decodedPreviewImage: NSImage?
 
     init(
         entry: MITMCaptureEntry?,
@@ -419,12 +530,13 @@ struct StudioTrafficDetail: View {
         if let entry {
             let queryItems = MITMQueryParser.queryItems(for: entry.urlString)
             let visibleTabs = availableTabs(for: entry, queryCount: queryItems.count)
+            let baseKey = "\(entry.id.uuidString)-\(tab.rawValue)"
             VStack(alignment: .leading, spacing: 0) {
                 detailHeader(entry: entry, visibleTabs: visibleTabs)
                 Divider().opacity(0.5)
                 ScrollView {
                     VStack(alignment: .leading, spacing: MCSpacing.medium) {
-                        detailBody(entry: entry, queryItems: queryItems)
+                        detailBody(entry: entry, queryItems: queryItems, baseKey: baseKey)
                     }
                     .padding(MCSpacing.medium)
                 }
@@ -434,8 +546,93 @@ struct StudioTrafficDetail: View {
                     tab = .request
                 }
             }
+            .task(id: "\(baseKey)-\(showHex)") {
+                await decodeCurrentTabPayload(entry: entry, baseKey: baseKey)
+            }
         } else {
             MCEmptyState(systemImage: "doc.text.magnifyingglass", titleKey: "mitm.monitor.selectTitle", tone: .neutral)
+        }
+    }
+
+    private func decodeCurrentTabPayload(entry: MITMCaptureEntry, baseKey: String) async {
+        let activeTab = tab
+        guard activeTab == .request || activeTab == .response else { return }
+        let rawData = (activeTab == .request) ? entry.requestBody : entry.responseBody
+        let rawHeaders = (activeTab == .request) ? entry.requestHeaders : entry.responseHeaders
+        guard let rawData, !rawData.isEmpty else {
+            decodedKey = baseKey
+            decodedFormatted = nil
+            decodedHex = nil
+            decodedPreviewImage = nil
+            return
+        }
+
+        let needFormatted = (decodedKey != baseKey)
+        let needHex = showHex && (decodedKey != baseKey || decodedHex == nil)
+        let isResponseTab = (activeTab == .response)
+        let needsImageDecode = isResponseTab && needFormatted && (
+            HTTPBodyDecoder.headerValue(named: "content-type", in: rawHeaders)?
+                .lowercased()
+                .contains("image/") == true
+        )
+
+        guard needFormatted || needHex else { return }
+
+        let result = await Task.detached(priority: .userInitiated) {
+            let inlineDisplayCharCap = 65_536
+            let hexPreviewSlice = rawData.count > inlineDisplayCharCap
+                ? Data(rawData.prefix(inlineDisplayCharCap))
+                : rawData
+            let formatted: FormattedHTTPBody?
+            if needFormatted {
+                let rawFormatted = HTTPBodyDecoder.formatDisplayText(rawData, headers: rawHeaders)
+                if rawFormatted.text.count > inlineDisplayCharCap {
+                    let cappedText = String(rawFormatted.text.prefix(inlineDisplayCharCap))
+                        + "\n… [display truncated at 65,536 chars]"
+                    let updatedDecoded = DecodedHTTPBody(
+                        data: rawFormatted.decoded.data,
+                        appliedEncodings: rawFormatted.decoded.appliedEncodings,
+                        outputTruncated: true,
+                        decodingFailed: rawFormatted.decoded.decodingFailed
+                    )
+                    formatted = FormattedHTTPBody(
+                        text: cappedText,
+                        isHex: rawFormatted.isHex,
+                        decoded: updatedDecoded
+                    )
+                } else {
+                    formatted = rawFormatted
+                }
+            } else {
+                formatted = nil
+            }
+            let hex = needHex ? HTTPBodyDecoder.hexString(for: hexPreviewSlice) : nil
+            let decodedCG: CGImage?
+            if needsImageDecode, let source = CGImageSourceCreateWithData(rawData as CFData, nil) {
+                decodedCG = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            } else {
+                decodedCG = nil
+            }
+            return (formatted, hex, decodedCG)
+        }.value
+
+        guard !Task.isCancelled else { return }
+        if needFormatted {
+            decodedFormatted = result.0
+            if let cgImage = result.2 {
+                decodedPreviewImage = NSImage(
+                    cgImage: cgImage,
+                    size: NSSize(width: cgImage.width, height: cgImage.height)
+                )
+            } else if needsImageDecode {
+                decodedPreviewImage = NSImage(data: rawData)
+            } else {
+                decodedPreviewImage = nil
+            }
+            decodedHex = result.1
+            decodedKey = baseKey
+        } else if needHex {
+            decodedHex = result.1
         }
     }
 
@@ -513,7 +710,12 @@ struct StudioTrafficDetail: View {
     }
 
     @ViewBuilder
-    private func detailBody(entry: MITMCaptureEntry, queryItems: [NetworkQueryParam]) -> some View {
+    private func detailBody(
+        entry: MITMCaptureEntry,
+        queryItems: [NetworkQueryParam],
+        baseKey: String
+    ) -> some View {
+        let isCacheReady = (decodedKey == baseKey)
         if entry.isMetadataOnly {
             MCNoteRow("studio.traffic.metadataOnlyBanner", tone: .info)
         }
@@ -521,20 +723,22 @@ struct StudioTrafficDetail: View {
         case .request:
             headers(entry.requestHeaders)
             bodySection(
-                data: entry.requestBody,
-                headers: entry.requestHeaders,
-                truncated: entry.requestBodyTruncated
+                hasData: entry.requestBody?.isEmpty == false,
+                truncated: entry.requestBodyTruncated,
+                formatted: isCacheReady ? decodedFormatted : nil,
+                hexText: isCacheReady ? decodedHex : nil
             )
         case .response:
             if let error = entry.errorDescription, !error.isEmpty {
                 MCNoteRow(verbatim: error, tone: .critical)
             }
             headers(entry.responseHeaders)
-            imagePreviewIfApplicable(data: entry.responseBody, headers: entry.responseHeaders)
+            imagePreviewIfApplicable(image: isCacheReady ? decodedPreviewImage : nil)
             bodySection(
-                data: entry.responseBody,
-                headers: entry.responseHeaders,
-                truncated: entry.responseBodyTruncated
+                hasData: entry.responseBody?.isEmpty == false,
+                truncated: entry.responseBodyTruncated,
+                formatted: isCacheReady ? decodedFormatted : nil,
+                hexText: isCacheReady ? decodedHex : nil
             )
         case .query:
             querySection(queryItems)
@@ -568,9 +772,8 @@ struct StudioTrafficDetail: View {
     }
 
     @ViewBuilder
-    private func imagePreviewIfApplicable(data: Data?, headers: [String: String]) -> some View {
-        let contentType = HTTPBodyDecoder.headerValue(named: "content-type", in: headers)?.lowercased() ?? ""
-        if contentType.contains("image/"), let data, let image = NSImage(data: data) {
+    private func imagePreviewIfApplicable(image: NSImage?) -> some View {
+        if let image {
             VStack(alignment: .leading, spacing: MCSpacing.xxSmall) {
                 Text("studio.traffic.imagePreview")
                     .font(MCTypography.eyebrow)
@@ -638,45 +841,55 @@ struct StudioTrafficDetail: View {
             if frames.isEmpty {
                 MCNoteRow("studio.traffic.ws.empty")
             } else {
-                ForEach(frames) { frame in
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: MCSpacing.xSmall) {
-                            Image(
-                                systemName: frame.direction == .outbound
-                                    ? "arrow.up.circle.fill"
-                                    : "arrow.down.circle.fill"
-                            )
-                            .foregroundStyle(frame.direction == .outbound ? MCTone.info.color : MCTone.positive.color)
-                            MCStatusPill(
-                                verbatim: "op:\(frame.opcode) · \(frame.payloadSize) B",
-                                tone: .neutral,
-                                compact: true
-                            )
-                            Spacer(minLength: 0)
-                            Text(verbatim: frame.timestamp.formatted(date: .omitted, time: .standard))
-                                .font(MCTypography.captionMono)
-                                .foregroundStyle(.tertiary)
+                LazyVStack(alignment: .leading, spacing: MCSpacing.xSmall) {
+                    ForEach(frames) { frame in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: MCSpacing.xSmall) {
+                                Image(
+                                    systemName: frame.direction == .outbound
+                                        ? "arrow.up.circle.fill"
+                                        : "arrow.down.circle.fill"
+                                )
+                                .foregroundStyle(
+                                    frame.direction == .outbound
+                                        ? MCTone.info.color
+                                        : MCTone.positive.color
+                                )
+                                MCStatusPill(
+                                    verbatim: "op:\(frame.opcode) · \(frame.payloadSize) B",
+                                    tone: .neutral,
+                                    compact: true
+                                )
+                                Spacer(minLength: 0)
+                                Text(verbatim: frame.timestamp.formatted(date: .omitted, time: .standard))
+                                    .font(MCTypography.captionMono)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            if let text = frame.previewText, !text.isEmpty {
+                                Text(verbatim: text)
+                                    .font(MCTypography.captionMono)
+                                    .textSelection(.enabled)
+                            } else if !frame.payloadHex.isEmpty {
+                                Text(verbatim: frame.payloadHex)
+                                    .font(MCTypography.captionMono)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        if let text = frame.previewText, !text.isEmpty {
-                            Text(verbatim: text)
-                                .font(MCTypography.captionMono)
-                                .textSelection(.enabled)
-                        } else if !frame.payloadHex.isEmpty {
-                            Text(verbatim: frame.payloadHex)
-                                .font(MCTypography.captionMono)
-                                .foregroundStyle(.secondary)
-                        }
+                        .padding(MCSpacing.xSmall)
+                        .mcSurface(.sunken, cornerRadius: MCRadius.control)
                     }
-                    .padding(MCSpacing.xSmall)
-                    .mcSurface(.sunken, cornerRadius: MCRadius.control)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func bodySection(data: Data?, headers: [String: String], truncated: Bool) -> some View {
-        let formatted = data.flatMap { $0.isEmpty ? nil : HTTPBodyDecoder.formatDisplayText($0, headers: headers) }
+    private func bodySection(
+        hasData: Bool,
+        truncated: Bool,
+        formatted: FormattedHTTPBody?,
+        hexText: String?
+    ) -> some View {
         VStack(alignment: .leading, spacing: MCSpacing.xSmall) {
             HStack(spacing: MCSpacing.small) {
                 Text("mitm.monitor.body").font(MCTypography.eyebrow).textCase(.uppercase).foregroundStyle(.secondary)
@@ -687,7 +900,7 @@ struct StudioTrafficDetail: View {
                     MCStatusPill("mitm.monitor.truncated", tone: .caution, compact: true)
                 }
                 Spacer(minLength: 0)
-                if formatted != nil {
+                if hasData {
                     Picker("", selection: $showHex) {
                         Text("mitm.monitor.body.decoded").tag(false)
                         Text("mitm.monitor.body.rawHex").tag(true)
@@ -697,13 +910,20 @@ struct StudioTrafficDetail: View {
                     .fixedSize()
                 }
             }
-            if let data, let formatted {
-                Text(verbatim: showHex ? HTTPBodyDecoder.hexString(for: data) : formatted.text)
-                    .font(.system(size: 11, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(MCSpacing.small)
-                    .mcSurface(.sunken, cornerRadius: MCRadius.control)
+            if hasData {
+                if let textToShow = showHex ? hexText : formatted?.text {
+                    Text(verbatim: textToShow)
+                        .font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(MCSpacing.small)
+                        .mcSurface(.sunken, cornerRadius: MCRadius.control)
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(MCSpacing.small)
+                }
             } else {
                 Text("mitm.monitor.emptyBody").font(.caption).foregroundStyle(.tertiary)
             }

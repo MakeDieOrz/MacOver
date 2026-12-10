@@ -30,7 +30,35 @@ public enum IPSCrashReportParser {
         }
     }
 
+    private struct CachedReportEntry: Sendable {
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let fileSize: Int64
+        let inode: UInt64
+        let summary: IPSCrashSummary?
+    }
+
     private static let formatterLock = Mutex<TimestampFormatters>(TimestampFormatters())
+    private static let reportCache = Mutex<[String: CachedReportEntry]>([:])
+    private static let maxReportCacheEntries = 256
+
+    public static func clearCache() {
+        reportCache.withLock { $0.removeAll() }
+    }
+
+    private static func fileIdentity(
+        at url: URL
+    ) -> (mtimeSec: Int, mtimeNsec: Int, size: Int64, inode: UInt64)? {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return nil }
+        return (
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            size: st.st_size,
+            inode: UInt64(st.st_ino)
+        )
+    }
+
     public static func defaultReportsDirectory() -> URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
@@ -50,25 +78,43 @@ public enum IPSCrashReportParser {
             return []
         }
 
-        let ipsFiles = urls
-            .filter { $0.pathExtension.lowercased() == "ips" }
-            .sorted { lhs, rhs in
-                let lRes = try? lhs.resourceValues(forKeys: [.contentModificationDateKey])
-                let rRes = try? rhs.resourceValues(forKeys: [.contentModificationDateKey])
-                let lDate = lRes?.contentModificationDate ?? .distantPast
-                let rDate = rRes?.contentModificationDate ?? .distantPast
-                return lDate > rDate
+        let ipsFilesWithDates: [(url: URL, mdate: Date)] = urls
+            .compactMap { url in
+                guard url.pathExtension.lowercased() == "ips" else { return nil }
+                let mdate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate ?? .distantPast
+                return (url, mdate)
             }
+            .sorted { $0.mdate > $1.mdate }
 
         var results: [IPSCrashSummary] = []
         let scanCap = max(limit * 4, 40)
-        for url in ipsFiles.prefix(scanCap) {
+        for item in ipsFilesWithDates.prefix(scanCap) {
+            let url = item.url
+            let identity = fileIdentity(at: url)
+            if let identity,
+               let cached = reportCache.withLock({ $0[url.path] }),
+               cached.mtimeSec == identity.mtimeSec,
+               cached.mtimeNsec == identity.mtimeNsec,
+               cached.fileSize == identity.size,
+               cached.inode == identity.inode {
+                guard let summary = cached.summary else { continue }
+                if let bundleID, !bundleID.isEmpty, summary.bundleID != bundleID {
+                    continue
+                }
+                results.append(summary)
+                if results.count >= max(1, limit) {
+                    break
+                }
+                continue
+            }
+
             if let bundleID, !bundleID.isEmpty,
                let headerBundleID = readHeaderBundleID(at: url),
                headerBundleID != bundleID {
                 continue
             }
-            guard let summary = parseReport(at: url) else { continue }
+            guard let summary = parseReport(at: url, knownIdentity: identity) else { continue }
             if let bundleID, !bundleID.isEmpty, summary.bundleID != bundleID {
                 continue
             }
@@ -109,15 +155,48 @@ public enum IPSCrashReportParser {
     }
 
     public static func parseReport(at url: URL) -> IPSCrashSummary? {
-        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
-              let rawText = String(data: data, encoding: .utf8) else {
+        parseReport(at: url, knownIdentity: fileIdentity(at: url))
+    }
+
+    private static func parseReport(
+        at url: URL,
+        knownIdentity: (mtimeSec: Int, mtimeNsec: Int, size: Int64, inode: UInt64)?
+    ) -> IPSCrashSummary? {
+        if let identity = knownIdentity,
+           let cached = reportCache.withLock({ $0[url.path] }),
+           cached.mtimeSec == identity.mtimeSec,
+           cached.mtimeNsec == identity.mtimeNsec,
+           cached.fileSize == identity.size,
+           cached.inode == identity.inode {
+            return cached.summary
+        }
+        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else {
             return nil
         }
-        return parseReport(text: rawText, filePath: url.path)
+        let summary = parseReport(data: data, filePath: url.path)
+        if let identity = knownIdentity {
+            reportCache.withLock { cache in
+                if cache.count >= maxReportCacheEntries {
+                    cache.removeAll(keepingCapacity: true)
+                }
+                cache[url.path] = CachedReportEntry(
+                    mtimeSec: identity.mtimeSec,
+                    mtimeNsec: identity.mtimeNsec,
+                    fileSize: identity.size,
+                    inode: identity.inode,
+                    summary: summary
+                )
+            }
+        }
+        return summary
     }
 
     public static func parseReport(text: String, filePath: String) -> IPSCrashSummary? {
-        let (header, body) = splitTwoPartIPS(text)
+        parseReport(data: Data(text.utf8), filePath: filePath)
+    }
+
+    private static func parseReport(data: Data, filePath: String) -> IPSCrashSummary? {
+        let (header, body) = splitTwoPartIPS(data)
         guard !body.isEmpty else { return nil }
 
         let headerBundle = header["bundleID"] as? String
@@ -174,20 +253,19 @@ public enum IPSCrashReportParser {
         )
     }
 
-    private static func splitTwoPartIPS(_ text: String) -> ([String: Any], [String: Any]) {
-        if let newlineIndex = text.firstIndex(of: "\n") {
-            let firstLine = String(text[..<newlineIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let afterNewline = text.index(after: newlineIndex)
-            let remainder = String(text[afterNewline...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if let headerData = firstLine.data(using: .utf8),
-               let bodyData = remainder.data(using: .utf8),
-               let headerObj = try? JSONSerialization.jsonObject(with: headerData) as? [String: Any],
-               let bodyObj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any] {
+    private static func splitTwoPartIPS(_ data: Data) -> ([String: Any], [String: Any]) {
+        if let newlineIndex = data.firstIndex(of: 0x0A) {
+            let headerSlice = data[..<newlineIndex]
+            let afterNewline = data.index(after: newlineIndex)
+            let bodySlice = data[afterNewline...]
+            if !headerSlice.isEmpty,
+               !bodySlice.isEmpty,
+               let headerObj = try? JSONSerialization.jsonObject(with: headerSlice) as? [String: Any],
+               let bodyObj = try? JSONSerialization.jsonObject(with: bodySlice) as? [String: Any] {
                 return (headerObj, bodyObj)
             }
         }
-        if let wholeData = text.data(using: .utf8),
-           let wholeObj = try? JSONSerialization.jsonObject(with: wholeData) as? [String: Any] {
+        if let wholeObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             return ([:], wholeObj)
         }
         return ([:], [:])

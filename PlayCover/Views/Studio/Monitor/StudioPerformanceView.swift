@@ -46,8 +46,9 @@ struct StudioPerformanceView: View {
 
     var body: some View {
         let store = dependencies.telemetryStore
-        let snapshot = store.snapshot(for: bundleID)
-        let history = Array(store.history(for: bundleID).suffix(120))
+        let channel = store.channel(for: bundleID)
+        let snapshot = channel.snapshot
+        let history = Array(channel.history.suffix(120))
         Group {
             if let snapshot, snapshot.pid != nil {
                 ScrollView {

@@ -1,8 +1,10 @@
-import Darwin
+import CoreGraphics
 import CryptoKit
+import Darwin
 import Foundation
 import Observation
 import PlayCoverCore
+import PlayCoverMCP
 import Synchronization
 import Testing
 @testable import PlayCover
@@ -2540,6 +2542,187 @@ struct ArchitectureAndHostTests {
             let path = dir.appendingPathComponent(name).path
             #expect(FileManager.default.fileExists(atPath: path), "Should keep \(name)")
         }
+    }
+
+    @Test
+    func wave2ASafeIPAExtractorParallelAndPackIPABackRoundtrip() throws {
+        let fm = FileManager.default
+        let stageRoot = tempDir.appendingPathComponent("PackStage-\(UUID().uuidString)", isDirectory: true)
+        let payloadDir = stageRoot.appendingPathComponent("Payload", isDirectory: true)
+        let appDir = payloadDir.appendingPathComponent("SampleGame.app", isDirectory: true)
+        let frameworksDir = appDir.appendingPathComponent("Frameworks", isDirectory: true)
+        try fm.createDirectory(at: frameworksDir, withIntermediateDirectories: true)
+
+        var fakeMachO = Data([0xCF, 0xFA, 0xED, 0xFE])
+        fakeMachO.append(Data(repeating: 0x1F, count: 4096))
+        let execURL = appDir.appendingPathComponent("SampleGame")
+        try fakeMachO.write(to: execURL)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
+
+        var fakeDylib = Data([0xCF, 0xFA, 0xED, 0xFE])
+        fakeDylib.append(Data(repeating: 0xAA, count: 2048))
+        let dylibURL = frameworksDir.appendingPathComponent("Helper.dylib")
+        try fakeDylib.write(to: dylibURL)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dylibURL.path)
+
+        let infoData = Data("<?xml version=\"1.0\"?><plist><dict></dict></plist>".utf8)
+        let infoURL = appDir.appendingPathComponent("Info.plist")
+        try infoData.write(to: infoURL)
+
+        let pngData = Data([0x89, 0x50, 0x4E, 0x47] + Array(repeating: UInt8(0x55), count: 512))
+        let pngURL = appDir.appendingPathComponent("Icon.png")
+        try pngData.write(to: pngURL)
+
+        let ipa = IPA(url: stageRoot)
+        let packedURL = try ipa.packIPABack(app: appDir)
+        defer { try? fm.removeItem(at: packedURL) }
+
+        let verifyProc = Process()
+        verifyProc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        verifyProc.arguments = ["-t", packedURL.path]
+        let pipe = Pipe()
+        verifyProc.standardOutput = pipe
+        verifyProc.standardError = pipe
+        try verifyProc.run()
+        verifyProc.waitUntilExit()
+        #expect(verifyProc.terminationStatus == 0)
+
+        let extractDir = tempDir.appendingPathComponent("Extracted-\(UUID().uuidString)", isDirectory: true)
+        let discoveredMachOs = try SafeIPAExtractor.extract(archiveURL: packedURL, to: extractDir)
+        let discoveredNames = Set(discoveredMachOs.map(\.lastPathComponent))
+        #expect(discoveredNames == ["SampleGame", "Helper.dylib"])
+
+        let outApp = extractDir.appendingPathComponent("Payload/SampleGame.app", isDirectory: true)
+        #expect(try Data(contentsOf: outApp.appendingPathComponent("SampleGame")) == fakeMachO)
+        #expect(try Data(contentsOf: outApp.appendingPathComponent("Info.plist")) == infoData)
+        #expect(try Data(contentsOf: outApp.appendingPathComponent("Icon.png")) == pngData)
+        let outPerms = try fm.attributesOfItem(atPath: outApp.appendingPathComponent("SampleGame").path)
+        let mode = (outPerms[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        #expect((mode & 0o111) != 0)
+    }
+
+    @Test
+    func wave2AInProcessVerifyAppSignatureAndCFPreferencesMetalHUD() throws {
+        let fm = FileManager.default
+        let bundleURL = tempDir.appendingPathComponent("SignedDemo.app", isDirectory: true)
+        let contentsDir = bundleURL.appendingPathComponent("Contents", isDirectory: true)
+        let macOSDir = contentsDir.appendingPathComponent("MacOS", isDirectory: true)
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+
+        let infoPlist: NSDictionary = [
+            "CFBundleIdentifier": "com.example.macover.sigtest",
+            "CFBundleName": "SignedDemo",
+            "CFBundleExecutable": "SignedDemo",
+            "CFBundlePackageType": "APPL"
+        ]
+        #expect(infoPlist.write(to: contentsDir.appendingPathComponent("Info.plist"), atomically: true))
+
+        let execURL = macOSDir.appendingPathComponent("SignedDemo")
+        let srcC = tempDir.appendingPathComponent("demo.c")
+        try Data("int main(void) { return 0; }\n".utf8).write(to: srcC)
+        try Shell.run("/usr/bin/clang", "-o", execURL.path, srcC.path)
+        try Shell.run("/usr/bin/codesign", "-fs-", bundleURL.path)
+
+        try Shell.verifyAppSignature(bundleURL, validateResources: true)
+        try Shell.verifyAppSignature(bundleURL, validateResources: false)
+
+        var tampered = try Data(contentsOf: execURL)
+        let tamperOffset = min(4096, max(0, tampered.count / 2))
+        tampered[tamperOffset] ^= 0xFF
+        try tampered.write(to: execURL)
+
+        #expect(throws: (any Error).self) {
+            try Shell.verifyAppSignature(bundleURL, validateResources: false)
+        }
+        #expect(throws: (any Error).self) {
+            try Shell.verifyAppSignature(bundleURL, validateResources: true)
+        }
+
+        let testBundleID = "com.example.macover.hudtest.\(UUID().uuidString)"
+        try Shell.setMetalHUD(testBundleID, enabled: false)
+        CFPreferencesSetAppValue("MetalForceHudEnabled" as CFString, nil, testBundleID as CFString)
+        CFPreferencesAppSynchronize(testBundleID as CFString)
+        #expect(throws: (any Error).self) {
+            try Shell.setMetalHUD("-globalDomain", enabled: true)
+        }
+    }
+
+    @Test
+    func wave2BMCPVisualPerceptionFFTTemplateMatchAndLocalizerCache() async throws {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        let width = 160
+        let height = 120
+        guard let sceneCtx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ),
+              let assetCtx = CGContext(
+                  data: nil,
+                  width: 24,
+                  height: 24,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 24 * 4,
+                  space: colorSpace,
+                  bitmapInfo: bitmapInfo
+              ) else {
+            Issue.record("Failed to allocate synthetic CGContexts")
+            return
+        }
+
+        // Textured gradient background
+        for y in stride(from: 0, to: height, by: 8) {
+            for x in stride(from: 0, to: width, by: 8) {
+                let tone = CGFloat(((x + y) % 32)) / 255.0 + 0.12
+                sceneCtx.setFillColor(red: tone, green: tone * 0.9, blue: tone * 1.1, alpha: 1.0)
+                sceneCtx.fill(CGRect(x: x, y: y, width: 8, height: 8))
+            }
+        }
+
+        func drawPattern(in ctx: CGContext, originX: Int, cgOriginY: Int) {
+            for py in 0..<6 {
+                for px in 0..<6 {
+                    let bright = ((px * 3 + py * 5) % 2 == 0)
+                    let lum: CGFloat = bright ? 0.95 : 0.05
+                    ctx.setFillColor(red: lum, green: lum * (bright ? 0.8 : 0.2), blue: 0.1, alpha: 1.0)
+                    ctx.fill(CGRect(x: originX + px * 4, y: cgOriginY + py * 4, width: 4, height: 4))
+                }
+            }
+        }
+
+        // Stamp 24x24 pattern at top-left pixel (90, 50) -> CGContext bottom-left Y = 120 - 50 - 24 = 46
+        drawPattern(in: sceneCtx, originX: 90, cgOriginY: 46)
+        drawPattern(in: assetCtx, originX: 0, cgOriginY: 0)
+
+        let sceneCG = try #require(sceneCtx.makeImage())
+        let assetCG = try #require(assetCtx.makeImage())
+
+        let hit = await MCPVisualPerceptionEngine.matchTemplateAsset(
+            assetImage: assetCG,
+            in: sceneCG,
+            logicalSize: CGSize(width: 160, height: 120)
+        )
+        let match = try #require(hit)
+        #expect(match.score > 0.95)
+        #expect(abs(match.rect.x - 90.0) <= 2.5)
+        #expect(abs(match.rect.y - 50.0) <= 2.5)
+
+        // Verify MCLocalizer bundle caching and lock-free MCTelemetryFormatter
+        let en = Locale(identifier: "en")
+        let firstLoc = MCLocalizer.localized("button.Cancel", locale: en)
+        let secondLoc = MCLocalizer.localized("button.Cancel", locale: en)
+        #expect(!firstLoc.isEmpty)
+        #expect(firstLoc == secondLoc)
+
+        #expect(MCTelemetryFormatter.bytes(0) == "0 B")
+        #expect(MCTelemetryFormatter.bytes(1536) == "1.5 KB")
+        #expect(MCTelemetryFormatter.fileBytes(1500) == "1.5 KB")
+        #expect(MCTelemetryFormatter.rate(0) == "0 B/s")
     }
 }
 }

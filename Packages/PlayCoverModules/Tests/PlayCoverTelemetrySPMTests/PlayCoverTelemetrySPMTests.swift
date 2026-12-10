@@ -636,4 +636,122 @@ struct PlayCoverTelemetrySPMTests {
         }
         bytes[offset + copyCount] = 0
     }
+
+    @Test
+    func wave1AppStorageAnalyzerGetattrlistbulkBucketsAndSymlinkExclusion() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(
+            "StorageBulkTest-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        defer { try? fm.removeItem(at: root) }
+
+        let appDir = root.appendingPathComponent("Demo.app", isDirectory: true)
+        let containerDir = root.appendingPathComponent("Container", isDirectory: true)
+        let docsDir = containerDir.appendingPathComponent("Data/Documents", isDirectory: true)
+        let cachesDir = containerDir.appendingPathComponent("Data/Library/Caches", isDirectory: true)
+        let tmpSub = containerDir.appendingPathComponent("tmp", isDirectory: true)
+        let metalDir = containerDir.appendingPathComponent("Library/Caches/com.apple.metal", isDirectory: true)
+        let shaderSub = docsDir.appendingPathComponent("shader_cache", isDirectory: true)
+
+        for d in [appDir, docsDir, cachesDir, tmpSub, metalDir, shaderSub] {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+
+        let appFile = appDir.appendingPathComponent("Demo")
+        let docFile = docsDir.appendingPathComponent("save.dat")
+        let cacheFile = cachesDir.appendingPathComponent("net.bin")
+        let tmpFile = tmpSub.appendingPathComponent("temp.bin")
+        let metalFile = metalDir.appendingPathComponent("pipeline.bin")
+        let shaderFile = shaderSub.appendingPathComponent("shader_main.bin")
+        let metallibFile = docsDir.appendingPathComponent("default.metallib")
+
+        for f in [appFile, docFile, cacheFile, tmpFile, metalFile, shaderFile, metallibFile] {
+            try Data(repeating: 0x11, count: 4096).write(to: f)
+        }
+        try fm.createSymbolicLink(at: docsDir.appendingPathComponent("link_to_app"), withDestinationURL: appFile)
+
+        let analyzer = AppStorageAnalyzer(ttlSeconds: 300)
+        let breakdown = await analyzer.analyze(
+            bundleID: "com.example.bulk",
+            targets: AppStorageAnalyzer.Targets(appBundleURL: appDir, containerURL: containerDir)
+        )
+
+        #expect(breakdown.appBundleBytes > 0)
+        #expect(breakdown.guestDataBytes > 0)
+        #expect(breakdown.metalShaderCacheBytes >= 3 * breakdown.guestDataBytes)
+        #expect(breakdown.guestCachesBytes >= breakdown.metalShaderCacheBytes)
+    }
+
+    @Test("IPSCrashReportParser caches unchanged files by stat identity and invalidates on write")
+    func testIPSCrashReportParserCacheAndDataSplit() throws {
+        IPSCrashReportParser.clearCache()
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("IPSCache-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let ipsURL = tmpDir.appendingPathComponent("CrashSample.ips")
+        let makeReport: (String) -> String = { signalName in
+            let header = "{\"bundleID\":\"com.example.cache\",\"timestamp\":\"2026-12-09 10:00:00 +0800\"}"
+            let body = """
+            {"procName":"CrashSample","exception":{"type":"EXC_CRASH","signal":"\(signalName)"},\
+            "faultingThread":0,"threads":[{"frames":[{"imageIndex":0,"imageOffset":16}]}],\
+            "usedImages":[{"name":"CrashSample","path":"/Applications/CrashSample.app/CrashSample"}]}
+            """
+            return header + "\n" + body
+        }
+
+        try Data(makeReport("SIGABRT").utf8).write(to: ipsURL)
+        let first = IPSCrashReportParser.scanRecentReports(for: "com.example.cache", in: tmpDir)
+        let second = IPSCrashReportParser.scanRecentReports(for: "com.example.cache", in: tmpDir)
+        #expect(first.count == 1)
+        #expect(second.count == 1)
+        #expect(first.first?.signal == "SIGABRT")
+        #expect(second.first?.signal == "SIGABRT")
+
+        // Updating the file content changes size/mtime, forcing cache invalidation.
+        try Data(makeReport("SIGKILL_EXTRA").utf8).write(to: ipsURL)
+        let third = IPSCrashReportParser.scanRecentReports(for: "com.example.cache", in: tmpDir)
+        #expect(third.count == 1)
+        #expect(third.first?.signal == "SIGKILL_EXTRA")
+    }
+
+    @Test("TelemetryStore ignores sampledAt-only churn on snapshots, GPU metrics, and BundleChannel")
+    @MainActor
+    func testTelemetryStoreSemanticEquality() {
+        let store = TelemetryStore()
+        let channel = store.channel(for: "com.example.sem")
+        let t1 = Date(timeIntervalSince1970: 1000)
+        let t2 = Date(timeIntervalSince1970: 2000)
+
+        let tier0A = ProcessTier0Metrics(pid: 123, sampledAt: t1, cpuPercent: 12.5, physFootprintBytes: 4096)
+        let tier0B = ProcessTier0Metrics(pid: 123, sampledAt: t2, cpuPercent: 12.5, physFootprintBytes: 4096)
+        let snapA = AppTelemetrySnapshot(bundleID: "com.example.sem", pid: 123, sampledAt: t1, tier0: tier0A)
+        let snapB = AppTelemetrySnapshot(bundleID: "com.example.sem", pid: 123, sampledAt: t2, tier0: tier0B)
+        let gpuA = HostGPUMetrics(sampledAt: t1, deviceUtilizationPercent: 35)
+        let gpuB = HostGPUMetrics(sampledAt: t2, deviceUtilizationPercent: 35)
+
+        store.applyUpdate(snapshots: ["com.example.sem": snapA], histories: [:], hostGPU: gpuA, alerts: [])
+        #expect(channel.snapshot?.sampledAt == t1)
+        #expect(store.hostGPU.sampledAt == t1)
+
+        // Semantically identical metrics with newer sampledAt should not replace existing state.
+        store.applyUpdate(snapshots: ["com.example.sem": snapB], histories: [:], hostGPU: gpuB, alerts: [])
+        #expect(channel.snapshot?.sampledAt == t1)
+        #expect(store.snapshots["com.example.sem"]?.sampledAt == t1)
+        #expect(store.hostGPU.sampledAt == t1)
+
+        // Real metric change updates state cleanly.
+        let gpuChanged = HostGPUMetrics(sampledAt: t2, deviceUtilizationPercent: 60)
+        let snapChanged = AppTelemetrySnapshot(
+            bundleID: "com.example.sem",
+            pid: 123,
+            sampledAt: t2,
+            tier0: ProcessTier0Metrics(pid: 123, sampledAt: t2, cpuPercent: 45.0, physFootprintBytes: 8192)
+        )
+        store.applyUpdate(snapshots: ["com.example.sem": snapChanged], histories: [:], hostGPU: gpuChanged, alerts: [])
+        #expect(channel.snapshot?.sampledAt == t2)
+        #expect(store.hostGPU.deviceUtilizationPercent == 60)
+    }
 }

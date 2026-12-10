@@ -21,12 +21,13 @@ struct StudioShieldMatrixView: View {
 
     var body: some View {
         let store = dependencies.telemetryStore
-        let snapshot = store.snapshot(for: bundleID)
+        let channel = store.channel(for: bundleID)
+        let snapshot = channel.snapshot
         Group {
             if let snapshot, snapshot.pid != nil {
                 ScrollView {
                     VStack(alignment: .leading, spacing: MCSpacing.large) {
-                        summaryCard(snapshot, history: store.history(for: bundleID))
+                        summaryCard(snapshot, history: channel.history)
                         matrixCard(snapshot)
                         MCMasonryLayout(minColumnWidth: 340) {
                             leaderboard("studio.shield.topSvc", entries: snapshot.tier1?.topSvc ?? [])

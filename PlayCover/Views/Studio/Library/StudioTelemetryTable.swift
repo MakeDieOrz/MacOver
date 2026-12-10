@@ -335,21 +335,7 @@ struct StudioTelemetryTable: View {
     private func liveCell(_ row: StudioLibraryTableRow, telemetryStore: TelemetryStore) -> some View {
         switch row.kind {
         case .native(let app):
-            if let snap = telemetryStore.snapshot(for: app.info.bundleIdentifier),
-               let t0 = snap.tier0 {
-                let fps = (snap.tier1?.presentedFps ?? 0) > 0
-                    ? String(format: "%.0f FPS · ", snap.tier1?.presentedFps ?? 0)
-                    : ""
-                let cpuText = String(format: "%.0f%%", t0.cpuPercent)
-                let memText = MCTelemetryFormatter.bytes(t0.physFootprintBytes)
-                Text(verbatim: "\(fps)\(cpuText) · \(memText)")
-                    .font(MCTypography.captionMono)
-                    .lineLimit(1)
-            } else {
-                Text(verbatim: "—")
-                    .font(MCTypography.captionMono)
-                    .foregroundStyle(.secondary)
-            }
+            NativeLiveTelemetryCell(channel: telemetryStore.channel(for: app.info.bundleIdentifier))
         case let .container(_, container):
             Text(verbatim: container?.mode.rawValue.uppercased() ?? "—")
                 .font(MCTypography.captionMono)
@@ -361,18 +347,7 @@ struct StudioTelemetryTable: View {
     private func shieldNetCell(_ row: StudioLibraryTableRow, telemetryStore: TelemetryStore) -> some View {
         switch row.kind {
         case .native(let app):
-            if let snap = telemetryStore.snapshot(for: app.info.bundleIdentifier) {
-                let rate = (snap.network?.rxBytesPerSec ?? 0) + (snap.network?.txBytesPerSec ?? 0)
-                let shieldText = MCTelemetryFormatter.compactCount(snap.totalShieldHits)
-                Text(verbatim: "\(shieldText) · \(MCTelemetryFormatter.rate(rate))")
-                    .font(MCTypography.captionMono)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            } else {
-                Text(verbatim: "—")
-                    .font(MCTypography.captionMono)
-                    .foregroundStyle(.secondary)
-            }
+            NativeShieldNetCell(channel: telemetryStore.channel(for: app.info.bundleIdentifier))
         case let .container(_, container):
             Text(verbatim: container?.apiPort.map { ":\($0)" } ?? "—")
                 .font(MCTypography.captionMono)
@@ -458,6 +433,46 @@ struct StudioTelemetryTable: View {
             Task(priority: .userInitiated) {
                 await runtime.launchLibraryContainerApp(record)
             }
+        }
+    }
+}
+
+private struct NativeLiveTelemetryCell: View {
+    let channel: TelemetryStore.BundleChannel
+
+    var body: some View {
+        if let snap = channel.snapshot, let t0 = snap.tier0 {
+            let fps = (snap.tier1?.presentedFps ?? 0) > 0
+                ? String(format: "%.0f FPS · ", snap.tier1?.presentedFps ?? 0)
+                : ""
+            let cpuText = String(format: "%.0f%%", t0.cpuPercent)
+            let memText = MCTelemetryFormatter.bytes(t0.physFootprintBytes)
+            Text(verbatim: "\(fps)\(cpuText) · \(memText)")
+                .font(MCTypography.captionMono)
+                .lineLimit(1)
+        } else {
+            Text(verbatim: "—")
+                .font(MCTypography.captionMono)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct NativeShieldNetCell: View {
+    let channel: TelemetryStore.BundleChannel
+
+    var body: some View {
+        if let snap = channel.snapshot {
+            let rate = (snap.network?.rxBytesPerSec ?? 0) + (snap.network?.txBytesPerSec ?? 0)
+            let shieldText = MCTelemetryFormatter.compactCount(snap.totalShieldHits)
+            Text(verbatim: "\(shieldText) · \(MCTelemetryFormatter.rate(rate))")
+                .font(MCTypography.captionMono)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        } else {
+            Text(verbatim: "—")
+                .font(MCTypography.captionMono)
+                .foregroundStyle(.secondary)
         }
     }
 }

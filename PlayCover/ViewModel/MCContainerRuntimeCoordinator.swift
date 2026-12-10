@@ -78,7 +78,10 @@ final class MCContainerRuntimeCoordinator {
     @ObservationIgnored private var activeAppOperationCounts: [String: Int] = [:]
     @ObservationIgnored private var reconcileTask: Task<Void, Never>?
     @ObservationIgnored private var reconcileGeneration: Int = 0
+    @ObservationIgnored private var preflightTask: Task<MCHostPreflightReport, Never>?
+    @ObservationIgnored private var preflightGeneration: UInt64 = 0
     @ObservationIgnored private var iconCache: [String: NSImage] = [:]
+    @ObservationIgnored private var missingIconKeys: Set<String> = []
     var lastError: String?
     var lastNotice: String?
 
@@ -90,9 +93,11 @@ final class MCContainerRuntimeCoordinator {
         if autoLoad {
             self.bundles = manager.listBundles()
             self.activeBundle = try? manager.toolchain.resolveActiveBundle()
-            self.images = (try? manager.listImages()) ?? []
-            self.containers = (try? manager.listContainers(all: true)) ?? []
-            self.installedApps = (try? manager.listInstalledContainerApps()) ?? []
+            if let snap = try? manager.loadAllStoreSnapshots() {
+                self.images = snap.images
+                self.containers = snap.containers
+                self.installedApps = snap.installedApps
+            }
             Task { [weak self] in
                 await self?.refreshAll(runCLIPreflight: false, reconcile: true)
             }
@@ -133,39 +138,99 @@ final class MCContainerRuntimeCoordinator {
 
     // MARK: - Refresh & Toolchain
 
+    func refreshPreflightIfNeeded(force: Bool = false) async {
+        if !force, preflightReport != nil {
+            return
+        }
+        if !force, let existing = preflightTask {
+            let expectedGen = preflightGeneration
+            let report = await existing.value
+            if preflightGeneration == expectedGen {
+                preflightReport = report
+                activeBundle = report.bundle
+            }
+            return
+        }
+        preflightTask?.cancel()
+        preflightGeneration &+= 1
+        let expectedGen = preflightGeneration
+        let managerRef = manager
+        let task = Task.detached(priority: .utility) {
+            await managerRef.hostPreflight(runCLIPreflight: false)
+        }
+        preflightTask = task
+        let report = await task.value
+        guard preflightGeneration == expectedGen else { return }
+        preflightTask = nil
+        preflightReport = report
+        activeBundle = report.bundle
+    }
+
     func refreshAll(runCLIPreflight: Bool = false, reconcile: Bool = true) async {
         isLoading = true
         defer { isLoading = false }
 
-        let (report, loadedBundles) = await Self.loadToolchainReportOffMain(
+        let loaded = await Self.loadToolchainReportOffMain(
             manager: manager,
             runCLIPreflight: runCLIPreflight
         )
-        preflightReport = report
-        bundles = loadedBundles
-        activeBundle = report.bundle
-        reloadStoreSnapshots(reconcile: reconcile)
+        preflightGeneration &+= 1
+        preflightTask?.cancel()
+        preflightTask = nil
+        preflightReport = loaded.report
+        bundles = loaded.bundles
+        activeBundle = loaded.report.bundle
+        if let snap = loaded.snapshots {
+            images = snap.images
+            containers = snap.containers
+            installedApps = snap.installedApps
+        }
+        if let loadError = loaded.snapshotError {
+            lastError = loadError
+        }
+        invalidateIconCaches()
+        if reconcile {
+            reloadStoreSnapshots(reconcile: true, refreshLocalFromDisk: false)
+        }
     }
 
     @concurrent
     private static func loadToolchainReportOffMain(
         manager: MCContainerManager,
         runCLIPreflight: Bool
-    ) async -> (MCHostPreflightReport, [MCVPhoneBundleInfo]) {
+    ) async -> (
+        report: MCHostPreflightReport,
+        bundles: [MCVPhoneBundleInfo],
+        snapshots: (
+            images: [MCImageRecord],
+            containers: [MCContainerRecord],
+            installedApps: [MCInstalledContainerAppRecord]
+        )?,
+        snapshotError: String?
+    ) {
         let report = await manager.hostPreflight(runCLIPreflight: runCLIPreflight)
         let bundles = manager.listBundles()
-        return (report, bundles)
+        do {
+            let snapshots = try manager.loadAllStoreSnapshots()
+            return (report, bundles, snapshots, nil)
+        } catch {
+            return (report, bundles, nil, error.localizedDescription)
+        }
     }
 
-    func reloadStoreSnapshots(reconcile: Bool = false) {
+    func reloadStoreSnapshots(reconcile: Bool = false, refreshLocalFromDisk: Bool = true) {
         reconcileTask?.cancel()
         reconcileGeneration &+= 1
-        do {
-            images = try manager.listImages()
-            containers = try manager.listContainers(all: true)
-            installedApps = try manager.listInstalledContainerApps()
-        } catch {
-            lastError = error.localizedDescription
+        if refreshLocalFromDisk {
+            do {
+                let snap = try manager.loadAllStoreSnapshots()
+                images = snap.images
+                containers = snap.containers
+                installedApps = snap.installedApps
+            } catch {
+                lastError = error.localizedDescription
+            }
+            invalidateIconCaches()
         }
         guard reconcile else { return }
         let generation = reconcileGeneration
@@ -219,9 +284,28 @@ final class MCContainerRuntimeCoordinator {
         let validIDs = Set(validContainers.map(\.id))
         snapshotsByContainerID = snapshotsByContainerID.filter { validIDs.contains($0.key) }
         guestAppsByContainerID = guestAppsByContainerID.filter { validIDs.contains($0.key) }
+        iconCache = iconCache.filter { key, _ in
+            guard let slashIdx = key.firstIndex(of: "/") else { return false }
+            return validIDs.contains(String(key[..<slashIdx]))
+        }
+        missingIconKeys = missingIconKeys.filter { key in
+            guard let slashIdx = key.firstIndex(of: "/") else { return false }
+            return validIDs.contains(String(key[..<slashIdx]))
+        }
         if let selected = selectedContainerID, !validIDs.contains(selected) {
             selectedContainerID = nil
         }
+    }
+
+    private func invalidateIconCaches(forContainerID containerID: String? = nil) {
+        guard let containerID else {
+            missingIconKeys.removeAll(keepingCapacity: true)
+            iconCache.removeAll(keepingCapacity: true)
+            return
+        }
+        let prefix = "\(containerID)/"
+        missingIconKeys = missingIconKeys.filter { !$0.hasPrefix(prefix) }
+        iconCache = iconCache.filter { !$0.key.hasPrefix(prefix) }
     }
 
     func selectBundle(at url: URL) async {
@@ -229,12 +313,12 @@ final class MCContainerRuntimeCoordinator {
             let info = try await Self.useBundleOffMain(manager: manager, path: url.path)
             activeBundle = info
             lastNotice = info.bundlePath
-            let (report, loadedBundles) = await Self.loadToolchainReportOffMain(
+            let loaded = await Self.loadToolchainReportOffMain(
                 manager: manager,
                 runCLIPreflight: true
             )
-            preflightReport = report
-            bundles = loadedBundles
+            preflightReport = loaded.report
+            bundles = loaded.bundles
             reloadStoreSnapshots(reconcile: false)
         }
     }
@@ -244,12 +328,12 @@ final class MCContainerRuntimeCoordinator {
             let info = try await Self.verifyBundleOffMain(manager: manager)
             activeBundle = info
             lastNotice = "SHA-256: \(String(info.cliSHA256.prefix(16)))..."
-            let (report, loadedBundles) = await Self.loadToolchainReportOffMain(
+            let loaded = await Self.loadToolchainReportOffMain(
                 manager: manager,
                 runCLIPreflight: true
             )
-            preflightReport = report
-            bundles = loadedBundles
+            preflightReport = loaded.report
+            bundles = loaded.bundles
             reloadStoreSnapshots(reconcile: false)
         }
     }
@@ -412,6 +496,7 @@ final class MCContainerRuntimeCoordinator {
             try await manager.removeContainer(reference: id, force: force)
             containers = try manager.listContainers(all: true)
             installedApps = try manager.listInstalledContainerApps()
+            invalidateIconCaches(forContainerID: id)
             pruneDerivedMaps(validContainers: containers)
         }
     }
@@ -427,10 +512,19 @@ final class MCContainerRuntimeCoordinator {
         if let cached = iconCache[key] {
             return cached
         }
-        guard let url = manager.appIconURL(for: app),
-              let image = NSImage(contentsOf: url) else {
+        if missingIconKeys.contains(key) {
             return nil
         }
+        guard let url = manager.appIconURL(for: app),
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              let cgImage = Cacher.downsampleCGImage(from: data, maxPixelSize: 128) else {
+            if missingIconKeys.count >= 512 {
+                missingIconKeys.removeAll(keepingCapacity: true)
+            }
+            missingIconKeys.insert(key)
+            return nil
+        }
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
         if iconCache.count >= 256 {
             iconCache.removeAll(keepingCapacity: true)
         }
@@ -664,6 +758,7 @@ final class MCContainerRuntimeCoordinator {
     func installGuestIPA(containerID: String, ipaURL: URL) async {
         await runOperation("Installing \(ipaURL.lastPathComponent)") { [self] in
             _ = try await manager.appInstall(containerRef: containerID, ipaURL: ipaURL)
+            invalidateIconCaches(forContainerID: containerID)
             guestAppsByContainerID[containerID] = try await manager.appList(containerRef: containerID)
             installedApps = try manager.listInstalledContainerApps()
         }
@@ -685,6 +780,7 @@ final class MCContainerRuntimeCoordinator {
     func uninstallGuestApp(containerID: String, bundleID: String) async {
         await runOperation("Uninstalling \(bundleID)") { [self] in
             _ = try await manager.appUninstall(containerRef: containerID, bundleID: bundleID)
+            invalidateIconCaches(forContainerID: containerID)
             guestAppsByContainerID[containerID] = try await manager.appList(containerRef: containerID)
             installedApps = try manager.listInstalledContainerApps()
         }

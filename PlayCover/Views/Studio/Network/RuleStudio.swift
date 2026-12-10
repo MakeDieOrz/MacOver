@@ -393,10 +393,28 @@ struct RuleStudio: View {
     }
 }
 
-/// App Stage Network tab: live traffic, proxy/MITM, certificates and rules for one app.
-struct StudioStageNetworkTab: View {
+private struct StudioStageLiveTrafficSection: View {
     @Environment(MITMProxyCoordinator.self) private var mitm
 
+    let bundleID: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MCSpacing.small) {
+            MCSectionHeader(titleKey: "studio.network.pane.traffic", systemImage: "waveform.path")
+            StudioTrafficBrowser(
+                entries: mitm.entries(for: bundleID).reversed(),
+                captureRevision: mitm.captureRevisions[bundleID, default: 0],
+                bundleID: bundleID,
+                compact: true
+            )
+            .frame(height: 440)
+            .mcSurface(.raised, cornerRadius: MCRadius.card)
+        }
+    }
+}
+
+/// App Stage Network tab: live traffic, proxy/MITM, certificates and rules for one app.
+struct StudioStageNetworkTab: View {
     let context: MCStageContext
 
     private var bundleID: String { context.app.info.bundleIdentifier }
@@ -404,16 +422,7 @@ struct StudioStageNetworkTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: MCSpacing.large) {
-                VStack(alignment: .leading, spacing: MCSpacing.small) {
-                    MCSectionHeader(titleKey: "studio.network.pane.traffic", systemImage: "waveform.path")
-                    StudioTrafficBrowser(
-                        entries: mitm.entries(for: bundleID).reversed(),
-                        bundleID: bundleID,
-                        compact: true
-                    )
-                    .frame(height: 440)
-                    .mcSurface(.raised, cornerRadius: MCRadius.card)
-                }
+                StudioStageLiveTrafficSection(bundleID: bundleID)
                 MCMasonryLayout(minColumnWidth: 360) {
                     StudioProxySettingsCard(app: context.app, settings: context.settings)
                     StudioCertificateShelf(app: context.app, settings: context.settings)

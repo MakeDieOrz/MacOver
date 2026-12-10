@@ -36,6 +36,18 @@ public final class TelemetryStore {
         }
     }
 
+    @MainActor
+    @Observable
+    public final class BundleChannel {
+        public let bundleID: String
+        public internal(set) var snapshot: AppTelemetrySnapshot?
+        public internal(set) var history: [TelemetryHistoryPoint] = []
+
+        public init(bundleID: String) {
+            self.bundleID = bundleID
+        }
+    }
+
     public var snapshots: [String: AppTelemetrySnapshot] = [:]
     public var histories: [String: [TelemetryHistoryPoint]] = [:]
     public var storageBreakdowns: [String: AppStorageBreakdown] = [:]
@@ -44,8 +56,22 @@ public final class TelemetryStore {
     public var hostGPU: HostGPUMetrics = HostGPUMetrics()
     public var alerts: [TelemetryHealthAlert] = []
     public var isStreamingPaused: Bool = false
+    public private(set) var cachedSummary: AggregateSummary = AggregateSummary()
+
+    @ObservationIgnored private var channels: [String: BundleChannel] = [:]
 
     public init() {}
+
+    public func channel(for bundleID: String) -> BundleChannel {
+        if let existing = channels[bundleID] {
+            return existing
+        }
+        let created = BundleChannel(bundleID: bundleID)
+        created.snapshot = snapshots[bundleID]
+        created.history = histories[bundleID] ?? []
+        channels[bundleID] = created
+        return created
+    }
 
     public func snapshot(for bundleID: String) -> AppTelemetrySnapshot? {
         snapshots[bundleID]
@@ -64,6 +90,10 @@ public final class TelemetryStore {
     }
 
     public func aggregateSummary() -> AggregateSummary {
+        cachedSummary
+    }
+
+    private static func computeAggregateSummary(_ snapshots: [String: AppTelemetrySnapshot]) -> AggregateSummary {
         let active = snapshots.values.filter { $0.pid != nil }
         guard !active.isEmpty else {
             return AggregateSummary()
@@ -107,6 +137,30 @@ public final class TelemetryStore {
         )
     }
 
+    private static func areSnapshotsSemanticallyEqual(
+        _ lhs: [String: AppTelemetrySnapshot],
+        _ rhs: [String: AppTelemetrySnapshot]
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (key, leftValue) in lhs {
+            guard let rightValue = rhs[key], leftValue.isSemanticallyEqual(to: rightValue) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func isSnapshotEqual(_ lhs: AppTelemetrySnapshot?, _ rhs: AppTelemetrySnapshot?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case let (left?, right?):
+            return left.isSemanticallyEqual(to: right)
+        default:
+            return false
+        }
+    }
+
     internal func applyUpdate(
         snapshots: [String: AppTelemetrySnapshot],
         histories: [String: [TelemetryHistoryPoint]],
@@ -114,10 +168,33 @@ public final class TelemetryStore {
         alerts: [TelemetryHealthAlert]
     ) {
         guard !isStreamingPaused else { return }
-        self.snapshots = snapshots
-        self.histories = histories
-        self.hostGPU = hostGPU
-        self.alerts = alerts
+        let snapshotsChanged = !Self.areSnapshotsSemanticallyEqual(self.snapshots, snapshots)
+        let historiesChanged = (self.histories != histories)
+        if snapshotsChanged {
+            self.snapshots = snapshots
+            self.cachedSummary = Self.computeAggregateSummary(snapshots)
+        }
+        if historiesChanged {
+            self.histories = histories
+        }
+        if !self.hostGPU.isSemanticallyEqual(to: hostGPU) {
+            self.hostGPU = hostGPU
+        }
+        if self.alerts != alerts {
+            self.alerts = alerts
+        }
+        if snapshotsChanged || historiesChanged {
+            for (bundleID, chan) in channels {
+                let nextSnap = snapshots[bundleID]
+                if !Self.isSnapshotEqual(chan.snapshot, nextSnap) {
+                    chan.snapshot = nextSnap
+                }
+                let nextHist = histories[bundleID] ?? []
+                if chan.history != nextHist {
+                    chan.history = nextHist
+                }
+            }
+        }
     }
 
     internal func applyStorage(_ breakdown: AppStorageBreakdown) {

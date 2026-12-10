@@ -5,6 +5,7 @@
 
 import Foundation
 import Observation
+import Synchronization
 
 @MainActor
 @Observable
@@ -117,7 +118,7 @@ class AppsVM {
         let generationKey = Installer.installGenerationInfoKey
         return freshInfo.bundleIdentifier == existingInfo.bundleIdentifier
             && freshInfo.bundleVersion == existingInfo.bundleVersion
-            && freshInfo[object: "CFBundleVersion"] == existingInfo[object: "CFBundleVersion"]
+            && freshInfo[string: "CFBundleVersion"] == existingInfo[string: "CFBundleVersion"]
             && freshInfo.executableName == existingInfo.executableName
             && freshInfo.displayName == existingInfo.displayName
             && freshInfo.bundleName == existingInfo.bundleName
@@ -207,126 +208,162 @@ class AppsVM {
             let existingByURL = Dictionary(self.apps.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
             let cachedEntriesSnapshot = self.cachedIndexByPath
 
-            let result: [(
-                app: PlayApp,
-                hasPlayTools: Bool,
-                settingsSummary: ResolvedAppSettingsSummary,
-                entry: CachedAppIndexEntry
-            )] =
-                await Task.detached(priority: .userInitiated) {
-                    var discovered: [(
-                        app: PlayApp,
-                        hasPlayTools: Bool,
-                        settingsSummary: ResolvedAppSettingsSummary,
-                        entry: CachedAppIndexEntry
-                    )] = []
-                    do {
-                        let fm = FileManager.default
-                        let directoryContents = try fm.contentsOfDirectory(
-                            at: AppsVM.appDirectory,
-                            includingPropertiesForKeys: [.isDirectoryKey],
-                            options: []
+            let scanTask = Task.detached(priority: .userInitiated) { () -> [DiscoveredAppSlot] in
+                var discovered: [DiscoveredAppSlot] = []
+                do {
+                    let fm = FileManager.default
+                    let directoryContents = try fm.contentsOfDirectory(
+                        at: AppsVM.appDirectory,
+                        includingPropertiesForKeys: [.isDirectoryKey],
+                        options: []
+                    )
+
+                    let appCandidates = directoryContents.filter { sub in
+                        guard sub.hasDirectoryPath, sub.pathExtension.contains("app") else {
+                            return false
+                        }
+                        let plistURL = sub.appendingPathComponent("Info").appendingPathExtension("plist")
+                        return fm.fileExists(atPath: plistURL.path)
+                    }
+
+                    if !appCandidates.isEmpty {
+                        let resolvedSlots = UnsafeMutableBufferPointer<DiscoveredAppSlot?>.allocate(
+                            capacity: appCandidates.count
                         )
+                        resolvedSlots.initialize(repeating: nil)
+                        defer {
+                            resolvedSlots.deinitialize()
+                            resolvedSlots.deallocate()
+                        }
+                        let slotsBox = SendableAppSlotBuffer(ptr: resolvedSlots.baseAddress)
+                        let workers = min(
+                            min(8, max(2, ProcessInfo.processInfo.activeProcessorCount)),
+                            appCandidates.count
+                        )
+                        let idxCursor = AtomicIndexCursor()
 
-                        for sub in directoryContents where sub.hasDirectoryPath {
-                            if Task.isCancelled { return discovered }
-                            let plistURL = sub.appendingPathComponent("Info").appendingPathExtension("plist")
-                            if sub.pathExtension.contains("app") && fm.fileExists(atPath: plistURL.path) {
-                                let infoStamp = PlayTools.fileStamp(for: plistURL)
-                                let cachedEntry = cachedEntriesSnapshot[sub.path]
+                        await withTaskCancellationHandler {
+                            DispatchQueue.concurrentPerform(iterations: workers) { _ in
+                                while !idxCursor.isCancelled {
+                                    let idx = idxCursor.next(limit: appCandidates.count)
+                                    guard idx < appCandidates.count else { break }
+                                    let sub = appCandidates[idx]
+                                    let plistURL = sub.appendingPathComponent("Info").appendingPathExtension("plist")
+                                    let infoStamp = PlayTools.fileStamp(for: plistURL)
+                                    let cachedEntry = cachedEntriesSnapshot[sub.path]
 
-                                let app: PlayApp
-                                if let existing = existingByURL[sub] {
-                                    if let cachedEntry,
-                                       let infoStamp,
-                                       cachedEntry.infoPlistStamp == infoStamp {
-                                        app = existing
-                                    } else if AppsVM.shouldReuseExistingApp(existing, at: sub) {
-                                        app = existing
+                                    let app: PlayApp
+                                    if let existing = existingByURL[sub] {
+                                        if let cachedEntry,
+                                           let infoStamp,
+                                           cachedEntry.infoPlistStamp == infoStamp {
+                                            app = existing
+                                        } else if AppsVM.shouldReuseExistingApp(existing, at: sub) {
+                                            app = existing
+                                        } else {
+                                            app = PlayApp(appUrl: sub, dependencies: deps)
+                                        }
                                     } else {
                                         app = PlayApp(appUrl: sub, dependencies: deps)
                                     }
-                                } else {
-                                    app = PlayApp(appUrl: sub, dependencies: deps)
+                                    app.dependencies = deps
+
+                                    let execStamp = PlayTools.fileStamp(for: app.executable)
+                                    let installedPT = AppsVM.resolveHasPlayTools(
+                                        app: app,
+                                        cachedEntry: cachedEntry,
+                                        infoPlistStamp: infoStamp,
+                                        execStamp: execStamp
+                                    )
+                                    let settingsSummary = AppsVM.resolveSettingsSummary(
+                                        bundleIdentifier: app.info.bundleIdentifier,
+                                        cachedEntry: cachedEntry
+                                    )
+
+                                    let indexEntry = CachedAppIndexEntry(
+                                        urlPath: sub.path,
+                                        bundleIdentifier: app.info.bundleIdentifier,
+                                        bundleName: app.info.bundleName,
+                                        displayName: app.info.displayName,
+                                        bundleVersion: app.info.bundleVersion,
+                                        cfBundleVersion: app.info[string: "CFBundleVersion"] ?? "",
+                                        executableName: app.info.executableName,
+                                        installGeneration: app.info[string: Installer.installGenerationInfoKey] ?? "",
+                                        primaryIconName: app.info.primaryIconName,
+                                        hasPlayTools: installedPT,
+                                        strictEmulationMode: settingsSummary.strictEmulationMode,
+                                        effectiveIOSDeviceModel: settingsSummary.effectiveIOSDeviceModel,
+                                        pixelBudgetRatio: settingsSummary.pixelBudgetRatio,
+                                        infoPlistMTimeSec: infoStamp?.mtimeSec ?? -1,
+                                        settingsPlistMTimeSec: settingsSummary.settingsPlistMTimeSec,
+                                        execMTimeSec: execStamp?.mtimeSec ?? -1,
+                                        execInode: execStamp?.inode ?? 0,
+                                        execSize: execStamp?.size ?? -1,
+                                        infoPlistStamp: infoStamp,
+                                        settingsPlistStamp: settingsSummary.settingsPlistStamp,
+                                        execStamp: execStamp
+                                    )
+                                    if let base = slotsBox.ptr {
+                                        base[idx] = (
+                                            app: app,
+                                            hasPlayTools: installedPT,
+                                            settingsSummary: settingsSummary,
+                                            entry: indexEntry
+                                        )
+                                    }
                                 }
-                                app.dependencies = deps
+                            }
+                        } onCancel: {
+                            idxCursor.cancel()
+                        }
 
-                                let execStamp = PlayTools.fileStamp(for: app.executable)
-                                let installedPT = AppsVM.resolveHasPlayTools(
-                                    app: app,
-                                    cachedEntry: cachedEntry,
-                                    infoPlistStamp: infoStamp,
-                                    execStamp: execStamp
-                                )
-                                let settingsSummary = AppsVM.resolveSettingsSummary(
-                                    bundleIdentifier: app.info.bundleIdentifier,
-                                    cachedEntry: cachedEntry
-                                )
-
-                                let indexEntry = CachedAppIndexEntry(
-                                    urlPath: sub.path,
-                                    bundleIdentifier: app.info.bundleIdentifier,
-                                    bundleName: app.info.bundleName,
-                                    displayName: app.info.displayName,
-                                    bundleVersion: app.info.bundleVersion,
-                                    cfBundleVersion: app.info[string: "CFBundleVersion"] ?? "",
-                                    executableName: app.info.executableName,
-                                    installGeneration: app.info[string: Installer.installGenerationInfoKey] ?? "",
-                                    primaryIconName: app.info.primaryIconName,
-                                    hasPlayTools: installedPT,
-                                    strictEmulationMode: settingsSummary.strictEmulationMode,
-                                    effectiveIOSDeviceModel: settingsSummary.effectiveIOSDeviceModel,
-                                    pixelBudgetRatio: settingsSummary.pixelBudgetRatio,
-                                    infoPlistMTimeSec: infoStamp?.mtimeSec ?? -1,
-                                    settingsPlistMTimeSec: settingsSummary.settingsPlistMTimeSec,
-                                    execMTimeSec: execStamp?.mtimeSec ?? -1,
-                                    execInode: execStamp?.inode ?? 0,
-                                    execSize: execStamp?.size ?? -1,
-                                    infoPlistStamp: infoStamp,
-                                    settingsPlistStamp: settingsSummary.settingsPlistStamp,
-                                    execStamp: execStamp
-                                )
-                                discovered.append((
-                                    app: app,
-                                    hasPlayTools: installedPT,
-                                    settingsSummary: settingsSummary,
-                                    entry: indexEntry
-                                ))
+                        if idxCursor.isCancelled || Task.isCancelled { return discovered }
+                        discovered.reserveCapacity(appCandidates.count)
+                        for slotIdx in 0..<appCandidates.count {
+                            if let item = resolvedSlots[slotIdx] {
+                                discovered.append(item)
                             }
                         }
-                    } catch {
-                        print(error)
                     }
+                } catch {
+                    print(error)
+                }
 
-                    if Task.isCancelled { return discovered }
+                if Task.isCancelled { return discovered }
 
-                    do {
-                        let existingCache: [String]
-                        if FileManager.default.fileExists(atPath: PlayApp.bundleIDCacheURL.path) {
-                            existingCache = try PlayApp.bundleIDCache
-                        } else {
-                            existingCache = []
-                        }
-                        let existingSet = Set(existingCache)
-                        var missingIDs: [String] = []
-                        var seenMissing = Set<String>()
-                        for item in discovered {
-                            let bid = item.app.info.bundleIdentifier
-                            if !bid.isEmpty && !existingSet.contains(bid) && seenMissing.insert(bid).inserted {
-                                missingIDs.append(bid)
-                            }
-                        }
-                        if !missingIDs.isEmpty {
-                            let merged = existingCache + missingIDs
-                            let payload = merged.joined(separator: "\n") + "\n"
-                            try payload.write(to: PlayApp.bundleIDCacheURL, atomically: true, encoding: .utf8)
-                        }
-                    } catch {
-                        PlayCoverDiagnostics.reportError(error)
+                do {
+                    let existingCache: [String]
+                    if FileManager.default.fileExists(atPath: PlayApp.bundleIDCacheURL.path) {
+                        existingCache = try PlayApp.bundleIDCache
+                    } else {
+                        existingCache = []
                     }
+                    let existingSet = Set(existingCache)
+                    var missingIDs: [String] = []
+                    var seenMissing = Set<String>()
+                    for item in discovered {
+                        let bid = item.app.info.bundleIdentifier
+                        if !bid.isEmpty && !existingSet.contains(bid) && seenMissing.insert(bid).inserted {
+                            missingIDs.append(bid)
+                        }
+                    }
+                    if !missingIDs.isEmpty {
+                        let merged = existingCache + missingIDs
+                        let payload = merged.joined(separator: "\n") + "\n"
+                        try payload.write(to: PlayApp.bundleIDCacheURL, atomically: true, encoding: .utf8)
+                    }
+                } catch {
+                    PlayCoverDiagnostics.reportError(error)
+                }
 
-                    return discovered
-                }.value
+                return discovered
+            }
+
+            let result = await withTaskCancellationHandler {
+                await scanTask.value
+            } onCancel: {
+                scanTask.cancel()
+            }
 
             guard !Task.isCancelled else { return }
 
@@ -357,6 +394,40 @@ class AppsVM {
                     app.ensureAliasUpToDate()
                 }
             }
+        }
+    }
+
+    private typealias DiscoveredAppSlot = (
+        app: PlayApp,
+        hasPlayTools: Bool,
+        settingsSummary: ResolvedAppSettingsSummary,
+        entry: CachedAppIndexEntry
+    )
+}
+
+nonisolated private struct SendableAppSlotBuffer<T>: @unchecked Sendable {
+    let ptr: UnsafeMutablePointer<T>?
+}
+
+nonisolated private final class AtomicIndexCursor: @unchecked Sendable {
+    private let state = Mutex<(next: Int, cancelled: Bool)>((0, false))
+
+    var isCancelled: Bool {
+        state.withLock { $0.cancelled }
+    }
+
+    func cancel() {
+        state.withLock { $0.cancelled = true }
+    }
+
+    func next(limit: Int) -> Int {
+        state.withLock { cur in
+            guard !cur.cancelled, cur.next < limit else {
+                return limit
+            }
+            let assigned = cur.next
+            cur.next += 1
+            return assigned
         }
     }
 }

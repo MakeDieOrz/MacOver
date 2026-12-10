@@ -39,7 +39,7 @@ struct NetworkStudioAggregate: Sendable {
 
 actor NetworkStudioAggregator {
     private struct BundleBucket: Sendable {
-        let sourceRows: [MITMCaptureEntry]
+        let revision: UInt64
         let descendingRows: [MITMCaptureEntry]
         let mutatedCount: Int
     }
@@ -48,40 +48,46 @@ actor NetworkStudioAggregator {
 
     nonisolated static func processSync(
         capturedEntries: [String: [MITMCaptureEntry]],
+        revisions: [String: UInt64],
         sourceBundleID: String?
     ) -> NetworkStudioAggregate {
         var buckets: [String: BundleBucket] = [:]
         buckets.reserveCapacity(capturedEntries.count)
         for (bundleID, rows) in capturedEntries {
-            buckets[bundleID] = computeBucket(rows: rows)
+            buckets[bundleID] = computeBucket(rows: rows, revision: revisions[bundleID] ?? 0)
         }
         return assembleAggregate(buckets: buckets, sourceBundleID: sourceBundleID)
     }
 
     func process(
         capturedEntries: [String: [MITMCaptureEntry]],
+        revisions: [String: UInt64],
         sourceBundleID: String?
     ) -> NetworkStudioAggregate {
         var nextCache: [String: BundleBucket] = [:]
         nextCache.reserveCapacity(capturedEntries.count)
 
         for (bundleID, rows) in capturedEntries {
-            if let existing = cache[bundleID], existing.sourceRows == rows {
+            let rev = revisions[bundleID] ?? 0
+            if let existing = cache[bundleID],
+               rev > 0,
+               existing.revision == rev,
+               existing.descendingRows.count == rows.count {
                 nextCache[bundleID] = existing
             } else {
-                nextCache[bundleID] = Self.computeBucket(rows: rows)
+                nextCache[bundleID] = Self.computeBucket(rows: rows, revision: rev)
             }
         }
         cache = nextCache
         return Self.assembleAggregate(buckets: nextCache, sourceBundleID: sourceBundleID)
     }
 
-    private nonisolated static func computeBucket(rows: [MITMCaptureEntry]) -> BundleBucket {
+    private nonisolated static func computeBucket(rows: [MITMCaptureEntry], revision: UInt64) -> BundleBucket {
         let descending = makeDescending(rows)
         let mutated = rows.reduce(0) { count, entry in
             count + ((!entry.appliedMutations.isEmpty || entry.disposition == .mocked) ? 1 : 0)
         }
-        return BundleBucket(sourceRows: rows, descendingRows: descending, mutatedCount: mutated)
+        return BundleBucket(revision: revision, descendingRows: descending, mutatedCount: mutated)
     }
 
     private nonisolated static func assembleAggregate(
@@ -164,9 +170,11 @@ final class NetworkStudioFeedModel {
     private(set) var capturedCount: Int = 0
     private(set) var mutatedCount: Int = 0
     private(set) var nonEmptyCaptureBundleIDs: Set<String> = []
+    private(set) var feedRevision: UInt64 = 0
 
     @ObservationIgnored private let aggregator = NetworkStudioAggregator()
     @ObservationIgnored private var pendingSnapshot: [String: [MITMCaptureEntry]]?
+    @ObservationIgnored private var pendingRevisions: [String: UInt64] = [:]
     @ObservationIgnored private var pendingSourceBundleID: String?
     @ObservationIgnored private var throttleTask: Task<Void, Never>?
     @ObservationIgnored private var immediateTask: Task<Void, Never>?
@@ -174,21 +182,38 @@ final class NetworkStudioFeedModel {
 
     private static let coalesceInterval: Duration = .milliseconds(150)
 
-    func updateImmediately(capturedEntries: [String: [MITMCaptureEntry]], sourceBundleID: String?) {
+    func updateImmediately(
+        capturedEntries: [String: [MITMCaptureEntry]],
+        revisions: [String: UInt64],
+        sourceBundleID: String?
+    ) {
         throttleTask?.cancel()
         throttleTask = nil
         pendingSnapshot = nil
         immediateTask?.cancel()
         lastDispatchInstant = .now
-        apply(NetworkStudioAggregator.processSync(capturedEntries: capturedEntries, sourceBundleID: sourceBundleID))
+        apply(NetworkStudioAggregator.processSync(
+            capturedEntries: capturedEntries,
+            revisions: revisions,
+            sourceBundleID: sourceBundleID
+        ))
         immediateTask = Task { [weak self] in
             guard let self else { return }
-            _ = await aggregator.process(capturedEntries: capturedEntries, sourceBundleID: sourceBundleID)
+            _ = await aggregator.process(
+                capturedEntries: capturedEntries,
+                revisions: revisions,
+                sourceBundleID: sourceBundleID
+            )
         }
     }
 
-    func scheduleCoalescedUpdate(capturedEntries: [String: [MITMCaptureEntry]], sourceBundleID: String?) {
+    func scheduleCoalescedUpdate(
+        capturedEntries: [String: [MITMCaptureEntry]],
+        revisions: [String: UInt64],
+        sourceBundleID: String?
+    ) {
         pendingSnapshot = capturedEntries
+        pendingRevisions = revisions
         pendingSourceBundleID = sourceBundleID
         guard throttleTask == nil else { return }
 
@@ -202,9 +227,14 @@ final class NetworkStudioFeedModel {
             }
             while !Task.isCancelled, let snapshot = pendingSnapshot {
                 pendingSnapshot = nil
+                let revs = pendingRevisions
                 let targetBundleID = pendingSourceBundleID
                 lastDispatchInstant = .now
-                let result = await aggregator.process(capturedEntries: snapshot, sourceBundleID: targetBundleID)
+                let result = await aggregator.process(
+                    capturedEntries: snapshot,
+                    revisions: revs,
+                    sourceBundleID: targetBundleID
+                )
                 guard !Task.isCancelled else { break }
                 apply(result)
                 if pendingSnapshot != nil {
@@ -228,6 +258,7 @@ final class NetworkStudioFeedModel {
         capturedCount = result.capturedCount
         mutatedCount = result.mutatedCount
         nonEmptyCaptureBundleIDs = result.nonEmptyBundleIDs
+        feedRevision &+= 1
     }
 }
 
@@ -266,7 +297,12 @@ struct NetworkStudioView: View {
         GeometryReader { proxy in
             let isCompact = proxy.size.width < 900
             VStack(spacing: 0) {
-                summaryStrip
+                NetworkSummaryStripView(
+                    mitm: mitm,
+                    telemetryStore: dependencies.telemetryStore,
+                    capturedCount: feedModel.capturedCount,
+                    mutatedCount: feedModel.mutatedCount
+                )
                     .padding(.horizontal, MCSpacing.large)
                     .padding(.vertical, MCSpacing.small)
                 Divider().opacity(0.5)
@@ -285,41 +321,30 @@ struct NetworkStudioView: View {
         }
         .background { MCCanvasBackdrop(tone: .positive) }
         .onAppear {
-            feedModel.updateImmediately(capturedEntries: mitm.capturedEntries, sourceBundleID: sourceBundleID)
+            feedModel.updateImmediately(
+                capturedEntries: mitm.capturedEntries,
+                revisions: mitm.captureRevisions,
+                sourceBundleID: sourceBundleID
+            )
         }
         .onChange(of: sourceBundleID) { _, newBundleID in
-            feedModel.updateImmediately(capturedEntries: mitm.capturedEntries, sourceBundleID: newBundleID)
+            feedModel.updateImmediately(
+                capturedEntries: mitm.capturedEntries,
+                revisions: mitm.captureRevisions,
+                sourceBundleID: newBundleID
+            )
         }
-        .onChange(of: mitm.capturedEntries) { _, newEntries in
-            feedModel.scheduleCoalescedUpdate(capturedEntries: newEntries, sourceBundleID: sourceBundleID)
+        .onChange(of: mitm.captureRevisions) { _, newRevisions in
+            feedModel.scheduleCoalescedUpdate(
+                capturedEntries: mitm.capturedEntries,
+                revisions: newRevisions,
+                sourceBundleID: sourceBundleID
+            )
         }
         .onDisappear {
             feedModel.cancel()
         }
         .accessibilityIdentifier("studio.network")
-    }
-
-    private var summaryStrip: some View {
-        let networks = dependencies.telemetryStore.snapshots.values.compactMap(\.network)
-        let rate = networks.reduce(0 as UInt64) { $0 + $1.rxBytesPerSec + $1.txBytesPerSec }
-        let connections = networks.reduce(0) { $0 + $1.counters.activeConnections }
-        let blocked = networks.reduce(0 as UInt64) {
-            $0 + $1.counters.blockedCount + $1.counters.mock200Count + $1.inprocUrlBlocked + $1.inprocDnsBlocked
-        }
-        let activeSessions = Set(mitm.activePorts.keys)
-            .union(dependencies.telemetryStore.snapshots.keys)
-            .count
-        return HStack(spacing: MCSpacing.large) {
-            StudioMetricCell(titleKey: "studio.network.metric.sessions", value: "\(activeSessions)")
-            StudioMetricCell(titleKey: "studio.network.metric.connections", value: "\(connections)")
-            StudioMetricCell(titleKey: "studio.network.metric.throughput", value: MCTelemetryFormatter.rate(rate))
-            StudioMetricCell(titleKey: "studio.network.metric.captured", value: "\(feedModel.capturedCount)")
-            StudioMetricCell(
-                titleKey: "studio.network.metric.blocked",
-                value: MCTelemetryFormatter.compactCount(blocked)
-            )
-            StudioMetricCell(titleKey: "studio.network.metric.rewritten", value: "\(feedModel.mutatedCount)")
-        }
     }
 
     private var sourceList: some View {
@@ -438,8 +463,43 @@ struct NetworkStudioView: View {
                 .frame(maxWidth: 760, alignment: .leading)
             }
         } else {
-            StudioTrafficBrowser(entries: feedModel.displayedEntries, bundleID: sourceBundleID, compact: isCompact)
-                .id(sourceBundleID ?? "all")
+            StudioTrafficBrowser(
+                entries: feedModel.displayedEntries,
+                captureRevision: feedModel.feedRevision,
+                bundleID: sourceBundleID,
+                compact: isCompact
+            )
+            .id(sourceBundleID ?? "all")
+        }
+    }
+}
+
+private struct NetworkSummaryStripView: View {
+    let mitm: MITMProxyCoordinator
+    let telemetryStore: TelemetryStore
+    let capturedCount: Int
+    let mutatedCount: Int
+
+    var body: some View {
+        let networks = telemetryStore.snapshots.values.compactMap(\.network)
+        let rate = networks.reduce(0 as UInt64) { $0 + $1.rxBytesPerSec + $1.txBytesPerSec }
+        let connections = networks.reduce(0) { $0 + $1.counters.activeConnections }
+        let blocked = networks.reduce(0 as UInt64) {
+            $0 + $1.counters.blockedCount + $1.counters.mock200Count + $1.inprocUrlBlocked + $1.inprocDnsBlocked
+        }
+        let activeSessions = Set(mitm.activePorts.keys)
+            .union(telemetryStore.snapshots.keys)
+            .count
+        return HStack(spacing: MCSpacing.large) {
+            StudioMetricCell(titleKey: "studio.network.metric.sessions", value: "\(activeSessions)")
+            StudioMetricCell(titleKey: "studio.network.metric.connections", value: "\(connections)")
+            StudioMetricCell(titleKey: "studio.network.metric.throughput", value: MCTelemetryFormatter.rate(rate))
+            StudioMetricCell(titleKey: "studio.network.metric.captured", value: "\(capturedCount)")
+            StudioMetricCell(
+                titleKey: "studio.network.metric.blocked",
+                value: MCTelemetryFormatter.compactCount(blocked)
+            )
+            StudioMetricCell(titleKey: "studio.network.metric.rewritten", value: "\(mutatedCount)")
         }
     }
 }

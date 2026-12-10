@@ -24,8 +24,11 @@ struct StudioCommandCenterView: View {
     let registry: MCWorkspaceModuleRegistry
 
     @AppStorage(StudioWorkspaceSettingsKeys.showPlannedModules) private var showPlannedModules = true
-    @State private var vphoneReport: MCHostPreflightReport?
     @State private var playToolsInstalled: Bool?
+
+    private var vphoneReport: MCHostPreflightReport? {
+        dependencies.containerRuntime.preflightReport
+    }
 
     private var readinessInput: StudioReadinessInput {
         StudioReadinessInput(
@@ -79,10 +82,9 @@ struct StudioCommandCenterView: View {
         .scrollEdgeEffectStyle(.soft, for: .top)
         .background { MCCanvasBackdrop(tone: readiness.tone == .positive ? .accent : readiness.tone) }
         .task(id: navState.isRuntimeSetupShown) {
-            let service = MCHostPreflightService()
-            async let preflight = service.check(runCLIPreflight: false)
+            async let preflight: Void = dependencies.containerRuntime.refreshPreflightIfNeeded()
             async let runtime = Task.detached(priority: .utility) { (try? PlayTools.isInstalled()) ?? false }.value
-            vphoneReport = await preflight
+            _ = await preflight
             playToolsInstalled = await runtime
         }
     }
@@ -117,29 +119,15 @@ struct StudioCommandCenterView: View {
     }
 
     private var telemetrySection: some View {
-        VStack(alignment: .leading, spacing: MCSpacing.medium) {
-            MCSectionHeader(titleKey: "studio.overview.telemetry.title", systemImage: "waveform.path.ecg")
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 168), spacing: MCSpacing.medium)],
-                spacing: MCSpacing.medium
-            ) {
-                ForEach(StudioOverviewMetrics.make(
-                    apps: appsVM.apps,
-                    storeVM: storeVM,
-                    mitm: mitm,
-                    telemetryStore: dependencies.telemetryStore,
-                    containerRuntime: dependencies.containerRuntime
-                )) { metric in
-                    MCTelemetryTile(metric: metric, action: tileAction(for: metric.id))
-                }
-                ForEach(registry.modules.filter { $0.overviewMetric != nil && $0.isNavigable }) { module in
-                    if let metric = module.overviewMetric?(dependencies) {
-                        MCTelemetryTile(metric: metric) {
-                            shell.navigate(to: .module(module.id), navState: navState)
-                        }
-                    }
-                }
-            }
+        StudioCommandCenterTelemetrySection(
+            apps: appsVM.apps,
+            storeVM: storeVM,
+            mitm: mitm,
+            dependencies: dependencies,
+            registry: registry,
+            tileAction: tileAction
+        ) { moduleID in
+            shell.navigate(to: .module(moduleID), navState: navState)
         }
     }
 
@@ -179,6 +167,43 @@ struct StudioCommandCenterView: View {
                 ForEach(visible) { module in
                     StudioModuleTile(module: module) {
                         shell.navigate(to: .module(module.id), navState: navState)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct StudioCommandCenterTelemetrySection: View {
+    let apps: [PlayApp]
+    let storeVM: StoreVM
+    let mitm: MITMProxyCoordinator
+    let dependencies: PlayCoverDependencies
+    let registry: MCWorkspaceModuleRegistry
+    let tileAction: (String) -> (() -> Void)?
+    let openModule: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MCSpacing.medium) {
+            MCSectionHeader(titleKey: "studio.overview.telemetry.title", systemImage: "waveform.path.ecg")
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 168), spacing: MCSpacing.medium)],
+                spacing: MCSpacing.medium
+            ) {
+                ForEach(StudioOverviewMetrics.make(
+                    apps: apps,
+                    storeVM: storeVM,
+                    mitm: mitm,
+                    telemetryStore: dependencies.telemetryStore,
+                    containerRuntime: dependencies.containerRuntime
+                )) { metric in
+                    MCTelemetryTile(metric: metric, action: tileAction(metric.id))
+                }
+                ForEach(registry.modules.filter { $0.overviewMetric != nil && $0.isNavigable }) { module in
+                    if let metric = module.overviewMetric?(dependencies) {
+                        MCTelemetryTile(metric: metric) {
+                            openModule(module.id)
+                        }
                     }
                 }
             }
