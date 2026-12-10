@@ -9491,10 +9491,34 @@ int main(void) {
 #import <AdSupport/AdSupport.h>
 #import <AppTrackingTransparency/AppTrackingTransparency.h>
 #import <UserNotifications/UserNotifications.h>
+#import <DeviceCheck/DeviceCheck.h>
 #import <Security/Security.h>
 #include <dlfcn.h>
+#include <objc/message.h>
 #include <stdio.h>
 #include <string.h>
+
+@interface PTCompatSKProductsDelegate : NSObject <SKProductsRequestDelegate>
+@property (nonatomic, assign) NSInteger errorCode;
+@property (nonatomic, strong) dispatch_semaphore_t sema;
+@end
+
+@implementation PTCompatSKProductsDelegate
+- (void)productsRequest:(SKProductsRequest *)request didReceiveResponse:(SKProductsResponse *)response {
+    (void)request;
+    (void)response;
+    if (self.sema) {
+        dispatch_semaphore_signal(self.sema);
+    }
+}
+- (void)request:(SKRequest *)request didFailWithError:(NSError *)error {
+    (void)request;
+    self.errorCode = error ? error.code : -1;
+    if (self.sema) {
+        dispatch_semaphore_signal(self.sema);
+    }
+}
+@end
 
 @interface PTCompatAuthDelegate : NSObject <ASAuthorizationControllerDelegate>
 @property (nonatomic, assign) NSInteger errorCode;
@@ -9738,6 +9762,75 @@ int main(int argc, const char *argv[]) {
                              kcCopySt == errSecSuccess &&
                              [kcReadData isEqualToData:kcSecret]);
 
+        // 13. Modern DeviceCheck / AppAttest
+        DCAppAttestService *attSvc = [DCAppAttestService sharedService];
+        BOOL appAttestSupported = attSvc.isSupported;
+        __block NSInteger appAttestGenErrCode = -1;
+        dispatch_semaphore_t attSema = dispatch_semaphore_create(0);
+        [attSvc generateKeyWithCompletionHandler:^(NSString *keyId, NSError *error) {
+            (void)keyId;
+            appAttestGenErrCode = error ? error.code : -1;
+            dispatch_semaphore_signal(attSema);
+        }];
+        dispatch_semaphore_wait(attSema, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        DCDevice *dcDev = [DCDevice currentDevice];
+        BOOL dcSupported = dcDev.isSupported;
+        __block NSInteger dcTokenErrCode = -1;
+        dispatch_semaphore_t dcSema = dispatch_semaphore_create(0);
+        [dcDev generateTokenWithCompletionHandler:^(NSData *token, NSError *error) {
+            (void)token;
+            dcTokenErrCode = error ? error.code : -1;
+            dispatch_semaphore_signal(dcSema);
+        }];
+        dispatch_semaphore_wait(dcSema, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        // 14. Modern StoreKit (SKProductsRequest + SKStoreReviewController)
+        PTCompatSKProductsDelegate *skProdDel = [[PTCompatSKProductsDelegate alloc] init];
+        skProdDel.sema = dispatch_semaphore_create(0);
+        skProdDel.errorCode = -1;
+        SKProductsRequest *skReq = [[SKProductsRequest alloc] initWithProductIdentifiers:[NSSet setWithObject:@"com.example.missing"]];
+        skReq.delegate = skProdDel;
+        [skReq start];
+        NSDate *skDeadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+        while (skProdDel.errorCode == -1 && [skDeadline timeIntervalSinceNow] > 0) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+        }
+        [SKStoreReviewController requestReview];
+
+        // 15. Lazy ActivityKit (iOS 16.1+ Live Activities)
+        BOOL acCenterEnabled = YES;
+        BOOL acAuthEnabled = YES;
+        BOOL acAssertNonNil = NO;
+        void *akHandle = dlopen("/System/Library/Frameworks/ActivityKit.framework/ActivityKit", RTLD_LAZY);
+        if (akHandle != NULL) {
+            Class acCenterCls = objc_getClass("ACActivityCenter");
+            if (acCenterCls != Nil) {
+                id center = [[acCenterCls alloc] init];
+                SEL enSel = sel_registerName("areActivitiesEnabled");
+                if ([center respondsToSelector:enSel]) {
+                    acCenterEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(center, enSel);
+                }
+                SEL obsSel = sel_registerName("observeDescriptorsWithHandler:");
+                if ([center respondsToSelector:obsSel]) {
+                    id assertion = ((id (*)(id, SEL, id))objc_msgSend)(center, obsSel, ^(id descriptors) { (void)descriptors; });
+                    acAssertNonNil = (assertion != nil);
+                    SEL invSel = sel_registerName("invalidate");
+                    if (assertion != nil && [assertion respondsToSelector:invSel]) {
+                        ((void (*)(id, SEL))objc_msgSend)(assertion, invSel);
+                    }
+                }
+            }
+            Class acAuthCls = objc_getClass("ACActivityAuthorization");
+            if (acAuthCls != Nil) {
+                id auth = [[acAuthCls alloc] init];
+                SEL enBundleSel = sel_registerName("areActivitiesEnabledForBundleId:");
+                if ([auth respondsToSelector:enBundleSel]) {
+                    acAuthEnabled = ((BOOL (*)(id, SEL, id))objc_msgSend)(auth, enBundleSel, @"app.makedie.harness.compat");
+                }
+            }
+        }
+
         NSDictionary *out = @{
             @"ckCustomIsKind": @([ckCustom isKindOfClass:[CKContainer class]]),
             @"ckIdMatch": @([ckCustom.containerIdentifier isEqualToString:@"iCloud.app.makedie.harness.compat"]),
@@ -9769,6 +9862,14 @@ int main(int argc, const char *argv[]) {
             @"attStatus": @(attStatus),
             @"hiddenCKClass": @(hiddenCKClass),
             @"kcPKUpdateOK": @(kcPKUpdateOK),
+            @"appAttestSupported": @(appAttestSupported),
+            @"appAttestGenErrCode": @(appAttestGenErrCode),
+            @"dcSupported": @(dcSupported),
+            @"dcTokenErrCode": @(dcTokenErrCode),
+            @"skProdErrCode": @(skProdDel.errorCode),
+            @"acCenterEnabled": @(acCenterEnabled),
+            @"acAuthEnabled": @(acAuthEnabled),
+            @"acAssertNonNil": @(acAssertNonNil),
         };
         NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
         printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
@@ -9803,6 +9904,7 @@ int main(int argc, const char *argv[]) {
                 "-framework", "AdSupport",
                 "-framework", "AppTrackingTransparency",
                 "-framework", "UserNotifications",
+                "-framework", "DeviceCheck",
                 "-framework", "Security",
                 "-Wl,-needed_framework,PlayTools",
                 "-Wl,-rpath,@executable_path/Frameworks",
@@ -9881,14 +9983,23 @@ int main(int argc, const char *argv[]) {
                 d.get("idfaUUID") == "00000000-0000-0000-0000-000000000000",
                 d.get("attStatus") == 2,
                 d.get("kcPKUpdateOK") is True,
+                d.get("appAttestGenErrCode") == 1,
+                d.get("dcSupported") is False,
+                d.get("dcTokenErrCode") == 1,
+                d.get("skProdErrCode") == 5,
+                d.get("acCenterEnabled") is False,
+                d.get("acAuthEnabled") is False,
+                d.get("acAssertNonNil") is True,
             ]
 
         checks19 = [
             proc19_live.returncode == 0,
             *compat_checks(info19_live),
             info19_live.get("hiddenCKClass") is True,
+            info19_live.get("appAttestSupported") is True,
             proc19_nobypass.returncode == 0,
             *compat_checks(info19_nobypass),
+            info19_nobypass.get("appAttestSupported") is False,
             proc19_safe.returncode == 0,
             info19_safe.get("safeCanPay") is True,
         ]

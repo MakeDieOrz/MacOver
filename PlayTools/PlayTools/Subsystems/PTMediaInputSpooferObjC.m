@@ -5,6 +5,7 @@
 
 #import "PSInternal.h"
 #import "PTDetectionRules.h"
+#import "PTFrameworkCompatInternal.h"
 #import "PTSystemSpooferInternal.h"
 @import CoreGraphics;
 @import CoreText;
@@ -744,6 +745,22 @@ PT_INTERPOSE(pt_JSGlobalContextCreateInGroup, JSGlobalContextCreateInGroup)
 
 @implementation PSSwizzleHooks (PlayShadowMediaInput)
 
+static BOOL ps_should_degrade_devicecheck_for_compat(BOOL checkAppAttestEntitlement) {
+    if (!pt_compat_is_enabled()) {
+        return NO;
+    }
+    if (checkAppAttestEntitlement &&
+        pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.devicecheck.appattest-environment"))) {
+        return NO;
+    }
+    if (!checkAppAttestEntitlement &&
+        pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.team-identifier")) &&
+        pt_compat_process_has_live_entitlement(CFSTR("application-identifier"))) {
+        return NO;
+    }
+    return YES;
+}
+
 static NSError *ps_make_devicecheck_unsupported_error(void) {
     NSString *domain = @"com.apple.devicecheck.error";
     NSString * __unsafe_unretained const *sym =
@@ -756,16 +773,22 @@ static NSError *ps_make_devicecheck_unsupported_error(void) {
 }
 
 - (BOOL) pm_ps_appAttest_isSupported {
+    void *caller = __builtin_return_address(0);
     if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !ps_is_effective_system_or_playtools_caller(caller)) {
         return !pt_is_compat13_7_active();
+    }
+    if (ps_should_degrade_devicecheck_for_compat(YES) &&
+        !ps_is_effective_system_or_playtools_caller(caller)) {
+        return NO;
     }
     return [self pm_ps_appAttest_isSupported];
 }
 
 - (void) pm_ps_appAttest_generateKeyWithCompletionHandler:(void (^)(NSString * _Nullable keyId, NSError * _Nullable error))completionHandler {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    void *caller = __builtin_return_address(0);
+    if ((pt_is_bypass_enabled() || ps_should_degrade_devicecheck_for_compat(YES)) &&
+        !ps_is_effective_system_or_playtools_caller(caller)) {
         if (completionHandler != nil) {
             NSError *err = ps_make_devicecheck_unsupported_error();
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
@@ -780,8 +803,9 @@ static NSError *ps_make_devicecheck_unsupported_error(void) {
 - (void) pm_ps_appAttest_attestKey:(NSString *)keyId
                     clientDataHash:(NSData *)clientDataHash
                  completionHandler:(void (^)(NSData * _Nullable attestationObject, NSError * _Nullable error))completionHandler {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    void *caller = __builtin_return_address(0);
+    if ((pt_is_bypass_enabled() || ps_should_degrade_devicecheck_for_compat(YES)) &&
+        !ps_is_effective_system_or_playtools_caller(caller)) {
         if (completionHandler != nil) {
             NSError *err = ps_make_devicecheck_unsupported_error();
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
@@ -796,8 +820,9 @@ static NSError *ps_make_devicecheck_unsupported_error(void) {
 - (void) pm_ps_appAttest_generateAssertion:(NSString *)keyId
                             clientDataHash:(NSData *)clientDataHash
                          completionHandler:(void (^)(NSData * _Nullable assertionObject, NSError * _Nullable error))completionHandler {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    void *caller = __builtin_return_address(0);
+    if ((pt_is_bypass_enabled() || ps_should_degrade_devicecheck_for_compat(YES)) &&
+        !ps_is_effective_system_or_playtools_caller(caller)) {
         if (completionHandler != nil) {
             NSError *err = ps_make_devicecheck_unsupported_error();
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
@@ -810,16 +835,18 @@ static NSError *ps_make_devicecheck_unsupported_error(void) {
 }
 
 - (BOOL) pm_ps_dcDevice_isSupported {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    void *caller = __builtin_return_address(0);
+    if ((pt_is_bypass_enabled() || ps_should_degrade_devicecheck_for_compat(NO)) &&
+        !ps_is_effective_system_or_playtools_caller(caller)) {
         return NO;
     }
     return [self pm_ps_dcDevice_isSupported];
 }
 
 - (void) pm_ps_dcDevice_generateTokenWithCompletionHandler:(void (^)(NSData * _Nullable data, NSError * _Nullable error))completion {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    void *caller = __builtin_return_address(0);
+    if ((pt_is_bypass_enabled() || ps_should_degrade_devicecheck_for_compat(NO)) &&
+        !ps_is_effective_system_or_playtools_caller(caller)) {
         if (completion != nil) {
             NSError *err = ps_make_devicecheck_unsupported_error();
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
