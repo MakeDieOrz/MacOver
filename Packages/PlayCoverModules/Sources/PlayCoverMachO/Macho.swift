@@ -15,7 +15,7 @@ private func dyldSharedCacheContainsPath(_ path: UnsafePointer<CChar>) -> Bool
 public enum MachoCodeSigner {
     private struct SignerHooks {
         var verifySignature: @Sendable (URL) throws -> Void = { url in
-            try MachoCodeSigner.runCodesign(["--verify", "--deep", "--strict", url.path])
+            try Shell.verifyAppSignature(url, validateResources: false)
         }
         var signBinary: @Sendable (URL) throws -> Void = { url in
             try MachoCodeSigner.runCodesign(["-fs-", url.path])
@@ -135,6 +135,67 @@ public class Macho {
         }
     }
 
+    private static func preadExactData(fd: Int32, offset: UInt64, count: Int) throws -> Data {
+        if count <= 0 {
+            return Data()
+        }
+        var data = Data(count: count)
+        var done = 0
+        try data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else {
+                throw PlayCoverError.appCorrupted
+            }
+            while done < count {
+                let rc = Darwin.pread(fd, base.advanced(by: done), count - done, off_t(offset) + off_t(done))
+                if rc < 0 {
+                    if errno == EINTR { continue }
+                    throw PlayCoverError.appCorrupted
+                }
+                if rc == 0 {
+                    break
+                }
+                done += rc
+            }
+        }
+        if done < count {
+            data.count = done
+        }
+        return data
+    }
+
+    private static func pwriteAll(fd: Int32, data: Data, offset: off_t = 0) throws {
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let rc = Darwin.pwrite(fd, base.advanced(by: written), raw.count - written, offset + off_t(written))
+                if rc < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if rc == 0 {
+                    throw POSIXError(.EIO)
+                }
+                written += rc
+            }
+        }
+    }
+
+    private static func writeAllRaw(fd: Int32, buffer: UnsafeRawPointer, count: Int) throws {
+        var written = 0
+        while written < count {
+            let rc = Darwin.write(fd, buffer.advanced(by: written), count - written)
+            if rc < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if rc == 0 {
+                throw POSIXError(.EIO)
+            }
+            written += rc
+        }
+    }
+
     private static func selectPreferredArm64Slice(
         from candidates: [(offset: UInt64, size: UInt64, subtype: cpu_subtype_t)]
     ) -> (offset: UInt64, size: UInt64)? {
@@ -148,18 +209,22 @@ public class Macho {
         return (candidates[0].offset, candidates[0].size)
     }
 
-    public static func inspectArm64Slice(at url: URL) throws -> SliceContext {
+    public static func inspectArm64Slice(at url: URL, includePadding: Bool = false) throws -> SliceContext {
+        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw PlayCoverError.appCorrupted
+        }
+        defer { _ = Darwin.close(fd) }
+
         var st = stat()
-        guard stat(url.path, &st) == 0, st.st_size >= Int64(MemoryLayout<mach_header_64>.size) else {
+        guard Darwin.fstat(fd, &st) == 0, st.st_size >= Int64(MemoryLayout<mach_header_64>.size) else {
             throw PlayCoverError.appCorrupted
         }
         let totalFileSize = UInt64(st.st_size)
 
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-
-        guard let initial = try handle.read(upToCount: 4096),
-              initial.count >= MemoryLayout<mach_header_64>.size else {
+        let initialCount = Int(min(totalFileSize, UInt64(4096)))
+        let initial = try preadExactData(fd: fd, offset: 0, count: initialCount)
+        guard initial.count >= MemoryLayout<mach_header_64>.size else {
             throw PlayCoverError.appCorrupted
         }
 
@@ -192,9 +257,8 @@ public class Macho {
             if neededFatBytes <= initial.count {
                 fatData = initial
             } else {
-                try handle.seek(toOffset: 0)
-                guard let fullFat = try handle.read(upToCount: neededFatBytes),
-                      fullFat.count >= neededFatBytes else {
+                let fullFat = try preadExactData(fd: fd, offset: 0, count: neededFatBytes)
+                guard fullFat.count >= neededFatBytes else {
                     throw PlayCoverError.failedToStripBinary
                 }
                 fatData = fullFat
@@ -239,8 +303,8 @@ public class Macho {
         if sliceOffset == 0 {
             machHeaderData = initial
         } else {
-            try handle.seek(toOffset: sliceOffset)
-            guard let hdr = try handle.read(upToCount: headerSize), hdr.count >= headerSize else {
+            let hdr = try preadExactData(fd: fd, offset: sliceOffset, count: headerSize)
+            guard hdr.count >= headerSize else {
                 throw PlayCoverError.appCorrupted
             }
             machHeaderData = hdr
@@ -263,21 +327,21 @@ public class Macho {
         if sliceOffset == 0 && initialReadCount <= initial.count {
             headerWindow = Data(initial.prefix(initialReadCount))
         } else {
-            try handle.seek(toOffset: sliceOffset)
-            guard let buf = try handle.read(upToCount: initialReadCount),
-                  UInt64(buf.count) >= minNeeded else {
+            let buf = try preadExactData(fd: fd, offset: sliceOffset, count: initialReadCount)
+            guard UInt64(buf.count) >= minNeeded else {
                 throw PlayCoverError.appCorrupted
             }
             headerWindow = buf
         }
 
-        let earliest = try earliestContentOffset(in: headerWindow, totalSize: Int(sliceSize))
-        let targetWindowCount = min(earliest, Int(min(sliceSize, minNeeded + 65536)))
-        if targetWindowCount > headerWindow.count {
-            try handle.seek(toOffset: sliceOffset)
-            if let expanded = try handle.read(upToCount: targetWindowCount),
-               expanded.count == targetWindowCount {
-                headerWindow = expanded
+        if includePadding {
+            let earliest = try earliestContentOffset(in: headerWindow, totalSize: Int(sliceSize))
+            let targetWindowCount = min(earliest, Int(min(sliceSize, minNeeded + 65536)))
+            if targetWindowCount > headerWindow.count {
+                let expanded = try preadExactData(fd: fd, offset: sliceOffset, count: targetWindowCount)
+                if expanded.count == targetWindowCount {
+                    headerWindow = expanded
+                }
             }
         }
 
@@ -382,21 +446,21 @@ public class Macho {
     }
 
     private static func targetPermissions(for macho: URL) -> Int {
-        let fm = FileManager.default
-        let existingPerms = (try? fm.attributesOfItem(atPath: macho.path)[.posixPermissions] as? NSNumber)?.intValue
-        if let perms = existingPerms, (perms & 0o111) != 0 {
-            return perms & 0o7777
+        var st = stat()
+        if stat(macho.path, &st) == 0 {
+            let perms = Int(st.st_mode & 0o7777)
+            if (perms & 0o111) != 0 {
+                return perms
+            }
         }
         return 0o755
     }
 
     private static func swapTempFile(_ tempURL: URL, into targetURL: URL, permissions: Int) throws {
-        let fm = FileManager.default
-        try fm.setAttributes([.posixPermissions: NSNumber(value: permissions)], ofItemAtPath: tempURL.path)
+        _ = Darwin.chmod(tempURL.path, mode_t(permissions))
         if Darwin.rename(tempURL.path, targetURL.path) != 0 {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
         }
-        try fm.setAttributes([.posixPermissions: NSNumber(value: permissions)], ofItemAtPath: targetURL.path)
         invalidateStamp(for: targetURL)
     }
 
@@ -404,24 +468,36 @@ public class Macho {
         let binary = binary.startIndex == 0 ? binary : Data(binary)
         _ = try iterateLoadCommands(binary: binary) { _, _ in false }
 
-        let fm = FileManager.default
         let targetPerms = targetPermissions(for: macho)
         let parentDir = macho.deletingLastPathComponent()
         let tempURL = parentDir.appendingPathComponent(".\(macho.lastPathComponent).tmp-\(UUID().uuidString)")
         defer {
-            if fm.fileExists(atPath: tempURL.path) {
-                try? fm.removeItem(at: tempURL)
-            }
+            _ = Darwin.unlink(tempURL.path)
         }
 
-        try binary.write(to: tempURL)
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(targetPerms))
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+        }
+        var closed = false
+        defer {
+            if !closed { _ = Darwin.close(fd) }
+        }
+        try pwriteAll(fd: fd, data: binary, offset: 0)
+        _ = Darwin.fchmod(fd, mode_t(targetPerms))
+        if Darwin.close(fd) != 0 {
+            closed = true
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        closed = true
         try swapTempFile(tempURL, into: macho, permissions: targetPerms)
     }
 
     public static func writePatchedHeaderAtomically(
         patchedHeader: Data,
         sliceContext: SliceContext,
-        to macho: URL
+        to macho: URL,
+        inPlace: Bool = false
     ) throws {
         let patchedHeader = patchedHeader.startIndex == 0 ? patchedHeader : Data(patchedHeader)
         guard patchedHeader.count == sliceContext.originalWindowCount else {
@@ -429,71 +505,119 @@ public class Macho {
         }
         _ = try iterateLoadCommands(binary: patchedHeader) { _, _ in false }
 
+        if inPlace && !sliceContext.isFat {
+            let targetPerms = targetPermissions(for: macho)
+            var outFD = Darwin.open(macho.path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+            if outFD < 0 && errno == EACCES {
+                _ = Darwin.chmod(macho.path, mode_t(targetPerms | 0o600))
+                outFD = Darwin.open(macho.path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+            }
+            guard outFD >= 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+            }
+            var closed = false
+            defer {
+                if !closed { _ = Darwin.close(outFD) }
+            }
+            try pwriteAll(fd: outFD, data: patchedHeader, offset: 0)
+            _ = Darwin.fchmod(outFD, mode_t(targetPerms))
+            if Darwin.close(outFD) != 0 {
+                closed = true
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            closed = true
+            invalidateStamp(for: macho)
+            return
+        }
+
         let fm = FileManager.default
         let targetPerms = targetPermissions(for: macho)
         let parentDir = macho.deletingLastPathComponent()
         let tempURL = parentDir.appendingPathComponent(".\(macho.lastPathComponent).tmp-\(UUID().uuidString)")
         defer {
-            if fm.fileExists(atPath: tempURL.path) {
-                try? fm.removeItem(at: tempURL)
-            }
+            _ = Darwin.unlink(tempURL.path)
         }
 
         if !sliceContext.isFat {
             if Darwin.clonefile(macho.path, tempURL.path, 0) != 0 {
                 try fm.copyItem(at: macho, to: tempURL)
             }
-            try fm.setAttributes(
-                [.posixPermissions: NSNumber(value: targetPerms | 0o600)],
-                ofItemAtPath: tempURL.path
-            )
-            let outHandle = try FileHandle(forUpdating: tempURL)
-            do {
-                try outHandle.seek(toOffset: 0)
-                try outHandle.write(contentsOf: patchedHeader)
-                try outHandle.close()
-            } catch {
-                try? outHandle.close()
-                throw error
+            var outFD = Darwin.open(tempURL.path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+            if outFD < 0 && errno == EACCES {
+                _ = Darwin.chmod(tempURL.path, mode_t(targetPerms | 0o600))
+                outFD = Darwin.open(tempURL.path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
             }
+            guard outFD >= 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+            }
+            var closed = false
+            defer {
+                if !closed { _ = Darwin.close(outFD) }
+            }
+            try pwriteAll(fd: outFD, data: patchedHeader, offset: 0)
+            _ = Darwin.fchmod(outFD, mode_t(targetPerms))
+            if Darwin.close(outFD) != 0 {
+                closed = true
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            closed = true
         } else {
-            let srcHandle = try FileHandle(forReadingFrom: macho)
-            defer { try? srcHandle.close() }
+            let srcFD = Darwin.open(macho.path, O_RDONLY | O_CLOEXEC)
+            guard srcFD >= 0 else {
+                throw PlayCoverError.appCorrupted
+            }
+            defer { _ = Darwin.close(srcFD) }
 
-            guard fm.createFile(
-                atPath: tempURL.path,
-                contents: nil,
-                attributes: [.posixPermissions: NSNumber(value: targetPerms | 0o600)]
-            ) else {
+            let outFD = Darwin.open(
+                tempURL.path,
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                mode_t(targetPerms | 0o600)
+            )
+            guard outFD >= 0 else {
                 throw PlayCoverError.failedToStripBinary
             }
-            let outHandle = try FileHandle(forWritingTo: tempURL)
-            do {
-                try outHandle.write(contentsOf: patchedHeader)
-                let bodyStart = sliceContext.sliceOffset + UInt64(sliceContext.originalWindowCount)
-                var remaining = sliceContext.sliceSize - UInt64(sliceContext.originalWindowCount)
-                try srcHandle.seek(toOffset: bodyStart)
-
-                let chunkSize = 4 * 1024 * 1024
-                while remaining > 0 {
-                    let step = Int(min(remaining, UInt64(chunkSize)))
-                    let written: Int = try autoreleasepool {
-                        guard let chunk = try srcHandle.read(upToCount: step), !chunk.isEmpty else {
-                            throw PlayCoverError.appCorrupted
-                        }
-                        try outHandle.write(contentsOf: chunk)
-                        return chunk.count
-                    }
-                    remaining -= UInt64(written)
-                }
-                try outHandle.close()
-            } catch {
-                try? outHandle.close()
-                throw error
+            var closedOut = false
+            defer {
+                if !closedOut { _ = Darwin.close(outFD) }
             }
+
+            try patchedHeader.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                try writeAllRaw(fd: outFD, buffer: base, count: raw.count)
+            }
+            let bodyStart = sliceContext.sliceOffset + UInt64(sliceContext.originalWindowCount)
+            var remaining = sliceContext.sliceSize - UInt64(sliceContext.originalWindowCount)
+            var readOffset = off_t(bodyStart)
+            let chunkSize = 4 * 1024 * 1024
+            let copyBuf = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 16)
+            defer { copyBuf.deallocate() }
+
+            while remaining > 0 {
+                let step = Int(min(remaining, UInt64(chunkSize)))
+                let n = Darwin.pread(srcFD, copyBuf, step, readOffset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if n == 0 {
+                    throw PlayCoverError.appCorrupted
+                }
+                try writeAllRaw(fd: outFD, buffer: copyBuf, count: n)
+                readOffset += off_t(n)
+                remaining -= UInt64(n)
+            }
+            _ = Darwin.fchmod(outFD, mode_t(targetPerms))
+            if Darwin.close(outFD) != 0 {
+                closedOut = true
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            closedOut = true
         }
 
-        try swapTempFile(tempURL, into: macho, permissions: targetPerms)
+        if Darwin.rename(tempURL.path, macho.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+        }
+        invalidateStamp(for: macho)
     }
 
     private static func enclosingAppBundle(for macho: URL) -> URL? {
@@ -690,6 +814,8 @@ public class Macho {
         return data
     }
 
+    private static let verifiedProxyDylibStamps = Mutex<[String: VerifiedBinaryStamp]>([:])
+
     private static func installSystemSwiftSymlinkFallback(
         dylib: String,
         targetPath: String,
@@ -704,11 +830,24 @@ public class Macho {
         let frameworksDir = appBundle.appendingPathComponent("Frameworks", isDirectory: true)
         try fm.createDirectory(at: frameworksDir, withIntermediateDirectories: true)
         let proxyURL = frameworksDir.appendingPathComponent("\(dylib).dylib")
-        return try withProxyDylibLock(for: proxyURL.standardizedFileURL.path) {
-            if fm.fileExists(atPath: proxyURL.path) {
+        let canonicalProxyPath = proxyURL.standardizedFileURL.path
+        return try withProxyDylibLock(for: canonicalProxyPath) {
+            if let existingStamp = currentStamp(for: proxyURL) {
+                let isCachedVerified = verifiedProxyDylibStamps.withLock {
+                    $0[canonicalProxyPath] == existingStamp
+                }
+                if isCachedVerified {
+                    return true
+                }
                 if (try? isMachoValidArch(proxyURL)) == true,
                    (try? MachoCodeSigner.verifySignature(proxyURL)) != nil {
+                    verifiedProxyDylibStamps.withLock {
+                        $0[canonicalProxyPath] = existingStamp
+                    }
                     return true
+                }
+                verifiedProxyDylibStamps.withLock {
+                    _ = $0.removeValue(forKey: canonicalProxyPath)
                 }
                 try? fm.removeItem(at: proxyURL)
             }
@@ -725,6 +864,11 @@ public class Macho {
             try fm.setAttributes([.posixPermissions: NSNumber(value: targetPerms)], ofItemAtPath: tempURL.path)
             try MachoCodeSigner.signBinary(tempURL)
             try swapTempFile(tempURL, into: proxyURL, permissions: targetPerms)
+            if let newStamp = currentStamp(for: proxyURL) {
+                verifiedProxyDylibStamps.withLock {
+                    $0[canonicalProxyPath] = newStamp
+                }
+            }
             return true
         }
     }
@@ -813,12 +957,294 @@ public class Macho {
         }
     }
 
-    public static func convertMacho(_ macho: URL) throws {
-        print("Converting MachO at \(macho.path)")
-        var ctx = try inspectArm64Slice(at: macho)
-        try replaceVersionCommand(&ctx.headerWindow, totalSize: Int(ctx.sliceSize))
-        _ = try replaceLibraries(&ctx.headerWindow, machoURL: macho, totalSize: Int(ctx.sliceSize))
-        try writePatchedHeaderAtomically(patchedHeader: ctx.headerWindow, sliceContext: ctx, to: macho)
+    private static let dylibReplaceMap: [String: (base: String, target: String)] = Dictionary(
+        uniqueKeysWithValues: dylibsToReplace.map { base in
+            ("@rpath/\(base).dylib", (base, "/System/iOSSupport/usr/lib/swift/\(base).dylib"))
+        }
+    )
+
+    private static func transformLoadCommandsInMemory(
+        ctx: inout SliceContext,
+        machoURL: URL?,
+        removeDylibPaths: [String],
+        injectDylibPaths: [(UInt32, String)]
+    ) throws -> Bool {
+        let headerSize = MemoryLayout<mach_header_64>.size
+        guard ctx.headerWindow.count >= headerSize else {
+            throw PlayCoverError.appCorrupted
+        }
+        var header = try ctx.headerWindow.extract(mach_header_64.self)
+        let shouldSwap = (header.magic == MH_CIGAM_64)
+        if shouldSwap {
+            MachOByteSwap.swapMachHeader64(&header)
+        }
+        let commandsEnd = headerSize + Int(header.sizeofcmds)
+        guard commandsEnd <= ctx.headerWindow.count else {
+            throw PlayCoverError.appCorrupted
+        }
+
+        let removeSet = Set(removeDylibPaths)
+        var versionCmdCount = 0
+        var hasCatalystVersionAlready = false
+        var dylibCmdCountToCheck: [(offset: Int, cmd: dylib_command, path: String)] = []
+        var offset = headerSize
+
+        for _ in 0..<header.ncmds {
+            guard offset + MemoryLayout<load_command>.size <= commandsEnd else {
+                throw PlayCoverError.appCorrupted
+            }
+            let lc = try ctx.headerWindow.extract(
+                load_command.self,
+                offset: offset,
+                swap: shouldSwap ? { MachOByteSwap.swapLoadCommand(&$0) } : nil
+            )
+            let cmdSz = Int(lc.cmdsize)
+            guard cmdSz >= MemoryLayout<load_command>.size, offset + cmdSz <= commandsEnd else {
+                throw PlayCoverError.appCorrupted
+            }
+            if lc.cmd == UInt32(LC_BUILD_VERSION) {
+                versionCmdCount += 1
+                if cmdSz >= MemoryLayout<build_version_command>.size {
+                    let bv = try ctx.headerWindow.extract(
+                        build_version_command.self,
+                        offset: offset,
+                        swap: shouldSwap ? { MachOByteSwap.swapBuildVersionCommand(&$0) } : nil
+                    )
+                    if bv.platform == UInt32(PLATFORM_MACCATALYST) && bv.minos >= 0x000b0000 {
+                        hasCatalystVersionAlready = true
+                    }
+                }
+            } else if lc.cmd == UInt32(LC_VERSION_MIN_IPHONEOS) || lc.cmd == UInt32(LC_VERSION_MIN_MACOSX) {
+                versionCmdCount += 1
+            } else if lc.cmd == UInt32(LC_LOAD_DYLIB)
+                || lc.cmd == UInt32(LC_LOAD_WEAK_DYLIB)
+                || lc.cmd == UInt32(LC_REEXPORT_DYLIB)
+                || lc.cmd == UInt32(LC_LOAD_UPWARD_DYLIB) {
+                guard cmdSz >= MemoryLayout<dylib_command>.size else {
+                    throw PlayCoverError.appCorrupted
+                }
+                let dcmd = try ctx.headerWindow.extract(
+                    dylib_command.self,
+                    offset: offset,
+                    swap: shouldSwap ? { MachOByteSwap.swapDylibCommand(&$0) } : nil
+                )
+                let path = String(
+                    data: ctx.headerWindow,
+                    offset: offset,
+                    commandSize: cmdSz,
+                    loadCommandString: dcmd.dylib.name
+                )
+                dylibCmdCountToCheck.append((offset, dcmd, path))
+            }
+            offset += cmdSz
+        }
+
+        let needVersionRewrite = versionCmdCount > 0 && !(versionCmdCount == 1 && hasCatalystVersionAlready)
+
+        func buildOutput(allowLibSwiftRewrite: Bool) throws -> (data: Data, ncmds: UInt32, modified: Bool) {
+            var out = Data()
+            out.reserveCapacity(Int(header.sizeofcmds) + 256)
+            var keptCount: UInt32 = 0
+            var modified = false
+            var presentInjectPaths: Set<String> = []
+            var dylibIdx = 0
+            var cursor = headerSize
+
+            for _ in 0..<header.ncmds {
+                let lc = try ctx.headerWindow.extract(
+                    load_command.self,
+                    offset: cursor,
+                    swap: shouldSwap ? { MachOByteSwap.swapLoadCommand(&$0) } : nil
+                )
+                let cmdSz = Int(lc.cmdsize)
+                let isVer = lc.cmd == UInt32(LC_BUILD_VERSION)
+                    || lc.cmd == UInt32(LC_VERSION_MIN_IPHONEOS)
+                    || lc.cmd == UInt32(LC_VERSION_MIN_MACOSX)
+                if isVer && needVersionRewrite {
+                    modified = true
+                    cursor += cmdSz
+                    continue
+                }
+                if dylibIdx < dylibCmdCountToCheck.count && dylibCmdCountToCheck[dylibIdx].offset == cursor {
+                    let info = dylibCmdCountToCheck[dylibIdx]
+                    dylibIdx += 1
+                    if removeSet.contains(info.path) {
+                        modified = true
+                        cursor += cmdSz
+                        continue
+                    }
+                    if allowLibSwiftRewrite, let repl = dylibReplaceMap[info.path],
+                       let strData = repl.target.data(using: .utf8) {
+                        let fixedSz = MemoryLayout<dylib_command>.size
+                        let pad = 8 - (strData.count % 8)
+                        let newSz = fixedSz + strData.count + pad
+                        var dylibInfo = info.cmd.dylib
+                        dylibInfo.name = lc_str(offset: UInt32(fixedSz))
+                        var cmd = dylib_command(cmd: info.cmd.cmd, cmdsize: UInt32(newSz), dylib: dylibInfo)
+                        if shouldSwap {
+                            MachOByteSwap.swapDylibCommand(&cmd)
+                        }
+                        out.append(Data(bytes: &cmd, count: fixedSz))
+                        out.append(strData)
+                        out.append(Data(count: pad))
+                        keptCount += 1
+                        modified = true
+                        cursor += cmdSz
+                        continue
+                    }
+                    presentInjectPaths.insert(info.path)
+                }
+                out.append(ctx.headerWindow[cursor..<(cursor + cmdSz)])
+                keptCount += 1
+                cursor += cmdSz
+            }
+
+            if needVersionRewrite {
+                var catCmd = build_version_command(
+                    cmd: UInt32(LC_BUILD_VERSION),
+                    cmdsize: 24,
+                    platform: UInt32(PLATFORM_MACCATALYST),
+                    minos: 0x000b0000,
+                    sdk: 0x000e0000,
+                    ntools: 0
+                )
+                if shouldSwap {
+                    MachOByteSwap.swapBuildVersionCommand(&catCmd)
+                }
+                out.append(Data(bytes: &catCmd, count: MemoryLayout<build_version_command>.size))
+                keptCount += 1
+            }
+
+            for (cmdType, dylibPath) in injectDylibPaths where !presentInjectPaths.contains(dylibPath) {
+                presentInjectPaths.insert(dylibPath)
+                guard let strData = dylibPath.data(using: .utf8) else {
+                    throw PlayCoverError.appCorrupted
+                }
+                let fixedSz = MemoryLayout<dylib_command>.size
+                let pad = 8 - (strData.count % 8)
+                let newSz = fixedSz + strData.count + pad
+                var cmd = dylib_command(
+                    cmd: cmdType,
+                    cmdsize: UInt32(newSz),
+                    dylib: dylib(
+                        name: lc_str(offset: UInt32(fixedSz)),
+                        timestamp: 2,
+                        current_version: 0,
+                        compatibility_version: 0
+                    )
+                )
+                if shouldSwap {
+                    MachOByteSwap.swapDylibCommand(&cmd)
+                }
+                out.append(Data(bytes: &cmd, count: fixedSz))
+                out.append(strData)
+                out.append(Data(count: pad))
+                keptCount += 1
+                modified = true
+            }
+
+            return (out, keptCount, modified)
+        }
+
+        var built = try buildOutput(allowLibSwiftRewrite: true)
+        guard built.modified else {
+            return false
+        }
+
+        var newCommandsEnd = headerSize + built.data.count
+        if newCommandsEnd > commandsEnd {
+            let maxAllowedEnd = try earliestContentOffset(in: ctx.headerWindow, totalSize: Int(ctx.sliceSize))
+            let hasRoom = newCommandsEnd <= maxAllowedEnd
+                && newCommandsEnd <= ctx.headerWindow.count
+                && !ctx.headerWindow[commandsEnd..<newCommandsEnd].contains(where: { $0 != 0 })
+            if !hasRoom {
+                if let url = machoURL {
+                    var installedAnySymlink = false
+                    for info in dylibCmdCountToCheck {
+                        if let repl = dylibReplaceMap[info.path] {
+                            if try installSystemSwiftSymlinkFallback(
+                                dylib: repl.base,
+                                targetPath: repl.target,
+                                for: url
+                            ) {
+                                installedAnySymlink = true
+                            }
+                        }
+                    }
+                    if installedAnySymlink {
+                        built = try buildOutput(allowLibSwiftRewrite: false)
+                        newCommandsEnd = headerSize + built.data.count
+                    }
+                }
+                if newCommandsEnd > commandsEnd {
+                    let maxEnd = try earliestContentOffset(in: ctx.headerWindow, totalSize: Int(ctx.sliceSize))
+                    let needed = newCommandsEnd - commandsEnd
+                    let avail = max(0, maxEnd - commandsEnd)
+                    guard newCommandsEnd <= maxEnd, newCommandsEnd <= ctx.headerWindow.count else {
+                        throw MachoCapacityError.insufficientLoadCommandSpace(needed: needed, available: avail)
+                    }
+                    if ctx.headerWindow[commandsEnd..<newCommandsEnd].contains(where: { $0 != 0 }) {
+                        throw MachoCapacityError.insufficientLoadCommandSpace(needed: needed, available: 0)
+                    }
+                }
+            }
+        }
+
+        if newCommandsEnd < commandsEnd {
+            ctx.headerWindow.replaceSubrange(
+                newCommandsEnd..<commandsEnd,
+                with: Data(count: commandsEnd - newCommandsEnd)
+            )
+        }
+        ctx.headerWindow.replaceSubrange(headerSize..<newCommandsEnd, with: built.data)
+        header.ncmds = built.ncmds
+        header.sizeofcmds = UInt32(built.data.count)
+        if shouldSwap {
+            MachOByteSwap.swapMachHeader64(&header)
+        }
+        ctx.headerWindow.replaceSubrange(0..<headerSize, with: Data(bytes: &header, count: headerSize))
+        return true
+    }
+
+    public static func convertMacho(_ macho: URL, inPlace: Bool = false) throws {
+        var ctx = try inspectArm64Slice(at: macho, includePadding: true)
+        let didModify = try transformLoadCommandsInMemory(
+            ctx: &ctx,
+            machoURL: macho,
+            removeDylibPaths: [],
+            injectDylibPaths: []
+        )
+        if didModify || ctx.isFat {
+            try writePatchedHeaderAtomically(
+                patchedHeader: ctx.headerWindow,
+                sliceContext: ctx,
+                to: macho,
+                inPlace: inPlace
+            )
+        }
+    }
+
+    public static func convertAndPatchMacho(
+        _ macho: URL,
+        removeDylibPaths: [String] = [],
+        injectDylibPaths: [(UInt32, String)] = [],
+        inPlace: Bool = false
+    ) throws {
+        var ctx = try inspectArm64Slice(at: macho, includePadding: true)
+        let didModify = try transformLoadCommandsInMemory(
+            ctx: &ctx,
+            machoURL: macho,
+            removeDylibPaths: removeDylibPaths,
+            injectDylibPaths: injectDylibPaths
+        )
+        if didModify || ctx.isFat {
+            try writePatchedHeaderAtomically(
+                patchedHeader: ctx.headerWindow,
+                sliceContext: ctx,
+                to: macho,
+                inPlace: inPlace
+            )
+        }
     }
 
     public static let dylibsToReplace = [
@@ -928,6 +1354,9 @@ public class Macho {
             return permissionsRepaired
         }
 
+        if needsFix {
+            ctx = try inspectArm64Slice(at: macho, includePadding: true)
+        }
         let outcome = try replaceLibraries(&ctx.headerWindow, machoURL: macho, totalSize: Int(ctx.sliceSize))
         if outcome.rewroteBinary || ctx.isFat {
             try writePatchedHeaderAtomically(patchedHeader: ctx.headerWindow, sliceContext: ctx, to: macho)
@@ -939,9 +1368,11 @@ public class Macho {
         return outcome.rewroteBinary || outcome.createdSymlink || ctx.isFat || permissionsRepaired
     }
 
-    @discardableResult
-    public static func injectLoadCommand(at macho: URL, cmdType: UInt32, dylibPath: String) throws -> Bool {
-        var ctx = try inspectArm64Slice(at: macho)
+    private static func injectLoadCommandInMemory(
+        ctx: inout SliceContext,
+        cmdType: UInt32,
+        dylibPath: String
+    ) throws -> Bool {
         let headerSize = MemoryLayout<mach_header_64>.size
         var header = try ctx.headerWindow.extract(mach_header_64.self)
         let shouldSwap = (header.magic == MH_CIGAM_64)
@@ -951,9 +1382,11 @@ public class Macho {
 
         var alreadyExists = false
         let commandsEnd = try iterateLoadCommands(binary: ctx.headerWindow) { offset, swapCmd in
-            let lc = try ctx.headerWindow.extract(load_command.self,
-                                              offset: offset,
-                                              swap: swapCmd ? { MachOByteSwap.swapLoadCommand(&$0) } : nil)
+            let lc = try ctx.headerWindow.extract(
+                load_command.self,
+                offset: offset,
+                swap: swapCmd ? { MachOByteSwap.swapLoadCommand(&$0) } : nil
+            )
             if [
                 UInt32(LC_REEXPORT_DYLIB),
                 UInt32(LC_LOAD_UPWARD_DYLIB),
@@ -963,9 +1396,11 @@ public class Macho {
                 guard Int(lc.cmdsize) >= MemoryLayout<dylib_command>.size else {
                     throw PlayCoverError.appCorrupted
                 }
-                let dylibCmd = try ctx.headerWindow.extract(dylib_command.self,
-                                                        offset: offset,
-                                                        swap: swapCmd ? { MachOByteSwap.swapDylibCommand(&$0) } : nil)
+                let dylibCmd = try ctx.headerWindow.extract(
+                    dylib_command.self,
+                    offset: offset,
+                    swap: swapCmd ? { MachOByteSwap.swapDylibCommand(&$0) } : nil
+                )
                 let curPath = String(data: ctx.headerWindow,
                                      offset: offset,
                                      commandSize: Int(dylibCmd.cmdsize),
@@ -979,9 +1414,6 @@ public class Macho {
         }
 
         if alreadyExists {
-            if ctx.isFat {
-                try writePatchedHeaderAtomically(patchedHeader: ctx.headerWindow, sliceContext: ctx, to: macho)
-            }
             return false
         }
 
@@ -1029,14 +1461,23 @@ public class Macho {
         }
         let headerData = Data(bytes: &header, count: headerSize)
         ctx.headerWindow.replaceSubrange(0..<headerSize, with: headerData)
-
-        try writePatchedHeaderAtomically(patchedHeader: ctx.headerWindow, sliceContext: ctx, to: macho)
         return true
     }
 
     @discardableResult
-    public static func removeLoadCommand(at macho: URL, dylibPaths: [String]) throws -> Bool {
-        var ctx = try inspectArm64Slice(at: macho)
+    public static func injectLoadCommand(at macho: URL, cmdType: UInt32, dylibPath: String) throws -> Bool {
+        var ctx = try inspectArm64Slice(at: macho, includePadding: true)
+        let injected = try injectLoadCommandInMemory(ctx: &ctx, cmdType: cmdType, dylibPath: dylibPath)
+        if injected || ctx.isFat {
+            try writePatchedHeaderAtomically(patchedHeader: ctx.headerWindow, sliceContext: ctx, to: macho)
+        }
+        return injected
+    }
+
+    private static func removeLoadCommandsInMemory(
+        ctx: inout SliceContext,
+        dylibPaths: [String]
+    ) throws -> Bool {
         let headerSize = MemoryLayout<mach_header_64>.size
         let targetSet = Set(dylibPaths)
         var removedAny = false
@@ -1051,9 +1492,11 @@ public class Macho {
             var matchStart: Int?
             var matchSize: Int = 0
             _ = try iterateLoadCommands(binary: ctx.headerWindow) { offset, swapCmd in
-                let lc = try ctx.headerWindow.extract(load_command.self,
-                                                  offset: offset,
-                                                  swap: swapCmd ? { MachOByteSwap.swapLoadCommand(&$0) } : nil)
+                let lc = try ctx.headerWindow.extract(
+                    load_command.self,
+                    offset: offset,
+                    swap: swapCmd ? { MachOByteSwap.swapLoadCommand(&$0) } : nil
+                )
                 if [
                     UInt32(LC_REEXPORT_DYLIB),
                     UInt32(LC_LOAD_UPWARD_DYLIB),
@@ -1102,7 +1545,13 @@ public class Macho {
             ctx.headerWindow.replaceSubrange(0..<headerSize, with: Data(bytes: &header, count: headerSize))
             removedAny = true
         }
+        return removedAny
+    }
 
+    @discardableResult
+    public static func removeLoadCommand(at macho: URL, dylibPaths: [String]) throws -> Bool {
+        var ctx = try inspectArm64Slice(at: macho)
+        let removedAny = try removeLoadCommandsInMemory(ctx: &ctx, dylibPaths: dylibPaths)
         if removedAny || ctx.isFat {
             try writePatchedHeaderAtomically(patchedHeader: ctx.headerWindow, sliceContext: ctx, to: macho)
         }
@@ -1427,6 +1876,35 @@ public class Macho {
             throw PlayCoverError.appCorrupted
         }
         return offset
+    }
+
+    public static func checkMachOsNotEncrypted(_ machos: [URL]) throws {
+        if machos.count <= 1 {
+            for macho in machos where try isMachoEncrypted(atURL: macho) {
+                throw PlayCoverError.appEncrypted
+            }
+            return
+        }
+        let firstError = Mutex<Error?>(nil)
+        DispatchQueue.concurrentPerform(iterations: machos.count) { idx in
+            if firstError.withLock({ $0 != nil }) {
+                return
+            }
+            do {
+                if try isMachoEncrypted(atURL: machos[idx]) {
+                    firstError.withLock {
+                        if $0 == nil { $0 = PlayCoverError.appEncrypted }
+                    }
+                }
+            } catch {
+                firstError.withLock {
+                    if $0 == nil { $0 = error }
+                }
+            }
+        }
+        if let err = firstError.withLock({ $0 }) {
+            throw err
+        }
     }
 
     public static func isMachoEncrypted(atURL url: URL) throws -> Bool {

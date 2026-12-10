@@ -865,5 +865,25 @@ struct MCContainerManagerAndCLITests {
         // Re-verify store reloads across separate MCContainerStore instances (flock + disk reload)
         let secondStoreInstance = MCContainerStore(runtimeRootURL: workspace.rootURL.appendingPathComponent("cli-rt"))
         #expect(try secondStoreInstance.resolveContainer("w2-box").id == rec.id)
+
+        // Wave 1: mutating containers must NOT rewrite untouched images.json / build-cache.json
+        let rtURL = workspace.rootURL.appendingPathComponent("cli-rt")
+        let imagesJSON = rtURL.appendingPathComponent("store/images.json")
+        let buildCacheJSON = rtURL.appendingPathComponent("store/build-cache.json")
+        var imgStatBefore = stat()
+        var cacheStatBefore = stat()
+        #expect(stat(imagesJSON.path, &imgStatBefore) == 0)
+        #expect(stat(buildCacheJSON.path, &cacheStatBefore) == 0)
+
+        var updatedRec = rec
+        updatedRec.state = .stopped
+        try secondStoreInstance.saveContainer(updatedRec)
+
+        var imgStatAfter = stat()
+        var cacheStatAfter = stat()
+        #expect(stat(imagesJSON.path, &imgStatAfter) == 0)
+        #expect(stat(buildCacheJSON.path, &cacheStatAfter) == 0)
+        #expect(imgStatAfter.st_ino == imgStatBefore.st_ino)
+        #expect(cacheStatAfter.st_ino == cacheStatBefore.st_ino)
     }
 }

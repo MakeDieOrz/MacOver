@@ -379,7 +379,7 @@ nonisolated final class Cacher: @unchecked Sendable {
         )?.tiffRepresentation
     }
 
-    static func downsampleCGImage(from data: Data, maxPixelSize: Int = 256) -> CGImage? {
+    static func downsampleCGImage(from data: Data, maxPixelSize: Int = 128) -> CGImage? {
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else {
             return nil
@@ -472,7 +472,7 @@ nonisolated final class Cacher: @unchecked Sendable {
         let dataKey = Self.diskIconDataKey(bundleIdentifier: bundleIdentifier)
         if cache.readString(forKey: freshnessKey) == fullKey,
            let cachedData = cache.readData(forKey: dataKey),
-           let diskCG = Self.downsampleCGImage(from: cachedData, maxPixelSize: 256) {
+           let diskCG = Self.downsampleCGImage(from: cachedData, maxPixelSize: 128) {
             let memImg = NSImage(cgImage: diskCG, size: NSSize(width: diskCG.width, height: diskCG.height))
             memoryIconCache.setObject(memImg, forKey: memKey)
             latestIconKeyByBaseKey.withLock { $0[baseKey] = fullKey }
@@ -500,12 +500,12 @@ nonisolated final class Cacher: @unchecked Sendable {
         var chosenCG: CGImage?
         if let bestFileURL, bestFileDim >= 128,
            let rawData = try? Data(contentsOf: bestFileURL, options: .mappedIfSafe) {
-            chosenCG = Self.downsampleCGImage(from: rawData, maxPixelSize: 256)
+            chosenCG = Self.downsampleCGImage(from: rawData, maxPixelSize: 128)
         }
 
         if chosenCG == nil,
            let assetsExtractor = try? AssetsExtractor(appUrl: url),
-           let assetCG = assetsExtractor.extractBestIconCGImage(matching: primaryIconName, maxPixelSize: 256) {
+           let assetCG = assetsExtractor.extractBestIconCGImage(matching: primaryIconName, maxPixelSize: 128) {
             let assetDim = max(assetCG.width, assetCG.height)
             if assetDim >= bestFileDim {
                 chosenCG = assetCG
@@ -514,7 +514,7 @@ nonisolated final class Cacher: @unchecked Sendable {
 
         if chosenCG == nil, let bestFileURL,
            let rawData = try? Data(contentsOf: bestFileURL, options: .mappedIfSafe) {
-            chosenCG = Self.downsampleCGImage(from: rawData, maxPixelSize: 256)
+            chosenCG = Self.downsampleCGImage(from: rawData, maxPixelSize: 128)
         }
 
         if chosenCG == nil, !primaryIconName.isEmpty {
@@ -541,7 +541,7 @@ nonisolated final class Cacher: @unchecked Sendable {
             }
             if let deepURL = bestDeepURL,
                let rawData = try? Data(contentsOf: deepURL, options: .mappedIfSafe) {
-                chosenCG = Self.downsampleCGImage(from: rawData, maxPixelSize: 256)
+                chosenCG = Self.downsampleCGImage(from: rawData, maxPixelSize: 128)
             }
         }
 

@@ -82,11 +82,12 @@ public final class MCHostPreflightService: Sendable {
         self.launchpadCLIURL = launchpadCLIURL ?? (autoDetectLaunchpad ? toolchain.resolveLaunchpadCLIURL() : nil)
     }
 
+    @concurrent
     public func check(runCLIPreflight: Bool = true) async -> MCHostPreflightReport {
         let isArm64 = probe.isArm64Host()
         let nestedVM = probe.isNestedVM()
         let csrConfig = probe.readCSRConfig()
-        let csrOutput = probe.readCSRUtilOutput() ?? ""
+        let csrOutput = csrConfig == nil ? (probe.readCSRUtilOutput() ?? "") : ""
         let bootArgs = probe.readBootArgs() ?? ""
         let bundle = try? toolchain.resolveActiveBundle()
         let sameAPFSVolume = MCVPhoneToolchainManager.areOnSameAPFSVolume(

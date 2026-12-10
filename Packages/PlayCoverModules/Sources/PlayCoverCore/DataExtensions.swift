@@ -35,11 +35,13 @@ public extension Data {
               (endIndex - offset) >= size else {
             throw PlayCoverError.appCorrupted
         }
-        return withUnsafeTemporaryAllocation(byteCount: size, alignment: MemoryLayout<T>.alignment) { rawBuf in
-            _ = copyBytes(to: rawBuf, from: offset..<(offset + size))
-            var result = rawBuf.load(as: T.self)
-            swap?(&result)
-            return result
+        var result: T = try withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else {
+                throw PlayCoverError.appCorrupted
+            }
+            return base.loadUnaligned(fromByteOffset: offset - startIndex, as: T.self)
         }
+        swap?(&result)
+        return result
     }
 }

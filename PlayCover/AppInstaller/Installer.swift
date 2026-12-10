@@ -119,7 +119,23 @@ nonisolated class Installer {
 
                 do {
                 installVM.next(.unzip, 0.10, 0.45)
+                let systemInstallTask: Task<Void, Never>? = (!export && installPlayTools)
+                    ? Task.detached(priority: .userInitiated) { await PlayTools.waitForSystemInstall() }
+                    : nil
+                defer { systemInstallTask?.cancel() }
                 try ipa.allocateTempDir()
+
+                let peekedBundleID = SafeIPAExtractor.peekBundleIdentifier(in: ipaUrl)
+                let shouldPrecheckOfficialMacOS = await MainActor.run {
+                    (installPreferences ?? InstallPreferences()).showAppStorePopup
+                }
+                let officialCheckTask: Task<(appID: Int, supportsMacOS: Bool), Never>? =
+                    (shouldPrecheckOfficialMacOS && peekedBundleID != nil)
+                    ? Task.detached(priority: .utility) {
+                        await IPA.fetchOfficialMacOSCompatibility(bundleID: peekedBundleID ?? "")
+                    }
+                    : nil
+                defer { officialCheckTask?.cancel() }
 
                 let unzipProgressTask = Task.detached(priority: .utility) {
                     let start = Date()
@@ -150,10 +166,17 @@ nonisolated class Installer {
                     )
                 }
 
+                let precheckedOfficial: (appID: Int, supportsMacOS: Bool)?
+                if let officialCheckTask, peekedBundleID == extractedBundleID {
+                    precheckedOfficial = await officialCheckTask.value
+                } else {
+                    precheckedOfficial = nil
+                }
                 if await ipa.checkOfficialMacOS(
                     app: IPA.Application.base(app),
                     alertPresenter: alertPresenter,
-                    installPreferences: installPreferences
+                    installPreferences: installPreferences,
+                    precheckedResult: precheckedOfficial
                 ) {
                     installVM.next(.failed, 0.95, 1.0)
                     didComplete = true
@@ -164,9 +187,7 @@ nonisolated class Installer {
                 let machos = resolveValidMachOs(app)
                 app.validMachOs = machos
 
-                for macho in machos where try Macho.isMachoEncrypted(atURL: macho) {
-                    throw PlayCoverError.appEncrypted
-                }
+                try Macho.checkMachOsNotEncrypted(machos)
 
                 if !export, !app.info.bundleIdentifier.isEmpty {
                     try await ensureTargetAppNotRunning(
@@ -195,41 +216,59 @@ nonisolated class Installer {
                     backupStagingResult = .noneApplicable
                 }
 
+                var didFusedMainExecInjection = false
                 if !export && !machos.isEmpty {
+                    await systemInstallTask?.value
                     let mainExecCanonical = app.executable.standardizedFileURL.resolvingSymlinksInPath()
+                    var nonMainMachos: [URL] = []
+                    nonMainMachos.reserveCapacity(machos.count)
+                    for macho in machos where macho.standardizedFileURL.resolvingSymlinksInPath() != mainExecCanonical {
+                        nonMainMachos.append(macho)
+                    }
+                    didFusedMainExecInjection = installPlayTools && (nonMainMachos.count < machos.count)
                     let maxConcurrent = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount))
+                    let shouldFuseMain = installPlayTools
                     try await withThrowingTaskGroup(of: Void.self) { group in
                         var nextIdx = 0
-                        while nextIdx < min(maxConcurrent, machos.count) {
-                            let macho = machos[nextIdx]
-                            nextIdx += 1
+                        func enqueueMachoTask(_ macho: URL) {
+                            let isMain = macho.standardizedFileURL.resolvingSymlinksInPath() == mainExecCanonical
                             group.addTask {
-                                try Macho.convertMacho(macho)
-                                if macho.standardizedFileURL.resolvingSymlinksInPath() != mainExecCanonical {
-                                    try Shell.signMacho(macho)
+                                if isMain && shouldFuseMain {
+                                    try Macho.convertAndPatchMacho(
+                                        macho,
+                                        removeDylibPaths: PlayTools.legacyPlayToolsDylibPaths,
+                                        injectDylibPaths: [(UInt32(LC_LOAD_DYLIB), PlayTools.playToolsPath.path)],
+                                        inPlace: true
+                                    )
+                                } else {
+                                    try Macho.convertMacho(macho, inPlace: true)
                                 }
                             }
+                        }
+                        while nextIdx < min(maxConcurrent, machos.count) {
+                            enqueueMachoTask(machos[nextIdx])
+                            nextIdx += 1
                         }
                         while try await group.next() != nil {
                             if nextIdx < machos.count {
-                                let macho = machos[nextIdx]
+                                enqueueMachoTask(machos[nextIdx])
                                 nextIdx += 1
-                                group.addTask {
-                                    try Macho.convertMacho(macho)
-                                    if macho.standardizedFileURL.resolvingSymlinksInPath() != mainExecCanonical {
-                                        try Shell.signMacho(macho)
-                                    }
-                                }
                             }
                         }
                     }
+                    try Shell.signMachosBatch(nonMainMachos)
                 }
                 installVM.updateProgress(0.58)
 
                 if export {
                     try PlayTools.injectInIPA(app.executable, payload: app.url)
                 } else if installPlayTools {
-                    try await PlayTools.installInIPA(app.executable, appInfo: app.info, signBundle: false)
+                    try await PlayTools.installInIPA(
+                        app.executable,
+                        appInfo: app.info,
+                        signBundle: false,
+                        skipMainBinaryInjection: didFusedMainExecInjection
+                    )
                 }
                 installVM.updateProgress(0.66)
 
@@ -278,11 +317,16 @@ nonisolated class Installer {
                         app,
                         into: AppsVM.appDirectory,
                         prepareAndVerify: { stagedBundleURL, finalLocationURL in
-                            try? ipa.removeQuarantine(stagedBundleURL)
                             let stagedApp = PlayApp(appUrl: stagedBundleURL, dependencies: dependencies)
-                            try stagedApp.signThrowing(targetBundleURL: finalLocationURL)
-                            installVM.next(.library, 0.86, 0.96)
-                            try Shell.verifyAppSignature(stagedBundleURL)
+                            do {
+                                try stagedApp.signThrowing(targetBundleURL: finalLocationURL, deep: false)
+                                installVM.next(.library, 0.86, 0.96)
+                                try Shell.verifyAppSignature(stagedBundleURL, validateResources: false)
+                            } catch {
+                                try stagedApp.signThrowing(targetBundleURL: finalLocationURL, deep: true)
+                                installVM.next(.library, 0.86, 0.96)
+                                try Shell.verifyAppSignature(stagedBundleURL, validateResources: false)
+                            }
                             installVM.updateProgress(0.92)
                         },
                         beforeSwap: {
@@ -315,7 +359,37 @@ nonisolated class Installer {
                                 quarantinedAppBackups = nil
                                 try? FileManager.default.removeItem(at: installedApp.svcPatchManifestURL)
                             }
-                            try? ipa.removeQuarantine(publishedURL)
+                            PlayApp.recordVerifiedBundleStamp(
+                                for: publishedURL,
+                                executableURL: installedApp.executable
+                            )
+                            if !installedBundleID.isEmpty {
+                                let installedSettings = installedApp.settings.settings
+                                if !installedSettings.effectiveInterceptInlineSyscalls,
+                                   !installedSettings.strictEmulationMode,
+                                   !installedSettings.enableAutomationBridge,
+                                   !installedSettings.storedHasIntrospection,
+                                   !installedSettings.storedHasIosFrameworks {
+                                    let stampTarget = AppLaunchFingerprintStore.Target(
+                                        appURL: publishedURL,
+                                        executableURL: installedApp.executable,
+                                        appEntitlementsURL: installedApp.entitlements,
+                                        bundleID: installedBundleID
+                                    )
+                                    if let initialStamp = AppLaunchFingerprintStore.currentStamp(
+                                        target: stampTarget,
+                                        settings: installedSettings,
+                                        usesPlayTools: installPlayTools,
+                                        isCatalyst: true,
+                                        allowBuiltInAutomationBridge: false
+                                    ) {
+                                        AppLaunchFingerprintStore.shared.record(
+                                            initialStamp,
+                                            for: publishedURL.path
+                                        )
+                                    }
+                                }
+                            }
                             installVM.updateProgress(0.96)
                         },
                         onUnrecoverableRollbackFailure: { publishedURL, preservedPreviousURL in
@@ -479,7 +553,7 @@ nonisolated class Installer {
         "cc", "cpp", "swift", "py", "sh", "rb", "cert", "enc", "log"
     ]
 
-    private static func isMachOFile(at url: URL) -> Bool {
+    static func isMachOFile(at url: URL) -> Bool {
         let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { return false }
         defer { Darwin.close(fd) }
@@ -943,9 +1017,11 @@ nonisolated class Installer {
         onUnrecoverableRollbackFailure: (URL, URL?) -> Void = { _, _ in }
     ) throws -> URL {
         let fm = FileManager.default
-        let info = AppInfo(contentsOf: baseApp.url
-            .appendingPathComponent("Info")
-            .appendingPathExtension("plist"))
+        let info = baseApp.info.bundleIdentifier.isEmpty
+            ? AppInfo(contentsOf: baseApp.url
+                .appendingPathComponent("Info")
+                .appendingPathExtension("plist"))
+            : baseApp.info
         guard !info.bundleIdentifier.isEmpty else {
             throw PlayCoverError.infoPlistNotFound
         }
@@ -968,6 +1044,7 @@ nonisolated class Installer {
             .appendingPathExtension("app")
 
         var allowStagingCleanup = true
+        var handedOffCleanupToBackground = false
         defer {
             if allowStagingCleanup {
                 var rootStat = stat()
@@ -981,7 +1058,7 @@ nonisolated class Installer {
                         )
                     }
                 }
-            } else {
+            } else if !handedOffCleanupToBackground {
                 PlayCoverDiagnostics.log(
                     "Retaining app staging root \(stagingRoot.path) to preserve unrecovered previous bundle",
                     isError: true
@@ -1065,10 +1142,30 @@ nonisolated class Installer {
 
         do {
             try afterSwap(location)
-            allowStagingCleanup = true
-            if let displacedPreviousURL,
-               !isSubpath(displacedPreviousURL, of: stagingRoot) {
-                try? fm.removeItem(at: displacedPreviousURL)
+            let strayDisplacedURL: URL?
+            if let displacedPreviousURL, !isSubpath(displacedPreviousURL, of: stagingRoot) {
+                strayDisplacedURL = displacedPreviousURL
+            } else {
+                strayDisplacedURL = nil
+            }
+            if ProcessInfo.isRunningUnitTests {
+                allowStagingCleanup = true
+                if let strayDisplacedURL {
+                    try? fm.removeItem(at: strayDisplacedURL)
+                }
+            } else {
+                allowStagingCleanup = false
+                handedOffCleanupToBackground = true
+                DispatchQueue.global(qos: .utility).async {
+                    let bgFM = FileManager.default
+                    if let strayDisplacedURL {
+                        try? bgFM.removeItem(at: strayDisplacedURL)
+                    }
+                    var rootStat = stat()
+                    if Darwin.lstat(stagingRoot.path, &rootStat) == 0 {
+                        try? bgFM.removeItem(at: stagingRoot)
+                    }
+                }
             }
             return location
         } catch {

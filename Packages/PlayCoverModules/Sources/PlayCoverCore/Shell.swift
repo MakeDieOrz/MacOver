@@ -4,7 +4,13 @@
 //
 
 import AppKit
+import CoreFoundation
+import CryptoKit
+import Darwin
 import Foundation
+import MachO
+import Security
+import Synchronization
 
 public class Shell {
     public init() {}
@@ -65,22 +71,985 @@ public class Shell {
         return text
     }
 
+    private static func stripXattrsOnPath(_ itemPath: UnsafePointer<CChar>, attrBuf: inout [CChar]) {
+        var actual = Darwin.listxattr(itemPath, &attrBuf, attrBuf.count, XATTR_NOFOLLOW)
+        if actual < 0 && errno == ERANGE {
+            let needed = Darwin.listxattr(itemPath, nil, 0, XATTR_NOFOLLOW)
+            guard needed > 0 else { return }
+            attrBuf = [CChar](repeating: 0, count: needed)
+            actual = Darwin.listxattr(itemPath, &attrBuf, attrBuf.count, XATTR_NOFOLLOW)
+        }
+        guard actual > 0 else { return }
+        attrBuf.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            var offset = 0
+            while offset < actual {
+                let namePtr = base.advanced(by: offset)
+                let nameLen = strnlen(namePtr, actual - offset)
+                if nameLen == 0 {
+                    break
+                }
+                _ = Darwin.removexattr(itemPath, namePtr, XATTR_NOFOLLOW)
+                offset += nameLen + 1
+            }
+        }
+    }
+
+    private static func clearXattrsViaReaddir(dirFD: Int32, dirPath: String, attrBuf: inout [CChar]) -> [String] {
+        guard let dir = Darwin.fdopendir(dirFD) else {
+            _ = Darwin.close(dirFD)
+            return []
+        }
+        defer { _ = Darwin.closedir(dir) }
+        var subdirs: [String] = []
+        while let entry = Darwin.readdir(dir) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+            }
+            if name == "." || name == ".." {
+                continue
+            }
+            let childPath = dirPath + "/" + name
+            childPath.withCString { cPath in
+                stripXattrsOnPath(cPath, attrBuf: &attrBuf)
+            }
+            if entry.pointee.d_type == DT_DIR {
+                subdirs.append(childPath)
+            } else if entry.pointee.d_type == DT_UNKNOWN {
+                var st = stat()
+                if Darwin.lstat(childPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR {
+                    subdirs.append(childPath)
+                }
+            }
+        }
+        return subdirs
+    }
+
+    private static func scanDirectoryForXattrs(
+        dirPath: String,
+        bulkBuf: inout [UInt8],
+        attrBuf: inout [CChar]
+    ) -> [String] {
+        let dirFD = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else { return [] }
+
+        var al = attrlist()
+        al.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        al.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS | UInt32(ATTR_CMN_NAME) | UInt32(ATTR_CMN_OBJTYPE))
+        al.forkattr = attrgroup_t(ATTR_CMNEXT_EXT_FLAGS)
+        let options = UInt64(FSOPT_ATTR_CMN_EXTENDED | FSOPT_NOFOLLOW)
+        var subdirs: [String] = []
+        var usedFallback = false
+
+        while true {
+            let count = bulkBuf.withUnsafeMutableBytes { raw -> Int32 in
+                guard let base = raw.baseAddress else { return -1 }
+                return getattrlistbulk(dirFD, &al, base, raw.count, options)
+            }
+            if count == 0 {
+                break
+            }
+            if count < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                if err == ENOTSUP || err == EOPNOTSUPP || err == EINVAL {
+                    subdirs.append(contentsOf: clearXattrsViaReaddir(dirFD: dirFD, dirPath: dirPath, attrBuf: &attrBuf))
+                    usedFallback = true
+                }
+                break
+            }
+            bulkBuf.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var offset = 0
+                for _ in 0..<count {
+                    guard offset + 4 + MemoryLayout<attribute_set_t>.size <= raw.count else { break }
+                    let entryLen = Int(base.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+                    if entryLen <= 0 || offset + entryLen > raw.count { break }
+                    let ret = base.loadUnaligned(fromByteOffset: offset + 4, as: attribute_set_t.self)
+                    var cursor = offset + 4 + MemoryLayout<attribute_set_t>.size
+                    var entryName: String?
+                    var objType: fsobj_type_t = 0
+                    var hasObjType = false
+                    var extFlags: UInt64 = 0
+                    var hasExtFlags = false
+                    if (ret.commonattr & UInt32(ATTR_CMN_NAME)) != 0 {
+                        let ref = base.loadUnaligned(fromByteOffset: cursor, as: attrreference_t.self)
+                        let namePtr = base.advanced(by: cursor + Int(ref.attr_dataoffset))
+                            .assumingMemoryBound(to: CChar.self)
+                        entryName = String(cString: namePtr)
+                        cursor += MemoryLayout<attrreference_t>.size
+                    }
+                    if (ret.commonattr & UInt32(ATTR_CMN_OBJTYPE)) != 0 {
+                        objType = base.loadUnaligned(fromByteOffset: cursor, as: fsobj_type_t.self)
+                        hasObjType = true
+                        cursor += MemoryLayout<fsobj_type_t>.size
+                    }
+                    if (ret.forkattr & UInt32(ATTR_CMNEXT_EXT_FLAGS)) != 0 {
+                        extFlags = base.loadUnaligned(fromByteOffset: cursor, as: UInt64.self)
+                        hasExtFlags = true
+                    }
+                    if let name = entryName, name != ".", name != ".." {
+                        let childPath = dirPath + "/" + name
+                        let noXattrs = hasExtFlags && (extFlags & UInt64(EF_NO_XATTRS)) != 0
+                        if !noXattrs {
+                            childPath.withCString { cPath in
+                                stripXattrsOnPath(cPath, attrBuf: &attrBuf)
+                            }
+                        }
+                        let isDirectory: Bool
+                        if hasObjType {
+                            isDirectory = objType == UInt32(VDIR.rawValue)
+                        } else {
+                            var childSt = stat()
+                            isDirectory = Darwin.lstat(childPath, &childSt) == 0
+                                && (childSt.st_mode & S_IFMT) == S_IFDIR
+                        }
+                        if isDirectory {
+                            subdirs.append(childPath)
+                        }
+                    }
+                    offset += entryLen
+                }
+            }
+        }
+        if !usedFallback {
+            _ = Darwin.close(dirFD)
+        }
+        return subdirs
+    }
+
+    private final class XattrWorkQueue: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var dirs: [String]
+        private var activeWorkers = 0
+
+        init(initial: String) {
+            self.dirs = [initial]
+        }
+
+        func popOrWait(wasWorking: inout Bool) -> String? {
+            condition.lock()
+            defer { condition.unlock() }
+            if wasWorking {
+                activeWorkers -= 1
+                wasWorking = false
+                if dirs.isEmpty && activeWorkers == 0 {
+                    condition.broadcast()
+                }
+            }
+            while true {
+                if let dir = dirs.popLast() {
+                    activeWorkers += 1
+                    wasWorking = true
+                    return dir
+                }
+                if activeWorkers == 0 {
+                    condition.broadcast()
+                    return nil
+                }
+                condition.wait()
+            }
+        }
+
+        func push(_ newDirs: [String]) {
+            guard !newDirs.isEmpty else { return }
+            condition.lock()
+            dirs.append(contentsOf: newDirs)
+            condition.broadcast()
+            condition.unlock()
+        }
+    }
+
+    public static func clearExtendedAttributes(at url: URL) {
+        let rootPath = url.path
+        var rootStat = stat()
+        guard Darwin.lstat(rootPath, &rootStat) == 0 else { return }
+        var initialBuf = [CChar](repeating: 0, count: 1024)
+        rootPath.withCString { stripXattrsOnPath($0, attrBuf: &initialBuf) }
+        guard (rootStat.st_mode & S_IFMT) == S_IFDIR else { return }
+
+        let queue = XattrWorkQueue(initial: rootPath)
+        let workerCount = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount))
+        let group = DispatchGroup()
+
+        for _ in 0..<workerCount {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                var bulkBuf = [UInt8](repeating: 0, count: 64 * 1024)
+                var attrBuf = [CChar](repeating: 0, count: 1024)
+                var hasWork = false
+                while let dir = queue.popOrWait(wasWorking: &hasWork) {
+                    let subdirs = scanDirectoryForXattrs(dirPath: dir, bulkBuf: &bulkBuf, attrBuf: &attrBuf)
+                    if !subdirs.isEmpty {
+                        queue.push(subdirs)
+                    }
+                }
+            }
+        }
+        group.wait()
+    }
+
+    private struct NativeSignerHeaderLayout {
+        let codeLimit: Int
+        let csDataOffset: Int
+        let linkeditCmdOffset: Int
+        let linkeditFileoff: UInt64
+        let execSegBase: UInt64
+        let execSegLimit: UInt64
+        let appendCodeSigCmdAt: Int?
+        let existingCSCmdOffset: Int?
+        let ncmds: UInt32
+        let sizeofcmds: UInt32
+    }
+
+    private static func isStandaloneNativeDylibCandidate(_ url: URL) -> Bool {
+        guard url.pathExtension.lowercased() == "dylib" else { return false }
+        for comp in url.deletingLastPathComponent().pathComponents.reversed() {
+            if comp.hasSuffix(".app") || comp.hasSuffix(".appex") {
+                break
+            }
+            if comp.hasSuffix(".framework") || comp.hasSuffix(".bundle") || comp.hasSuffix(".xpc") {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func alignUp(_ value: Int, _ alignment: Int) -> Int {
+        (value + alignment - 1) & ~(alignment - 1)
+    }
+
+    private static func appendUInt32BE(_ data: inout Data, _ val: UInt32) {
+        var be = val.bigEndian
+        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendUInt64BE(_ data: inout Data, _ val: UInt64) {
+        var be = val.bigEndian
+        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+    }
+
+    private static func storeUnaligned<T>(_ value: T, to base: UnsafeMutableRawPointer, offset: Int) {
+        var copy = value
+        withUnsafeBytes(of: &copy) { raw in
+            guard let src = raw.baseAddress else { return }
+            base.advanced(by: offset).copyMemory(from: src, byteCount: raw.count)
+        }
+    }
+
+    private static func pwriteAll(fd: Int32, bytes: UnsafeRawPointer, count: Int, offset: off_t) -> Bool {
+        var written = 0
+        while written < count {
+            let n = Darwin.pwrite(fd, bytes.advanced(by: written), count - written, offset + off_t(written))
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            written += n
+        }
+        return true
+    }
+
+    private static func inspectStandaloneArm64Dylib(_ raw: UnsafeRawBufferPointer) -> NativeSignerHeaderLayout? {
+        let dataCount = raw.count
+        let mhSize = MemoryLayout<mach_header_64>.size
+        guard dataCount >= mhSize, let base = raw.baseAddress else { return nil }
+        let mh = base.loadUnaligned(as: mach_header_64.self)
+        guard mh.magic == MH_MAGIC_64,
+              mh.cputype == CPU_TYPE_ARM64,
+              mh.filetype == UInt32(MH_DYLIB) else {
+            return nil
+        }
+        let cmdsEnd = mhSize + Int(mh.sizeofcmds)
+        guard cmdsEnd <= dataCount else { return nil }
+
+        var offset = mhSize
+        var textSegFound = false
+        var execBase: UInt64 = 0
+        var execLimit: UInt64 = 0
+        var linkeditCmdOff = -1
+        var linkeditFileoff: UInt64 = 0
+        var linkeditFilesize: UInt64 = 0
+        var existingCSOff = -1
+        var existingCSSize = -1
+        var existingCSCmdOff = -1
+        var minSectionOff = dataCount
+        var maxLinkeditUsedEnd = 0
+
+        for _ in 0..<mh.ncmds {
+            guard offset + MemoryLayout<load_command>.size <= cmdsEnd else { return nil }
+            let lc = base.loadUnaligned(fromByteOffset: offset, as: load_command.self)
+            guard lc.cmdsize >= UInt32(MemoryLayout<load_command>.size),
+                  offset + Int(lc.cmdsize) <= cmdsEnd else {
+                return nil
+            }
+            if lc.cmd == UInt32(LC_SEGMENT_64) {
+                guard offset + MemoryLayout<segment_command_64>.size <= cmdsEnd else { return nil }
+                let seg = base.loadUnaligned(fromByteOffset: offset, as: segment_command_64.self)
+                let segName = withUnsafeBytes(of: seg.segname) { segBytes -> String in
+                    let bytes = Array(segBytes.bindMemory(to: UInt8.self))
+                    let len = bytes.firstIndex(of: 0) ?? bytes.count
+                    return String(bytes: bytes.prefix(len), encoding: .utf8) ?? ""
+                }
+                let secCount = Int(seg.nsects)
+                let secStart = offset + MemoryLayout<segment_command_64>.size
+                let secSize = MemoryLayout<section_64>.size
+                guard secStart + secCount * secSize <= offset + Int(lc.cmdsize) else { return nil }
+                for idx in 0..<secCount {
+                    let sec = base.loadUnaligned(fromByteOffset: secStart + idx * secSize, as: section_64.self)
+                    let sectName = withUnsafeBytes(of: sec.sectname) { sBytes -> String in
+                        let bytes = Array(sBytes.bindMemory(to: UInt8.self))
+                        let len = bytes.firstIndex(of: 0) ?? bytes.count
+                        return String(bytes: bytes.prefix(len), encoding: .utf8) ?? ""
+                    }
+                    if sectName == "__info_plist" {
+                        return nil
+                    }
+                    if sec.offset > 0 && Int(sec.offset) < minSectionOff {
+                        minSectionOff = Int(sec.offset)
+                    }
+                }
+                if segName == "__TEXT" {
+                    textSegFound = true
+                    execBase = seg.fileoff
+                    execLimit = seg.filesize
+                } else if segName == "__LINKEDIT" {
+                    linkeditCmdOff = offset
+                    linkeditFileoff = seg.fileoff
+                    linkeditFilesize = seg.filesize
+                }
+                if segName != "__TEXT", seg.fileoff > 0 {
+                    let segOff = seg.fileoff <= UInt64(Int.max) ? Int(seg.fileoff) : Int.max
+                    if segOff < minSectionOff {
+                        minSectionOff = segOff
+                    }
+                }
+            } else if lc.cmd == UInt32(LC_CODE_SIGNATURE) {
+                guard offset + MemoryLayout<linkedit_data_command>.size <= cmdsEnd else { return nil }
+                let ld = base.loadUnaligned(fromByteOffset: offset, as: linkedit_data_command.self)
+                existingCSOff = Int(ld.dataoff)
+                existingCSSize = Int(ld.datasize)
+                existingCSCmdOff = offset
+            } else if lc.cmd == UInt32(LC_FUNCTION_STARTS) || lc.cmd == UInt32(LC_DATA_IN_CODE)
+                || lc.cmd == UInt32(LC_DYLD_EXPORTS_TRIE) || lc.cmd == UInt32(LC_DYLD_CHAINED_FIXUPS) {
+                guard offset + MemoryLayout<linkedit_data_command>.size <= cmdsEnd else { return nil }
+                let ld = base.loadUnaligned(fromByteOffset: offset, as: linkedit_data_command.self)
+                maxLinkeditUsedEnd = max(maxLinkeditUsedEnd, Int(ld.dataoff) + Int(ld.datasize))
+            } else if lc.cmd == UInt32(LC_SYMTAB) {
+                guard offset + MemoryLayout<symtab_command>.size <= cmdsEnd else { return nil }
+                let sym = base.loadUnaligned(fromByteOffset: offset, as: symtab_command.self)
+                if sym.nsyms > 0 {
+                    maxLinkeditUsedEnd = max(maxLinkeditUsedEnd, Int(sym.symoff) + Int(sym.nsyms) * 16)
+                }
+                if sym.strsize > 0 {
+                    maxLinkeditUsedEnd = max(maxLinkeditUsedEnd, Int(sym.stroff) + Int(sym.strsize))
+                }
+            } else if lc.cmd == UInt32(LC_DYLD_INFO) || lc.cmd == UInt32(LC_DYLD_INFO_ONLY) {
+                guard offset + MemoryLayout<dyld_info_command>.size <= cmdsEnd else { return nil }
+                let di = base.loadUnaligned(fromByteOffset: offset, as: dyld_info_command.self)
+                let pairs = [
+                    (di.rebase_off, di.rebase_size), (di.bind_off, di.bind_size),
+                    (di.weak_bind_off, di.weak_bind_size), (di.lazy_bind_off, di.lazy_bind_size),
+                    (di.export_off, di.export_size)
+                ]
+                for (off, sz) in pairs where sz > 0 {
+                    maxLinkeditUsedEnd = max(maxLinkeditUsedEnd, Int(off) + Int(sz))
+                }
+            }
+            offset += Int(lc.cmdsize)
+        }
+
+        guard textSegFound, linkeditCmdOff >= 0,
+              linkeditFileoff + linkeditFilesize == UInt64(dataCount) else {
+            return nil
+        }
+        if existingCSOff >= 0 {
+            let (csEnd, csOverflow) = existingCSOff.addingReportingOverflow(existingCSSize)
+            guard !csOverflow,
+                  existingCSOff >= cmdsEnd,
+                  existingCSOff <= dataCount,
+                  csEnd <= dataCount,
+                  existingCSCmdOff >= MemoryLayout<mach_header_64>.size,
+                  UInt64(existingCSOff) >= linkeditFileoff,
+                  (existingCSOff & 0xF) == 0,
+                  alignUp(csEnd, 16) >= dataCount,
+                  maxLinkeditUsedEnd <= existingCSOff else {
+                return nil
+            }
+            return NativeSignerHeaderLayout(
+                codeLimit: existingCSOff, csDataOffset: existingCSOff,
+                linkeditCmdOffset: linkeditCmdOff, linkeditFileoff: linkeditFileoff,
+                execSegBase: execBase, execSegLimit: execLimit,
+                appendCodeSigCmdAt: nil, existingCSCmdOffset: existingCSCmdOff,
+                ncmds: mh.ncmds, sizeofcmds: mh.sizeofcmds
+            )
+        }
+
+        let lcSize = MemoryLayout<linkedit_data_command>.size
+        guard cmdsEnd + lcSize <= minSectionOff else { return nil }
+        let csOff = alignUp(dataCount, 16)
+        guard maxLinkeditUsedEnd <= csOff else { return nil }
+        return NativeSignerHeaderLayout(
+            codeLimit: csOff, csDataOffset: csOff,
+            linkeditCmdOffset: linkeditCmdOff, linkeditFileoff: linkeditFileoff,
+            execSegBase: execBase, execSegLimit: execLimit,
+            appendCodeSigCmdAt: cmdsEnd, existingCSCmdOffset: nil,
+            ncmds: mh.ncmds, sizeofcmds: mh.sizeofcmds
+        )
+    }
+
+    private static func tryNativeAdHocSignDylib(_ url: URL) -> Bool {
+        guard isStandaloneNativeDylibCandidate(url) else { return false }
+        let srcFD = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard srcFD >= 0 else { return false }
+        var srcClosed = false
+        defer {
+            if !srcClosed { _ = Darwin.close(srcFD) }
+        }
+
+        var st = stat()
+        guard Darwin.fstat(srcFD, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0, st.st_size <= 512 * 1024 * 1024 else {
+            return false
+        }
+        let fileSize = Int(st.st_size)
+        guard let mapped = Darwin.mmap(nil, fileSize, PROT_READ, MAP_PRIVATE, srcFD, 0),
+              mapped != MAP_FAILED else {
+            return false
+        }
+        var isMapped = true
+        defer {
+            if isMapped { _ = Darwin.munmap(mapped, fileSize) }
+        }
+        let rawFile = UnsafeRawBufferPointer(start: mapped, count: fileSize)
+        guard let layout = inspectStandaloneArm64Dylib(rawFile) else {
+            return false
+        }
+        let stem = url.deletingPathExtension().lastPathComponent
+        guard !stem.isEmpty, let identBytes = stem.data(using: .utf8) else { return false }
+
+        let pageSizeShift: UInt8 = 14
+        let pageSize = 1 << Int(pageSizeShift)
+        let nCodeSlots = (layout.codeLimit + pageSize - 1) / pageSize
+        let nSpecialSlots = 2
+        let hashSize = 32
+        let cdHeaderLen = 88
+        let identLen = identBytes.count + 1
+        let hashOffset = cdHeaderLen + identLen + nSpecialSlots * hashSize
+        let cdLen = hashOffset + nCodeSlots * hashSize
+
+        var reqBlob = Data(capacity: 12)
+        appendUInt32BE(&reqBlob, 0xFADE_0C01)
+        appendUInt32BE(&reqBlob, 12)
+        appendUInt32BE(&reqBlob, 0)
+        let reqHash = SHA256.hash(data: reqBlob)
+
+        var cmsBlob = Data(capacity: 8)
+        appendUInt32BE(&cmsBlob, 0xFADE_0B01)
+        appendUInt32BE(&cmsBlob, 8)
+
+        let slotCount = 3
+        let cdOffsetInSB = 12 + slotCount * 8
+        let reqOffsetInSB = cdOffsetInSB + cdLen
+        let cmsOffsetInSB = reqOffsetInSB + reqBlob.count
+        let totalSBLen = cmsOffsetInSB + cmsBlob.count
+        let paddedSBLen = alignUp(totalSBLen, 16)
+
+        let cmdsEnd = MemoryLayout<mach_header_64>.size + Int(layout.sizeofcmds)
+        let csCmdOffset = layout.appendCodeSigCmdAt ?? (layout.existingCSCmdOffset ?? 0)
+        let headerPatchEnd = max(
+            layout.linkeditCmdOffset + MemoryLayout<segment_command_64>.size,
+            csCmdOffset + MemoryLayout<linkedit_data_command>.size,
+            cmdsEnd
+        )
+        let headerPagesLen = min(fileSize, min(layout.codeLimit, alignUp(headerPatchEnd, pageSize)))
+        guard headerPatchEnd <= headerPagesLen else {
+            return false
+        }
+        var headerBuf = Data(UnsafeRawBufferPointer(start: mapped, count: headerPagesLen))
+
+        let newLinkeditFilesize = UInt64(layout.csDataOffset + paddedSBLen) - layout.linkeditFileoff
+        let newLinkeditVmsize = UInt64(alignUp(Int(newLinkeditFilesize), 16384))
+        var patchedHeader = true
+        headerBuf.withUnsafeMutableBytes { hraw in
+            guard let hbase = hraw.baseAddress else {
+                patchedHeader = false
+                return
+            }
+            if let appendAt = layout.appendCodeSigCmdAt {
+                var mh = hbase.loadUnaligned(as: mach_header_64.self)
+                mh.ncmds = layout.ncmds + 1
+                mh.sizeofcmds = layout.sizeofcmds + UInt32(MemoryLayout<linkedit_data_command>.size)
+                storeUnaligned(mh, to: hbase, offset: 0)
+                let newCmd = linkedit_data_command(
+                    cmd: UInt32(LC_CODE_SIGNATURE),
+                    cmdsize: UInt32(MemoryLayout<linkedit_data_command>.size),
+                    dataoff: UInt32(layout.csDataOffset),
+                    datasize: UInt32(paddedSBLen)
+                )
+                storeUnaligned(newCmd, to: hbase, offset: appendAt)
+            } else if let existingAt = layout.existingCSCmdOffset {
+                var ld = hbase.loadUnaligned(fromByteOffset: existingAt, as: linkedit_data_command.self)
+                ld.dataoff = UInt32(layout.csDataOffset)
+                ld.datasize = UInt32(paddedSBLen)
+                storeUnaligned(ld, to: hbase, offset: existingAt)
+            } else {
+                patchedHeader = false
+                return
+            }
+            var linkedit = hbase.loadUnaligned(fromByteOffset: layout.linkeditCmdOffset, as: segment_command_64.self)
+            linkedit.filesize = newLinkeditFilesize
+            linkedit.vmsize = newLinkeditVmsize
+            storeUnaligned(linkedit, to: hbase, offset: layout.linkeditCmdOffset)
+        }
+        guard patchedHeader else { return false }
+
+        var superBlob = Data(capacity: paddedSBLen)
+        appendUInt32BE(&superBlob, 0xFADE_0CC0)
+        appendUInt32BE(&superBlob, UInt32(totalSBLen))
+        appendUInt32BE(&superBlob, UInt32(slotCount))
+        appendUInt32BE(&superBlob, 0)
+        appendUInt32BE(&superBlob, UInt32(cdOffsetInSB))
+        appendUInt32BE(&superBlob, 2)
+        appendUInt32BE(&superBlob, UInt32(reqOffsetInSB))
+        appendUInt32BE(&superBlob, 0x10000)
+        appendUInt32BE(&superBlob, UInt32(cmsOffsetInSB))
+
+        appendUInt32BE(&superBlob, 0xFADE_0C02)
+        appendUInt32BE(&superBlob, UInt32(cdLen))
+        appendUInt32BE(&superBlob, 0x0002_0400)
+        appendUInt32BE(&superBlob, 0x0000_0002)
+        appendUInt32BE(&superBlob, UInt32(hashOffset))
+        appendUInt32BE(&superBlob, UInt32(cdHeaderLen))
+        appendUInt32BE(&superBlob, UInt32(nSpecialSlots))
+        appendUInt32BE(&superBlob, UInt32(nCodeSlots))
+        appendUInt32BE(&superBlob, UInt32(layout.codeLimit))
+        superBlob.append(contentsOf: [UInt8(hashSize), 2, 0, pageSizeShift])
+        appendUInt32BE(&superBlob, 0)
+        appendUInt32BE(&superBlob, 0)
+        appendUInt32BE(&superBlob, 0)
+        appendUInt32BE(&superBlob, 0)
+        appendUInt64BE(&superBlob, 0)
+        appendUInt64BE(&superBlob, layout.execSegBase)
+        appendUInt64BE(&superBlob, layout.execSegLimit)
+        appendUInt64BE(&superBlob, 0)
+        superBlob.append(identBytes)
+        superBlob.append(0)
+        superBlob.append(contentsOf: reqHash)
+        superBlob.append(Data(count: hashSize))
+
+        headerBuf.withUnsafeBytes { hraw in
+            for slot in 0..<nCodeSlots {
+                let start = slot * pageSize
+                let end = min(start + pageSize, layout.codeLimit)
+                var hasher = SHA256()
+                if end <= headerPagesLen {
+                    hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: hraw[start..<end]))
+                } else {
+                    var cursor = start
+                    if cursor < headerPagesLen {
+                        hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: hraw[cursor..<headerPagesLen]))
+                        cursor = headerPagesLen
+                    }
+                    let mappedEnd = min(end, fileSize)
+                    if cursor < mappedEnd {
+                        hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: rawFile[cursor..<mappedEnd]))
+                        cursor = mappedEnd
+                    }
+                    if cursor < end {
+                        let zeros = [UInt8](repeating: 0, count: end - cursor)
+                        hasher.update(data: zeros)
+                    }
+                }
+                superBlob.append(contentsOf: hasher.finalize())
+            }
+        }
+        superBlob.append(reqBlob)
+        superBlob.append(cmsBlob)
+        if paddedSBLen > totalSBLen {
+            superBlob.append(Data(count: paddedSBLen - totalSBLen))
+        }
+
+        _ = Darwin.munmap(mapped, fileSize)
+        isMapped = false
+        _ = Darwin.close(srcFD)
+        srcClosed = true
+
+        let tempPath = "\(url.path).macover-sign-\(UUID().uuidString)"
+        var renamed = false
+        defer {
+            if !renamed {
+                _ = Darwin.unlink(tempPath)
+            }
+        }
+        guard Darwin.clonefile(url.path, tempPath, 0) == 0 else {
+            return false
+        }
+        let tempFD = Darwin.open(tempPath, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard tempFD >= 0 else { return false }
+        var tempClosed = false
+        defer {
+            if !tempClosed {
+                _ = Darwin.close(tempFD)
+            }
+        }
+
+        let newFileSize = layout.csDataOffset + paddedSBLen
+        guard Darwin.ftruncate(tempFD, off_t(newFileSize)) == 0 else { return false }
+        let wroteHeader = headerBuf.withUnsafeBytes { hraw -> Bool in
+            guard let base = hraw.baseAddress else { return false }
+            return pwriteAll(fd: tempFD, bytes: base, count: headerPagesLen, offset: 0)
+        }
+        guard wroteHeader else { return false }
+        if layout.csDataOffset > fileSize {
+            let zeros = [UInt8](repeating: 0, count: layout.csDataOffset - fileSize)
+            let wrotePad = zeros.withUnsafeBytes { zraw -> Bool in
+                guard let zbase = zraw.baseAddress else { return false }
+                return pwriteAll(fd: tempFD, bytes: zbase, count: zeros.count, offset: off_t(fileSize))
+            }
+            guard wrotePad else { return false }
+        }
+        let wroteSB = superBlob.withUnsafeBytes { sraw -> Bool in
+            guard let sbase = sraw.baseAddress else { return false }
+            return pwriteAll(fd: tempFD, bytes: sbase, count: superBlob.count, offset: off_t(layout.csDataOffset))
+        }
+        guard wroteSB else { return false }
+        _ = Darwin.close(tempFD)
+        tempClosed = true
+        guard Darwin.rename(tempPath, url.path) == 0 else { return false }
+        renamed = true
+        return true
+    }
+
     public static func signMacho(_ binary: URL) throws {
+        if tryNativeAdHocSignDylib(binary) {
+            return
+        }
         try run("/usr/bin/codesign", "-fs-", binary.path)
     }
 
-    public static func signAppWith(_ exec: URL, entitlements: URL) throws {
-        try run("/usr/bin/codesign", "-fs-", exec.deletingLastPathComponent().path,
-                "--deep", "--entitlements", entitlements.path)
+    static func bundleNestingDepth(for url: URL) -> Int {
+        let components = url.deletingLastPathComponent().pathComponents
+        var depth = 0
+        for comp in components {
+            if comp.hasSuffix(".appex")
+                || comp.hasSuffix(".framework")
+                || comp.hasSuffix(".bundle")
+                || comp.hasSuffix(".xpc")
+                || comp.hasSuffix(".app") {
+                depth += 1
+            }
+        }
+        return depth
     }
 
-    public static func signApp(_ exec: URL) throws {
-        try run("/usr/bin/codesign", "-fs-", exec.deletingLastPathComponent().path,
-                "--deep", "--preserve-metadata=entitlements")
+    private static func innermostBundleDir(for url: URL) -> String {
+        var cur = url.deletingLastPathComponent()
+        while cur.path.count > 1 {
+            let name = cur.lastPathComponent
+            if name.hasSuffix(".appex") || name.hasSuffix(".framework")
+                || name.hasSuffix(".bundle") || name.hasSuffix(".xpc")
+                || name.hasSuffix(".app") {
+                return cur.path
+            }
+            let parent = cur.deletingLastPathComponent()
+            if parent.path == cur.path {
+                break
+            }
+            cur = parent
+        }
+        return url.deletingLastPathComponent().path
     }
 
-    public static func verifyAppSignature(_ bundleURL: URL) throws {
-        try run("/usr/bin/codesign", "--verify", "--deep", "--strict", bundleURL.path)
+    public static func signMachosBatch(_ binaries: [URL], maxConcurrent: Int? = nil) throws {
+        var seenStdPaths: Set<String> = []
+        let uniqueBinaries = binaries.filter {
+            seenStdPaths.insert($0.standardizedFileURL.path).inserted
+        }
+        if uniqueBinaries.isEmpty {
+            return
+        }
+        if uniqueBinaries.count == 1 {
+            try signMacho(uniqueBinaries[0])
+            return
+        }
+
+        let defaultMax = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount))
+        var remaining: [URL] = []
+        remaining.reserveCapacity(uniqueBinaries.count)
+        let nativeCandidates = uniqueBinaries.filter { isStandaloneNativeDylibCandidate($0) }
+        var nativeFailed: [URL] = []
+        if !nativeCandidates.isEmpty {
+            let failedMutex = Mutex<[URL]>([])
+            DispatchQueue.concurrentPerform(iterations: nativeCandidates.count) { idx in
+                let target = nativeCandidates[idx]
+                if !tryNativeAdHocSignDylib(target) {
+                    failedMutex.withLock { $0.append(target) }
+                }
+            }
+            nativeFailed = failedMutex.withLock { $0 }
+        }
+        let nativeSet = Set(nativeCandidates)
+        let failedSet = Set(nativeFailed)
+        for url in uniqueBinaries where !nativeSet.contains(url) || failedSet.contains(url) {
+            remaining.append(url)
+        }
+        if remaining.isEmpty {
+            return
+        }
+        if remaining.count == 1 {
+            try run("/usr/bin/codesign", "-fs-", remaining[0].path)
+            return
+        }
+
+        let bundleDirByURL: [URL: String] = Dictionary(
+            remaining.map { ($0, innermostBundleDir(for: $0)) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let maxArgsPerCall = 32
+        var pending = remaining
+
+        while !pending.isEmpty {
+            let pendingBundleDirs = Set(pending.compactMap { bundleDirByURL[$0] })
+            var wave: [URL] = []
+            var deferred: [URL] = []
+            for url in pending {
+                let ownBundleDir = bundleDirByURL[url] ?? url.deletingLastPathComponent().path
+                let ownBundleName = URL(fileURLWithPath: ownBundleDir)
+                    .deletingPathExtension()
+                    .lastPathComponent
+                let ownDepth = url.pathComponents.count
+                let urlIsMain = url.lastPathComponent == ownBundleName
+                let hasDescendantPending = pending.contains { cand in
+                    guard cand != url else { return false }
+                    let candBundleDir = bundleDirByURL[cand] ?? cand.deletingLastPathComponent().path
+                    if candBundleDir != ownBundleDir {
+                        return cand.path.hasPrefix(ownBundleDir + "/")
+                    }
+                    guard cand.path.hasPrefix(ownBundleDir + "/") else { return false }
+                    let candDepth = cand.pathComponents.count
+                    if candDepth > ownDepth {
+                        return true
+                    }
+                    return candDepth == ownDepth && urlIsMain && cand.lastPathComponent != ownBundleName
+                }
+                let hasNestedDirPending = pendingBundleDirs.contains { dir in
+                    dir != ownBundleDir && dir.hasPrefix(ownBundleDir + "/")
+                }
+                if hasDescendantPending || hasNestedDirPending {
+                    deferred.append(url)
+                } else {
+                    wave.append(url)
+                }
+            }
+            if wave.isEmpty {
+                let pickIdx = pending.indices.max { lhsIdx, rhsIdx in
+                    let lhs = pending[lhsIdx]
+                    let rhs = pending[rhsIdx]
+                    let lhsDepth = lhs.pathComponents.count
+                    let rhsDepth = rhs.pathComponents.count
+                    if lhsDepth != rhsDepth {
+                        return lhsDepth < rhsDepth
+                    }
+                    let lhsBundle = bundleDirByURL[lhs] ?? lhs.deletingLastPathComponent().path
+                    let rhsBundle = bundleDirByURL[rhs] ?? rhs.deletingLastPathComponent().path
+                    let lhsMain = lhs.lastPathComponent == URL(fileURLWithPath: lhsBundle)
+                        .deletingPathExtension().lastPathComponent
+                    let rhsMain = rhs.lastPathComponent == URL(fileURLWithPath: rhsBundle)
+                        .deletingPathExtension().lastPathComponent
+                    return lhsMain && !rhsMain
+                } ?? pending.index(before: pending.endIndex)
+                wave = [pending.remove(at: pickIdx)]
+                deferred = pending
+            }
+            pending = deferred
+
+            if wave.count == 1 {
+                _ = try runProcess(
+                    print: false,
+                    environment: [:],
+                    binary: "/usr/bin/codesign",
+                    args: ["-fs-", wave[0].path]
+                )
+                continue
+            }
+
+            let sorted = wave.map { url -> (url: URL, size: Int64) in
+                var st = stat()
+                let size = (stat(url.path, &st) == 0) ? Int64(st.st_size) : 0
+                return (url, size)
+            }.sorted { $0.size > $1.size }.map(\.url)
+
+            let workerCount = max(1, min(maxConcurrent ?? defaultMax, sorted.count))
+            var buckets = [[URL]](repeating: [], count: workerCount)
+            for (idx, url) in sorted.enumerated() {
+                buckets[idx % workerCount].append(url)
+            }
+
+            var buildChunks: [[URL]] = []
+            for bucket in buckets where !bucket.isEmpty {
+                var cursor = 0
+                while cursor < bucket.count {
+                    let end = min(cursor + maxArgsPerCall, bucket.count)
+                    buildChunks.append(Array(bucket[cursor..<end]))
+                    cursor = end
+                }
+            }
+
+            let chunks = buildChunks
+            let firstError = Mutex<Error?>(nil)
+            DispatchQueue.concurrentPerform(iterations: chunks.count) { chunkIdx in
+                if firstError.withLock({ $0 != nil }) {
+                    return
+                }
+                let chunk = chunks[chunkIdx]
+                do {
+                    let args = ["-fs-"] + chunk.map(\.path)
+                    _ = try runProcess(print: false, environment: [:], binary: "/usr/bin/codesign", args: args)
+                } catch {
+                    if chunk.count == 1 {
+                        firstError.withLock {
+                            if $0 == nil { $0 = error }
+                        }
+                        return
+                    }
+                    for url in chunk {
+                        do {
+                            _ = try runProcess(
+                                print: false,
+                                environment: [:],
+                                binary: "/usr/bin/codesign",
+                                args: ["-fs-", url.path]
+                            )
+                        } catch let singleErr {
+                            firstError.withLock {
+                                if $0 == nil { $0 = singleErr }
+                            }
+                            return
+                        }
+                    }
+                }
+            }
+
+            if let err = firstError.withLock({ $0 }) {
+                throw err
+            }
+        }
+    }
+
+    public static func signAppWith(_ exec: URL, entitlements: URL, deep: Bool = false) throws {
+        if deep {
+            try run(
+                "/usr/bin/codesign",
+                "-fs-",
+                exec.deletingLastPathComponent().path,
+                "--deep",
+                "--entitlements",
+                entitlements.path
+            )
+        } else {
+            try run(
+                "/usr/bin/codesign",
+                "-fs-",
+                exec.deletingLastPathComponent().path,
+                "--entitlements",
+                entitlements.path
+            )
+        }
+    }
+
+    public static func signApp(_ exec: URL, deep: Bool = false) throws {
+        if deep {
+            try run(
+                "/usr/bin/codesign",
+                "-fs-",
+                exec.deletingLastPathComponent().path,
+                "--deep",
+                "--preserve-metadata=entitlements"
+            )
+        } else {
+            try run(
+                "/usr/bin/codesign",
+                "-fs-",
+                exec.deletingLastPathComponent().path,
+                "--preserve-metadata=entitlements"
+            )
+        }
+    }
+
+    private static func validateSingleStaticCode(at targetURL: URL, flags: SecCSFlags) throws {
+        var staticCode: SecStaticCode?
+        let createStatus = SecStaticCodeCreateWithPath(targetURL as CFURL, [], &staticCode)
+        guard createStatus == errSecSuccess, let code = staticCode else {
+            throw PlayCoverError.shellExecutionFailed(
+                binary: "/usr/bin/codesign",
+                status: createStatus,
+                output: "SecStaticCodeCreateWithPath failed (\(createStatus))"
+            )
+        }
+        var cfError: Unmanaged<CFError>?
+        let status = SecStaticCodeCheckValidityWithErrors(code, flags, nil, &cfError)
+        guard status == errSecSuccess else {
+            let detail = (cfError?.takeRetainedValue() as Error?)?.localizedDescription
+                ?? "Signature verification failed (\(status))"
+            throw PlayCoverError.shellExecutionFailed(
+                binary: "/usr/bin/codesign",
+                status: status,
+                output: detail
+            )
+        }
+    }
+
+    public static func verifyAppSignature(_ bundleURL: URL, validateResources: Bool = true) throws {
+        var rawFlags = UInt32(kSecCSCheckNestedCode | kSecCSStrictValidate | kSecCSCheckAllArchitectures)
+        if !validateResources {
+            rawFlags |= UInt32(kSecCSDoNotValidateResources)
+        }
+        let flags = SecCSFlags(rawValue: rawFlags)
+        try validateSingleStaticCode(at: bundleURL, flags: flags)
+
+        guard !validateResources else {
+            return
+        }
+        let nestedRoots = [
+            "Frameworks", "PlugIns", "Extensions", "AppClips", "XPCServices",
+            "Contents/Frameworks", "Contents/PlugIns", "Contents/Extensions",
+            "Contents/AppClips", "Contents/XPCServices"
+        ]
+        let nestedCodeExts: Set<String> = ["framework", "appex", "xpc", "dylib", "so"]
+        let fm = FileManager.default
+        for relRoot in nestedRoots {
+            let rootURL = bundleURL.appendingPathComponent(relRoot, isDirectory: true)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: rootURL.path, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+            guard let enumerator = fm.enumerator(
+                at: rootURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+            while let item = enumerator.nextObject() as? URL {
+                let values = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                if values?.isSymbolicLink == true {
+                    if values?.isDirectory == true { enumerator.skipDescendants() }
+                    continue
+                }
+                let name = item.lastPathComponent
+                if name == "Resources" || name == "_CodeSignature" {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                if nestedCodeExts.contains(item.pathExtension.lowercased()) {
+                    try validateSingleStaticCode(at: item, flags: flags)
+                }
+            }
+        }
     }
 
     public static func isValidBundleIdentifier(_ bundleID: String) -> Bool {
@@ -111,8 +1080,9 @@ public class Shell {
                 "Refused to update Metal HUD for invalid bundle identifier: \(bundleID)"
             )
         }
-        try run("/usr/bin/defaults", "write", bundleID,
-                "MetalForceHudEnabled", "-bool", String(enabled))
+        let appID = bundleID as CFString
+        CFPreferencesSetAppValue("MetalForceHudEnabled" as CFString, enabled as CFBoolean, appID)
+        CFPreferencesAppSynchronize(appID)
     }
 
     public static func posixSingleQuoted(_ value: String) -> String {

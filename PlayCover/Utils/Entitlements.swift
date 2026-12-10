@@ -31,7 +31,24 @@ nonisolated class Entitlements {
         var rules: PlayRules?
     }
 
+    private struct CachedBundleRulesEntry: Sendable {
+        let key: RulesCacheKey?
+        let rules: PlayRules?
+    }
+
     private static let cachedDefaultRulesState = Mutex(CachedDefaultRules())
+    private static let cachedBundleRulesState = Mutex<[String: CachedBundleRulesEntry]>([:])
+
+    private static func fileCacheKey(at url: URL) -> RulesCacheKey? {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return nil }
+        return RulesCacheKey(
+            path: url.path,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNSec: st.st_mtimespec.tv_nsec,
+            fileSize: UInt64(max(0, st.st_size))
+        )
+    }
 
     static var playCoverEntitlementsDir: URL {
         let entFolder = PlayTools.playCoverContainer.appendingPathComponent("Entitlements")
@@ -221,7 +238,7 @@ nonisolated class Entitlements {
         guard Shell.isValidBundleIdentifier(bundleID) else {
             return nil
         }
-        var path: URL
+        let path: URL?
         let yamlURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config")
             .appendingPathComponent("PlayCover")
@@ -232,6 +249,17 @@ nonisolated class Entitlements {
         } else if let bpath = Bundle.main.path(forResource: bundleID, ofType: "yaml") {
             path = URL(fileURLWithPath: bpath)
         } else {
+            path = nil
+        }
+
+        let currentKey = path.flatMap { fileCacheKey(at: $0) }
+        if let cached = cachedBundleRulesState.withLock({ $0[bundleID] }), cached.key == currentKey {
+            return cached.rules
+        }
+        guard let path else {
+            cachedBundleRulesState.withLock {
+                $0[bundleID] = CachedBundleRulesEntry(key: nil, rules: nil)
+            }
             return nil
         }
 
@@ -239,6 +267,9 @@ nonisolated class Entitlements {
             let data = try Data(contentsOf: path, options: .mappedIfSafe)
             let decoder = YAMLDecoder()
             let decoded: PlayRules = try decoder.decode(PlayRules.self, from: data)
+            cachedBundleRulesState.withLock {
+                $0[bundleID] = CachedBundleRulesEntry(key: currentKey, rules: decoded)
+            }
             return decoded
         } catch {
             print("failed to get bundle rules at \(path): \(error)")

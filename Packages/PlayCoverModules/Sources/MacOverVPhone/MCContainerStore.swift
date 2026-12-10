@@ -12,7 +12,23 @@ public final class MCContainerStore: Sendable {
     public let storeDirectoryURL: URL
     public let runDirectoryURL: URL
 
-    private let stateLock = Mutex<StoreSnapshot>(StoreSnapshot())
+    private let stateLock = Mutex<CachedStoreState>(CachedStoreState())
+
+    private struct FileStatStamp: Equatable {
+        var exists = false
+        var inode: UInt64 = 0
+        var size: Int64 = 0
+        var mtimeSec: Int = 0
+        var mtimeNSec: Int = 0
+    }
+
+    private struct CachedStoreState {
+        var snapshot = StoreSnapshot()
+        var imagesStamp = FileStatStamp()
+        var containersStamp = FileStatStamp()
+        var containerAppsStamp = FileStatStamp()
+        var buildCacheStamp = FileStatStamp()
+    }
 
     private struct StoreSnapshot: Codable, Equatable {
         var images: [MCImageRecord] = []
@@ -52,44 +68,89 @@ public final class MCContainerStore: Sendable {
         storeDirectoryURL.appendingPathComponent("build-cache.json")
     }
 
-    private func loadFromDisk(into snapshot: inout StoreSnapshot) throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: storeDirectoryURL, withIntermediateDirectories: true)
-        try fm.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: storeDirectoryURL.path)
+    private static func fileStamp(at url: URL) -> FileStatStamp {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else {
+            return FileStatStamp()
+        }
+        return FileStatStamp(
+            exists: true,
+            inode: UInt64(st.st_ino),
+            size: Int64(st.st_size),
+            mtimeSec: Int(st.st_mtimespec.tv_sec),
+            mtimeNSec: Int(st.st_mtimespec.tv_nsec)
+        )
+    }
 
+    private func ensureStoreDirectoryPrepared() throws {
+        var st = stat()
+        if stat(storeDirectoryURL.path, &st) == 0 {
+            if (st.st_mode & S_IFMT) == S_IFDIR, (st.st_mode & 0o777) == 0o700 {
+                return
+            }
+        } else {
+            try FileManager.default.createDirectory(at: storeDirectoryURL, withIntermediateDirectories: true)
+        }
+        try FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: 0o700)],
+            ofItemAtPath: storeDirectoryURL.path
+        )
+    }
+
+    private func reloadChangedTablesIfNeeded(into state: inout CachedStoreState) throws {
+        let initialLoad = !state.snapshot.loaded
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
-        snapshot.images = fm.fileExists(atPath: imagesURL.path)
-            ? try decoder.decode([MCImageRecord].self, from: Data(contentsOf: imagesURL))
-            : []
-        snapshot.containers = fm.fileExists(atPath: containersURL.path)
-            ? try decoder.decode([MCContainerRecord].self, from: Data(contentsOf: containersURL))
-            : []
-        snapshot.containerApps = fm.fileExists(atPath: containerAppsURL.path)
-            ? try decoder.decode([MCInstalledContainerAppRecord].self, from: Data(contentsOf: containerAppsURL))
-            : []
-        snapshot.buildCache = fm.fileExists(atPath: buildCacheURL.path)
-            ? try decoder.decode([String: String].self, from: Data(contentsOf: buildCacheURL))
-            : [:]
-        snapshot.loaded = true
+        let imgStamp = Self.fileStamp(at: imagesURL)
+        if initialLoad || imgStamp != state.imagesStamp {
+            state.snapshot.images = imgStamp.exists
+                ? try decoder.decode([MCImageRecord].self, from: Data(contentsOf: imagesURL))
+                : []
+            state.imagesStamp = imgStamp
+        }
+
+        let contStamp = Self.fileStamp(at: containersURL)
+        if initialLoad || contStamp != state.containersStamp {
+            state.snapshot.containers = contStamp.exists
+                ? try decoder.decode([MCContainerRecord].self, from: Data(contentsOf: containersURL))
+                : []
+            state.containersStamp = contStamp
+        }
+
+        let appStamp = Self.fileStamp(at: containerAppsURL)
+        if initialLoad || appStamp != state.containerAppsStamp {
+            state.snapshot.containerApps = appStamp.exists
+                ? try decoder.decode([MCInstalledContainerAppRecord].self, from: Data(contentsOf: containerAppsURL))
+                : []
+            state.containerAppsStamp = appStamp
+        }
+
+        let cacheStamp = Self.fileStamp(at: buildCacheURL)
+        if initialLoad || cacheStamp != state.buildCacheStamp {
+            state.snapshot.buildCache = cacheStamp.exists
+                ? try decoder.decode([String: String].self, from: Data(contentsOf: buildCacheURL))
+                : [:]
+            state.buildCacheStamp = cacheStamp
+        }
+
+        state.snapshot.loaded = true
     }
 
     private func withStoreTransaction<T>(
         mutating: Bool = false,
         _ body: (inout StoreSnapshot) throws -> T
     ) throws -> T {
-        let fm = FileManager.default
-        try fm.createDirectory(at: storeDirectoryURL, withIntermediateDirectories: true)
-        try fm.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: storeDirectoryURL.path)
+        try ensureStoreDirectoryPrepared()
 
         let lockFD = Darwin.open(
             lockFileURL.path,
             O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC,
             0o600
         )
+        let lockOp = mutating ? LOCK_EX : LOCK_SH
         if lockFD >= 0 {
-            while flock(lockFD, LOCK_EX) != 0 && errno == EINTR {}
+            while flock(lockFD, lockOp) != 0 && errno == EINTR {}
         }
         defer {
             if lockFD >= 0 {
@@ -98,29 +159,67 @@ public final class MCContainerStore: Sendable {
             }
         }
 
-        return try stateLock.withLock { cachedSnapshot in
-            var working = cachedSnapshot
-            try loadFromDisk(into: &working)
+        return try stateLock.withLock { state in
+            try reloadChangedTablesIfNeeded(into: &state)
+            var working = state.snapshot
             let result = try body(&working)
             if mutating {
-                try persistLocked(working)
+                try persistChangedLocked(
+                    previous: state.snapshot,
+                    updated: working,
+                    state: &state
+                )
             }
-            cachedSnapshot = working
+            state.snapshot = working
             return result
         }
     }
 
-    private func persistLocked(_ snapshot: StoreSnapshot) throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: storeDirectoryURL, withIntermediateDirectories: true)
+    private func persistChangedLocked(
+        previous: StoreSnapshot,
+        updated: StoreSnapshot,
+        state: inout CachedStoreState
+    ) throws {
+        let imagesChanged = !state.imagesStamp.exists || updated.images != previous.images
+        let containersChanged = !state.containersStamp.exists || updated.containers != previous.containers
+        let appsChanged = !state.containerAppsStamp.exists || updated.containerApps != previous.containerApps
+        let cacheChanged = !state.buildCacheStamp.exists || updated.buildCache != previous.buildCache
+
+        guard imagesChanged || containersChanged || appsChanged || cacheChanged else {
+            return
+        }
+
+        try ensureStoreDirectoryPrepared()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
 
-        try writeAtomically(encoder.encode(snapshot.images), to: imagesURL, mode: 0o600)
-        try writeAtomically(encoder.encode(snapshot.containers), to: containersURL, mode: 0o600)
-        try writeAtomically(encoder.encode(snapshot.containerApps), to: containerAppsURL, mode: 0o600)
-        try writeAtomically(encoder.encode(snapshot.buildCache), to: buildCacheURL, mode: 0o600)
+        var nextImagesStamp = state.imagesStamp
+        var nextContainersStamp = state.containersStamp
+        var nextAppsStamp = state.containerAppsStamp
+        var nextCacheStamp = state.buildCacheStamp
+
+        if imagesChanged {
+            try writeAtomically(encoder.encode(updated.images), to: imagesURL, mode: 0o600)
+            nextImagesStamp = Self.fileStamp(at: imagesURL)
+        }
+        if containersChanged {
+            try writeAtomically(encoder.encode(updated.containers), to: containersURL, mode: 0o600)
+            nextContainersStamp = Self.fileStamp(at: containersURL)
+        }
+        if appsChanged {
+            try writeAtomically(encoder.encode(updated.containerApps), to: containerAppsURL, mode: 0o600)
+            nextAppsStamp = Self.fileStamp(at: containerAppsURL)
+        }
+        if cacheChanged {
+            try writeAtomically(encoder.encode(updated.buildCache), to: buildCacheURL, mode: 0o600)
+            nextCacheStamp = Self.fileStamp(at: buildCacheURL)
+        }
+
+        state.imagesStamp = nextImagesStamp
+        state.containersStamp = nextContainersStamp
+        state.containerAppsStamp = nextAppsStamp
+        state.buildCacheStamp = nextCacheStamp
     }
 
     private func writeAtomically(_ data: Data, to targetURL: URL, mode: Int) throws {
@@ -169,6 +268,24 @@ public final class MCContainerStore: Sendable {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         renamed = true
+    }
+
+    public func loadAllSnapshots() throws -> (
+        images: [MCImageRecord],
+        containers: [MCContainerRecord],
+        containerApps: [MCInstalledContainerAppRecord]
+    ) {
+        try withStoreTransaction { snapshot in
+            let sortedImages = snapshot.images.sorted { $0.createdAt > $1.createdAt }
+            let sortedContainers = snapshot.containers.sorted { $0.createdAt > $1.createdAt }
+            let sortedApps = snapshot.containerApps.sorted { lhs, rhs in
+                if lhs.installedAt != rhs.installedAt {
+                    return lhs.installedAt > rhs.installedAt
+                }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+            return (sortedImages, sortedContainers, sortedApps)
+        }
     }
 
     // MARK: - Images
@@ -366,6 +483,15 @@ public final class MCContainerStore: Sendable {
         _ liveApps: [MCGuestAppInfo],
         for container: MCContainerRecord
     ) throws -> [MCInstalledContainerAppRecord] {
+        try syncAndUpsertContainerApps(liveApps, upsert: nil, for: container)
+    }
+
+    @discardableResult
+    public func syncAndUpsertContainerApps(
+        _ liveApps: [MCGuestAppInfo],
+        upsert record: MCInstalledContainerAppRecord?,
+        for container: MCContainerRecord
+    ) throws -> [MCInstalledContainerAppRecord] {
         try withStoreTransaction(mutating: true) { snapshot in
             let existingByBundle = Dictionary(
                 snapshot.containerApps
@@ -391,6 +517,14 @@ public final class MCContainerStore: Sendable {
                     installedAt: existing?.installedAt ?? Date()
                 )
                 syncedForContainer.append(updated)
+            }
+
+            if let record {
+                if let index = syncedForContainer.firstIndex(where: { $0.id == record.id }) {
+                    syncedForContainer[index] = record
+                } else {
+                    syncedForContainer.append(record)
+                }
             }
 
             snapshot.containerApps.removeAll { $0.containerID == container.id }

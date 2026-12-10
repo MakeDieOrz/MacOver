@@ -1,6 +1,8 @@
 import CryptoKit
+import Darwin
 import Foundation
 import MachO
+import Security
 import Synchronization
 import Testing
 @testable import PlayCoverCore
@@ -1644,5 +1646,586 @@ struct PlayCoverMachOSPMTests {
         )
         #expect(!res.modified)
         #expect(res.patchedSiteCount == 0)
+    }
+
+    @Test
+    func wave1InlineSyscallPatcherSparseClonefileRefreshCacheAndScanBenchmark() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("svc-wave1-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let appURL = tmpDir.appendingPathComponent("Bench.app", isDirectory: true)
+        try fm.createDirectory(at: appURL, withIntermediateDirectories: true)
+        let infoData = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "CFBundleIdentifier": "com.example.svcbench",
+                "CFBundleExecutable": "Bench"
+            ],
+            format: .xml,
+            options: 0
+        )
+        try infoData.write(to: appURL.appendingPathComponent("Info.plist"))
+
+        // Build 16 MB synthetic arm64 binary with intercepted SVCs, benign SVCs, and branches
+        let textFileStart = 0x1000
+        let textSize = 16 * 1024 * 1024
+        let totalSize = textFileStart + textSize
+        var textSeg = segment_command_64(
+            cmd: UInt32(LC_SEGMENT_64),
+            cmdsize: UInt32(MemoryLayout<segment_command_64>.size + MemoryLayout<section_64>.size),
+            segname: appendFixed16String("__TEXT"),
+            vmaddr: 0x1_0000_0000,
+            vmsize: UInt64(totalSize),
+            fileoff: 0,
+            filesize: UInt64(totalSize),
+            maxprot: VM_PROT_READ | VM_PROT_EXECUTE,
+            initprot: VM_PROT_READ | VM_PROT_EXECUTE,
+            nsects: 1,
+            flags: 0
+        )
+        var textSect = section_64(
+            sectname: appendFixed16String("__text"),
+            segname: appendFixed16String("__TEXT"),
+            addr: 0x1_0000_0000 + UInt64(textFileStart),
+            size: UInt64(textSize),
+            offset: UInt32(textFileStart),
+            align: 2,
+            reloff: 0,
+            nreloc: 0,
+            flags: UInt32(S_ATTR_PURE_INSTRUCTIONS) | UInt32(S_ATTR_SOME_INSTRUCTIONS),
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0
+        )
+        var mh = mach_header_64(
+            magic: MH_MAGIC_64,
+            cputype: CPU_TYPE_ARM64,
+            cpusubtype: CPU_SUBTYPE_ARM64_ALL,
+            filetype: UInt32(MH_EXECUTE),
+            ncmds: 1,
+            sizeofcmds: textSeg.cmdsize,
+            flags: 0,
+            reserved: 0
+        )
+        var bin = Data(count: totalSize)
+        var hdrCursor = 0
+        for item in [
+            withUnsafeBytes(of: &mh) { Data($0) },
+            withUnsafeBytes(of: &textSeg) { Data($0) },
+            withUnsafeBytes(of: &textSect) { Data($0) }
+        ] {
+            bin.replaceSubrange(hdrCursor..<(hdrCursor + item.count), with: item)
+            hdrCursor += item.count
+        }
+        // Fill __text with NOP / B .+4 instructions + 4 intercepted SVCs + 4 benign SVCs
+        let movzX16Syscall5: UInt32 = 0xD280_00B0 // mov x16, #5 (open - intercepted)
+        let movzX16Syscall1: UInt32 = 0xD280_0030 // mov x16, #1 (exit - benign, non-intercepted)
+        let branchNext: UInt32 = 0x1400_0001      // b .+4
+        bin.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let words = base.advanced(by: textFileStart).assumingMemoryBound(to: UInt32.self)
+            let wordCount = textSize / 4
+            for i in 0..<wordCount {
+                words[i] = (i & 7) == 0 ? branchNext.littleEndian : UInt32(0xD503_201F).littleEndian
+            }
+            for k in 0..<4 {
+                let idx = 100 + k * 64
+                words[idx] = movzX16Syscall5.littleEndian
+                words[idx + 1] = InlineSyscallPatcher.svcInstruction.littleEndian
+                let benignIdx = 1000 + k * 64
+                words[benignIdx] = movzX16Syscall1.littleEndian
+                words[benignIdx + 1] = InlineSyscallPatcher.svcInstruction.littleEndian
+            }
+        }
+        let execURL = appURL.appendingPathComponent("Bench")
+        try bin.write(to: execURL)
+        try fm.setAttributes([.posixPermissions: NSNumber(value: 0o755)], ofItemAtPath: execURL.path)
+
+        let manifestURL = tmpDir.appendingPathComponent("SVCPatches/com.example.svcbench.json")
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        let first = try InlineSyscallPatcher.reconcile(
+            appBundleURL: appURL,
+            bundleIdentifier: "com.example.svcbench",
+            manifestURL: manifestURL,
+            enabled: true
+        )
+        let scanMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+        print("[BENCH] InlineSyscallPatcher 16MB scan+sparse clonefile patch: \(String(format: "%.2f", scanMs)) ms")
+        #expect(first.modified)
+        #expect(first.patchedSiteCount == 4)
+
+        let perms = (try fm.attributesOfItem(atPath: execURL.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o755)
+
+        // Simulate post-signing metadata change (append 16 bytes to file end, mimicking codesign __LINKEDIT)
+        var signedData = try Data(contentsOf: execURL)
+        signedData.append(Data(repeating: 0x5A, count: 16))
+        try signedData.write(to: execURL, options: .atomic)
+        InlineSyscallPatcher.refreshScanCacheAfterSigning(
+            appBundleURL: appURL,
+            bundleIdentifier: "com.example.svcbench",
+            manifestURL: manifestURL
+        )
+
+        let hitStartNs = DispatchTime.now().uptimeNanoseconds
+        let second = try InlineSyscallPatcher.reconcile(
+            appBundleURL: appURL,
+            bundleIdentifier: "com.example.svcbench",
+            manifestURL: manifestURL,
+            enabled: true
+        )
+        let hitMs = Double(DispatchTime.now().uptimeNanoseconds - hitStartNs) / 1_000_000.0
+        print("[BENCH] InlineSyscallPatcher post-sign cache hit: \(String(format: "%.2f", hitMs)) ms")
+        #expect(!second.modified)
+        #expect(second.patchedSiteCount == 4)
+    }
+
+    @Test
+    func inlineSyscallPatcherHandlesReadOnlyMachOAndBundleDepthOrdering() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("svc-readonly-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let appURL = root.appendingPathComponent("ReadOnly.app", isDirectory: true)
+        try fm.createDirectory(at: appURL, withIntermediateDirectories: true)
+        let infoData = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "CFBundleIdentifier": "com.example.rosvc",
+                "CFBundleExecutable": "ReadOnly"
+            ],
+            format: .xml,
+            options: 0
+        )
+        try infoData.write(to: appURL.appendingPathComponent("Info.plist"))
+
+        let synth = buildSyntheticArm64BinaryWithSVC(
+            filetype: UInt32(MH_EXECUTE),
+            textSegmentVMAddr: 0x1_0000_0000,
+            codeSvcCount: 2
+        )
+        let execURL = appURL.appendingPathComponent("ReadOnly")
+        try synth.data.write(to: execURL)
+        try fm.setAttributes([.posixPermissions: NSNumber(value: 0o555)], ofItemAtPath: execURL.path)
+
+        let manifestURL = root.appendingPathComponent("SVCPatches/com.example.rosvc.json")
+        let patched = try InlineSyscallPatcher.reconcile(
+            appBundleURL: appURL,
+            bundleIdentifier: "com.example.rosvc",
+            manifestURL: manifestURL,
+            enabled: true
+        )
+        #expect(patched.modified)
+        #expect(patched.patchedSiteCount == 2)
+        let permsAfterPatch = (try fm.attributesOfItem(atPath: execURL.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(permsAfterPatch == 0o555)
+
+        let reverted = try InlineSyscallPatcher.reconcile(
+            appBundleURL: appURL,
+            bundleIdentifier: "com.example.rosvc",
+            manifestURL: manifestURL,
+            enabled: false
+        )
+        #expect(reverted.modified)
+        let permsAfterRevert = (try fm.attributesOfItem(atPath: execURL.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(permsAfterRevert == 0o555)
+        #expect(try Data(contentsOf: execURL) == synth.data)
+
+        // Verify Shell.bundleNestingDepth orders deepest nested plugins/frameworks before outer parents
+        let shallowApp = URL(fileURLWithPath: "/tmp/Game.app/Game")
+        let framework = URL(fileURLWithPath: "/tmp/Game.app/Frameworks/Foo.framework/Foo")
+        let nestedPlugin = URL(fileURLWithPath: "/tmp/Game.app/PlugIns/Ext.appex/Frameworks/Sub.framework/Sub")
+        #expect(Shell.bundleNestingDepth(for: nestedPlugin) > Shell.bundleNestingDepth(for: framework))
+        #expect(Shell.bundleNestingDepth(for: framework) > Shell.bundleNestingDepth(for: shallowApp))
+    }
+
+    @Test
+    func nativeAdHocDylibSignerPassesStrictCodesignAndDlopen() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("NativeDylibSign-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let srcURL = tmpDir.appendingPathComponent("probe.c")
+        let dylibURL = tmpDir.appendingPathComponent("libprobe.dylib")
+        try "int macover_wave6_probe(void) { return 42; }\n".write(
+            to: srcURL,
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let clangProc = Process()
+        clangProc.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        clangProc.arguments = ["-arch", "arm64", "-dynamiclib", srcURL.path, "-o", dylibURL.path]
+        try clangProc.run()
+        clangProc.waitUntilExit()
+        #expect(clangProc.terminationStatus == 0)
+
+        // Remove any linker signature first so we exercise signing from an unsigned dylib, then re-sign.
+        try Shell.run("/usr/bin/codesign", "--remove-signature", dylibURL.path)
+        try Shell.signMacho(dylibURL)
+        try Shell.signMacho(dylibURL)
+
+        let verifyProc = Process()
+        verifyProc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        verifyProc.arguments = ["--verify", "--strict", "--verbose=2", dylibURL.path]
+        try verifyProc.run()
+        verifyProc.waitUntilExit()
+        #expect(verifyProc.terminationStatus == 0)
+
+        var staticCode: SecStaticCode?
+        let createStatus = SecStaticCodeCreateWithPath(dylibURL as CFURL, SecCSFlags(), &staticCode)
+        #expect(createStatus == errSecSuccess)
+        let code = try #require(staticCode)
+        let checkStatus = SecStaticCodeCheckValidityWithErrors(
+            code,
+            SecCSFlags(rawValue: kSecCSStrictValidate),
+            nil,
+            nil
+        )
+        #expect(checkStatus == errSecSuccess)
+
+        let handle = dlopen(dylibURL.path, RTLD_NOW)
+        #expect(handle != nil)
+        if let handle {
+            dlclose(handle)
+        }
+    }
+
+    @Test
+    func clearExtendedAttributesStripsXattrsWithoutFollowingSymlinks() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("XattrTree-\(UUID().uuidString)")
+        let treeDir = tmpDir.appendingPathComponent("App.app", isDirectory: true)
+        let nestedDir = treeDir.appendingPathComponent("Sub", isDirectory: true)
+        let outsideFile = tmpDir.appendingPathComponent("outside.txt")
+        let cleanFile = treeDir.appendingPathComponent("clean.bin")
+        let dirtyFile = nestedDir.appendingPathComponent("dirty.bin")
+        let escapeLink = nestedDir.appendingPathComponent("outside_link.txt")
+        try fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        try Data("clean".utf8).write(to: cleanFile)
+        try Data("dirty".utf8).write(to: dirtyFile)
+        try Data("keep".utf8).write(to: outsideFile)
+        try fm.createSymbolicLink(at: escapeLink, withDestinationURL: outsideFile)
+
+        let xattrName = "com.apple.quarantine"
+        let xattrVal = Array("0081;00000000;MacOver;".utf8)
+        let outsideAttrName = "com.macover.keepoutside"
+        let setDirty = xattrVal.withUnsafeBytes {
+            setxattr(dirtyFile.path, xattrName, $0.baseAddress, $0.count, 0, 0)
+        }
+        let setOutside = xattrVal.withUnsafeBytes {
+            setxattr(outsideFile.path, outsideAttrName, $0.baseAddress, $0.count, 0, 0)
+        }
+        #expect(setDirty == 0)
+        #expect(setOutside == 0)
+
+        Shell.clearExtendedAttributes(at: treeDir)
+
+        #expect(getxattr(dirtyFile.path, xattrName, nil, 0, 0, 0) == -1)
+        #expect(getxattr(cleanFile.path, xattrName, nil, 0, 0, 0) == -1)
+        #expect(getxattr(outsideFile.path, outsideAttrName, nil, 0, 0, 0) == xattrVal.count)
+    }
+
+    @Test
+    func inlineSyscallPatcherSkipsBranchTargetedSVCAndScansLargeSegment() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("NeonSvc-\(UUID().uuidString)")
+        let appURL = tmpDir.appendingPathComponent("App.app", isDirectory: true)
+        try fm.createDirectory(at: appURL, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let infoData = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleExecutable": "App"],
+            format: .xml,
+            options: 0
+        )
+        try infoData.write(to: appURL.appendingPathComponent("Info.plist"))
+
+        let textFileStart = 0x1000
+        let textSize = 1_572_864
+        let totalSize = textFileStart + textSize
+        var textSeg = segment_command_64(
+            cmd: UInt32(LC_SEGMENT_64),
+            cmdsize: UInt32(MemoryLayout<segment_command_64>.size + MemoryLayout<section_64>.size),
+            segname: appendFixed16String("__TEXT"),
+            vmaddr: 0x1_0000_0000,
+            vmsize: UInt64(totalSize),
+            fileoff: 0,
+            filesize: UInt64(totalSize),
+            maxprot: VM_PROT_READ | VM_PROT_EXECUTE,
+            initprot: VM_PROT_READ | VM_PROT_EXECUTE,
+            nsects: 1,
+            flags: 0
+        )
+        var textSect = section_64(
+            sectname: appendFixed16String("__text"),
+            segname: appendFixed16String("__TEXT"),
+            addr: 0x1_0000_0000 + UInt64(textFileStart),
+            size: UInt64(textSize),
+            offset: UInt32(textFileStart),
+            align: 2,
+            reloff: 0,
+            nreloc: 0,
+            flags: UInt32(S_ATTR_PURE_INSTRUCTIONS) | UInt32(S_ATTR_SOME_INSTRUCTIONS),
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0
+        )
+        var mh = mach_header_64(
+            magic: MH_MAGIC_64,
+            cputype: CPU_TYPE_ARM64,
+            cpusubtype: CPU_SUBTYPE_ARM64_ALL,
+            filetype: UInt32(MH_EXECUTE),
+            ncmds: 1,
+            sizeofcmds: textSeg.cmdsize,
+            flags: 0,
+            reserved: 0
+        )
+        var bin = Data(count: totalSize)
+        var hdrCursor = 0
+        for item in [
+            withUnsafeBytes(of: &mh) { Data($0) },
+            withUnsafeBytes(of: &textSeg) { Data($0) },
+            withUnsafeBytes(of: &textSect) { Data($0) }
+        ] {
+            bin.replaceSubrange(hdrCursor..<(hdrCursor + item.count), with: item)
+            hdrCursor += item.count
+        }
+
+        let nopWord: UInt32 = 0xD503_201F
+        let movzX16Exit: UInt32 = 0xD280_0030 // mov x16, #1 (exit - benign unless branched into)
+        let svcWord = InlineSyscallPatcher.svcInstruction
+        let firstIdx = 0x1000
+        let secondIdx = 0x50000 // >1MB past branch at 0x400, exercising long-branch NEON chunking
+        let longBranchSrcIdx = 0x400
+        let deltaWords = (secondIdx - 1) - longBranchSrcIdx
+        let branchToSecondNopWord: UInt32 = 0x1400_0000 | (UInt32(deltaWords) & 0x03FF_FFFF)
+        bin.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let words = base.advanced(by: textFileStart).assumingMemoryBound(to: UInt32.self)
+            for i in 0..<(textSize / 4) {
+                words[i] = nopWord.littleEndian
+            }
+            words[longBranchSrcIdx] = branchToSecondNopWord.littleEndian
+
+            // Site 1: movz x16, #1; nop; svc #0x80 (untargeted -> skipped)
+            words[firstIdx - 2] = movzX16Exit.littleEndian
+            words[firstIdx - 1] = nopWord.littleEndian
+            words[firstIdx] = svcWord.littleEndian
+
+            // Site 2: movz x16, #1; nop; svc #0x80 (branch from 0x400 lands on nop -> conservatively patched)
+            words[secondIdx - 2] = movzX16Exit.littleEndian
+            words[secondIdx - 1] = nopWord.littleEndian
+            words[secondIdx] = svcWord.littleEndian
+        }
+
+        let execURL = appURL.appendingPathComponent("App")
+        try bin.write(to: execURL)
+
+        let manifestURL = tmpDir.appendingPathComponent("manifest.json")
+        let result = try InlineSyscallPatcher.reconcile(
+            appBundleURL: appURL,
+            bundleIdentifier: "com.example.neonsvc",
+            manifestURL: manifestURL,
+            enabled: true
+        )
+        #expect(result.modified)
+        #expect(result.patchedSiteCount == 1)
+
+        let patchedData = try Data(contentsOf: execURL)
+        let untouchedFirst = try UInt32(
+            littleEndian: patchedData.extract(UInt32.self, offset: textFileStart + firstIdx * 4)
+        )
+        let patchedSecond = try UInt32(
+            littleEndian: patchedData.extract(UInt32.self, offset: textFileStart + secondIdx * 4)
+        )
+        #expect(untouchedFirst == svcWord)
+        #expect(patchedSecond != svcWord)
+    }
+
+    @Test
+    func postAuditShellLargeHeaderDylibBatchDedupAndNestedVerify() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("PostAuditSigner-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        // 1. Standalone dylib with sizeofcmds > 16KB exercises multi-page headerPatchEnd hashing.
+        let libSrc = tmpDir.appendingPathComponent("large.c")
+        let largeDylib = tmpDir.appendingPathComponent("liblarge.dylib")
+        try "int large_probe(void) { return 7; }\n".write(to: libSrc, atomically: true, encoding: .utf8)
+        var rpathArgs: [String] = []
+        let longComponent = String(repeating: "seg/", count: 180)
+        for idx in 0..<26 {
+            rpathArgs.append("-Wl,-rpath,/opt/macover/\(longComponent)\(String(format: "%04d", idx))")
+        }
+        let clangLib = Process()
+        clangLib.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        clangLib.arguments = ["-arch", "arm64", "-dynamiclib", "-Wl,-headerpad,0x8000"]
+            + rpathArgs + [libSrc.path, "-o", largeDylib.path]
+        try clangLib.run()
+        clangLib.waitUntilExit()
+        #expect(clangLib.terminationStatus == 0)
+
+        try Shell.run("/usr/bin/codesign", "--remove-signature", largeDylib.path)
+        try Shell.signMacho(largeDylib)
+        try Shell.verifyAppSignature(largeDylib, validateResources: false)
+        let dlHandle = dlopen(largeDylib.path, RTLD_NOW)
+        #expect(dlHandle != nil)
+        if let dlHandle {
+            dlclose(dlHandle)
+        }
+
+        // 2. Duplicate URLs and same-bundle helper+main ordering in signMachosBatch + nested tamper check.
+        let appURL = tmpDir.appendingPathComponent("Sample.app", isDirectory: true)
+        let frameworksURL = appURL.appendingPathComponent("Frameworks", isDirectory: true)
+        try fm.createDirectory(at: frameworksURL, withIntermediateDirectories: true)
+
+        let infoPlist: [String: Any] = [
+            "CFBundleIdentifier": "com.example.postaudit",
+            "CFBundleName": "Sample",
+            "CFBundleExecutable": "Sample",
+            "CFBundlePackageType": "APPL",
+            "CFBundleVersion": "1"
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: infoPlist, format: .xml, options: 0)
+        try plistData.write(to: appURL.appendingPathComponent("Info.plist"))
+
+        let mainSrc = tmpDir.appendingPathComponent("main.c")
+        try "int main(void) { return 0; }\n".write(to: mainSrc, atomically: true, encoding: .utf8)
+        let mainExe = appURL.appendingPathComponent("Sample")
+        let helperExe = appURL.appendingPathComponent("HelperTool")
+        let nestedDylib = frameworksURL.appendingPathComponent("libnested.dylib")
+
+        for (src, out, isLib) in [(mainSrc, mainExe, false), (mainSrc, helperExe, false), (libSrc, nestedDylib, true)] {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+            proc.arguments = (isLib ? ["-arch", "arm64", "-dynamiclib"] : ["-arch", "arm64"])
+                + [src.path, "-o", out.path]
+            try proc.run()
+            proc.waitUntilExit()
+            #expect(proc.terminationStatus == 0)
+        }
+
+        try Shell.signMachosBatch([largeDylib, largeDylib, nestedDylib, mainExe, helperExe, mainExe])
+        try Shell.run("/usr/bin/codesign", "-fs-", "--deep", appURL.path)
+        try Shell.verifyAppSignature(appURL, validateResources: false)
+
+        // Tamper with nested dylib bytes without changing outer Info.plist or resources.
+        var nestedBytes = try Data(contentsOf: nestedDylib)
+        #expect(nestedBytes.count > 128)
+        nestedBytes[nestedBytes.count - 120] ^= 0xFF
+        try nestedBytes.write(to: nestedDylib)
+        #expect(throws: (any Error).self) {
+            try Shell.verifyAppSignature(appURL, validateResources: false)
+        }
+    }
+
+    @Test
+    func postAuditInlineSyscallPatcherAdjacentSitesRevertWithoutPatchedHash() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("PostAuditSVC-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let appURL = tmpDir.appendingPathComponent("App.app", isDirectory: true)
+        try fm.createDirectory(at: appURL, withIntermediateDirectories: true)
+
+        let textFileStart = 0x4000
+        let textSize = 0x4000
+        let totalSize = textFileStart + textSize
+        var textSeg = segment_command_64(
+            cmd: UInt32(LC_SEGMENT_64),
+            cmdsize: UInt32(MemoryLayout<segment_command_64>.size + MemoryLayout<section_64>.size),
+            segname: appendFixed16String("__TEXT"),
+            vmaddr: 0x1_0000_0000,
+            vmsize: UInt64(totalSize),
+            fileoff: 0,
+            filesize: UInt64(totalSize),
+            maxprot: VM_PROT_READ | VM_PROT_EXECUTE,
+            initprot: VM_PROT_READ | VM_PROT_EXECUTE,
+            nsects: 1,
+            flags: 0
+        )
+        var textSect = section_64(
+            sectname: appendFixed16String("__text"),
+            segname: appendFixed16String("__TEXT"),
+            addr: 0x1_0000_0000 + UInt64(textFileStart),
+            size: UInt64(textSize),
+            offset: UInt32(textFileStart),
+            align: 2,
+            reloff: 0,
+            nreloc: 0,
+            flags: UInt32(S_ATTR_PURE_INSTRUCTIONS) | UInt32(S_ATTR_SOME_INSTRUCTIONS),
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0
+        )
+        var mh = mach_header_64(
+            magic: MH_MAGIC_64,
+            cputype: CPU_TYPE_ARM64,
+            cpusubtype: CPU_SUBTYPE_ARM64_ALL,
+            filetype: UInt32(MH_EXECUTE),
+            ncmds: 1,
+            sizeofcmds: textSeg.cmdsize,
+            flags: 0,
+            reserved: 0
+        )
+        var bin = Data(count: totalSize)
+        var cursor = 0
+        for chunk in [
+            withUnsafeBytes(of: &mh) { Data($0) },
+            withUnsafeBytes(of: &textSeg) { Data($0) },
+            withUnsafeBytes(of: &textSect) { Data($0) }
+        ] {
+            bin.replaceSubrange(cursor..<(cursor + chunk.count), with: chunk)
+            cursor += chunk.count
+        }
+
+        let nopWord: UInt32 = 0xD503_201F
+        let svcWord = InlineSyscallPatcher.svcInstruction
+        let siteA = 0x200
+        let siteB = 0x204 // 16 bytes away (<32 bytes) inside the same sliding SHA-256 window.
+        let branchToSiteA: UInt32 = 0x1400_0000 | UInt32((siteA - 1) - 0x40)
+        bin.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let words = base.advanced(by: textFileStart).assumingMemoryBound(to: UInt32.self)
+            for idx in 0..<(textSize / 4) {
+                words[idx] = nopWord.littleEndian
+            }
+            words[0x40] = branchToSiteA.littleEndian
+            words[siteA] = svcWord.littleEndian
+            words[siteB] = svcWord.littleEndian
+        }
+
+        let execURL = appURL.appendingPathComponent("App")
+        try bin.write(to: execURL)
+
+        let manifestURL = tmpDir.appendingPathComponent("manifest.json")
+        let enableRes = try InlineSyscallPatcher.reconcile(
+            appBundleURL: appURL,
+            bundleIdentifier: "com.example.adjacentsvc",
+            manifestURL: manifestURL,
+            enabled: true
+        )
+        #expect(enableRes.modified)
+        #expect(enableRes.patchedSiteCount == 2)
+
+        let patchedData = try Data(contentsOf: execURL)
+        #expect(patchedData != bin)
+
+        let revertRes = try InlineSyscallPatcher.reconcile(
+            appBundleURL: appURL,
+            bundleIdentifier: "com.example.adjacentsvc",
+            manifestURL: manifestURL,
+            enabled: false
+        )
+        #expect(revertRes.modified)
+        let revertedData = try Data(contentsOf: execURL)
+        #expect(revertedData == bin)
     }
 }

@@ -149,6 +149,15 @@ public final class MCContainerManager: Sendable {
         try store.listImages()
     }
 
+    public func loadAllStoreSnapshots() throws -> (
+        images: [MCImageRecord],
+        containers: [MCContainerRecord],
+        installedApps: [MCInstalledContainerAppRecord]
+    ) {
+        let snap = try store.loadAllSnapshots()
+        return (snap.images, snap.containers, snap.containerApps)
+    }
+
     public func tagImage(source: String, target: String) throws -> MCImageRecord {
         let image = try store.resolveImage(source)
         return try store.tagImage(id: image.id, addReference: target)
@@ -470,14 +479,24 @@ public final class MCContainerManager: Sendable {
     /// Probes active containers via `vphone.sock` (and fallback `/v1/health`), marking unreachable ones stopped.
     public func reconcileContainers() async throws -> [MCContainerRecord] {
         let existing = try store.listContainers()
-        var updated: [MCContainerRecord] = []
-        updated.reserveCapacity(existing.count)
+        guard !existing.isEmpty else { return [] }
 
-        for container in existing {
-            let fresh = try await ensureFreshContainerState(container)
-            updated.append(fresh)
+        let hasPaused = existing.contains { $0.state == .paused }
+        let preloadedVMs: [MCVPhoneVMInfo]? = hasPaused ? (try? await driver.listVMs()) : nil
+
+        return try await withThrowingTaskGroup(of: (Int, MCContainerRecord).self) { group in
+            for (index, container) in existing.enumerated() {
+                group.addTask {
+                    let fresh = try await self.ensureFreshContainerState(container, preloadedVMs: preloadedVMs)
+                    return (index, fresh)
+                }
+            }
+            var ordered: [MCContainerRecord?] = Array(repeating: nil, count: existing.count)
+            for try await (index, record) in group {
+                ordered[index] = record
+            }
+            return ordered.compactMap { $0 }
         }
-        return updated
     }
 
     /// Stops all currently running, paused, booting, or stopping containers on a best-effort basis.
@@ -507,7 +526,15 @@ public final class MCContainerManager: Sendable {
     }
 
     private func isContainerReachable(_ container: MCContainerRecord) async -> Bool {
-        if (try? driver.socketClient().ping(socketPath: container.socketPath)) == true {
+        let socketClient = driver.socketClient()
+        let socketPath = container.socketPath
+        let socketPingOK = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ok = (try? socketClient.ping(socketPath: socketPath)) == true
+                continuation.resume(returning: ok)
+            }
+        }
+        if socketPingOK {
             return true
         }
         if let daemon = try? daemonClient(for: container),
@@ -517,7 +544,10 @@ public final class MCContainerManager: Sendable {
         return false
     }
 
-    private func ensureFreshContainerState(_ container: MCContainerRecord) async throws -> MCContainerRecord {
+    private func ensureFreshContainerState(
+        _ container: MCContainerRecord,
+        preloadedVMs: [MCVPhoneVMInfo]? = nil
+    ) async throws -> MCContainerRecord {
         let needsProbe = container.state == .running
             || container.state == .booting
             || container.state == .paused
@@ -529,7 +559,13 @@ public final class MCContainerManager: Sendable {
             return container
         }
         if container.state == .paused {
-            if let vms = try? await driver.listVMs(),
+            let vms: [MCVPhoneVMInfo]?
+            if let preloadedVMs {
+                vms = preloadedVMs
+            } else {
+                vms = try? await driver.listVMs()
+            }
+            if let vms,
                let vmInfo = vms.first(where: { $0.name == container.vmName }) {
                 if vmInfo.state?.lowercased() != "stopped" {
                     return container
@@ -555,6 +591,8 @@ public final class MCContainerManager: Sendable {
         timeoutSeconds: TimeInterval = 45
     ) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
+        let backoffNs: [UInt64] = [100_000_000, 150_000_000, 250_000_000, 500_000_000]
+        var attempt = 0
         while Date() < deadline {
             if (try? await daemon.health()) == true,
                (try? await daemon.methodsList()) != nil {
@@ -563,7 +601,9 @@ public final class MCContainerManager: Sendable {
             if Date() >= deadline {
                 break
             }
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            let sleepNs = backoffNs[min(attempt, backoffNs.count - 1)]
+            attempt += 1
+            try? await Task.sleep(nanoseconds: sleepNs)
         }
         return false
     }
@@ -713,7 +753,6 @@ public final class MCContainerManager: Sendable {
         let daemon = try daemonClient(for: container)
         let result = try await daemon.appInstall(localIPAURL: preparedIPAURL)
         let liveApps = (try? await daemon.appsList()) ?? []
-        _ = try? store.syncUserApps(liveApps, for: container)
 
         let installedBundleID = result.objectValue?["bundle_id"]?.stringValue
             ?? result.objectValue?["bundleIdentifier"]?.stringValue
@@ -737,7 +776,9 @@ public final class MCContainerManager: Sendable {
                 iconFileName: iconFileName,
                 installedAt: existing?.installedAt ?? Date()
             )
-            try? store.saveContainerApp(record)
+            _ = try? store.syncAndUpsertContainerApps(liveApps, upsert: record, for: container)
+        } else {
+            _ = try? store.syncUserApps(liveApps, for: container)
         }
         return result
     }
@@ -791,37 +832,73 @@ public final class MCContainerManager: Sendable {
 
         let metadata = MCIPAInspector.inspect(ipaURL: ipaURL)
         onProgress?(.optimizingIPA)
-        let prepared = try MCIPASliceNormalizer.prepareInstallableIPA(from: ipaURL)
-        defer { prepared.cleanup() }
+        let analyzed = try MCIPASliceNormalizer.analyze(ipaURL: ipaURL)
+        let prepareTask = analyzed.needsNormalization
+            ? Task.detached(priority: .userInitiated) {
+                try MCIPASliceNormalizer.materialize(from: analyzed)
+            }
+            : nil
 
-        onProgress?(.preparingContainer)
-        var target = try await resolveOrCreateInstallTarget(
-            metadata: metadata,
-            targetContainerRef: targetContainerRef,
-            isolatedContainer: isolatedContainer,
-            baseImageRef: baseImageRef
-        )
-        target = try await ensureFreshContainerState(target)
+        var prepared: MCPreparedIPA?
+        let releaseAbandonedPrepareTask = {
+            if let prepareTask, prepared == nil {
+                prepareTask.cancel()
+                Task.detached(priority: .utility) {
+                    if let stale = try? await prepareTask.value {
+                        stale.cleanup()
+                    }
+                }
+            }
+        }
+
+        var target: MCContainerRecord
+        do {
+            onProgress?(.preparingContainer)
+            target = try await resolveOrCreateInstallTarget(
+                metadata: metadata,
+                targetContainerRef: targetContainerRef,
+                isolatedContainer: isolatedContainer,
+                baseImageRef: baseImageRef
+            )
+            target = try await ensureFreshContainerState(target)
+        } catch {
+            releaseAbandonedPrepareTask()
+            throw error
+        }
 
         let wasAlreadyRunning = target.state == .running
+        let startedTargetID = target.id
+        let startedState = target.state
         let installResult: MCJSONValue
         do {
             if !wasAlreadyRunning {
                 onProgress?(.startingContainer)
-                if target.state == .paused {
-                    _ = try await unpauseContainer(reference: target.id)
+                if startedState == .paused {
+                    _ = try await unpauseContainer(reference: startedTargetID)
                 } else {
-                    _ = try await startContainer(reference: target.id, mode: .headless)
+                    _ = try await startContainer(reference: startedTargetID, mode: .headless)
                 }
             }
+            let readyPrepared: MCPreparedIPA
+            if let prepareTask {
+                readyPrepared = try await prepareTask.value
+            } else {
+                readyPrepared = try MCIPASliceNormalizer.materialize(from: analyzed)
+            }
+            prepared = readyPrepared
             onProgress?(.installingApp)
             installResult = try await appInstallPrepared(
                 containerRef: target.id,
-                preparedIPAURL: prepared.url,
+                preparedIPAURL: readyPrepared.url,
                 metadata: metadata
             )
+            prepared?.cleanup()
+            prepared = nil
             _ = try? await appRefresh(containerRef: target.id)
         } catch {
+            releaseAbandonedPrepareTask()
+            prepared?.cleanup()
+            prepared = nil
             if isolatedContainer {
                 try? await removeContainer(reference: target.id, force: true)
             } else if !wasAlreadyRunning {

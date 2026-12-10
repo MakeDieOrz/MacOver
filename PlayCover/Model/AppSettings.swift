@@ -125,14 +125,12 @@ nonisolated final class AppSettings: @unchecked Sendable {
         if let cached = lastSyncedMetalHUD.withLock({ $0[bundleID] }) {
             return cached == enabled
         }
-        if let persisted = CFPreferencesCopyAppValue(
+        let persisted = (CFPreferencesCopyAppValue(
             "MetalForceHudEnabled" as CFString,
             bundleID as CFString
-        ) as? Bool {
-            lastSyncedMetalHUD.withLock { $0[bundleID] = persisted }
-            return persisted == enabled
-        }
-        return false
+        ) as? Bool) ?? false
+        lastSyncedMetalHUD.withLock { $0[bundleID] = persisted }
+        return persisted == enabled
     }
 
     private static func enqueueMetalHUDUpdate(

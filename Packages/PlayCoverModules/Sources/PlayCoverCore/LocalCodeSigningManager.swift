@@ -444,7 +444,7 @@ public enum LocalCodeSigningManager {
         }
         try Data(entXML.utf8).write(to: entURL, options: .atomic)
 
-        _ = try? executor.run(executablePath: "/usr/bin/xattr", arguments: ["-cr", appPath])
+        Shell.clearExtendedAttributes(at: URL(fileURLWithPath: appPath))
 
         let appURL = URL(fileURLWithPath: appPath, isDirectory: true)
         let nestedTargets = [

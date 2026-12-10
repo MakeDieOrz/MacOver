@@ -6,6 +6,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import Synchronization
 
 public struct MCVPhoneToolchainConfig: Equatable, Sendable {
     public let runtimeRootURL: URL
@@ -344,10 +345,58 @@ public final class MCVPhoneToolchainManager: Sendable {
         return nil
     }
 
+    private struct CachedSHA256Entry: Sendable {
+        let inode: UInt64
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNSec: Int
+        let sha256: String
+    }
+
+    private static let sha256Cache = Mutex<[String: CachedSHA256Entry]>([:])
+
     private static func sha256Hex(of fileURL: URL) throws -> String {
+        let path = fileURL.path
+        var st = stat()
+        let hasStat = stat(path, &st) == 0
+        if hasStat {
+            let inode = UInt64(st.st_ino)
+            let size = Int64(st.st_size)
+            let mtimeSec = Int(st.st_mtimespec.tv_sec)
+            let mtimeNSec = Int(st.st_mtimespec.tv_nsec)
+            if let cached = sha256Cache.withLock({ cache -> String? in
+                guard let entry = cache[path],
+                      entry.inode == inode,
+                      entry.size == size,
+                      entry.mtimeSec == mtimeSec,
+                      entry.mtimeNSec == mtimeNSec else {
+                    return nil
+                }
+                return entry.sha256
+            }) {
+                return cached
+            }
+        }
+
         let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
         let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        if hasStat {
+            let entry = CachedSHA256Entry(
+                inode: UInt64(st.st_ino),
+                size: Int64(st.st_size),
+                mtimeSec: Int(st.st_mtimespec.tv_sec),
+                mtimeNSec: Int(st.st_mtimespec.tv_nsec),
+                sha256: hex
+            )
+            sha256Cache.withLock { cache in
+                if cache.count >= 64 {
+                    cache.removeAll(keepingCapacity: true)
+                }
+                cache[path] = entry
+            }
+        }
+        return hex
     }
 
     public func resolveLaunchpadCLIURL() -> URL? {

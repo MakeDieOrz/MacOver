@@ -284,36 +284,62 @@ public enum BackupTransactionStore {
                 if !ctx.isFat {
                     try cloneOrCopyRegularFileNoFollow(from: executableURL, to: stagedExec)
                 } else {
-                    let srcHandle = try FileHandle(forReadingFrom: executableURL)
-                    defer { try? srcHandle.close() }
-                    guard fm.createFile(
-                        atPath: stagedExec.path,
-                        contents: nil,
-                        attributes: [.posixPermissions: NSNumber(value: 0o755)]
-                    ) else {
+                    let srcFD = Darwin.open(executableURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                    guard srcFD >= 0 else {
+                        throw PlayCoverError.appCorrupted
+                    }
+                    defer { _ = Darwin.close(srcFD) }
+
+                    let outFD = Darwin.open(
+                        stagedExec.path,
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        mode_t(0o755)
+                    )
+                    guard outFD >= 0 else {
                         throw PlayCoverError.failedToStripBinary
                     }
-                    let outHandle = try FileHandle(forWritingTo: stagedExec)
-                    do {
-                        try srcHandle.seek(toOffset: ctx.sliceOffset)
-                        var remaining = ctx.sliceSize
-                        let chunkSize = 4 * 1024 * 1024
-                        while remaining > 0 {
-                            let step = Int(min(remaining, UInt64(chunkSize)))
-                            let written: Int = try autoreleasepool {
-                                guard let chunk = try srcHandle.read(upToCount: step), !chunk.isEmpty else {
-                                    throw PlayCoverError.appCorrupted
-                                }
-                                try outHandle.write(contentsOf: chunk)
-                                return chunk.count
-                            }
-                            remaining -= UInt64(written)
-                        }
-                        try outHandle.close()
-                    } catch {
-                        try? outHandle.close()
-                        throw error
+                    var closedOut = false
+                    defer {
+                        if !closedOut { _ = Darwin.close(outFD) }
                     }
+
+                    var readOffset = off_t(ctx.sliceOffset)
+                    var remaining = ctx.sliceSize
+                    let chunkSize = 4 * 1024 * 1024
+                    let copyBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+                    defer { copyBuf.deallocate() }
+
+                    while remaining > 0 {
+                        let step = Int(min(remaining, UInt64(chunkSize)))
+                        let n = Darwin.pread(srcFD, copyBuf, step, readOffset)
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        }
+                        if n == 0 {
+                            throw PlayCoverError.appCorrupted
+                        }
+                        var written = 0
+                        while written < n {
+                            let w = Darwin.write(outFD, copyBuf.advanced(by: written), n - written)
+                            if w < 0 {
+                                if errno == EINTR { continue }
+                                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                            }
+                            if w == 0 {
+                                throw POSIXError(.EIO)
+                            }
+                            written += w
+                        }
+                        readOffset += off_t(n)
+                        remaining -= UInt64(n)
+                    }
+                    _ = Darwin.fchmod(outFD, mode_t(0o755))
+                    if Darwin.close(outFD) != 0 {
+                        closedOut = true
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    closedOut = true
                 }
                 try? stagedExec.setBinaryPosixPermissions(0o755)
             } catch {

@@ -7,6 +7,7 @@
 
 import Darwin
 import Foundation
+import Synchronization
 
 nonisolated struct AppContainer {
 
@@ -202,11 +203,37 @@ nonisolated struct AppContainer {
         return nil
     }
 
+    private struct ResolvedContainerCacheEntry: Sendable {
+        let url: URL
+        let containersMTimeSec: Int
+        let containersMTimeNSec: Int
+    }
+
+    private static let resolvedContainerCache = Mutex<[String: ResolvedContainerCacheEntry]>([:])
+
+    private static func containersDirMTime() -> (sec: Int, nsec: Int)? {
+        var st = stat()
+        guard stat(containersURL.path, &st) == 0 else { return nil }
+        return (st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec)
+    }
+
     static func resolveContainerURL(for bundleId: String) -> URL {
         let directURL = containersURL.appendingEscapedPathComponent(bundleId)
         guard !bundleId.isEmpty else { return directURL }
         if FileManager.default.fileExists(atPath: directURL.path) {
             return directURL
+        }
+
+        let dirStamp = containersDirMTime()
+        if let dirStamp,
+           let cached = resolvedContainerCache.withLock({ $0[bundleId] }),
+           cached.containersMTimeSec == dirStamp.sec,
+           cached.containersMTimeNSec == dirStamp.nsec {
+            var entryStat = stat()
+            if stat(cached.url.path, &entryStat) == 0,
+               containerIdentity(at: cached.url) == bundleId {
+                return cached.url
+            }
         }
 
         guard let entries = try? FileManager.default.contentsOfDirectory(
@@ -219,12 +246,23 @@ nonisolated struct AppContainer {
 
         var bestURL: URL?
         var bestDate: Date = .distantPast
+        var matchCount = 0
         for entry in entries where containerIdentity(at: entry) == bundleId {
+            matchCount += 1
             let modDate = (try? entry.resourceValues(forKeys: [.contentModificationDateKey])
                 .contentModificationDate) ?? .distantPast
             if bestURL == nil || modDate >= bestDate {
                 bestURL = entry
                 bestDate = modDate
+            }
+        }
+        if matchCount == 1, let bestURL, let dirStamp {
+            resolvedContainerCache.withLock {
+                $0[bundleId] = ResolvedContainerCacheEntry(
+                    url: bestURL,
+                    containersMTimeSec: dirStamp.sec,
+                    containersMTimeNSec: dirStamp.nsec
+                )
             }
         }
         return bestURL ?? directURL

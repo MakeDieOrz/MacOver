@@ -181,13 +181,27 @@ nonisolated final class AppLaunchFingerprintStore: Sendable {
         let bundleID: String
     }
 
-    static func currentStamp(
+    private struct SharedStampComponents {
+        let exec: PlayTools.FileStatStamp
+        let infoPlist: PlayTools.FileStatStamp
+        let codeResources: PlayTools.FileStatStamp?
+        let frameworksDir: PlayTools.FileStatStamp?
+        let plugInsDir: PlayTools.FileStatStamp?
+        let akExec: PlayTools.FileStatStamp?
+        let playTools: PlayTools.FileStatStamp
+        let coverUseBridge: PlayTools.FileStatStamp?
+        let coverUseBridgeStaged: Bool
+        let entitlementsInputsHash: String
+        let userPluginsStoreDigest: String?
+        let bundledUserPluginsDigest: String?
+        let svcPatchManifest: PlayTools.FileStatStamp?
+    }
+
+    private static func collectSharedComponents(
         target: Target,
         settings: AppSettingsData,
-        usesPlayTools: Bool,
-        isCatalyst: Bool,
-        allowBuiltInAutomationBridge: Bool = false
-    ) -> LaunchFastPathStamp? {
+        allowBuiltInAutomationBridge: Bool
+    ) -> SharedStampComponents? {
         let infoPlistURL = target.appURL.appendingPathComponent("Info.plist")
         guard let execStamp = PlayTools.fileStamp(for: target.executableURL),
               let infoStamp = PlayTools.fileStamp(for: infoPlistURL),
@@ -221,8 +235,7 @@ nonisolated final class AppLaunchFingerprintStore: Sendable {
             ? nil
             : PlayTools.fileStamp(for: BaseApp.svcPatchManifestURL(forBundleIdentifier: target.bundleID))
 
-        return LaunchFastPathStamp(
-            schemaVersion: LaunchFastPathStamp.currentSchemaVersion,
+        return SharedStampComponents(
             exec: execStamp,
             infoPlist: infoStamp,
             codeResources: PlayTools.fileStamp(for: codeResourcesURL),
@@ -230,19 +243,115 @@ nonisolated final class AppLaunchFingerprintStore: Sendable {
             plugInsDir: PlayTools.fileStamp(for: plugInsURL),
             akExec: PlayTools.fileStamp(for: akExecURL),
             playTools: playToolsStamp,
+            coverUseBridge: builtInBridgeDylibStamp,
+            coverUseBridgeStaged: FileManager.default.fileExists(atPath: stagedBridgeDylibURL.path),
+            entitlementsInputsHash: inputsHash,
+            userPluginsStoreDigest: userPluginsStoreDigest,
+            bundledUserPluginsDigest: bundledUserPluginsDigest,
+            svcPatchManifest: svcPatchManifestStamp
+        )
+    }
+
+    private static func buildStamp(
+        from components: SharedStampComponents,
+        settings: AppSettingsData,
+        usesPlayTools: Bool,
+        isCatalyst: Bool
+    ) -> LaunchFastPathStamp {
+        LaunchFastPathStamp(
+            schemaVersion: LaunchFastPathStamp.currentSchemaVersion,
+            exec: components.exec,
+            infoPlist: components.infoPlist,
+            codeResources: components.codeResources,
+            frameworksDir: components.frameworksDir,
+            plugInsDir: components.plugInsDir,
+            akExec: components.akExec,
+            playTools: components.playTools,
             usesPlayTools: usesPlayTools,
             isCatalyst: isCatalyst,
             strictEmulationMode: settings.strictEmulationMode,
             interceptInlineSyscalls: settings.effectiveInterceptInlineSyscalls,
             enableAutomationBridge: settings.enableAutomationBridge,
-            coverUseBridge: builtInBridgeDylibStamp,
-            coverUseBridgeStaged: FileManager.default.fileExists(atPath: stagedBridgeDylibURL.path),
+            coverUseBridge: components.coverUseBridge,
+            coverUseBridgeStaged: components.coverUseBridgeStaged,
             storedHasIntrospection: settings.storedHasIntrospection,
             storedHasIosFrameworks: settings.storedHasIosFrameworks,
-            entitlementsInputsHash: inputsHash,
-            userPluginsStoreDigest: userPluginsStoreDigest,
-            bundledUserPluginsDigest: bundledUserPluginsDigest,
-            svcPatchManifest: svcPatchManifestStamp
+            entitlementsInputsHash: components.entitlementsInputsHash,
+            userPluginsStoreDigest: components.userPluginsStoreDigest,
+            bundledUserPluginsDigest: components.bundledUserPluginsDigest,
+            svcPatchManifest: components.svcPatchManifest
+        )
+    }
+
+    struct FastPathVariantCheck {
+        let target: Target
+        let settings: AppSettingsData
+        let allowWithPlayTools: Bool
+        let allowWithoutPlayTools: Bool
+        let isCatalyst: Bool
+        let allowBuiltInAutomationBridge: Bool
+    }
+
+    func matchesEitherPlayToolsVariant(
+        _ check: FastPathVariantCheck,
+        for bundlePath: String
+    ) -> Bool? {
+        guard check.allowWithPlayTools || check.allowWithoutPlayTools else {
+            return nil
+        }
+        ensureLoaded()
+        guard let stored = state.withLock({ $0.entries[bundlePath] }),
+              let components = Self.collectSharedComponents(
+                  target: check.target,
+                  settings: check.settings,
+                  allowBuiltInAutomationBridge: check.allowBuiltInAutomationBridge
+              ) else {
+            return nil
+        }
+        if check.allowWithPlayTools {
+            let candidate = Self.buildStamp(
+                from: components,
+                settings: check.settings,
+                usesPlayTools: true,
+                isCatalyst: check.isCatalyst
+            )
+            if stored == candidate {
+                return true
+            }
+        }
+        if check.allowWithoutPlayTools {
+            let candidate = Self.buildStamp(
+                from: components,
+                settings: check.settings,
+                usesPlayTools: false,
+                isCatalyst: check.isCatalyst
+            )
+            if stored == candidate {
+                return false
+            }
+        }
+        return nil
+    }
+
+    static func currentStamp(
+        target: Target,
+        settings: AppSettingsData,
+        usesPlayTools: Bool,
+        isCatalyst: Bool,
+        allowBuiltInAutomationBridge: Bool = false
+    ) -> LaunchFastPathStamp? {
+        guard let components = collectSharedComponents(
+            target: target,
+            settings: settings,
+            allowBuiltInAutomationBridge: allowBuiltInAutomationBridge
+        ) else {
+            return nil
+        }
+        return buildStamp(
+            from: components,
+            settings: settings,
+            usesPlayTools: usesPlayTools,
+            isCatalyst: isCatalyst
         )
     }
 

@@ -8,6 +8,7 @@ import Darwin
 import Foundation
 import MachO
 import PlayCoverCore
+import Synchronization
 
 public struct SVCPatchSite: Codable, Equatable, Sendable {
     public let sliceOffset: UInt64
@@ -191,6 +192,50 @@ public enum InlineSyscallPatcher {
         }
     }
 
+    private static func verifyAllSitesFD(
+        at url: URL,
+        sites: [SVCPatchSite],
+        expectedWord: UInt32
+    ) -> Bool {
+        guard !sites.isEmpty else { return false }
+        if sites.count > 256 {
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return false }
+            return verifyAllSites(in: data, sites: sites, expectedWord: expectedWord)
+        }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { _ = Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, st.st_size >= 0 else { return false }
+        let fileSize = UInt64(st.st_size)
+        var wordLE: UInt32 = 0
+        for site in sites {
+            guard site.fileOffset <= fileSize,
+                  fileSize - site.fileOffset >= 4,
+                  let siteOff = Int64(exactly: site.fileOffset) else {
+                return false
+            }
+            var got = 0
+            let readOK = withUnsafeMutableBytes(of: &wordLE) { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                while got < 4 {
+                    let n = Darwin.pread(fd, base.advanced(by: got), 4 - got, off_t(siteOff + Int64(got)))
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    if n == 0 { return false }
+                    got += n
+                }
+                return true
+            }
+            guard readOK, UInt32(littleEndian: wordLE) == expectedWord else {
+                return false
+            }
+        }
+        return true
+    }
+
     private static func verifyManifestOffsetsOnly(
         appBundleURL: URL,
         candidateFiles: [(relativePath: String, url: URL)],
@@ -200,16 +245,53 @@ public enum InlineSyscallPatcher {
         for entry in manifest.files {
             guard let targetURL = candidatesByPath[entry.relativePath] ??
                 resolveSafeBundleChildURL(appBundleURL: appBundleURL, relativePath: entry.relativePath),
-                let isRegular = try? isRegularNonSymlinkFile(at: targetURL),
-                isRegular else {
-                return false
-            }
-            let data = try Data(contentsOf: targetURL, options: .mappedIfSafe)
-            guard verifyAllSites(in: data, sites: entry.sites, expectedWord: manifest.patchInstruction) else {
+                (try? isRegularNonSymlinkFile(at: targetURL)) == true,
+                verifyAllSitesFD(at: targetURL, sites: entry.sites, expectedWord: manifest.patchInstruction) else {
                 return false
             }
         }
         return true
+    }
+
+    private static let nonMachOExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "ico", "heic",
+        "plist", "strings", "stringsdict", "xcstrings", "nib", "storyboardc", "car",
+        "json", "txt", "md", "xml", "html", "htm", "css", "js", "map", "yaml", "yml",
+        "ttf", "otf", "woff", "woff2", "mp3", "mp4", "m4v", "mov", "wav", "caf", "ogg", "m4a", "aac",
+        "pdf", "svg", "zip", "gz", "tar", "metallib", "air",
+        "bytes", "ab", "wem", "bnk", "ress", "resource", "unity3d", "assets",
+        "uasset", "uexp", "ubulk", "usm", "acb", "awb", "pck", "ktx", "astc", "pvr",
+        "bin", "dat", "db", "sqlite", "wal", "shm", "shader", "mat", "prefab", "anim"
+    ]
+
+    public static func refreshScanCacheAfterSigning(
+        appBundleURL: URL,
+        bundleIdentifier: String,
+        manifestURL: URL
+    ) {
+        let cacheURL = scanCacheURL(for: manifestURL, bundleIdentifier: bundleIdentifier)
+        guard let candidateFiles = try? collectCandidateMachOFiles(in: appBundleURL) else {
+            return
+        }
+        let existingManifest = try? loadValidManifestIfPresent(at: manifestURL)
+        let rawManifestData = try? Data(contentsOf: manifestURL)
+        if let existingManifest, existingManifest.bundleIdentifier == bundleIdentifier, let rawManifestData {
+            saveScanCache(
+                at: cacheURL,
+                bundleIdentifier: bundleIdentifier,
+                hasPatchedSites: true,
+                manifestData: rawManifestData,
+                candidateFiles: candidateFiles
+            )
+        } else if existingManifest == nil {
+            saveScanCache(
+                at: cacheURL,
+                bundleIdentifier: bundleIdentifier,
+                hasPatchedSites: false,
+                manifestData: nil,
+                candidateFiles: candidateFiles
+            )
+        }
     }
 
     private static func applyPatches(
@@ -265,104 +347,171 @@ public enum InlineSyscallPatcher {
             }
         }
 
-        // Fast idempotency check: every manifest file already holds brkInstruction at its sites,
-        // and no candidate Mach-O has remaining unpatched svcInstruction sites.
-        if !needsSchemaUpgrade,
-           let existingManifest,
-           existingManifest.bundleIdentifier == bundleIdentifier,
-           try isBundleAlreadyPatched(
-               appBundleURL: appBundleURL,
-               candidateFiles: candidateFiles,
-               manifest: existingManifest,
-               existingByPath: existingByPath
-           ) {
-            saveScanCache(
-                at: cacheURL,
-                bundleIdentifier: bundleIdentifier,
-                hasPatchedSites: true,
-                manifestData: rawManifestData,
-                candidateFiles: candidateFiles
-            )
-            let totalSites = existingManifest.files.reduce(0) { $0 + $1.sites.count }
-            return ReconcileResult(modified: false, modifiedBinaryURLs: [], patchedSiteCount: totalSites)
+        struct StagedSparsePatch {
+            let url: URL
+            let writes: [(fileOffset: UInt64, word: UInt32)]
+            let reverts: [(fileOffset: UInt64, word: UInt32)]
+        }
+
+        enum CandidateResult {
+            case untouched
+            case processed(manifestEntry: SVCPatchedFile?, patch: StagedSparsePatch?)
+        }
+
+        struct SendableSlotBuffer<T>: @unchecked Sendable {
+            let ptr: UnsafeMutablePointer<T>
+        }
+
+        let count = candidateFiles.count
+        let rawSlotPtr = UnsafeMutablePointer<Result<CandidateResult, Error>?>.allocate(capacity: count)
+        rawSlotPtr.initialize(repeating: nil, count: count)
+        defer {
+            rawSlotPtr.deinitialize(count: count)
+            rawSlotPtr.deallocate()
+        }
+        let slotBuffer = SendableSlotBuffer(ptr: rawSlotPtr)
+        let snapshotExistingByPath = existingByPath
+        let snapshotNeedsSchemaUpgrade = needsSchemaUpgrade
+
+        let processCandidate: @Sendable (Int) -> Void = { index in
+            let slotResults = slotBuffer.ptr
+            let candidate = candidateFiles[index]
+            do {
+                let mappedData = try Data(contentsOf: candidate.url, options: .mappedIfSafe)
+                let existingEntry = snapshotExistingByPath[candidate.relativePath]
+
+                if let existingEntry, !existingEntry.sites.isEmpty,
+                   verifyAllSites(in: mappedData, sites: existingEntry.sites, expectedWord: brkInstruction) {
+                    if snapshotNeedsSchemaUpgrade {
+                        var mutableData = Data(mappedData)
+                        try writeWord(svcInstruction, to: &mutableData, sites: existingEntry.sites)
+                        let filteredSites = try scanInstructionSites(in: mutableData, matching: svcInstruction)
+                        if filteredSites.isEmpty {
+                            let reverts = existingEntry.sites.map { ($0.fileOffset, brkInstruction) }
+                            let writes = existingEntry.sites.map { ($0.fileOffset, svcInstruction) }
+                            slotResults[index] = .success(.processed(
+                                manifestEntry: nil,
+                                patch: StagedSparsePatch(url: candidate.url, writes: writes, reverts: reverts)
+                            ))
+                            return
+                        }
+                        let hashes = streamingSHA256Pair(in: mutableData, allSites: filteredSites)
+                        let newOffsets = Set(filteredSites.map(\.fileOffset))
+                        let oldOffsets = Set(existingEntry.sites.map(\.fileOffset))
+                        var writes: [(UInt64, UInt32)] = []
+                        var reverts: [(UInt64, UInt32)] = []
+                        for site in existingEntry.sites where !newOffsets.contains(site.fileOffset) {
+                            writes.append((site.fileOffset, svcInstruction))
+                            reverts.append((site.fileOffset, brkInstruction))
+                        }
+                        for site in filteredSites where !oldOffsets.contains(site.fileOffset) {
+                            writes.append((site.fileOffset, brkInstruction))
+                            reverts.append((site.fileOffset, svcInstruction))
+                        }
+                        let entry = SVCPatchedFile(
+                            relativePath: candidate.relativePath,
+                            originalSHA256: hashes.originalSHA256,
+                            patchedSHA256: hashes.patchedSHA256,
+                            sites: filteredSites
+                        )
+                        let patch = writes.isEmpty ? nil : StagedSparsePatch(
+                            url: candidate.url,
+                            writes: writes,
+                            reverts: reverts
+                        )
+                        slotResults[index] = .success(.processed(manifestEntry: entry, patch: patch))
+                        return
+                    }
+
+                    let newSites = try scanInstructionSites(in: mappedData, matching: svcInstruction)
+                    if newSites.isEmpty {
+                        slotResults[index] = .success(.processed(manifestEntry: existingEntry, patch: nil))
+                        return
+                    }
+                    var seenFileOffsets = Set<UInt64>(minimumCapacity: existingEntry.sites.count + newSites.count)
+                    let combinedSites = (existingEntry.sites + newSites)
+                        .sorted { $0.fileOffset < $1.fileOffset }
+                        .filter { seenFileOffsets.insert($0.fileOffset).inserted }
+                    let hashes = streamingSHA256Pair(in: mappedData, allSites: combinedSites)
+                    let writes = newSites.map { ($0.fileOffset, brkInstruction) }
+                    let reverts = newSites.map { ($0.fileOffset, svcInstruction) }
+                    let entry = SVCPatchedFile(
+                        relativePath: candidate.relativePath,
+                        originalSHA256: hashes.originalSHA256,
+                        patchedSHA256: hashes.patchedSHA256,
+                        sites: combinedSites
+                    )
+                    slotResults[index] = .success(.processed(
+                        manifestEntry: entry,
+                        patch: StagedSparsePatch(url: candidate.url, writes: writes, reverts: reverts)
+                    ))
+                    return
+                }
+
+                let newSites = try scanInstructionSites(in: mappedData, matching: svcInstruction)
+                guard !newSites.isEmpty else {
+                    slotResults[index] = .success(.untouched)
+                    return
+                }
+
+                let hashes = streamingSHA256Pair(in: mappedData, allSites: newSites)
+                let writes = newSites.map { ($0.fileOffset, brkInstruction) }
+                let reverts = newSites.map { ($0.fileOffset, svcInstruction) }
+                let entry = SVCPatchedFile(
+                    relativePath: candidate.relativePath,
+                    originalSHA256: hashes.originalSHA256,
+                    patchedSHA256: hashes.patchedSHA256,
+                    sites: newSites
+                )
+                slotResults[index] = .success(.processed(
+                    manifestEntry: entry,
+                    patch: StagedSparsePatch(url: candidate.url, writes: writes, reverts: reverts)
+                ))
+            } catch {
+                slotResults[index] = .failure(error)
+            }
+        }
+
+        if count > 1 {
+            DispatchQueue.concurrentPerform(iterations: count, execute: processCandidate)
+        } else if count == 1 {
+            processCandidate(0)
         }
 
         var nextEntries: [SVCPatchedFile] = []
-        var stagedWrites: [(url: URL, original: Data, patched: Data)] = []
-
-        for candidate in candidateFiles {
-            let originalFileData = try Data(contentsOf: candidate.url)
-            var data = originalFileData
-            let existingEntry = existingByPath[candidate.relativePath]
-
-            if let existingEntry, !existingEntry.sites.isEmpty,
-               verifyAllSites(in: data, sites: existingEntry.sites, expectedWord: brkInstruction) {
-                if needsSchemaUpgrade {
-                    try writeWord(svcInstruction, to: &data, sites: existingEntry.sites)
-                    let filteredSites = try scanInstructionSites(in: data, matching: svcInstruction)
-                    if filteredSites.isEmpty {
-                        stagedWrites.append((candidate.url, originalFileData, data))
-                        continue
-                    }
-                    let origSHA = sha256Hex(data)
-                    try writeWord(brkInstruction, to: &data, sites: filteredSites)
-                    let patchedSHA = sha256Hex(data)
-                    stagedWrites.append((candidate.url, originalFileData, data))
-                    nextEntries.append(SVCPatchedFile(
-                        relativePath: candidate.relativePath,
-                        originalSHA256: origSHA,
-                        patchedSHA256: patchedSHA,
-                        sites: filteredSites
-                    ))
-                    continue
+        var stagedPatches: [StagedSparsePatch] = []
+        for index in 0..<count {
+            guard let slot = rawSlotPtr[index] else { continue }
+            switch try slot.get() {
+            case .untouched:
+                break
+            case let .processed(manifestEntry, patch):
+                if let manifestEntry {
+                    nextEntries.append(manifestEntry)
                 }
-                let newSites = try scanInstructionSites(in: data, matching: svcInstruction)
-                if newSites.isEmpty {
-                    nextEntries.append(existingEntry)
-                    continue
+                if let patch {
+                    stagedPatches.append(patch)
                 }
-                // Edge case: binary previously patched at existingEntry.sites and somehow acquired additional sites
-                // without invalidating those sites; revert known sites first so originalSHA256 is clean.
-                try writeWord(svcInstruction, to: &data, sites: existingEntry.sites)
-                var seenFileOffsets: Set<UInt64> = []
-                let combinedSites = (existingEntry.sites + newSites)
-                    .sorted { $0.fileOffset < $1.fileOffset }
-                    .filter { seenFileOffsets.insert($0.fileOffset).inserted }
-                let origSHA = sha256Hex(data)
-                try writeWord(brkInstruction, to: &data, sites: combinedSites)
-                let patchedSHA = sha256Hex(data)
-                stagedWrites.append((candidate.url, originalFileData, data))
-                nextEntries.append(SVCPatchedFile(
-                    relativePath: candidate.relativePath,
-                    originalSHA256: origSHA,
-                    patchedSHA256: patchedSHA,
-                    sites: combinedSites
-                ))
-                continue
             }
-
-            let newSites = try scanInstructionSites(in: data, matching: svcInstruction)
-            guard !newSites.isEmpty else {
-                continue
-            }
-
-            let originalSHA = sha256Hex(data)
-            try writeWord(brkInstruction, to: &data, sites: newSites)
-            let patchedSHA = sha256Hex(data)
-            stagedWrites.append((candidate.url, originalFileData, data))
-            nextEntries.append(SVCPatchedFile(
-                relativePath: candidate.relativePath,
-                originalSHA256: originalSHA,
-                patchedSHA256: patchedSHA,
-                sites: newSites
-            ))
         }
 
         if nextEntries.isEmpty {
-            try removeManifestIfExists(at: manifestURL)
-            for item in stagedWrites {
-                try writeAtomicPreservingPermissions(item.patched, to: item.url)
+            if !stagedPatches.isEmpty {
+                var backups: [(url: URL, data: Data)] = []
+                do {
+                    for item in stagedPatches {
+                        let beforeData = try Data(contentsOf: item.url, options: .mappedIfSafe)
+                        backups.append((url: item.url, data: beforeData))
+                        try patchFileSparseAtomically(at: item.url, patches: item.writes)
+                    }
+                } catch {
+                    for backup in backups.reversed() {
+                        try? backup.data.write(to: backup.url, options: .atomic)
+                    }
+                    throw error
+                }
             }
+            try removeManifestIfExists(at: manifestURL)
             saveScanCache(
                 at: cacheURL,
                 bundleIdentifier: bundleIdentifier,
@@ -370,7 +519,7 @@ public enum InlineSyscallPatcher {
                 manifestData: nil,
                 candidateFiles: candidateFiles
             )
-            let committed = stagedWrites.map { $0.url }
+            let committed = stagedPatches.map(\.url)
             return ReconcileResult(
                 modified: !committed.isEmpty,
                 modifiedBinaryURLs: committed,
@@ -382,22 +531,38 @@ public enum InlineSyscallPatcher {
             bundleIdentifier: bundleIdentifier,
             files: nextEntries.sorted { $0.relativePath < $1.relativePath }
         )
-        let encodedManifest = try encodeValidatedManifest(updatedManifest)
 
-        let previousManifestData = try? Data(contentsOf: manifestURL)
+        if stagedPatches.isEmpty,
+           !needsSchemaUpgrade,
+           let existingManifest,
+           existingManifest == updatedManifest,
+           let rawManifestData {
+            saveScanCache(
+                at: cacheURL,
+                bundleIdentifier: bundleIdentifier,
+                hasPatchedSites: true,
+                manifestData: rawManifestData,
+                candidateFiles: candidateFiles
+            )
+            let totalSites = updatedManifest.files.reduce(0) { $0 + $1.sites.count }
+            return ReconcileResult(modified: false, modifiedBinaryURLs: [], patchedSiteCount: totalSites)
+        }
+
+        let encodedManifest = try encodeValidatedManifest(updatedManifest)
+        let previousManifestData = rawManifestData
         if existingManifest != updatedManifest {
             try writeManifestData(encodedManifest, to: manifestURL)
         }
 
-        var committedURLs: [URL] = []
+        var committedPatches: [StagedSparsePatch] = []
         do {
-            for item in stagedWrites {
-                try writeAtomicPreservingPermissions(item.patched, to: item.url)
-                committedURLs.append(item.url)
+            for item in stagedPatches {
+                try patchFileSparseAtomically(at: item.url, patches: item.writes)
+                committedPatches.append(item)
             }
         } catch {
-            for (idx, committedURL) in committedURLs.enumerated() {
-                try? writeAtomicPreservingPermissions(stagedWrites[idx].original, to: committedURL)
+            for item in committedPatches {
+                try? patchFileSparseAtomically(at: item.url, patches: item.reverts)
             }
             if let previousManifestData {
                 try? writeManifestData(previousManifestData, to: manifestURL)
@@ -418,8 +583,8 @@ public enum InlineSyscallPatcher {
 
         let totalSites = updatedManifest.files.reduce(0) { $0 + $1.sites.count }
         return ReconcileResult(
-            modified: !committedURLs.isEmpty,
-            modifiedBinaryURLs: committedURLs,
+            modified: !committedPatches.isEmpty,
+            modifiedBinaryURLs: committedPatches.map(\.url),
             patchedSiteCount: totalSites
         )
     }
@@ -455,21 +620,23 @@ public enum InlineSyscallPatcher {
                       appBundleURL: appBundleURL,
                       relativePath: fileEntry.relativePath
                   ),
-                  let isRegular = try? isRegularNonSymlinkFile(at: targetURL),
-                  isRegular else {
+                  (try? isRegularNonSymlinkFile(at: targetURL)) == true else {
                 continue
             }
 
-            var data = try Data(contentsOf: targetURL)
-            let currentSHA = sha256Hex(data)
-            if currentSHA == fileEntry.originalSHA256 {
+            let data = try Data(contentsOf: targetURL, options: .mappedIfSafe)
+            if verifyAllSites(in: data, sites: fileEntry.sites, expectedWord: origWord) {
                 continue
             }
 
             let allPatched = verifyAllSites(in: data, sites: fileEntry.sites, expectedWord: patchWord)
             if !allPatched {
-                if currentSHA == fileEntry.patchedSHA256 ||
-                    verifyAllSites(in: data, sites: fileEntry.sites, expectedWord: origWord) {
+                let currentFP = fastFingerprint(in: data, sites: fileEntry.sites)
+                if currentFP == fileEntry.originalSHA256 {
+                    continue
+                }
+                let currentFullSHA = sha256Hex(data)
+                if currentFullSHA == fileEntry.originalSHA256 {
                     continue
                 }
                 // Mixed partial/re-signed check: only revert sites that still hold patchWord when every remaining
@@ -484,8 +651,8 @@ public enum InlineSyscallPatcher {
                 }
             }
 
-            try writeWord(origWord, to: &data, sites: fileEntry.sites)
-            try writeAtomicPreservingPermissions(data, to: targetURL)
+            let patches = fileEntry.sites.map { ($0.fileOffset, origWord) }
+            try patchFileSparseAtomically(at: targetURL, patches: patches)
             modifiedURLs.append(targetURL)
         }
 
@@ -498,53 +665,19 @@ public enum InlineSyscallPatcher {
         )
     }
 
-    private static func isBundleAlreadyPatched(
-        appBundleURL: URL,
-        candidateFiles: [(relativePath: String, url: URL)],
-        manifest: SVCPatchManifest,
-        existingByPath: [String: SVCPatchedFile]
-    ) throws -> Bool {
-        guard manifest.schemaVersion == SVCPatchManifest.currentSchemaVersion else {
-            return false
-        }
-        let candidatesByPath = Dictionary(uniqueKeysWithValues: candidateFiles.map { ($0.relativePath, $0.url) })
-        for entry in manifest.files {
-            guard let targetURL = candidatesByPath[entry.relativePath] ??
-                resolveSafeBundleChildURL(appBundleURL: appBundleURL, relativePath: entry.relativePath),
-                let isRegular = try? isRegularNonSymlinkFile(at: targetURL),
-                isRegular else {
-                return false
-            }
-            let data = try Data(contentsOf: targetURL, options: .mappedIfSafe)
-            guard verifyAllSites(in: data, sites: entry.sites, expectedWord: manifest.patchInstruction) else {
-                return false
-            }
-        }
-        for candidate in candidateFiles {
-            let data = try Data(contentsOf: candidate.url, options: .mappedIfSafe)
-            let unpatched = try scanInstructionSites(in: data, matching: svcInstruction)
-            if !unpatched.isEmpty {
-                return false
-            }
-            if existingByPath[candidate.relativePath] == nil && !unpatched.isEmpty {
-                return false
-            }
-        }
-        return true
-    }
-
     // MARK: - Bundle Enumeration
 
     private static func collectCandidateMachOFiles(
         in appBundleURL: URL
     ) throws -> [(relativePath: String, url: URL)] {
         let resolvedBundleURL = appBundleURL.standardizedFileURL.resolvingSymlinksInPath()
+        let rootComps = resolvedBundleURL.pathComponents
         var found: [String: URL] = [:]
 
         if let mainExecURL = resolveMainExecutableURL(in: resolvedBundleURL),
-           try isRegularNonSymlinkFile(at: mainExecURL),
+           (try? isRegularNonSymlinkFile(at: mainExecURL)) == true,
            hasMachOMagicPrefix(at: mainExecURL),
-           let rel = relativePath(of: mainExecURL, from: resolvedBundleURL) {
+           let rel = relativePath(of: mainExecURL, rootComps: rootComps) {
             found[rel] = mainExecURL
         }
 
@@ -588,7 +721,11 @@ public enum InlineSyscallPatcher {
                 guard values?.isRegularFile == true else {
                     continue
                 }
-                guard let rel = relativePath(of: item, from: resolvedBundleURL),
+                let ext = item.pathExtension.lowercased()
+                if !ext.isEmpty && nonMachOExtensions.contains(ext) {
+                    continue
+                }
+                guard let rel = relativePath(of: item, rootComps: rootComps),
                       !pathContainsExcludedComponent(rel),
                       hasMachOMagicPrefix(at: item) else {
                     continue
@@ -620,8 +757,7 @@ public enum InlineSyscallPatcher {
         return nil
     }
 
-    private static func relativePath(of url: URL, from rootURL: URL) -> String? {
-        let rootComps = rootURL.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+    private static func relativePath(of url: URL, rootComps: [String]) -> String? {
         let childComps = url.standardizedFileURL.pathComponents
         guard childComps.count > rootComps.count,
               Array(childComps.prefix(rootComps.count)) == rootComps else {
@@ -646,7 +782,7 @@ public enum InlineSyscallPatcher {
         let candidate = parts.reduce(resolvedRoot) { acc, part in
             acc.appendingPathComponent(String(part), isDirectory: false)
         }
-        guard self.relativePath(of: candidate, from: resolvedRoot) == relativePath else {
+        guard self.relativePath(of: candidate, rootComps: resolvedRoot.pathComponents) == relativePath else {
             return nil
         }
         return candidate
@@ -657,28 +793,32 @@ public enum InlineSyscallPatcher {
     }
 
     private static func isSymbolicLink(at url: URL) throws -> Bool {
-        let vals = try url.resourceValues(forKeys: [.isSymbolicLinkKey])
-        return vals.isSymbolicLink == true
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFLNK
     }
 
     private static func isRegularNonSymlinkFile(at url: URL) throws -> Bool {
-        let vals = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        return vals.isSymbolicLink != true && vals.isRegularFile == true
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFREG
     }
 
     private static func hasMachOMagicPrefix(at url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return false
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { _ = Darwin.close(fd) }
+        var rawWord: UInt32 = 0
+        let bytesRead = withUnsafeMutableBytes(of: &rawWord) { buf -> ssize_t in
+            guard let base = buf.baseAddress else { return -1 }
+            return Darwin.read(fd, base, 4)
         }
-        defer { try? handle.close() }
-        guard let prefix = try? handle.read(upToCount: 4), prefix.count == 4 else {
-            return false
-        }
-        let leWord = loadUInt32LE(from: prefix, at: 0)
+        guard bytesRead == 4 else { return false }
+        let leWord = UInt32(littleEndian: rawWord)
         if leWord == MH_MAGIC_64 {
             return true
         }
-        let beWord = loadUInt32BE(from: prefix, at: 0)
+        let beWord = UInt32(bigEndian: rawWord)
         return beWord == FAT_MAGIC || beWord == FAT_MAGIC_64
     }
 
@@ -901,79 +1041,249 @@ public enum InlineSyscallPatcher {
         let mergedDIC = mergeSortedRanges(rawDataInCodeRanges)
         let sortedSections = sections.sorted { $0.fileStart < $1.fileStart }
 
-        var rawCandidateSites: [(section: InstructionSection, cursor: UInt64)] = []
+        struct CodeChunk: Sendable {
+            let sectionIndex: Int
+            let start: UInt64
+            let end: UInt64
+        }
+
+        let maxChunkBytes: UInt64 = 2 * 1024 * 1024
+        var codeChunks: [CodeChunk] = []
+        codeChunks.reserveCapacity(sortedSections.count * 2)
+        var totalCodeBytes: UInt64 = 0
         var dicIndex = 0
-        for section in sortedSections {
+        for (secIdx, section) in sortedSections.enumerated() {
             let alignRem = section.fileStart & 3
             var cursor = alignRem == 0 ? section.fileStart : (section.fileStart + (4 - alignRem))
-            guard cursor + 4 <= section.fileEnd else {
-                continue
+            while cursor + 4 <= section.fileEnd {
+                while dicIndex < mergedDIC.count && mergedDIC[dicIndex].upperBound <= cursor {
+                    dicIndex += 1
+                }
+                if dicIndex < mergedDIC.count &&
+                    cursor + 4 > mergedDIC[dicIndex].lowerBound &&
+                    cursor < mergedDIC[dicIndex].upperBound {
+                    let skipTo = (mergedDIC[dicIndex].upperBound + 3) & ~UInt64(3)
+                    cursor = max(cursor + 4, skipTo)
+                    continue
+                }
+                let spanEnd: UInt64
+                if dicIndex < mergedDIC.count && mergedDIC[dicIndex].lowerBound < section.fileEnd {
+                    spanEnd = min(section.fileEnd, mergedDIC[dicIndex].lowerBound & ~UInt64(3))
+                } else {
+                    spanEnd = section.fileEnd
+                }
+                if spanEnd >= cursor + 4 {
+                    var partStart = cursor
+                    while partStart + 4 <= spanEnd {
+                        let partEnd = min(spanEnd, partStart + maxChunkBytes) & ~UInt64(3)
+                        if partEnd > partStart {
+                            codeChunks.append(CodeChunk(sectionIndex: secIdx, start: partStart, end: partEnd))
+                            totalCodeBytes += (partEnd - partStart)
+                        }
+                        if partEnd >= spanEnd { break }
+                        partStart = partEnd
+                    }
+                }
+                cursor = spanEnd
+                if cursor + 4 <= section.fileEnd &&
+                    dicIndex < mergedDIC.count && cursor + 4 > mergedDIC[dicIndex].lowerBound {
+                    cursor += 4
+                }
+            }
+        }
+
+        guard !codeChunks.isEmpty else { return }
+
+        struct SendableRawBase: @unchecked Sendable {
+            let ptr: UnsafeRawPointer
+        }
+
+        let targetLE = targetWord.littleEndian
+        let targetVec = SIMD4<UInt32>(repeating: targetLE)
+        var rawCandidateSites: [(section: InstructionSection, cursor: UInt64)] = []
+
+        data.withUnsafeBytes { (rawBuffer: UnsafeRawBufferPointer) in
+            guard let base = rawBuffer.baseAddress else { return }
+            let sendBase = SendableRawBase(ptr: base)
+
+            @Sendable
+            func scanChunk(_ chunk: CodeChunk) -> [UInt64] {
+                var hits: [UInt64] = []
+                let b = sendBase.ptr
+                var cur = chunk.start
+                let end = chunk.end
+                while cur + 64 <= end {
+                    let p = b.advanced(by: Int(cur))
+                    let v0 = p.loadUnaligned(as: SIMD4<UInt32>.self)
+                    let v1 = p.loadUnaligned(fromByteOffset: 16, as: SIMD4<UInt32>.self)
+                    let v2 = p.loadUnaligned(fromByteOffset: 32, as: SIMD4<UInt32>.self)
+                    let v3 = p.loadUnaligned(fromByteOffset: 48, as: SIMD4<UInt32>.self)
+                    let m0 = v0 .== targetVec
+                    let m1 = v1 .== targetVec
+                    let m2 = v2 .== targetVec
+                    let m3 = v3 .== targetVec
+                    if any(m0 .| m1 .| m2 .| m3) {
+                        if any(m0) {
+                            for lane in 0..<4 where v0[lane] == targetLE { hits.append(cur + UInt64(lane) * 4) }
+                        }
+                        if any(m1) {
+                            for lane in 0..<4 where v1[lane] == targetLE { hits.append(cur + 16 + UInt64(lane) * 4) }
+                        }
+                        if any(m2) {
+                            for lane in 0..<4 where v2[lane] == targetLE { hits.append(cur + 32 + UInt64(lane) * 4) }
+                        }
+                        if any(m3) {
+                            for lane in 0..<4 where v3[lane] == targetLE { hits.append(cur + 48 + UInt64(lane) * 4) }
+                        }
+                    }
+                    cur += 64
+                }
+                while cur + 16 <= end {
+                    let v = b.advanced(by: Int(cur)).loadUnaligned(as: SIMD4<UInt32>.self)
+                    if any(v .== targetVec) {
+                        for lane in 0..<4 where v[lane] == targetLE {
+                            hits.append(cur + UInt64(lane) * 4)
+                        }
+                    }
+                    cur += 16
+                }
+                while cur + 4 <= end {
+                    let word = UInt32(littleEndian: b.advanced(by: Int(cur)).loadUnaligned(as: UInt32.self))
+                    if word == targetWord {
+                        hits.append(cur)
+                    }
+                    cur += 4
+                }
+                return hits
             }
 
-            data.withUnsafeBytes { rawBuffer in
-                guard let base = rawBuffer.baseAddress else { return }
-                while cursor + 4 <= section.fileEnd {
-                    while dicIndex < mergedDIC.count && mergedDIC[dicIndex].upperBound <= cursor {
-                        dicIndex += 1
+            if codeChunks.count > 1 && totalCodeBytes >= 512 * 1024 {
+                let perChunk = UnsafeMutablePointer<[UInt64]>.allocate(capacity: codeChunks.count)
+                perChunk.initialize(repeating: [], count: codeChunks.count)
+                defer {
+                    perChunk.deinitialize(count: codeChunks.count)
+                    perChunk.deallocate()
+                }
+                struct SendableChunkOut: @unchecked Sendable {
+                    let ptr: UnsafeMutablePointer<[UInt64]>
+                }
+                let outBuf = SendableChunkOut(ptr: perChunk)
+                let nextChunk = Atomic<Int>(0)
+                let workers = min(codeChunks.count, min(8, max(2, ProcessInfo.processInfo.activeProcessorCount)))
+                let snapshotChunks = codeChunks
+                DispatchQueue.concurrentPerform(iterations: workers) { _ in
+                    while true {
+                        let idx = nextChunk.wrappingAdd(1, ordering: .relaxed).oldValue
+                        if idx >= snapshotChunks.count { break }
+                        let found = scanChunk(snapshotChunks[idx])
+                        if !found.isEmpty {
+                            outBuf.ptr[idx] = found
+                        }
                     }
-                    if dicIndex < mergedDIC.count &&
-                        cursor + 4 > mergedDIC[dicIndex].lowerBound &&
-                        cursor < mergedDIC[dicIndex].upperBound {
-                        cursor += 4
-                        continue
+                }
+                for (chunkIdx, chunk) in codeChunks.enumerated() where !perChunk[chunkIdx].isEmpty {
+                    let sec = sortedSections[chunk.sectionIndex]
+                    for cursor in perChunk[chunkIdx] {
+                        rawCandidateSites.append((section: sec, cursor: cursor))
                     }
-
-                    let byteOffset = Int(cursor)
-                    let word = UInt32(littleEndian: base.advanced(by: byteOffset).loadUnaligned(as: UInt32.self))
-                    if word == targetWord {
-                        rawCandidateSites.append((section: section, cursor: cursor))
+                }
+            } else {
+                for chunk in codeChunks {
+                    let found = scanChunk(chunk)
+                    if !found.isEmpty {
+                        let sec = sortedSections[chunk.sectionIndex]
+                        for cursor in found {
+                            rawCandidateSites.append((section: sec, cursor: cursor))
+                        }
                     }
-                    cursor += 4
                 }
             }
         }
 
         guard !rawCandidateSites.isEmpty else { return }
 
-        let branchTargets: Set<UInt64>
-        if targetWord == svcInstruction {
-            branchTargets = collectSectionBranchTargets(
-                in: data,
-                sections: sortedSections,
-                mergedDIC: mergedDIC
-            )
-        } else {
-            branchTargets = []
-        }
-
-        data.withUnsafeBytes { rawBuffer in
+        data.withUnsafeBytes { (rawBuffer: UnsafeRawBufferPointer) in
             guard let base = rawBuffer.baseAddress else { return }
-            for candidate in rawCandidateSites {
-                let section = candidate.section
-                let cursor = candidate.cursor
-                let shouldPatch = (targetWord != svcInstruction) || shouldPatchSVCSite(
+            let sliceCtx = TextSegmentSliceContext(
+                sliceOffset: sliceOffset,
+                baseTextVMAddr: baseTextVMAddr,
+                baseTextVMSize: baseTextVMSize
+            )
+            if targetWord != svcInstruction {
+                for candidate in rawCandidateSites {
+                    appendSiteIfInTextSegment(
+                        section: candidate.section,
+                        cursor: candidate.cursor,
+                        context: sliceCtx,
+                        into: &sites
+                    )
+                }
+                return
+            }
+
+            var deferredChecks: [(candidateIndex: Int, windowStart: UInt64, windowEnd: UInt64)] = []
+            var mustPatchFlags = [Bool](repeating: false, count: rawCandidateSites.count)
+
+            for (idx, candidate) in rawCandidateSites.enumerated() {
+                switch classifySVCSite(
                     base: base,
-                    section: section,
-                    svcCursor: cursor,
-                    mergedDIC: mergedDIC,
-                    branchTargets: branchTargets
-                )
-                if shouldPatch {
-                    let deltaInSection = cursor - section.fileStart
-                    let (vmAddr, vmOverflow) = section.vmAddress.addingReportingOverflow(deltaInSection)
-                    if !vmOverflow, vmAddr >= baseTextVMAddr {
-                        let vmOffset = vmAddr - baseTextVMAddr
-                        if vmOffset <= baseTextVMSize - 4 {
-                            sites.append(SVCPatchSite(
-                                sliceOffset: sliceOffset,
-                                fileOffset: cursor,
-                                vmAddress: vmAddr,
-                                vmOffset: vmOffset
-                            ))
-                        }
-                    }
+                    section: candidate.section,
+                    svcCursor: candidate.cursor,
+                    mergedDIC: mergedDIC
+                ) {
+                case .mustPatch:
+                    mustPatchFlags[idx] = true
+                case let .skipUnlessBranchTargets(windowStart, windowEnd):
+                    deferredChecks.append((idx, windowStart, windowEnd))
                 }
             }
+
+            if !deferredChecks.isEmpty {
+                let targeted = findBranchTargetedWindows(
+                    base: base,
+                    sections: sortedSections,
+                    mergedDIC: mergedDIC,
+                    windows: deferredChecks.map { ($0.windowStart, $0.windowEnd) }
+                )
+                for (wIdx, item) in deferredChecks.enumerated() where targeted[wIdx] {
+                    mustPatchFlags[item.candidateIndex] = true
+                }
+            }
+
+            for (idx, candidate) in rawCandidateSites.enumerated() where mustPatchFlags[idx] {
+                appendSiteIfInTextSegment(
+                    section: candidate.section,
+                    cursor: candidate.cursor,
+                    context: sliceCtx,
+                    into: &sites
+                )
+            }
+        }
+    }
+
+    private struct TextSegmentSliceContext {
+        let sliceOffset: UInt64
+        let baseTextVMAddr: UInt64
+        let baseTextVMSize: UInt64
+    }
+
+    private static func appendSiteIfInTextSegment(
+        section: InstructionSection,
+        cursor: UInt64,
+        context: TextSegmentSliceContext,
+        into sites: inout [SVCPatchSite]
+    ) {
+        let deltaInSection = cursor - section.fileStart
+        let (vmAddr, vmOverflow) = section.vmAddress.addingReportingOverflow(deltaInSection)
+        guard !vmOverflow, vmAddr >= context.baseTextVMAddr else { return }
+        let vmOffset = vmAddr - context.baseTextVMAddr
+        if vmOffset <= context.baseTextVMSize - 4 {
+            sites.append(SVCPatchSite(
+                sliceOffset: context.sliceOffset,
+                fileOffset: cursor,
+                vmAddress: vmAddr,
+                vmOffset: vmOffset
+            ))
         }
     }
 
@@ -1099,67 +1409,219 @@ public enum InlineSyscallPatcher {
         return target >= 0 ? UInt64(target) : nil
     }
 
-    private static func collectSectionBranchTargets(
-        in data: Data,
+    private enum SVCSiteClassification {
+        case mustPatch
+        case skipUnlessBranchTargets(windowStart: UInt64, windowEnd: UInt64)
+    }
+
+    private static func findBranchTargetedWindows(
+        base: UnsafeRawPointer,
         sections: [InstructionSection],
-        mergedDIC: [Range<UInt64>]
-    ) -> Set<UInt64> {
-        guard let minFileStart = sections.first?.fileStart,
-              let maxFileEnd = sections.map(\.fileEnd).max() else {
-            return []
+        mergedDIC: [Range<UInt64>],
+        windows: [(start: UInt64, end: UInt64)]
+    ) -> [Bool] {
+        var hits = [Bool](repeating: false, count: windows.count)
+        guard !windows.isEmpty else { return hits }
+        var minWin = UInt64.max
+        var maxWin = 0 as UInt64
+        for w in windows {
+            if w.start < minWin { minWin = w.start }
+            if w.end > maxWin { maxWin = w.end }
         }
-        var targets = Set<UInt64>()
+        // ARM64 B/BL reach is +-128MB (B.cond/CBZ +-1MB, TBZ +-32KB).
+        let maxBranchReach: UInt64 = 0x0800_0000
+        let scanMin = minWin >= maxBranchReach ? (minWin - maxBranchReach) : 0
+        let maxReachWithInstr = maxBranchReach + 4
+        let scanMax = maxWin > UInt64.max - maxReachWithInstr ? UInt64.max : (maxWin + maxReachWithInstr)
+        let shortReach: UInt64 = 0x0010_0004
+        let shortMin = minWin >= shortReach ? (minWin - shortReach) : 0
+        let shortMax = maxWin > UInt64.max - shortReach ? UInt64.max : (maxWin + shortReach)
+
+        struct BranchChunk: Sendable {
+            let start: UInt64
+            let end: UInt64
+            let onlyLongBranches: Bool
+        }
+
+        let maxChunkBytes: UInt64 = 2 * 1024 * 1024
+        var chunks: [BranchChunk] = []
+        var totalScanBytes: UInt64 = 0
         var dicIndex = 0
-        data.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return }
-            for section in sections {
-                let alignRem = section.fileStart & 3
-                var pos = alignRem == 0 ? section.fileStart : (section.fileStart + (4 - alignRem))
-                while pos + 4 <= section.fileEnd {
-                    while dicIndex < mergedDIC.count && mergedDIC[dicIndex].upperBound <= pos {
-                        dicIndex += 1
+
+        for section in sections {
+            guard section.fileEnd > scanMin, section.fileStart <= scanMax else {
+                continue
+            }
+            let clampedStart = max(section.fileStart, scanMin)
+            let clampedEnd = min(section.fileEnd, scanMax)
+            let alignRem = clampedStart & 3
+            var pos = alignRem == 0 ? clampedStart : (clampedStart + (4 - alignRem))
+
+            while pos + 4 <= clampedEnd {
+                while dicIndex < mergedDIC.count && mergedDIC[dicIndex].upperBound <= pos {
+                    dicIndex += 1
+                }
+                if dicIndex < mergedDIC.count &&
+                    pos + 4 > mergedDIC[dicIndex].lowerBound &&
+                    pos < mergedDIC[dicIndex].upperBound {
+                    let skipTo = (mergedDIC[dicIndex].upperBound + 3) & ~UInt64(3)
+                    pos = max(pos + 4, skipTo)
+                    continue
+                }
+                let spanEnd: UInt64
+                if dicIndex < mergedDIC.count && mergedDIC[dicIndex].lowerBound < clampedEnd {
+                    spanEnd = min(clampedEnd, mergedDIC[dicIndex].lowerBound & ~UInt64(3))
+                } else {
+                    spanEnd = clampedEnd
+                }
+                var cur = pos
+                while cur + 4 <= spanEnd {
+                    let subEnd: UInt64
+                    let longOnly: Bool
+                    if cur < shortMin {
+                        subEnd = min(spanEnd, shortMin) & ~UInt64(3)
+                        longOnly = true
+                    } else if cur < shortMax {
+                        subEnd = min(spanEnd, shortMax) & ~UInt64(3)
+                        longOnly = false
+                    } else {
+                        subEnd = spanEnd & ~UInt64(3)
+                        longOnly = true
                     }
-                    if dicIndex < mergedDIC.count &&
-                        pos + 4 > mergedDIC[dicIndex].lowerBound &&
-                        pos < mergedDIC[dicIndex].upperBound {
-                        pos += 4
-                        continue
+                    let cappedEnd = min(subEnd, cur + maxChunkBytes) & ~UInt64(3)
+                    if cappedEnd > cur {
+                        chunks.append(BranchChunk(start: cur, end: cappedEnd, onlyLongBranches: longOnly))
+                        totalScanBytes += (cappedEnd - cur)
+                        cur = cappedEnd
+                    } else {
+                        break
                     }
-                    let w = UInt32(littleEndian: base.advanced(by: Int(pos)).loadUnaligned(as: UInt32.self))
-                    if let target = branchTargetOffset(word: w, pc: pos),
-                       target >= minFileStart && target < maxFileEnd {
-                        targets.insert(target)
-                    }
+                }
+                pos = spanEnd
+                if pos + 4 <= clampedEnd &&
+                    dicIndex < mergedDIC.count && pos + 4 > mergedDIC[dicIndex].lowerBound {
                     pos += 4
                 }
             }
         }
-        return targets
-    }
+        guard !chunks.isEmpty else { return hits }
 
-    private static func anyBranchTargetsWindow(
-        windowStart: UInt64,
-        windowEnd: UInt64,
-        branchTargets: Set<UInt64>
-    ) -> Bool {
-        guard !branchTargets.isEmpty else { return false }
-        var addr = windowStart
-        while addr <= windowEnd {
-            if branchTargets.contains(addr) {
-                return true
-            }
-            addr += 4
+        let maskB = SIMD4<UInt32>(repeating: 0x7C00_0000)
+        let patB = SIMD4<UInt32>(repeating: 0x1400_0000)
+        let maskBCond = SIMD4<UInt32>(repeating: 0xFF00_0010)
+        let patBCond = SIMD4<UInt32>(repeating: 0x5400_0000)
+        let maskCTBZ = SIMD4<UInt32>(repeating: 0x7C00_0000)
+        let patCTBZ = SIMD4<UInt32>(repeating: 0x3400_0000)
+
+        struct SendableBranchCtx: @unchecked Sendable {
+            let base: UnsafeRawPointer
         }
-        return false
+        let ctx = SendableBranchCtx(base: base)
+        let snapshotWindows = windows
+        let snapshotMinWin = minWin
+        let snapshotMaxWin = maxWin
+
+        @Sendable
+        func scanBranchChunk(_ chunk: BranchChunk, workerHits: inout [Bool]) {
+            let b = ctx.base
+            var pos = chunk.start
+            let end = chunk.end
+
+            @inline(__always)
+            func checkScalarWord(_ word: UInt32, at pc: UInt64) {
+                if let target = branchTargetOffset(word: word, pc: pc),
+                   target >= snapshotMinWin && target <= snapshotMaxWin {
+                    for idx in snapshotWindows.indices where !workerHits[idx] {
+                        if target >= snapshotWindows[idx].start && target <= snapshotWindows[idx].end {
+                            workerHits[idx] = true
+                        }
+                    }
+                }
+            }
+
+            if chunk.onlyLongBranches {
+                while pos + 64 <= end {
+                    let p = b.advanced(by: Int(pos))
+                    let v0 = p.loadUnaligned(as: SIMD4<UInt32>.self)
+                    let v1 = p.loadUnaligned(fromByteOffset: 16, as: SIMD4<UInt32>.self)
+                    let v2 = p.loadUnaligned(fromByteOffset: 32, as: SIMD4<UInt32>.self)
+                    let v3 = p.loadUnaligned(fromByteOffset: 48, as: SIMD4<UInt32>.self)
+                    let m0 = (v0 & maskB) .== patB
+                    let m1 = (v1 & maskB) .== patB
+                    let m2 = (v2 & maskB) .== patB
+                    let m3 = (v3 & maskB) .== patB
+                    if any(m0 .| m1 .| m2 .| m3) {
+                        for k in 0..<16 {
+                            let lanePos = pos + UInt64(k) * 4
+                            let w = UInt32(littleEndian: b.advanced(by: Int(lanePos)).loadUnaligned(as: UInt32.self))
+                            if (w & 0x7C00_0000) == 0x1400_0000 {
+                                checkScalarWord(w, at: lanePos)
+                            }
+                        }
+                    }
+                    pos += 64
+                }
+            } else {
+                while pos + 64 <= end {
+                    let p = b.advanced(by: Int(pos))
+                    let v0 = p.loadUnaligned(as: SIMD4<UInt32>.self)
+                    let v1 = p.loadUnaligned(fromByteOffset: 16, as: SIMD4<UInt32>.self)
+                    let v2 = p.loadUnaligned(fromByteOffset: 32, as: SIMD4<UInt32>.self)
+                    let v3 = p.loadUnaligned(fromByteOffset: 48, as: SIMD4<UInt32>.self)
+                    let m0 = ((v0 & maskB) .== patB) .| ((v0 & maskBCond) .== patBCond) .| ((v0 & maskCTBZ) .== patCTBZ)
+                    let m1 = ((v1 & maskB) .== patB) .| ((v1 & maskBCond) .== patBCond) .| ((v1 & maskCTBZ) .== patCTBZ)
+                    let m2 = ((v2 & maskB) .== patB) .| ((v2 & maskBCond) .== patBCond) .| ((v2 & maskCTBZ) .== patCTBZ)
+                    let m3 = ((v3 & maskB) .== patB) .| ((v3 & maskBCond) .== patBCond) .| ((v3 & maskCTBZ) .== patCTBZ)
+                    if any(m0 .| m1 .| m2 .| m3) {
+                        for k in 0..<16 {
+                            let lanePos = pos + UInt64(k) * 4
+                            let w = UInt32(littleEndian: b.advanced(by: Int(lanePos)).loadUnaligned(as: UInt32.self))
+                            checkScalarWord(w, at: lanePos)
+                        }
+                    }
+                    pos += 64
+                }
+            }
+            while pos + 4 <= end {
+                let w = UInt32(littleEndian: b.advanced(by: Int(pos)).loadUnaligned(as: UInt32.self))
+                checkScalarWord(w, at: pos)
+                pos += 4
+            }
+        }
+
+        if chunks.count > 1 && totalScanBytes >= 512 * 1024 {
+            let workerCount = min(chunks.count, min(8, max(2, ProcessInfo.processInfo.activeProcessorCount)))
+            let hitsLock = Mutex<[Bool]>(hits)
+            let nextChunk = Atomic<Int>(0)
+            let snapshotChunks = chunks
+            DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                var localHits = [Bool](repeating: false, count: snapshotWindows.count)
+                while true {
+                    let idx = nextChunk.wrappingAdd(1, ordering: .relaxed).oldValue
+                    if idx >= snapshotChunks.count { break }
+                    scanBranchChunk(snapshotChunks[idx], workerHits: &localHits)
+                }
+                hitsLock.withLock { shared in
+                    for i in shared.indices where localHits[i] {
+                        shared[i] = true
+                    }
+                }
+            }
+            hits = hitsLock.withLock { $0 }
+        } else {
+            for chunk in chunks {
+                scanBranchChunk(chunk, workerHits: &hits)
+            }
+        }
+        return hits
     }
 
-    private static func shouldPatchSVCSite(
+    private static func classifySVCSite(
         base: UnsafeRawPointer,
         section: InstructionSection,
         svcCursor: UInt64,
-        mergedDIC: [Range<UInt64>],
-        branchTargets: Set<UInt64>
-    ) -> Bool {
+        mergedDIC: [Range<UInt64>]
+    ) -> SVCSiteClassification {
         let alignedStart = (section.fileStart + 3) & ~UInt64(3)
         var movks: [(shift: Int, imm16: UInt64, is64Bit: Bool)] = []
         var steps = 0
@@ -1168,18 +1630,18 @@ public enum InlineSyscallPatcher {
             pos -= 4
             steps += 1
             if isOffsetInDIC(pos, mergedDIC: mergedDIC) {
-                return true
+                return .mustPatch
             }
             let w = UInt32(littleEndian: base.advanced(by: Int(pos)).loadUnaligned(as: UInt32.self))
             if isControlFlowOrBarrier(w) {
-                return true
+                return .mustPatch
             }
             let opMasked = w & 0x7F80_001F
             if opMasked == 0x7280_0010 { // MOVK w16/x16
                 let hw = Int((w >> 21) & 0x3)
                 let imm16 = UInt64((w >> 5) & 0xFFFF)
                 let is64 = (w & 0x8000_0000) != 0
-                if !is64 && hw >= 2 { return true }
+                if !is64 && hw >= 2 { return .mustPatch }
                 movks.append((shift: hw * 16, imm16: imm16, is64Bit: is64))
                 continue
             }
@@ -1187,7 +1649,7 @@ public enum InlineSyscallPatcher {
                 let isMovN = (opMasked == 0x1280_0010)
                 let is64 = (w & 0x8000_0000) != 0
                 let hw = Int((w >> 21) & 0x3)
-                if !is64 && hw >= 2 { return true }
+                if !is64 && hw >= 2 { return .mustPatch }
                 let imm16 = UInt64((w >> 5) & 0xFFFF)
                 var val: UInt64 = imm16 << (hw * 16)
                 if isMovN {
@@ -1198,22 +1660,19 @@ public enum InlineSyscallPatcher {
                     val = (val & ~mask) | (lane.imm16 << lane.shift)
                     if !lane.is64Bit { val &= 0xFFFF_FFFF }
                 }
-                if pos + 4 <= svcCursor && anyBranchTargetsWindow(
-                    windowStart: pos + 4,
-                    windowEnd: svcCursor,
-                    branchTargets: branchTargets
-                ) {
-                    return true
-                }
                 let signedVal = is64 ? Int64(bitPattern: val) : Int64(Int32(bitPattern: UInt32(val & 0xFFFF_FFFF)))
-                return interceptedSyscallNumbers.contains(signedVal) ||
+                let isIntercepted = interceptedSyscallNumbers.contains(signedVal) ||
                     interceptedSyscallNumbers.contains(Int64(Int32(truncatingIfNeeded: signedVal)))
+                if isIntercepted {
+                    return .mustPatch
+                }
+                return .skipUnlessBranchTargets(windowStart: pos + 4, windowEnd: svcCursor)
             }
             if potentiallyWritesX16(w) {
-                return true
+                return .mustPatch
             }
         }
-        return true
+        return .mustPatch
     }
 
     private static func mergeSortedRanges(_ ranges: [Range<UInt64>]) -> [Range<UInt64>] {
@@ -1242,8 +1701,9 @@ public enum InlineSyscallPatcher {
 
     private static func verifyAllSites(in data: Data, sites: [SVCPatchSite], expectedWord: UInt32) -> Bool {
         guard !sites.isEmpty else { return false }
+        let limit = UInt64(data.count)
         for site in sites {
-            guard site.fileOffset + 4 <= UInt64(data.count) else {
+            guard site.fileOffset <= limit, limit - site.fileOffset >= 4 else {
                 return false
             }
             if loadUInt32LE(from: data, at: Int(site.fileOffset)) != expectedWord {
@@ -1260,8 +1720,9 @@ public enum InlineSyscallPatcher {
         allowedB: UInt32
     ) -> Bool {
         guard !sites.isEmpty else { return false }
+        let limit = UInt64(data.count)
         for site in sites {
-            guard site.fileOffset + 4 <= UInt64(data.count) else {
+            guard site.fileOffset <= limit, limit - site.fileOffset >= 4 else {
                 return false
             }
             let word = loadUInt32LE(from: data, at: Int(site.fileOffset))
@@ -1273,8 +1734,9 @@ public enum InlineSyscallPatcher {
     }
 
     private static func hasAnySite(in data: Data, sites: [SVCPatchSite], expectedWord: UInt32) -> Bool {
+        let limit = UInt64(data.count)
         for site in sites {
-            guard site.fileOffset + 4 <= UInt64(data.count) else {
+            guard site.fileOffset <= limit, limit - site.fileOffset >= 4 else {
                 continue
             }
             if loadUInt32LE(from: data, at: Int(site.fileOffset)) == expectedWord {
@@ -1282,6 +1744,217 @@ public enum InlineSyscallPatcher {
             }
         }
         return false
+    }
+
+    private static func updateLightweightHeaderAndUUID(
+        hasher: inout SHA256,
+        base: UnsafeRawPointer,
+        count: Int
+    ) {
+        var sizeLE = UInt64(count).littleEndian
+        withUnsafeBytes(of: &sizeLE) { hasher.update(bufferPointer: $0) }
+        let hdrCount = min(4096, count)
+        if hdrCount > 0 {
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: hdrCount))
+        }
+        guard count >= MemoryLayout<mach_header_64>.size else { return }
+        let mh = base.loadUnaligned(as: mach_header_64.self)
+        if mh.magic == MH_MAGIC_64 {
+            let cmdsEnd = min(count, MemoryLayout<mach_header_64>.size + Int(mh.sizeofcmds))
+            var off = MemoryLayout<mach_header_64>.size
+            for _ in 0..<mh.ncmds {
+                guard off + MemoryLayout<load_command>.size <= cmdsEnd else { break }
+                let lc = base.loadUnaligned(fromByteOffset: off, as: load_command.self)
+                guard lc.cmdsize >= UInt32(MemoryLayout<load_command>.size),
+                      off + Int(lc.cmdsize) <= cmdsEnd else { break }
+                if lc.cmd == UInt32(LC_UUID), off + 24 <= cmdsEnd {
+                    hasher.update(bufferPointer: UnsafeRawBufferPointer(start: base.advanced(by: off), count: 24))
+                    break
+                }
+                off += Int(lc.cmdsize)
+            }
+        }
+    }
+
+    private static func fastFingerprint(in data: Data, sites: [SVCPatchSite]) -> String {
+        let sortedSites = sites.sorted { $0.fileOffset < $1.fileOffset }
+        var hasher = SHA256()
+        data.withUnsafeBytes { (rawBuffer: UnsafeRawBufferPointer) in
+            guard let base = rawBuffer.baseAddress else { return }
+            updateLightweightHeaderAndUUID(hasher: &hasher, base: base, count: data.count)
+            for site in sortedSites {
+                let off = Int(site.fileOffset)
+                guard off >= 0, off + 4 <= data.count else { continue }
+                let winStart = max(0, off - 28)
+                let winEnd = min(data.count, off + 36)
+                hasher.update(
+                    bufferPointer: UnsafeRawBufferPointer(
+                        start: base.advanced(by: winStart),
+                        count: winEnd - winStart
+                    )
+                )
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func streamingSHA256Pair(
+        in data: Data,
+        allSites: [SVCPatchSite]
+    ) -> (originalSHA256: String, patchedSHA256: String) {
+        let sortedSites = allSites.sorted { $0.fileOffset < $1.fileOffset }
+        var origHasher = SHA256()
+        var patchedHasher = SHA256()
+        var svcLE = svcInstruction.littleEndian
+        var brkLE = brkInstruction.littleEndian
+
+        data.withUnsafeBytes { (rawBuffer: UnsafeRawBufferPointer) in
+            guard let base = rawBuffer.baseAddress else { return }
+            let limit = UInt64(data.count)
+            updateLightweightHeaderAndUUID(hasher: &origHasher, base: base, count: data.count)
+            updateLightweightHeaderAndUUID(hasher: &patchedHasher, base: base, count: data.count)
+            let siteOffsets: [Int] = sortedSites.compactMap { site in
+                guard site.fileOffset <= limit, limit - site.fileOffset >= 4 else { return nil }
+                return Int(site.fileOffset)
+            }
+            for (siteIdx, off) in siteOffsets.enumerated() {
+                let winStart = max(0, off - 28)
+                let winEnd = min(data.count, off + 36)
+                var cursor = winStart
+
+                // Scan left/right from siteIdx so overlapping adjacent sites substitute cleanly.
+                var startInner = siteIdx
+                while startInner > 0 && siteOffsets[startInner - 1] + 4 > winStart {
+                    startInner -= 1
+                }
+                var inner = startInner
+                while inner < siteOffsets.count && siteOffsets[inner] < winEnd {
+                    let sOff = siteOffsets[inner]
+                    let sEnd = sOff + 4
+                    if sOff > cursor {
+                        let slice = UnsafeRawBufferPointer(start: base.advanced(by: cursor), count: sOff - cursor)
+                        origHasher.update(bufferPointer: slice)
+                        patchedHasher.update(bufferPointer: slice)
+                    }
+                    let sliceStartInWord = max(0, winStart - sOff)
+                    let sliceEndInWord = min(4, winEnd - sOff)
+                    if sliceEndInWord > sliceStartInWord {
+                        let byteCount = sliceEndInWord - sliceStartInWord
+                        withUnsafeBytes(of: &svcLE) { rawWord in
+                            if let wBase = rawWord.baseAddress {
+                                origHasher.update(
+                                    bufferPointer: UnsafeRawBufferPointer(
+                                        start: wBase.advanced(by: sliceStartInWord),
+                                        count: byteCount
+                                    )
+                                )
+                            }
+                        }
+                        withUnsafeBytes(of: &brkLE) { rawWord in
+                            if let wBase = rawWord.baseAddress {
+                                patchedHasher.update(
+                                    bufferPointer: UnsafeRawBufferPointer(
+                                        start: wBase.advanced(by: sliceStartInWord),
+                                        count: byteCount
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    cursor = max(cursor, min(winEnd, sEnd))
+                    inner += 1
+                }
+                if winEnd > cursor {
+                    let tail = UnsafeRawBufferPointer(start: base.advanced(by: cursor), count: winEnd - cursor)
+                    origHasher.update(bufferPointer: tail)
+                    patchedHasher.update(bufferPointer: tail)
+                }
+            }
+        }
+
+        let origHex = origHasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let patchedHex = patchedHasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return (origHex, patchedHex)
+    }
+
+    private static func patchFileSparseAtomically(
+        at fileURL: URL,
+        patches: [(fileOffset: UInt64, word: UInt32)]
+    ) throws {
+        guard !patches.isEmpty else { return }
+        let tempURL = fileURL.deletingLastPathComponent()
+            .appendingPathComponent(".svc-patch-\(UUID().uuidString)")
+        var clonedOrCopied = false
+        defer {
+            if !clonedOrCopied {
+                _ = Darwin.unlink(tempURL.path)
+            }
+        }
+
+        var origSt = stat()
+        let hasOrigStat = (stat(fileURL.path, &origSt) == 0)
+
+        if Darwin.clonefile(fileURL.path, tempURL.path, 0) != 0 {
+            try FileManager.default.copyItem(at: fileURL, to: tempURL)
+        }
+
+        var fd = Darwin.open(tempURL.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 && errno == EACCES {
+            if Darwin.chmod(tempURL.path, 0o644) == 0 {
+                fd = Darwin.open(tempURL.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+            }
+        }
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var closed = false
+        defer {
+            if !closed {
+                _ = Darwin.close(fd)
+            }
+        }
+
+        for patch in patches {
+            var leWord = patch.word.littleEndian
+            let ok = withUnsafeBytes(of: &leWord) { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                var written = 0
+                while written < 4 {
+                    let n = Darwin.pwrite(
+                        fd,
+                        base.advanced(by: written),
+                        4 - written,
+                        off_t(patch.fileOffset) + off_t(written)
+                    )
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    if n == 0 { return false }
+                    written += n
+                }
+                return true
+            }
+            guard ok else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+
+        if hasOrigStat {
+            _ = Darwin.fchmod(fd, origSt.st_mode & 0o7777)
+        }
+
+        if Darwin.close(fd) != 0 {
+            let err = errno
+            closed = true
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        closed = true
+
+        if Darwin.rename(tempURL.path, fileURL.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        clonedOrCopied = true
     }
 
     private static func writeWord(_ word: UInt32, to data: inout Data, sites: [SVCPatchSite]) throws {

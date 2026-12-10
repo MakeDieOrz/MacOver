@@ -80,6 +80,13 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
         AppLaunchFingerprintStore.shared.invalidate(for: bundleURL.path)
     }
 
+    static func recordVerifiedBundleStamp(for bundleURL: URL, executableURL: URL) {
+        let stamp = currentBundleStamp(bundleURL: bundleURL, executableURL: executableURL)
+        verifiedBundleStamps.withLock {
+            $0[bundleURL.path] = stamp
+        }
+    }
+
     // MARK: - Instance State
     @ObservationIgnored private let assertionLock = Mutex<Void>(())
     @ObservationIgnored var displaySleepAssertionID: IOPMAssertionID?
@@ -348,36 +355,31 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
             )
             var fastPathHit = false
             var cachedUsesPlayTools = true
-            if !safeModeOneShot && stagedBridgeMatchesForPlayTools,
-               let candidateStamp = AppLaunchFingerprintStore.currentStamp(
-                   target: stampTarget,
-                   settings: currentSettings,
-                   usesPlayTools: true,
-                   isCatalyst: true,
-                   allowBuiltInAutomationBridge: wantsBuiltInBridge
-               ),
-               AppLaunchFingerprintStore.shared.matches(candidateStamp, for: url.path) {
+            if !safeModeOneShot,
+               let matchedUsesPlayTools = AppLaunchFingerprintStore.shared.matchesEitherPlayToolsVariant(
+                   AppLaunchFingerprintStore.FastPathVariantCheck(
+                       target: stampTarget,
+                       settings: currentSettings,
+                       allowWithPlayTools: stagedBridgeMatchesForPlayTools,
+                       allowWithoutPlayTools: stagedBridgeMatchesWithoutPlayTools,
+                       isCatalyst: true,
+                       allowBuiltInAutomationBridge: wantsBuiltInBridge
+                   ),
+                   for: url.path
+               ) {
                 fastPathHit = true
-                cachedUsesPlayTools = candidateStamp.usesPlayTools
-            } else if !safeModeOneShot && stagedBridgeMatchesWithoutPlayTools,
-                      let nonPTStamp = AppLaunchFingerprintStore.currentStamp(
-                          target: stampTarget,
-                          settings: currentSettings,
-                          usesPlayTools: false,
-                          isCatalyst: true,
-                          allowBuiltInAutomationBridge: wantsBuiltInBridge
-                      ),
-                      AppLaunchFingerprintStore.shared.matches(nonPTStamp, for: url.path) {
-                fastPathHit = true
-                cachedUsesPlayTools = false
+                cachedUsesPlayTools = matchedUsesPlayTools
             }
 
             let usesPlayTools: Bool
             if fastPathHit {
                 PerformanceSignpost.emitEvent("AppLaunchFastPathHit")
                 usesPlayTools = cachedUsesPlayTools
-                await MainActor.run {
-                    self.hasPlayToolsCached = usesPlayTools
+                let prevCached = await MainActor.run { self.hasPlayToolsCached }
+                if prevCached != usesPlayTools {
+                    await MainActor.run {
+                        self.hasPlayToolsCached = usesPlayTools
+                    }
                 }
             } else {
                 let preflightSpan = PerformanceSignpost.beginInterval("AppLaunchSlowPreflight")
@@ -388,8 +390,11 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                     playToolsPath: PlayTools.playToolsPath.path
                 )
                 usesPlayTools = binaryInfo?.hasPlayTools ?? hasPlayTools()
-                await MainActor.run {
-                    self.hasPlayToolsCached = usesPlayTools
+                let prevCached = await MainActor.run { self.hasPlayToolsCached }
+                if prevCached != usesPlayTools {
+                    await MainActor.run {
+                        self.hasPlayToolsCached = usesPlayTools
+                    }
                 }
 
                 var pluginsModified = false
@@ -407,9 +412,9 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                 }
 
                 let binaryModified = try Macho.fixLibrariesIfNeeded(atURL: executable)
+                let shouldInterceptSVC = usesPlayTools && currentSettings.effectiveInterceptInlineSyscalls
                 let svcResult: InlineSyscallPatcher.ReconcileResult
                 if !safeModeOneShot && !svcBundleID.isEmpty {
-                    let shouldInterceptSVC = usesPlayTools && currentSettings.effectiveInterceptInlineSyscalls
                     svcResult = try InlineSyscallPatcher.reconcile(
                         appBundleURL: url,
                         bundleIdentifier: svcBundleID,
@@ -426,10 +431,10 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
 
                 if svcResult.modified {
                     let execCanonical = executable.standardizedFileURL.resolvingSymlinksInPath()
-                    for modifiedURL in svcResult.modifiedBinaryURLs where
-                        modifiedURL.standardizedFileURL.resolvingSymlinksInPath() != execCanonical {
-                        try Shell.signMacho(modifiedURL)
+                    let auxToSign = svcResult.modifiedBinaryURLs.filter {
+                        $0.standardizedFileURL.resolvingSymlinksInPath() != execCanonical
                     }
+                    try Shell.signMachosBatch(auxToSign)
                 }
 
                 let introspectionModified: Bool
@@ -448,14 +453,18 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                     allowBuiltInAutomationBridge: wantsBuiltInBridge
                 )
 
+                var didSignBundle = false
                 if entitlementsInvalid {
                     Self.invalidateVerifiedBundleStamp(for: url)
-                    try signThrowing(allowBuiltInAutomationBridge: wantsBuiltInBridge)
-                    try Shell.verifyAppSignature(url)
-                    let stamp = Self.currentBundleStamp(bundleURL: url, executableURL: executable)
-                    Self.verifiedBundleStamps.withLock {
-                        $0[url.path] = stamp
+                    do {
+                        try signThrowing(allowBuiltInAutomationBridge: wantsBuiltInBridge, deep: false)
+                        try Shell.verifyAppSignature(url, validateResources: false)
+                    } catch {
+                        try signThrowing(allowBuiltInAutomationBridge: wantsBuiltInBridge, deep: true)
+                        try Shell.verifyAppSignature(url, validateResources: false)
                     }
+                    didSignBundle = true
+                    Self.recordVerifiedBundleStamp(for: url, executableURL: executable)
                 } else if binaryModified
                             || pluginsModified
                             || svcResult.modified
@@ -463,16 +472,27 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                             || !isBundleSignatureStrictlyValid() {
                     Self.invalidateVerifiedBundleStamp(for: url)
                     do {
-                        try Shell.signApp(executable)
-                        try Shell.verifyAppSignature(url)
+                        try Shell.signApp(executable, deep: false)
+                        try Shell.verifyAppSignature(url, validateResources: false)
                     } catch {
-                        try signThrowing(allowBuiltInAutomationBridge: wantsBuiltInBridge)
-                        try Shell.verifyAppSignature(url)
+                        do {
+                            try Shell.signApp(executable, deep: true)
+                            try Shell.verifyAppSignature(url, validateResources: false)
+                        } catch {
+                            try signThrowing(allowBuiltInAutomationBridge: wantsBuiltInBridge, deep: true)
+                            try Shell.verifyAppSignature(url, validateResources: false)
+                        }
                     }
-                    let stamp = Self.currentBundleStamp(bundleURL: url, executableURL: executable)
-                    Self.verifiedBundleStamps.withLock {
-                        $0[url.path] = stamp
-                    }
+                    didSignBundle = true
+                    Self.recordVerifiedBundleStamp(for: url, executableURL: executable)
+                }
+
+                if didSignBundle, shouldInterceptSVC, !safeModeOneShot, !svcBundleID.isEmpty {
+                    InlineSyscallPatcher.refreshScanCacheAfterSigning(
+                        appBundleURL: url,
+                        bundleIdentifier: svcBundleID,
+                        manifestURL: BaseApp.svcPatchManifestURL(forBundleIdentifier: svcBundleID)
+                    )
                 }
 
                 let validArch: Bool
@@ -514,11 +534,13 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                 try? PlayTools.ensureBuiltInCoverUseBridgeInstalled()
             }
 
-            await setRunState(.preparing(.unlocking))
-            // Wait for keychain unlock to finish before continuing
-            guard await unlockKeyCover() else {
-                await setRunState(.idle)
-                return
+            if dependencies?.keyCover.isKeyCoverEnabled() == true {
+                await setRunState(.preparing(.unlocking))
+                // Wait for keychain unlock to finish before continuing
+                guard await unlockKeyCover() else {
+                    await setRunState(.idle)
+                    return
+                }
             }
 
             let hadContainer = container.doesExist()
@@ -1113,7 +1135,7 @@ nonisolated extension PlayApp {
             if cached {
                 return true
             }
-            try Shell.verifyAppSignature(url)
+            try Shell.verifyAppSignature(url, validateResources: false)
             Self.verifiedBundleStamps.withLock {
                 $0[url.path] = stamp
             }
@@ -1368,7 +1390,8 @@ nonisolated extension PlayApp {
 
     func signThrowing(
         targetBundleURL: URL? = nil,
-        allowBuiltInAutomationBridge: Bool = false
+        allowBuiltInAutomationBridge: Bool = false,
+        deep: Bool = false
     ) throws {
         Self.invalidateVerifiedBundleStamp(for: url)
         if let targetBundleURL {
@@ -1389,7 +1412,7 @@ nonisolated extension PlayApp {
             allowBuiltInAutomationBridge: allowBuiltInAutomationBridge
         )
         try conf.store(tmpEnts)
-        try Shell.signAppWith(executable, entitlements: tmpEnts)
+        try Shell.signAppWith(executable, entitlements: tmpEnts, deep: deep)
     }
 
     func sign() {
