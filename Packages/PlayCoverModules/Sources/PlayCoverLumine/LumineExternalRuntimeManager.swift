@@ -171,7 +171,7 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
             indexURL: URL? = nil,
             requestedVersion: String? = nil,
             hostVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
-                ?? "1.3.0-beta2",
+                ?? "1.3.0-beta3",
             requireHardenedRuntime: Bool = true
         ) {
             self.indexURL = indexURL ?? channel.defaultIndexURL
@@ -382,7 +382,7 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
     public func installFromVerifiedStaging(
         stagingDir: URL,
         revocations: LumineReleaseRevocations = LumineReleaseRevocations(),
-        hostVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0-beta2",
+        hostVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0-beta3",
         requireHardenedRuntime: Bool = true
     ) throws -> LumineRuntimeInstallInfo {
         try ensureDirectoriesExist()

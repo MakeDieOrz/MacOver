@@ -1,8 +1,8 @@
-// Shared baseline configuration for MacOver, PlayTools, and Plugins (1.3.0-beta2)
+// Shared baseline configuration for MacOver, PlayTools, and Plugins (1.3.0-beta3)
 
 // Versioning
-MARKETING_VERSION = 1.3.0-beta2
-CURRENT_PROJECT_VERSION = 138
+MARKETING_VERSION = 1.3.0-beta3
+CURRENT_PROJECT_VERSION = 139
 VERSIONING_SYSTEM = apple-generic
 VERSION_INFO_PREFIX =
 

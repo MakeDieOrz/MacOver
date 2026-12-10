@@ -210,7 +210,7 @@ final class UpdaterViewModel {
         if let versionString, !versionString.isEmpty {
             self.currentAppVersion = versionString
         } else {
-            self.currentAppVersion = "1.3.0-beta2"
+            self.currentAppVersion = "1.3.0-beta3"
         }
 
         let hasPublicEDKey = Self.hasConfiguredPublicEDKey(in: resolvedInfo)
