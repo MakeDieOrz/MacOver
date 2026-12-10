@@ -992,5 +992,33 @@ final class PlaySettingsTests {
         #expect(!decoded.hideProxyFromApp)
         #expect(!decoded.mitmCaptureBodies)
     }
+
+    @Test
+    func controllerToTouchSettingsRoundTripAndClamping() throws {
+        let plistURL = tempDir.appendingPathComponent("com.example.controller.plist")
+        let payload: [String: Any] = [
+            "bundleIdentifier": "com.example.controller",
+            "controllerLeftDeadzone": 0.99,
+            "controllerRightDeadzone": -0.2,
+            "controllerTriggerThreshold": 0.65,
+            "controllerResponseCurve": 2,
+            "controllerCameraSensitivityX": 14.5,
+            "controllerCameraSensitivityY": 0.1,
+            "controllerInvertCameraY": true,
+            "controllerFrameAlignedInput": false
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: payload, format: .xml, options: 0)
+        try plistData.write(to: plistURL)
+
+        let settings = PlaySettings(settingsURL: plistURL, bundleIdentifier: "com.example.controller")
+        #expect(abs(settings.controllerLeftDeadzone - 0.45) < 0.0001)
+        #expect(abs(settings.controllerRightDeadzone - 0.0) < 0.0001)
+        #expect(abs(settings.controllerTriggerThreshold - 0.65) < 0.0001)
+        #expect(settings.controllerResponseCurve == 2)
+        #expect(abs(settings.controllerCameraSensitivityX - 14.5) < 0.0001)
+        #expect(abs(settings.controllerCameraSensitivityY - 1.0) < 0.0001)
+        #expect(settings.controllerInvertCameraY)
+        #expect(!settings.controllerFrameAlignedInput)
+    }
 }
 }

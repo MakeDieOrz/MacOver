@@ -248,6 +248,23 @@ public struct StrictDeviceDisplaySpec: Equatable, Sendable {
     }
 }
 
+public enum ControllerResponseCurve: Int, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case linear = 0
+    case exponential = 1
+    case sCurve = 2
+
+    public var localizedKey: String {
+        switch self {
+        case .linear:
+            return "settings.controller.curve.linear"
+        case .exponential:
+            return "settings.controller.curve.exponential"
+        case .sCurve:
+            return "settings.controller.curve.sCurve"
+        }
+    }
+}
+
 public struct PixelBudget: Equatable, Sendable {
     public static let limit: Double = 2_621_440.0 * 2.0
     public static let maxTextureEdgePixels: Int = 4096

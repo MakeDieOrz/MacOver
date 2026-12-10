@@ -38,6 +38,7 @@ struct StudioInputCards: View {
     var body: some View {
         MCMasonryLayout(minColumnWidth: 320) {
             switchesCard
+            controllerCard
             keymapsCard
         }
         .onAppear { keymapVM.ensureLoaded() }
@@ -107,6 +108,82 @@ struct StudioInputCards: View {
                     .frame(maxWidth: 200)
                     .disabled(!settings.settings.keymapping)
             }
+        }
+    }
+
+    private var controllerCard: some View {
+        MCSettingCard(titleKey: "settings.controller.title", systemImage: "gamecontroller") {
+            MCToggleRow(
+                titleKey: "settings.controller.frameAligned",
+                isOn: $settings.settings.controllerFrameAlignedInput,
+                detailKey: "settings.controller.frameAligned.help"
+            )
+            MCRowDivider()
+            MCSettingRow(title: Text("settings.controller.responseCurve")) {
+                Picker("", selection: $settings.settings.controllerResponseCurve) {
+                    ForEach(ControllerResponseCurve.allCases, id: \.self) { curve in
+                        Text(LocalizedStringKey(curve.localizedKey)).tag(curve)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: 180)
+            }
+            MCRowDivider()
+            controllerPercentSlider(
+                "settings.controller.leftDeadzone",
+                value: $settings.settings.controllerLeftDeadzone,
+                range: 0.0...0.45
+            )
+            MCRowDivider()
+            controllerPercentSlider(
+                "settings.controller.rightDeadzone",
+                value: $settings.settings.controllerRightDeadzone,
+                range: 0.0...0.45
+            )
+            MCRowDivider()
+            controllerPercentSlider(
+                "settings.controller.triggerThreshold",
+                value: $settings.settings.controllerTriggerThreshold,
+                range: 0.05...0.95
+            )
+            MCRowDivider()
+            controllerScalarSlider(
+                "settings.controller.cameraSensitivityX",
+                value: $settings.settings.controllerCameraSensitivityX
+            )
+            MCRowDivider()
+            controllerScalarSlider(
+                "settings.controller.cameraSensitivityY",
+                value: $settings.settings.controllerCameraSensitivityY
+            )
+            MCRowDivider()
+            MCToggleRow(
+                titleKey: "settings.controller.invertCameraY",
+                isOn: $settings.settings.controllerInvertCameraY
+            )
+        }
+        .disabled(!settings.settings.keymapping)
+    }
+
+    private func controllerPercentSlider(
+        _ key: String,
+        value: Binding<Float>,
+        range: ClosedRange<Float>
+    ) -> some View {
+        MCSettingRow(title: Text(verbatim: MCLocalizer.format(key, locale: locale, value.wrappedValue * 100))) {
+            Slider(value: value, in: range)
+                .frame(maxWidth: 200)
+        }
+    }
+
+    private func controllerScalarSlider(
+        _ key: String,
+        value: Binding<Float>
+    ) -> some View {
+        MCSettingRow(title: Text(verbatim: MCLocalizer.format(key, locale: locale, value.wrappedValue))) {
+            Slider(value: value, in: 1.0...24.0)
+                .frame(maxWidth: 200)
         }
     }
 

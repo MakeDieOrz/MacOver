@@ -177,9 +177,9 @@ class ContinuousJoystickAction: Action, @unchecked Sendable {
         }
     }
 
-    func update(_ point: CGPoint) {
-        let dis = (center.x - point.x).magnitude + (center.y - point.y).magnitude
-        if dis < 16 {
+    func update(_ point: CGPoint, minimumDisplacement: CGFloat = 12) {
+        let dis = hypot(center.x - point.x, center.y - point.y)
+        if dis < minimumDisplacement {
             if begun {
                 begun = false
                 cancelPendingFloatTransition()
@@ -236,7 +236,8 @@ class ContinuousJoystickAction: Action, @unchecked Sendable {
     func thumbstickUpdate(_ deltaX: CGFloat, _ deltaY: CGFloat) {
         let pos = CGPoint(x: center.x + deltaX * sensitivity,
                           y: center.y - deltaY * sensitivity)
-        self.update(pos)
+        let isZero = deltaX == 0 && deltaY == 0
+        self.update(pos, minimumDisplacement: isZero ? 1 : 0.001)
     }
 
     func mouseUpdate(_ deltaX: CGFloat, _ deltaY: CGFloat) {

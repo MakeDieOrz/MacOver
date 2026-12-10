@@ -7,6 +7,7 @@
 
 import Foundation
 import GameController
+import QuartzCore
 
 // Controller events handler when keymap is on
 
@@ -36,6 +37,12 @@ public final class TouchscreenControllerState: @unchecked Sendable {
             } else {
                 pressedButtonsByProfile[profileID]?.remove(name)
             }
+        }
+    }
+
+    func isButtonPressed(_ name: String, profileID: ObjectIdentifier) -> Bool {
+        stateLock.withLock {
+            pressedButtonsByProfile[profileID]?.contains(name) ?? false
         }
     }
 
@@ -143,8 +150,22 @@ public final class TouchscreenControllerEventAdapter: ControllerEventAdapter, @u
         guard let name = element.aliases.first else { return }
         let profileID = ObjectIdentifier(profile)
         if let buttonElement = element as? GCControllerButtonInput {
-            state.recordButton(name, pressed: buttonElement.isPressed, profileID: profileID)
-            _ = ActionDispatcher.dispatch(key: name, pressed: buttonElement.isPressed)
+            let isPressed: Bool
+            if buttonElement === profile.leftTrigger || buttonElement === profile.rightTrigger {
+                let wasPressed = state.isButtonPressed(name, profileID: profileID)
+                isPressed = PTControllerStickShaper.triggerPressed(
+                    value: buttonElement.value,
+                    wasPressed: wasPressed,
+                    threshold: PlaySettings.shared.controllerTriggerThreshold
+                )
+                if isPressed == wasPressed {
+                    return
+                }
+            } else {
+                isPressed = buttonElement.isPressed
+            }
+            state.recordButton(name, pressed: isPressed, profileID: profileID)
+            _ = ActionDispatcher.dispatch(key: name, pressed: isPressed)
         } else if let dpadElement = element as? GCControllerDirectionPad {
             handleDirectionPad(profile, dpadElement)
         } else {
@@ -153,6 +174,7 @@ public final class TouchscreenControllerEventAdapter: ControllerEventAdapter, @u
     }
 
     public func deactivate() {
+        ThumbstickCursorControl.invalidateAll()
         state.deactivate()
     }
 
@@ -178,20 +200,24 @@ public final class TouchscreenControllerEventAdapter: ControllerEventAdapter, @u
             }
             return
         }
-        let deltaX = xAxis.value, deltaY = yAxis.value
-        let cgDx = CGFloat(deltaX)
-        let cgDy = CGFloat(deltaY)
+        let settings = PlaySettings.shared
+        let isLeftStick = dpad === profile.leftThumbstick
+        let deadzone = CGFloat(isLeftStick ? settings.controllerLeftDeadzone : settings.controllerRightDeadzone)
+        let shaped = PTControllerStickShaper.shapeAxisPair(
+            x: CGFloat(xAxis.value),
+            y: CGFloat(yAxis.value),
+            deadzone: deadzone,
+            curveRawValue: settings.controllerResponseCurve
+        )
         let dispatchType = ActionDispatcher.getDispatchPriority(key: name)
         if dispatchType == nil {
             return
         } else if dispatchType == .DEFAULT {
-            let isActive = deltaX != 0 || deltaY != 0
+            let isActive = shaped.dx != 0 || shaped.dy != 0
             state.recordJoystick(name, active: isActive, profileID: profileID)
-            _ = ActionDispatcher.dispatch(key: name, valueX: cgDx, valueY: cgDy)
+            _ = ActionDispatcher.dispatch(key: name, valueX: shaped.dx, valueY: shaped.dy)
         } else {
-            let velX = cgDx * 6
-            let velY = cgDy * 6
-            let isActive = ThumbstickCursorControl.isVectorSignificant(CGVector(dx: velX, dy: velY))
+            let isActive = ThumbstickCursorControl.isVectorSignificant(shaped)
             state.recordCursorThumbstick(name, active: isActive, profileID: profileID)
             let ctrl = Self.controlsLock.withLock { () -> ThumbstickCursorControl in
                 if let existing = Self.thumbstickCursorControl[name] {
@@ -201,10 +227,23 @@ public final class TouchscreenControllerEventAdapter: ControllerEventAdapter, @u
                 Self.thumbstickCursorControl[name] = created
                 return created
             }
-            ctrl.update(velocityX: velX, velocityY: velY)
+            ctrl.update(shapedVector: shaped)
         }
     }
 
+}
+
+private final class PTDisplayLinkTarget: NSObject {
+    weak var owner: ThumbstickCursorControl?
+
+    init(owner: ThumbstickCursorControl) {
+        self.owner = owner
+        super.init()
+    }
+
+    @objc func handleDisplayLink(_ link: CADisplayLink) {
+        owner?.displayLinkDidFire(link)
+    }
 }
 
 final class ThumbstickCursorControl: @unchecked Sendable {
@@ -212,16 +251,33 @@ final class ThumbstickCursorControl: @unchecked Sendable {
     nonisolated(unsafe) private static var activeInstances: [ThumbstickCursorControl] = []
 
     private let stateLock = PTUnfairLock()
-    private var thumbstickVelocity: CGVector = CGVector.zero
+    private var shapedVector: CGVector = .zero
     private var thumbstickPolling: Bool = false
     private var pollGeneration: UInt64 = 0
     private var pendingPollWorkItem: DispatchWorkItem?
+    nonisolated(unsafe) private var displayLink: CADisplayLink?
+    private var lastDisplayTimestamp: CFTimeInterval = 0
+    private var hasLastDisplayTimestamp: Bool = false
     private let key: String
 
     init(_ key: String) {
         self.key = key
         Self.instancesLock.withLock {
             Self.activeInstances.append(self)
+        }
+    }
+
+    deinit {
+        let link = displayLink
+        displayLink = nil
+        if let link {
+            if Thread.isMainThread {
+                link.invalidate()
+            } else {
+                DispatchQueue.main.async {
+                    link.invalidate()
+                }
+            }
         }
     }
 
@@ -241,58 +297,174 @@ final class ThumbstickCursorControl: @unchecked Sendable {
 
     func reset() {
         let workItem = stateLock.withLock { () -> DispatchWorkItem? in
-            thumbstickVelocity = .zero
+            shapedVector = .zero
             thumbstickPolling = false
             pollGeneration &+= 1
+            hasLastDisplayTimestamp = false
             let pending = pendingPollWorkItem
             pendingPollWorkItem = nil
             return pending
         }
         workItem?.cancel()
+        pauseDisplayLink()
     }
 
     static func isVectorSignificant(_ vector: CGVector) -> Bool {
-        return vector.dx.magnitude + vector.dy.magnitude > 0.2
+        return hypot(vector.dx, vector.dy) > 0
     }
 
-    public func update(velocityX: CGFloat, velocityY: CGFloat) {
-        let startInfo = stateLock.withLock { () -> (UInt64, DispatchWorkItem?)? in
-            self.thumbstickVelocity.dx = velocityX
-            self.thumbstickVelocity.dy = velocityY
+    public func update(shapedVector vector: CGVector) {
+        let isSignificant = ThumbstickCursorControl.isVectorSignificant(vector)
+        let action = stateLock.withLock {
+            () -> (start: Bool, stop: Bool, generation: UInt64, prev: DispatchWorkItem?) in
+            self.shapedVector = vector
+            if !isSignificant {
+                if thumbstickPolling {
+                    thumbstickPolling = false
+                    pollGeneration &+= 1
+                    hasLastDisplayTimestamp = false
+                    let prev = pendingPollWorkItem
+                    pendingPollWorkItem = nil
+                    return (false, true, pollGeneration, prev)
+                }
+                return (false, false, pollGeneration, nil)
+            }
             if !thumbstickPolling {
                 thumbstickPolling = true
                 pollGeneration &+= 1
+                hasLastDisplayTimestamp = false
                 let prev = pendingPollWorkItem
                 pendingPollWorkItem = nil
-                return (pollGeneration, prev)
+                return (true, false, pollGeneration, prev)
             }
-            return nil
+            return (false, false, pollGeneration, nil)
         }
 
-        if let (generation, prevWorkItem) = startInfo {
-            prevWorkItem?.cancel()
-            PlayInput.touchQueue.async { [weak self] in
-                self?.thumbstickPoll(generation: generation)
+        if action.stop {
+            action.prev?.cancel()
+            pauseDisplayLink()
+            return
+        }
+
+        if action.start {
+            action.prev?.cancel()
+            if PlaySettings.shared.controllerFrameAlignedInput {
+                resumeOrStartDisplayLink(generation: action.generation)
+            } else {
+                PlayInput.touchQueue.async { [weak self] in
+                    self?.thumbstickPoll(generation: action.generation)
+                }
             }
+        }
+    }
+
+    private func resumeOrStartDisplayLink(generation: UInt64) {
+        let block = { [weak self] in
+            guard let self else { return }
+            let stillActive = self.stateLock.withLock {
+                self.pollGeneration == generation && self.thumbstickPolling
+            }
+            guard stillActive else { return }
+            if self.displayLink == nil {
+                let target = PTDisplayLinkTarget(owner: self)
+                let link = CADisplayLink(target: target, selector: #selector(PTDisplayLinkTarget.handleDisplayLink(_:)))
+                link.add(to: .main, forMode: .common)
+                self.displayLink = link
+            }
+            self.displayLink?.isPaused = false
+        }
+        if Thread.isMainThread {
+            block()
+        } else {
+            DispatchQueue.main.async(execute: block)
+        }
+    }
+
+    private func pauseDisplayLink() {
+        let block = { [weak self] in
+            guard let self else { return }
+            let shouldPause = self.stateLock.withLock { !self.thumbstickPolling }
+            if shouldPause {
+                self.displayLink?.isPaused = true
+            }
+        }
+        if Thread.isMainThread {
+            block()
+        } else {
+            DispatchQueue.main.async(execute: block)
+        }
+    }
+
+    fileprivate func displayLinkDidFire(_ link: CADisplayLink) {
+        let tickInfo = stateLock.withLock {
+            () -> (vector: CGVector, dt: CFTimeInterval, generation: UInt64)? in
+            guard thumbstickPolling,
+                  ThumbstickCursorControl.isVectorSignificant(shapedVector) else {
+                thumbstickPolling = false
+                hasLastDisplayTimestamp = false
+                return nil
+            }
+            let frameDT = (link.targetTimestamp > link.timestamp)
+                ? (link.targetTimestamp - link.timestamp)
+                : (1.0 / 60.0)
+            let dt: CFTimeInterval
+            if hasLastDisplayTimestamp && link.timestamp > lastDisplayTimestamp {
+                dt = link.timestamp - lastDisplayTimestamp
+            } else {
+                dt = frameDT
+            }
+            lastDisplayTimestamp = link.timestamp
+            hasLastDisplayTimestamp = true
+            return (shapedVector, dt, pollGeneration)
+        }
+        guard let (vector, dt, generation) = tickInfo else {
+            link.isPaused = true
+            return
+        }
+        let settings = PlaySettings.shared
+        let delta = PTControllerStickShaper.cameraDelta(
+            shapedVector: vector,
+            deltaTimeSeconds: dt,
+            sensitivityX: CGFloat(settings.controllerCameraSensitivityX),
+            sensitivityY: CGFloat(settings.controllerCameraSensitivityY),
+            invertY: settings.controllerInvertCameraY
+        )
+        guard delta.dx != 0 || delta.dy != 0 else { return }
+        PlayInput.touchQueue.async { [weak self, key = self.key] in
+            guard let self,
+                  self.stateLock.withLock({
+                      self.pollGeneration == generation && self.thumbstickPolling
+                  }) else {
+                return
+            }
+            _ = ActionDispatcher.dispatch(key: key, valueX: delta.dx, valueY: delta.dy)
         }
     }
 
     private func thumbstickPoll(generation: UInt64) {
-        let velocity: CGVector? = stateLock.withLock {
+        let vector: CGVector? = stateLock.withLock {
             guard pollGeneration == generation,
                   thumbstickPolling,
-                  ThumbstickCursorControl.isVectorSignificant(thumbstickVelocity) else {
+                  ThumbstickCursorControl.isVectorSignificant(shapedVector) else {
                 if pollGeneration == generation {
                     thumbstickPolling = false
                     pendingPollWorkItem = nil
                 }
                 return nil
             }
-            return thumbstickVelocity
+            return shapedVector
         }
-        guard let velocity else { return }
+        guard let vector else { return }
 
-        _ = ActionDispatcher.dispatch(key: key, valueX: velocity.dx, valueY: velocity.dy)
+        let settings = PlaySettings.shared
+        let delta = PTControllerStickShaper.cameraDelta(
+            shapedVector: vector,
+            deltaTimeSeconds: 1.0 / 60.0,
+            sensitivityX: CGFloat(settings.controllerCameraSensitivityX),
+            sensitivityY: CGFloat(settings.controllerCameraSensitivityY),
+            invertY: settings.controllerInvertCameraY
+        )
+        _ = ActionDispatcher.dispatch(key: key, valueX: delta.dx, valueY: delta.dy)
         let workItem = DispatchWorkItem { [weak self] in
             self?.thumbstickPoll(generation: generation)
         }

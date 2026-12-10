@@ -2488,4 +2488,47 @@ struct PlayCoverCoreSPMTests {
         )
         #expect(afterRemove.state == .notConfigured)
     }
+
+    @Test
+    func appSettingsControllerFieldsDecodeClampAndRestartDiff() throws {
+        var baseline = AppSettingsData()
+        #expect(abs(baseline.controllerLeftDeadzone - 0.12) < 0.0001)
+        #expect(abs(baseline.controllerRightDeadzone - 0.12) < 0.0001)
+        #expect(abs(baseline.controllerTriggerThreshold - 0.35) < 0.0001)
+        #expect(baseline.controllerResponseCurve == .linear)
+        #expect(abs(baseline.controllerCameraSensitivityX - 6.0) < 0.0001)
+        #expect(abs(baseline.controllerCameraSensitivityY - 6.0) < 0.0001)
+        #expect(!baseline.controllerInvertCameraY)
+        #expect(baseline.controllerFrameAlignedInput)
+
+        var updated = baseline
+        updated.controllerResponseCurve = .sCurve
+        updated.controllerInvertCameraY = true
+        updated.controllerCameraSensitivityX = 12.0
+        #expect(updated.restartRequiredChanges(comparedTo: baseline) == [.keymapping])
+
+        let json = Data("""
+        {
+          "controllerLeftDeadzone": 2.0,
+          "controllerRightDeadzone": -1.0,
+          "controllerTriggerThreshold": 0.0,
+          "controllerResponseCurve": 1,
+          "controllerCameraSensitivityX": 100.0,
+          "controllerCameraSensitivityY": 0.0,
+          "controllerInvertCameraY": true,
+          "controllerFrameAlignedInput": false
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(AppSettingsData.self, from: json)
+        #expect(abs(decoded.controllerLeftDeadzone - 0.45) < 0.0001)
+        #expect(abs(decoded.controllerRightDeadzone - 0.0) < 0.0001)
+        #expect(abs(decoded.controllerTriggerThreshold - 0.05) < 0.0001)
+        #expect(decoded.controllerResponseCurve == .exponential)
+        #expect(abs(decoded.controllerCameraSensitivityX - 24.0) < 0.0001)
+        #expect(abs(decoded.controllerCameraSensitivityY - 1.0) < 0.0001)
+        #expect(decoded.controllerInvertCameraY)
+        #expect(!decoded.controllerFrameAlignedInput)
+        baseline = decoded
+        #expect(baseline.controllerResponseCurve == .exponential)
+    }
 }

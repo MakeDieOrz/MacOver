@@ -16,6 +16,14 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
 
     public var keymapping = true
     public var sensitivity: Float = 50
+    public var controllerLeftDeadzone: Float = 0.12
+    public var controllerRightDeadzone: Float = 0.12
+    public var controllerTriggerThreshold: Float = 0.35
+    public var controllerResponseCurve: ControllerResponseCurve = .linear
+    public var controllerCameraSensitivityX: Float = 6.0
+    public var controllerCameraSensitivityY: Float = 6.0
+    public var controllerInvertCameraY = false
+    public var controllerFrameAlignedInput = true
 
     public var disableTimeout = false
     public var displayRotation = 0
@@ -276,6 +284,45 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         allowNetworkServerEntitlement = (try? container.decodeIfPresent(
             Bool.self, forKey: .allowNetworkServerEntitlement
         )) ?? true
+        controllerLeftDeadzone = Self.clampDeadzone(
+            (try? container.decodeIfPresent(Float.self, forKey: .controllerLeftDeadzone)) ?? 0.12
+        )
+        controllerRightDeadzone = Self.clampDeadzone(
+            (try? container.decodeIfPresent(Float.self, forKey: .controllerRightDeadzone)) ?? 0.12
+        )
+        controllerTriggerThreshold = Self.clampTriggerThreshold(
+            (try? container.decodeIfPresent(Float.self, forKey: .controllerTriggerThreshold)) ?? 0.35
+        )
+        controllerResponseCurve = (try? container.decodeIfPresent(
+            ControllerResponseCurve.self, forKey: .controllerResponseCurve
+        )) ?? .linear
+        controllerCameraSensitivityX = Self.clampCameraSensitivity(
+            (try? container.decodeIfPresent(Float.self, forKey: .controllerCameraSensitivityX)) ?? 6.0
+        )
+        controllerCameraSensitivityY = Self.clampCameraSensitivity(
+            (try? container.decodeIfPresent(Float.self, forKey: .controllerCameraSensitivityY)) ?? 6.0
+        )
+        controllerInvertCameraY = (try? container.decodeIfPresent(
+            Bool.self, forKey: .controllerInvertCameraY
+        )) ?? false
+        controllerFrameAlignedInput = (try? container.decodeIfPresent(
+            Bool.self, forKey: .controllerFrameAlignedInput
+        )) ?? true
+    }
+
+    public static func clampDeadzone(_ value: Float) -> Float {
+        guard value.isFinite else { return 0.12 }
+        return min(max(value, 0.0), 0.45)
+    }
+
+    public static func clampTriggerThreshold(_ value: Float) -> Float {
+        guard value.isFinite else { return 0.35 }
+        return min(max(value, 0.05), 0.95)
+    }
+
+    public static func clampCameraSensitivity(_ value: Float) -> Float {
+        guard value.isFinite else { return 6.0 }
+        return min(max(value, 1.0), 24.0)
     }
 
     private static func decodeFloat<K: CodingKey>(
@@ -621,7 +668,15 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         if hideProxyFromApp != snapshot.hideProxyFromApp {
             changed.append(.hideProxyFromApp)
         }
-        if keymapping != snapshot.keymapping || rightClickLongPress != snapshot.rightClickLongPress {
+        if keymapping != snapshot.keymapping || rightClickLongPress != snapshot.rightClickLongPress ||
+            controllerLeftDeadzone != snapshot.controllerLeftDeadzone ||
+            controllerRightDeadzone != snapshot.controllerRightDeadzone ||
+            controllerTriggerThreshold != snapshot.controllerTriggerThreshold ||
+            controllerResponseCurve != snapshot.controllerResponseCurve ||
+            controllerCameraSensitivityX != snapshot.controllerCameraSensitivityX ||
+            controllerCameraSensitivityY != snapshot.controllerCameraSensitivityY ||
+            controllerInvertCameraY != snapshot.controllerInvertCameraY ||
+            controllerFrameAlignedInput != snapshot.controllerFrameAlignedInput {
             changed.append(.keymapping)
         }
         if disableBuiltinMouse != snapshot.disableBuiltinMouse { changed.append(.disableBuiltinMouse) }

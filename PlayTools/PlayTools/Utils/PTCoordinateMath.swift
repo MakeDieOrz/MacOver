@@ -1206,3 +1206,73 @@ public struct PTLinearAgentCameraSwipeState: Sendable {
         )
     }
 }
+
+/// Pure-math analog stick and trigger shaping utilities for Controller-to-Touch mapping.
+public enum PTControllerStickShaper {
+    /// Curves: 0 = linear, 1 = exponential (square magnitude), 2 = S-curve (Hermite smoothstep).
+    public static func shapeAxisPair(
+        x: CGFloat,
+        y: CGFloat,
+        deadzone: CGFloat,
+        curveRawValue: Int
+    ) -> CGVector {
+        guard x.isFinite, y.isFinite else { return .zero }
+        let clampedDeadzone = deadzone.isFinite ? min(max(deadzone, 0), 0.95) : 0
+        let rawMag = hypot(x, y)
+        guard rawMag > clampedDeadzone, rawMag > 0 else { return .zero }
+
+        let clampedMag = min(rawMag, 1.0)
+        let denom = max(1.0 - clampedDeadzone, 1e-6)
+        let normMag = min(max((clampedMag - clampedDeadzone) / denom, 0), 1.0)
+
+        let curvedMag: CGFloat
+        switch curveRawValue {
+        case 1:
+            curvedMag = normMag * normMag
+        case 2:
+            curvedMag = normMag * normMag * (3.0 - 2.0 * normMag)
+        default:
+            curvedMag = normMag
+        }
+
+        let scale = curvedMag / rawMag
+        return CGVector(dx: x * scale, dy: y * scale)
+    }
+
+    /// Computes frame-rate-independent camera delta from shaped right-stick vector.
+    /// Normalized to a 60 Hz baseline (`dt * 60.0`) with a `0.1 s` dt spike clamp.
+    public static func cameraDelta(
+        shapedVector: CGVector,
+        deltaTimeSeconds: CFTimeInterval,
+        sensitivityX: CGFloat,
+        sensitivityY: CGFloat,
+        invertY: Bool
+    ) -> CGVector {
+        guard shapedVector.dx != 0 || shapedVector.dy != 0 else { return .zero }
+        let clampedDT = deltaTimeSeconds.isFinite ? min(max(deltaTimeSeconds, 0), 0.1) : (1.0 / 60.0)
+        let frameScale = CGFloat(clampedDT * 60.0)
+        let sx = sensitivityX.isFinite ? sensitivityX : 6.0
+        let sy = sensitivityY.isFinite ? sensitivityY : 6.0
+        let ySign: CGFloat = invertY ? -1.0 : 1.0
+        return CGVector(
+            dx: shapedVector.dx * sx * frameScale,
+            dy: shapedVector.dy * sy * frameScale * ySign
+        )
+    }
+
+    /// Evaluates analog trigger hysteresis around `threshold`:
+    /// activates at `>= threshold`, releases below `max(0.02, threshold - 0.10)`.
+    public static func triggerPressed(
+        value: Float,
+        wasPressed: Bool,
+        threshold: Float
+    ) -> Bool {
+        guard value.isFinite else { return false }
+        let clampedThreshold = threshold.isFinite ? min(max(threshold, 0.05), 0.95) : 0.35
+        if wasPressed {
+            let releaseThreshold = max(0.02, clampedThreshold - 0.10)
+            return value >= releaseThreshold
+        }
+        return value >= clampedThreshold
+    }
+}

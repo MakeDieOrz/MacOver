@@ -87,8 +87,12 @@ public final class ControlMode: Equatable, @unchecked Sendable {
             forName: UIApplication.willResignActiveNotification,
             object: nil,
             queue: .main
-        ) { _ in
+        ) { [weak self] _ in
             if PlaySettings.shared.keymapping && !PTSyntheticInput.shared.shouldBlockPhysicalInput {
+                let adapters = self?.stateLock.withLock { (self?.keyboardAdapter, self?.controllerAdapter) }
+                adapters?.0?.deactivate()
+                adapters?.1?.deactivate()
+                EventAdapters.sharedControllerState.deactivate()
                 ActionDispatcher.invalidateActions()
             }
         }

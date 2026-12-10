@@ -1258,4 +1258,49 @@ struct PTCoordinateMathTests {
             isJoystickAction: false
         ))
     }
+
+    @Test
+    func controllerStickShaperDeadzonesCurvesAndHysteresis() {
+        let inside = PTControllerStickShaper.shapeAxisPair(x: 0.08, y: 0.06, deadzone: 0.12, curveRawValue: 0)
+        #expect(inside == .zero)
+
+        let fullLinear = PTControllerStickShaper.shapeAxisPair(x: 1.0, y: 0.0, deadzone: 0.12, curveRawValue: 0)
+        #expect(abs(fullLinear.dx - 1.0) < 0.0001)
+        #expect(abs(fullLinear.dy) < 0.0001)
+
+        let midLinear = PTControllerStickShaper.shapeAxisPair(x: 0.56, y: 0.0, deadzone: 0.12, curveRawValue: 0)
+        let midExp = PTControllerStickShaper.shapeAxisPair(x: 0.56, y: 0.0, deadzone: 0.12, curveRawValue: 1)
+        let midSCurve = PTControllerStickShaper.shapeAxisPair(x: 0.56, y: 0.0, deadzone: 0.12, curveRawValue: 2)
+        #expect(abs(midLinear.dx - 0.5) < 0.001)
+        #expect(abs(midExp.dx - 0.25) < 0.001)
+        #expect(abs(midSCurve.dx - 0.5) < 0.001)
+
+        let lowLinear = PTControllerStickShaper.shapeAxisPair(x: 0.34, y: 0.0, deadzone: 0.12, curveRawValue: 0)
+        let lowSCurve = PTControllerStickShaper.shapeAxisPair(x: 0.34, y: 0.0, deadzone: 0.12, curveRawValue: 2)
+        #expect(lowSCurve.dx < lowLinear.dx)
+
+        let delta60 = PTControllerStickShaper.cameraDelta(
+            shapedVector: CGVector(dx: 0.5, dy: -0.5),
+            deltaTimeSeconds: 1.0 / 60.0,
+            sensitivityX: 8.0,
+            sensitivityY: 10.0,
+            invertY: true
+        )
+        #expect(abs(delta60.dx - 4.0) < 0.001)
+        #expect(abs(delta60.dy - 5.0) < 0.001)
+
+        let clampedSpike = PTControllerStickShaper.cameraDelta(
+            shapedVector: CGVector(dx: 1.0, dy: 0.0),
+            deltaTimeSeconds: 5.0,
+            sensitivityX: 6.0,
+            sensitivityY: 6.0,
+            invertY: false
+        )
+        #expect(abs(clampedSpike.dx - 36.0) < 0.001)
+
+        #expect(!PTControllerStickShaper.triggerPressed(value: 0.30, wasPressed: false, threshold: 0.35))
+        #expect(PTControllerStickShaper.triggerPressed(value: 0.36, wasPressed: false, threshold: 0.35))
+        #expect(PTControllerStickShaper.triggerPressed(value: 0.28, wasPressed: true, threshold: 0.35))
+        #expect(!PTControllerStickShaper.triggerPressed(value: 0.20, wasPressed: true, threshold: 0.35))
+    }
 }

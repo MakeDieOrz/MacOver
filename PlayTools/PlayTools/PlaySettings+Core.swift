@@ -252,6 +252,20 @@ public final class PTUnfairLock: Sendable {
         self.configuredStrictViewportScaleMode = decoded.strictViewportScaleMode.rawValue
         self.configuredEnableRuntimeTelemetry = decoded.enableRuntimeTelemetry
         self.configuredAllowStealthTelemetryInStrictMode = decoded.allowStealthTelemetryInStrictMode
+        self.controllerLeftDeadzone = AppSettingsData.clampDeadzone(decoded.controllerLeftDeadzone)
+        self.controllerRightDeadzone = AppSettingsData.clampDeadzone(decoded.controllerRightDeadzone)
+        self.controllerTriggerThreshold = AppSettingsData.clampTriggerThreshold(
+            decoded.controllerTriggerThreshold
+        )
+        self.controllerResponseCurve = decoded.controllerResponseCurve.rawValue
+        self.controllerCameraSensitivityX = AppSettingsData.clampCameraSensitivity(
+            decoded.controllerCameraSensitivityX
+        )
+        self.controllerCameraSensitivityY = AppSettingsData.clampCameraSensitivity(
+            decoded.controllerCameraSensitivityY
+        )
+        self.controllerInvertCameraY = decoded.controllerInvertCameraY
+        self.controllerFrameAlignedInput = decoded.controllerFrameAlignedInput
 
         super.init()
     }
@@ -273,6 +287,14 @@ public final class PTUnfairLock: Sendable {
     }
 
     @objc public let sensitivity: Float
+    @objc public let controllerLeftDeadzone: Float
+    @objc public let controllerRightDeadzone: Float
+    @objc public let controllerTriggerThreshold: Float
+    @objc public let controllerResponseCurve: Int
+    @objc public let controllerCameraSensitivityX: Float
+    @objc public let controllerCameraSensitivityY: Float
+    @objc public let controllerInvertCameraY: Bool
+    @objc public let controllerFrameAlignedInput: Bool
 
     private let configuredBypass: Bool
     @objc public var bypass: Bool {
