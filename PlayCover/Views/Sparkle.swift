@@ -441,7 +441,7 @@ final class UpdaterViewModel {
         }
     }
 
-    func checkGitHubReleasesManual(presentationTarget: GitHubUpdatePresentationTarget? = .settingsWindow) {
+    func checkGitHubReleasesManual(presentationTarget: GitHubUpdatePresentationTarget? = .mainWindow) {
         guard !ProcessInfo.isRunningUnitTests else { return }
         checkForGitHubUpdates(userInitiated: true, presentationTarget: presentationTarget)
     }

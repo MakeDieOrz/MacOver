@@ -13,24 +13,41 @@ struct UninstallSettings: View {
 
     var body: some View {
         @Bindable var uninstallPreferences = uninstallPreferences
-        Form {
-            Section("preferences.whenUninstalling") {
-                Toggle("preferences.toggle.showUninstall", isOn: $uninstallPreferences.showUninstallPopup)
-                Toggle("preferences.toggle.clearAppData", isOn: $uninstallPreferences.clearAppData)
-                Toggle("preferences.toggle.removeKeymap", isOn: $uninstallPreferences.removeAppKeymap)
-                Toggle("preferences.toggle.removeSetting", isOn: $uninstallPreferences.removeAppSettings)
-                Toggle("preferences.toggle.removeNetworkRules", isOn: $uninstallPreferences.removeAppNetworkRules)
-                Toggle("preferences.toggle.removeEntitlements", isOn: $uninstallPreferences.removeAppEntitlements)
-                Toggle("preferences.toggle.removePlayChain", isOn: $uninstallPreferences.removePlayChain)
-            }
-
-            Section {
+        MCSettingCard(
+            titleKey: "preferences.tab.uninstall",
+            subtitleKey: "preferences.whenUninstalling",
+            systemImage: "trash.square",
+            tone: .caution
+        ) {
+            MCToggleRow(titleKey: "preferences.toggle.showUninstall", isOn: $uninstallPreferences.showUninstallPopup)
+            MCRowDivider()
+            MCToggleRow(titleKey: "preferences.toggle.clearAppData", isOn: $uninstallPreferences.clearAppData)
+            MCRowDivider()
+            MCToggleRow(titleKey: "preferences.toggle.removeKeymap", isOn: $uninstallPreferences.removeAppKeymap)
+            MCRowDivider()
+            MCToggleRow(titleKey: "preferences.toggle.removeSetting", isOn: $uninstallPreferences.removeAppSettings)
+            MCRowDivider()
+            MCToggleRow(
+                titleKey: "preferences.toggle.removeNetworkRules",
+                isOn: $uninstallPreferences.removeAppNetworkRules
+            )
+            MCRowDivider()
+            MCToggleRow(
+                titleKey: "preferences.toggle.removeEntitlements",
+                isOn: $uninstallPreferences.removeAppEntitlements
+            )
+            MCRowDivider()
+            MCToggleRow(titleKey: "preferences.toggle.removePlayChain", isOn: $uninstallPreferences.removePlayChain)
+            MCRowDivider()
+            HStack {
+                Spacer(minLength: 0)
                 Button("preferences.button.pruneFiles", role: .destructive) {
                     showPruneFileAlert = true
                 }
+                .buttonStyle(.mcSecondary)
             }
+            .padding(.top, MCSpacing.small)
         }
-        .formStyle(.grouped)
         .alert("preferences.prune.alert", isPresented: $showPruneFileAlert) {
             Button("preferences.button.pruneFiles", role: .destructive) {
                 Uninstaller.pruneFiles(appsVM: appsVM)

@@ -137,6 +137,7 @@ struct StudioShellChrome: ViewModifier {
                 if urlObserved.type == .source {
                     shell.navigate(to: .store(nil), navState: navState)
                 }
+                consumeOpenSettingsIfNeeded()
                 if autoFetchOnAppear { appsVM.fetchAppsIfNeeded() }
             }
             .task {
@@ -151,6 +152,9 @@ struct StudioShellChrome: ViewModifier {
             .onChange(of: navState.pendingImportIPATrigger) { _, trigger in
                 guard trigger != nil else { return }
                 StudioIPAInstaller.selectAndInstall(dependencies)
+            }
+            .onChange(of: navState.pendingOpenSettingsTrigger) { _, _ in
+                consumeOpenSettingsIfNeeded()
             }
             .background(runtimeSetupSheetHost)
             .background(installContainerSheetHost)
@@ -169,6 +173,17 @@ struct StudioShellChrome: ViewModifier {
                 StudioStartupAlertFactory(dependencies: dependencies, startupAlerts: startupAlerts)
                     .alert(for: alertItem)
             }
+    }
+
+    private func consumeOpenSettingsIfNeeded() {
+        guard navState.pendingOpenSettingsTrigger != nil else { return }
+        navState.pendingOpenSettingsTrigger = nil
+        if let rawCategory = navState.pendingSettingsCategory,
+           let parsed = StudioSettingsCategory(rawValue: rawCategory) {
+            shell.settingsCategory = parsed
+        }
+        navState.pendingSettingsCategory = nil
+        shell.navigate(to: .settings, navState: navState)
     }
 
     private var installContainerSheetHost: some View {

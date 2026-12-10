@@ -13,42 +13,46 @@ struct UpdateSettings: View {
 
     var body: some View {
         @Bindable var updaterViewModel = updaterViewModel
-        Form {
-            Section {
+        MCMasonryLayout(minColumnWidth: 340, spacing: MCSpacing.large) {
+            MCSettingCard(titleKey: "preferences.tab.updates", systemImage: "arrow.down.circle") {
                 if updaterViewModel.shouldUseSparkleUpdater {
-                    Toggle(
-                        "preferences.toggle.automaticUpdates",
+                    MCToggleRow(
+                        titleKey: "preferences.toggle.automaticUpdates",
                         isOn: $updaterViewModel.automaticallyCheckForUpdates
                     )
                 } else {
-                    Toggle(
-                        "preferences.toggle.automaticUpdates",
+                    MCToggleRow(
+                        titleKey: "preferences.toggle.automaticUpdates",
                         isOn: $updaterViewModel.automaticallyCheckGitHubReleases
                     )
                 }
-
-                Picker("updates.channel.label", selection: $updaterViewModel.releaseChannel) {
-                    Text("updates.channel.stable").tag(MacOverReleaseChannel.stable)
-                    Text("updates.channel.prerelease").tag(MacOverReleaseChannel.prerelease)
+                MCRowDivider()
+                MCSettingRow("updates.channel.label") {
+                    Picker("", selection: $updaterViewModel.releaseChannel) {
+                        Text("updates.channel.stable").tag(MacOverReleaseChannel.stable)
+                        Text("updates.channel.prerelease").tag(MacOverReleaseChannel.prerelease)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: 180)
                 }
 
                 if updaterViewModel.releaseChannel == .prerelease {
-                    Text("updates.channel.prereleaseNote")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    MCNoteRow("updates.channel.prereleaseNote", tone: .info)
                 }
-
-                HStack(spacing: MCSpacing.medium) {
+                MCRowDivider()
+                HStack(spacing: MCSpacing.small) {
                     Button("preferences.button.checkForUpdates") {
-                        updaterViewModel.checkForUpdates(presentationTarget: .settingsWindow)
+                        updaterViewModel.checkForUpdates(presentationTarget: .mainWindow)
                     }
+                    .buttonStyle(.mcProminent)
                     .disabled(!updaterViewModel.effectiveCanCheckForUpdates)
 
                     if updaterViewModel.shouldUseSparkleUpdater {
                         Button("updates.github.checkFallback") {
-                            updaterViewModel.checkGitHubReleasesManual(presentationTarget: .settingsWindow)
+                            updaterViewModel.checkGitHubReleasesManual(presentationTarget: .mainWindow)
                         }
+                        .buttonStyle(.mcSecondary)
                         .disabled(!updaterViewModel.canCheckGitHubReleases)
                     }
 
@@ -63,8 +67,10 @@ struct UpdateSettings: View {
                         .font(MCTypography.captionMono)
                         .foregroundStyle(.secondary)
                 }
+                .padding(.vertical, MCSpacing.xSmall)
 
                 if let release = updaterViewModel.availableGitHubRelease {
+                    MCRowDivider()
                     HStack(spacing: MCSpacing.small) {
                         Label(
                             String(
@@ -77,45 +83,52 @@ struct UpdateSettings: View {
                         .font(.callout.weight(.medium))
                         Spacer(minLength: 0)
                         Button("updates.github.viewUpdate") {
-                            updaterViewModel.presentGitHubUpdatePrompt(target: .settingsWindow)
+                            updaterViewModel.presentGitHubUpdatePrompt(target: .mainWindow)
                         }
                         .buttonStyle(.mcProminent)
                     }
+                    .padding(.vertical, MCSpacing.xSmall)
                 } else if let status = updaterViewModel.githubUpdateStatusMessage {
-                    Label(
-                        status,
+                    MCRowDivider()
+                    MCNoteRow(
+                        verbatim: status,
+                        tone: updaterViewModel.githubUpdateStatusIsError ? .caution : .neutral,
                         systemImage: updaterViewModel.githubUpdateStatusIsError
                             ? "exclamationmark.triangle"
                             : "checkmark.circle"
                     )
-                    .font(.caption)
-                    .foregroundStyle(updaterViewModel.githubUpdateStatusIsError ? Color.orange : Color.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
                 }
 
+                MCRowDivider()
                 if updaterViewModel.isUpdateVerificationConfigured {
-                    Label("updates.sparkle.eddsaVerified", systemImage: "checkmark.seal.fill")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    MCNoteRow(
+                        "updates.sparkle.eddsaVerified",
+                        tone: .positive,
+                        systemImage: "checkmark.seal.fill"
+                    )
                 } else {
-                    Label("updates.github.adHocNote", systemImage: "arrow.triangle.2.circlepath.circle")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    MCNoteRow(
+                        "updates.github.adHocNote",
+                        tone: .neutral,
+                        systemImage: "arrow.triangle.2.circlepath.circle"
+                    )
                 }
 
                 switch updaterViewModel.homebrewEnvironment.status {
                 case .managedByHomebrew:
-                    Label("updates.homebrew.settingsManagedNote", systemImage: "shippingbox.fill")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    MCRowDivider()
+                    MCNoteRow(
+                        "updates.homebrew.settingsManagedNote",
+                        tone: .neutral,
+                        systemImage: "shippingbox.fill"
+                    )
                 case .brewAvailableNotManaged:
-                    Label("updates.homebrew.settingsAvailableNote", systemImage: "sparkles")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    MCRowDivider()
+                    MCNoteRow(
+                        "updates.homebrew.settingsAvailableNote",
+                        tone: .neutral,
+                        systemImage: "sparkles"
+                    )
                 case .brewUnavailable:
                     EmptyView()
                 }
@@ -129,63 +142,56 @@ struct UpdateSettings: View {
                         }
                         .buttonStyle(.mcSecondary)
                     }
+                    .padding(.top, MCSpacing.xSmall)
                 }
             }
 
-            Section("updates.localSigning.section") {
-                HStack(spacing: MCSpacing.small) {
-                    Label {
+            MCSettingCard(
+                titleKey: "updates.localSigning.section",
+                subtitleKey: "updates.localSigning.description",
+                systemImage: localSigningIcon,
+                tone: localSigningTone
+            ) {
+                MCSettingRow("settings.tab.signing") {
+                    HStack(spacing: MCSpacing.small) {
                         switch updaterViewModel.localSigningStatus.state {
                         case .notConfigured:
                             Text("updates.localSigning.statusNotConfigured")
+                                .foregroundStyle(.secondary)
                         case .certificateReadyNeedsResign:
                             Text("updates.localSigning.statusNeedsResign")
+                                .foregroundStyle(.orange)
                         case .active:
                             Text("updates.localSigning.statusActive")
+                                .foregroundStyle(.green)
                         }
-                    } icon: {
-                        Image(systemName: localSigningIcon)
-                            .foregroundStyle(localSigningColor)
-                    }
-                    Spacer(minLength: 0)
-                    if let sha = updaterViewModel.localSigningStatus.identitySHA1 {
-                        Text(verbatim: String(sha.prefix(8)))
-                            .font(MCTypography.captionMono)
-                            .foregroundStyle(.secondary)
+                        if let sha = updaterViewModel.localSigningStatus.identitySHA1 {
+                            Text(verbatim: String(sha.prefix(8)))
+                                .font(MCTypography.captionMono)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
-
-                Text("updates.localSigning.description")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
+                MCRowDivider()
                 HStack(spacing: MCSpacing.small) {
                     switch updaterViewModel.localSigningStatus.state {
                     case .notConfigured:
                         Button("updates.localSigning.enableButton") {
                             updaterViewModel.enableLocalSigning()
                         }
+                        .buttonStyle(.mcProminent)
                         .disabled(updaterViewModel.isUpdatingLocalSigning)
-                    case .certificateReadyNeedsResign:
+                    case .certificateReadyNeedsResign, .active:
                         Button("updates.localSigning.resignButton") {
                             updaterViewModel.resignInstalledApp()
                         }
+                        .buttonStyle(.mcSecondary)
                         .disabled(updaterViewModel.isUpdatingLocalSigning)
                         Spacer(minLength: 0)
                         Button("updates.localSigning.removeButton", role: .destructive) {
                             showRemoveLocalCertConfirm = true
                         }
-                        .disabled(updaterViewModel.isUpdatingLocalSigning)
-                    case .active:
-                        Button("updates.localSigning.resignButton") {
-                            updaterViewModel.resignInstalledApp()
-                        }
-                        .disabled(updaterViewModel.isUpdatingLocalSigning)
-                        Spacer(minLength: 0)
-                        Button("updates.localSigning.removeButton", role: .destructive) {
-                            showRemoveLocalCertConfirm = true
-                        }
+                        .buttonStyle(.mcSecondary)
                         .disabled(updaterViewModel.isUpdatingLocalSigning)
                     }
 
@@ -194,28 +200,25 @@ struct UpdateSettings: View {
                             .controlSize(.small)
                     }
                 }
+                .padding(.vertical, MCSpacing.xSmall)
 
                 if let msg = updaterViewModel.localSigningMessage, !msg.isEmpty {
-                    Label(
-                        msg,
+                    MCRowDivider()
+                    MCNoteRow(
+                        verbatim: msg,
+                        tone: updaterViewModel.localSigningMessageIsError ? .caution : .neutral,
                         systemImage: updaterViewModel.localSigningMessageIsError
                             ? "exclamationmark.triangle"
                             : "checkmark.circle"
                     )
-                    .font(.caption)
-                    .foregroundStyle(updaterViewModel.localSigningMessageIsError ? Color.orange : Color.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if updaterViewModel.localSigningRequiresRelaunch {
-                    Text("updates.localSigning.relaunchHint")
-                        .font(.caption)
-                        .foregroundStyle(Color.accentColor)
-                        .fixedSize(horizontal: false, vertical: true)
+                    MCRowDivider()
+                    MCNoteRow("updates.localSigning.relaunchHint", tone: .accent)
                 }
             }
         }
-        .formStyle(.grouped)
         .onAppear {
             updaterViewModel.refreshHomebrewEnvironment()
             updaterViewModel.refreshLocalSigningStatus()
@@ -244,14 +247,14 @@ struct UpdateSettings: View {
         }
     }
 
-    private var localSigningColor: Color {
+    private var localSigningTone: MCTone {
         switch updaterViewModel.localSigningStatus.state {
         case .active:
-            return .green
+            return .positive
         case .certificateReadyNeedsResign:
-            return .orange
+            return .caution
         case .notConfigured:
-            return .secondary
+            return .neutral
         }
     }
 }

@@ -27,6 +27,7 @@ private final class StudioFixture {
     let defaults: UserDefaults
     let deps: PlayCoverDependencies
     let navState = AppNavigationState()
+    let updaterVM = UpdaterViewModel()
     let apps: [PlayApp]
     private let tempDir: URL
     private let bundleIDs: [String]
@@ -98,6 +99,7 @@ private final class StudioFixture {
             .environment(deps.mcpPreferences)
             .environment(deps.mcpExtensionStore)
             .environment(deps.containerRuntime)
+            .environment(updaterVM)
             .environment(navState)
             .environment(\.locale, Locale(identifier: "en"))
     }
@@ -389,7 +391,8 @@ struct StudioUITests {
             ("module_network", .module(StudioNetworkWorkbenchModule.moduleID), .cards),
             ("module_diagnostics", .module(StudioDiagnosticsConsoleModule.moduleID), .cards),
             ("module_mcp", .module(StudioMCPServerModule.moduleID), .cards),
-            ("module_planned", .module("automation.bridge"), .cards)
+            ("module_planned", .module("automation.bridge"), .cards),
+            ("settings", .settings, .cards)
         ]
         for (name, destination, layout) in destinations {
             shell.navigate(to: destination, navState: fixture.navState)
@@ -444,7 +447,8 @@ struct StudioUITests {
             ("store", { shell.navigate(to: .store(nil), navState: fixture.navState) }),
             ("workbench", {
                 shell.openWorkbench(for: fixture.apps[2], tabID: ConfigPane.display.rawValue, navState: fixture.navState)
-            })
+            }),
+            ("settings", { shell.navigate(to: .settings, navState: fixture.navState) })
         ]
         for (name, configure) in cases {
             configure()
@@ -756,6 +760,46 @@ struct StudioUITests {
 
             await coordinator.terminateLibraryContainerApp(dedicatedApp)
             #expect(coordinator.container(for: dedicatedApp)?.state == .stopped)
+        }
+    }
+
+    @Test
+    func settingsLeftRailDestinationAndAllCategoriesRender() throws {
+        let fixture = try StudioFixture()
+        defer { fixture.cleanup() }
+        let shell = StudioShellState(userDefaults: fixture.defaults)
+        let registry = MCWorkspaceModuleRegistry.standard()
+
+        #expect(StudioRail.railID(for: .settings) == "settings")
+        #expect(StudioRail.destination(forRailID: "settings") == .settings)
+
+        fixture.navState.selectedAppID = fixture.apps[0].id
+        shell.navigate(to: .settings, navState: fixture.navState)
+        #expect(StudioDrawerSubject.resolve(shell: shell, navState: fixture.navState, apps: fixture.apps) == .none)
+        #expect(
+            StudioLocation.destinationTitle(.settings, registry: registry, locale: Locale(identifier: "en"))
+                == "Settings"
+        )
+
+        for category in StudioSettingsCategory.allCases {
+            for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                let view = fixture.inject(
+                    PlayCoverSettingsView(
+                        updaterViewModel: fixture.updaterVM,
+                        selectedCategory: .constant(category)
+                    )
+                )
+                let res = assertRendered(
+                    view,
+                    StudioRenderSpec(
+                        name: "settings_\(category.rawValue)_\(appearance.rawValue)",
+                        size: NSSize(width: 900, height: 680),
+                        appearance: appearance,
+                        delay: 0.35
+                    )
+                )
+                #expect(res.windowWidth <= 900.5, "Settings \(category.rawValue) overflowed width")
+            }
         }
     }
 

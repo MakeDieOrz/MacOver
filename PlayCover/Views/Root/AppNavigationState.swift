@@ -61,6 +61,13 @@ final class AppNavigationState {
     var isInstallContainerIPASheetShown: Bool = false
     var searchText: String = ""
     var pendingImportIPATrigger: UUID?
+    var pendingOpenSettingsTrigger: UUID?
+    var pendingSettingsCategory: String?
+
+    func requestOpenSettings(category: String? = nil) {
+        pendingSettingsCategory = category
+        pendingOpenSettingsTrigger = UUID()
+    }
 
     func openConfiguration(for app: PlayApp, pane: ConfigPane = .overview) {
         selectedAppID = app.id

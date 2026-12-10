@@ -45,67 +45,68 @@ struct IPASourceSettings: View {
     }
 
     var body: some View {
-        Form {
-            Section {
-                HStack(alignment: .top, spacing: 12) {
-                    List(storeVM.sourcesList, id: \.id, selection: $selected) { source in
-                        SourceView(source: source, isEnabled: source.isEnabled)
-                    }
-                    .listStyle(.bordered(alternatesRowBackgrounds: true))
-                    .frame(minHeight: 240)
-
-                    VStack(spacing: 8) {
-                        Button {
-                            addSourceSheet = true
-                        } label: {
-                            Text("preferences.button.addSource")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-
-                        Button(role: .destructive) {
-                            storeVM.deleteSource(&selected)
-                        } label: {
-                            Text("preferences.button.deleteSource")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .disabled(!hasSelection)
-
-                        Divider()
-                            .padding(.vertical, 4)
-
-                        Button {
-                            storeVM.moveSourceUp(&selected)
-                        } label: {
-                            Text("preferences.button.moveSourceUp")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .disabled(!hasSelection)
-
-                        Button {
-                            storeVM.moveSourceDown(&selected)
-                        } label: {
-                            Text("preferences.button.moveSourceDown")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .disabled(!hasSelection)
-
-                        Divider()
-                            .padding(.vertical, 4)
-
-                        Button {
-                            storeVM.resolveSources()
-                        } label: {
-                            Text("playapp.refreshSources")
-                                .frame(maxWidth: .infinity)
-                        }
-                    }
-                    .frame(width: 148)
+        MCSettingCard(titleKey: "preferences.tab.ipasource", systemImage: "list.bullet.rectangle") {
+            HStack(alignment: .top, spacing: MCSpacing.medium) {
+                List(storeVM.sourcesList, id: \.id, selection: $selected) { source in
+                    SourceView(source: source, isEnabled: source.isEnabled)
                 }
-                .padding(.vertical, 4)
+                .listStyle(.bordered(alternatesRowBackgrounds: true))
+                .frame(minHeight: 280)
+
+                VStack(spacing: MCSpacing.small) {
+                    Button {
+                        addSourceSheet = true
+                    } label: {
+                        Text("preferences.button.addSource")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.mcProminent)
+
+                    Button(role: .destructive) {
+                        storeVM.deleteSource(&selected)
+                    } label: {
+                        Text("preferences.button.deleteSource")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.mcSecondary)
+                    .disabled(!hasSelection)
+
+                    Divider()
+                        .padding(.vertical, MCSpacing.xxSmall)
+
+                    Button {
+                        storeVM.moveSourceUp(&selected)
+                    } label: {
+                        Text("preferences.button.moveSourceUp")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.mcSecondary)
+                    .disabled(!hasSelection)
+
+                    Button {
+                        storeVM.moveSourceDown(&selected)
+                    } label: {
+                        Text("preferences.button.moveSourceDown")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.mcSecondary)
+                    .disabled(!hasSelection)
+
+                    Divider()
+                        .padding(.vertical, MCSpacing.xxSmall)
+
+                    Button {
+                        storeVM.resolveSources()
+                    } label: {
+                        Text("playapp.refreshSources")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.mcSecondary)
+                }
+                .frame(width: 156)
             }
+            .padding(.top, MCSpacing.xSmall)
         }
-        .formStyle(.grouped)
         .sheet(isPresented: $addSourceSheet) {
             AddSourceView(addSourceSheet: $addSourceSheet)
                 .environment(storeVM)

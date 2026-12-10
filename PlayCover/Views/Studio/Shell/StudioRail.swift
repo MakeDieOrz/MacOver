@@ -12,6 +12,7 @@ struct StudioRail: View {
     @Environment(PlayCoverDependencies.self) private var dependencies
     @Environment(AppsVM.self) private var appsVM
     @Environment(AppNavigationState.self) private var navState
+    @Environment(UpdaterViewModel.self) private var updaterViewModel: UpdaterViewModel?
 
     @Bindable var shell: StudioShellState
     let registry: MCWorkspaceModuleRegistry
@@ -22,6 +23,7 @@ struct StudioRail: View {
         case .library: return "library"
         case .store: return "store"
         case .module(let moduleID): return "module:\(moduleID)"
+        case .settings: return "settings"
         }
     }
 
@@ -30,6 +32,7 @@ struct StudioRail: View {
         case "overview": return .overview
         case "library": return .library
         case "store": return .store(nil)
+        case "settings": return .settings
         default:
             guard railID.hasPrefix("module:") else { return nil }
             return .module(String(railID.dropFirst("module:".count)))
@@ -58,9 +61,22 @@ struct StudioRail: View {
                 badge: module.badge?(dependencies)
             )
         }
-        return modules.isEmpty
-            ? [workspace]
-            : [workspace, MCRailGroup(id: "modules", titleKey: MCSidebarSection.modules.titleKey, items: modules)]
+        let settingsBadge = updaterViewModel?.availableGitHubRelease != nil ? 1 : nil
+        let settingsGroup = MCRailGroup(id: "settings", titleKey: nil, items: [
+            MCRailItem(
+                id: "settings",
+                titleKey: "studio.rail.settings",
+                systemImage: "gearshape",
+                badge: settingsBadge,
+                badgeTone: .accent
+            )
+        ])
+        var result = [workspace]
+        if !modules.isEmpty {
+            result.append(MCRailGroup(id: "modules", titleKey: MCSidebarSection.modules.titleKey, items: modules))
+        }
+        result.append(settingsGroup)
+        return result
     }
 
     private var selection: Binding<String?> {
@@ -138,12 +154,6 @@ private struct StudioRailFooter: View {
             footerButton("checkmark.shield.fill", titleKey: runtimeKey, tint: runtimeTone.color) {
                 navState.isRuntimeSetupShown = true
             }
-            SettingsLink {
-                StudioRailFooterIcon(systemImage: "gearshape", tint: Color.primary.opacity(0.78))
-            }
-            .buttonStyle(.plain)
-            .help("studio.rail.settings")
-            .accessibilityLabel(Text("studio.rail.settings"))
         }
         .frame(maxWidth: .infinity)
         .task(id: navState.isRuntimeSetupShown) {

@@ -20,6 +20,7 @@ enum MCWorkspaceDestination: Hashable, Sendable {
     case library
     case store(UUID?)
     case module(String)
+    case settings
 }
 
 /// Sidebar sections a module can contribute to, in display order.

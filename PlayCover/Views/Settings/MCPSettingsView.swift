@@ -18,46 +18,54 @@ struct MCPSettingsView: View {
     var body: some View {
         @Bindable var prefs = mcpPreferences
 
-        Form {
-            Section("settings.mcp.serverSection") {
-                Toggle("settings.mcp.enableServer", isOn: Binding(
-                    get: { prefs.isEnabled },
-                    set: { mcpCoordinator.setEnabled($0) }
-                ))
-
-                LabeledContent("settings.mcp.statusLabel") {
+        MCMasonryLayout(minColumnWidth: 340, spacing: MCSpacing.large) {
+            MCSettingCard(
+                titleKey: "settings.mcp.serverSection",
+                subtitleKey: "settings.mcp.serverNote",
+                systemImage: "server.rack",
+                tone: mcpCoordinator.isRunning ? .positive : .neutral
+            ) {
+                MCToggleRow(
+                    titleKey: "settings.mcp.enableServer",
+                    isOn: Binding(
+                        get: { prefs.isEnabled },
+                        set: { mcpCoordinator.setEnabled($0) }
+                    )
+                )
+                MCRowDivider()
+                MCSettingRow("settings.mcp.statusLabel") {
                     if mcpCoordinator.isRunning, let port = mcpCoordinator.daemonPort {
                         Text("127.0.0.1:\(port)")
-                            .font(.callout.monospaced())
+                            .font(MCTypography.captionMono)
                             .foregroundStyle(.green)
                     } else {
                         Text("settings.mcp.statusStopped")
+                            .font(MCTypography.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
-
                 if !mcpCoordinator.connectedBridgeBundleIDs.isEmpty {
-                    LabeledContent("settings.mcp.connectedBridges") {
+                    MCRowDivider()
+                    MCSettingRow("settings.mcp.connectedBridges") {
                         Text(mcpCoordinator.connectedBridgeBundleIDs.joined(separator: ", "))
-                            .font(.callout.monospaced())
+                            .font(MCTypography.captionMono)
                             .foregroundStyle(.blue)
                     }
                 }
-
                 if let error = mcpCoordinator.lastError, !error.isEmpty {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.red)
+                    MCRowDivider()
+                    MCNoteRow(verbatim: error, tone: .critical)
                 }
-
-                Text("settings.mcp.serverNote")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
-            Section("settings.mcp.accessibilitySection") {
-                LabeledContent("settings.mcp.axPermission") {
-                    HStack(spacing: 10) {
+            MCSettingCard(
+                titleKey: "settings.mcp.accessibilitySection",
+                subtitleKey: "settings.mcp.axNote",
+                systemImage: "hand.raised",
+                tone: mcpCoordinator.axTrusted ? .positive : .caution
+            ) {
+                MCSettingRow("settings.mcp.axPermission") {
+                    HStack(spacing: MCSpacing.xSmall) {
                         Text(mcpCoordinator.axTrusted ? "settings.mcp.axGranted" : "settings.mcp.axNotGranted")
                             .fontWeight(.medium)
                             .foregroundStyle(mcpCoordinator.axTrusted ? .green : .orange)
@@ -66,47 +74,53 @@ struct MCPSettingsView: View {
                             Button("settings.mcp.grantAX") {
                                 _ = mcpCoordinator.refreshAXTrustStatus(prompt: true)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .buttonStyle(.mcProminent)
                         }
 
                         Button("settings.mcp.refresh") {
                             _ = mcpCoordinator.refreshAXTrustStatus(prompt: false)
                         }
-                        .controlSize(.small)
+                        .buttonStyle(.mcSecondary)
                     }
                 }
-
-                Button("settings.mcp.openSystemSettings") {
-                    if let url = URL(
-                        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-                    ) {
-                        NSWorkspace.shared.open(url)
+                MCRowDivider()
+                HStack {
+                    Button("settings.mcp.openSystemSettings") {
+                        if let url = URL(
+                            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+                        ) {
+                            NSWorkspace.shared.open(url)
+                        }
                     }
+                    .buttonStyle(.mcSecondary)
+                    Spacer(minLength: 0)
                 }
-                .controlSize(.small)
-
-                Text("settings.mcp.axNote")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .padding(.vertical, MCSpacing.xSmall)
 
                 if !mcpCoordinator.axTrusted {
-                    Text("settings.mcp.axResignHint")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    MCRowDivider()
+                    MCNoteRow("settings.mcp.axResignHint", tone: .neutral)
                 }
             }
 
-            Section("settings.mcp.securitySection") {
-                Toggle("settings.mcp.allowSensitiveHeaders", isOn: $prefs.allowSensitiveHeaders)
-                Text("settings.mcp.securityNote")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            MCSettingCard(
+                titleKey: "settings.mcp.securitySection",
+                subtitleKey: "settings.mcp.securityNote",
+                systemImage: "shield.lefthalf.filled"
+            ) {
+                MCToggleRow(
+                    titleKey: "settings.mcp.allowSensitiveHeaders",
+                    isOn: $prefs.allowSensitiveHeaders
+                )
             }
 
-            Section("settings.mcp.integrationSection") {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 12) {
+            MCSettingCard(
+                titleKey: "settings.mcp.integrationSection",
+                subtitleKey: "mcp.ext.console.quickStepsBody",
+                systemImage: "puzzlepiece.extension"
+            ) {
+                VStack(alignment: .leading, spacing: MCSpacing.small) {
+                    HStack(spacing: MCSpacing.small) {
                         Button {
                             copyMCPConfigToPasteboard()
                         } label: {
@@ -115,6 +129,7 @@ struct MCPSettingsView: View {
                                 systemImage: copiedConfig ? "checkmark" : "doc.on.doc"
                             )
                         }
+                        .buttonStyle(.mcSecondary)
 
                         Button {
                             copySkillPromptToPasteboard()
@@ -124,44 +139,42 @@ struct MCPSettingsView: View {
                                 systemImage: copiedSkillPrompt ? "checkmark" : "sparkles"
                             )
                         }
+                        .buttonStyle(.mcSecondary)
                     }
 
-                    HStack(spacing: 12) {
+                    HStack(spacing: MCSpacing.small) {
                         Button {
                             linkAgentSkill()
                         } label: {
                             Label("settings.mcp.linkSkill", systemImage: "link")
                         }
+                        .buttonStyle(.mcSecondary)
 
                         Button {
                             exportAgentPlugin()
                         } label: {
                             Label("settings.mcp.exportPlugin", systemImage: "square.and.arrow.up")
                         }
+                        .buttonStyle(.mcSecondary)
                     }
                 }
+                .padding(.vertical, MCSpacing.xSmall)
 
                 if let exportMessage {
-                    Text(exportMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    MCRowDivider()
+                    MCNoteRow(verbatim: exportMessage, tone: .info)
                 }
-
-                Text("mcp.ext.console.quickStepsBody")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Text("settings.mcp.skillSymlinkHint")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                MCRowDivider()
+                MCNoteRow("settings.mcp.skillSymlinkHint", tone: .neutral)
             }
 
-            Section("mcp.ext.console.title") {
-                LabeledContent("mcp.ext.settings.installedCount") {
+            MCSettingCard(titleKey: "mcp.ext.console.title", systemImage: "sparkles.rectangle.stack") {
+                MCSettingRow("mcp.ext.settings.installedCount") {
                     Text(verbatim: "\(extensionStore.sortedManifests.count) / \(extensionStore.totalCommandCount)")
-                        .font(.callout.monospacedDigit())
+                        .font(MCTypography.captionMono)
                 }
-                HStack(spacing: 12) {
+                MCRowDivider()
+                HStack(spacing: MCSpacing.small) {
                     Button {
                         MCPExtensionUIHelper.importExtension(for: nil, store: extensionStore) { result in
                             switch result {
@@ -177,6 +190,7 @@ struct MCPSettingsView: View {
                     } label: {
                         Label("mcp.ext.import", systemImage: "square.and.arrow.down")
                     }
+                    .buttonStyle(.mcSecondary)
 
                     Button {
                         try? FileManager.default.createDirectory(
@@ -187,15 +201,16 @@ struct MCPSettingsView: View {
                     } label: {
                         Label("mcp.ext.settings.openFolder", systemImage: "folder")
                     }
+                    .buttonStyle(.mcSecondary)
                 }
+                .padding(.top, MCSpacing.xSmall)
+
                 if let extImportMessage {
-                    Text(verbatim: extImportMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    MCRowDivider()
+                    MCNoteRow(verbatim: extImportMessage, tone: .info)
                 }
             }
         }
-        .formStyle(.grouped)
         .onAppear {
             _ = mcpCoordinator.refreshAXTrustStatus(prompt: false)
         }
@@ -230,7 +245,7 @@ struct MCPSettingsView: View {
             ]
         ]
         if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
-           let json = String(data: data, encoding: .utf8) {
+           let json = String(bytes: data, encoding: .utf8) {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(json, forType: .string)
             copyFeedbackResetTask?.cancel()

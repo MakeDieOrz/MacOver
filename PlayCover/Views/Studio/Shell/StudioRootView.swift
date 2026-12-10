@@ -54,7 +54,6 @@ struct StudioCanvas: View {
     @Environment(PlayCoverDependencies.self) private var dependencies
     @Environment(AppsVM.self) private var appsVM
     @Environment(AppNavigationState.self) private var navState
-    @Environment(\.openSettings) private var openSettings
     @Environment(\.locale) private var locale
 
     @Bindable var shell: StudioShellState
@@ -167,7 +166,7 @@ struct StudioCanvas: View {
             locale: locale,
             navigate: { shell.navigate(to: $0, navState: navState) },
             openApp: { shell.openWorkbench(for: $0, tabID: ConfigPane.overview.rawValue, navState: navState) },
-            openSettings: { openSettings() }
+            openSettings: { shell.navigate(to: .settings, navState: navState) }
         ))
     }
 
@@ -187,6 +186,7 @@ struct StudioCanvasContent: View {
     @Environment(PlayCoverDependencies.self) private var dependencies
     @Environment(AppsVM.self) private var appsVM
     @Environment(AppNavigationState.self) private var navState
+    @Environment(UpdaterViewModel.self) private var updaterViewModel: UpdaterViewModel?
 
     @Bindable var shell: StudioShellState
     let registry: MCWorkspaceModuleRegistry
@@ -211,6 +211,11 @@ struct StudioCanvasContent: View {
                     .id(sourceID)
             case .module(let moduleID):
                 moduleDetail(moduleID)
+            case .settings:
+                PlayCoverSettingsView(
+                    updaterViewModel: updaterViewModel,
+                    selectedCategory: $shell.settingsCategory
+                )
             }
         }
     }
@@ -262,6 +267,8 @@ enum StudioLocation {
         case .module(let moduleID):
             let key = registry.module(id: moduleID)?.titleKey ?? "studio.module.unavailable.title"
             return MCLocalizer.localized(key, locale: locale)
+        case .settings:
+            return MCLocalizer.localized("studio.rail.settings", locale: locale)
         }
     }
 

@@ -73,37 +73,6 @@ struct PlayCoverApp: App {
             }
         }
 
-        Settings {
-            if ProcessInfo.isRunningUnitTests {
-                EmptyView()
-            } else {
-                PlayCoverSettingsView(updaterViewModel: updaterViewModel)
-                    .onAppear {
-                        let appDelegate = self.appDelegate
-                        updaterViewModel.performUpdateTermination = {
-                            await appDelegate.terminateForHomebrewUpdateHandoff()
-                        }
-                    }
-                    .environment(deps)
-                    .environment(deps.appsVM)
-                    .environment(deps.storeVM)
-                    .environment(deps.keyCoverObservable)
-                    .environment(deps.keyCoverPreferences)
-                    .environment(deps.installPreferences)
-                    .environment(deps.uninstallPreferences)
-                    .environment(deps.urlObservable)
-                    .environment(deps.modifierKeyObserver)
-                    .environment(deps.mitmCoordinator)
-                    .environment(deps.mcpCoordinator)
-                    .environment(deps.mcpPreferences)
-                    .environment(deps.mcpExtensionStore)
-                    .environment(deps.containerRuntime)
-                    .environment(deps.lumineCoordinator)
-                    .environment(updaterViewModel)
-                    .environment(navState)
-            }
-        }
-
         MenuBarExtra(
             "MacOver",
             systemImage: "ipad.landscape",

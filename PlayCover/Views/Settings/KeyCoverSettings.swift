@@ -26,10 +26,14 @@ struct KeyCoverSettings: View {
 
     var body: some View {
         @Bindable var keyCoverPreferences = keyCoverPreferences
-        Form {
-            Section {
-                LabeledContent("keycover.status.title") {
-                    HStack(spacing: 10) {
+        MCMasonryLayout(minColumnWidth: 340, spacing: MCSpacing.large) {
+            MCSettingCard(
+                titleKey: "KeyCover",
+                systemImage: "key.fill",
+                tone: keyCoverObserved.keyCoverEnabled ? .positive : .neutral
+            ) {
+                MCSettingRow("keycover.status.title") {
+                    HStack(spacing: MCSpacing.small) {
                         Text(statusTextKey)
                             .fontWeight(.medium)
                             .foregroundStyle(keyCoverObserved.keyCoverEnabled ? .green : .secondary)
@@ -38,53 +42,62 @@ struct KeyCoverSettings: View {
                             Button("button.Reset") {
                                 keyCoverRemovalViewShown = true
                             }
+                            .buttonStyle(.mcSecondary)
                         } else {
                             Button("button.Enable") {
                                 keyCoverInitialSetupShown = true
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.mcProminent)
                         }
                     }
                 }
-
-                LabeledContent("keycover.status.chainCount") {
-                    HStack(spacing: 10) {
+                MCRowDivider()
+                MCSettingRow("keycover.status.chainCount") {
+                    HStack(spacing: MCSpacing.small) {
                         Text(String(
                             format: NSLocalizedString("keycover.status.unlockedCount %@ %@", comment: ""),
                             "\(keyCoverObserved.unlockedCount)",
                             "\(keyCoverObserved.keychains.count)"
                         ))
-                        .font(.callout.monospacedDigit())
+                        .font(MCTypography.captionMono)
                         .foregroundStyle(.secondary)
 
                         Button("keycover.button.lockAll") {
                             let runningIDs = dependencies.runningAppsMonitor.activeBundleIdentifiers
                             dependencies.keyCover.lockAllChainsAsync(excluding: runningIDs)
                         }
+                        .buttonStyle(.mcSecondary)
                         .disabled(!keyCoverObserved.keyCoverEnabled)
                     }
                 }
             }
 
-            Section {
-                Toggle("keycover.toggle.startupPrompt", isOn: $keyCoverPreferences.promptForKeyCoverPasswordAtLaunch)
-                    .help("keycover.toggle.startupPrompt.help")
+            MCSettingCard(titleKey: "settings.section.security", systemImage: "lock.shield") {
+                MCToggleRow(
+                    titleKey: "keycover.toggle.startupPrompt",
+                    isOn: $keyCoverPreferences.promptForKeyCoverPasswordAtLaunch
+                )
+                .help("keycover.toggle.startupPrompt.help")
+                MCRowDivider()
+                HStack(spacing: MCSpacing.small) {
+                    Button("keycover.button.changePassword") {
+                        keyCoverUpdatePasswordShown = true
+                    }
+                    .buttonStyle(.mcSecondary)
+                    .disabled(!keyCoverObserved.keyCoverEnabled)
 
-                Button("keycover.button.changePassword") {
-                    keyCoverUpdatePasswordShown = true
-                }
-                .disabled(!keyCoverObserved.keyCoverEnabled)
-            }
+                    Spacer(minLength: 0)
 
-            if keyCoverObserved.keyCoverEnabled {
-                Section {
-                    Button("keycover.forceReset.confirm", role: .destructive) {
-                        showForceResetAlert = true
+                    if keyCoverObserved.keyCoverEnabled {
+                        Button("keycover.forceReset.confirm", role: .destructive) {
+                            showForceResetAlert = true
+                        }
+                        .buttonStyle(.mcSecondary)
                     }
                 }
+                .padding(.top, MCSpacing.small)
             }
         }
-        .formStyle(.grouped)
         .sheet(isPresented: $keyCoverInitialSetupShown) {
             KeyCoverInitialSetupView(isPresented: $keyCoverInitialSetupShown)
                 .environment(dependencies)

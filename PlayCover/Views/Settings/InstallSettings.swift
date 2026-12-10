@@ -10,22 +10,33 @@ struct InstallSettings: View {
 
     var body: some View {
         @Bindable var installPreferences = installPreferences
-        Form {
-            Section {
-                Picker("settings.applicationCategoryType", selection: $installPreferences.defaultAppType) {
+        MCSettingCard(titleKey: "preferences.tab.install", systemImage: "arrow.down.app") {
+            MCSettingRow("settings.applicationCategoryType") {
+                Picker("", selection: $installPreferences.defaultAppType) {
                     ForEach(LSApplicationCategoryType.allCases, id: \.rawValue) { value in
                         Text(value.localizedName).tag(value)
                     }
                 }
-                Toggle("preferences.toggle.showAppStorePopup", isOn: $installPreferences.showAppStorePopup)
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: 200)
             }
-
-            Section {
-                Toggle("preferences.toggle.showInstallPopup", isOn: $installPreferences.showInstallPopup)
-                Toggle("preferences.toggle.alwaysInstallPlayTools", isOn: $installPreferences.alwaysInstallPlayTools)
-                    .disabled(installPreferences.showInstallPopup)
-            }
+            MCRowDivider()
+            MCToggleRow(
+                titleKey: "preferences.toggle.showAppStorePopup",
+                isOn: $installPreferences.showAppStorePopup
+            )
+            MCRowDivider()
+            MCToggleRow(
+                titleKey: "preferences.toggle.showInstallPopup",
+                isOn: $installPreferences.showInstallPopup
+            )
+            MCRowDivider()
+            MCToggleRow(
+                titleKey: "preferences.toggle.alwaysInstallPlayTools",
+                isOn: $installPreferences.alwaysInstallPlayTools,
+                isLocked: installPreferences.showInstallPopup
+            )
         }
-        .formStyle(.grouped)
     }
 }

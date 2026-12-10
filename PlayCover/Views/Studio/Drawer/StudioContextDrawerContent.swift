@@ -22,7 +22,7 @@ enum StudioDrawerSubject: Equatable {
 
     static func resolve(shell: StudioShellState, navState: AppNavigationState, apps: [PlayApp]) -> StudioDrawerSubject {
         // The App Stage already presents everything about its app, so the drawer stays out of the way.
-        if navState.configTargetID != nil {
+        if navState.configTargetID != nil || shell.destination == .settings {
             return .none
         }
         if case .store = shell.destination {

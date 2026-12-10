@@ -18,16 +18,14 @@ struct MacOverShellRouter: View {
     }
 }
 
-/// Sections appended to Settings ▸ General for Studio workspace slots.
+/// Cards appended to Settings ▸ General for Studio workspace slots.
 struct StudioGeneralSettingsSections: View {
     var registry: MCWorkspaceModuleRegistry = .shared
 
     var body: some View {
         ForEach(registry.settingsSlots) { slot in
-            Section {
+            MCSettingCard(titleKey: slot.titleKey, systemImage: slot.systemImage) {
                 slot.makeContent()
-            } header: {
-                Label(LocalizedStringKey(slot.titleKey), systemImage: slot.systemImage)
             }
         }
     }

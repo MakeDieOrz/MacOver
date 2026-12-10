@@ -65,6 +65,42 @@ enum StudioConfigureSection: String, CaseIterable, Hashable {
     }
 }
 
+enum StudioSettingsCategory: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case general
+    case apps
+    case sources
+    case runtime
+    case security
+    case mcp
+    case updates
+
+    var id: String { rawValue }
+
+    var titleKey: String {
+        switch self {
+        case .general: return "settings.tab.general"
+        case .apps: return "settings.section.apps"
+        case .sources: return "preferences.tab.ipasource"
+        case .runtime: return "settings.section.runtime"
+        case .security: return "settings.section.security"
+        case .mcp: return "settings.tab.mcp"
+        case .updates: return "preferences.tab.updates"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .general: return "gearshape"
+        case .apps: return "square.stack.3d.up"
+        case .sources: return "list.bullet.rectangle"
+        case .runtime: return "shippingbox.fill"
+        case .security: return "key.fill"
+        case .mcp: return "server.rack"
+        case .updates: return "arrow.down.circle"
+        }
+    }
+}
+
 enum StudioLibraryLayout: String, CaseIterable, Hashable {
     case cards
     case telemetry
@@ -127,6 +163,7 @@ final class StudioShellState {
     private static let drawerPinnedKey = "StudioDrawerPinned"
 
     var destination: MCWorkspaceDestination = .overview
+    var settingsCategory: StudioSettingsCategory = .general
     var libraryScope: String = StudioLibraryScope.all.rawValue
     /// Selected App Stage tab (see `StudioStageTabID`).
     var stageTabID: String = StudioStageTabID.run
@@ -181,7 +218,7 @@ final class StudioShellState {
             navState.sidebarDestination = .library
         case .store(let sourceID):
             navState.sidebarDestination = sourceID.map { .storeSource($0) } ?? .storeAll
-        case .overview, .module:
+        case .overview, .module, .settings:
             break
         }
     }

@@ -193,7 +193,8 @@ private struct StudioWorkspaceSettingsContent: View {
     @AppStorage(StudioWorkspaceSettingsKeys.hideDockWhenIdle) private var hideDockWhenIdle = false
 
     var body: some View {
-        Toggle("studio.settings.showPlanned", isOn: $showPlannedModules)
-        Toggle("studio.settings.hideDockWhenIdle", isOn: $hideDockWhenIdle)
+        MCToggleRow(titleKey: "studio.settings.showPlanned", isOn: $showPlannedModules)
+        MCRowDivider()
+        MCToggleRow(titleKey: "studio.settings.hideDockWhenIdle", isOn: $hideDockWhenIdle)
     }
 }

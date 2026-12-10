@@ -75,6 +75,14 @@ struct PlayCoverViewMenuView: Commands {
     let dependencies: PlayCoverDependencies
 
     var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button("studio.rail.settings", systemImage: "gearshape") {
+                NSApp.activate()
+                openWindow(id: "main")
+                navState.requestOpenSettings()
+            }
+            .keyboardShortcut(",", modifiers: .command)
+        }
         CommandGroup(replacing: .newItem) {}
         CommandGroup(after: .windowList) {
             Button("menubar.mainWindow", systemImage: "macwindow") {
