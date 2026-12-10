@@ -409,6 +409,14 @@ typedef struct {
 
 __attribute__((visibility("hidden"))) _Atomic uint64_t s_dyld_generation = 0;
 
+#define PT_DYLD_VTABLE_STATIC_CAP 8192U
+static _Atomic uint64_t s_dyld_vtable_seq = 0;
+static _Atomic uint32_t s_dyld_vtable_static_map[PT_DYLD_VTABLE_STATIC_CAP];
+static _Atomic uint32_t s_dyld_vtable_static_vcount = 0;
+static _Atomic uint64_t s_dyld_vtable_static_gen = UINT64_MAX;
+static _Atomic uint64_t s_dyld_vtable_static_reg_gen = UINT64_MAX;
+static _Atomic bool s_dyld_vtable_using_static = false;
+
 static pt_dyld_virtual_table_t s_dyld_vtable = {
     .lock = OS_UNFAIR_LOCK_INIT,
     .real_count = 0,
@@ -418,11 +426,28 @@ static pt_dyld_virtual_table_t s_dyld_vtable = {
     .virtual_to_real = NULL
 };
 
+static inline uint64_t pt_dyld_vtable_reg_tag(void) {
+    return (pt_hidden_registry_generation() << 1U) | (pt_is_compat13_7_active() ? 1ULL : 0ULL);
+}
+
+__attribute__((visibility("hidden"))) void pt_dyld_bump_generation(void) {
+    atomic_fetch_add_explicit(&s_dyld_generation, 1ULL, memory_order_acq_rel);
+}
+
 static void pt_dyld_vtable_refresh_locked(void) {
+    BOOL cb_ready = atomic_load_explicit(&s_dyld_master_callbacks_ready, memory_order_acquire);
     uint64_t cur_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
-    uint64_t cur_reg_gen = pt_hidden_registry_generation();
+    uint64_t cur_reg_gen = pt_dyld_vtable_reg_tag();
+    BOOL has_table = (s_dyld_vtable.virtual_to_real != NULL ||
+                      atomic_load_explicit(&s_dyld_vtable_using_static, memory_order_relaxed));
+    if (has_table &&
+        s_dyld_vtable.generation == cur_gen &&
+        s_dyld_vtable.reg_generation == cur_reg_gen &&
+        cb_ready) {
+        return;
+    }
     uint32_t cur_real = _dyld_image_count();
-    if (s_dyld_vtable.virtual_to_real != NULL &&
+    if (has_table &&
         s_dyld_vtable.generation == cur_gen &&
         s_dyld_vtable.reg_generation == cur_reg_gen &&
         cur_real == s_dyld_vtable.real_count) {
@@ -442,6 +467,26 @@ static void pt_dyld_vtable_refresh_locked(void) {
         }
         new_map[vcount++] = i;
     }
+    uint64_t cur_seq = atomic_load_explicit(&s_dyld_vtable_seq, memory_order_relaxed);
+    uint64_t odd_seq = (cur_seq + 1ULL) | 1ULL;
+    atomic_store_explicit(&s_dyld_vtable_seq, odd_seq, memory_order_release);
+    atomic_thread_fence(memory_order_release);
+    if (vcount <= PT_DYLD_VTABLE_STATIC_CAP) {
+        if (vcount > 0 && new_map != NULL) {
+            for (uint32_t i = 0; i < vcount; i++) {
+                atomic_store_explicit(&s_dyld_vtable_static_map[i], new_map[i], memory_order_relaxed);
+            }
+        }
+        atomic_store_explicit(&s_dyld_vtable_static_vcount, vcount, memory_order_relaxed);
+        atomic_store_explicit(&s_dyld_vtable_static_gen, cur_gen, memory_order_relaxed);
+        atomic_store_explicit(&s_dyld_vtable_static_reg_gen, cur_reg_gen, memory_order_relaxed);
+        atomic_store_explicit(&s_dyld_vtable_using_static, true, memory_order_relaxed);
+    } else {
+        atomic_store_explicit(&s_dyld_vtable_using_static, false, memory_order_relaxed);
+    }
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&s_dyld_vtable_seq, odd_seq + 1ULL, memory_order_release);
+
     free(s_dyld_vtable.virtual_to_real);
     s_dyld_vtable.virtual_to_real = new_map;
     s_dyld_vtable.real_count = cur_real;
@@ -454,6 +499,22 @@ __attribute__((visibility("hidden"))) uint32_t pt_dyld_virtual_count(void) {
     if (atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
         pt_ensure_dyld_master_callbacks();
     }
+    if (atomic_load_explicit(&s_dyld_master_callbacks_ready, memory_order_acquire)) {
+        uint64_t cur_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
+        uint64_t cur_reg_gen = pt_dyld_vtable_reg_tag();
+        uint64_t s1 = atomic_load_explicit(&s_dyld_vtable_seq, memory_order_acquire);
+        if ((s1 & 1ULL) == 0ULL && s1 != 0ULL &&
+            atomic_load_explicit(&s_dyld_vtable_using_static, memory_order_relaxed) &&
+            atomic_load_explicit(&s_dyld_vtable_static_gen, memory_order_relaxed) == cur_gen &&
+            atomic_load_explicit(&s_dyld_vtable_static_reg_gen, memory_order_relaxed) == cur_reg_gen) {
+            uint32_t vcount = atomic_load_explicit(&s_dyld_vtable_static_vcount, memory_order_relaxed);
+            atomic_thread_fence(memory_order_acquire);
+            uint64_t s2 = atomic_load_explicit(&s_dyld_vtable_seq, memory_order_acquire);
+            if (s1 == s2) {
+                return vcount;
+            }
+        }
+    }
     os_unfair_lock_lock(&s_dyld_vtable.lock);
     pt_dyld_vtable_refresh_locked();
     uint32_t vcount = s_dyld_vtable.virtual_count;
@@ -465,10 +526,33 @@ __attribute__((visibility("hidden"))) BOOL pt_dyld_virtual_to_real_index(uint32_
     if (atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
         pt_ensure_dyld_master_callbacks();
     }
+    if (out_real_idx != NULL && atomic_load_explicit(&s_dyld_master_callbacks_ready, memory_order_acquire)) {
+        uint64_t cur_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
+        uint64_t cur_reg_gen = pt_dyld_vtable_reg_tag();
+        uint64_t s1 = atomic_load_explicit(&s_dyld_vtable_seq, memory_order_acquire);
+        if ((s1 & 1ULL) == 0ULL && s1 != 0ULL &&
+            atomic_load_explicit(&s_dyld_vtable_using_static, memory_order_relaxed) &&
+            atomic_load_explicit(&s_dyld_vtable_static_gen, memory_order_relaxed) == cur_gen &&
+            atomic_load_explicit(&s_dyld_vtable_static_reg_gen, memory_order_relaxed) == cur_reg_gen) {
+            uint32_t vcount = atomic_load_explicit(&s_dyld_vtable_static_vcount, memory_order_relaxed);
+            BOOL valid = (virtual_idx < vcount && vcount <= PT_DYLD_VTABLE_STATIC_CAP);
+            uint32_t mapped = valid
+                ? atomic_load_explicit(&s_dyld_vtable_static_map[virtual_idx], memory_order_relaxed)
+                : 0U;
+            atomic_thread_fence(memory_order_acquire);
+            uint64_t s2 = atomic_load_explicit(&s_dyld_vtable_seq, memory_order_acquire);
+            if (s1 == s2) {
+                if (valid) {
+                    *out_real_idx = mapped;
+                }
+                return valid;
+            }
+        }
+    }
     os_unfair_lock_lock(&s_dyld_vtable.lock);
     pt_dyld_vtable_refresh_locked();
     BOOL valid = (virtual_idx < s_dyld_vtable.virtual_count && s_dyld_vtable.virtual_to_real != NULL);
-    if (valid) {
+    if (valid && out_real_idx != NULL) {
         *out_real_idx = s_dyld_vtable.virtual_to_real[virtual_idx];
     }
     os_unfair_lock_unlock(&s_dyld_vtable.lock);
@@ -824,14 +908,20 @@ BOOL pt_is_address_in_playtools(const void *addr) {
             pt_is_registered_hidden_module(path));
 }
 
-#define PT_REG_ORIG_CACHE_CAP 128U
+#define PT_REG_ORIG_CACHE_SLOTS 512U
 
-static os_unfair_lock s_reg_orig_cache_lock = OS_UNFAIR_LOCK_INIT;
-static struct {
-    const void *stripped_target;
-    const void *orig_ptr;
-} s_reg_orig_cache[PT_REG_ORIG_CACHE_CAP];
-static uint32_t s_reg_orig_cache_count = 0;
+typedef struct {
+    _Atomic(uintptr_t) key; // 0 = empty, 1 = writing, else stripped_target
+    _Atomic(uintptr_t) val; // 0 = NULL orig_ptr, else orig_ptr
+} pt_reg_orig_cache_slot_t;
+
+static pt_reg_orig_cache_slot_t s_reg_orig_cache[PT_REG_ORIG_CACHE_SLOTS];
+static _Atomic uint32_t s_reg_orig_cache_nonempty = 0;
+
+static inline size_t pt_reg_orig_cache_hash(uintptr_t key) {
+    uint64_t h = ((uint64_t)(key >> 2) * 11400714819323198485ULL);
+    return (size_t)((h >> 55) & (PT_REG_ORIG_CACHE_SLOTS - 1U));
+}
 
 __attribute__((visibility("hidden"))) const void *pt_resolve_interposed_target(const void *addr) {
     if (addr == NULL) {
@@ -847,35 +937,56 @@ __attribute__((visibility("hidden"))) const void *pt_resolve_interposed_target(c
     if (swizzled_orig != NULL) {
         return swizzled_orig;
     }
-    os_unfair_lock_lock(&s_reg_orig_cache_lock);
-    for (uint32_t i = 0; i < s_reg_orig_cache_count; i++) {
-        if (s_reg_orig_cache[i].stripped_target == stripped) {
-            const void *cached = s_reg_orig_cache[i].orig_ptr;
-            os_unfair_lock_unlock(&s_reg_orig_cache_lock);
-            return (cached != NULL) ? cached : addr;
+    uintptr_t skey = (uintptr_t)stripped;
+    if (skey > 1U && atomic_load_explicit(&s_reg_orig_cache_nonempty, memory_order_acquire) != 0U) {
+        size_t start = pt_reg_orig_cache_hash(skey);
+        for (size_t probe = 0; probe < PT_REG_ORIG_CACHE_SLOTS; probe++) {
+            size_t idx = (start + probe) & (PT_REG_ORIG_CACHE_SLOTS - 1U);
+            uintptr_t k = atomic_load_explicit(&s_reg_orig_cache[idx].key, memory_order_acquire);
+            while (k == 1U) {
+                k = atomic_load_explicit(&s_reg_orig_cache[idx].key, memory_order_acquire);
+            }
+            if (k == 0U) {
+                break;
+            }
+            if (k == skey) {
+                uintptr_t cached = atomic_load_explicit(&s_reg_orig_cache[idx].val, memory_order_relaxed);
+                return (cached != 0U) ? (const void *)cached : addr;
+            }
         }
     }
-    os_unfair_lock_unlock(&s_reg_orig_cache_lock);
 
     const char *reg_sym = pt_interpose_registry_symbol_for_target(stripped);
     if (reg_sym != NULL) {
         void *resolved = dlsym(RTLD_NEXT, reg_sym);
-        os_unfair_lock_lock(&s_reg_orig_cache_lock);
-        if (s_reg_orig_cache_count < PT_REG_ORIG_CACHE_CAP) {
-            BOOL dup = NO;
-            for (uint32_t i = 0; i < s_reg_orig_cache_count; i++) {
-                if (s_reg_orig_cache[i].stripped_target == stripped) {
-                    dup = YES;
+        if (skey > 1U) {
+            size_t start = pt_reg_orig_cache_hash(skey);
+            for (size_t probe = 0; probe < PT_REG_ORIG_CACHE_SLOTS; probe++) {
+                size_t idx = (start + probe) & (PT_REG_ORIG_CACHE_SLOTS - 1U);
+                for (;;) {
+                    uintptr_t k = atomic_load_explicit(&s_reg_orig_cache[idx].key, memory_order_acquire);
+                    if (k == 1U) {
+                        continue;
+                    }
+                    if (k == skey) {
+                        goto cache_done;
+                    }
+                    if (k == 0U) {
+                        uintptr_t expected = 0U;
+                        if (atomic_compare_exchange_strong_explicit(&s_reg_orig_cache[idx].key, &expected, (uintptr_t)1U,
+                                                                    memory_order_acq_rel, memory_order_acquire)) {
+                            atomic_store_explicit(&s_reg_orig_cache[idx].val, (uintptr_t)resolved, memory_order_relaxed);
+                            atomic_store_explicit(&s_reg_orig_cache[idx].key, skey, memory_order_release);
+                            atomic_store_explicit(&s_reg_orig_cache_nonempty, 1U, memory_order_release);
+                            goto cache_done;
+                        }
+                        continue;
+                    }
                     break;
                 }
             }
-            if (!dup) {
-                s_reg_orig_cache[s_reg_orig_cache_count].stripped_target = stripped;
-                s_reg_orig_cache[s_reg_orig_cache_count].orig_ptr = resolved;
-                s_reg_orig_cache_count++;
-            }
         }
-        os_unfair_lock_unlock(&s_reg_orig_cache_lock);
+    cache_done:
         if (resolved != NULL) {
             return resolved;
         }

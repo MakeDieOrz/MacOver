@@ -477,26 +477,27 @@ static int pt_dlopen_preflight_search_rpaths(const struct mach_header *mh,
 #define PT_EXPLICIT_FW_HANDLE_INIT_CAP 128U
 #define PT_EXPLICIT_FW_HANDLE_MAX_CAP 4096U
 
-typedef struct {
-    void *handle;
-    char path[PATH_MAX];
-} pt_explicit_fw_handle_entry_t;
-
 static os_unfair_lock s_explicit_fw_handle_lock = OS_UNFAIR_LOCK_INIT;
-static pt_explicit_fw_handle_entry_t *s_explicit_fw_handles = NULL;
+static void **s_explicit_fw_handle_ptrs = NULL;
+static char **s_explicit_fw_handle_paths = NULL;
 static uint32_t s_explicit_fw_handle_cap = 0;
 static uint32_t s_explicit_fw_handle_next = 0;
+static _Atomic uint32_t s_explicit_fw_handle_active = 0;
 
 static void pt_evict_explicit_framework_handle(void *handle) {
-    if (handle == NULL) {
+    if (handle == NULL || atomic_load_explicit(&s_explicit_fw_handle_active, memory_order_acquire) == 0U) {
         return;
     }
     os_unfair_lock_lock(&s_explicit_fw_handle_lock);
-    if (s_explicit_fw_handles != NULL) {
+    if (s_explicit_fw_handle_ptrs != NULL) {
         for (uint32_t i = 0; i < s_explicit_fw_handle_cap; i++) {
-            if (s_explicit_fw_handles[i].handle == handle) {
-                s_explicit_fw_handles[i].handle = NULL;
-                s_explicit_fw_handles[i].path[0] = '\0';
+            if (s_explicit_fw_handle_ptrs[i] == handle) {
+                s_explicit_fw_handle_ptrs[i] = NULL;
+                if (s_explicit_fw_handle_paths[i] != NULL) {
+                    free(s_explicit_fw_handle_paths[i]);
+                    s_explicit_fw_handle_paths[i] = NULL;
+                    atomic_fetch_sub_explicit(&s_explicit_fw_handle_active, 1U, memory_order_release);
+                }
             }
         }
     }
@@ -516,21 +517,29 @@ static void pt_record_explicit_framework_handle(void *handle,
                          strstr(resolved_path, "/System.framework/") == NULL);
     os_unfair_lock_lock(&s_explicit_fw_handle_lock);
     if (!is_framework) {
-        if (s_explicit_fw_handles != NULL) {
+        if (s_explicit_fw_handle_ptrs != NULL) {
             for (uint32_t i = 0; i < s_explicit_fw_handle_cap; i++) {
-                if (s_explicit_fw_handles[i].handle == handle) {
-                    s_explicit_fw_handles[i].handle = NULL;
-                    s_explicit_fw_handles[i].path[0] = '\0';
+                if (s_explicit_fw_handle_ptrs[i] == handle) {
+                    s_explicit_fw_handle_ptrs[i] = NULL;
+                    if (s_explicit_fw_handle_paths[i] != NULL) {
+                        free(s_explicit_fw_handle_paths[i]);
+                        s_explicit_fw_handle_paths[i] = NULL;
+                        atomic_fetch_sub_explicit(&s_explicit_fw_handle_active, 1U, memory_order_release);
+                    }
                 }
             }
         }
         os_unfair_lock_unlock(&s_explicit_fw_handle_lock);
         return;
     }
-    if (s_explicit_fw_handles == NULL) {
-        s_explicit_fw_handles = (pt_explicit_fw_handle_entry_t *)calloc(
-            PT_EXPLICIT_FW_HANDLE_INIT_CAP, sizeof(pt_explicit_fw_handle_entry_t));
-        if (s_explicit_fw_handles == NULL) {
+    if (s_explicit_fw_handle_ptrs == NULL) {
+        s_explicit_fw_handle_ptrs = (void **)calloc(PT_EXPLICIT_FW_HANDLE_INIT_CAP, sizeof(void *));
+        s_explicit_fw_handle_paths = (char **)calloc(PT_EXPLICIT_FW_HANDLE_INIT_CAP, sizeof(char *));
+        if (s_explicit_fw_handle_ptrs == NULL || s_explicit_fw_handle_paths == NULL) {
+            free(s_explicit_fw_handle_ptrs);
+            free(s_explicit_fw_handle_paths);
+            s_explicit_fw_handle_ptrs = NULL;
+            s_explicit_fw_handle_paths = NULL;
             os_unfair_lock_unlock(&s_explicit_fw_handle_lock);
             return;
         }
@@ -542,12 +551,20 @@ static void pt_record_explicit_framework_handle(void *handle,
     }
     uint32_t free_slot = s_explicit_fw_handle_cap;
     for (uint32_t i = 0; i < s_explicit_fw_handle_cap; i++) {
-        if (s_explicit_fw_handles[i].handle == handle) {
-            strlcpy(s_explicit_fw_handles[i].path, resolved_path, sizeof(s_explicit_fw_handles[i].path));
+        if (s_explicit_fw_handle_ptrs[i] == handle) {
+            char *dup = strdup(resolved_path);
+            if (dup != NULL) {
+                BOOL was_null = (s_explicit_fw_handle_paths[i] == NULL);
+                free(s_explicit_fw_handle_paths[i]);
+                s_explicit_fw_handle_paths[i] = dup;
+                if (was_null) {
+                    atomic_fetch_add_explicit(&s_explicit_fw_handle_active, 1U, memory_order_release);
+                }
+            }
             os_unfair_lock_unlock(&s_explicit_fw_handle_lock);
             return;
         }
-        if (s_explicit_fw_handles[i].handle == NULL && free_slot == s_explicit_fw_handle_cap) {
+        if (s_explicit_fw_handle_ptrs[i] == NULL && free_slot == s_explicit_fw_handle_cap) {
             free_slot = i;
         }
     }
@@ -557,13 +574,19 @@ static void pt_record_explicit_framework_handle(void *handle,
             new_cap = PT_EXPLICIT_FW_HANDLE_MAX_CAP;
         }
         if (new_cap > s_explicit_fw_handle_cap) {
-            pt_explicit_fw_handle_entry_t *grown = (pt_explicit_fw_handle_entry_t *)realloc(
-                s_explicit_fw_handles, (size_t)new_cap * sizeof(pt_explicit_fw_handle_entry_t));
-            if (grown != NULL) {
-                memset(grown + s_explicit_fw_handle_cap,
-                       0,
-                       (size_t)(new_cap - s_explicit_fw_handle_cap) * sizeof(pt_explicit_fw_handle_entry_t));
-                s_explicit_fw_handles = grown;
+            void **grown_ptrs = (void **)realloc(s_explicit_fw_handle_ptrs, (size_t)new_cap * sizeof(void *));
+            char **grown_paths = (char **)realloc(s_explicit_fw_handle_paths, (size_t)new_cap * sizeof(char *));
+            if (grown_ptrs != NULL) {
+                memset(grown_ptrs + s_explicit_fw_handle_cap, 0,
+                       (size_t)(new_cap - s_explicit_fw_handle_cap) * sizeof(void *));
+                s_explicit_fw_handle_ptrs = grown_ptrs;
+            }
+            if (grown_paths != NULL) {
+                memset(grown_paths + s_explicit_fw_handle_cap, 0,
+                       (size_t)(new_cap - s_explicit_fw_handle_cap) * sizeof(char *));
+                s_explicit_fw_handle_paths = grown_paths;
+            }
+            if (grown_ptrs != NULL && grown_paths != NULL) {
                 free_slot = s_explicit_fw_handle_cap;
                 s_explicit_fw_handle_cap = new_cap;
             }
@@ -579,21 +602,30 @@ static void pt_record_explicit_framework_handle(void *handle,
         slot = s_explicit_fw_handle_next % cap;
         s_explicit_fw_handle_next = (slot + 1U) % cap;
     }
-    s_explicit_fw_handles[slot].handle = handle;
-    strlcpy(s_explicit_fw_handles[slot].path, resolved_path, sizeof(s_explicit_fw_handles[slot].path));
+    char *dup = strdup(resolved_path);
+    if (dup != NULL) {
+        BOOL was_empty = (s_explicit_fw_handle_paths[slot] == NULL);
+        free(s_explicit_fw_handle_paths[slot]);
+        s_explicit_fw_handle_ptrs[slot] = handle;
+        s_explicit_fw_handle_paths[slot] = dup;
+        if (was_empty) {
+            atomic_fetch_add_explicit(&s_explicit_fw_handle_active, 1U, memory_order_release);
+        }
+    }
     os_unfair_lock_unlock(&s_explicit_fw_handle_lock);
 }
 
 static BOOL pt_lookup_explicit_framework_handle_path(void *handle, char *out_buf, size_t out_cap) {
-    if (handle == NULL || out_buf == NULL || out_cap == 0) {
+    if (handle == NULL || out_buf == NULL || out_cap == 0 ||
+        atomic_load_explicit(&s_explicit_fw_handle_active, memory_order_acquire) == 0U) {
         return NO;
     }
     BOOL found = NO;
     os_unfair_lock_lock(&s_explicit_fw_handle_lock);
-    if (s_explicit_fw_handles != NULL) {
+    if (s_explicit_fw_handle_ptrs != NULL && s_explicit_fw_handle_paths != NULL) {
         for (uint32_t i = 0; i < s_explicit_fw_handle_cap; i++) {
-            if (s_explicit_fw_handles[i].handle == handle && s_explicit_fw_handles[i].path[0] != '\0') {
-                strlcpy(out_buf, s_explicit_fw_handles[i].path, out_cap);
+            if (s_explicit_fw_handle_ptrs[i] == handle && s_explicit_fw_handle_paths[i] != NULL) {
+                strlcpy(out_buf, s_explicit_fw_handle_paths[i], out_cap);
                 found = YES;
                 break;
             }
@@ -607,6 +639,7 @@ static int pt_dlclose(void *handle) {
     int rc = dlclose(handle);
     if (rc == 0 && handle != NULL) {
         pt_evict_explicit_framework_handle(handle);
+        pt_dyld_bump_generation();
     }
     return rc;
 }
@@ -954,7 +987,23 @@ static BOOL pt_swift_qualified_token_is_hidden(const char *tok, size_t len) {
     return NO;
 }
 
-static BOOL pt_should_hide_swift_metadata_ptr_depth(const void *meta, int depth) {
+#define PT_SWIFT_META_CACHE_SIZE 4096U
+#define PT_SWIFT_PROTO_CACHE_SIZE 2048U
+#define PT_SWIFT_WT_CACHE_SIZE 4096U
+
+static _Atomic uint64_t s_swift_meta_hide_cache[PT_SWIFT_META_CACHE_SIZE];
+static _Atomic uint64_t s_swift_proto_hide_cache[PT_SWIFT_PROTO_CACHE_SIZE];
+static _Atomic uint64_t s_swift_wt_hide_cache[PT_SWIFT_WT_CACHE_SIZE];
+
+static inline uint64_t pt_swift_cache_gen_tag(void) {
+    uint64_t dyld_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
+    uint64_t reg_gen = pt_hidden_registry_generation();
+    uint64_t heap_gen = pt_hidden_heap_cls_generation();
+    return ((dyld_gen * 1315423911ULL) + (reg_gen * 2654435761ULL) +
+            (heap_gen * 2246822519ULL) + (pt_is_compat13_7_active() ? 0x8000ULL : 0ULL)) & 0xFFFFULL;
+}
+
+static BOOL pt_should_hide_swift_metadata_ptr_uncached(const void *meta, int depth) {
     if (depth > 4 || meta == NULL || (((uintptr_t)meta & 0x7U) != 0) || !pt_is_valid_user_pointer(meta)) {
         return NO;
     }
@@ -982,7 +1031,7 @@ static BOOL pt_should_hide_swift_metadata_ptr_depth(const void *meta, int depth)
         memcpy(&instance_meta, (const uint8_t *)meta + sizeof(uintptr_t), sizeof(instance_meta));
         if (instance_meta != NULL && (((uintptr_t)instance_meta & 0x7U) == 0) &&
             pt_is_valid_user_pointer(instance_meta)) {
-            return pt_should_hide_swift_metadata_ptr_depth(instance_meta, depth + 1);
+            return pt_should_hide_swift_metadata_ptr_uncached(instance_meta, depth + 1);
         }
     }
     if (img != NULL && !pt_is_system_or_playtools_caller(meta)) {
@@ -1026,27 +1075,85 @@ static BOOL pt_should_hide_swift_metadata_ptr_depth(const void *meta, int depth)
     return NO;
 }
 
-static BOOL pt_should_hide_swift_metadata_ptr(const void *meta) {
-    return pt_should_hide_swift_metadata_ptr_depth(meta, 0);
+static BOOL pt_should_hide_swift_metadata_ptr_with_gen(const void *meta, uint64_t gen) {
+    if (meta == NULL || (((uintptr_t)meta & 0x7U) != 0) || !pt_is_valid_user_pointer(meta)) {
+        return NO;
+    }
+    uintptr_t mkey = (uintptr_t)meta;
+    BOOL cacheable = ((mkey >> 48) == 0ULL && (mkey & 0x7U) == 0ULL);
+    size_t slot = 0U;
+    uint64_t tag_prefix = 0ULL;
+    if (cacheable) {
+        slot = (size_t)(((mkey >> 3) * 11400714819323198485ULL) >> 52) & (PT_SWIFT_META_CACHE_SIZE - 1U);
+        tag_prefix = (gen << 48) | (uint64_t)mkey;
+        uint64_t entry = atomic_load_explicit(&s_swift_meta_hide_cache[slot], memory_order_relaxed);
+        if ((entry & ~0x3ULL) == tag_prefix && (entry & 0x1ULL) != 0ULL) {
+            return ((entry & 0x2ULL) != 0ULL);
+        }
+    }
+    BOOL hide = pt_should_hide_swift_metadata_ptr_uncached(meta, 0);
+    if (cacheable) {
+        uint64_t val = tag_prefix | (hide ? 0x3ULL : 0x1ULL);
+        atomic_store_explicit(&s_swift_meta_hide_cache[slot], val, memory_order_relaxed);
+    }
+    return hide;
 }
 
-static BOOL pt_is_swift_type_lookup_app_caller(const void *ret_addr) {
+static BOOL pt_should_hide_swift_metadata_ptr(const void *meta) {
+    return pt_should_hide_swift_metadata_ptr_with_gen(meta, pt_swift_cache_gen_tag());
+}
+
+static _Thread_local uintptr_t s_tls_swift_stack_bot = 0;
+static _Thread_local uintptr_t s_tls_swift_stack_top = 0;
+
+#define PT_SWIFT_CALLER_IMG_CACHE_SIZE 256U
+static _Atomic uint64_t s_swift_caller_img_cache[PT_SWIFT_CALLER_IMG_CACHE_SIZE];
+
+static BOOL pt_is_libswift_or_usr_lib_addr(const void *stripped_addr) {
+    uintptr_t akey = (uintptr_t)stripped_addr;
+    if (stripped_addr != NULL && (akey >> 48) == 0ULL && (akey & 0x3U) == 0ULL) {
+        uint64_t dyld_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire) & 0xFFFFULL;
+        uint64_t tag_prefix = (dyld_gen << 48) | (uint64_t)akey;
+        size_t slot = (size_t)(((akey >> 2) * 11400714819323198485ULL) >> 56) & (PT_SWIFT_CALLER_IMG_CACHE_SIZE - 1U);
+        uint64_t entry = atomic_load_explicit(&s_swift_caller_img_cache[slot], memory_order_relaxed);
+        if ((entry & ~0x3ULL) == tag_prefix && (entry & 0x1ULL) != 0ULL) {
+            return ((entry & 0x2ULL) != 0ULL);
+        }
+        const char *img0 = dyld_image_path_containing_address(stripped_addr);
+        BOOL is_sys_swift = (img0 != NULL && (strncmp(img0, "/usr/lib/", 9) == 0 || strstr(img0, "libswift") != NULL));
+        atomic_store_explicit(&s_swift_caller_img_cache[slot],
+                              tag_prefix | (is_sys_swift ? 0x3ULL : 0x1ULL),
+                              memory_order_relaxed);
+        return is_sys_swift;
+    }
+    const char *img0 = dyld_image_path_containing_address(stripped_addr);
+    return (img0 != NULL && (strncmp(img0, "/usr/lib/", 9) == 0 || strstr(img0, "libswift") != NULL));
+}
+
+static BOOL pt_is_swift_type_lookup_app_caller(const void *ret_addr, uintptr_t start_fp) {
     if (pt_is_in_internal_scope() || pt_is_address_in_playtools(ret_addr)) {
         return NO;
     }
     if (!pt_is_effective_system_or_playtools_caller(ret_addr)) {
         return YES;
     }
-    const char *img0 = dyld_image_path_containing_address(pt_strip_code_ptr(ret_addr));
-    if (img0 == NULL || (strstr(img0, "libswift") == NULL && strncmp(img0, "/usr/lib/", 9) != 0)) {
+    if (!pt_is_libswift_or_usr_lib_addr(pt_strip_code_ptr(ret_addr))) {
         return NO;
     }
 #if defined(__arm64__) || defined(__aarch64__)
-    pthread_t self = pthread_self();
-    uintptr_t stack_top = (self != NULL) ? (uintptr_t)pthread_get_stackaddr_np(self) : 0;
-    size_t stack_sz = (self != NULL) ? pthread_get_stacksize_np(self) : 0;
-    uintptr_t stack_bot = (stack_top > stack_sz && stack_sz > 0) ? (stack_top - stack_sz) : 0;
-    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    if (s_tls_swift_stack_top == 0) {
+        pthread_t self = pthread_self();
+        if (self != NULL) {
+            uintptr_t stop = (uintptr_t)pthread_get_stackaddr_np(self);
+            size_t ssize = pthread_get_stacksize_np(self);
+            s_tls_swift_stack_bot = (stop > ssize && ssize > 0) ? (stop - ssize) : 0;
+            s_tls_swift_stack_top = stop;
+        }
+    }
+    uintptr_t stack_top = s_tls_swift_stack_top;
+    uintptr_t stack_bot = s_tls_swift_stack_bot;
+    uintptr_t fp = start_fp != 0U ? start_fp : (uintptr_t)__builtin_frame_address(0);
+    BOOL seen_outside_playtools = NO;
     for (int depth = 0; depth < PT_MAX_CALLER_UNWIND_DEPTH; depth++) {
         if (stack_top < 16 || fp < stack_bot || fp + 16 > stack_top || (fp & 0x7) != 0) {
             break;
@@ -1055,10 +1162,14 @@ static BOOL pt_is_swift_type_lookup_app_caller(const void *ret_addr) {
         const void *lr = pt_strip_return_addr(((const uintptr_t *)fp)[1]);
         if (lr != NULL) {
             if (pt_is_address_in_playtools(lr)) {
-                return NO;
-            }
-            if (!pt_is_system_or_playtools_caller(lr)) {
-                return YES;
+                if (seen_outside_playtools) {
+                    return NO;
+                }
+            } else {
+                seen_outside_playtools = YES;
+                if (!pt_is_system_or_playtools_caller(lr)) {
+                    return YES;
+                }
             }
         }
         if (next_fp <= fp) {
@@ -1066,16 +1177,37 @@ static BOOL pt_is_swift_type_lookup_app_caller(const void *ret_addr) {
         }
         fp = next_fp;
     }
+#else
+    (void)start_fp;
 #endif
     return NO;
 }
 
-static BOOL pt_should_hide_swift_type_lookup(const char *typeNameStart,
-                                              size_t typeNameLength,
-                                              const void *caller) {
-    return (pt_is_bypass_enabled() &&
-            pt_is_hidden_swift_mangled_type_name(typeNameStart, typeNameLength) &&
-            pt_is_swift_type_lookup_app_caller(caller));
+static BOOL pt_should_hide_swift_type_lookup_cached(const char *typeNameStart,
+                                                      size_t typeNameLength,
+                                                      const void *caller,
+                                                      uintptr_t start_fp,
+                                                      int *inoutAppCaller) {
+    if (!pt_is_bypass_enabled() || !pt_is_hidden_swift_mangled_type_name(typeNameStart, typeNameLength)) {
+        return NO;
+    }
+    if (*inoutAppCaller < 0) {
+        *inoutAppCaller = pt_is_swift_type_lookup_app_caller(caller, start_fp) ? 1 : 0;
+    }
+    return (*inoutAppCaller != 0);
+}
+
+static BOOL pt_should_hide_returned_swift_metadata_cached(const void *meta,
+                                                          const void *caller,
+                                                          uintptr_t start_fp,
+                                                          int *inoutAppCaller) {
+    if (meta == NULL || !pt_is_bypass_enabled()) {
+        return NO;
+    }
+    if (*inoutAppCaller < 0) {
+        *inoutAppCaller = pt_is_swift_type_lookup_app_caller(caller, start_fp) ? 1 : 0;
+    }
+    return (*inoutAppCaller != 0 && pt_should_hide_swift_metadata_ptr(meta));
 }
 
 static const void *pt_swift_getTypeByMangledNameInContext(const char *typeNameStart,
@@ -1084,14 +1216,14 @@ static const void *pt_swift_getTypeByMangledNameInContext(const char *typeNameSt
                                                          const void * const *genericArgs)
     __attribute__((swiftcall)) {
     const void *caller = __builtin_return_address(0);
-    if (pt_should_hide_swift_type_lookup(typeNameStart, typeNameLength, caller) ||
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    int appCaller = -1;
+    if (pt_should_hide_swift_type_lookup_cached(typeNameStart, typeNameLength, caller, fp, &appCaller) ||
         &swift_getTypeByMangledNameInContext == NULL) {
         return NULL;
     }
     const void *meta = swift_getTypeByMangledNameInContext(typeNameStart, typeNameLength, context, genericArgs);
-    if (meta != NULL && pt_is_bypass_enabled() &&
-        pt_is_swift_type_lookup_app_caller(caller) &&
-        pt_should_hide_swift_metadata_ptr(meta)) {
+    if (pt_should_hide_returned_swift_metadata_cached(meta, caller, fp, &appCaller)) {
         return NULL;
     }
     return meta;
@@ -1103,14 +1235,14 @@ static const void *pt_swift_getTypeByMangledNameInContext2(const char *typeNameS
                                                           const void * const *genericArgs)
     __attribute__((swiftcall)) {
     const void *caller = __builtin_return_address(0);
-    if (pt_should_hide_swift_type_lookup(typeNameStart, typeNameLength, caller) ||
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    int appCaller = -1;
+    if (pt_should_hide_swift_type_lookup_cached(typeNameStart, typeNameLength, caller, fp, &appCaller) ||
         &swift_getTypeByMangledNameInContext2 == NULL) {
         return NULL;
     }
     const void *meta = swift_getTypeByMangledNameInContext2(typeNameStart, typeNameLength, context, genericArgs);
-    if (meta != NULL && pt_is_bypass_enabled() &&
-        pt_is_swift_type_lookup_app_caller(caller) &&
-        pt_should_hide_swift_metadata_ptr(meta)) {
+    if (pt_should_hide_returned_swift_metadata_cached(meta, caller, fp, &appCaller)) {
         return NULL;
     }
     return meta;
@@ -1123,7 +1255,9 @@ static const void *pt_swift_getTypeByMangledNameInContextInMetadataState(size_t 
                                                                         const void * const *genericArgs)
     __attribute__((swiftcall)) {
     const void *caller = __builtin_return_address(0);
-    if (pt_should_hide_swift_type_lookup(typeNameStart, typeNameLength, caller) ||
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    int appCaller = -1;
+    if (pt_should_hide_swift_type_lookup_cached(typeNameStart, typeNameLength, caller, fp, &appCaller) ||
         &swift_getTypeByMangledNameInContextInMetadataState == NULL) {
         return NULL;
     }
@@ -1132,9 +1266,7 @@ static const void *pt_swift_getTypeByMangledNameInContextInMetadataState(size_t 
                                                                           typeNameLength,
                                                                           context,
                                                                           genericArgs);
-    if (meta != NULL && pt_is_bypass_enabled() &&
-        pt_is_swift_type_lookup_app_caller(caller) &&
-        pt_should_hide_swift_metadata_ptr(meta)) {
+    if (pt_should_hide_returned_swift_metadata_cached(meta, caller, fp, &appCaller)) {
         return NULL;
     }
     return meta;
@@ -1147,7 +1279,9 @@ static const void *pt_swift_getTypeByMangledNameInContextInMetadataState2(size_t
                                                                          const void * const *genericArgs)
     __attribute__((swiftcall)) {
     const void *caller = __builtin_return_address(0);
-    if (pt_should_hide_swift_type_lookup(typeNameStart, typeNameLength, caller) ||
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    int appCaller = -1;
+    if (pt_should_hide_swift_type_lookup_cached(typeNameStart, typeNameLength, caller, fp, &appCaller) ||
         &swift_getTypeByMangledNameInContextInMetadataState2 == NULL) {
         return NULL;
     }
@@ -1156,9 +1290,7 @@ static const void *pt_swift_getTypeByMangledNameInContextInMetadataState2(size_t
                                                                            typeNameLength,
                                                                            context,
                                                                            genericArgs);
-    if (meta != NULL && pt_is_bypass_enabled() &&
-        pt_is_swift_type_lookup_app_caller(caller) &&
-        pt_should_hide_swift_metadata_ptr(meta)) {
+    if (pt_should_hide_returned_swift_metadata_cached(meta, caller, fp, &appCaller)) {
         return NULL;
     }
     return meta;
@@ -1170,7 +1302,9 @@ static const void *pt_swift_getTypeByMangledNameInEnvironment(const char *typeNa
                                                               const void * const *genericArgs)
     __attribute__((swiftcall)) {
     const void *caller = __builtin_return_address(0);
-    if (pt_should_hide_swift_type_lookup(typeNameStart, typeNameLength, caller) ||
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    int appCaller = -1;
+    if (pt_should_hide_swift_type_lookup_cached(typeNameStart, typeNameLength, caller, fp, &appCaller) ||
         &swift_getTypeByMangledNameInEnvironment == NULL) {
         return NULL;
     }
@@ -1178,9 +1312,7 @@ static const void *pt_swift_getTypeByMangledNameInEnvironment(const char *typeNa
                                                               typeNameLength,
                                                               environment,
                                                               genericArgs);
-    if (meta != NULL && pt_is_bypass_enabled() &&
-        pt_is_swift_type_lookup_app_caller(caller) &&
-        pt_should_hide_swift_metadata_ptr(meta)) {
+    if (pt_should_hide_returned_swift_metadata_cached(meta, caller, fp, &appCaller)) {
         return NULL;
     }
     return meta;
@@ -1193,7 +1325,9 @@ static const void *pt_swift_getTypeByMangledNameInEnvironmentInMetadataState(siz
                                                                              const void * const *genericArgs)
     __attribute__((swiftcall)) {
     const void *caller = __builtin_return_address(0);
-    if (pt_should_hide_swift_type_lookup(typeNameStart, typeNameLength, caller) ||
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    int appCaller = -1;
+    if (pt_should_hide_swift_type_lookup_cached(typeNameStart, typeNameLength, caller, fp, &appCaller) ||
         &swift_getTypeByMangledNameInEnvironmentInMetadataState == NULL) {
         return NULL;
     }
@@ -1202,9 +1336,7 @@ static const void *pt_swift_getTypeByMangledNameInEnvironmentInMetadataState(siz
                                                                              typeNameLength,
                                                                              environment,
                                                                              genericArgs);
-    if (meta != NULL && pt_is_bypass_enabled() &&
-        pt_is_swift_type_lookup_app_caller(caller) &&
-        pt_should_hide_swift_metadata_ptr(meta)) {
+    if (pt_should_hide_returned_swift_metadata_cached(meta, caller, fp, &appCaller)) {
         return NULL;
     }
     return meta;
@@ -1218,7 +1350,9 @@ static const void *pt_swift_getTypeByMangledName(size_t metadataState,
                                                  void *substWitnessTable)
     __attribute__((swiftcall)) {
     const void *caller = __builtin_return_address(0);
-    if (pt_should_hide_swift_type_lookup(typeNameStart, typeNameLength, caller) ||
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    int appCaller = -1;
+    if (pt_should_hide_swift_type_lookup_cached(typeNameStart, typeNameLength, caller, fp, &appCaller) ||
         &swift_getTypeByMangledName == NULL) {
         return NULL;
     }
@@ -1228,18 +1362,13 @@ static const void *pt_swift_getTypeByMangledName(size_t metadataState,
                                                   origGenericArgs,
                                                   substGenericParam,
                                                   substWitnessTable);
-    if (meta != NULL && pt_is_bypass_enabled() &&
-        pt_is_swift_type_lookup_app_caller(caller) &&
-        pt_should_hide_swift_metadata_ptr(meta)) {
+    if (pt_should_hide_returned_swift_metadata_cached(meta, caller, fp, &appCaller)) {
         return NULL;
     }
     return meta;
 }
 
-static BOOL pt_should_hide_swift_protocol_descriptor(const void *protocol) {
-    if (protocol == NULL || (((uintptr_t)protocol & 0x3U) != 0) || !pt_is_valid_user_pointer(protocol)) {
-        return NO;
-    }
+static BOOL pt_should_hide_swift_protocol_descriptor_uncached(const void *protocol) {
     const struct mach_header *mh = dyld_image_header_containing_address(protocol);
     const char *img = dyld_image_path_containing_address(protocol);
     if ((mh != NULL && pt_is_hidden_dyld_image_header(mh)) ||
@@ -1281,59 +1410,118 @@ static BOOL pt_should_hide_swift_protocol_descriptor(const void *protocol) {
             strcmp(pbuf, "DurationProtocol") == 0);
 }
 
-static BOOL pt_swift_conformsToProtocol_should_hide_input(const void *type,
-                                                          const void *protocol,
-                                                          const void *caller) {
-    if (!pt_is_bypass_enabled() || !pt_is_swift_type_lookup_app_caller(caller)) {
+static BOOL pt_should_hide_swift_protocol_descriptor_with_gen(const void *protocol, uint64_t gen) {
+    if (protocol == NULL || (((uintptr_t)protocol & 0x3U) != 0) || !pt_is_valid_user_pointer(protocol)) {
         return NO;
     }
-    return (pt_should_hide_swift_metadata_ptr(type) ||
-            pt_should_hide_swift_protocol_descriptor(protocol));
-}
-
-static const void *pt_swift_conformsToProtocol_filter_wt(const void *wt, const void *caller) {
-    if (wt != NULL && pt_is_bypass_enabled() && pt_is_swift_type_lookup_app_caller(caller)) {
-        const struct mach_header *wmh = dyld_image_header_containing_address(wt);
-        const char *wimg = dyld_image_path_containing_address(wt);
-        if ((wmh != NULL && pt_is_hidden_dyld_image_header(wmh)) ||
-            (wimg != NULL && pt_should_hide_dyld_image(wimg))) {
-            return NULL;
+    uintptr_t pkey = (uintptr_t)protocol;
+    BOOL cacheable = ((pkey >> 48) == 0ULL && (pkey & 0x3U) == 0ULL);
+    size_t slot = 0U;
+    uint64_t tag_prefix = 0ULL;
+    if (cacheable) {
+        slot = (size_t)(((pkey >> 2) * 11400714819323198485ULL) >> 53) & (PT_SWIFT_PROTO_CACHE_SIZE - 1U);
+        tag_prefix = (gen << 48) | (uint64_t)pkey;
+        uint64_t entry = atomic_load_explicit(&s_swift_proto_hide_cache[slot], memory_order_relaxed);
+        if ((entry & ~0x3ULL) == tag_prefix && (entry & 0x1ULL) != 0ULL) {
+            return ((entry & 0x2ULL) != 0ULL);
         }
     }
-    return wt;
+    BOOL hide = pt_should_hide_swift_protocol_descriptor_uncached(protocol);
+    if (cacheable) {
+        uint64_t val = tag_prefix | (hide ? 0x3ULL : 0x1ULL);
+        atomic_store_explicit(&s_swift_proto_hide_cache[slot], val, memory_order_relaxed);
+    }
+    return hide;
+}
+
+static BOOL pt_swift_wt_is_hidden_with_gen(const void *wt, uint64_t gen) {
+    if (wt == NULL) {
+        return NO;
+    }
+    uintptr_t wkey = (uintptr_t)wt;
+    BOOL cacheable = ((wkey >> 48) == 0ULL && (wkey & 0x3U) == 0ULL);
+    size_t slot = 0U;
+    uint64_t tag_prefix = 0ULL;
+    if (cacheable) {
+        slot = (size_t)(((wkey >> 2) * 11400714819323198485ULL) >> 52) & (PT_SWIFT_WT_CACHE_SIZE - 1U);
+        tag_prefix = (gen << 48) | (uint64_t)wkey;
+        uint64_t entry = atomic_load_explicit(&s_swift_wt_hide_cache[slot], memory_order_relaxed);
+        if ((entry & ~0x3ULL) == tag_prefix && (entry & 0x1ULL) != 0ULL) {
+            return ((entry & 0x2ULL) != 0ULL);
+        }
+    }
+    const struct mach_header *wmh = dyld_image_header_containing_address(wt);
+    const char *wimg = dyld_image_path_containing_address(wt);
+    BOOL hide = ((wmh != NULL && pt_is_hidden_dyld_image_header(wmh)) ||
+                 (wimg != NULL && pt_should_hide_dyld_image(wimg)));
+    if (cacheable) {
+        uint64_t val = tag_prefix | (hide ? 0x3ULL : 0x1ULL);
+        atomic_store_explicit(&s_swift_wt_hide_cache[slot], val, memory_order_relaxed);
+    }
+    return hide;
 }
 
 static const void *pt_swift_conformsToProtocol(const void *type, const void *protocol) {
     if (&swift_conformsToProtocol == NULL) {
         return NULL;
     }
-    const void *caller = __builtin_return_address(0);
-    if (pt_swift_conformsToProtocol_should_hide_input(type, protocol, caller)) {
+    BOOL appCaller = (pt_is_bypass_enabled() &&
+                      pt_is_swift_type_lookup_app_caller(__builtin_return_address(0), (uintptr_t)__builtin_frame_address(0)));
+    uint64_t gen = 0ULL;
+    if (appCaller) {
+        gen = pt_swift_cache_gen_tag();
+        if (pt_should_hide_swift_metadata_ptr_with_gen(type, gen) ||
+            pt_should_hide_swift_protocol_descriptor_with_gen(protocol, gen)) {
+            return NULL;
+        }
+    }
+    const void *wt = swift_conformsToProtocol(type, protocol);
+    if (appCaller && wt != NULL && pt_swift_wt_is_hidden_with_gen(wt, gen)) {
         return NULL;
     }
-    return pt_swift_conformsToProtocol_filter_wt(swift_conformsToProtocol(type, protocol), caller);
+    return wt;
 }
 
 static const void *pt_swift_conformsToProtocol2(const void *type, const void *protocol) {
     if (&swift_conformsToProtocol2 == NULL) {
         return NULL;
     }
-    const void *caller = __builtin_return_address(0);
-    if (pt_swift_conformsToProtocol_should_hide_input(type, protocol, caller)) {
+    BOOL appCaller = (pt_is_bypass_enabled() &&
+                      pt_is_swift_type_lookup_app_caller(__builtin_return_address(0), (uintptr_t)__builtin_frame_address(0)));
+    uint64_t gen = 0ULL;
+    if (appCaller) {
+        gen = pt_swift_cache_gen_tag();
+        if (pt_should_hide_swift_metadata_ptr_with_gen(type, gen) ||
+            pt_should_hide_swift_protocol_descriptor_with_gen(protocol, gen)) {
+            return NULL;
+        }
+    }
+    const void *wt = swift_conformsToProtocol2(type, protocol);
+    if (appCaller && wt != NULL && pt_swift_wt_is_hidden_with_gen(wt, gen)) {
         return NULL;
     }
-    return pt_swift_conformsToProtocol_filter_wt(swift_conformsToProtocol2(type, protocol), caller);
+    return wt;
 }
 
 static const void *pt_swift_conformsToProtocolCommon(const void *type, const void *protocol) {
     if (&swift_conformsToProtocolCommon == NULL) {
         return NULL;
     }
-    const void *caller = __builtin_return_address(0);
-    if (pt_swift_conformsToProtocol_should_hide_input(type, protocol, caller)) {
+    BOOL appCaller = (pt_is_bypass_enabled() &&
+                      pt_is_swift_type_lookup_app_caller(__builtin_return_address(0), (uintptr_t)__builtin_frame_address(0)));
+    uint64_t gen = 0ULL;
+    if (appCaller) {
+        gen = pt_swift_cache_gen_tag();
+        if (pt_should_hide_swift_metadata_ptr_with_gen(type, gen) ||
+            pt_should_hide_swift_protocol_descriptor_with_gen(protocol, gen)) {
+            return NULL;
+        }
+    }
+    const void *wt = swift_conformsToProtocolCommon(type, protocol);
+    if (appCaller && wt != NULL && pt_swift_wt_is_hidden_with_gen(wt, gen)) {
         return NULL;
     }
-    return pt_swift_conformsToProtocol_filter_wt(swift_conformsToProtocolCommon(type, protocol), caller);
+    return wt;
 }
 
 static const void *pt_swift_conformsToProtocolWithExecutionContext(const void *type,
@@ -1342,12 +1530,21 @@ static const void *pt_swift_conformsToProtocolWithExecutionContext(const void *t
     if (&swift_conformsToProtocolWithExecutionContext == NULL) {
         return NULL;
     }
-    const void *caller = __builtin_return_address(0);
-    if (pt_swift_conformsToProtocol_should_hide_input(type, protocol, caller)) {
+    BOOL appCaller = (pt_is_bypass_enabled() &&
+                      pt_is_swift_type_lookup_app_caller(__builtin_return_address(0), (uintptr_t)__builtin_frame_address(0)));
+    uint64_t gen = 0ULL;
+    if (appCaller) {
+        gen = pt_swift_cache_gen_tag();
+        if (pt_should_hide_swift_metadata_ptr_with_gen(type, gen) ||
+            pt_should_hide_swift_protocol_descriptor_with_gen(protocol, gen)) {
+            return NULL;
+        }
+    }
+    const void *wt = swift_conformsToProtocolWithExecutionContext(type, protocol, ctx);
+    if (appCaller && wt != NULL && pt_swift_wt_is_hidden_with_gen(wt, gen)) {
         return NULL;
     }
-    return pt_swift_conformsToProtocol_filter_wt(
-        swift_conformsToProtocolWithExecutionContext(type, protocol, ctx), caller);
+    return wt;
 }
 
 static BOOL pt_is_hidden_swift_type_cstr(const char *buf, size_t len) {
@@ -1396,7 +1593,8 @@ static BOOL pt_swift_string_is_hidden_type(uint64_t w0, uint64_t w1) {
 
 static const void *pt_swift_typeByName(uint64_t w0, uint64_t w1) __attribute__((swiftcall)) {
     const void *caller = __builtin_return_address(0);
-    BOOL appCaller = (pt_is_bypass_enabled() && pt_is_swift_type_lookup_app_caller(caller));
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    BOOL appCaller = (pt_is_bypass_enabled() && pt_is_swift_type_lookup_app_caller(caller, fp));
     if (appCaller && pt_swift_string_is_hidden_type(w0, w1)) {
         return NULL;
     }
@@ -1440,6 +1638,64 @@ static BOOL pt_is_internal_automation_reg_symbol(const char *symbol) {
             strcmp(symbol, "pt_consume_automation_bootstrap") == 0);
 }
 
+static BOOL pt_is_compat13_hidden_swift_dlsym_symbol(const char *symbol) {
+    if (symbol[0] != '$' || symbol[1] != 's') {
+        return NO;
+    }
+    switch (symbol[2]) {
+    case '7':
+        if (!PT_HAS_PREFIX_LIT(symbol + 3, "SwiftUI")) {
+            return NO;
+        }
+        return PT_HAS_PREFIX_LIT(symbol + 10, "10LazyVStack") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "12ProgressView") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "10LazyHStack") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "9LazyVGrid") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "9LazyHGrid") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "10TextEditor") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "11ColorPicker") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "10AsyncImage") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "15NavigationStack") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "19NavigationSplitViewV") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "4GridV") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "7GridRowV") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "10AppStorage") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "11StateObject") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "12SceneStorage") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "12ScaledMetric") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "3AppP") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "5SceneP") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "11WindowGroupV") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "6CanvasV") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "12TimelineViewV") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "5LabelV") ||
+               PT_HAS_PREFIX_LIT(symbol + 10, "4LinkV");
+    case '1':
+        return PT_HAS_PREFIX_LIT(symbol, "$s10Foundation16AttributedString") ||
+               PT_HAS_PREFIX_LIT(symbol, "$s10Foundation11FormatStyle") ||
+               PT_HAS_PREFIX_LIT(symbol, "$s10Foundation10Morphology") ||
+               PT_HAS_PREFIX_LIT(symbol, "$s17_StringProcessing") ||
+               PT_HAS_PREFIX_LIT(symbol, "$s11Observation") ||
+               PT_HAS_PREFIX_LIT(symbol, "$s12_Concurrency");
+    case '8':
+        return PT_HAS_PREFIX_LIT(symbol, "$s8StoreKit7Product") ||
+               PT_HAS_PREFIX_LIT(symbol, "$s8StoreKit11Transaction");
+    case 's':
+        return PT_HAS_PREFIX_LIT(symbol, "$ss8DurationV") ||
+               PT_HAS_PREFIX_LIT(symbol, "$ss15ContinuousClockV") ||
+               PT_HAS_PREFIX_LIT(symbol, "$ss15SuspendingClockV") ||
+               PT_HAS_PREFIX_LIT(symbol, "$ss8SendableP");
+    case 'S':
+        return PT_HAS_PREFIX_LIT(symbol, "$sScT");
+    case '2':
+        return PT_HAS_PREFIX_LIT(symbol, "$s22UniformTypeIdentifiers6UTType");
+    case '5':
+        return PT_HAS_PREFIX_LIT(symbol, "$s5OSLog6Logger");
+    default:
+        return NO;
+    }
+}
+
 static void *pt_dlsym(void *handle, const char *symbol) {
     if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
         return dlsym(handle, symbol);
@@ -1476,45 +1732,7 @@ static void *pt_dlsym(void *handle, const char *symbol) {
                 return NULL;
             }
         } else if (pt_is_hidden_macos_only_dlsym_symbol(symbol) ||
-                   (pt_is_compat13_7_active() &&
-                    (PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI10LazyVStack") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI12ProgressView") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI10LazyHStack") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI9LazyVGrid") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI9LazyHGrid") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI10TextEditor") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI11ColorPicker") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI10AsyncImage") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI15NavigationStack") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI19NavigationSplitViewV") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI4GridV") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI7GridRowV") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI10AppStorage") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI11StateObject") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI12SceneStorage") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI12ScaledMetric") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI3AppP") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI5SceneP") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI11WindowGroupV") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI6CanvasV") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI12TimelineViewV") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI5LabelV") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s7SwiftUI4LinkV") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s10Foundation16AttributedString") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s10Foundation11FormatStyle") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s10Foundation10Morphology") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s8StoreKit7Product") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s8StoreKit11Transaction") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s17_StringProcessing") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s11Observation") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$ss8DurationV") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$ss15ContinuousClockV") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$ss15SuspendingClockV") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$ss8SendableP") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$sScT") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s12_Concurrency") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s22UniformTypeIdentifiers6UTType") ||
-                     PT_HAS_PREFIX_LIT(symbol, "$s5OSLog6Logger")))) {
+                   (pt_is_compat13_7_active() && pt_is_compat13_hidden_swift_dlsym_symbol(symbol))) {
             PT_DEBUG_TRACE("dyld", "hid macOS-only symbol=%s", symbol);
             pt_set_synthetic_dlerror("symbol not found");
             return NULL;
@@ -1598,12 +1816,12 @@ static void *pt_dlsym(void *handle, const char *symbol) {
     }
     if (sym != NULL && app_caller) {
         const void *target_sym = pt_resolve_interposed_target(sym);
-        Dl_info sym_info = {0};
-        BOOL has_sym_info = (dladdr(target_sym, &sym_info) != 0 && sym_info.dli_fname != NULL);
+        const char *sym_fname = dyld_image_path_containing_address(target_sym);
+        BOOL has_sym_info = (sym_fname != NULL);
         if (target_sym == sym) {
             BOOL cf_carboncore_bridge = (has_sym_info && handle != NULL && handle != RTLD_DEFAULT &&
                                          handle != RTLD_NEXT && handle != RTLD_MAIN_ONLY && handle != RTLD_SELF &&
-                                         pt_is_carboncore_framework_path_cstr(sym_info.dli_fname) &&
+                                         pt_is_carboncore_framework_path_cstr(sym_fname) &&
                                          pt_is_cf_internal_carboncore_caller(caller));
             const struct mach_header *sym_hdr = dyld_image_header_containing_address(target_sym);
             if (!cf_carboncore_bridge && sym_hdr != NULL && pt_is_hidden_dyld_image_header(sym_hdr)) {
@@ -1612,8 +1830,8 @@ static void *pt_dlsym(void *handle, const char *symbol) {
                 return NULL;
             }
             if (!cf_carboncore_bridge && has_sym_info &&
-                (pt_is_hidden_dyld_image_name(sym_info.dli_fname) ||
-                 pt_is_post13_7_hidden_framework_path(sym_info.dli_fname))) {
+                (pt_is_hidden_dyld_image_name(sym_fname) ||
+                 pt_is_post13_7_hidden_framework_path(sym_fname))) {
                 PT_DEBUG_TRACE("dyld", "hid dlsym symbol=%s", symbol != NULL ? symbol : "<null>");
                 pt_set_synthetic_dlerror("symbol not found");
                 return NULL;
@@ -1623,8 +1841,8 @@ static void *pt_dlsym(void *handle, const char *symbol) {
             handle != NULL && handle != RTLD_DEFAULT && handle != RTLD_NEXT &&
             handle != RTLD_MAIN_ONLY && handle != RTLD_SELF &&
             symbol != NULL &&
-            (strncmp(sym_info.dli_fname, "/usr/lib/system/", 16) == 0 ||
-             strcmp(sym_info.dli_fname, "/usr/lib/libSystem.B.dylib") == 0)) {
+            (strncmp(sym_fname, "/usr/lib/system/", 16) == 0 ||
+             strcmp(sym_fname, "/usr/lib/libSystem.B.dylib") == 0)) {
             char opened_path[PATH_MAX];
             if (pt_lookup_explicit_framework_handle_path(handle, opened_path, sizeof(opened_path))) {
                 void *first_h = dlopen(opened_path, RTLD_LAZY | RTLD_NOLOAD | RTLD_FIRST);

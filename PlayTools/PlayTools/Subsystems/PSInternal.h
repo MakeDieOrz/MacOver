@@ -50,6 +50,20 @@ typedef struct {
     Class dispatched_cls;
 } ps_swizzle_active_frame_t;
 
+#define PS_IMP_INLINE_CACHE_SLOTS 4U
+
+typedef struct {
+    _Atomic(uintptr_t) key_cls;
+    _Atomic(uintptr_t) matched_cls;
+    _Atomic(uintptr_t) orig_imp;
+} ps_imp_inline_cache_slot_t;
+
+typedef struct {
+    _Atomic uint32_t seq;
+    _Atomic uint32_t count;
+    ps_imp_inline_cache_slot_t slots[PS_IMP_INLINE_CACHE_SLOTS];
+} ps_imp_inline_cache_t;
+
 __attribute__((visibility("hidden")))
 @interface PlayShadowLoader : NSObject
 @end
@@ -238,8 +252,19 @@ __attribute__((visibility("hidden"))) void ps_swizzle_class_method(Class cls, SE
 __attribute__((visibility("hidden"))) void ps_replace_class_method(Class cls, SEL origSelector, SEL newSelector);
 __attribute__((visibility("hidden"))) void ps_install_nsobject_reflection_hooks(void);
 __attribute__((visibility("hidden"))) IMP ps_lookup_orig_imp_and_push(os_unfair_lock *lock, CFMutableDictionaryRef dict, id self, BOOL *outPushed);
+__attribute__((visibility("hidden"))) IMP ps_lookup_orig_imp_cached_and_push(os_unfair_lock *lock,
+                                                                         CFMutableDictionaryRef dict,
+                                                                         ps_imp_inline_cache_t *cache,
+                                                                         id self,
+                                                                         BOOL *outPushed);
 __attribute__((visibility("hidden"))) void ps_pop_orig_imp_frame(BOOL pushed);
 __attribute__((visibility("hidden"))) void ps_swizzle_class_sel_storing_imp(os_unfair_lock *lock, CFMutableDictionaryRef *dictPtr, Class cls, SEL origSel, SEL hookSel);
+__attribute__((visibility("hidden"))) void ps_swizzle_class_sel_storing_imp_cached(os_unfair_lock *lock,
+                                                                                  CFMutableDictionaryRef *dictPtr,
+                                                                                  ps_imp_inline_cache_t *cache,
+                                                                                  Class cls,
+                                                                                  SEL origSel,
+                                                                                  SEL hookSel);
 __attribute__((visibility("hidden"))) BOOL ps_class_defines_instance_method(Class cls, SEL sel);
 
 // PTFSVirtualizerObjC exports

@@ -224,10 +224,10 @@ _Static_assert(sizeof(pt_telemetry_shm_v1_t) == PT_TELEMETRY_SHM_SIZE, "pt_telem
 
 typedef struct {
     _Alignas(128) _Atomic uint64_t c[PT_SHIELD_PROBE_COUNT];
+    _Atomic uint64_t flush_tick;
 } pt_shield_shard_t;
 
 extern __attribute__((visibility("hidden"))) pt_shield_shard_t s_pt_shield_shards[PT_SHIELD_SHARD_WAYS];
-extern __attribute__((visibility("hidden"))) _Atomic uint64_t s_pt_shield_flush_tick;
 
 __attribute__((visibility("hidden"))) void pt_telemetry_maybe_flush_on_hit(void);
 
@@ -241,7 +241,7 @@ static inline void pt_shield_hit(pt_shield_probe_id_t id) {
 #endif
     uint32_t shard = (uint32_t)(((tp >> 6) ^ (tp >> 14)) & (PT_SHIELD_SHARD_WAYS - 1U));
     atomic_fetch_add_explicit(&s_pt_shield_shards[shard].c[(uint32_t)id], 1ULL, memory_order_relaxed);
-    uint64_t tick = atomic_fetch_add_explicit(&s_pt_shield_flush_tick, 1ULL, memory_order_relaxed);
+    uint64_t tick = atomic_fetch_add_explicit(&s_pt_shield_shards[shard].flush_tick, 1ULL, memory_order_relaxed);
     if ((tick & 15ULL) == 15ULL) {
         pt_telemetry_maybe_flush_on_hit();
     }

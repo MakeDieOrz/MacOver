@@ -156,6 +156,7 @@ static SCNetworkReachabilityRef pt_SCNetworkReachabilityCreateWithName(
 
 typedef struct {
     BOOL active;
+    BOOL prev_tls_cwd;
     int dirfd;
     int saved_fd;
     int (*fn_pthread_fchdir)(int);
@@ -194,6 +195,27 @@ static os_unfair_lock s_unix_rel_sock_lock = OS_UNFAIR_LOCK_INIT;
 static pt_unix_rel_sock_entry_t s_unix_rel_sock_table[PT_UNIX_REL_SOCK_SLOTS];
 static uint64_t s_unix_rel_sock_seq = 0;
 static _Atomic int s_unix_sock_tracked_count = 0;
+static _Atomic uint64_t s_unix_sock_fd_bitmap[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+static _Atomic uint32_t s_unix_sock_high_count = 0U;
+
+static void pt_unix_recompute_fd_bitmap_locked(void) {
+    uint64_t bits[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+    uint32_t high = 0U;
+    for (size_t i = 0; i < PT_UNIX_REL_SOCK_SLOTS; i++) {
+        const pt_unix_rel_sock_entry_t *e = &s_unix_rel_sock_table[i];
+        if (e->in_use && e->fd >= 0) {
+            if ((unsigned int)e->fd < 256U) {
+                bits[(unsigned int)e->fd >> 6U] |= (1ULL << ((unsigned int)e->fd & 63U));
+            } else {
+                high++;
+            }
+        }
+    }
+    for (size_t w = 0; w < 4U; w++) {
+        atomic_store_explicit(&s_unix_sock_fd_bitmap[w], bits[w], memory_order_release);
+    }
+    atomic_store_explicit(&s_unix_sock_high_count, high, memory_order_release);
+}
 
 #define PT_MITM_PEER_SLOTS 256U
 
@@ -210,6 +232,27 @@ static os_unfair_lock s_mitm_peer_lock = OS_UNFAIR_LOCK_INIT;
 static pt_mitm_peer_entry_t s_mitm_peer_table[PT_MITM_PEER_SLOTS];
 static uint64_t s_mitm_peer_seq = 0;
 static _Atomic int s_mitm_peer_tracked_count = 0;
+static _Atomic uint64_t s_mitm_peer_fd_bitmap[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+static _Atomic uint32_t s_mitm_peer_high_count = 0U;
+
+static void pt_mitm_recompute_fd_bitmap_locked(void) {
+    uint64_t bits[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+    uint32_t high = 0U;
+    for (size_t i = 0; i < PT_MITM_PEER_SLOTS; i++) {
+        const pt_mitm_peer_entry_t *e = &s_mitm_peer_table[i];
+        if (e->in_use && e->fd >= 0) {
+            if ((unsigned int)e->fd < 256U) {
+                bits[(unsigned int)e->fd >> 6U] |= (1ULL << ((unsigned int)e->fd & 63U));
+            } else {
+                high++;
+            }
+        }
+    }
+    for (size_t w = 0; w < 4U; w++) {
+        atomic_store_explicit(&s_mitm_peer_fd_bitmap[w], bits[w], memory_order_release);
+    }
+    atomic_store_explicit(&s_mitm_peer_high_count, high, memory_order_release);
+}
 
 static BOOL s_recent_dns_has_v4 = NO;
 static struct sockaddr_in s_recent_dns_v4;
@@ -301,6 +344,7 @@ typedef struct {
 static os_unfair_lock s_dns_host_cache_lock = OS_UNFAIR_LOCK_INIT;
 static pt_net_dns_host_entry_t s_dns_host_cache[PT_NET_DNS_HOST_CACHE_SLOTS];
 static uint32_t s_dns_host_cache_cursor = 0U;
+static _Atomic uint32_t s_dns_host_cache_count = 0U;
 
 static void pt_net_cache_dns_addrinfo(const char *hostname, const struct addrinfo *res) {
     if (hostname == NULL || hostname[0] == '\0' || res == NULL) {
@@ -354,6 +398,10 @@ static void pt_net_cache_dns_addrinfo(const char *hostname, const struct addrinf
         if (dst == NULL) {
             dst = &s_dns_host_cache[s_dns_host_cache_cursor % PT_NET_DNS_HOST_CACHE_SLOTS];
             s_dns_host_cache_cursor = (s_dns_host_cache_cursor + 1U) % PT_NET_DNS_HOST_CACHE_SLOTS;
+            uint32_t cur_cnt = atomic_load_explicit(&s_dns_host_cache_count, memory_order_relaxed);
+            if (cur_cnt < PT_NET_DNS_HOST_CACHE_SLOTS) {
+                atomic_store_explicit(&s_dns_host_cache_count, cur_cnt + 1U, memory_order_release);
+            }
         }
         memset(dst, 0, sizeof(*dst));
         dst->family = fam;
@@ -369,6 +417,13 @@ __attribute__((visibility("hidden")))
 BOOL pt_net_lookup_cached_hostname(const struct sockaddr *sa, socklen_t sa_len, char *out_host, size_t out_cap) {
     if (sa == NULL || out_host == NULL || out_cap == 0U) {
         return NO;
+    }
+    uint32_t active = atomic_load_explicit(&s_dns_host_cache_count, memory_order_acquire);
+    if (active == 0U) {
+        return NO;
+    }
+    if (active > PT_NET_DNS_HOST_CACHE_SLOTS) {
+        active = PT_NET_DNS_HOST_CACHE_SLOTS;
     }
     sa_family_t fam = sa->sa_family;
     uint8_t addr_bytes[16] = {0};
@@ -396,7 +451,7 @@ BOOL pt_net_lookup_cached_hostname(const struct sockaddr *sa, socklen_t sa_len, 
     uint64_t now_ns = pt_net_monotonic_ns();
     BOOL found = NO;
     os_unfair_lock_lock(&s_dns_host_cache_lock);
-    for (uint32_t i = 0U; i < PT_NET_DNS_HOST_CACHE_SLOTS; i++) {
+    for (uint32_t i = 0U; i < active; i++) {
         const pt_net_dns_host_entry_t *e = &s_dns_host_cache[i];
         if (e->family != fam || e->host[0] == '\0' || e->timestamp_ns == 0ULL) {
             continue;
@@ -521,6 +576,7 @@ void pt_network_record_mitm_peer(int fd, const struct sockaddr *peer, socklen_t 
     if (!was_in_use) {
         atomic_fetch_add_explicit(&s_mitm_peer_tracked_count, 1, memory_order_release);
     }
+    pt_mitm_recompute_fd_bitmap_locked();
     os_unfair_lock_unlock(&s_mitm_peer_lock);
 }
 
@@ -697,12 +753,25 @@ static void pt_mitm_peer_forget_fd(int fd) {
     if (fd < 0 || atomic_load_explicit(&s_mitm_peer_tracked_count, memory_order_acquire) <= 0) {
         return;
     }
+    if ((unsigned int)fd < 256U) {
+        uint64_t word = atomic_load_explicit(&s_mitm_peer_fd_bitmap[(unsigned int)fd >> 6U], memory_order_acquire);
+        if (((word >> ((unsigned int)fd & 63U)) & 1ULL) == 0ULL) {
+            return;
+        }
+    } else if (atomic_load_explicit(&s_mitm_peer_high_count, memory_order_acquire) == 0U) {
+        return;
+    }
     os_unfair_lock_lock(&s_mitm_peer_lock);
+    BOOL changed = NO;
     for (size_t i = 0; i < PT_MITM_PEER_SLOTS; i++) {
         if (s_mitm_peer_table[i].in_use && s_mitm_peer_table[i].fd == fd) {
             memset(&s_mitm_peer_table[i], 0, sizeof(s_mitm_peer_table[i]));
             atomic_fetch_sub_explicit(&s_mitm_peer_tracked_count, 1, memory_order_release);
+            changed = YES;
         }
+    }
+    if (changed) {
+        pt_mitm_recompute_fd_bitmap_locked();
     }
     os_unfair_lock_unlock(&s_mitm_peer_lock);
 }
@@ -748,6 +817,7 @@ static void pt_mitm_peer_dup_fd(int oldfd, int newfd) {
         memset(stale_new, 0, sizeof(*stale_new));
         atomic_fetch_sub_explicit(&s_mitm_peer_tracked_count, 1, memory_order_release);
     }
+    pt_mitm_recompute_fd_bitmap_locked();
     os_unfair_lock_unlock(&s_mitm_peer_lock);
 }
 
@@ -864,6 +934,7 @@ static void pt_unix_record_sock_path(int fd, BOOL is_peer, const char *leaf, con
         dst->has_local = YES;
         strlcpy(dst->local_path, reported_path, sizeof(dst->local_path));
     }
+    pt_unix_recompute_fd_bitmap_locked();
     os_unfair_lock_unlock(&s_unix_rel_sock_lock);
 }
 
@@ -909,13 +980,26 @@ static void pt_unix_forget_fd(int fd) {
     if (fd < 0) {
         return;
     }
+    if ((unsigned int)fd < 256U) {
+        uint64_t word = atomic_load_explicit(&s_unix_sock_fd_bitmap[(unsigned int)fd >> 6U], memory_order_acquire);
+        if (((word >> ((unsigned int)fd & 63U)) & 1ULL) == 0ULL) {
+            return;
+        }
+    } else if (atomic_load_explicit(&s_unix_sock_high_count, memory_order_acquire) == 0U) {
+        return;
+    }
     os_unfair_lock_lock(&s_unix_rel_sock_lock);
+    BOOL changed = NO;
     for (size_t i = 0; i < PT_UNIX_REL_SOCK_SLOTS; i++) {
         pt_unix_rel_sock_entry_t *e = &s_unix_rel_sock_table[i];
         if (e->in_use && e->fd == fd) {
             memset(e, 0, sizeof(*e));
             atomic_fetch_sub_explicit(&s_unix_sock_tracked_count, 1, memory_order_release);
+            changed = YES;
         }
+    }
+    if (changed) {
+        pt_unix_recompute_fd_bitmap_locked();
     }
     os_unfair_lock_unlock(&s_unix_rel_sock_lock);
 }
@@ -956,6 +1040,7 @@ void pt_network_notify_fd_dup(int oldfd, int newfd) {
         if (stale_new != NULL) {
             memset(stale_new, 0, sizeof(*stale_new));
             atomic_fetch_sub_explicit(&s_unix_sock_tracked_count, 1, memory_order_release);
+            pt_unix_recompute_fd_bitmap_locked();
         }
         os_unfair_lock_unlock(&s_unix_rel_sock_lock);
         return;
@@ -969,6 +1054,7 @@ void pt_network_notify_fd_dup(int oldfd, int newfd) {
     dst->in_use = YES;
     dst->fd = newfd;
     dst->seq = ++s_unix_rel_sock_seq;
+    pt_unix_recompute_fd_bitmap_locked();
     os_unfair_lock_unlock(&s_unix_rel_sock_lock);
 }
 
@@ -1270,6 +1356,8 @@ static int pt_prepare_unix_sockaddr(const struct sockaddr *address,
         return -1;
     }
     out_guard->active = YES;
+    out_guard->prev_tls_cwd = pt_has_tls_per_thread_cwd();
+    pt_set_tls_per_thread_cwd(YES);
     out_guard->dirfd = dirfd;
     out_guard->saved_fd = saved_fd;
     out_guard->fn_pthread_fchdir = fn;
@@ -1305,6 +1393,7 @@ static void pt_end_unix_fchdir(pt_unix_fchdir_guard_t *guard) {
         return;
     }
     int saved_errno = errno;
+    BOOL restored_to_proc_cwd = NO;
     if (guard->fn_pthread_fchdir != NULL) {
         if (guard->saved_fd >= 0) {
             struct stat st_saved, st_proc;
@@ -1320,13 +1409,19 @@ static void pt_end_unix_fchdir(pt_unix_fchdir_guard_t *guard) {
                     }
                     if (!match_proc) {
                         (void)guard->fn_pthread_fchdir(guard->saved_fd);
+                    } else {
+                        restored_to_proc_cwd = YES;
                     }
+                } else {
+                    restored_to_proc_cwd = YES;
                 }
             } else {
                 (void)guard->fn_pthread_fchdir(guard->saved_fd);
             }
         } else {
-            (void)guard->fn_pthread_fchdir(-1);
+            if (guard->fn_pthread_fchdir(-1) == 0) {
+                restored_to_proc_cwd = YES;
+            }
         }
     }
     if (guard->saved_fd >= 0) {
@@ -1335,6 +1430,7 @@ static void pt_end_unix_fchdir(pt_unix_fchdir_guard_t *guard) {
     if (guard->dirfd >= 0) {
         close(guard->dirfd);
     }
+    pt_set_tls_per_thread_cwd(restored_to_proc_cwd ? NO : YES);
     guard->active = NO;
     guard->dirfd = -1;
     guard->saved_fd = -1;
@@ -2136,6 +2232,7 @@ static int pt_close(int fd) {
     }
     int ret = close(fd);
     if (ret == 0) {
+        pt_fs_notify_dir_fd_changed(fd);
         pt_network_notify_fd_close(fd);
     }
     return ret;
@@ -2148,6 +2245,7 @@ static int pt_close_nocancel(int fd) {
     }
     int ret = pt_orig_close_nocancel(fd);
     if (ret == 0) {
+        pt_fs_notify_dir_fd_changed(fd);
         pt_network_notify_fd_close(fd);
     }
     return ret;
@@ -2167,6 +2265,7 @@ static int pt_guarded_close_np(int fd, const void *guard) {
         ? pt_orig_guarded_close_np(fd, guard)
         : (int)pt_orig_syscall(442, (uintptr_t)fd, (uintptr_t)guard, 0, 0, 0, 0, 0, 0);
     if (ret == 0) {
+        pt_fs_notify_dir_fd_changed(fd);
         pt_network_notify_fd_close(fd);
     }
     return ret;
@@ -2204,6 +2303,7 @@ static int pt_dup2(int fd, int fd2) {
     int ret = dup2(fd, fd2);
     if (ret >= 0) {
         if (fd2 >= 0 && fd2 != fd) {
+            pt_fs_notify_dir_fd_changed(fd2);
             pt_network_notify_fd_close(fd2);
         }
         pt_network_notify_fd_dup(fd, ret);
@@ -2227,6 +2327,7 @@ static int pt_dup3(int fd, int fd2, int flags) {
         : (int)pt_orig_syscall(149, (uintptr_t)fd, (uintptr_t)fd2, (uintptr_t)flags, 0, 0, 0, 0, 0);
     if (ret >= 0) {
         if (fd2 >= 0 && fd2 != fd) {
+            pt_fs_notify_dir_fd_changed(fd2);
             pt_network_notify_fd_close(fd2);
         }
         pt_network_notify_fd_dup(fd, ret);

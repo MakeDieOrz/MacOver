@@ -519,13 +519,16 @@ BOOL pt_fs_probe_hidden_region_path(uintptr_t addr, const void *caller) {
     }
     int saved_errno = errno;
     struct proc_regionwithpathinfo probe_rp;
-    memset(&probe_rp, 0, sizeof(probe_rp));
+    probe_rp.prp_vip.vip_path[0] = '\0';
     int pr = proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, (uint64_t)addr, &probe_rp, (int)sizeof(probe_rp));
     errno = saved_errno;
-    if (pr >= (int)sizeof(probe_rp) && probe_rp.prp_vip.vip_path[0] != '\0' &&
-        (pt_should_hide_dyld_image(probe_rp.prp_vip.vip_path) ||
-         pt_is_sensitive_host_fd_path(probe_rp.prp_vip.vip_path, caller))) {
-        return YES;
+    if (pr >= (int)sizeof(probe_rp)) {
+        probe_rp.prp_vip.vip_path[sizeof(probe_rp.prp_vip.vip_path) - 1U] = '\0';
+        if (probe_rp.prp_vip.vip_path[0] != '\0' &&
+            (pt_should_hide_dyld_image(probe_rp.prp_vip.vip_path) ||
+             pt_is_sensitive_host_fd_path(probe_rp.prp_vip.vip_path, caller))) {
+            return YES;
+        }
     }
     return NO;
 }
@@ -1180,6 +1183,104 @@ static int pt_proc_pid_rusage(int pid, int flavor, void *buffer) {
 
 extern DIR *__opendir2(const char *name, int flags);
 
+#define PT_DIR_PATH_CACHE_SLOTS 32U
+
+typedef struct {
+    BOOL valid;
+    uint64_t gen;
+    uint64_t close_gen;
+    DIR *dirp;
+    int fd;
+    int in_data_root;
+    size_t len;
+    char path[PATH_MAX];
+} pt_dir_path_cache_entry_t;
+
+static _Atomic uint64_t s_dir_close_gen = 1;
+static _Atomic uint64_t s_tracked_dir_fd_bitmap[4] = {0, 0, 0, 0};
+static _Atomic int32_t s_tracked_dir_fd_high_count = 0;
+static _Thread_local pt_dir_path_cache_entry_t s_tls_dir_path_cache[PT_DIR_PATH_CACHE_SLOTS];
+
+static inline void pt_dir_fd_mark_tracked(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    if (fd < 256) {
+        uint64_t bit = 1ULL << ((unsigned int)fd & 63U);
+        atomic_fetch_or_explicit(&s_tracked_dir_fd_bitmap[(unsigned int)fd >> 6U], bit, memory_order_release);
+    } else {
+        atomic_fetch_add_explicit(&s_tracked_dir_fd_high_count, 1, memory_order_acq_rel);
+    }
+}
+
+__attribute__((visibility("hidden"))) void pt_fs_notify_dir_fd_changed(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    BOOL tracked = NO;
+    if (fd < 256) {
+        uint64_t word = atomic_load_explicit(&s_tracked_dir_fd_bitmap[(unsigned int)fd >> 6U], memory_order_acquire);
+        tracked = ((word & (1ULL << ((unsigned int)fd & 63U))) != 0ULL);
+    } else {
+        tracked = (atomic_load_explicit(&s_tracked_dir_fd_high_count, memory_order_acquire) > 0);
+    }
+    if (tracked) {
+        atomic_fetch_add_explicit(&s_dir_close_gen, 1ULL, memory_order_acq_rel);
+    }
+}
+
+static const char *pt_dir_cached_getpath(DIR *dirp, int dfd, char *scratch, size_t scratch_cap, int *inout_in_data_root) {
+    if (dfd < 0) {
+        return NULL;
+    }
+    if (dirp != NULL) {
+        uint64_t gen = pt_fs_path_cache_generation();
+        uint64_t close_gen = atomic_load_explicit(&s_dir_close_gen, memory_order_acquire);
+        size_t slot = ((size_t)(uintptr_t)dfd ^ ((size_t)(uintptr_t)dirp >> 4U)) & (PT_DIR_PATH_CACHE_SLOTS - 1U);
+        pt_dir_path_cache_entry_t *e = &s_tls_dir_path_cache[slot];
+        if (e->valid && e->gen == gen && e->close_gen == close_gen &&
+            e->fd == dfd && e->dirp == dirp && e->len < scratch_cap) {
+            if (inout_in_data_root != NULL && *inout_in_data_root < 0) {
+                *inout_in_data_root = e->in_data_root;
+            }
+            return e->path;
+        }
+        if (fcntl(dfd, F_GETPATH, scratch) == -1 || scratch[0] != '/') {
+            return NULL;
+        }
+        size_t slen = strlen(scratch);
+        if (slen < sizeof(e->path)) {
+            pt_dir_fd_mark_tracked(dfd);
+            int in_root = pt_path_equals_real_data_root(scratch) ? 1 : 0;
+            e->gen = gen;
+            e->close_gen = close_gen;
+            e->dirp = dirp;
+            e->fd = dfd;
+            e->in_data_root = in_root;
+            e->len = slen;
+            memcpy(e->path, scratch, slen + 1U);
+            e->valid = YES;
+            if (inout_in_data_root != NULL && *inout_in_data_root < 0) {
+                *inout_in_data_root = in_root;
+            }
+        }
+        return scratch;
+    }
+    if (fcntl(dfd, F_GETPATH, scratch) == -1 || scratch[0] != '/') {
+        return NULL;
+    }
+    return scratch;
+}
+
+static void pt_dir_cached_invalidate(DIR *dirp, int dfd) {
+    for (size_t i = 0; i < PT_DIR_PATH_CACHE_SLOTS; i++) {
+        pt_dir_path_cache_entry_t *e = &s_tls_dir_path_cache[i];
+        if (e->valid && ((dirp != NULL && e->dirp == dirp) || (dfd >= 0 && e->fd == dfd))) {
+            e->valid = NO;
+        }
+    }
+}
+
 static DIR *pt_opendir(const char *name) {
     char vbuf[PATH_MAX];
     pt_fs_path_disposition_t disp = pt_prepare_fs_path(name, __builtin_return_address(0), vbuf, sizeof(vbuf), &name);
@@ -1191,7 +1292,11 @@ static DIR *pt_opendir(const char *name) {
         errno = EPERM;
         return NULL;
     }
-    return opendir(name);
+    DIR *d = opendir(name);
+    if (d != NULL) {
+        pt_dir_cached_invalidate(d, dirfd(d));
+    }
+    return d;
 }
 
 static DIR *pt_opendir2(const char *name, int flags) {
@@ -1205,7 +1310,11 @@ static DIR *pt_opendir2(const char *name, int flags) {
         errno = EPERM;
         return NULL;
     }
-    return __opendir2(name, flags);
+    DIR *d = __opendir2(name, flags);
+    if (d != NULL) {
+        pt_dir_cached_invalidate(d, dirfd(d));
+    }
+    return d;
 }
 
 static DIR *pt_fdopendir(int fd) {
@@ -1217,7 +1326,21 @@ static DIR *pt_fdopendir(int fd) {
         errno = EBADF;
         return NULL;
     }
-    return fdopendir(fd);
+    DIR *d = fdopendir(fd);
+    if (d != NULL) {
+        pt_dir_cached_invalidate(d, fd);
+    }
+    return d;
+}
+
+static int pt_closedir(DIR *dirp) {
+    if (dirp == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    pt_dir_cached_invalidate(dirp, dirfd(dirp));
+    atomic_fetch_add_explicit(&s_dir_close_gen, 1ULL, memory_order_acq_rel);
+    return closedir(dirp);
 }
 
 
@@ -1306,9 +1429,7 @@ __attribute__((visibility("hidden"))) BOOL pt_should_hide_dirent(const char *d_n
     if (dir_path == NULL) {
         int saved_err = errno;
         int dfd = (dirp_for_lazy_check != NULL) ? dirfd(dirp_for_lazy_check) : dirfd_for_check;
-        if (dfd >= 0 && fcntl(dfd, F_GETPATH, dp) != -1) {
-            dir_path = dp;
-        }
+        dir_path = pt_dir_cached_getpath(dirp_for_lazy_check, dfd, dp, sizeof(dp), inout_in_data_root);
         errno = saved_err;
     }
     if (dir_path != NULL && dir_path[0] == '/') {
@@ -1633,21 +1754,9 @@ static const char *pt_resolve_scandir_target_path(int dirfd,
             base_dir[0] = '\0';
         }
     } else {
-        pt_enter_internal_scope();
-        int cfd = pt_orig_open_nocancel(".", O_RDONLY | O_DIRECTORY);
-        if (cfd < 0) {
-            cfd = pt_orig_open_nocancel(".", O_RDONLY);
-        }
-        if (cfd >= 0) {
-            if (fcntl(cfd, F_GETPATH, base_dir) == -1) {
-                base_dir[0] = '\0';
-            }
-            close(cfd);
-        }
-        if (base_dir[0] != '/' && getcwd(base_dir, sizeof(base_dir)) == NULL) {
+        if (!pt_get_cached_cwd(base_dir, sizeof(base_dir))) {
             base_dir[0] = '\0';
         }
-        pt_leave_internal_scope();
     }
     errno = saved_errno;
     if (base_dir[0] != '/') {
@@ -1976,7 +2085,10 @@ static int pt_rmdir(const char *path) {
     if (!pt_prepare_fs_path_for_modify(AT_FDCWD, path, __builtin_return_address(0), vbuf, sizeof(vbuf), &path, EACCES)) {
         return -1;
     }
-    return rmdir(path);
+    pt_fs_invalidate_path_caches();
+    int rc = rmdir(path);
+    pt_fs_invalidate_path_caches();
+    return rc;
 }
 
 PT_INTERPOSE(pt_proc_pidfdinfo, proc_pidfdinfo)
@@ -1991,6 +2103,7 @@ PT_INTERPOSE_WEAK_NAMED(pt_proc_pidpath_audittoken, pt_orig_proc_pidpath_auditto
 PT_INTERPOSE(pt_opendir, opendir)
 PT_INTERPOSE(pt_opendir2, __opendir2)
 PT_INTERPOSE(pt_fdopendir, fdopendir)
+PT_INTERPOSE(pt_closedir, closedir)
 PT_INTERPOSE(pt_readdir, readdir)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"

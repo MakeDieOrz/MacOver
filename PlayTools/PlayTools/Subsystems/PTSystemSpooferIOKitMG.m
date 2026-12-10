@@ -51,26 +51,24 @@ static BOOL pt_is_blocked_ioreg_key(CFStringRef key) {
     if (key == NULL) {
         return NO;
     }
-    NSString *kstr = (__bridge NSString *)key;
-    for (NSString *blocked in pt_blocked_ioreg_keys_list()) {
-        if ([kstr isEqualToString:blocked]) {
-            return YES;
-        }
-    }
-    return NO;
+    static NSSet<NSString *> *s_keySet = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_keySet = [NSSet setWithArray:pt_blocked_ioreg_keys_list()];
+    });
+    return [s_keySet containsObject:(__bridge NSString *)key];
 }
 
 static BOOL pt_is_spoofed_ioreg_key(CFStringRef key) {
     if (key == NULL) {
         return NO;
     }
-    NSString *kstr = (__bridge NSString *)key;
-    for (NSString *spoof in pt_spoofed_ioreg_keys_list()) {
-        if ([kstr isEqualToString:spoof]) {
-            return YES;
-        }
-    }
-    return NO;
+    static NSSet<NSString *> *s_keySet = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_keySet = [NSSet setWithArray:pt_spoofed_ioreg_keys_list()];
+    });
+    return [s_keySet containsObject:(__bridge NSString *)key];
 }
 
 static CFTypeRef pt_create_sanitized_ioreg_cfvalue_if_changed(CFTypeRef val, CFStringRef key, CFAllocatorRef allocator, int depth) CF_RETURNS_RETAINED;
@@ -79,42 +77,58 @@ static BOOL pt_cstr_contains_macos_token(const char *s) {
     if (s == NULL || s[0] == '\0') {
         return NO;
     }
-    static const char *const kMacTokens[] = {
-        "MacBook",
-        "iMac",
-        "Macmini",
-        "MacPro",
-        "MacStudio",
-        "Macintosh",
-        "MacOS",
-        "macOS",
-        "MacOSX",
-        "MacCatalyst",
-        "Mac-",
-        "VirtualMac",
-        "MacHost",
-        "AppleMac",
-        "MacPlatform",
-        "MacHAL",
-        "MacIO",
-    };
-    for (size_t i = 0; i < sizeof(kMacTokens) / sizeof(kMacTokens[0]); i++) {
-        if (strstr(s, kMacTokens[i]) != NULL) {
-            return YES;
+    for (const char *p = s; *p != '\0'; p++) {
+        switch (*p) {
+        case 'M':
+            if (strncmp(p, "Mac", 3) == 0) {
+                unsigned char next = (unsigned char)p[3];
+                if (next == '-') {
+                    return YES;
+                }
+                if (next == '\0' || isdigit(next) || next == '@' || next == ',' ||
+                    next == '/' || next == ':') {
+                    if (p == s || !isalnum((unsigned char)p[-1])) {
+                        return YES;
+                    }
+                }
+                if (strncmp(p + 3, "Book", 4) == 0 ||
+                    strncmp(p + 3, "mini", 4) == 0 ||
+                    strncmp(p + 3, "Pro", 3) == 0 ||
+                    strncmp(p + 3, "Studio", 6) == 0 ||
+                    strncmp(p + 3, "intosh", 6) == 0 ||
+                    strncmp(p + 3, "OS", 2) == 0 ||
+                    strncmp(p + 3, "Catalyst", 8) == 0 ||
+                    strncmp(p + 3, "Host", 4) == 0 ||
+                    strncmp(p + 3, "Platform", 8) == 0 ||
+                    strncmp(p + 3, "HAL", 3) == 0 ||
+                    strncmp(p + 3, "IO", 2) == 0) {
+                    return YES;
+                }
+            }
+            break;
+        case 'm':
+            if (strncmp(p, "macOS", 5) == 0) {
+                return YES;
+            }
+            break;
+        case 'i':
+            if (strncmp(p, "iMac", 4) == 0) {
+                return YES;
+            }
+            break;
+        case 'V':
+            if (strncmp(p, "VirtualMac", 10) == 0) {
+                return YES;
+            }
+            break;
+        case 'A':
+            if (strncmp(p, "AppleMac", 8) == 0) {
+                return YES;
+            }
+            break;
+        default:
+            break;
         }
-    }
-    // Match model-numbered or token-bounded "Mac" (e.g. "Mac14,2", "Mac15,3@0", "Mac")
-    // without false-matching "MacAddress", "Machine", "Macro", or "Mach...".
-    const char *p = s;
-    while ((p = strstr(p, "Mac")) != NULL) {
-        BOOL left_ok = (p == s || !isalnum((unsigned char)p[-1]));
-        unsigned char next = (unsigned char)p[3];
-        BOOL right_ok = (next == '\0' || isdigit(next) || next == '@' || next == ',' ||
-                         next == '-' || next == '/' || next == ':');
-        if (left_ok && right_ok) {
-            return YES;
-        }
-        p += 3;
     }
     return NO;
 }
@@ -123,25 +137,19 @@ static BOOL pt_ioreg_key_is_string_list_data(CFStringRef key) {
     if (key == NULL) {
         return NO;
     }
-    static NSArray<NSString *> *s_stringListKeys = nil;
+    static NSSet<NSString *> *s_stringListKeys = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        s_stringListKeys = @[
+        s_stringListKeys = [NSSet setWithArray:@[
             @"compatible", @"model", @"name", @"IOName",
             @"device_type", @"device-type",
             @"product-name", @"product-description",
             @"target-type", @"target-sub-type",
             @"platform-name", @"manufacturer",
             @"model-number", @"regulatory-model-number", @"region-info"
-        ];
+        ]];
     });
-    NSString *kstr = (__bridge NSString *)key;
-    for (NSString *cand in s_stringListKeys) {
-        if ([kstr isEqualToString:cand]) {
-            return YES;
-        }
-    }
-    return NO;
+    return [s_stringListKeys containsObject:(__bridge NSString *)key];
 }
 
 static BOOL pt_is_smart_battery_entry(io_registry_entry_t entry) {
@@ -171,13 +179,12 @@ static BOOL pt_is_blocked_battery_ioreg_key(CFStringRef key) {
     if (key == NULL) {
         return NO;
     }
-    NSString *kstr = (__bridge NSString *)key;
-    for (NSString *blocked in pt_blocked_battery_ioreg_keys_list()) {
-        if ([kstr isEqualToString:blocked]) {
-            return YES;
-        }
-    }
-    return NO;
+    static NSSet<NSString *> *s_keySet = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_keySet = [NSSet setWithArray:pt_blocked_battery_ioreg_keys_list()];
+    });
+    return [s_keySet containsObject:(__bridge NSString *)key];
 }
 
 static CFTypeRef pt_spoof_smart_battery_property(CFStringRef key, CFAllocatorRef allocator) CF_RETURNS_RETAINED {
@@ -1917,13 +1924,78 @@ static int32_t pt_mg_product_type_enum(const pt_device_profile_t *profile) {
     return (int32_t)(h != 0U ? h : 1790878510U);
 }
 
+#define PT_MG_FAST_CACHE_SLOTS 64U
+
+typedef struct {
+    char key[64];
+    CFStringRef val;
+} pt_mg_fast_str_entry_t;
+
 static os_unfair_lock s_mg_str_cache_lock = OS_UNFAIR_LOCK_INIT;
 static CFMutableDictionaryRef s_mg_str_cache = NULL;
+static pt_mg_fast_str_entry_t s_mg_fast_str_cache[PT_MG_FAST_CACHE_SLOTS];
 
-static CFStringRef pt_mg_cached_cfstring(const char *key_tag, const char *cstr) {
-    if (cstr == NULL) {
+static CFStringRef pt_mg_lookup_cached_cfstring(const char *key_tag) {
+    if (key_tag == NULL) {
         return NULL;
     }
+    size_t klen = strnlen(key_tag, 64U);
+    if (klen > 0U && klen < 64U) {
+        uint32_t h = 2166136261U;
+        for (size_t i = 0; i < klen; i++) {
+            h = (h ^ (uint8_t)key_tag[i]) * 16777619U;
+        }
+        uint32_t base = h & (PT_MG_FAST_CACHE_SLOTS - 1U);
+        os_unfair_lock_lock(&s_mg_str_cache_lock);
+        for (uint32_t p = 0; p < 8U; p++) {
+            pt_mg_fast_str_entry_t *e = &s_mg_fast_str_cache[(base + p) & (PT_MG_FAST_CACHE_SLOTS - 1U)];
+            if (e->val == NULL) {
+                os_unfair_lock_unlock(&s_mg_str_cache_lock);
+                return NULL;
+            }
+            if (strcmp(e->key, key_tag) == 0) {
+                CFStringRef hit = e->val;
+                os_unfair_lock_unlock(&s_mg_str_cache_lock);
+                return hit;
+            }
+        }
+        os_unfair_lock_unlock(&s_mg_str_cache_lock);
+    }
+    return NULL;
+}
+
+static CFStringRef pt_mg_cached_cfstring(const char *key_tag, const char *cstr) {
+    if (key_tag == NULL || cstr == NULL) {
+        return NULL;
+    }
+    size_t klen = strnlen(key_tag, 64U);
+    if (klen > 0U && klen < 64U) {
+        uint32_t h = 2166136261U;
+        for (size_t i = 0; i < klen; i++) {
+            h = (h ^ (uint8_t)key_tag[i]) * 16777619U;
+        }
+        uint32_t base = h & (PT_MG_FAST_CACHE_SLOTS - 1U);
+        os_unfair_lock_lock(&s_mg_str_cache_lock);
+        for (uint32_t p = 0; p < 8U; p++) {
+            pt_mg_fast_str_entry_t *e = &s_mg_fast_str_cache[(base + p) & (PT_MG_FAST_CACHE_SLOTS - 1U)];
+            if (e->val == NULL) {
+                CFStringRef created = CFStringCreateWithCString(kCFAllocatorDefault, cstr, kCFStringEncodingUTF8);
+                if (created != NULL) {
+                    memcpy(e->key, key_tag, klen + 1U);
+                    e->val = created;
+                }
+                os_unfair_lock_unlock(&s_mg_str_cache_lock);
+                return created;
+            }
+            if (strcmp(e->key, key_tag) == 0) {
+                CFStringRef hit = e->val;
+                os_unfair_lock_unlock(&s_mg_str_cache_lock);
+                return hit;
+            }
+        }
+        os_unfair_lock_unlock(&s_mg_str_cache_lock);
+    }
+
     os_unfair_lock_lock(&s_mg_str_cache_lock);
     if (s_mg_str_cache == NULL) {
         s_mg_str_cache = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -1998,209 +2070,329 @@ static BOOL pt_mg_lookup_spoofed_internal(CFStringRef question, CFTypeRef *out_v
         return NO;
     }
     *out_val = NULL;
-    NSString *key = (__bridge NSString *)question;
-    if (key.length == 22) {
-        NSString *unhashed = pt_mg_obfuscated_key_map()[key];
-        if (unhashed != nil) {
-            key = unhashed;
+    char key_stack[256];
+    const char *ckey = CFStringGetCStringPtr(question, kCFStringEncodingUTF8);
+    if (ckey == NULL) {
+        if (!CFStringGetCString(question, key_stack, sizeof(key_stack), kCFStringEncodingUTF8)) {
+            return NO;
         }
+        ckey = key_stack;
+    }
+    size_t klen = strlen(ckey);
+    if (klen == 22U) {
+        NSString *nsKey = (__bridge NSString *)question;
+        NSString *unhashed = pt_mg_obfuscated_key_map()[nsKey];
+        if (unhashed != nil) {
+            const char *uc = [unhashed UTF8String];
+            if (uc != NULL) {
+                ckey = uc;
+                klen = strlen(ckey);
+            }
+        }
+    }
+    if (klen == 0U) {
+        return NO;
     }
     const pt_device_profile_t *profile = pt_get_active_device_profile();
 
-    if ([key isEqualToString:@"ProductType"] || [key isEqualToString:@"ThinningProductType"]) {
-        CFStringRef s = pt_mg_cached_cfstring(profile->model, profile->model);
-        *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
-        return YES;
-    }
-    if ([key isEqualToString:@"HWModelStr"]) {
-        CFStringRef s = pt_mg_cached_cfstring(profile->oem_id, profile->oem_id);
-        *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
-        return YES;
-    }
-    if ([key isEqualToString:@"HardwarePlatform"]) {
-        const char *soc = (profile->soc_code != NULL) ? profile->soc_code : "t8103";
-        CFStringRef s = pt_mg_cached_cfstring(soc, soc);
-        *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
-        return YES;
-    }
-    if ([key isEqualToString:@"DeviceClass"] ||
-        [key isEqualToString:@"DeviceName"] ||
-        [key isEqualToString:@"UserAssignedDeviceName"] ||
-        [key isEqualToString:@"ComputerName"]) {
-        CFStringRef s = profile->is_ipad ? CFSTR("iPad") : CFSTR("iPhone");
-        *out_val = retain_result ? CFRetain(s) : s;
-        return YES;
-    }
-    if ([key isEqualToString:@"ProductName"]) {
-        CFStringRef s = CFSTR("iPhone OS");
-        *out_val = retain_result ? CFRetain(s) : s;
-        return YES;
-    }
-    if ([key isEqualToString:@"ProductVersion"]) {
-        pt_ensure_host_kernel_info();
-        const char *ov_ver = pt_get_reported_ios_version_override(NULL);
-        const char *effVer = (ov_ver != NULL) ? ov_ver : s_spoofed_ios_version;
-        CFStringRef s = pt_mg_cached_cfstring(effVer, effVer);
-        *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
-        return YES;
-    }
-    if ([key isEqualToString:@"BuildVersion"] || [key isEqualToString:@"ProductBuildVersion"]) {
-        pt_ensure_host_kernel_info();
-        const char *ov_build = NULL;
-        (void)pt_get_reported_ios_version_override(&ov_build);
-        const char *effBuild = (ov_build != NULL) ? ov_build : s_spoofed_osversion;
-        CFStringRef s = pt_mg_cached_cfstring(effBuild, effBuild);
-        *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
-        return YES;
-    }
-    if ([key isEqualToString:@"ModelNumber"]) {
-        CFStringRef s = pt_mg_cached_cfstring(profile->model_number, profile->model_number);
-        *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
-        return YES;
-    }
-    if ([key isEqualToString:@"RegulatoryModelNumber"]) {
-        CFStringRef s = pt_mg_cached_cfstring(profile->regulatory_model, profile->regulatory_model);
-        *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
-        return YES;
-    }
-    if ([key isEqualToString:@"marketing-name"]) {
-        CFStringRef s = pt_mg_cached_cfstring(profile->marketing_name, profile->marketing_name);
-        *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
-        return YES;
-    }
-    if ([key isEqualToString:@"SerialNumber"]) {
-        char ser[32];
-        pt_mg_format_deterministic_ids(ser, sizeof(ser), NULL, 0);
-        CFStringRef s = pt_mg_cached_cfstring("SerialNumber", ser);
-        *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
-        return YES;
-    }
-    if ([key isEqualToString:@"UniqueDeviceID"]) {
-        char udid[64];
-        pt_mg_format_deterministic_ids(NULL, 0, udid, sizeof(udid));
-        char tag[96];
-        snprintf(tag, sizeof(tag), "UDID:%s", profile->model);
-        CFStringRef s = pt_mg_cached_cfstring(tag, udid);
-        *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
-        return YES;
-    }
-    if ([key isEqualToString:@"CPUArchitecture"]) {
-        const char *arch = (strcmp(profile->model, "iPad6,7") == 0) ? "arm64" : "arm64e";
-        CFStringRef s = pt_mg_cached_cfstring(arch, arch);
-        *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
-        return YES;
-    }
-    if ([key isEqualToString:@"ChipID"]) {
-        int32_t chip = (int32_t)pt_mg_chip_id(profile);
-        *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &chip);
-        return YES;
-    }
-    if ([key isEqualToString:@"BoardId"]) {
-        int32_t bid = pt_mg_board_id(profile);
-        *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bid);
-        return YES;
-    }
-    if ([key isEqualToString:@"DeviceClassNumber"]) {
-        int32_t clsNum = profile->is_ipad ? 3 : 1;
-        *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &clsNum);
-        return YES;
-    }
-    if ([key isEqualToString:@"UserInterfaceIdiom"]) {
-        int32_t idiom = profile->is_ipad ? 1 : 0;
-        *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &idiom);
-        return YES;
-    }
-    if ([key isEqualToString:@"BatteryCurrentCapacity"]) {
-        int32_t capPct = (int32_t)lroundf(pt_get_shared_spoofed_battery_level() * 100.0f);
-        *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &capPct);
-        return YES;
-    }
-    if ([key isEqualToString:@"main-screen-width"]) {
-        int32_t w = (int32_t)profile->native_width;
-        *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &w);
-        return YES;
-    }
-    if ([key isEqualToString:@"main-screen-height"]) {
-        int32_t h = (int32_t)profile->native_height;
-        *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &h);
-        return YES;
-    }
-    if ([key isEqualToString:@"main-screen-scale"]) {
-        double sc = profile->native_scale;
-        *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &sc);
-        return YES;
-    }
-    if ([key isEqualToString:@"ScreenDimensions"]) {
-        NSDictionary *dims = @{
-            @"Width": @((int32_t)profile->native_width),
-            @"Height": @((int32_t)profile->native_height),
-        };
-        *out_val = CFBridgingRetain(dims);
-        return YES;
-    }
-    if ([key isEqualToString:@"DeviceFamily"] ||
-        [key isEqualToString:@"SupportedDeviceFamilies"]) {
-        NSArray *arr = @[ @(profile->is_ipad ? 2 : 1) ];
-        *out_val = CFBridgingRetain(arr);
-        return YES;
-    }
-    if ([key isEqualToString:@"ipad"]) {
-        CFBooleanRef b = profile->is_ipad ? kCFBooleanTrue : kCFBooleanFalse;
-        *out_val = retain_result ? CFRetain(b) : b;
-        return YES;
-    }
-    if ([key isEqualToString:@"iphone"]) {
-        CFBooleanRef b = profile->is_ipad ? kCFBooleanFalse : kCFBooleanTrue;
-        *out_val = retain_result ? CFRetain(b) : b;
-        return YES;
-    }
-    if ([key isEqualToString:@"HasBattery"]) {
-        *out_val = retain_result ? CFRetain(kCFBooleanTrue) : kCFBooleanTrue;
-        return YES;
-    }
-    if ([key isEqualToString:@"BatteryIsCharging"] ||
-        [key isEqualToString:@"ExternalPowerSourceConnected"]) {
-        *out_val = retain_result ? CFRetain(kCFBooleanFalse) : kCFBooleanFalse;
-        return YES;
-    }
-    if ([key isEqualToString:@"TouchIDCapability"] || [key isEqualToString:@"HasMesa"]) {
-        CFBooleanRef b = pt_mg_is_faceid_model(profile->model) ? kCFBooleanFalse : kCFBooleanTrue;
-        *out_val = retain_result ? CFRetain(b) : b;
-        return YES;
-    }
-    if ([key isEqualToString:@"PearlIDCapability"] || [key isEqualToString:@"HasPearl"]) {
-        CFBooleanRef b = pt_mg_is_faceid_model(profile->model) ? kCFBooleanTrue : kCFBooleanFalse;
-        *out_val = retain_result ? CFRetain(b) : b;
-        return YES;
-    }
-    if ([key isEqualToString:@"HasBaseband"] || [key isEqualToString:@"VibratorCapability"]) {
-        CFBooleanRef b = profile->is_ipad ? kCFBooleanFalse : kCFBooleanTrue;
-        *out_val = retain_result ? CFRetain(b) : b;
-        return YES;
-    }
-    if ([key isEqualToString:@"apple-internal-install"] ||
-        [key isEqualToString:@"has-si-dev-tree"] ||
-        [key isEqualToString:@"InternalBuild"]) {
-        *out_val = retain_result ? CFRetain(kCFBooleanFalse) : kCFBooleanFalse;
-        return YES;
-    }
-    if ([key isEqualToString:@"ArtworkTraits"]) {
-        NSString *gamut = (strcmp(profile->model, "iPad6,7") == 0) ? @"sRGB" : @"P3";
-        NSDictionary *traits = @{
-            @"ArtworkDeviceIdiom": profile->is_ipad ? @"ipad" : @"iphone",
-            @"ArtworkDeviceProductDescription": [NSString stringWithUTF8String:profile->marketing_name],
-            @"ArtworkDisplayGamut": gamut,
-            @"ArtworkScaleFactor": @((int)profile->native_scale),
-        };
-        *out_val = CFBridgingRetain(traits);
-        return YES;
-    }
-    if ([key isEqualToString:@"CompatibleDeviceFallback"] ||
-        [key isEqualToString:@"DieId"] ||
-        [key isEqualToString:@"UniqueChipID"] ||
-        [key isEqualToString:@"SysCfgDict"]) {
-        *out_val = NULL;
-        return YES;
+    switch ((unsigned char)ckey[0]) {
+        case 'A':
+            if (strcmp(ckey, "ArtworkTraits") == 0) {
+                NSString *gamut = (strcmp(profile->model, "iPad6,7") == 0) ? @"sRGB" : @"P3";
+                NSDictionary *traits = @{
+                    @"ArtworkDeviceIdiom": profile->is_ipad ? @"ipad" : @"iphone",
+                    @"ArtworkDeviceProductDescription": [NSString stringWithUTF8String:profile->marketing_name],
+                    @"ArtworkDisplayGamut": gamut,
+                    @"ArtworkScaleFactor": @((int)profile->native_scale),
+                };
+                *out_val = CFBridgingRetain(traits);
+                return YES;
+            }
+            break;
+        case 'B':
+            if (strcmp(ckey, "BuildVersion") == 0) {
+                pt_ensure_host_kernel_info();
+                const char *ov_build = NULL;
+                (void)pt_get_reported_ios_version_override(&ov_build);
+                const char *effBuild = (ov_build != NULL) ? ov_build : s_spoofed_osversion;
+                CFStringRef s = pt_mg_cached_cfstring(effBuild, effBuild);
+                *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
+                return YES;
+            }
+            if (strcmp(ckey, "BoardId") == 0) {
+                int32_t bid = pt_mg_board_id(profile);
+                *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bid);
+                return YES;
+            }
+            if (strcmp(ckey, "BatteryCurrentCapacity") == 0) {
+                int32_t capPct = (int32_t)lroundf(pt_get_shared_spoofed_battery_level() * 100.0f);
+                *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &capPct);
+                return YES;
+            }
+            if (strcmp(ckey, "BatteryIsCharging") == 0) {
+                *out_val = retain_result ? CFRetain(kCFBooleanFalse) : kCFBooleanFalse;
+                return YES;
+            }
+            break;
+        case 'C':
+            if (strcmp(ckey, "ComputerName") == 0) {
+                CFStringRef s = profile->is_ipad ? CFSTR("iPad") : CFSTR("iPhone");
+                *out_val = retain_result ? CFRetain(s) : s;
+                return YES;
+            }
+            if (strcmp(ckey, "CPUArchitecture") == 0) {
+                const char *arch = (strcmp(profile->model, "iPad6,7") == 0) ? "arm64" : "arm64e";
+                CFStringRef s = pt_mg_cached_cfstring(arch, arch);
+                *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
+                return YES;
+            }
+            if (strcmp(ckey, "ChipID") == 0) {
+                int32_t chip = (int32_t)pt_mg_chip_id(profile);
+                *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &chip);
+                return YES;
+            }
+            if (strcmp(ckey, "CompatibleDeviceFallback") == 0) {
+                *out_val = NULL;
+                return YES;
+            }
+            break;
+        case 'D':
+            if (strcmp(ckey, "DeviceClass") == 0 || strcmp(ckey, "DeviceName") == 0) {
+                CFStringRef s = profile->is_ipad ? CFSTR("iPad") : CFSTR("iPhone");
+                *out_val = retain_result ? CFRetain(s) : s;
+                return YES;
+            }
+            if (strcmp(ckey, "DeviceClassNumber") == 0) {
+                int32_t clsNum = profile->is_ipad ? 3 : 1;
+                *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &clsNum);
+                return YES;
+            }
+            if (strcmp(ckey, "DeviceFamily") == 0) {
+                NSArray *arr = @[ @(profile->is_ipad ? 2 : 1) ];
+                *out_val = CFBridgingRetain(arr);
+                return YES;
+            }
+            if (strcmp(ckey, "DieId") == 0) {
+                *out_val = NULL;
+                return YES;
+            }
+            break;
+        case 'E':
+            if (strcmp(ckey, "ExternalPowerSourceConnected") == 0) {
+                *out_val = retain_result ? CFRetain(kCFBooleanFalse) : kCFBooleanFalse;
+                return YES;
+            }
+            break;
+        case 'H':
+            if (strcmp(ckey, "HWModelStr") == 0) {
+                CFStringRef s = pt_mg_cached_cfstring(profile->oem_id, profile->oem_id);
+                *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
+                return YES;
+            }
+            if (strcmp(ckey, "HardwarePlatform") == 0) {
+                const char *soc = (profile->soc_code != NULL) ? profile->soc_code : "t8103";
+                CFStringRef s = pt_mg_cached_cfstring(soc, soc);
+                *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
+                return YES;
+            }
+            if (strcmp(ckey, "HasBattery") == 0) {
+                *out_val = retain_result ? CFRetain(kCFBooleanTrue) : kCFBooleanTrue;
+                return YES;
+            }
+            if (strcmp(ckey, "HasMesa") == 0) {
+                CFBooleanRef b = pt_mg_is_faceid_model(profile->model) ? kCFBooleanFalse : kCFBooleanTrue;
+                *out_val = retain_result ? CFRetain(b) : b;
+                return YES;
+            }
+            if (strcmp(ckey, "HasPearl") == 0) {
+                CFBooleanRef b = pt_mg_is_faceid_model(profile->model) ? kCFBooleanTrue : kCFBooleanFalse;
+                *out_val = retain_result ? CFRetain(b) : b;
+                return YES;
+            }
+            if (strcmp(ckey, "HasBaseband") == 0) {
+                CFBooleanRef b = profile->is_ipad ? kCFBooleanFalse : kCFBooleanTrue;
+                *out_val = retain_result ? CFRetain(b) : b;
+                return YES;
+            }
+            break;
+        case 'I':
+            if (strcmp(ckey, "InternalBuild") == 0) {
+                *out_val = retain_result ? CFRetain(kCFBooleanFalse) : kCFBooleanFalse;
+                return YES;
+            }
+            break;
+        case 'M':
+            if (strcmp(ckey, "ModelNumber") == 0) {
+                CFStringRef s = pt_mg_cached_cfstring(profile->model_number, profile->model_number);
+                *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
+                return YES;
+            }
+            break;
+        case 'P':
+            if (strcmp(ckey, "ProductType") == 0) {
+                CFStringRef s = pt_mg_cached_cfstring(profile->model, profile->model);
+                *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
+                return YES;
+            }
+            if (strcmp(ckey, "ProductName") == 0) {
+                CFStringRef s = CFSTR("iPhone OS");
+                *out_val = retain_result ? CFRetain(s) : s;
+                return YES;
+            }
+            if (strcmp(ckey, "ProductVersion") == 0) {
+                pt_ensure_host_kernel_info();
+                const char *ov_ver = pt_get_reported_ios_version_override(NULL);
+                const char *effVer = (ov_ver != NULL) ? ov_ver : s_spoofed_ios_version;
+                CFStringRef s = pt_mg_cached_cfstring(effVer, effVer);
+                *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
+                return YES;
+            }
+            if (strcmp(ckey, "ProductBuildVersion") == 0) {
+                pt_ensure_host_kernel_info();
+                const char *ov_build = NULL;
+                (void)pt_get_reported_ios_version_override(&ov_build);
+                const char *effBuild = (ov_build != NULL) ? ov_build : s_spoofed_osversion;
+                CFStringRef s = pt_mg_cached_cfstring(effBuild, effBuild);
+                *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
+                return YES;
+            }
+            if (strcmp(ckey, "PearlIDCapability") == 0) {
+                CFBooleanRef b = pt_mg_is_faceid_model(profile->model) ? kCFBooleanTrue : kCFBooleanFalse;
+                *out_val = retain_result ? CFRetain(b) : b;
+                return YES;
+            }
+            break;
+        case 'R':
+            if (strcmp(ckey, "RegulatoryModelNumber") == 0) {
+                CFStringRef s = pt_mg_cached_cfstring(profile->regulatory_model, profile->regulatory_model);
+                *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
+                return YES;
+            }
+            break;
+        case 'S':
+            if (strcmp(ckey, "SerialNumber") == 0) {
+                CFStringRef s = pt_mg_lookup_cached_cfstring("SerialNumber");
+                if (s == NULL) {
+                    char ser[32];
+                    pt_mg_format_deterministic_ids(ser, sizeof(ser), NULL, 0);
+                    s = pt_mg_cached_cfstring("SerialNumber", ser);
+                }
+                *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
+                return YES;
+            }
+            if (strcmp(ckey, "ScreenDimensions") == 0) {
+                NSDictionary *dims = @{
+                    @"Width": @((int32_t)profile->native_width),
+                    @"Height": @((int32_t)profile->native_height),
+                };
+                *out_val = CFBridgingRetain(dims);
+                return YES;
+            }
+            if (strcmp(ckey, "SupportedDeviceFamilies") == 0) {
+                NSArray *arr = @[ @(profile->is_ipad ? 2 : 1) ];
+                *out_val = CFBridgingRetain(arr);
+                return YES;
+            }
+            if (strcmp(ckey, "SysCfgDict") == 0) {
+                *out_val = NULL;
+                return YES;
+            }
+            break;
+        case 'T':
+            if (strcmp(ckey, "ThinningProductType") == 0) {
+                CFStringRef s = pt_mg_cached_cfstring(profile->model, profile->model);
+                *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
+                return YES;
+            }
+            if (strcmp(ckey, "TouchIDCapability") == 0) {
+                CFBooleanRef b = pt_mg_is_faceid_model(profile->model) ? kCFBooleanFalse : kCFBooleanTrue;
+                *out_val = retain_result ? CFRetain(b) : b;
+                return YES;
+            }
+            break;
+        case 'U':
+            if (strcmp(ckey, "UniqueDeviceID") == 0) {
+                char tag[96];
+                snprintf(tag, sizeof(tag), "UDID:%s", profile->model);
+                CFStringRef s = pt_mg_lookup_cached_cfstring(tag);
+                if (s == NULL) {
+                    char udid[64];
+                    pt_mg_format_deterministic_ids(NULL, 0, udid, sizeof(udid));
+                    s = pt_mg_cached_cfstring(tag, udid);
+                }
+                *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
+                return YES;
+            }
+            if (strcmp(ckey, "UserAssignedDeviceName") == 0) {
+                CFStringRef s = profile->is_ipad ? CFSTR("iPad") : CFSTR("iPhone");
+                *out_val = retain_result ? CFRetain(s) : s;
+                return YES;
+            }
+            if (strcmp(ckey, "UserInterfaceIdiom") == 0) {
+                int32_t idiom = profile->is_ipad ? 1 : 0;
+                *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &idiom);
+                return YES;
+            }
+            if (strcmp(ckey, "UniqueChipID") == 0) {
+                *out_val = NULL;
+                return YES;
+            }
+            break;
+        case 'V':
+            if (strcmp(ckey, "VibratorCapability") == 0) {
+                CFBooleanRef b = profile->is_ipad ? kCFBooleanFalse : kCFBooleanTrue;
+                *out_val = retain_result ? CFRetain(b) : b;
+                return YES;
+            }
+            break;
+        case 'a':
+            if (strcmp(ckey, "apple-internal-install") == 0) {
+                *out_val = retain_result ? CFRetain(kCFBooleanFalse) : kCFBooleanFalse;
+                return YES;
+            }
+            break;
+        case 'h':
+            if (strcmp(ckey, "has-si-dev-tree") == 0) {
+                *out_val = retain_result ? CFRetain(kCFBooleanFalse) : kCFBooleanFalse;
+                return YES;
+            }
+            break;
+        case 'i':
+            if (strcmp(ckey, "ipad") == 0) {
+                CFBooleanRef b = profile->is_ipad ? kCFBooleanTrue : kCFBooleanFalse;
+                *out_val = retain_result ? CFRetain(b) : b;
+                return YES;
+            }
+            if (strcmp(ckey, "iphone") == 0) {
+                CFBooleanRef b = profile->is_ipad ? kCFBooleanFalse : kCFBooleanTrue;
+                *out_val = retain_result ? CFRetain(b) : b;
+                return YES;
+            }
+            break;
+        case 'm':
+            if (strcmp(ckey, "marketing-name") == 0) {
+                CFStringRef s = pt_mg_cached_cfstring(profile->marketing_name, profile->marketing_name);
+                *out_val = (retain_result && s != NULL) ? CFRetain(s) : s;
+                return YES;
+            }
+            if (strcmp(ckey, "main-screen-width") == 0) {
+                int32_t w = (int32_t)profile->native_width;
+                *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &w);
+                return YES;
+            }
+            if (strcmp(ckey, "main-screen-height") == 0) {
+                int32_t h = (int32_t)profile->native_height;
+                *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &h);
+                return YES;
+            }
+            if (strcmp(ckey, "main-screen-scale") == 0) {
+                double sc = profile->native_scale;
+                *out_val = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &sc);
+                return YES;
+            }
+            break;
+        default:
+            break;
     }
     return NO;
 }

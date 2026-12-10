@@ -883,6 +883,63 @@ static inline BOOL ps_has_hidden_fs_substring(NSString *s) {
     if (s.length == 0) {
         return NO;
     }
+    const char *utf8 = [s UTF8String];
+    if (__builtin_expect(utf8 != NULL, 1)) {
+        size_t len = strlen(utf8);
+        size_t end = len;
+        while (end > 0U && utf8[end - 1U] == '/') {
+            end--;
+        }
+        if (end > 0U) {
+            size_t start = end;
+            while (start > 0U && utf8[start - 1U] != '/') {
+                start--;
+            }
+            if (end == len) {
+                if (pt_is_hidden_runtime_artifact_name_cstr(utf8 + start)) {
+                    return YES;
+                }
+            } else {
+                size_t clen = end - start;
+                char comp_buf[NAME_MAX + 1];
+                if (clen < sizeof(comp_buf)) {
+                    memcpy(comp_buf, utf8 + start, clen);
+                    comp_buf[clen] = '\0';
+                    if (pt_is_hidden_runtime_artifact_name_cstr(comp_buf)) {
+                        return YES;
+                    }
+                } else {
+                    const char *baseC = [[s lastPathComponent] UTF8String];
+                    if (baseC != NULL && pt_is_hidden_runtime_artifact_name_cstr(baseC)) {
+                        return YES;
+                    }
+                }
+            }
+        }
+        for (const char *p = utf8; *p != '\0'; p++) {
+            unsigned char raw = (unsigned char)*p;
+            if (raw == '.') {
+                if (strncasecmp(p, ".pt_sysver_", 11) == 0 ||
+                    strncasecmp(p, ".pt_coderes_", 12) == 0 ||
+                    strncasecmp(p, ".pt_info_", 9) == 0 ||
+                    strncasecmp(p, ".pt_metallib_", 13) == 0) {
+                    return YES;
+                }
+                continue;
+            }
+            unsigned char c = raw | 0x20U;
+            if (c == 'p' && strncasecmp(p, "PlayTools", 9) == 0) {
+                return YES;
+            }
+            if (c == 'a' && strncasecmp(p, "AKInterface", 11) == 0) {
+                return YES;
+            }
+            if (c == 'u' && strncasecmp(p, "UserPlugins", 11) == 0) {
+                return YES;
+            }
+        }
+        return NO;
+    }
     const char *baseC = [[s lastPathComponent] UTF8String];
     if (baseC != NULL && pt_is_hidden_runtime_artifact_name_cstr(baseC)) {
         return YES;
@@ -893,7 +950,8 @@ static inline BOOL ps_has_hidden_fs_substring(NSString *s) {
             [s rangeOfString:@"UserPlugins" options:NSCaseInsensitiveSearch].location != NSNotFound ||
             [s rangeOfString:@".pt_sysver_" options:NSCaseInsensitiveSearch].location != NSNotFound ||
             [s rangeOfString:@".pt_coderes_" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-            [s rangeOfString:@".pt_info_" options:NSCaseInsensitiveSearch].location != NSNotFound);
+            [s rangeOfString:@".pt_info_" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [s rangeOfString:@".pt_metallib_" options:NSCaseInsensitiveSearch].location != NSNotFound);
 }
 
 static NSArray<NSString *> *ps_filter_dir_items(NSArray<NSString *> *items, NSString *baseDir, const void *caller) {

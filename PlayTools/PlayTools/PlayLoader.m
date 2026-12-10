@@ -3,6 +3,7 @@
 //  PlayTools
 //
 
+#import "Subsystems/PTFSInternal.h"
 #import "Subsystems/PTInternal.h"
 #import "Subsystems/PTRegistration.h"
 #include <crt_externs.h>
@@ -191,6 +192,7 @@ __attribute__((visibility("hidden"))) void pt_ensure_playloader_early_init(void)
         }
         if (rootWorkDir) {
             chdir("/");
+            pt_invalidate_cached_cwd();
         }
         pt_leave_internal_scope();
     });

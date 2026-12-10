@@ -18,11 +18,11 @@ final class DebugModel: Sendable {
         var description: String
     }
 
-    private let _enabled = Mutex(false)
+    private let _enabled = Atomic<Bool>(false)
     @MainActor public var touches: [TouchPoint] = []
     public var enabled: Bool {
-        get { _enabled.withLock { $0 } }
-        set { _enabled.withLock { $0 = newValue } }
+        get { _enabled.load(ordering: .relaxed) }
+        set { _enabled.store(newValue, ordering: .relaxed) }
     }
 
     public func setEnabled(_ isEnabled: Bool) {
@@ -36,11 +36,12 @@ final class DebugModel: Sendable {
         }
     }
 
-    public func record(point: CGPoint, phase: UITouch.Phase, tid: Int, description: String) {
+    public func record(point: CGPoint, phase: UITouch.Phase, tid: Int, description: @autoclosure () -> String) {
         // If debug screen not enabled, do not record
         if !enabled || tid < 0 {
             return
         }
+        let desc = description()
         // Run in main thread, because `touches` is not thread safe
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
@@ -53,9 +54,9 @@ final class DebugModel: Sendable {
                     ))
                 }
                 if self.touches.count == tid {
-                    self.touches.append(TouchPoint(point: point, phase: phase, description: description))
+                    self.touches.append(TouchPoint(point: point, phase: phase, description: desc))
                 } else {
-                    self.touches[tid] = TouchPoint(point: point, phase: phase, description: description)
+                    self.touches[tid] = TouchPoint(point: point, phase: phase, description: desc)
                 }
             }
         }

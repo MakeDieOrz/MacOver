@@ -167,12 +167,51 @@ static bool pt_rel_has_sensitive_runtime_component(const char *rel) {
     if (pt_is_registered_hidden_module(rel)) {
         return true;
     }
-    return (strcasestr(rel, "PlayTools.framework") != NULL || strcasestr(rel, "PlayTools.dylib") != NULL ||
-            strcasestr(rel, "Playtools.strings") != NULL || strcasestr(rel, "app.makedie.MacOver") != NULL ||
-            strcasestr(rel, "io.playcover.PlayCover") != NULL || strcasestr(rel, "AKInterface.bundle") != NULL ||
-            strcasestr(rel, "UserPlugins") != NULL || strcasestr(rel, ".pt_sysver_") != NULL ||
-            strcasestr(rel, ".pt_coderes_") != NULL || strcasestr(rel, ".pt_info_") != NULL ||
-            strcasestr(rel, "pm_keymapping_state") != NULL || strcasestr(rel, "toucher.log") != NULL);
+    for (const char *p = rel; *p != '\0'; p++) {
+        unsigned char raw = (unsigned char)*p;
+        if (raw == '.') {
+            if (strncasecmp(p, ".pt_sysver_", 11) == 0 || strncasecmp(p, ".pt_coderes_", 12) == 0 ||
+                strncasecmp(p, ".pt_info_", 9) == 0 || strncasecmp(p, ".pt_metallib_", 13) == 0 ||
+                strncasecmp(p, ".CFUserTextEncoding", 19) == 0 ||
+                strncasecmp(p, ".com.apple.ubiquity.kvs.plist", 29) == 0) {
+                return true;
+            }
+            continue;
+        }
+        unsigned char c = raw | 0x20U;
+        switch (c) {
+        case 'p':
+            if (strncasecmp(p, "PlayTools.framework", 19) == 0 || strncasecmp(p, "PlayTools.dylib", 15) == 0 ||
+                strncasecmp(p, "Playtools.strings", 17) == 0 || strncasecmp(p, "pm_keymapping_state", 19) == 0 ||
+                strncasecmp(p, "PTCompatUbiquitousKVS.plist", 27) == 0) {
+                return true;
+            }
+            break;
+        case 'a':
+            if (strncasecmp(p, "app.makedie.MacOver", 19) == 0 || strncasecmp(p, "AKInterface.bundle", 18) == 0) {
+                return true;
+            }
+            break;
+        case 'i':
+            if (strncasecmp(p, "io.playcover.PlayCover", 22) == 0) {
+                return true;
+            }
+            break;
+        case 'u':
+            if (strncasecmp(p, "UserPlugins", 11) == 0) {
+                return true;
+            }
+            break;
+        case 't':
+            if (strncasecmp(p, "toucher.log", 11) == 0) {
+                return true;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return false;
 }
 
 bool pt_is_nonsensitive_app_or_tmp_path(const char *norm_path, const char *bundle_dir, size_t bundle_len,
@@ -199,7 +238,8 @@ bool pt_is_nonsensitive_app_or_tmp_path(const char *norm_path, const char *bundl
 
     if (data_dir != NULL && data_len > 0U) {
         const char *rel = pt_math_match_prefix_modulo_private(work, data_dir, data_len);
-        if (rel != NULL && (strcasecmp(rel, "/tmp") == 0 || strncasecmp(rel, "/tmp/", 5) == 0)) {
+        if (rel != NULL && (strcasecmp(rel, "/tmp") == 0 || strncasecmp(rel, "/tmp/", 5) == 0 ||
+                            strcasecmp(rel, "/Documents") == 0 || strncasecmp(rel, "/Documents/", 11) == 0)) {
             return !pt_rel_has_sensitive_runtime_component(rel);
         }
     }

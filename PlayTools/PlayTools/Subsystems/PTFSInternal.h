@@ -93,8 +93,18 @@ __attribute__((visibility("hidden"))) BOOL pt_is_reverse_mapped_iossupport(const
 __attribute__((visibility("hidden"))) const char *pt_resolve_virtual_path(const char *path, char *buf, size_t bufsize);
 __attribute__((visibility("hidden"))) const char *pt_resolve_virtual_bundle_path(const char *path, char *buf, size_t bufsize);
 __attribute__((visibility("hidden"))) BOOL pt_fd_is_sensitive(int fd, const void *caller);
+__attribute__((visibility("hidden"))) void pt_fs_invalidate_path_caches(void);
+__attribute__((visibility("hidden"))) uint64_t pt_fs_path_cache_generation(void);
+__attribute__((visibility("hidden"))) void pt_invalidate_cached_cwd(void);
+__attribute__((visibility("hidden"))) void pt_set_tls_per_thread_cwd(BOOL active);
+__attribute__((visibility("hidden"))) BOOL pt_has_tls_per_thread_cwd(void);
+__attribute__((visibility("hidden"))) void pt_fs_notify_dir_fd_changed(int fd);
+__attribute__((visibility("hidden"))) BOOL pt_get_cached_cwd(char *out_buf, size_t out_cap);
+__attribute__((visibility("hidden"))) BOOL pt_fs_is_cached_nonsensitive_ino(dev_t dev, ino_t ino);
+__attribute__((visibility("hidden"))) void pt_fs_record_nonsensitive_ino(dev_t dev, ino_t ino, uint64_t expected_gen);
 __attribute__((visibility("hidden"))) pt_fs_path_disposition_t pt_prepare_fs_path_cached_caller(const char *raw_path, const void *caller, char *vbuf, size_t vbuf_size, const char **out_path, int *inout_is_sys_caller);
 __attribute__((visibility("hidden"))) pt_fs_path_disposition_t pt_prepare_fs_path_at_cached_caller(int dirfd, const char *raw_path, const void *caller, char *vbuf, size_t vbuf_size, const char **out_path, int *inout_is_sys_caller, BOOL for_readonly);
+__attribute__((visibility("hidden"))) pt_fs_path_disposition_t pt_prepare_fs_path_at_cached_caller_ex(int dirfd, const char *raw_path, const void *caller, char *vbuf, size_t vbuf_size, const char **out_path, int *inout_is_sys_caller, BOOL for_readonly, BOOL skip_safe_dir_fastpath, BOOL *out_container_parent_safe);
 __attribute__((visibility("hidden"))) BOOL pt_prepare_fs_path_for_modify(int dirfd, const char *raw_path, const void *caller, char *vbuf, size_t vbuf_size, const char **out_path, int ancestor_errno);
 __attribute__((visibility("hidden"))) int pt_stat_virtual_ancestor(const char *virtual_path, struct stat *buf, const void *caller);
 __attribute__((visibility("hidden"))) void pt_disable_app_backups_for_safe_mode(void);
@@ -140,6 +150,49 @@ static inline BOOL pt_open_flags_are_readonly(int oflag) {
 
 static inline BOOL pt_fopen_mode_is_readonly(const char *mode) {
     return mode != NULL && mode[0] == 'r' && strchr(mode, '+') == NULL;
+}
+
+static inline pt_fs_path_disposition_t pt_prepare_fs_path_mode_ex_caller(const char *raw_path,
+                                                                           const void *caller,
+                                                                           char *vbuf,
+                                                                           size_t vbuf_size,
+                                                                           const char **out_path,
+                                                                           int *inout_is_sys_caller,
+                                                                           BOOL for_readonly,
+                                                                           BOOL skip_safe_dir_fastpath,
+                                                                           BOOL *out_container_parent_safe) {
+    return pt_prepare_fs_path_at_cached_caller_ex(
+        AT_FDCWD, raw_path, caller, vbuf, vbuf_size, out_path, inout_is_sys_caller,
+        for_readonly, skip_safe_dir_fastpath, out_container_parent_safe);
+}
+
+static inline pt_fs_path_disposition_t pt_prepare_fs_path_mode_ex(const char *raw_path,
+                                                                   const void *caller,
+                                                                   char *vbuf,
+                                                                   size_t vbuf_size,
+                                                                   const char **out_path,
+                                                                   BOOL for_readonly,
+                                                                   BOOL skip_safe_dir_fastpath,
+                                                                   BOOL *out_container_parent_safe) {
+    int is_sys_caller = -1;
+    return pt_prepare_fs_path_at_cached_caller_ex(
+        AT_FDCWD, raw_path, caller, vbuf, vbuf_size, out_path, &is_sys_caller,
+        for_readonly, skip_safe_dir_fastpath, out_container_parent_safe);
+}
+
+static inline pt_fs_path_disposition_t pt_prepare_fs_path_at_mode_ex(int dirfd,
+                                                                      const char *raw_path,
+                                                                      const void *caller,
+                                                                      char *vbuf,
+                                                                      size_t vbuf_size,
+                                                                      const char **out_path,
+                                                                      BOOL for_readonly,
+                                                                      BOOL skip_safe_dir_fastpath,
+                                                                      BOOL *out_container_parent_safe) {
+    int is_sys_caller = -1;
+    return pt_prepare_fs_path_at_cached_caller_ex(
+        dirfd, raw_path, caller, vbuf, vbuf_size, out_path, &is_sys_caller,
+        for_readonly, skip_safe_dir_fastpath, out_container_parent_safe);
 }
 
 static inline pt_fs_path_disposition_t pt_prepare_fs_path_mode(const char *raw_path,
@@ -205,6 +258,7 @@ static inline BOOL pt_is_hidden_dirent_name(const char *d_name) {
         strncasecmp(d_name, ".pt_sysver_", 11) == 0 ||
         strncasecmp(d_name, ".pt_coderes_", 12) == 0 ||
         strncasecmp(d_name, ".pt_info_", 9) == 0 ||
+        strncasecmp(d_name, ".pt_metallib_", 13) == 0 ||
         pt_is_hidden_runtime_artifact_name_cstr(d_name)) {
         return YES;
     }
@@ -241,10 +295,14 @@ static inline BOOL pt_is_macos_data_root_symlink_name(const char *d_name) {
             strcasecmp(d_name, "Pictures") == 0);
 }
 
-static inline void pt_sanitize_stat_buf(struct stat *buf, const void *caller) {
-    if (buf != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(caller)) {
+static inline void pt_sanitize_stat_buf_cached(struct stat *buf, const void *caller, int is_sys_caller) {
+    if (buf == NULL || !pt_is_bypass_enabled()) {
+        return;
+    }
+    BOOL is_sys = (is_sys_caller >= 0)
+        ? (is_sys_caller != 0)
+        : pt_is_effective_system_or_playtools_caller(caller);
+    if (!is_sys) {
         if (buf->st_gid == 20) {
             buf->st_gid = 501;
         }
@@ -258,6 +316,10 @@ static inline void pt_sanitize_stat_buf(struct stat *buf, const void *caller) {
             pt_normalize_synth_sysver_stat(buf);
         }
     }
+}
+
+static inline void pt_sanitize_stat_buf(struct stat *buf, const void *caller) {
+    pt_sanitize_stat_buf_cached(buf, caller, -1);
 }
 
 // Syscall/interpose entrypoints across FS modules

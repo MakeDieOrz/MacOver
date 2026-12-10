@@ -197,17 +197,129 @@ __attribute__((visibility("hidden"))) IMP ps_lookup_orig_imp_and_push(os_unfair_
     return origIMP;
 }
 
+__attribute__((visibility("hidden"))) IMP ps_lookup_orig_imp_cached_and_push(os_unfair_lock *lock,
+                                                                         CFMutableDictionaryRef dict,
+                                                                         ps_imp_inline_cache_t *cache,
+                                                                         id self,
+                                                                         BOOL *outPushed) {
+    if (outPushed != NULL) {
+        *outPushed = NO;
+    }
+    if (self == nil || dict == NULL) {
+        return NULL;
+    }
+    if (__builtin_expect(tls_ps_swizzle_stack.depth > 0, 0)) {
+        ps_swizzle_active_frame_t *top = &tls_ps_swizzle_stack.frames[tls_ps_swizzle_stack.depth - 1];
+        if (top->self_ptr == (__bridge const void *)self && top->dict == dict) {
+            return ps_lookup_orig_imp_and_push(lock, dict, self, outPushed);
+        }
+    }
+    Class startCls = object_getClass(self);
+    if (startCls == Nil) {
+        return NULL;
+    }
+    if (cache != NULL) {
+        uint32_t s1 = atomic_load_explicit(&cache->seq, memory_order_acquire);
+        if ((s1 & 1U) == 0U && s1 != 0U) {
+            uint32_t n = atomic_load_explicit(&cache->count, memory_order_relaxed);
+            if (n > PS_IMP_INLINE_CACHE_SLOTS) {
+                n = PS_IMP_INLINE_CACHE_SLOTS;
+            }
+            uintptr_t startClsVal = (uintptr_t)(__bridge const void *)startCls;
+            uintptr_t matchedRaw = 0U;
+            uintptr_t impRaw = 0U;
+            for (uint32_t i = 0; i < n; i++) {
+                if (atomic_load_explicit(&cache->slots[i].key_cls, memory_order_relaxed) == startClsVal) {
+                    matchedRaw = atomic_load_explicit(&cache->slots[i].matched_cls, memory_order_relaxed);
+                    impRaw = atomic_load_explicit(&cache->slots[i].orig_imp, memory_order_relaxed);
+                    break;
+                }
+            }
+            atomic_thread_fence(memory_order_acquire);
+            uint32_t s2 = atomic_load_explicit(&cache->seq, memory_order_acquire);
+            Class cachedMatchedCls = (__bridge Class)(const void *)matchedRaw;
+            IMP cachedOrigIMP = (IMP)(const void *)impRaw;
+            if (s1 == s2 && cachedOrigIMP != NULL && cachedMatchedCls != Nil) {
+                if (tls_ps_swizzle_stack.depth < PS_SWIZZLE_MAX_ACTIVE_FRAMES) {
+                    tls_ps_swizzle_stack.frames[tls_ps_swizzle_stack.depth++] = (ps_swizzle_active_frame_t){
+                        .self_ptr = (__bridge const void *)self,
+                        .dict = dict,
+                        .dispatched_cls = cachedMatchedCls
+                    };
+                    if (outPushed != NULL) {
+                        *outPushed = YES;
+                    }
+                }
+                return cachedOrigIMP;
+            }
+        }
+    }
+
+    os_unfair_lock_lock(lock);
+    IMP origIMP = NULL;
+    Class matchedCls = Nil;
+    for (Class c = startCls; c != Nil; c = class_getSuperclass(c)) {
+        const void *val = CFDictionaryGetValue(dict, (__bridge const void *)c);
+        if (val != NULL) {
+            origIMP = (IMP)val;
+            matchedCls = c;
+            break;
+        }
+    }
+    if (origIMP != NULL && matchedCls != Nil && cache != NULL) {
+        BOOL alreadyCached = NO;
+        uint32_t curCount = atomic_load_explicit(&cache->count, memory_order_relaxed);
+        if (curCount > PS_IMP_INLINE_CACHE_SLOTS) {
+            curCount = PS_IMP_INLINE_CACHE_SLOTS;
+        }
+        uintptr_t startClsVal = (uintptr_t)(__bridge const void *)startCls;
+        for (uint32_t i = 0; i < curCount; i++) {
+            if (atomic_load_explicit(&cache->slots[i].key_cls, memory_order_relaxed) == startClsVal) {
+                alreadyCached = YES;
+                break;
+            }
+        }
+        if (!alreadyCached && curCount < PS_IMP_INLINE_CACHE_SLOTS) {
+            uint32_t curSeq = atomic_load_explicit(&cache->seq, memory_order_relaxed);
+            uint32_t oddSeq = (curSeq + 1U) | 1U;
+            atomic_store_explicit(&cache->seq, oddSeq, memory_order_release);
+            atomic_thread_fence(memory_order_release);
+            atomic_store_explicit(&cache->slots[curCount].key_cls, startClsVal, memory_order_relaxed);
+            atomic_store_explicit(&cache->slots[curCount].matched_cls,
+                                  (uintptr_t)(__bridge const void *)matchedCls, memory_order_relaxed);
+            atomic_store_explicit(&cache->slots[curCount].orig_imp,
+                                  (uintptr_t)(const void *)origIMP, memory_order_relaxed);
+            atomic_store_explicit(&cache->count, curCount + 1U, memory_order_relaxed);
+            atomic_thread_fence(memory_order_release);
+            atomic_store_explicit(&cache->seq, oddSeq + 1U, memory_order_release);
+        }
+    }
+    os_unfair_lock_unlock(lock);
+    if (origIMP != NULL && matchedCls != Nil && tls_ps_swizzle_stack.depth < PS_SWIZZLE_MAX_ACTIVE_FRAMES) {
+        tls_ps_swizzle_stack.frames[tls_ps_swizzle_stack.depth++] = (ps_swizzle_active_frame_t){
+            .self_ptr = (__bridge const void *)self,
+            .dict = dict,
+            .dispatched_cls = matchedCls
+        };
+        if (outPushed != NULL) {
+            *outPushed = YES;
+        }
+    }
+    return origIMP;
+}
+
 __attribute__((visibility("hidden"))) void ps_pop_orig_imp_frame(BOOL pushed) {
     if (pushed && tls_ps_swizzle_stack.depth > 0) {
         tls_ps_swizzle_stack.depth--;
     }
 }
 
-__attribute__((visibility("hidden"))) void ps_swizzle_class_sel_storing_imp(os_unfair_lock *lock,
-                                             CFMutableDictionaryRef *dictPtr,
-                                             Class cls,
-                                             SEL origSel,
-                                             SEL hookSel) {
+__attribute__((visibility("hidden"))) void ps_swizzle_class_sel_storing_imp_cached(os_unfair_lock *lock,
+                                                                                  CFMutableDictionaryRef *dictPtr,
+                                                                                  ps_imp_inline_cache_t *cache,
+                                                                                  Class cls,
+                                                                                  SEL origSel,
+                                                                                  SEL hookSel) {
     if (cls == Nil || origSel == NULL || hookSel == NULL) {
         return;
     }
@@ -241,14 +353,40 @@ __attribute__((visibility("hidden"))) void ps_swizzle_class_sel_storing_imp(os_u
         IMP currentIMP = method_getImplementation(origMethod);
         if (currentIMP != NULL && currentIMP != hookIMP && !pt_is_msg_forward_imp(currentIMP)) {
             CFDictionarySetValue(*dictPtr, (__bridge const void *)ownerCls, (const void *)currentIMP);
+            if (cache != NULL) {
+                uint32_t curSeq = atomic_load_explicit(&cache->seq, memory_order_relaxed);
+                uint32_t oddSeq = (curSeq + 1U) | 1U;
+                atomic_store_explicit(&cache->seq, oddSeq, memory_order_release);
+                atomic_thread_fence(memory_order_release);
+                atomic_store_explicit(&cache->count, 0U, memory_order_relaxed);
+                atomic_thread_fence(memory_order_release);
+                atomic_store_explicit(&cache->seq, oddSeq + 1U, memory_order_release);
+            }
             class_replaceMethod(ownerCls, origSel, hookIMP, types);
             registeredOrigIMP = currentIMP;
+            if (cache != NULL) {
+                uint32_t curSeq = atomic_load_explicit(&cache->seq, memory_order_relaxed);
+                uint32_t oddSeq = (curSeq + 1U) | 1U;
+                atomic_store_explicit(&cache->seq, oddSeq, memory_order_release);
+                atomic_thread_fence(memory_order_release);
+                atomic_store_explicit(&cache->count, 0U, memory_order_relaxed);
+                atomic_thread_fence(memory_order_release);
+                atomic_store_explicit(&cache->seq, oddSeq + 1U, memory_order_release);
+            }
         }
     }
     os_unfair_lock_unlock(lock);
     if (registeredOrigIMP != NULL) {
         pt_register_swizzled_imp((const void *)hookIMP, (const void *)registeredOrigIMP);
     }
+}
+
+__attribute__((visibility("hidden"))) void ps_swizzle_class_sel_storing_imp(os_unfair_lock *lock,
+                                             CFMutableDictionaryRef *dictPtr,
+                                             Class cls,
+                                             SEL origSel,
+                                             SEL hookSel) {
+    ps_swizzle_class_sel_storing_imp_cached(lock, dictPtr, NULL, cls, origSel, hookSel);
 }
 
 

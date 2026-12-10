@@ -31,8 +31,6 @@ extern int pt_orig_open_nocancel(const char *, int, ...) __asm("_open$NOCANCEL")
 
 __attribute__((visibility("hidden"))) pt_shield_shard_t s_pt_shield_shards[PT_SHIELD_SHARD_WAYS];
 
-__attribute__((visibility("hidden"))) _Atomic uint64_t s_pt_shield_flush_tick = 0ULL;
-
 static _Atomic uint32_t s_svc_sysno_hits[PT_TELEMETRY_SVC_TABLE_CAP];
 static _Atomic uint32_t s_sysctl_mib_hits[PT_TELEMETRY_SYSCTL_TABLE_CAP];
 

@@ -40,8 +40,20 @@ public final class PTSyntheticInput: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var started = false
     private var attached = false
+    private var isFastPolling = false
+    private var idleFastPolls = 0
     private var consumedSeq: UInt64 = 0
-    private var heldKeyCodes: Set<UInt16> = []
+    private var heldKeysBuffer: [UInt16] = {
+        var buf: [UInt16] = []
+        buf.reserveCapacity(16)
+        return buf
+    }()
+    private var newKeysBuffer: [UInt16] = {
+        var buf: [UInt16] = []
+        buf.reserveCapacity(16)
+        return buf
+    }()
+    private var slotBytes = [UInt8](repeating: 0, count: 96)
     private var heldMouseButtons: UInt8 = 0
     private var virtualCursorPoint: CGPoint?
     private var idlePollCounter = 0
@@ -83,8 +95,14 @@ public final class PTSyntheticInput: @unchecked Sendable {
         stateLock.withLock {
             guard !started else { return }
             started = true
+            isFastPolling = false
+            idleFastPolls = 0
             let source = DispatchSource.makeTimerSource(flags: [], queue: PlayInput.touchQueue)
-            source.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(8), leeway: .milliseconds(2))
+            source.schedule(
+                deadline: .now() + .milliseconds(25),
+                repeating: .milliseconds(100),
+                leeway: .milliseconds(15)
+            )
             source.setEventHandler(qos: .userInteractive) { [weak self] in
                 self?.pollOnTouchQueue()
             }
@@ -100,15 +118,14 @@ public final class PTSyntheticInput: @unchecked Sendable {
         let wasAttached = stateLock.withLock { attached }
         if !activeNow {
             if wasAttached {
-                var releaseSlot = [UInt8](repeating: 0, count: 96)
-                let slotCount = releaseSlot.count
-                let gotFinal = releaseSlot.withUnsafeMutableBufferPointer { buf -> Bool in
+                let slotCount = slotBytes.count
+                let gotFinal = slotBytes.withUnsafeMutableBufferPointer { buf -> Bool in
                     guard let base = buf.baseAddress else { return false }
                     return pt_synth_poll_slot_bytes(base, slotCount)
                 }
                 let finalSeq: UInt64
                 if gotFinal {
-                    finalSeq = releaseSlot.withUnsafeBytes {
+                    finalSeq = slotBytes.withUnsafeBytes {
                         $0.loadUnaligned(fromByteOffset: 0, as: UInt64.self)
                     }
                 } else {
@@ -117,15 +134,36 @@ public final class PTSyntheticInput: @unchecked Sendable {
                 releaseAllOnTouchQueue(seq: finalSeq)
             } else {
                 idlePollCounter &+= 1
+                if isFastPolling {
+                    idleFastPolls += 1
+                    if idleFastPolls >= 32 {
+                        timer?.schedule(
+                            deadline: .now() + .milliseconds(100),
+                            repeating: .milliseconds(100),
+                            leeway: .milliseconds(15)
+                        )
+                        isFastPolling = false
+                        idleFastPolls = 0
+                    }
+                }
             }
             return
         }
+
+        if !isFastPolling {
+            timer?.schedule(
+                deadline: .now() + .milliseconds(8),
+                repeating: .milliseconds(8),
+                leeway: .milliseconds(2)
+            )
+            isFastPolling = true
+        }
+        idleFastPolls = 0
 
         if !wasAttached {
             enterAgentControlOnTouchQueue()
         }
 
-        var slotBytes = [UInt8](repeating: 0, count: 96)
         let slotCount = slotBytes.count
         let hasSlot = slotBytes.withUnsafeMutableBufferPointer { buf -> Bool in
             guard let base = buf.baseAddress else { return false }
@@ -147,12 +185,14 @@ public final class PTSyntheticInput: @unchecked Sendable {
         let cursorX = slotBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 36, as: Float.self) }
         let cursorY = slotBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 40, as: Float.self) }
         let cameraScale = slotBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 44, as: Float.self) }
-        var keyCodes: [UInt16] = []
+        newKeysBuffer.removeAll(keepingCapacity: true)
         let clampedCount = min(Int(keyCount), Self.maxKeysPerSlice)
-        keyCodes.reserveCapacity(clampedCount)
         slotBytes.withUnsafeBytes { raw in
             for idx in 0..<clampedCount {
-                keyCodes.append(raw.loadUnaligned(fromByteOffset: 48 + idx * 2, as: UInt16.self))
+                let code = raw.loadUnaligned(fromByteOffset: 48 + idx * 2, as: UInt16.self)
+                if code > 0 && !newKeysBuffer.contains(code) {
+                    newKeysBuffer.append(code)
+                }
             }
         }
 
@@ -167,36 +207,29 @@ public final class PTSyntheticInput: @unchecked Sendable {
             mode.setSyntheticMode(desiredMode)
         }
 
-        if (flags & Self.flagHasCursorPos) != 0 {
-            let clampedX = min(max(Double(cursorX), 0.0), 1.0)
-            let clampedY = min(max(Double(cursorY), 0.0), 1.0)
-            let point = CGPoint(x: clampedX * Double(screen.width), y: clampedY * Double(screen.height))
-            stateLock.withLock {
-                attached = true
-                consumedSeq = seq
-                virtualCursorPoint = point
-            }
-        } else {
-            stateLock.withLock {
-                attached = true
-                consumedSeq = seq
-                if desiredMode != .arbitraryClick {
-                    virtualCursorPoint = nil
-                }
+        stateLock.withLock {
+            attached = true
+            consumedSeq = seq
+            if (flags & Self.flagHasCursorPos) != 0 {
+                let clampedX = min(max(Double(cursorX), 0.0), 1.0)
+                let clampedY = min(max(Double(cursorY), 0.0), 1.0)
+                virtualCursorPoint = CGPoint(x: clampedX * Double(screen.width), y: clampedY * Double(screen.height))
+            } else if desiredMode != .arbitraryClick {
+                virtualCursorPoint = nil
             }
         }
 
-        let newKeys = Set(keyCodes.prefix(min(Int(keyCount), Self.maxKeysPerSlice)).filter { $0 > 0 })
-        let previousKeys = stateLock.withLock { () -> Set<UInt16> in
-            let prev = heldKeyCodes
-            heldKeyCodes = newKeys
+        let oldKeysSnapshot = stateLock.withLock { () -> [UInt16] in
+            let prev = heldKeysBuffer
+            heldKeysBuffer.removeAll(keepingCapacity: true)
+            heldKeysBuffer.append(contentsOf: newKeysBuffer)
             return prev
         }
 
-        for released in previousKeys.subtracting(newKeys) {
+        for released in oldKeysSnapshot where !newKeysBuffer.contains(released) {
             mode.dispatchSyntheticKey(keyCode: released, pressed: false)
         }
-        for pressed in newKeys.subtracting(previousKeys) {
+        for pressed in newKeysBuffer where !oldKeysSnapshot.contains(pressed) {
             mode.dispatchSyntheticKey(keyCode: pressed, pressed: true)
         }
 
@@ -240,7 +273,7 @@ public final class PTSyntheticInput: @unchecked Sendable {
         linearCameraSwipe.end()
         let currentSeq = stateLock.withLock { () -> UInt64 in
             attached = true
-            heldKeyCodes = []
+            heldKeysBuffer.removeAll(keepingCapacity: true)
             heldMouseButtons = 0
             virtualCursorPoint = nil
             return consumedSeq
@@ -253,10 +286,10 @@ public final class PTSyntheticInput: @unchecked Sendable {
     }
 
     private func releaseAllOnTouchQueue(seq: UInt64) {
-        let (keysToRelease, buttonsToRelease) = stateLock.withLock { () -> (Set<UInt16>, UInt8) in
-            let keys = heldKeyCodes
+        let (keysToRelease, buttonsToRelease) = stateLock.withLock { () -> ([UInt16], UInt8) in
+            let keys = heldKeysBuffer
             let buttons = heldMouseButtons
-            heldKeyCodes = []
+            heldKeysBuffer.removeAll(keepingCapacity: true)
             heldMouseButtons = 0
             attached = false
             consumedSeq = seq

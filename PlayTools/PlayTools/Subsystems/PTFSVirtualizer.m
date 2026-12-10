@@ -429,6 +429,7 @@ static inline BOOL pt_rel_subpath_has_hidden_plugin_component(const char *rel) {
                 break;
             case 'a':
                 if (pt_match_path_component_token(rel, q, "app.makedie.MacOver", 19, YES) ||
+                    pt_match_path_component_token(rel, q, "app.makedie.PlayTools", 23, YES) ||
                     pt_match_path_component_token(rel, q, "AKInterface.bundle", 18, NO)) {
                     return YES;
                 }
@@ -441,7 +442,8 @@ static inline BOOL pt_rel_subpath_has_hidden_plugin_component(const char *rel) {
             case '.':
                 if (strncasecmp(q, ".pt_sysver_", 11) == 0 ||
                     strncasecmp(q, ".pt_coderes_", 12) == 0 ||
-                    strncasecmp(q, ".pt_info_", 9) == 0) {
+                    strncasecmp(q, ".pt_info_", 9) == 0 ||
+                    strncasecmp(q, ".pt_metallib_", 13) == 0) {
                     return YES;
                 }
                 break;
@@ -1037,6 +1039,7 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_normalized_path_cached_c
                     break;
                 case 'a':
                     if (pt_match_path_component_token(stripped, q, "app.makedie.MacOver", 19, YES) ||
+                        pt_match_path_component_token(stripped, q, "app.makedie.PlayTools", 23, YES) ||
                         pt_match_path_component_token(stripped, q, "AKInterface.bundle", 18, NO)) {
                         is_candidate = YES;
                     }
@@ -1050,7 +1053,8 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_normalized_path_cached_c
                     if ((q == stripped || q[-1] == '/') &&
                         (strncasecmp(q, ".pt_sysver_", 11) == 0 ||
                          strncasecmp(q, ".pt_coderes_", 12) == 0 ||
-                         strncasecmp(q, ".pt_info_", 9) == 0)) {
+                         strncasecmp(q, ".pt_info_", 9) == 0 ||
+                         strncasecmp(q, ".pt_metallib_", 13) == 0)) {
                         is_candidate = YES;
                     }
                     break;

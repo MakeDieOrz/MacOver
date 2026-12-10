@@ -247,9 +247,30 @@ static double cub_finite_double(double value, double fallback) {
     return isfinite(value) ? value : fallback;
 }
 
+static Class cub_cached_class(_Atomic(uintptr_t) *slot, NSString *name) {
+    uintptr_t raw = atomic_load_explicit(slot, memory_order_acquire);
+    if (raw != 0U) {
+        return (__bridge Class)(const void *)raw;
+    }
+    Class cls = NSClassFromString(name);
+    if (cls != Nil) {
+        atomic_store_explicit(slot, (uintptr_t)(__bridge const void *)cls, memory_order_release);
+    }
+    return cls;
+}
+
 static Class cub_play_settings_class(void) {
-    return NSClassFromString(@"PlayTools.PlaySettings") ?: NSClassFromString(@"_TtC9PlayTools12PlaySettings")
-                                                        ?: NSClassFromString(@"PlaySettings");
+    static _Atomic(uintptr_t) s_ps_cls_ptr = 0U;
+    uintptr_t raw = atomic_load_explicit(&s_ps_cls_ptr, memory_order_acquire);
+    if (raw != 0U) {
+        return (__bridge Class)(const void *)raw;
+    }
+    Class cls = NSClassFromString(@"PlayTools.PlaySettings") ?: NSClassFromString(@"_TtC9PlayTools12PlaySettings")
+                                                            ?: NSClassFromString(@"PlaySettings");
+    if (cls != Nil) {
+        atomic_store_explicit(&s_ps_cls_ptr, (uintptr_t)(__bridge const void *)cls, memory_order_release);
+    }
+    return cls;
 }
 
 static const void *cub_internal_overlay_tag_key(void) {
@@ -276,10 +297,18 @@ static BOOL cub_is_internal_overlay_view(id element) {
     }
     if ([element isKindOfClass:[UIView class]]) {
         Class psCls = cub_play_settings_class();
-        SEL isOverlaySel = sel_registerName("isInternalOverlayView:");
-        if (psCls != Nil && [psCls respondsToSelector:isOverlaySel]) {
-            if (((BOOL (*)(id, SEL, id))objc_msgSend)(psCls, isOverlaySel, element)) {
-                return YES;
+        if (psCls != Nil) {
+            static SEL s_is_overlay_sel = NULL;
+            static int s_ps_has_is_overlay = 0; // 0 = unknown, 1 = no, 2 = yes
+            static dispatch_once_t s_overlay_onceToken;
+            dispatch_once(&s_overlay_onceToken, ^{
+                s_is_overlay_sel = sel_registerName("isInternalOverlayView:");
+                s_ps_has_is_overlay = [psCls respondsToSelector:s_is_overlay_sel] ? 2 : 1;
+            });
+            if (s_ps_has_is_overlay == 2 && s_is_overlay_sel != NULL) {
+                if (((BOOL (*)(id, SEL, id))objc_msgSend)(psCls, s_is_overlay_sel, element)) {
+                    return YES;
+                }
             }
         }
     }
@@ -634,10 +663,13 @@ static NSString *cub_role_for_element(id element, BOOL *outIsList, BOOL *outIsCa
         return @"scroll";
     }
     if ([element isKindOfClass:[UIView class]]) {
+        static _Atomic(uintptr_t) s_mtkViewCls = 0U;
+        static _Atomic(uintptr_t) s_metalLayerCls = 0U;
+        static _Atomic(uintptr_t) s_eaglLayerCls = 0U;
         CALayer *layer = [(UIView *)element layer];
-        Class mtkViewCls = NSClassFromString(@"MTKView");
-        Class metalLayerCls = NSClassFromString(@"CAMetalLayer");
-        Class eaglLayerCls = NSClassFromString(@"CAEAGLLayer");
+        Class mtkViewCls = cub_cached_class(&s_mtkViewCls, @"MTKView");
+        Class metalLayerCls = cub_cached_class(&s_metalLayerCls, @"CAMetalLayer");
+        Class eaglLayerCls = cub_cached_class(&s_eaglLayerCls, @"CAEAGLLayer");
         if ((mtkViewCls != Nil && [element isKindOfClass:mtkViewCls]) ||
             (metalLayerCls != Nil && [layer isKindOfClass:metalLayerCls]) ||
             (eaglLayerCls != Nil && [layer isKindOfClass:eaglLayerCls])) {
@@ -647,7 +679,8 @@ static NSString *cub_role_for_element(id element, BOOL *outIsList, BOOL *outIsCa
             return @"canvas";
         }
     }
-    Class wkWebCls = NSClassFromString(@"WKWebView");
+    static _Atomic(uintptr_t) s_wkWebCls = 0U;
+    Class wkWebCls = cub_cached_class(&s_wkWebCls, @"WKWebView");
     if (wkWebCls != Nil && [element isKindOfClass:wkWebCls]) {
         return @"web";
     }
@@ -796,7 +829,8 @@ static NSDictionary *cub_snapshot_node(id element, UIWindow *window, NSUInteger 
         label = cub_truncate_string(tvText, 256U);
     }
     if (label.length == 0 && [element isKindOfClass:[UIView class]]) {
-        Class textLayerCls = NSClassFromString(@"CATextLayer");
+        static _Atomic(uintptr_t) s_textLayerCls = 0U;
+        Class textLayerCls = cub_cached_class(&s_textLayerCls, @"CATextLayer");
         if (textLayerCls != Nil) {
             CALayer *rootLayer = [(UIView *)element layer];
             if ([rootLayer isKindOfClass:textLayerCls]) {

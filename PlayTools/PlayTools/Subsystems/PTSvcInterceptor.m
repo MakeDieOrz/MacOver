@@ -2029,15 +2029,14 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
     if (handled_faulting_thread_identity) {
         // Already populated x0 (and CPSR.C if applicable) on state.
     } else if (passthrough) {
-        if (!safe_passthrough && bypass_active && !pt_is_effective_system_or_playtools_caller((const void *)pc)) {
+        BOOL is_app_caller = (!safe_passthrough && bypass_active &&
+                              !pt_is_effective_system_or_playtools_caller((const void *)pc));
+        if (is_app_caller) {
             pt_shield_hit(PT_SHIELD_SVC_EXC_FALLBACK);
             uint16_t trap_no = (x16 < 0 && -x16 < 65536) ? (uint16_t)(-x16) : 0U;
             pt_telemetry_record_svc_sysno(trap_no, false);
         }
-        BOOL intercept_mach_msg = ((x16 == -31 || x16 == -32 || x16 == -47) &&
-                                   !safe_passthrough &&
-                                   bypass_active &&
-                                   !pt_is_effective_system_or_playtools_caller((const void *)pc));
+        BOOL intercept_mach_msg = ((x16 == -31 || x16 == -32 || x16 == -47) && is_app_caller);
         BOOL needs_mig = (intercept_mach_msg && pt_svc_mach_trap_needs_mig_interception(x16, in_x));
         if (!needs_mig) {
             pt_svc_redirect_state_to_trampoline(&state, pc + 4U);
@@ -2339,6 +2338,40 @@ static void pt_svc_send_reply_and_cleanup(pt_mach_exc_reply_t *reply) {
     }
 }
 
+#define PT_SVC_REQ_POOL_SLOTS 32U
+static pt_mach_exc_req_t s_svc_req_pool[PT_SVC_REQ_POOL_SLOTS];
+static _Atomic uint32_t s_svc_req_pool_mask = 0U;
+
+static pt_mach_exc_req_t *pt_svc_req_alloc_slot(void) {
+    uint32_t cur = atomic_load_explicit(&s_svc_req_pool_mask, memory_order_relaxed);
+    while (cur != UINT32_MAX) {
+        uint32_t avail = ~cur;
+        uint32_t idx = (uint32_t)__builtin_ctz(avail);
+        uint32_t bit = UINT32_C(1) << idx;
+        if (atomic_compare_exchange_weak_explicit(&s_svc_req_pool_mask, &cur, cur | bit,
+                                                  memory_order_acquire, memory_order_relaxed)) {
+            return &s_svc_req_pool[idx];
+        }
+    }
+    return (pt_mach_exc_req_t *)malloc(sizeof(pt_mach_exc_req_t));
+}
+
+static void pt_svc_req_release_slot(pt_mach_exc_req_t *ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+    uintptr_t base = (uintptr_t)&s_svc_req_pool[0];
+    uintptr_t end = (uintptr_t)&s_svc_req_pool[PT_SVC_REQ_POOL_SLOTS];
+    uintptr_t p = (uintptr_t)ptr;
+    if (p >= base && p < end && ((p - base) % sizeof(pt_mach_exc_req_t)) == 0U) {
+        uint32_t idx = (uint32_t)((p - base) / sizeof(pt_mach_exc_req_t));
+        uint32_t bit = UINT32_C(1) << idx;
+        atomic_fetch_and_explicit(&s_svc_req_pool_mask, ~bit, memory_order_release);
+        return;
+    }
+    free(ptr);
+}
+
 static void pt_svc_worker_func(void *ctx) {
     pt_mach_exc_req_t *req_copy = (pt_mach_exc_req_t *)ctx;
     if (req_copy == NULL) {
@@ -2349,7 +2382,7 @@ static void pt_svc_worker_func(void *ctx) {
         MACH_PORT_VALID(local_reply.Head.msgh_remote_port)) {
         pt_svc_send_reply_and_cleanup(&local_reply);
     }
-    free(req_copy);
+    pt_svc_req_release_slot(req_copy);
 }
 
 static void *pt_svc_exc_server_thread(void *arg) {
@@ -2374,15 +2407,16 @@ static void *pt_svc_exc_server_thread(void *arg) {
             continue;
         }
         if (s_svc_worker_queue != nil && pt_svc_req_needs_worker(&req)) {
-            pt_mach_exc_req_t *req_copy = (pt_mach_exc_req_t *)malloc(sizeof(pt_mach_exc_req_t));
+            pt_mach_exc_req_t *req_copy = pt_svc_req_alloc_slot();
             if (req_copy != NULL) {
                 size_t copy_sz = req.Head.msgh_size;
                 if (copy_sz > sizeof(*req_copy)) {
                     copy_sz = sizeof(*req_copy);
                 }
                 memcpy(req_copy, &req, copy_sz);
-                if (copy_sz < sizeof(*req_copy)) {
-                    memset((uint8_t *)req_copy + copy_sz, 0, sizeof(*req_copy) - copy_sz);
+                size_t min_zero_end = offsetof(pt_mach_exc_req_t, old_state);
+                if (copy_sz < min_zero_end) {
+                    memset((uint8_t *)req_copy + copy_sz, 0, min_zero_end - copy_sz);
                 }
                 dispatch_async_f(s_svc_worker_queue, req_copy, pt_svc_worker_func);
                 continue;

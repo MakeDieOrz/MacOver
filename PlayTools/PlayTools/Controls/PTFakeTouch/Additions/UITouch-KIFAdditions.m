@@ -8,9 +8,43 @@
 //  which Square, Inc. licenses this file to you.
 
 #import "UITouch-KIFAdditions.h"
+#import <dispatch/dispatch.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import "PTFakeMetaTouch.h"
+
+static void (*s_kif_setMajorRadiusIMP)(id, SEL, CGFloat) = NULL;
+static SEL s_kif_setMajorRadiusSel = NULL;
+static void (*s_kif_setMajorToleranceIMP)(id, SEL, CGFloat) = NULL;
+static SEL s_kif_setMajorToleranceSel = NULL;
+
+static void kif_applyFakeFingerRadius(UITouch *self, uint32_t fingerIndex) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = [UITouch class];
+        SEL privMajorSel = sel_registerName("_setMajorRadius:");
+        SEL pubMajorSel = sel_registerName("setMajorRadius:");
+        if (class_respondsToSelector(cls, privMajorSel)) {
+            s_kif_setMajorRadiusSel = privMajorSel;
+            s_kif_setMajorRadiusIMP = (void (*)(id, SEL, CGFloat))class_getMethodImplementation(cls, privMajorSel);
+        } else if (class_respondsToSelector(cls, pubMajorSel)) {
+            s_kif_setMajorRadiusSel = pubMajorSel;
+            s_kif_setMajorRadiusIMP = (void (*)(id, SEL, CGFloat))class_getMethodImplementation(cls, pubMajorSel);
+        }
+        SEL tolSel = sel_registerName("_setMajorRadiusTolerance:");
+        if (class_respondsToSelector(cls, tolSel)) {
+            s_kif_setMajorToleranceSel = tolSel;
+            s_kif_setMajorToleranceIMP = (void (*)(id, SEL, CGFloat))class_getMethodImplementation(cls, tolSel);
+        }
+    });
+    CGFloat radius = 24.5 + (CGFloat)(fingerIndex % 3U) * 0.6;
+    if (s_kif_setMajorRadiusIMP != NULL && s_kif_setMajorRadiusSel != NULL) {
+        s_kif_setMajorRadiusIMP(self, s_kif_setMajorRadiusSel, radius);
+    }
+    if (s_kif_setMajorToleranceIMP != NULL && s_kif_setMajorToleranceSel != NULL) {
+        s_kif_setMajorToleranceIMP(self, s_kif_setMajorToleranceSel, (CGFloat)1.5);
+    }
+}
 
 @implementation UITouch (KIFAdditions)
 
@@ -136,18 +170,7 @@
         [self _setHidEvent:event];
         CFRelease(event);
     }
-    CGFloat radius = 24.5 + (CGFloat)(fingerIndex % 3U) * 0.6;
-    SEL setMajorSel = sel_registerName("setMajorRadius:");
-    SEL privMajorSel = sel_registerName("_setMajorRadius:");
-    SEL setTolSel = sel_registerName("_setMajorRadiusTolerance:");
-    if ([self respondsToSelector:privMajorSel]) {
-        ((void (*)(id, SEL, CGFloat))objc_msgSend)(self, privMajorSel, radius);
-    } else if ([self respondsToSelector:setMajorSel]) {
-        ((void (*)(id, SEL, CGFloat))objc_msgSend)(self, setMajorSel, radius);
-    }
-    if ([self respondsToSelector:setTolSel]) {
-        ((void (*)(id, SEL, CGFloat))objc_msgSend)(self, setTolSel, (CGFloat)1.5);
-    }
+    kif_applyFakeFingerRadius(self, fingerIndex);
 }
 
 @end

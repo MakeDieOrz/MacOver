@@ -255,7 +255,10 @@ static int pt_rename(char const* restrict old_name, char const* restrict new_nam
         !pt_prepare_fs_path_for_modify(AT_FDCWD, new_name, caller, vbuf2, sizeof(vbuf2), &resolved_new, EACCES)) {
         return -1;
     }
-    return rename(resolved_old, resolved_new);
+    pt_fs_invalidate_path_caches();
+    int rc = rename(resolved_old, resolved_new);
+    pt_fs_invalidate_path_caches();
+    return rc;
 }
 
 static int pt_renameat(int fromfd, const char *from, int tofd, const char *to) {
@@ -266,7 +269,10 @@ static int pt_renameat(int fromfd, const char *from, int tofd, const char *to) {
         !pt_prepare_fs_path_for_modify(tofd, to, caller, vbuf2, sizeof(vbuf2), &to, EACCES)) {
         return -1;
     }
-    return renameat(fromfd, from, tofd, to);
+    pt_fs_invalidate_path_caches();
+    int rc = renameat(fromfd, from, tofd, to);
+    pt_fs_invalidate_path_caches();
+    return rc;
 }
 
 static int pt_renamex_np(const char *from, const char *to, unsigned int flags) {
@@ -277,7 +283,10 @@ static int pt_renamex_np(const char *from, const char *to, unsigned int flags) {
         !pt_prepare_fs_path_for_modify(AT_FDCWD, to, caller, vbuf2, sizeof(vbuf2), &to, EACCES)) {
         return -1;
     }
-    return renamex_np(from, to, flags);
+    pt_fs_invalidate_path_caches();
+    int rc = renamex_np(from, to, flags);
+    pt_fs_invalidate_path_caches();
+    return rc;
 }
 
 static int pt_renameatx_np(int fromfd, const char *from, int tofd, const char *to, unsigned int flags) {
@@ -288,7 +297,10 @@ static int pt_renameatx_np(int fromfd, const char *from, int tofd, const char *t
         !pt_prepare_fs_path_for_modify(tofd, to, caller, vbuf2, sizeof(vbuf2), &to, EACCES)) {
         return -1;
     }
-    return renameatx_np(fromfd, from, tofd, to, flags);
+    pt_fs_invalidate_path_caches();
+    int rc = renameatx_np(fromfd, from, tofd, to, flags);
+    pt_fs_invalidate_path_caches();
+    return rc;
 }
 
 static int pt_unlink(char const* path) {
@@ -304,7 +316,14 @@ static int pt_unlinkat(int fd, const char *path, int flag) {
     if (!pt_prepare_fs_path_for_modify(fd, path, __builtin_return_address(0), vbuf, sizeof(vbuf), &path, EACCES)) {
         return -1;
     }
-    return unlinkat(fd, path, flag);
+    if ((flag & AT_REMOVEDIR) != 0) {
+        pt_fs_invalidate_path_caches();
+    }
+    int rc = unlinkat(fd, path, flag);
+    if ((flag & AT_REMOVEDIR) != 0) {
+        pt_fs_invalidate_path_caches();
+    }
+    return rc;
 }
 
 static int pt_remove(const char *path) {
@@ -312,7 +331,10 @@ static int pt_remove(const char *path) {
     if (!pt_prepare_fs_path_for_modify(AT_FDCWD, path, __builtin_return_address(0), vbuf, sizeof(vbuf), &path, EACCES)) {
         return -1;
     }
-    return remove(path);
+    pt_fs_invalidate_path_caches();
+    int rc = remove(path);
+    pt_fs_invalidate_path_caches();
+    return rc;
 }
 
 static int pt_removefile(const char *path, removefile_state_t state, removefile_flags_t flags) {
@@ -321,7 +343,10 @@ static int pt_removefile(const char *path, removefile_state_t state, removefile_
         !pt_prepare_fs_path_for_modify(AT_FDCWD, path, __builtin_return_address(0), vbuf, sizeof(vbuf), &path, EACCES)) {
         return -1;
     }
-    return removefile(path, state, flags);
+    pt_fs_invalidate_path_caches();
+    int rc = removefile(path, state, flags);
+    pt_fs_invalidate_path_caches();
+    return rc;
 }
 
 static int pt_link(const char *path1, const char *path2) {
@@ -371,7 +396,10 @@ int pt_fs_symlink_with_caller(const char *path1, const char *path2, const void *
         errno = EFAULT;
         return -1;
     }
-    return symlink(resolved_path1, resolved_path2);
+    pt_fs_invalidate_path_caches();
+    int rc = symlink(resolved_path1, resolved_path2);
+    pt_fs_invalidate_path_caches();
+    return rc;
 }
 
 static int pt_symlink(const char *path1, const char *path2) {
@@ -403,7 +431,10 @@ int pt_fs_symlinkat_with_caller(const char *path1, int fd, const char *path2, co
         errno = EFAULT;
         return -1;
     }
-    return symlinkat(resolved_path1, fd, resolved_path2);
+    pt_fs_invalidate_path_caches();
+    int rc = symlinkat(resolved_path1, fd, resolved_path2);
+    pt_fs_invalidate_path_caches();
+    return rc;
 }
 
 static int pt_symlinkat(const char *path1, int fd, const char *path2) {
@@ -520,24 +551,10 @@ static BOOL pt_capture_raw_cwd(char *buf, size_t bufsize) {
     if (buf == NULL || bufsize < 2) {
         return NO;
     }
-    buf[0] = '\0';
-    int saved_errno = errno;
-    pt_enter_internal_scope();
-    int cfd = pt_orig_open_nocancel(".", O_RDONLY | O_DIRECTORY);
-    if (cfd < 0) {
-        cfd = pt_orig_open_nocancel(".", O_RDONLY);
-    }
-    if (cfd >= 0) {
-        if (fcntl(cfd, F_GETPATH, buf) == -1) {
-            buf[0] = '\0';
-        }
-        close(cfd);
-    }
-    if (buf[0] != '/' && getcwd(buf, bufsize) == NULL) {
+    if (!pt_get_cached_cwd(buf, bufsize)) {
         buf[0] = '\0';
+        return NO;
     }
-    pt_leave_internal_scope();
-    errno = saved_errno;
     if (buf[0] == '/' && strncasecmp(buf, "/System/Volumes/Data/", 21) == 0) {
         size_t rem = strlen(buf + 20);
         memmove(buf, buf + 20, rem + 1U);

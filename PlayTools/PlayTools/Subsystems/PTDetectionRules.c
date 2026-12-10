@@ -75,6 +75,9 @@ __attribute__((visibility("hidden"))) const char *pt_match_prefix_modulo_private
     if (path == NULL || base == NULL || base_len == 0) {
         return NULL;
     }
+    if (strncmp(path, base, base_len) == 0 && (path[base_len] == '/' || path[base_len] == '\0')) {
+        return path + base_len;
+    }
     if (strncasecmp(path, base, base_len) == 0 && (path[base_len] == '/' || path[base_len] == '\0')) {
         return path + base_len;
     }
@@ -320,64 +323,87 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_macos_only_dlsym_symbol_
     if (symbol == NULL || symbol[0] == '\0') {
         return false;
     }
-    if (PT_HAS_PREFIX_LIT(symbol, "SecCode") || PT_HAS_PREFIX_LIT(symbol, "SecStaticCode") ||
-        PT_HAS_PREFIX_LIT(symbol, "SecRequirementCreate") || PT_HAS_PREFIX_LIT(symbol, "SecKeychain") ||
-        PT_HAS_PREFIX_LIT(symbol, "SecACL") || PT_HAS_PREFIX_LIT(symbol, "SecAccess") ||
-        PT_HAS_PREFIX_LIT(symbol, "SecTrustedApplication") || PT_HAS_PREFIX_LIT(symbol, "Authorization") ||
-        strcmp(symbol, "MTLCopyAllDevices") == 0 || PT_HAS_PREFIX_LIT(symbol, "MTLCopyAllDevices") ||
-        strcmp(symbol, "CTFontManagerCopyAvailableFontURLs") == 0 || PT_HAS_PREFIX_LIT(symbol, "AudioObject") ||
-        PT_HAS_PREFIX_LIT(symbol, "AudioHardware") || strcmp(symbol, "AudioDeviceCreateIOProcID") == 0 ||
-        strcmp(symbol, "AudioDeviceDestroyIOProcID") == 0 || strcmp(symbol, "AudioDeviceStart") == 0 ||
-        strcmp(symbol, "AudioDeviceStop") == 0 || PT_HAS_PREFIX_LIT(symbol, "AudioDeviceGetProperty") ||
-        strcmp(symbol, "AudioDeviceSetProperty") == 0 || PT_HAS_PREFIX_LIT(symbol, "SCDynamicStore") ||
-        PT_HAS_PREFIX_LIT(symbol, "SCPreferences") || PT_HAS_PREFIX_LIT(symbol, "SCNetworkSet") ||
-        PT_HAS_PREFIX_LIT(symbol, "SCNetworkService") || PT_HAS_PREFIX_LIT(symbol, "SCBondInterface") ||
-        PT_HAS_PREFIX_LIT(symbol, "SCVLANInterface") || strcmp(symbol, "SCNetworkInterfaceCopyAll") == 0 ||
-        PT_HAS_PREFIX_LIT(symbol, "CVDisplayLink") || PT_HAS_PREFIX_LIT(symbol, "FSEventStream") ||
-        PT_HAS_PREFIX_LIT(symbol, "LSOpen") || PT_HAS_PREFIX_LIT(symbol, "LSCopyApplicationURLs") ||
-        PT_HAS_PREFIX_LIT(symbol, "LSFindApplication") || strcmp(symbol, "AECreateDesc") == 0 ||
-        strcmp(symbol, "AESendMessage") == 0 || PT_HAS_PREFIX_LIT(symbol, "MDQuery") ||
-        strcmp(symbol, "csr_check") == 0 || strcmp(symbol, "csr_get_active_config") == 0 ||
-        strcmp(symbol, "csrctl") == 0 || PT_HAS_PREFIX_LIT(symbol, "IOBluetooth") ||
-        strcmp(symbol, "_LSCopyApplicationInformation") == 0 || strcmp(symbol, "_LSGetCurrentApplicationASN") == 0 ||
-        PT_HAS_PREFIX_LIT(symbol, "_LSASN") || PT_HAS_PREFIX_LIT(symbol, "_LSCopyApplicationInformation") ||
-        PT_HAS_PREFIX_LIT(symbol, "IOHIDManager") || PT_HAS_PREFIX_LIT(symbol, "IOHIDDevice") ||
-        strcmp(symbol, "NSAddImage") == 0 || strcmp(symbol, "NSAddLibrary") == 0 ||
-        strcmp(symbol, "NSAddLibraryWithSearching") == 0 || strcmp(symbol, "NSCreateObjectFileImageFromFile") == 0 ||
-        strcmp(symbol, "NSCreateObjectFileImageFromMemory") == 0 || strcmp(symbol, "NSDestroyObjectFileImage") == 0 ||
-        strcmp(symbol, "NSIsSymbolDefinedInObjectFileImage") == 0 ||
-        strcmp(symbol, "NSGetSectionDataInObjectFileImage") == 0 || strcmp(symbol, "NSNameOfModule") == 0 ||
-        strcmp(symbol, "NSLibraryNameForModule") == 0 || strcmp(symbol, "NSLinkModule") == 0 ||
-        strcmp(symbol, "NSUnLinkModule") == 0 || PT_HAS_PREFIX_LIT(symbol, "NSIsSymbolNameDefined") ||
-        PT_HAS_PREFIX_LIT(symbol, "NSLookupAndBindSymbol") || strcmp(symbol, "NSLookupSymbolInModule") == 0 ||
-        strcmp(symbol, "NSLookupSymbolInImage") == 0 || strcmp(symbol, "NSAddressOfSymbol") == 0 ||
-        strcmp(symbol, "NSModuleForSymbol") == 0 || strcmp(symbol, "NSLinkEditError") == 0 ||
-        strcmp(symbol, "_dyld_present") == 0 || strcmp(symbol, "_dyld_bind_fully_image_containing_address") == 0 ||
-        strcmp(symbol, "_dyld_image_containing_address") == 0 || PT_HAS_PREFIX_LIT(symbol, "_dyld_lookup_and_bind") ||
-        strcmp(symbol, "_dyld_get_image_header_containing_address") == 0 ||
-        strcmp(symbol, "_dyld_process_info_for_each_aot_image") == 0 ||
-        strcmp(symbol, "_dyld_process_info_get_aot_cache") == 0 ||
-        strcmp(symbol, "dyld_shared_cache_for_each_subcache4Rosetta") == 0 ||
-        strcmp(symbol, "dyld_shared_subcache_get_info4Rosetta") == 0) {
-        return true;
-    }
-    if (symbol[0] == 'C' && symbol[1] == 'G') {
-        if (strcmp(symbol, "CGMainDisplayID") == 0 || strcmp(symbol, "CGGetActiveDisplayList") == 0 ||
-            strcmp(symbol, "CGGetOnlineDisplayList") == 0 || PT_HAS_PREFIX_LIT(symbol, "CGGetDisplaysWith") ||
-            PT_HAS_PREFIX_LIT(symbol, "CGDisplay") || PT_HAS_PREFIX_LIT(symbol, "CGWindowList") ||
-            PT_HAS_PREFIX_LIT(symbol, "CGEventCreate") || PT_HAS_PREFIX_LIT(symbol, "CGEventPost") ||
-            PT_HAS_PREFIX_LIT(symbol, "CGEventSource") || PT_HAS_PREFIX_LIT(symbol, "CGEventTap") ||
-            strcmp(symbol, "CGPreflightScreenCaptureAccess") == 0 ||
-            strcmp(symbol, "CGRequestScreenCaptureAccess") == 0 ||
-            strcmp(symbol, "CGPreflightListenEventAccess") == 0 || strcmp(symbol, "CGRequestListenEventAccess") == 0 ||
-            strcmp(symbol, "CGPreflightPostEventAccess") == 0 || strcmp(symbol, "CGRequestPostEventAccess") == 0 ||
-            strcmp(symbol, "CGWarpMouseCursorPosition") == 0 ||
-            strcmp(symbol, "CGAssociateMouseAndMouseCursorPosition") == 0 || strcmp(symbol, "CGCursorIsVisible") == 0 ||
-            strcmp(symbol, "CGSessionCopyCurrentDictionary") == 0) {
-            return true;
+    switch (symbol[0]) {
+    case 'S':
+        if (symbol[1] == 'e') {
+            return PT_HAS_PREFIX_LIT(symbol, "SecCode") || PT_HAS_PREFIX_LIT(symbol, "SecStaticCode") ||
+                   PT_HAS_PREFIX_LIT(symbol, "SecRequirementCreate") || PT_HAS_PREFIX_LIT(symbol, "SecKeychain") ||
+                   PT_HAS_PREFIX_LIT(symbol, "SecACL") || PT_HAS_PREFIX_LIT(symbol, "SecAccess") ||
+                   PT_HAS_PREFIX_LIT(symbol, "SecTrustedApplication");
         }
+        if (symbol[1] == 'C') {
+            return PT_HAS_PREFIX_LIT(symbol, "SCDynamicStore") || PT_HAS_PREFIX_LIT(symbol, "SCPreferences") ||
+                   PT_HAS_PREFIX_LIT(symbol, "SCNetworkSet") || PT_HAS_PREFIX_LIT(symbol, "SCNetworkService") ||
+                   PT_HAS_PREFIX_LIT(symbol, "SCBondInterface") || PT_HAS_PREFIX_LIT(symbol, "SCVLANInterface") ||
+                   strcmp(symbol, "SCNetworkInterfaceCopyAll") == 0;
+        }
+        return false;
+    case 'A':
+        return PT_HAS_PREFIX_LIT(symbol, "Authorization") || PT_HAS_PREFIX_LIT(symbol, "AudioObject") ||
+               PT_HAS_PREFIX_LIT(symbol, "AudioHardware") || strcmp(symbol, "AudioDeviceCreateIOProcID") == 0 ||
+               strcmp(symbol, "AudioDeviceDestroyIOProcID") == 0 || strcmp(symbol, "AudioDeviceStart") == 0 ||
+               strcmp(symbol, "AudioDeviceStop") == 0 || PT_HAS_PREFIX_LIT(symbol, "AudioDeviceGetProperty") ||
+               strcmp(symbol, "AudioDeviceSetProperty") == 0 || strcmp(symbol, "AECreateDesc") == 0 ||
+               strcmp(symbol, "AESendMessage") == 0;
+    case 'M':
+        return PT_HAS_PREFIX_LIT(symbol, "MTLCopyAllDevices") || PT_HAS_PREFIX_LIT(symbol, "MDQuery");
+    case 'C':
+        if (symbol[1] == 'G') {
+            return strcmp(symbol, "CGMainDisplayID") == 0 || strcmp(symbol, "CGGetActiveDisplayList") == 0 ||
+                   strcmp(symbol, "CGGetOnlineDisplayList") == 0 || PT_HAS_PREFIX_LIT(symbol, "CGGetDisplaysWith") ||
+                   PT_HAS_PREFIX_LIT(symbol, "CGDisplay") || PT_HAS_PREFIX_LIT(symbol, "CGWindowList") ||
+                   PT_HAS_PREFIX_LIT(symbol, "CGEventCreate") || PT_HAS_PREFIX_LIT(symbol, "CGEventPost") ||
+                   PT_HAS_PREFIX_LIT(symbol, "CGEventSource") || PT_HAS_PREFIX_LIT(symbol, "CGEventTap") ||
+                   strcmp(symbol, "CGPreflightScreenCaptureAccess") == 0 ||
+                   strcmp(symbol, "CGRequestScreenCaptureAccess") == 0 ||
+                   strcmp(symbol, "CGPreflightListenEventAccess") == 0 ||
+                   strcmp(symbol, "CGRequestListenEventAccess") == 0 ||
+                   strcmp(symbol, "CGPreflightPostEventAccess") == 0 ||
+                   strcmp(symbol, "CGRequestPostEventAccess") == 0 ||
+                   strcmp(symbol, "CGWarpMouseCursorPosition") == 0 ||
+                   strcmp(symbol, "CGAssociateMouseAndMouseCursorPosition") == 0 ||
+                   strcmp(symbol, "CGCursorIsVisible") == 0 || strcmp(symbol, "CGSessionCopyCurrentDictionary") == 0;
+        }
+        return PT_HAS_PREFIX_LIT(symbol, "CVDisplayLink") || strcmp(symbol, "CTFontManagerCopyAvailableFontURLs") == 0;
+    case 'F':
+        return PT_HAS_PREFIX_LIT(symbol, "FSEventStream");
+    case 'L':
+        return PT_HAS_PREFIX_LIT(symbol, "LSOpen") || PT_HAS_PREFIX_LIT(symbol, "LSCopyApplicationURLs") ||
+               PT_HAS_PREFIX_LIT(symbol, "LSFindApplication");
+    case 'c':
+        return strcmp(symbol, "csr_check") == 0 || strcmp(symbol, "csr_get_active_config") == 0 ||
+               strcmp(symbol, "csrctl") == 0;
+    case 'I':
+        return PT_HAS_PREFIX_LIT(symbol, "IOBluetooth") || PT_HAS_PREFIX_LIT(symbol, "IOHIDManager") ||
+               PT_HAS_PREFIX_LIT(symbol, "IOHIDDevice");
+    case '_':
+        return PT_HAS_PREFIX_LIT(symbol, "_LSASN") || PT_HAS_PREFIX_LIT(symbol, "_LSCopyApplicationInformation") ||
+               strcmp(symbol, "_LSGetCurrentApplicationASN") == 0 || strcmp(symbol, "_dyld_present") == 0 ||
+               strcmp(symbol, "_dyld_bind_fully_image_containing_address") == 0 ||
+               strcmp(symbol, "_dyld_image_containing_address") == 0 ||
+               PT_HAS_PREFIX_LIT(symbol, "_dyld_lookup_and_bind") ||
+               strcmp(symbol, "_dyld_get_image_header_containing_address") == 0 ||
+               strcmp(symbol, "_dyld_process_info_for_each_aot_image") == 0 ||
+               strcmp(symbol, "_dyld_process_info_get_aot_cache") == 0;
+    case 'N':
+        return strcmp(symbol, "NSAddImage") == 0 || strcmp(symbol, "NSAddLibrary") == 0 ||
+               strcmp(symbol, "NSAddLibraryWithSearching") == 0 ||
+               strcmp(symbol, "NSCreateObjectFileImageFromFile") == 0 ||
+               strcmp(symbol, "NSCreateObjectFileImageFromMemory") == 0 ||
+               strcmp(symbol, "NSDestroyObjectFileImage") == 0 ||
+               strcmp(symbol, "NSIsSymbolDefinedInObjectFileImage") == 0 ||
+               strcmp(symbol, "NSGetSectionDataInObjectFileImage") == 0 || strcmp(symbol, "NSNameOfModule") == 0 ||
+               strcmp(symbol, "NSLibraryNameForModule") == 0 || strcmp(symbol, "NSLinkModule") == 0 ||
+               strcmp(symbol, "NSUnLinkModule") == 0 || PT_HAS_PREFIX_LIT(symbol, "NSIsSymbolNameDefined") ||
+               PT_HAS_PREFIX_LIT(symbol, "NSLookupAndBindSymbol") || strcmp(symbol, "NSLookupSymbolInModule") == 0 ||
+               strcmp(symbol, "NSLookupSymbolInImage") == 0 || strcmp(symbol, "NSAddressOfSymbol") == 0 ||
+               strcmp(symbol, "NSModuleForSymbol") == 0 || strcmp(symbol, "NSLinkEditError") == 0;
+    case 'd':
+        return strcmp(symbol, "dyld_shared_cache_for_each_subcache4Rosetta") == 0 ||
+               strcmp(symbol, "dyld_shared_subcache_get_info4Rosetta") == 0;
+    default:
+        return false;
     }
-    return false;
 }
 
 __attribute__((visibility("hidden"))) bool pt_is_desktop_supplemental_gid_c(gid_t g) {
@@ -939,25 +965,6 @@ __attribute__((visibility("hidden"))) bool pt_is_post13_7_sf_symbol_name_cstr(co
     return true;
 }
 
-static const char *pt_find_substr(const char *hay, size_t hay_len, const char *needle, size_t needle_len) {
-    if (hay == NULL || needle == NULL || needle_len == 0 || hay_len < needle_len) {
-        return NULL;
-    }
-    const char *end = hay + (hay_len - needle_len) + 1U;
-    const char *cur = hay;
-    while (cur < end) {
-        const char *hit = (const char *)memchr(cur, (unsigned char)needle[0], (size_t)(end - cur));
-        if (hit == NULL) {
-            return NULL;
-        }
-        if (needle_len == 1U || memcmp(hit + 1, needle + 1, needle_len - 1U) == 0) {
-            return hit;
-        }
-        cur = hit + 1;
-    }
-    return NULL;
-}
-
 static bool pt_is_swift_type_delimiter(unsigned char ch) {
     switch (ch) {
     case '<':
@@ -978,102 +985,18 @@ static bool pt_is_swift_type_delimiter(unsigned char ch) {
     }
 }
 
-static bool pt_mangled_contains_len_token(const char *buf, size_t len, const char *lit, size_t lit_len) {
-    if (buf == NULL || lit == NULL || lit_len == 0 || len < lit_len) {
+#define PT_MEMCMP_LIT(p, rem, lit) ((rem) >= (sizeof(lit) - 1U) && memcmp((p), (lit), sizeof(lit) - 1U) == 0)
+
+static bool pt_match_qualified_type_lit(const char *buf, size_t scan_len, size_t pos, const char *lit, size_t lit_len) {
+    if (scan_len - pos < lit_len || memcmp(buf + pos, lit, lit_len) != 0) {
         return false;
     }
-    const char *cur = buf;
-    size_t rem = len;
-    while (rem >= lit_len) {
-        const char *pos = pt_find_substr(cur, rem, lit, lit_len);
-        if (pos == NULL) {
-            return false;
-        }
-        if (pos == buf || !isdigit((unsigned char)pos[-1])) {
-            return true;
-        }
-        size_t adv = (size_t)(pos - cur) + 1U;
-        cur += adv;
-        rem -= adv;
-    }
-    return false;
+    size_t end = pos + lit_len;
+    return (end == scan_len || pt_is_swift_type_delimiter((unsigned char)buf[end]) || buf[end] == '.');
 }
 
-static bool pt_has_qualified_module_prefix(const char *buf, size_t len, const char *lit, size_t lit_len) {
-    if (buf == NULL || lit == NULL || lit_len == 0 || len < lit_len) {
-        return false;
-    }
-    const char *cur = buf;
-    size_t rem = len;
-    while (rem >= lit_len) {
-        const char *pos = pt_find_substr(cur, rem, lit, lit_len);
-        if (pos == NULL) {
-            return false;
-        }
-        if (pos == buf || pt_is_swift_type_delimiter((unsigned char)pos[-1])) {
-            return true;
-        }
-        size_t adv = (size_t)(pos - cur) + 1U;
-        cur += adv;
-        rem -= adv;
-    }
-    return false;
-}
-
-static bool pt_has_qualified_type_token(const char *buf, size_t len, const char *lit, size_t lit_len) {
-    if (buf == NULL || lit == NULL || lit_len == 0 || len < lit_len) {
-        return false;
-    }
-    const char *cur = buf;
-    size_t rem = len;
-    while (rem >= lit_len) {
-        const char *pos = pt_find_substr(cur, rem, lit, lit_len);
-        if (pos == NULL) {
-            return false;
-        }
-        bool start_ok = (pos == buf || pt_is_swift_type_delimiter((unsigned char)pos[-1]));
-        const char *end = pos + lit_len;
-        bool end_ok = (end == buf + len || pt_is_swift_type_delimiter((unsigned char)*end) || *end == '.');
-        if (start_ok && end_ok) {
-            return true;
-        }
-        size_t adv = (size_t)(pos - cur) + 1U;
-        cur += adv;
-        rem -= adv;
-    }
-    return false;
-}
-
-static const char *const kHiddenSwiftAlwaysDottedModules[] = {
-    "PlayTools.", "AKInterface.",      "PlayCover.", "AppKit.",    "UIKitMacHelper.", "ViewBridge.",
-    "SkyLight.",  "ScreenCaptureKit.", "Carbon.",    "HIToolbox.", "Cocoa.",          "IOBluetooth.",
-};
-
-static const char *const kHiddenSwiftCompat13QualifiedTypes[] = {
-    "SwiftUI.LazyVStack",
-    "SwiftUI.ProgressView",
-    "SwiftUI.App",
-    "SwiftUI.WindowGroup",
-    "SwiftUI.Canvas",
-    "SwiftUI.TimelineView",
-    "SwiftUI.Label",
-    "SwiftUI.Link",
-    "SwiftUI.GridRow",
-    "SwiftUI.NavigationSplitView",
-    "Foundation.AttributedString",
-    "Foundation.FormatStyle",
-    "Foundation.Morphology",
-    "StoreKit.Product",
-    "StoreKit.Transaction",
-    "_StringProcessing.Regex",
-    "Observation.Observable",
-    "Swift.Duration",
-    "Swift.ContinuousClock",
-    "Swift.SuspendingClock",
-    "_Concurrency.Task",
-    "Swift.Sendable",
-    "OSLog.Logger",
-};
+#define PT_QTYPE_LIT(buf, scan_len, pos, lit)                                                                          \
+    pt_match_qualified_type_lit((buf), (scan_len), (pos), (lit), sizeof(lit) - 1U)
 
 __attribute__((visibility("hidden"))) bool
 pt_is_hidden_swift_mangled_type_name_cstr(const char *typeNameStart, size_t typeNameLength, bool compat13_7) {
@@ -1081,129 +1004,291 @@ pt_is_hidden_swift_mangled_type_name_cstr(const char *typeNameStart, size_t type
         return false;
     }
     size_t scan_len = (typeNameLength > 4096U) ? 4096U : typeNameLength;
-
-    static const char *const kAlwaysMangledLenTokens[] = {
-        "9PlayTools",   "11AKInterface", "9PlayCover",         "8AKPlugin", "6AppKit",    "14UIKitMacHelper",
-        "10ViewBridge", "8SkyLight",     "16ScreenCaptureKit", "6Carbon",   "9HIToolbox", "5Cocoa",
-    };
-    for (size_t i = 0; i < sizeof(kAlwaysMangledLenTokens) / sizeof(kAlwaysMangledLenTokens[0]); i++) {
-        const char *tok = kAlwaysMangledLenTokens[i];
-        if (pt_mangled_contains_len_token(typeNameStart, scan_len, tok, strlen(tok))) {
-            return true;
-        }
-    }
-    for (size_t i = 0; i < sizeof(kHiddenSwiftAlwaysDottedModules) / sizeof(kHiddenSwiftAlwaysDottedModules[0]); i++) {
-        const char *mod = kHiddenSwiftAlwaysDottedModules[i];
-        if (pt_has_qualified_module_prefix(typeNameStart, scan_len, mod, strlen(mod))) {
-            return true;
-        }
+    if (compat13_7 && scan_len >= 3U && memcmp(typeNameStart, "ScT", 3U) == 0) {
+        return true;
     }
 
-    if (compat13_7) {
-        static const char *const kCompat13MangledLenTokens[] = {
-            "7SwiftUI10LazyVStack",
-            "7SwiftUI12ProgressView",
-            "7SwiftUI10LazyHStack",
-            "7SwiftUI9LazyVGrid",
-            "7SwiftUI9LazyHGrid",
-            "7SwiftUI10TextEditor",
-            "7SwiftUI11ColorPicker",
-            "7SwiftUI10AsyncImage",
-            "7SwiftUI15NavigationStack",
-            "7SwiftUI19NavigationSplitViewV",
-            "7SwiftUI4GridV",
-            "7SwiftUI7GridRowV",
-            "7SwiftUI10AppStorage",
-            "7SwiftUI11StateObject",
-            "7SwiftUI12SceneStorage",
-            "7SwiftUI12ScaledMetric",
-            "7SwiftUI3AppP",
-            "7SwiftUI5SceneP",
-            "7SwiftUI11WindowGroupV",
-            "7SwiftUI6CanvasV",
-            "7SwiftUI12TimelineViewV",
-            "7SwiftUI5LabelV",
-            "7SwiftUI4LinkV",
-            "10Foundation16AttributedString",
-            "10Foundation11FormatStyle",
-            "10Foundation10Morphology",
-            "8StoreKit7Product",
-            "8StoreKit11Transaction",
-            "17_StringProcessing",
-            "11Observation",
-            "12_Concurrency",
-            "22UniformTypeIdentifiers6UTType",
-            "5OSLog6Logger",
-        };
-        for (size_t i = 0; i < sizeof(kCompat13MangledLenTokens) / sizeof(kCompat13MangledLenTokens[0]); i++) {
-            const char *tok = kCompat13MangledLenTokens[i];
-            if (pt_mangled_contains_len_token(typeNameStart, scan_len, tok, strlen(tok))) {
+    for (size_t i = 0U; i < scan_len; i++) {
+        unsigned char ch = (unsigned char)typeNameStart[i];
+        size_t rem = scan_len - i;
+
+        // Branch A: length-prefixed mangled module/type tokens (e.g. 9PlayTools, 7SwiftUI10LazyVStack)
+        if (ch >= '1' && ch <= '9' && (i == 0U || !isdigit((unsigned char)typeNameStart[i - 1U]))) {
+            unsigned int len_val = (unsigned int)(ch - '0');
+            size_t adv = 1U;
+            if (rem >= 2U && typeNameStart[i + 1U] >= '0' && typeNameStart[i + 1U] <= '9') {
+                len_val = len_val * 10U + (unsigned int)(typeNameStart[i + 1U] - '0');
+                adv = 2U;
+            }
+            const char *p = typeNameStart + i + adv;
+            size_t rrem = rem - adv;
+            if (adv == 1U) {
+                switch (len_val) {
+                case 5U:
+                    if (PT_MEMCMP_LIT(p, rrem, "Cocoa") || (compat13_7 && PT_MEMCMP_LIT(p, rrem, "OSLog6Logger"))) {
+                        return true;
+                    }
+                    break;
+                case 6U:
+                    if (PT_MEMCMP_LIT(p, rrem, "AppKit") || PT_MEMCMP_LIT(p, rrem, "Carbon")) {
+                        return true;
+                    }
+                    break;
+                case 7U:
+                    if (compat13_7 && PT_MEMCMP_LIT(p, rrem, "SwiftUI")) {
+                        const char *s = p + 7U;
+                        size_t srem = rrem - 7U;
+                        if (PT_MEMCMP_LIT(s, srem, "10LazyVStack") || PT_MEMCMP_LIT(s, srem, "12ProgressView") ||
+                            PT_MEMCMP_LIT(s, srem, "10LazyHStack") || PT_MEMCMP_LIT(s, srem, "9LazyVGrid") ||
+                            PT_MEMCMP_LIT(s, srem, "9LazyHGrid") || PT_MEMCMP_LIT(s, srem, "10TextEditor") ||
+                            PT_MEMCMP_LIT(s, srem, "11ColorPicker") || PT_MEMCMP_LIT(s, srem, "10AsyncImage") ||
+                            PT_MEMCMP_LIT(s, srem, "15NavigationStack") ||
+                            PT_MEMCMP_LIT(s, srem, "19NavigationSplitViewV") || PT_MEMCMP_LIT(s, srem, "4GridV") ||
+                            PT_MEMCMP_LIT(s, srem, "7GridRowV") || PT_MEMCMP_LIT(s, srem, "10AppStorage") ||
+                            PT_MEMCMP_LIT(s, srem, "11StateObject") || PT_MEMCMP_LIT(s, srem, "12SceneStorage") ||
+                            PT_MEMCMP_LIT(s, srem, "12ScaledMetric") || PT_MEMCMP_LIT(s, srem, "3AppP") ||
+                            PT_MEMCMP_LIT(s, srem, "5SceneP") || PT_MEMCMP_LIT(s, srem, "11WindowGroupV") ||
+                            PT_MEMCMP_LIT(s, srem, "6CanvasV") || PT_MEMCMP_LIT(s, srem, "12TimelineViewV") ||
+                            PT_MEMCMP_LIT(s, srem, "5LabelV") || PT_MEMCMP_LIT(s, srem, "4LinkV")) {
+                            return true;
+                        }
+                    }
+                    break;
+                case 8U:
+                    if (PT_MEMCMP_LIT(p, rrem, "AKPlugin") || PT_MEMCMP_LIT(p, rrem, "SkyLight") ||
+                        (compat13_7 && (PT_MEMCMP_LIT(p, rrem, "StoreKit7Product") ||
+                                        PT_MEMCMP_LIT(p, rrem, "StoreKit11Transaction")))) {
+                        return true;
+                    }
+                    break;
+                case 9U:
+                    if (PT_MEMCMP_LIT(p, rrem, "PlayTools") || PT_MEMCMP_LIT(p, rrem, "PlayCover") ||
+                        PT_MEMCMP_LIT(p, rrem, "HIToolbox")) {
+                        return true;
+                    }
+                    break;
+                default:
+                    break;
+                }
+            } else {
+                switch (len_val) {
+                case 10U:
+                    if (PT_MEMCMP_LIT(p, rrem, "ViewBridge") ||
+                        (compat13_7 && (PT_MEMCMP_LIT(p, rrem, "Foundation16AttributedString") ||
+                                        PT_MEMCMP_LIT(p, rrem, "Foundation11FormatStyle") ||
+                                        PT_MEMCMP_LIT(p, rrem, "Foundation10Morphology")))) {
+                        return true;
+                    }
+                    break;
+                case 11U:
+                    if (PT_MEMCMP_LIT(p, rrem, "AKInterface") ||
+                        (compat13_7 && PT_MEMCMP_LIT(p, rrem, "Observation"))) {
+                        return true;
+                    }
+                    break;
+                case 12U:
+                    if (compat13_7 && PT_MEMCMP_LIT(p, rrem, "_Concurrency")) {
+                        return true;
+                    }
+                    break;
+                case 14U:
+                    if (PT_MEMCMP_LIT(p, rrem, "UIKitMacHelper")) {
+                        return true;
+                    }
+                    break;
+                case 16U:
+                    if (PT_MEMCMP_LIT(p, rrem, "ScreenCaptureKit")) {
+                        return true;
+                    }
+                    break;
+                case 17U:
+                    if (compat13_7 && PT_MEMCMP_LIT(p, rrem, "_StringProcessing")) {
+                        return true;
+                    }
+                    break;
+                case 22U:
+                    if (compat13_7 && PT_MEMCMP_LIT(p, rrem, "UniformTypeIdentifiers6UTType")) {
+                        return true;
+                    }
+                    break;
+                default:
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Branch B: compat13 stdlib tokens (substring anywhere)
+        if (compat13_7 && ch == 's' && rem >= 11U) {
+            if (PT_MEMCMP_LIT(typeNameStart + i, rem, "s8DurationV") ||
+                PT_MEMCMP_LIT(typeNameStart + i, rem, "s8SendableP") ||
+                PT_MEMCMP_LIT(typeNameStart + i, rem, "s15ContinuousClockV") ||
+                PT_MEMCMP_LIT(typeNameStart + i, rem, "s15SuspendingClockV")) {
                 return true;
             }
         }
-        static const char *const kCompat13StdlibTokens[] = {
-            "s8DurationV",
-            "s15ContinuousClockV",
-            "s15SuspendingClockV",
-            "s8SendableP",
-        };
-        for (size_t i = 0; i < sizeof(kCompat13StdlibTokens) / sizeof(kCompat13StdlibTokens[0]); i++) {
-            const char *tok = kCompat13StdlibTokens[i];
-            if (pt_find_substr(typeNameStart, scan_len, tok, strlen(tok)) != NULL) {
-                return true;
+
+        // Branch C: qualified dotted modules & compat13 qualified types (at start or after delimiter)
+        if (i == 0U || pt_is_swift_type_delimiter((unsigned char)typeNameStart[i - 1U])) {
+            const char *cur = typeNameStart + i;
+            switch (ch) {
+            case 'P':
+                if (PT_MEMCMP_LIT(cur, rem, "PlayTools.") || PT_MEMCMP_LIT(cur, rem, "PlayCover.")) {
+                    return true;
+                }
+                break;
+            case 'A':
+                if (PT_MEMCMP_LIT(cur, rem, "AKInterface.") || PT_MEMCMP_LIT(cur, rem, "AppKit.")) {
+                    return true;
+                }
+                break;
+            case 'U':
+                if (PT_MEMCMP_LIT(cur, rem, "UIKitMacHelper.")) {
+                    return true;
+                }
+                break;
+            case 'V':
+                if (PT_MEMCMP_LIT(cur, rem, "ViewBridge.")) {
+                    return true;
+                }
+                break;
+            case 'S':
+                if (PT_MEMCMP_LIT(cur, rem, "SkyLight.") || PT_MEMCMP_LIT(cur, rem, "ScreenCaptureKit.")) {
+                    return true;
+                }
+                if (compat13_7 && (PT_QTYPE_LIT(typeNameStart, scan_len, i, "SwiftUI.LazyVStack") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "SwiftUI.ProgressView") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "SwiftUI.App") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "SwiftUI.WindowGroup") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "SwiftUI.Canvas") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "SwiftUI.TimelineView") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "SwiftUI.Label") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "SwiftUI.Link") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "SwiftUI.GridRow") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "SwiftUI.NavigationSplitView") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "StoreKit.Product") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "StoreKit.Transaction") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "Swift.Duration") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "Swift.ContinuousClock") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "Swift.SuspendingClock") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "Swift.Sendable"))) {
+                    return true;
+                }
+                break;
+            case 'C':
+                if (PT_MEMCMP_LIT(cur, rem, "Carbon.") || PT_MEMCMP_LIT(cur, rem, "Cocoa.")) {
+                    return true;
+                }
+                break;
+            case 'H':
+                if (PT_MEMCMP_LIT(cur, rem, "HIToolbox.")) {
+                    return true;
+                }
+                break;
+            case 'I':
+                if (PT_MEMCMP_LIT(cur, rem, "IOBluetooth.")) {
+                    return true;
+                }
+                break;
+            case 'F':
+                if (compat13_7 && (PT_QTYPE_LIT(typeNameStart, scan_len, i, "Foundation.AttributedString") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "Foundation.FormatStyle") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "Foundation.Morphology"))) {
+                    return true;
+                }
+                break;
+            case '_':
+                if (compat13_7 && (PT_QTYPE_LIT(typeNameStart, scan_len, i, "_StringProcessing.Regex") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "_Concurrency.Task"))) {
+                    return true;
+                }
+                break;
+            case 'O':
+                if (compat13_7 && (PT_QTYPE_LIT(typeNameStart, scan_len, i, "Observation.Observable") ||
+                                   PT_QTYPE_LIT(typeNameStart, scan_len, i, "OSLog.Logger"))) {
+                    return true;
+                }
+                break;
+            default:
+                break;
             }
-        }
-        for (size_t i = 0;
-             i < sizeof(kHiddenSwiftCompat13QualifiedTypes) / sizeof(kHiddenSwiftCompat13QualifiedTypes[0]); i++) {
-            const char *qtype = kHiddenSwiftCompat13QualifiedTypes[i];
-            if (pt_has_qualified_type_token(typeNameStart, scan_len, qtype, strlen(qtype))) {
-                return true;
-            }
-        }
-        if (scan_len >= 3U && strncmp(typeNameStart, "ScT", 3) == 0) {
-            return true;
         }
     }
     return false;
 }
+
+static bool pt_tok_equals_or_dotted(const char *tok, size_t len, const char *qtype, size_t qlen) {
+    return len >= qlen && memcmp(tok, qtype, qlen) == 0 && (len == qlen || tok[qlen] == '.');
+}
+
+#define PT_TOK_QTYPE_LIT(tok, len, lit) pt_tok_equals_or_dotted((tok), (len), (lit), sizeof(lit) - 1U)
 
 __attribute__((visibility("hidden"))) bool pt_is_hidden_swift_qualified_token_cstr(const char *tok, size_t len,
                                                                                    bool compat13_7) {
     if (tok == NULL || len == 0) {
         return false;
     }
-    for (size_t i = 0; i < sizeof(kHiddenSwiftAlwaysDottedModules) / sizeof(kHiddenSwiftAlwaysDottedModules[0]); i++) {
-        const char *mod = kHiddenSwiftAlwaysDottedModules[i];
-        size_t mlen = strlen(mod);
-        if (len >= mlen && memcmp(tok, mod, mlen) == 0) {
+    switch (tok[0]) {
+    case 'P':
+        return PT_MEMCMP_LIT(tok, len, "PlayTools.") || PT_MEMCMP_LIT(tok, len, "PlayCover.");
+    case 'A':
+        return PT_MEMCMP_LIT(tok, len, "AKInterface.") || PT_MEMCMP_LIT(tok, len, "AppKit.");
+    case 'U':
+        return PT_MEMCMP_LIT(tok, len, "UIKitMacHelper.") ||
+               (compat13_7 && PT_MEMCMP_LIT(tok, len, "UniformTypeIdentifiers."));
+    case 'V':
+        return PT_MEMCMP_LIT(tok, len, "ViewBridge.");
+    case 'S':
+        if (PT_MEMCMP_LIT(tok, len, "SkyLight.") || PT_MEMCMP_LIT(tok, len, "ScreenCaptureKit.")) {
             return true;
         }
-    }
-    if (compat13_7) {
-        static const char *const kCompat13DottedModules[] = {
-            "_Concurrency.",
-            "_StringProcessing.",
-            "Observation.",
-            "UniformTypeIdentifiers.",
-        };
-        for (size_t i = 0; i < sizeof(kCompat13DottedModules) / sizeof(kCompat13DottedModules[0]); i++) {
-            const char *mod = kCompat13DottedModules[i];
-            size_t mlen = strlen(mod);
-            if (len >= mlen && memcmp(tok, mod, mlen) == 0) {
-                return true;
-            }
+        if (compat13_7) {
+            return PT_TOK_QTYPE_LIT(tok, len, "SwiftUI.LazyVStack") ||
+                   PT_TOK_QTYPE_LIT(tok, len, "SwiftUI.ProgressView") || PT_TOK_QTYPE_LIT(tok, len, "SwiftUI.App") ||
+                   PT_TOK_QTYPE_LIT(tok, len, "SwiftUI.WindowGroup") || PT_TOK_QTYPE_LIT(tok, len, "SwiftUI.Canvas") ||
+                   PT_TOK_QTYPE_LIT(tok, len, "SwiftUI.TimelineView") || PT_TOK_QTYPE_LIT(tok, len, "SwiftUI.Label") ||
+                   PT_TOK_QTYPE_LIT(tok, len, "SwiftUI.Link") || PT_TOK_QTYPE_LIT(tok, len, "SwiftUI.GridRow") ||
+                   PT_TOK_QTYPE_LIT(tok, len, "SwiftUI.NavigationSplitView") ||
+                   PT_TOK_QTYPE_LIT(tok, len, "StoreKit.Product") ||
+                   PT_TOK_QTYPE_LIT(tok, len, "StoreKit.Transaction") || PT_TOK_QTYPE_LIT(tok, len, "Swift.Duration") ||
+                   PT_TOK_QTYPE_LIT(tok, len, "Swift.ContinuousClock") ||
+                   PT_TOK_QTYPE_LIT(tok, len, "Swift.SuspendingClock") || PT_TOK_QTYPE_LIT(tok, len, "Swift.Sendable");
         }
-        for (size_t i = 0;
-             i < sizeof(kHiddenSwiftCompat13QualifiedTypes) / sizeof(kHiddenSwiftCompat13QualifiedTypes[0]); i++) {
-            const char *qtype = kHiddenSwiftCompat13QualifiedTypes[i];
-            size_t qlen = strlen(qtype);
-            if (len >= qlen && memcmp(tok, qtype, qlen) == 0 && (len == qlen || tok[qlen] == '.')) {
-                return true;
-            }
+        return false;
+    case 'C':
+        return PT_MEMCMP_LIT(tok, len, "Carbon.") || PT_MEMCMP_LIT(tok, len, "Cocoa.");
+    case 'H':
+        return PT_MEMCMP_LIT(tok, len, "HIToolbox.");
+    case 'I':
+        return PT_MEMCMP_LIT(tok, len, "IOBluetooth.");
+    case 'F':
+        if (compat13_7) {
+            return PT_TOK_QTYPE_LIT(tok, len, "Foundation.AttributedString") ||
+                   PT_TOK_QTYPE_LIT(tok, len, "Foundation.FormatStyle") ||
+                   PT_TOK_QTYPE_LIT(tok, len, "Foundation.Morphology");
         }
+        return false;
+    case '_':
+        if (compat13_7) {
+            return PT_MEMCMP_LIT(tok, len, "_Concurrency.") || PT_MEMCMP_LIT(tok, len, "_StringProcessing.") ||
+                   PT_TOK_QTYPE_LIT(tok, len, "_StringProcessing.Regex") ||
+                   PT_TOK_QTYPE_LIT(tok, len, "_Concurrency.Task");
+        }
+        return false;
+    case 'O':
+        if (compat13_7) {
+            return PT_MEMCMP_LIT(tok, len, "Observation.") || PT_TOK_QTYPE_LIT(tok, len, "Observation.Observable") ||
+                   PT_TOK_QTYPE_LIT(tok, len, "OSLog.Logger");
+        }
+        return false;
+    default:
+        return false;
     }
-    return false;
 }
+
+#undef PT_QTYPE_LIT
+#undef PT_TOK_QTYPE_LIT
+#undef PT_MEMCMP_LIT
 
 __attribute__((visibility("hidden"))) bool pt_is_carboncore_framework_path_cstr(const char *path) {
     if (path == NULL || path[0] == '\0' || strstr(path, "..") != NULL) {
@@ -1238,39 +1323,63 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_sysctl_name_cstr(const c
     if (name == NULL || name[0] == '\0') {
         return false;
     }
-    if (strcmp(name, "sysctl.proc_translated") == 0 || strcmp(name, "sysctl.proc_native") == 0 ||
-        strcmp(name, "sysctl.proc_cputype") == 0 || strcmp(name, "kern.iossupportversion") == 0 ||
-        strncmp(name, "kern.hibernate", 14) == 0 || strncmp(name, "kern.hv.", 8) == 0 ||
-        strncmp(name, "kern.dtrace.", 12) == 0 || strcmp(name, "kern.singleuser") == 0 ||
-        strcmp(name, "kern.safeboot") == 0 || strcmp(name, "kern.willshutdown") == 0 ||
-        strcmp(name, "kern.waketime") == 0 || strcmp(name, "kern.sleeptime") == 0 ||
-        strcmp(name, "kern.darkboot") == 0 || strcmp(name, "kern.minimalboot") == 0 ||
-        strcmp(name, "kern.aotmode") == 0 || strcmp(name, "kern.aotmodebits") == 0 ||
-        strcmp(name, "kern.lowpowerwake") == 0 || strcmp(name, "kern.bootsignature") == 0 ||
-        strcmp(name, "kern.system_version_compat") == 0 || strcmp(name, "kern.osproductversioncompat") == 0 ||
-        strcmp(name, "kern.drivercorefile") == 0 || strcmp(name, "kern.kdp_corefile") == 0 ||
-        strcmp(name, "hw.use_kernelmanagerd") == 0 || strcmp(name, "hw.features.allows_security_research") == 0 ||
-        strcmp(name, "hw.ephemeral_storage") == 0 || strcmp(name, "hw.use_recovery_securityd") == 0 ||
-        strcmp(name, "vm.swapusage") == 0 || strcmp(name, "vm.darkwake_mode") == 0 ||
-        strncmp(name, "vm.compressor.swapper.", 22) == 0 || strncmp(name, "vm.compressor_swapout", 21) == 0 ||
-        strncmp(name, "vm.compressor_swapper_", 22) == 0 || strncmp(name, "security.mac.sandbox.", 21) == 0 ||
-        strncmp(name, "security.mac.asp.", 17) == 0 || strncmp(name, "security.mac.endpointsecurity.", 30) == 0 ||
-        strncmp(name, "security.mac.qtn.", 17) == 0 ||
-        (strncmp(name, "security.mac.amfi.", 18) == 0 &&
-         strcmp(name, "security.mac.amfi.developer_mode_status") != 0)) {
-        return true;
+    switch (name[0]) {
+    case 's':
+        if (PT_HAS_PREFIX_LIT(name, "sysctl.proc_")) {
+            const char *sub = name + 12;
+            return strcmp(sub, "translated") == 0 || strcmp(sub, "native") == 0 || strcmp(sub, "cputype") == 0;
+        }
+        if (PT_HAS_PREFIX_LIT(name, "security.mac.")) {
+            const char *sub = name + 13;
+            return strncmp(sub, "sandbox.", 8) == 0 || strncmp(sub, "asp.", 4) == 0 ||
+                   strncmp(sub, "endpointsecurity.", 17) == 0 || strncmp(sub, "qtn.", 4) == 0 ||
+                   (strncmp(sub, "amfi.", 5) == 0 && strcmp(sub + 5, "developer_mode_status") != 0);
+        }
+        return false;
+    case 'k': {
+        if (!PT_HAS_PREFIX_LIT(name, "kern.")) {
+            return false;
+        }
+        const char *sub = name + 5;
+        return strcmp(sub, "iossupportversion") == 0 || strncmp(sub, "hibernate", 9) == 0 ||
+               strncmp(sub, "hv.", 3) == 0 || strncmp(sub, "dtrace.", 7) == 0 || strcmp(sub, "singleuser") == 0 ||
+               strcmp(sub, "safeboot") == 0 || strcmp(sub, "willshutdown") == 0 || strcmp(sub, "waketime") == 0 ||
+               strcmp(sub, "sleeptime") == 0 || strcmp(sub, "darkboot") == 0 || strcmp(sub, "minimalboot") == 0 ||
+               strcmp(sub, "aotmode") == 0 || strcmp(sub, "aotmodebits") == 0 || strcmp(sub, "lowpowerwake") == 0 ||
+               strcmp(sub, "bootsignature") == 0 || strcmp(sub, "system_version_compat") == 0 ||
+               strcmp(sub, "osproductversioncompat") == 0 || strcmp(sub, "drivercorefile") == 0 ||
+               strcmp(sub, "kdp_corefile") == 0;
     }
-    if (strncmp(name, "hw.perflevel1.", 14) == 0 && e_cores == 0U) {
-        return true;
-    }
-    if (compat13_7) {
-        if (strncmp(name, "hw.optional.arm.", 16) == 0 || strcmp(name, "kern.osproductversioncompat") == 0 ||
-            strcmp(name, "hw.nperflevels") == 0 || strncmp(name, "hw.perflevel0.", 14) == 0 ||
-            strncmp(name, "hw.perflevel1.", 14) == 0) {
+    case 'h': {
+        if (!PT_HAS_PREFIX_LIT(name, "hw.")) {
+            return false;
+        }
+        const char *sub = name + 3;
+        if (strcmp(sub, "use_kernelmanagerd") == 0 || strcmp(sub, "features.allows_security_research") == 0 ||
+            strcmp(sub, "ephemeral_storage") == 0 || strcmp(sub, "use_recovery_securityd") == 0) {
             return true;
         }
+        if ((e_cores == 0U || compat13_7) && strncmp(sub, "perflevel1.", 11) == 0) {
+            return true;
+        }
+        if (compat13_7) {
+            return strncmp(sub, "optional.arm.", 13) == 0 || strcmp(sub, "nperflevels") == 0 ||
+                   strncmp(sub, "perflevel0.", 11) == 0;
+        }
+        return false;
     }
-    return false;
+    case 'v': {
+        if (!PT_HAS_PREFIX_LIT(name, "vm.")) {
+            return false;
+        }
+        const char *sub = name + 3;
+        return strcmp(sub, "swapusage") == 0 || strcmp(sub, "darkwake_mode") == 0 ||
+               strncmp(sub, "compressor.swapper.", 19) == 0 || strncmp(sub, "compressor_swapout", 18) == 0 ||
+               strncmp(sub, "compressor_swapper_", 19) == 0;
+    }
+    default:
+        return false;
+    }
 }
 
 __attribute__((visibility("hidden"))) uint64_t pt_sanitize_osvariant_status_u64(uint64_t raw_status) {
@@ -1422,6 +1531,37 @@ __attribute__((visibility("hidden"))) void pt_sanitize_io_hardware_name_cstr(cha
     if (buf == NULL || cap == 0 || buf[0] == '\0') {
         return;
     }
+    bool has_upper_soc = false;
+    bool has_lower_soc = false;
+    bool has_agx = false;
+    bool has_cam = false;
+    bool has_upper_board = false;
+    bool has_lower_board = false;
+    bool has_applegpu = false;
+    for (const char *p = buf; *p != '\0'; p++) {
+        char c = p[0];
+        char next = p[1];
+        if ((c == 'S' && next == '8') || (c == 'T' && (next == '6' || next == '8'))) {
+            has_upper_soc = true;
+        } else if ((c == 's' && next == '8') || (c == 't' && (next == '6' || next == '8'))) {
+            has_lower_soc = true;
+        } else if (c == 'A' && next == 'G' && p[2] == 'X') {
+            has_agx = true;
+        } else if (c == 'C' && next == 'a' && strncmp(p, "CamIn", 5) == 0) {
+            has_cam = true;
+        } else if (c == 'J' && next >= '1' && next <= '7') {
+            has_upper_board = true;
+        } else if (c == 'j' && next >= '1' && next <= '7') {
+            has_lower_board = true;
+        } else if (c == 'a' && next == 'p' && strncmp(p, "applegpu_g", 10) == 0) {
+            has_applegpu = true;
+        }
+    }
+    if (!has_upper_soc && !has_lower_soc && !has_agx && !has_cam && !has_upper_board && !has_lower_board &&
+        !has_applegpu) {
+        return;
+    }
+
     const char *eff_lower_soc = (lower_soc != NULL && lower_soc[0] != '\0') ? lower_soc : "t8103";
     char upper_soc[16] = {0};
     for (size_t i = 0; i + 1U < sizeof(upper_soc) && eff_lower_soc[i] != '\0'; i++) {
@@ -1438,43 +1578,53 @@ __attribute__((visibility("hidden"))) void pt_sanitize_io_hardware_name_cstr(cha
         memcpy(gpu_short, eff_gpu_gen, gl);
         gpu_short[gl] = '\0';
     }
-    const char *isp_gen = (strcmp(upper_soc, "S8001") == 0)
-                              ? "H8"
-                              : ((strcmp(upper_soc, "T8027") == 0 || strcmp(upper_soc, "T8000") == 0)
-                                     ? "H11"
-                                     : (strcmp(upper_soc, "T8030") == 0 ? "H12" : "H13"));
 
-    static const char *const kHostSocs[] = {"S8001", "T8000", "T8010", "T8015", "T8020", "T8027", "T8100", "T8110",
-                                            "T8120", "T8130", "T8140", "T8103", "T8101", "T8102", "T810x", "T8112",
-                                            "T8122", "T8132", "T8142", "T6000", "T6001", "T6002", "T6020", "T6021",
-                                            "T6022", "T6030", "T6031", "T6032", "T6034", "T6040", "T6041", "T6042"};
-    static const char *const kHostSocsLower[] = {
-        "s8001", "t8000", "t8010", "t8015", "t8020", "t8027", "t8100", "t8110", "t8120", "t8130", "t8140",
-        "t8103", "t8101", "t8102", "t810x", "t8112", "t8122", "t8132", "t8142", "t6000", "t6001", "t6002",
-        "t6020", "t6021", "t6022", "t6030", "t6031", "t6032", "t6034", "t6040", "t6041", "t6042"};
-    for (size_t i = 0; i < sizeof(kHostSocs) / sizeof(kHostSocs[0]); i++) {
-        if (strcmp(kHostSocs[i], upper_soc) != 0) {
-            pt_replace_substr_in_buf(buf, cap, kHostSocs[i], upper_soc);
-            pt_replace_substr_in_buf(buf, cap, kHostSocsLower[i], eff_lower_soc);
-        }
-    }
-
-    unsigned long target_gen = strtoul(gpu_short + 1, NULL, 10);
-    pt_replace_agx_gen_tokens(buf, cap, "AGXAcceleratorG", "AGXAccelerator", eff_gpu_gen, target_gen, compat13_7);
-    pt_replace_agx_gen_tokens(buf, cap, "AGXMetalG", "AGXMetal", eff_gpu_gen, target_gen, compat13_7);
-    pt_replace_agx_gen_tokens(buf, cap, "AGXFirmwareKextG", "AGXFirmwareKext", eff_gpu_gen, target_gen, compat13_7);
-
-    static const char *const kGpuShorts[] = {"G13", "G14", "G15", "G16", "G17", "G18"};
-    static const char *const kIspGens[] = {"H13", "H14", "H15", "H16"};
-    if (strstr(buf, "AGXFirmwareKext") != NULL || compat13_7 || strcmp(upper_soc, "T8103") != 0) {
-        if (strstr(buf, "AGX") != NULL && strstr(buf, "AGXAccelerator") == NULL && strstr(buf, "AGXMetal") == NULL &&
-            strstr(buf, "AGXFirmwareKext") == NULL) {
-            for (size_t i = 0; i < sizeof(kGpuShorts) / sizeof(kGpuShorts[0]); i++) {
-                if (strcmp(kGpuShorts[i], gpu_short) != 0) {
-                    pt_replace_substr_in_buf(buf, cap, kGpuShorts[i], gpu_short);
+    if (has_upper_soc || has_lower_soc) {
+        static const char *const kHostSocs[] = {"S8001", "T8000", "T8010", "T8015", "T8020", "T8027", "T8100", "T8110",
+                                                "T8120", "T8130", "T8140", "T8103", "T8101", "T8102", "T810x", "T8112",
+                                                "T8122", "T8132", "T8142", "T6000", "T6001", "T6002", "T6020", "T6021",
+                                                "T6022", "T6030", "T6031", "T6032", "T6034", "T6040", "T6041", "T6042"};
+        static const char *const kHostSocsLower[] = {
+            "s8001", "t8000", "t8010", "t8015", "t8020", "t8027", "t8100", "t8110", "t8120", "t8130", "t8140",
+            "t8103", "t8101", "t8102", "t810x", "t8112", "t8122", "t8132", "t8142", "t6000", "t6001", "t6002",
+            "t6020", "t6021", "t6022", "t6030", "t6031", "t6032", "t6034", "t6040", "t6041", "t6042"};
+        for (size_t i = 0; i < sizeof(kHostSocs) / sizeof(kHostSocs[0]); i++) {
+            if (strcmp(kHostSocs[i], upper_soc) != 0) {
+                if (has_upper_soc) {
+                    pt_replace_substr_in_buf(buf, cap, kHostSocs[i], upper_soc);
+                }
+                if (has_lower_soc) {
+                    pt_replace_substr_in_buf(buf, cap, kHostSocsLower[i], eff_lower_soc);
                 }
             }
         }
+    }
+
+    if (has_agx) {
+        unsigned long target_gen = strtoul(gpu_short + 1, NULL, 10);
+        pt_replace_agx_gen_tokens(buf, cap, "AGXAcceleratorG", "AGXAccelerator", eff_gpu_gen, target_gen, compat13_7);
+        pt_replace_agx_gen_tokens(buf, cap, "AGXMetalG", "AGXMetal", eff_gpu_gen, target_gen, compat13_7);
+        pt_replace_agx_gen_tokens(buf, cap, "AGXFirmwareKextG", "AGXFirmwareKext", eff_gpu_gen, target_gen, compat13_7);
+        static const char *const kGpuShorts[] = {"G13", "G14", "G15", "G16", "G17", "G18"};
+        if (compat13_7 || strcmp(upper_soc, "T8103") != 0) {
+            if (strstr(buf, "AGX") != NULL && strstr(buf, "AGXAccelerator") == NULL &&
+                strstr(buf, "AGXMetal") == NULL && strstr(buf, "AGXFirmwareKext") == NULL) {
+                for (size_t i = 0; i < sizeof(kGpuShorts) / sizeof(kGpuShorts[0]); i++) {
+                    if (strcmp(kGpuShorts[i], gpu_short) != 0) {
+                        pt_replace_substr_in_buf(buf, cap, kGpuShorts[i], gpu_short);
+                    }
+                }
+            }
+        }
+    }
+
+    if (has_cam && (compat13_7 || strcmp(upper_soc, "T8103") != 0 || strstr(buf, "AGXFirmwareKext") != NULL)) {
+        const char *isp_gen = (strcmp(upper_soc, "S8001") == 0)
+                                  ? "H8"
+                                  : ((strcmp(upper_soc, "T8027") == 0 || strcmp(upper_soc, "T8000") == 0)
+                                         ? "H11"
+                                         : (strcmp(upper_soc, "T8030") == 0 ? "H12" : "H13"));
+        static const char *const kIspGens[] = {"H13", "H14", "H15", "H16"};
         if (strstr(buf, "CamIn") != NULL) {
             for (size_t i = 0; i < sizeof(kIspGens) / sizeof(kIspGens[0]); i++) {
                 if (strcmp(kIspGens[i], isp_gen) != 0) {
@@ -1484,66 +1634,79 @@ __attribute__((visibility("hidden"))) void pt_sanitize_io_hardware_name_cstr(cha
         }
     }
 
-    static const char *const kMacBoardIDs[] = {
-        "J180", "J274", "J275", "J293", "J313", "J314", "J316", "J323", "J375", "J413", "J414", "J415", "J416",
-        "J433", "J434", "J456", "J457", "J473", "J474", "J475", "J493", "J504", "J514", "J516", "J575", "J604",
-        "J613", "J614", "J615", "J616", "J623", "J624", "J673", "J713", "J715", "J773", "J775", "j180", "j274",
-        "j275", "j293", "j313", "j314", "j316", "j323", "j375", "j413", "j414", "j415", "j416", "j433", "j434",
-        "j456", "j457", "j473", "j474", "j475", "j493", "j504", "j514", "j516", "j575", "j604", "j613", "j614",
-        "j615", "j616", "j623", "j624", "j673", "j713", "j715", "j773", "j775"};
-    const char *oem = (oem_id != NULL && oem_id[0] != '\0') ? oem_id : "J522AP";
-    char board_repl[16] = {0};
-    strlcpy(board_repl, oem, sizeof(board_repl));
-    size_t blen = strlen(board_repl);
-    if (blen > 2U && strcasecmp(board_repl + blen - 2U, "AP") == 0) {
-        board_repl[blen - 2U] = '\0';
-    }
-    char board_repl_lower[16] = {0};
-    for (size_t i = 0; i + 1U < sizeof(board_repl_lower) && board_repl[i] != '\0'; i++) {
-        char c = board_repl[i];
-        board_repl_lower[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
-    }
-    for (size_t i = 0; i < sizeof(kMacBoardIDs) / sizeof(kMacBoardIDs[0]); i++) {
-        bool is_lower = (kMacBoardIDs[i][0] >= 'a' && kMacBoardIDs[i][0] <= 'z');
-        const char *target_board = is_lower ? board_repl_lower : board_repl;
-        if (strcasecmp(kMacBoardIDs[i], target_board) != 0 && strstr(buf, kMacBoardIDs[i]) != NULL) {
-            pt_replace_substr_in_buf(buf, cap, kMacBoardIDs[i], target_board);
+    if (has_upper_board || has_lower_board) {
+        static const char *const kMacBoardIDsUpper[] = {
+            "J180", "J274", "J275", "J293", "J313", "J314", "J316", "J323", "J375", "J413", "J414", "J415", "J416",
+            "J433", "J434", "J456", "J457", "J473", "J474", "J475", "J493", "J504", "J514", "J516", "J575", "J604",
+            "J613", "J614", "J615", "J616", "J623", "J624", "J673", "J713", "J715", "J773", "J775"};
+        static const char *const kMacBoardIDsLower[] = {
+            "j180", "j274", "j275", "j293", "j313", "j314", "j316", "j323", "j375", "j413", "j414", "j415", "j416",
+            "j433", "j434", "j456", "j457", "j473", "j474", "j475", "j493", "j504", "j514", "j516", "j575", "j604",
+            "j613", "j614", "j615", "j616", "j623", "j624", "j673", "j713", "j715", "j773", "j775"};
+        const char *oem = (oem_id != NULL && oem_id[0] != '\0') ? oem_id : "J522AP";
+        char board_repl[16] = {0};
+        strlcpy(board_repl, oem, sizeof(board_repl));
+        size_t blen = strlen(board_repl);
+        if (blen > 2U && strcasecmp(board_repl + blen - 2U, "AP") == 0) {
+            board_repl[blen - 2U] = '\0';
+        }
+        if (has_upper_board) {
+            for (size_t i = 0; i < sizeof(kMacBoardIDsUpper) / sizeof(kMacBoardIDsUpper[0]); i++) {
+                if (strcasecmp(kMacBoardIDsUpper[i], board_repl) != 0 && strstr(buf, kMacBoardIDsUpper[i]) != NULL) {
+                    pt_replace_substr_in_buf(buf, cap, kMacBoardIDsUpper[i], board_repl);
+                }
+            }
+        }
+        if (has_lower_board) {
+            char board_repl_lower[16] = {0};
+            for (size_t i = 0; i + 1U < sizeof(board_repl_lower) && board_repl[i] != '\0'; i++) {
+                char c = board_repl[i];
+                board_repl_lower[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+            }
+            for (size_t i = 0; i < sizeof(kMacBoardIDsLower) / sizeof(kMacBoardIDsLower[0]); i++) {
+                if (strcasecmp(kMacBoardIDsLower[i], board_repl_lower) != 0 &&
+                    strstr(buf, kMacBoardIDsLower[i]) != NULL) {
+                    pt_replace_substr_in_buf(buf, cap, kMacBoardIDsLower[i], board_repl_lower);
+                }
+            }
         }
     }
 
-    const char *target_gpu_arch = (gpu_arch != NULL && gpu_arch[0] != '\0') ? gpu_arch : "applegpu_g13g";
-    size_t target_gpu_len = strlen(target_gpu_arch);
-    size_t gpu_pos = 0;
-    for (int guard = 0; guard < 16; guard++) {
-        char *hit = strstr(buf + gpu_pos, "applegpu_g");
-        if (hit == NULL) {
-            break;
-        }
-        if (hit[10] < '0' || hit[10] > '9') {
-            gpu_pos = (size_t)(hit - buf) + 10U;
-            continue;
-        }
-        char *endp = hit + 10U;
-        while (*endp >= '0' && *endp <= '9') {
-            endp++;
-        }
-        if (*endp >= 'a' && *endp <= 'z') {
-            endp++;
-        }
-        size_t span = (size_t)(endp - hit);
-        size_t off = (size_t)(hit - buf);
-        if (span != target_gpu_len || strncmp(hit, target_gpu_arch, span) != 0) {
-            size_t cur_len = strlen(buf);
-            if (cur_len - span + target_gpu_len >= cap) {
+    if (has_applegpu) {
+        const char *target_gpu_arch = (gpu_arch != NULL && gpu_arch[0] != '\0') ? gpu_arch : "applegpu_g13g";
+        size_t target_gpu_len = strlen(target_gpu_arch);
+        size_t gpu_pos = 0;
+        for (int guard = 0; guard < 16; guard++) {
+            char *hit = strstr(buf + gpu_pos, "applegpu_g");
+            if (hit == NULL) {
                 break;
             }
-            if (target_gpu_len != span) {
-                memmove(hit + target_gpu_len, endp, cur_len - off - span + 1U);
+            if (hit[10] < '0' || hit[10] > '9') {
+                gpu_pos = (size_t)(hit - buf) + 10U;
+                continue;
             }
-            memcpy(hit, target_gpu_arch, target_gpu_len);
-            gpu_pos = off + target_gpu_len;
-        } else {
-            gpu_pos = off + span;
+            char *endp = hit + 10U;
+            while (*endp >= '0' && *endp <= '9') {
+                endp++;
+            }
+            if (*endp >= 'a' && *endp <= 'z') {
+                endp++;
+            }
+            size_t span = (size_t)(endp - hit);
+            size_t off = (size_t)(hit - buf);
+            if (span != target_gpu_len || strncmp(hit, target_gpu_arch, span) != 0) {
+                size_t cur_len = strlen(buf);
+                if (cur_len - span + target_gpu_len >= cap) {
+                    break;
+                }
+                if (target_gpu_len != span) {
+                    memmove(hit + target_gpu_len, endp, cur_len - off - span + 1U);
+                }
+                memcpy(hit, target_gpu_arch, target_gpu_len);
+                gpu_pos = off + target_gpu_len;
+            } else {
+                gpu_pos = off + span;
+            }
         }
     }
 }
@@ -1664,7 +1827,8 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_runtime_artifact_name_cs
     }
     if (strcasecmp(name, "toucher.log") == 0 || strcasecmp(name, "pm_keymapping_state.plist") == 0 ||
         strcasecmp(name, "PTCompatUbiquitousKVS.plist") == 0 ||
-        strcasecmp(name, ".com.apple.ubiquity.kvs.plist") == 0) {
+        strcasecmp(name, ".com.apple.ubiquity.kvs.plist") == 0 || strcasecmp(name, ".pt_metallib_cache") == 0 ||
+        strcasecmp(name, "app.makedie.PlayTools") == 0 || strncasecmp(name, ".pt_metallib_", 13) == 0) {
         return true;
     }
     if (strncasecmp(name, "pm_keymapping_state_", 20) == 0) {

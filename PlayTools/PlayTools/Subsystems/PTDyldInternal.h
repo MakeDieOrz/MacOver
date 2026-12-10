@@ -45,9 +45,12 @@ __attribute__((visibility("hidden"))) void ps_install_nsobject_reflection_hooks(
 
 // Internal helpers shared across PTDyldVirtualizer / PTDyldLoaders / PTObjCRuntimeVirtualizer
 extern __attribute__((visibility("hidden"))) _Atomic uint64_t s_dyld_generation;
+extern __attribute__((visibility("hidden"))) _Atomic bool s_dyld_master_callbacks_ready;
 
 __attribute__((visibility("hidden"))) uint32_t pt_dyld_virtual_count(void);
 __attribute__((visibility("hidden"))) BOOL pt_dyld_virtual_to_real_index(uint32_t virtual_idx, uint32_t *out_real_idx);
+__attribute__((visibility("hidden"))) void pt_dyld_bump_generation(void);
+__attribute__((visibility("hidden"))) uint64_t pt_hidden_heap_cls_generation(void);
 __attribute__((visibility("hidden"))) uint32_t pt_fallback_system_image_index(void);
 __attribute__((visibility("hidden"))) const char *pt_dyld_lookup_image_name_for_mh(const struct mach_header *mh);
 __attribute__((visibility("hidden"))) void pt_ensure_dyld_master_callbacks(void);

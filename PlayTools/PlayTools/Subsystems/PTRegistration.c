@@ -45,6 +45,8 @@ static os_unfair_lock s_hidden_fd_lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic int s_hidden_fds[PT_REG_MAX_HIDDEN_FDS];
 static _Atomic size_t s_hidden_fd_count = 0;
 static _Atomic bool s_hidden_fds_inited = false;
+static _Atomic uint64_t s_hidden_fd_bitmap[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+static _Atomic uint32_t s_hidden_fd_high_count = 0U;
 
 static _Atomic uint16_t s_hidden_loopback_ports[PT_REG_MAX_HIDDEN_PORTS];
 static _Atomic size_t s_hidden_loopback_port_count = 0;
@@ -392,6 +394,12 @@ void pt_register_hidden_fd(int fd) {
     }
     if (free_slot < PT_REG_MAX_HIDDEN_FDS) {
         atomic_store_explicit(&s_hidden_fds[free_slot], fd, memory_order_release);
+        if ((unsigned int)fd < 256U) {
+            uint64_t bit = 1ULL << ((unsigned int)fd & 63U);
+            atomic_fetch_or_explicit(&s_hidden_fd_bitmap[(unsigned int)fd >> 6U], bit, memory_order_release);
+        } else {
+            atomic_fetch_add_explicit(&s_hidden_fd_high_count, 1U, memory_order_release);
+        }
         atomic_fetch_add_explicit(&s_hidden_fd_count, 1U, memory_order_release);
     }
     os_unfair_lock_unlock(&s_hidden_fd_lock);
@@ -409,6 +417,15 @@ void pt_unregister_hidden_fd(int fd) {
     for (size_t i = 0; i < PT_REG_MAX_HIDDEN_FDS; i++) {
         if (atomic_load_explicit(&s_hidden_fds[i], memory_order_relaxed) == fd) {
             atomic_store_explicit(&s_hidden_fds[i], -1, memory_order_release);
+            if ((unsigned int)fd < 256U) {
+                uint64_t bit = 1ULL << ((unsigned int)fd & 63U);
+                atomic_fetch_and_explicit(&s_hidden_fd_bitmap[(unsigned int)fd >> 6U], ~bit, memory_order_release);
+            } else {
+                uint32_t hprev = atomic_load_explicit(&s_hidden_fd_high_count, memory_order_relaxed);
+                if (hprev > 0U) {
+                    atomic_store_explicit(&s_hidden_fd_high_count, hprev - 1U, memory_order_release);
+                }
+            }
             size_t prev = atomic_load_explicit(&s_hidden_fd_count, memory_order_relaxed);
             if (prev > 0U) {
                 atomic_store_explicit(&s_hidden_fd_count, prev - 1U, memory_order_release);
@@ -422,6 +439,13 @@ void pt_unregister_hidden_fd(int fd) {
 bool pt_is_hidden_fd(int fd) {
     if (fd < 0 || atomic_load_explicit(&s_hidden_fd_count, memory_order_acquire) == 0U ||
         !atomic_load_explicit(&s_hidden_fds_inited, memory_order_acquire)) {
+        return false;
+    }
+    if ((unsigned int)fd < 256U) {
+        uint64_t word = atomic_load_explicit(&s_hidden_fd_bitmap[(unsigned int)fd >> 6U], memory_order_acquire);
+        return ((word >> ((unsigned int)fd & 63U)) & 1ULL) != 0ULL;
+    }
+    if (atomic_load_explicit(&s_hidden_fd_high_count, memory_order_acquire) == 0U) {
         return false;
     }
     for (size_t i = 0; i < PT_REG_MAX_HIDDEN_FDS; i++) {

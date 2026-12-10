@@ -10,6 +10,9 @@
 #import "PSInternal.h"
 #include <math.h>
 #include <sys/stat.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #define kPTPixelFormatBGRA 0x42475241U /* 'BGRA' */
 #define kPTPixelFormat420f 0x34323066U /* '420f' */
@@ -435,7 +438,40 @@ static void *ps_vcam_create_420_from_bgra(void *bgraPB, uint32_t targetFmt) {
             const uint8_t *sRow = srcBase + row * srcBPR;
             uint8_t *yRow = yPlane + row * yBPR;
             uint8_t *uvRow = ((row & 1UL) == 0UL) ? (uvPlane + (row >> 1) * uvBPR) : NULL;
-            for (size_t col = 0U; col < w; col++) {
+            size_t col = 0U;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            uint8x8_t kR = vdup_n_u8(videoRange ? 66U : 77U);
+            uint8x8_t kG = vdup_n_u8(videoRange ? 129U : 150U);
+            uint8x8_t kB = vdup_n_u8(videoRange ? 25U : 29U);
+            uint8x8_t kYOff = vdup_n_u8(16U);
+            for (; col + 8U <= w; col += 8U) {
+                uint8x8x4_t px = vld4_u8(sRow + col * 4U);
+                uint16x8_t sum = vmull_u8(px.val[2], kR);
+                sum = vmlal_u8(sum, px.val[1], kG);
+                sum = vmlal_u8(sum, px.val[0], kB);
+                uint8x8_t yVec = vrshrn_n_u16(sum, 8);
+                if (videoRange) {
+                    yVec = vadd_u8(yVec, kYOff);
+                }
+                vst1_u8(yRow + col, yVec);
+                if (uvRow != NULL) {
+                    for (size_t c = col; c < col + 8U; c += 2U) {
+                        int b = sRow[c * 4U + 0U];
+                        int g = sRow[c * 4U + 1U];
+                        int r = sRow[c * 4U + 2U];
+                        int u = videoRange
+                            ? (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128)
+                            : (((-43 * r - 84 * g + 127 * b + 128) >> 8) + 128);
+                        int v = videoRange
+                            ? (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128)
+                            : (((127 * r - 106 * g - 21 * b + 128) >> 8) + 128);
+                        uvRow[c] = ps_clamp_u8(u);
+                        uvRow[c + 1U] = ps_clamp_u8(v);
+                    }
+                }
+            }
+#endif
+            for (; col < w; col++) {
                 int b = sRow[col * 4U + 0U];
                 int g = sRow[col * 4U + 1U];
                 int r = sRow[col * 4U + 2U];
@@ -642,7 +678,9 @@ static void ps_vcam_refresh_media_cache_if_needed(pt_vcam_config_data_t cfg) {
     os_unfair_lock_unlock(&s_vcam_media_lock);
 }
 
-static void *ps_vcam_retain_pixel_buffer_for_format(uint32_t fmt, CGImageRef *outCGImage) {
+static void *ps_vcam_retain_pixel_buffer_for_format(uint32_t fmt,
+                                                    CGImageRef *outCGImage,
+                                                    uint32_t *outActualFmt) {
     ps_vcam_ensure_cm_cv_api();
     if (!s_cm_cv_api.resolved || s_cm_cv_api.pbRetain == NULL) {
         return NULL;
@@ -652,12 +690,14 @@ static void *ps_vcam_retain_pixel_buffer_for_format(uint32_t fmt, CGImageRef *ou
         *outCGImage = CGImageRetain(s_vcam_cached_cgimg);
     }
     void *selected = s_vcam_pb_bgra;
+    uint32_t resolvedFmt = kPTPixelFormatBGRA;
     if (fmt == kPTPixelFormat420f) {
         if (s_vcam_pb_420f == NULL && s_vcam_pb_bgra != NULL) {
             s_vcam_pb_420f = ps_vcam_create_420_from_bgra(s_vcam_pb_bgra, kPTPixelFormat420f);
         }
         if (s_vcam_pb_420f != NULL) {
             selected = s_vcam_pb_420f;
+            resolvedFmt = kPTPixelFormat420f;
         }
     } else if (fmt == kPTPixelFormat420v) {
         if (s_vcam_pb_420v == NULL && s_vcam_pb_bgra != NULL) {
@@ -665,10 +705,14 @@ static void *ps_vcam_retain_pixel_buffer_for_format(uint32_t fmt, CGImageRef *ou
         }
         if (s_vcam_pb_420v != NULL) {
             selected = s_vcam_pb_420v;
+            resolvedFmt = kPTPixelFormat420v;
         }
     }
     void *retained = (selected != NULL) ? s_cm_cv_api.pbRetain(selected) : NULL;
     os_unfair_lock_unlock(&s_vcam_media_lock);
+    if (retained != NULL && outActualFmt != NULL) {
+        *outActualFmt = resolvedFmt;
+    }
     return retained;
 }
 
@@ -1008,7 +1052,13 @@ __attribute__((visibility("hidden")))
     id _assetOutput;
     time_t _videoMTimeSec;
     long _videoMTimeNSec;
+    time_t _videoStatLastCheck;
+    BOOL _videoStatLastExists;
     NSInteger _videoRevision;
+    void *_cachedFmtDesc;
+    size_t _cachedFmtW;
+    size_t _cachedFmtH;
+    uint32_t _cachedFmtPixel;
 }
 @end
 
@@ -1034,8 +1084,24 @@ __attribute__((visibility("hidden")))
         dispatch_source_cancel(_timer);
         _timer = nil;
     }
+    if (_cachedFmtDesc != NULL) {
+        CFRelease((CFTypeRef)_cachedFmtDesc);
+        _cachedFmtDesc = NULL;
+    }
 }
 @end
+
+static Class ps_vcam_cached_class(_Atomic(uintptr_t) *slot, const char *clsName) {
+    uintptr_t raw = atomic_load_explicit(slot, memory_order_acquire);
+    if (raw != 0U) {
+        return (__bridge Class)(const void *)raw;
+    }
+    Class cls = objc_getClass(clsName);
+    if (cls != Nil) {
+        atomic_store_explicit(slot, (uintptr_t)(__bridge const void *)cls, memory_order_release);
+    }
+    return cls;
+}
 
 static PSVirtualSessionController *ps_vcam_session_ctrl(id session, BOOL createIfMissing) {
     if (session == nil) {
@@ -1097,17 +1163,32 @@ static void *ps_vcam_next_video_pixel_buffer(PSVirtualSessionController *ctrl, p
         return NULL;
     }
     NSString *mp4Path = ps_vcam_media_file_path(@"camera.mp4");
-    struct stat st;
-    pt_enter_internal_scope();
-    BOOL mp4Exists = (mp4Path.length > 0 && stat([mp4Path fileSystemRepresentation], &st) == 0);
-    pt_leave_internal_scope();
+    struct stat st = {0};
+    time_t now = time(NULL);
+    BOOL mp4Exists = ctrl->_videoStatLastExists;
+    if (ctrl->_assetReader == nil ||
+        ctrl->_assetOutput == nil ||
+        ctrl->_videoRevision != cfg.mediaRevision ||
+        now != ctrl->_videoStatLastCheck) {
+        pt_enter_internal_scope();
+        mp4Exists = (mp4Path.length > 0 && stat([mp4Path fileSystemRepresentation], &st) == 0);
+        pt_leave_internal_scope();
+        ctrl->_videoStatLastCheck = now;
+        ctrl->_videoStatLastExists = mp4Exists;
+    } else {
+        st.st_mtimespec.tv_sec = ctrl->_videoMTimeSec;
+        st.st_mtimespec.tv_nsec = ctrl->_videoMTimeNSec;
+    }
     if (!mp4Exists) {
         return NULL;
     }
 
-    Class urlAssetCls = objc_getClass("AVURLAsset");
-    Class readerCls = objc_getClass("AVAssetReader");
-    Class trackOutCls = objc_getClass("AVAssetReaderTrackOutput");
+    static _Atomic(uintptr_t) s_urlAssetCls = 0U;
+    static _Atomic(uintptr_t) s_readerCls = 0U;
+    static _Atomic(uintptr_t) s_trackOutCls = 0U;
+    Class urlAssetCls = ps_vcam_cached_class(&s_urlAssetCls, "AVURLAsset");
+    Class readerCls = ps_vcam_cached_class(&s_readerCls, "AVAssetReader");
+    Class trackOutCls = ps_vcam_cached_class(&s_trackOutCls, "AVAssetReaderTrackOutput");
     if (urlAssetCls == Nil || readerCls == Nil || trackOutCls == Nil) {
         return NULL;
     }
@@ -1286,7 +1367,7 @@ static void ps_vcam_emit_tick(id session, PSVirtualSessionController *ctrl) {
     }
     CGImageRef staticCG = NULL;
     void *fallbackBGRA = ps_vcam_retain_pixel_buffer_for_format(
-        kPTPixelFormatBGRA, (layers.count > 0 && previewCG == NULL) ? &staticCG : NULL
+        kPTPixelFormatBGRA, (layers.count > 0 && previewCG == NULL) ? &staticCG : NULL, NULL
     );
     if (previewCG == NULL) {
         previewCG = staticCG;
@@ -1302,8 +1383,10 @@ static void ps_vcam_emit_tick(id session, PSVirtualSessionController *ctrl) {
     void *video420fPB = NULL;
     void *video420vPB = NULL;
 
-    Class videoOutCls = objc_getClass("AVCaptureVideoDataOutput");
-    Class metaOutCls = objc_getClass("AVCaptureMetadataOutput");
+    static _Atomic(uintptr_t) s_videoOutCls = 0U;
+    static _Atomic(uintptr_t) s_metaOutCls = 0U;
+    Class videoOutCls = ps_vcam_cached_class(&s_videoOutCls, "AVCaptureVideoDataOutput");
+    Class metaOutCls = ps_vcam_cached_class(&s_metaOutCls, "AVCaptureMetadataOutput");
     NSInteger fps = (cfg.fps > 0) ? cfg.fps : 15;
     pt_cm_timing_info_t timing;
     timing.duration.value = 600 / fps;
@@ -1328,6 +1411,7 @@ static void ps_vcam_emit_tick(id session, PSVirtualSessionController *ctrl) {
                 continue;
             }
             uint32_t fmt = ps_vcam_requested_pixel_format(output);
+            uint32_t actualFmt = fmt;
             void *pb = NULL;
             if (videoFramePB != NULL) {
                 if (fmt == kPTPixelFormatBGRA) {
@@ -1349,16 +1433,39 @@ static void ps_vcam_emit_tick(id session, PSVirtualSessionController *ctrl) {
                 }
             }
             if (pb == NULL) {
-                pb = ps_vcam_retain_pixel_buffer_for_format(fmt, NULL);
+                pb = ps_vcam_retain_pixel_buffer_for_format(fmt, NULL, &actualFmt);
             }
             if (pb == NULL && fallbackBGRA != NULL) {
                 pb = s_cm_cv_api.pbRetain(fallbackBGRA);
+                actualFmt = kPTPixelFormatBGRA;
             }
             if (pb == NULL) {
                 continue;
             }
+            size_t pbW = (s_cm_cv_api.pbWidth != NULL) ? s_cm_cv_api.pbWidth(pb) : 0U;
+            size_t pbH = (s_cm_cv_api.pbHeight != NULL) ? s_cm_cv_api.pbHeight(pb) : 0U;
             void *fmtDesc = NULL;
-            if (s_cm_cv_api.fmtCreate(NULL, pb, &fmtDesc) == 0 && fmtDesc != NULL) {
+            BOOL createdNewFmtDesc = NO;
+            if (ctrl->_cachedFmtDesc != NULL &&
+                pbW != 0U && pbH != 0U &&
+                ctrl->_cachedFmtW == pbW &&
+                ctrl->_cachedFmtH == pbH &&
+                ctrl->_cachedFmtPixel == actualFmt) {
+                fmtDesc = ctrl->_cachedFmtDesc;
+            } else if (s_cm_cv_api.fmtCreate(NULL, pb, &fmtDesc) == 0 && fmtDesc != NULL) {
+                if (pbW != 0U && pbH != 0U) {
+                    if (ctrl->_cachedFmtDesc != NULL) {
+                        CFRelease((CFTypeRef)ctrl->_cachedFmtDesc);
+                    }
+                    ctrl->_cachedFmtDesc = fmtDesc;
+                    ctrl->_cachedFmtW = pbW;
+                    ctrl->_cachedFmtH = pbH;
+                    ctrl->_cachedFmtPixel = actualFmt;
+                } else {
+                    createdNewFmtDesc = YES;
+                }
+            }
+            if (fmtDesc != NULL) {
                 void *sampleBuf = NULL;
                 if (s_cm_cv_api.sbCreate(NULL, pb, fmtDesc, &timing, &sampleBuf) == 0 &&
                     sampleBuf != NULL) {
@@ -1372,7 +1479,9 @@ static void ps_vcam_emit_tick(id session, PSVirtualSessionController *ctrl) {
                         CFRelease((CFTypeRef)sampleBuf);
                     });
                 }
-                CFRelease((CFTypeRef)fmtDesc);
+                if (createdNewFmtDesc) {
+                    CFRelease((CFTypeRef)fmtDesc);
+                }
             }
             s_cm_cv_api.pbRelease(pb);
         } else if (metaOutCls != Nil && [output isKindOfClass:metaOutCls]) {

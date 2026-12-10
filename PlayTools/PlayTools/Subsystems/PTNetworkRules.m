@@ -561,9 +561,16 @@ __attribute__((visibility("hidden"))) BOOL ps_host_matches_mitm_scope(NSString *
     const char *hostCStr = (host.length > 0) ? [host UTF8String] : "";
     NSArray<NSString *> *legacy = snap.rawMitmHostPatterns;
     size_t legacyCount = legacy.count;
+    const char *stackPtrs[32];
+    const char **heapPtrs = NULL;
     const char **legacyPtrs = NULL;
     if (legacyCount > 0) {
-        legacyPtrs = (const char **)calloc(legacyCount, sizeof(const char *));
+        if (legacyCount <= (sizeof(stackPtrs) / sizeof(stackPtrs[0]))) {
+            legacyPtrs = stackPtrs;
+        } else {
+            heapPtrs = (const char **)calloc(legacyCount, sizeof(const char *));
+            legacyPtrs = heapPtrs;
+        }
         if (legacyPtrs != NULL) {
             size_t filled = 0;
             for (NSString *pat in legacy) {
@@ -586,7 +593,7 @@ __attribute__((visibility("hidden"))) BOOL ps_host_matches_mitm_scope(NSString *
         legacyPtrs,
         legacyCount,
         &res);
-    free(legacyPtrs);
+    free(heapPtrs);
     return decrypt ? YES : NO;
 }
 

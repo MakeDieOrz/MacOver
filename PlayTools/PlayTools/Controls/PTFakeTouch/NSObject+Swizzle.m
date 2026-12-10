@@ -750,13 +750,20 @@ static CGFloat pt_hook_screenmode_aspect(id self, SEL _cmd) {
     return 1.0;
 }
 
+static _Atomic(uintptr_t) s_swizzled_screenmode_cls = 0;
+
 static void pt_ensure_screenmode_class_swizzled(id mode) {
     if (mode == nil) {
         return;
     }
     Class cls = object_getClass(mode);
+    uintptr_t clsPtr = (uintptr_t)(__bridge const void *)cls;
+    if (cls == Nil || atomic_load_explicit(&s_swizzled_screenmode_cls, memory_order_acquire) == clsPtr) {
+        return;
+    }
     pt_replace_storing_imp(&s_orig_screenmode_size_imps, cls, @selector(size), (IMP)pt_hook_screenmode_size);
     pt_replace_storing_imp(&s_orig_screenmode_aspect_imps, cls, @selector(pixelAspectRatio), (IMP)pt_hook_screenmode_aspect);
+    atomic_store_explicit(&s_swizzled_screenmode_cls, clsPtr, memory_order_release);
 }
 
 static id pt_hook_screen_currentMode(id self, SEL _cmd) {
@@ -935,8 +942,14 @@ static CGFloat pt_hook_fbs_disp_pointScale(id self, SEL _cmd) {
     return 2.0;
 }
 
+static _Atomic(uintptr_t) s_swizzled_fbs_disp_cls = 0;
+
 static void pt_ensure_fbs_disp_cfg_swizzled(Class cls) {
     if (cls == Nil) {
+        return;
+    }
+    uintptr_t clsPtr = (uintptr_t)(__bridge const void *)cls;
+    if (atomic_load_explicit(&s_swizzled_fbs_disp_cls, memory_order_acquire) == clsPtr) {
         return;
     }
     pt_replace_storing_imp(&s_orig_fbs_disp_name_imps, cls, sel_registerName("name"), (IMP)pt_hook_fbs_disp_name);
@@ -944,6 +957,7 @@ static void pt_ensure_fbs_disp_cfg_swizzled(Class cls) {
     pt_replace_storing_imp(&s_orig_fbs_disp_hwid_imps, cls, sel_registerName("hardwareIdentifier"), (IMP)pt_hook_fbs_disp_hwid);
     pt_replace_storing_imp(&s_orig_fbs_disp_pixelsize_imps, cls, sel_registerName("pixelSize"), (IMP)pt_hook_fbs_disp_pixelSize);
     pt_replace_storing_imp(&s_orig_fbs_disp_pointscale_imps, cls, sel_registerName("pointScale"), (IMP)pt_hook_fbs_disp_pointScale);
+    atomic_store_explicit(&s_swizzled_fbs_disp_cls, clsPtr, memory_order_release);
 }
 
 static id pt_hook_screen_dispCfg(id self, SEL _cmd) {

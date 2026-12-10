@@ -106,6 +106,43 @@ static pt_sysctl_mib_entry_t s_sysctl_mibs[] = {
 };
 static pthread_once_t s_pt_sysctl_mibs_once = PTHREAD_ONCE_INIT;
 static uint32_t s_sysctl_root_mask = 0;
+#define PT_SYSCTL_HT_SLOTS 256U
+static uint16_t s_sysctl_mib_ht[PT_SYSCTL_HT_SLOTS];
+static pthread_once_t s_pt_sysctl_name_ht_once = PTHREAD_ONCE_INIT;
+static int16_t s_sysctl_name_ht[PT_SYSCTL_HT_SLOTS];
+
+static const char * const kExtraSysctlNames[10] = {
+    "hw.machine",
+    "hw.memsize",
+    "hw.model",
+    "hw.product",
+    "hw.target",
+    "hw.ncpu",
+    "kern.ostype",
+    "kern.osrelease",
+    "kern.osversion",
+    "kern.version",
+};
+
+static inline uint32_t pt_sysctl_mib_hash(const int *name, u_int types) {
+    uint32_t h = 2166136261U ^ types;
+    for (u_int i = 0; i < types; i++) {
+        uint32_t v = (uint32_t)name[i];
+        h = (h ^ (v & 0xFFU)) * 16777619U;
+        h = (h ^ ((v >> 8) & 0xFFU)) * 16777619U;
+        h = (h ^ ((v >> 16) & 0xFFU)) * 16777619U;
+        h = (h ^ ((v >> 24) & 0xFFU)) * 16777619U;
+    }
+    return h;
+}
+
+static inline uint32_t pt_sysctl_str_hash(const char *s) {
+    uint32_t h = 2166136261U;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        h = (h ^ (uint32_t)*p) * 16777619U;
+    }
+    return h;
+}
 
 static void pt_init_sysctl_mibs(void) {
     pt_enter_internal_scope();
@@ -117,6 +154,11 @@ static void pt_init_sysctl_mibs(void) {
             s_sysctl_mibs[i].len = (u_int)n;
             int r = s_sysctl_mibs[i].mib[0];
             mask |= (r >= 0 && r < 31) ? (1U << (unsigned)r) : (1U << 31);
+            uint32_t slot = pt_sysctl_mib_hash(s_sysctl_mibs[i].mib, (u_int)n) & (PT_SYSCTL_HT_SLOTS - 1U);
+            while (s_sysctl_mib_ht[slot] != 0U) {
+                slot = (slot + 1U) & (PT_SYSCTL_HT_SLOTS - 1U);
+            }
+            s_sysctl_mib_ht[slot] = (uint16_t)(i + 1U);
         } else {
             s_sysctl_mibs[i].len = 0;
         }
@@ -126,58 +168,67 @@ static void pt_init_sysctl_mibs(void) {
 }
 
 static const char *pt_lookup_mib_name(const int *name, u_int types) {
+    if (name == NULL || types == 0 || types > 6U) {
+        return NULL;
+    }
     pthread_once(&s_pt_sysctl_mibs_once, pt_init_sysctl_mibs);
     int r = name[0];
     uint32_t bit = (r >= 0 && r < 31) ? (1U << (unsigned)r) : (1U << 31);
     if ((s_sysctl_root_mask & bit) == 0) {
         return NULL;
     }
-    size_t count = sizeof(s_sysctl_mibs) / sizeof(s_sysctl_mibs[0]);
-    for (size_t i = 0; i < count; i++) {
-        const pt_sysctl_mib_entry_t *e = &s_sysctl_mibs[i];
-        if (e->len == 0 || e->len != types) {
-            continue;
+    uint32_t slot = pt_sysctl_mib_hash(name, types) & (PT_SYSCTL_HT_SLOTS - 1U);
+    for (uint32_t probe = 0; probe < PT_SYSCTL_HT_SLOTS; probe++) {
+        uint16_t entry = s_sysctl_mib_ht[slot];
+        if (entry == 0U) {
+            return NULL;
         }
-        BOOL match = YES;
-        for (u_int j = 0; j < types; j++) {
-            if (name[j] != e->mib[j]) {
-                match = NO;
-                break;
-            }
-        }
-        if (match) {
+        const pt_sysctl_mib_entry_t *e = &s_sysctl_mibs[entry - 1U];
+        if (e->len == types && memcmp(e->mib, name, (size_t)types * sizeof(int)) == 0) {
             return e->name;
         }
+        slot = (slot + 1U) & (PT_SYSCTL_HT_SLOTS - 1U);
     }
     return NULL;
 }
 
-static int32_t pt_lookup_sysctl_mib_slot(const char *name) {
-    if (name == NULL) {
-        return -1;
-    }
+static void pt_init_sysctl_name_ht(void) {
     size_t count = sizeof(s_sysctl_mibs) / sizeof(s_sysctl_mibs[0]);
     for (size_t i = 0; i < count; i++) {
-        if (strcmp(name, s_sysctl_mibs[i].name) == 0) {
-            return (int32_t)i;
+        uint32_t slot = pt_sysctl_str_hash(s_sysctl_mibs[i].name) & (PT_SYSCTL_HT_SLOTS - 1U);
+        while (s_sysctl_name_ht[slot] != 0) {
+            slot = (slot + 1U) & (PT_SYSCTL_HT_SLOTS - 1U);
         }
+        s_sysctl_name_ht[slot] = (int16_t)(i + 1U);
     }
-    static const char * const kExtraSysctlNames[10] = {
-        "hw.machine",
-        "hw.memsize",
-        "hw.model",
-        "hw.product",
-        "hw.target",
-        "hw.ncpu",
-        "kern.ostype",
-        "kern.osrelease",
-        "kern.osversion",
-        "kern.version",
-    };
-    for (size_t i = 0; i < sizeof(kExtraSysctlNames) / sizeof(kExtraSysctlNames[0]); i++) {
-        if (strcmp(name, kExtraSysctlNames[i]) == 0) {
-            return (int32_t)(count + i);
+    size_t extra_count = sizeof(kExtraSysctlNames) / sizeof(kExtraSysctlNames[0]);
+    for (size_t i = 0; i < extra_count; i++) {
+        uint32_t slot = pt_sysctl_str_hash(kExtraSysctlNames[i]) & (PT_SYSCTL_HT_SLOTS - 1U);
+        while (s_sysctl_name_ht[slot] != 0) {
+            slot = (slot + 1U) & (PT_SYSCTL_HT_SLOTS - 1U);
         }
+        s_sysctl_name_ht[slot] = (int16_t)(count + i + 1U);
+    }
+}
+
+static int32_t pt_lookup_sysctl_mib_slot(const char *name) {
+    if (name == NULL || name[0] == '\0') {
+        return -1;
+    }
+    pthread_once(&s_pt_sysctl_name_ht_once, pt_init_sysctl_name_ht);
+    size_t count = sizeof(s_sysctl_mibs) / sizeof(s_sysctl_mibs[0]);
+    uint32_t slot = pt_sysctl_str_hash(name) & (PT_SYSCTL_HT_SLOTS - 1U);
+    for (uint32_t probe = 0; probe < PT_SYSCTL_HT_SLOTS; probe++) {
+        int16_t entry = s_sysctl_name_ht[slot];
+        if (entry == 0) {
+            return -1;
+        }
+        size_t idx = (size_t)(entry - 1);
+        const char *cand = (idx < count) ? s_sysctl_mibs[idx].name : kExtraSysctlNames[idx - count];
+        if (strcmp(name, cand) == 0) {
+            return (int32_t)idx;
+        }
+        slot = (slot + 1U) & (PT_SYSCTL_HT_SLOTS - 1U);
     }
     return -1;
 }
@@ -1427,7 +1478,8 @@ static void pt_sanitize_kinfo_proc(struct kinfo_proc *info, BOOL is_sys) {
     info->kp_eproc.e_ucred.cr_ngroups = (short)filtered_n;
 }
 
-#define PT_OID_NAME_CACHE_CAP 256U
+#define PT_OID_NAME_CACHE_SLOTS 512U
+#define PT_OID_NAME_PROBE_LIMIT 4U
 
 typedef struct {
     int oid[CTL_MAXNAME];
@@ -1437,17 +1489,20 @@ typedef struct {
 } pt_oid_name_cache_entry_t;
 
 static os_unfair_lock s_oid_name_cache_lock = OS_UNFAIR_LOCK_INIT;
-static pt_oid_name_cache_entry_t s_oid_name_cache[PT_OID_NAME_CACHE_CAP];
-static uint32_t s_oid_name_cache_next = 0;
+static pt_oid_name_cache_entry_t s_oid_name_cache[PT_OID_NAME_CACHE_SLOTS];
 
 static BOOL pt_reverse_resolve_oid_name(const int *name, u_int types, char *out_name, size_t out_cap) {
     if (name == NULL || types == 0 || types > CTL_MAXNAME || out_name == NULL || out_cap == 0) {
         return NO;
     }
+    uint32_t base_slot = pt_sysctl_mib_hash(name, types) & (PT_OID_NAME_CACHE_SLOTS - 1U);
     os_unfair_lock_lock(&s_oid_name_cache_lock);
-    for (uint32_t i = 0; i < PT_OID_NAME_CACHE_CAP; i++) {
-        const pt_oid_name_cache_entry_t *e = &s_oid_name_cache[i];
-        if (e->valid && e->len == types && memcmp(e->oid, name, (size_t)types * sizeof(int)) == 0) {
+    for (uint32_t p = 0; p < PT_OID_NAME_PROBE_LIMIT; p++) {
+        const pt_oid_name_cache_entry_t *e = &s_oid_name_cache[(base_slot + p) & (PT_OID_NAME_CACHE_SLOTS - 1U)];
+        if (!e->valid) {
+            break;
+        }
+        if (e->len == types && memcmp(e->oid, name, (size_t)types * sizeof(int)) == 0) {
             BOOL ok = (e->name[0] != '\0');
             if (ok) {
                 strlcpy(out_name, e->name, out_cap);
@@ -1474,8 +1529,16 @@ static BOOL pt_reverse_resolve_oid_name(const int *name, u_int types, char *out_
     }
 
     os_unfair_lock_lock(&s_oid_name_cache_lock);
-    uint32_t slot = s_oid_name_cache_next % PT_OID_NAME_CACHE_CAP;
-    s_oid_name_cache_next = (s_oid_name_cache_next + 1U) % PT_OID_NAME_CACHE_CAP;
+    uint32_t slot = base_slot;
+    for (uint32_t p = 0; p < PT_OID_NAME_PROBE_LIMIT; p++) {
+        uint32_t cand = (base_slot + p) & (PT_OID_NAME_CACHE_SLOTS - 1U);
+        if (!s_oid_name_cache[cand].valid ||
+            (s_oid_name_cache[cand].len == types &&
+             memcmp(s_oid_name_cache[cand].oid, name, (size_t)types * sizeof(int)) == 0)) {
+            slot = cand;
+            break;
+        }
+    }
     memcpy(s_oid_name_cache[slot].oid, name, (size_t)types * sizeof(int));
     s_oid_name_cache[slot].len = types;
     strlcpy(s_oid_name_cache[slot].name, kbuf, sizeof(s_oid_name_cache[slot].name));
@@ -1604,27 +1667,6 @@ int pt_sysctl_with_caller(int *name,
                 return pt_handle_sysctl_procargs(name, types, buf, size);
             }
         }
-        const char *mapped_name = pt_lookup_mib_name(name, types);
-        if (mapped_name != NULL) {
-            int sret = 0;
-            if (pt_handle_sysctl_name(mapped_name, buf, size, arg0, arg1, ret_addr, &is_sys_caller, &sret)) {
-                return sret;
-            }
-        } else if (name[0] != 0 &&
-                   name[0] != CTL_NET &&
-                   !(name[0] == CTL_KERN && types >= 2 &&
-                     (name[1] == KERN_PROC || name[1] == KERN_PROCARGS || name[1] == KERN_PROCARGS2)) &&
-                   types <= CTL_MAXNAME &&
-                   pt_is_bypass_enabled() &&
-                   !pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
-            char resolved_name[128];
-            if (pt_reverse_resolve_oid_name(name, types, resolved_name, sizeof(resolved_name))) {
-                int sret = 0;
-                if (pt_handle_sysctl_name(resolved_name, buf, size, arg0, arg1, ret_addr, &is_sys_caller, &sret)) {
-                    return sret;
-                }
-            }
-        }
         if ((name[0] == CTL_KERN || name[0] == CTL_HW) && pt_is_bypass_enabled()) {
             if (name[0] == CTL_KERN) {
                 switch (name[1]) {
@@ -1706,7 +1748,7 @@ int pt_sysctl_with_caller(int *name,
                     case HW_AVAILCPU:
                         if (!pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
                             pt_shield_hit(PT_SHIELD_SYSCTL_HW_CPU);
-                            pt_record_sysctl_mib_name("hw.ncpu");
+                            pt_record_sysctl_mib_name(name[1] == HW_AVAILCPU ? "hw.activecpu" : "hw.ncpu");
                             if (arg0 != NULL && arg1 > 0) { errno = EPERM; return -1; }
                             return pt_write_sysctl_int((int)pt_get_active_device_profile()->cores, buf, size);
                         }
@@ -1746,6 +1788,27 @@ int pt_sysctl_with_caller(int *name,
                         break;
                     default:
                         break;
+                }
+            }
+        }
+        const char *mapped_name = pt_lookup_mib_name(name, types);
+        if (mapped_name != NULL) {
+            int sret = 0;
+            if (pt_handle_sysctl_name(mapped_name, buf, size, arg0, arg1, ret_addr, &is_sys_caller, &sret)) {
+                return sret;
+            }
+        } else if (name[0] != 0 &&
+                   name[0] != CTL_NET &&
+                   !(name[0] == CTL_KERN && types >= 2 &&
+                     (name[1] == KERN_PROC || name[1] == KERN_PROCARGS || name[1] == KERN_PROCARGS2)) &&
+                   types <= CTL_MAXNAME &&
+                   pt_is_bypass_enabled() &&
+                   !pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
+            char resolved_name[128];
+            if (pt_reverse_resolve_oid_name(name, types, resolved_name, sizeof(resolved_name))) {
+                int sret = 0;
+                if (pt_handle_sysctl_name(resolved_name, buf, size, arg0, arg1, ret_addr, &is_sys_caller, &sret)) {
+                    return sret;
                 }
             }
         }
@@ -1847,7 +1910,10 @@ int pt_sysctlbyname_with_caller(const char *name,
             return sret;
         }
     }
-    return sysctlbyname(name, oldp, oldlenp, newp, newlen);
+    pt_enter_internal_scope();
+    int rc = sysctlbyname(name, oldp, oldlenp, newp, newlen);
+    pt_leave_internal_scope();
+    return rc;
 }
 
 static int pt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {

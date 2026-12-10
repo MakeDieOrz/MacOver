@@ -885,15 +885,24 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
                 errno = EPERM;
                 return -1;
             }
-            return pt_orig_syscall(348, (uintptr_t)path, 0, 0, 0, 0, 0, 0, 0);
+            intptr_t rc = pt_orig_syscall(348, (uintptr_t)path, 0, 0, 0, 0, 0, 0, 0);
+            if (rc == 0) {
+                pt_set_tls_per_thread_cwd(YES);
+            }
+            return rc;
         }
         case 349: { // SYS___pthread_fchdir
-            if (!pt_is_effective_system_or_playtools_caller(caller) &&
-                (pt_is_hidden_fd((int)args[0]) || pt_fd_is_sensitive((int)args[0], caller))) {
+            int fd = (int)args[0];
+            if (fd >= 0 && !pt_is_effective_system_or_playtools_caller(caller) &&
+                (pt_is_hidden_fd(fd) || pt_fd_is_sensitive(fd, caller))) {
                 errno = EBADF;
                 return -1;
             }
-            return pt_orig_syscall(349, args[0], 0, 0, 0, 0, 0, 0, 0);
+            intptr_t rc = pt_orig_syscall(349, args[0], 0, 0, 0, 0, 0, 0, 0);
+            if (rc == 0) {
+                pt_set_tls_per_thread_cwd(fd >= 0);
+            }
+            return rc;
         }
         case 517: { // SYS_fclonefileat
             return (intptr_t)pt_fs_fclonefileat_with_caller(
@@ -1446,7 +1455,15 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             if (!pt_prepare_fs_path_for_modify(AT_FDCWD, path, caller, vbuf, sizeof(vbuf), &path, anc_err)) {
                 return -1;
             }
-            return pt_orig_syscall(number, (uintptr_t)path, args[1], args[2], args[3], args[4], args[5], args[6], args[7]);
+            BOOL inval = (number == 137);
+            if (inval) {
+                pt_fs_invalidate_path_caches();
+            }
+            intptr_t rc = pt_orig_syscall(number, (uintptr_t)path, args[1], args[2], args[3], args[4], args[5], args[6], args[7]);
+            if (inval) {
+                pt_fs_invalidate_path_caches();
+            }
+            return rc;
         }
         case 214:  // SYS_fchflagsat
         case 467:  // SYS_fchmodat
@@ -1461,7 +1478,15 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             if (!pt_prepare_fs_path_for_modify(dirfd, path, caller, vbuf, sizeof(vbuf), &path, anc_err)) {
                 return -1;
             }
-            return pt_orig_syscall(number, args[0], (uintptr_t)path, args[2], args[3], args[4], args[5], args[6], args[7]);
+            BOOL inval = (number == 472 && (((int)args[2] & AT_REMOVEDIR) != 0));
+            if (inval) {
+                pt_fs_invalidate_path_caches();
+            }
+            intptr_t rc = pt_orig_syscall(number, args[0], (uintptr_t)path, args[2], args[3], args[4], args[5], args[6], args[7]);
+            if (inval) {
+                pt_fs_invalidate_path_caches();
+            }
+            return rc;
         }
         case 57: { // SYS_symlink
             return (intptr_t)pt_fs_symlink_with_caller(
@@ -1480,7 +1505,15 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
                 !pt_prepare_fs_path_for_modify(AT_FDCWD, p2, caller, vbuf2, sizeof(vbuf2), &p2, EACCES)) {
                 return -1;
             }
-            return pt_orig_syscall(number, (uintptr_t)p1, (uintptr_t)p2, args[2], args[3], args[4], args[5], args[6], args[7]);
+            BOOL inval = (number == 128 || number == 223);
+            if (inval) {
+                pt_fs_invalidate_path_caches();
+            }
+            intptr_t rc = pt_orig_syscall(number, (uintptr_t)p1, (uintptr_t)p2, args[2], args[3], args[4], args[5], args[6], args[7]);
+            if (inval) {
+                pt_fs_invalidate_path_caches();
+            }
+            return rc;
         }
         case 474: { // SYS_symlinkat(path1, fd, path2)
             return (intptr_t)pt_fs_symlinkat_with_caller(
@@ -1502,7 +1535,15 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
                 !pt_prepare_fs_path_for_modify(fd2, p2, caller, vbuf2, sizeof(vbuf2), &p2, EACCES)) {
                 return -1;
             }
-            return pt_orig_syscall(number, args[0], (uintptr_t)p1, args[2], (uintptr_t)p2, args[4], 0, 0, 0);
+            BOOL inval = (number == 465 || number == 488);
+            if (inval) {
+                pt_fs_invalidate_path_caches();
+            }
+            intptr_t rc = pt_orig_syscall(number, args[0], (uintptr_t)p1, args[2], (uintptr_t)p2, args[4], 0, 0, 0);
+            if (inval) {
+                pt_fs_invalidate_path_caches();
+            }
+            return rc;
         }
         case 229:  // SYS_fsetattrlist
         case 237:  // SYS_fsetxattr
@@ -1627,6 +1668,7 @@ typedef struct {
 static os_unfair_lock s_mig_req_ring_lock = OS_UNFAIR_LOCK_INIT;
 static PTMIGPendingRequest s_mig_req_ring[PT_MIG_REQ_RING_SIZE];
 static uint32_t s_mig_req_ring_next = 0;
+static _Atomic uint32_t s_mig_req_ring_active_count = 0;
 static _Thread_local PTMIGVMMeta s_tls_mig_vm_meta = {0};
 static _Thread_local int s_tls_in_pt_mach_msg = 0;
 
@@ -1701,6 +1743,7 @@ static void pt_mig_ring_push(mach_port_t reply_port, int req_id, int32_t req_fla
     }
     uint32_t slot = s_mig_req_ring_next % PT_MIG_REQ_RING_SIZE;
     s_mig_req_ring_next = (s_mig_req_ring_next + 1U) % PT_MIG_REQ_RING_SIZE;
+    bool was_valid = s_mig_req_ring[slot].valid;
     s_mig_req_ring[slot].reply_port = reply_port;
     s_mig_req_ring[slot].req_id = req_id;
     s_mig_req_ring[slot].req_flavor = req_flavor;
@@ -1711,6 +1754,9 @@ static void pt_mig_ring_push(mach_port_t reply_port, int req_id, int32_t req_fla
         memset(&s_mig_req_ring[slot].vm_meta, 0, sizeof(PTMIGVMMeta));
     }
     s_mig_req_ring[slot].valid = true;
+    if (!was_valid) {
+        atomic_fetch_add_explicit(&s_mig_req_ring_active_count, 1U, memory_order_release);
+    }
     os_unfair_lock_unlock(&s_mig_req_ring_lock);
 }
 
@@ -1719,7 +1765,8 @@ static bool pt_mig_ring_pop(mach_port_t reply_port,
                             int32_t *out_req_flavor,
                             bool *out_target_is_self,
                             PTMIGVMMeta *out_vm_meta) {
-    if (reply_port == MACH_PORT_NULL) {
+    if (reply_port == MACH_PORT_NULL ||
+        atomic_load_explicit(&s_mig_req_ring_active_count, memory_order_acquire) == 0U) {
         return false;
     }
     os_unfair_lock_lock(&s_mig_req_ring_lock);
@@ -1738,6 +1785,7 @@ static bool pt_mig_ring_pop(mach_port_t reply_port,
                 pt_mig_vm_meta_copy(out_vm_meta, &s_mig_req_ring[i].vm_meta);
             }
             s_mig_req_ring[i].valid = false;
+            atomic_fetch_sub_explicit(&s_mig_req_ring_active_count, 1U, memory_order_acq_rel);
             os_unfair_lock_unlock(&s_mig_req_ring_lock);
             return true;
         }
@@ -1747,7 +1795,8 @@ static bool pt_mig_ring_pop(mach_port_t reply_port,
 }
 
 static void pt_mig_ring_erase(mach_port_t reply_port, int req_id, int32_t req_flavor) {
-    if (reply_port == MACH_PORT_NULL) {
+    if (reply_port == MACH_PORT_NULL ||
+        atomic_load_explicit(&s_mig_req_ring_active_count, memory_order_acquire) == 0U) {
         return;
     }
     os_unfair_lock_lock(&s_mig_req_ring_lock);
@@ -1757,6 +1806,7 @@ static void pt_mig_ring_erase(mach_port_t reply_port, int req_id, int32_t req_fl
             s_mig_req_ring[i].req_id == req_id &&
             s_mig_req_ring[i].req_flavor == req_flavor) {
             s_mig_req_ring[i].valid = false;
+            atomic_fetch_sub_explicit(&s_mig_req_ring_active_count, 1U, memory_order_acq_rel);
             break;
         }
     }
@@ -1770,7 +1820,8 @@ bool pt_mig_is_tracked_req_id(int req_id) {
 
 __attribute__((visibility("hidden")))
 bool pt_mig_has_pending_reply_port(mach_port_t reply_port) {
-    if (reply_port == MACH_PORT_NULL) {
+    if (reply_port == MACH_PORT_NULL ||
+        atomic_load_explicit(&s_mig_req_ring_active_count, memory_order_acquire) == 0U) {
         return false;
     }
     bool found = false;
