@@ -173,6 +173,26 @@ static char *pt_dup_lower_span(const char *s, size_t len) {
     return out;
 }
 
+static const char *pt_lower_span_buf(const char *s, size_t len, char *stack_buf, size_t stack_cap, char **out_heap) {
+    *out_heap = NULL;
+    if (s == NULL || len == 0) {
+        return NULL;
+    }
+    char *dst = stack_buf;
+    if (len >= stack_cap) {
+        dst = (char *)malloc(len + 1U);
+        if (dst == NULL) {
+            return NULL;
+        }
+        *out_heap = dst;
+    }
+    for (size_t i = 0; i < len; i++) {
+        dst[i] = pt_ascii_lower(s[i]);
+    }
+    dst[len] = '\0';
+    return dst;
+}
+
 static bool pt_equals_ci_span(const char *a, size_t a_len, const char *lit) {
     size_t lit_len = strlen(lit);
     if (a_len != lit_len) {
@@ -1209,11 +1229,21 @@ typedef struct {
     size_t count;
 } pt_host_map_t;
 
+typedef enum {
+    PT_WC_ASCII_GLOB = 0,
+    PT_WC_PREFIX = 1,   /* <lit>* (single trailing '*') */
+    PT_WC_SUFFIX = 2,   /* *<lit> (single leading '*') */
+    PT_WC_CONTAINS = 3, /* *<lit>* (leading and trailing '*') */
+    PT_WC_FNMATCH = 4,  /* contains '[' or '\\' */
+} pt_wildcard_kind_t;
+
 typedef struct {
     char *pattern;
+    size_t pattern_len;
     int32_t order_idx;
     int32_t raw_index;
     pt_net_rule_action_t action;
+    pt_wildcard_kind_t wc_kind;
 } pt_pattern_entry_t;
 
 typedef struct {
@@ -1229,9 +1259,30 @@ typedef struct {
 } pt_regex_entry_t;
 
 typedef struct {
+    size_t *indices;
+    size_t count;
+    size_t cap;
+} pt_index_vec_t;
+
+typedef struct {
+    char *key;
+    uint32_t hash;
+    pt_index_vec_t bucket;
+    bool occupied;
+} pt_regex_host_slot_t;
+
+typedef struct {
+    pt_regex_host_slot_t *slots;
+    size_t cap;
+    size_t count;
+} pt_regex_host_map_t;
+
+typedef struct {
     pt_regex_entry_t *items;
     size_t count;
     size_t cap;
+    pt_regex_host_map_t host_map;
+    pt_index_vec_t unanchored;
 } pt_regex_vec_t;
 
 typedef struct {
@@ -1377,6 +1428,89 @@ static const pt_host_slot_t *pt_host_map_get(const pt_host_map_t *m, const char 
     return NULL;
 }
 
+static pt_wildcard_kind_t pt_classify_wildcard_pattern(const char *pat, size_t len) {
+    bool has_q = false;
+    size_t star_count = 0U;
+    for (size_t i = 0; i < len; i++) {
+        char c = pat[i];
+        if (c == '[' || c == '\\') {
+            return PT_WC_FNMATCH;
+        }
+        if (c == '?') {
+            has_q = true;
+        } else if (c == '*') {
+            star_count++;
+        }
+    }
+    if (has_q) {
+        return PT_WC_ASCII_GLOB;
+    }
+    if (star_count == 1U && len >= 1U) {
+        if (pat[len - 1U] == '*') {
+            return PT_WC_PREFIX;
+        }
+        if (pat[0] == '*') {
+            return PT_WC_SUFFIX;
+        }
+    } else if (star_count == 2U && len >= 2U && pat[0] == '*' && pat[len - 1U] == '*') {
+        return PT_WC_CONTAINS;
+    }
+    return PT_WC_ASCII_GLOB;
+}
+
+static bool pt_glob_match_ascii(const char *pat, const char *str) {
+    const char *p = pat;
+    const char *s = str;
+    const char *star_p = NULL;
+    const char *star_s = NULL;
+    while (*s != '\0') {
+        if (*p == '*') {
+            while (*p == '*') {
+                p++;
+            }
+            if (*p == '\0') {
+                return true;
+            }
+            star_p = p;
+            star_s = s;
+        } else if (*p == '?' || *p == *s) {
+            p++;
+            s++;
+        } else if (star_p != NULL) {
+            p = star_p;
+            s = ++star_s;
+        } else {
+            return false;
+        }
+    }
+    while (*p == '*') {
+        p++;
+    }
+    return (*p == '\0');
+}
+
+static inline bool pt_wildcard_entry_matches(const pt_pattern_entry_t *e, const char *text, size_t text_len) {
+    switch (e->wc_kind) {
+    case PT_WC_PREFIX: {
+        size_t n = e->pattern_len - 1U;
+        return text_len >= n && memcmp(text, e->pattern, n) == 0;
+    }
+    case PT_WC_SUFFIX: {
+        size_t n = e->pattern_len - 1U;
+        return text_len >= n && memcmp(text + text_len - n, e->pattern + 1, n) == 0;
+    }
+    case PT_WC_CONTAINS: {
+        size_t n = e->pattern_len - 2U;
+        return n == 0U || (text_len >= n && memmem(text, text_len, e->pattern + 1, n) != NULL);
+    }
+    case PT_WC_ASCII_GLOB:
+        return pt_glob_match_ascii(e->pattern, text);
+    case PT_WC_FNMATCH:
+    default:
+        return fnmatch(e->pattern, text, 0) == 0;
+    }
+}
+
 static void pt_pattern_vec_push(pt_pattern_vec_t *v, const char *pat, int32_t order_idx, int32_t raw_index,
                                 pt_net_rule_action_t action) {
     if (pat == NULL || pat[0] == '\0') {
@@ -1391,14 +1525,17 @@ static void pt_pattern_vec_push(pt_pattern_vec_t *v, const char *pat, int32_t or
         v->items = grown;
         v->cap = new_cap;
     }
-    char *copy = pt_dup_span(pat, strlen(pat));
+    size_t pat_len = strlen(pat);
+    char *copy = pt_dup_span(pat, pat_len);
     if (copy == NULL) {
         return;
     }
     v->items[v->count].pattern = copy;
+    v->items[v->count].pattern_len = pat_len;
     v->items[v->count].order_idx = order_idx;
     v->items[v->count].raw_index = raw_index;
     v->items[v->count].action = action;
+    v->items[v->count].wc_kind = pt_classify_wildcard_pattern(copy, pat_len);
     v->count++;
 }
 
@@ -1412,7 +1549,119 @@ static void pt_pattern_vec_destroy(pt_pattern_vec_t *v) {
     v->cap = 0;
 }
 
-static void pt_regex_vec_push(pt_regex_vec_t *v, void *compiled, int32_t raw_index, pt_net_rule_action_t action) {
+static void pt_index_vec_push(pt_index_vec_t *v, size_t index_val) {
+    if (v->count == v->cap) {
+        size_t new_cap = (v->cap == 0) ? 4U : (v->cap * 2U);
+        size_t *grown = (size_t *)realloc(v->indices, new_cap * sizeof(size_t));
+        if (grown == NULL) {
+            return;
+        }
+        v->indices = grown;
+        v->cap = new_cap;
+    }
+    v->indices[v->count++] = index_val;
+}
+
+static void pt_index_vec_destroy(pt_index_vec_t *v) {
+    free(v->indices);
+    v->indices = NULL;
+    v->count = 0;
+    v->cap = 0;
+}
+
+static void pt_regex_host_map_destroy(pt_regex_host_map_t *m) {
+    if (m->slots != NULL) {
+        for (size_t i = 0; i < m->cap; i++) {
+            if (m->slots[i].occupied) {
+                free(m->slots[i].key);
+                pt_index_vec_destroy(&m->slots[i].bucket);
+            }
+        }
+        free(m->slots);
+        m->slots = NULL;
+    }
+    m->cap = 0;
+    m->count = 0;
+}
+
+static bool pt_regex_host_map_rehash(pt_regex_host_map_t *m, size_t new_cap) {
+    pt_regex_host_slot_t *new_slots = (pt_regex_host_slot_t *)calloc(new_cap, sizeof(pt_regex_host_slot_t));
+    if (new_slots == NULL) {
+        return false;
+    }
+    size_t mask = new_cap - 1U;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (!m->slots[i].occupied) {
+            continue;
+        }
+        size_t pos = (size_t)m->slots[i].hash & mask;
+        while (new_slots[pos].occupied) {
+            pos = (pos + 1U) & mask;
+        }
+        new_slots[pos] = m->slots[i];
+    }
+    free(m->slots);
+    m->slots = new_slots;
+    m->cap = new_cap;
+    return true;
+}
+
+static bool pt_regex_host_map_append(pt_regex_host_map_t *m, const char *key, size_t item_idx) {
+    if (key == NULL || key[0] == '\0') {
+        return false;
+    }
+    if (m->cap == 0) {
+        if (!pt_regex_host_map_rehash(m, 32U)) {
+            return false;
+        }
+    } else if ((m->count + 1U) * 10U >= m->cap * 7U) {
+        if (m->cap > SIZE_MAX / 2U || !pt_regex_host_map_rehash(m, m->cap * 2U)) {
+            return false;
+        }
+    }
+    uint32_t hash = pt_fnv1a(key);
+    size_t mask = m->cap - 1U;
+    size_t pos = (size_t)hash & mask;
+    while (m->slots[pos].occupied) {
+        if (m->slots[pos].hash == hash && strcmp(m->slots[pos].key, key) == 0) {
+            pt_index_vec_push(&m->slots[pos].bucket, item_idx);
+            return true;
+        }
+        pos = (pos + 1U) & mask;
+    }
+    char *copy = pt_dup_span(key, strlen(key));
+    if (copy == NULL) {
+        return false;
+    }
+    m->slots[pos].key = copy;
+    m->slots[pos].hash = hash;
+    m->slots[pos].bucket.indices = NULL;
+    m->slots[pos].bucket.count = 0;
+    m->slots[pos].bucket.cap = 0;
+    m->slots[pos].occupied = true;
+    m->count++;
+    pt_index_vec_push(&m->slots[pos].bucket, item_idx);
+    return true;
+}
+
+static const pt_index_vec_t *pt_regex_host_map_get(const pt_regex_host_map_t *m, const char *key) {
+    if (m == NULL || m->slots == NULL || m->cap == 0 || key == NULL || key[0] == '\0') {
+        return NULL;
+    }
+    uint32_t hash = pt_fnv1a(key);
+    size_t mask = m->cap - 1U;
+    size_t pos = (size_t)hash & mask;
+    while (m->slots[pos].occupied) {
+        if (m->slots[pos].hash == hash && strcmp(m->slots[pos].key, key) == 0) {
+            return &m->slots[pos].bucket;
+        }
+        pos = (pos + 1U) & mask;
+    }
+    return NULL;
+}
+
+static void pt_regex_vec_push_anchored(pt_regex_vec_t *v, void *compiled, int32_t raw_index,
+                                       pt_net_rule_action_t action, const char *authority_host) {
     if (compiled == NULL) {
         return;
     }
@@ -1425,10 +1674,37 @@ static void pt_regex_vec_push(pt_regex_vec_t *v, void *compiled, int32_t raw_ind
         v->items = grown;
         v->cap = new_cap;
     }
-    v->items[v->count].compiled = compiled;
-    v->items[v->count].raw_index = raw_index;
-    v->items[v->count].action = action;
+    size_t item_idx = v->count;
+    v->items[item_idx].compiled = compiled;
+    v->items[item_idx].raw_index = raw_index;
+    v->items[item_idx].action = action;
     v->count++;
+
+    bool indexed = false;
+    if (authority_host != NULL && authority_host[0] != '\0') {
+        const char *h = authority_host;
+        if (h[0] == '=' || h[0] == '.') {
+            h++;
+        } else if (h[0] == '*' && h[1] == '.') {
+            h += 2;
+        }
+        if (h[0] != '\0' && strchr(h, '*') == NULL && strchr(h, '[') == NULL) {
+            char norm_buf[512];
+            char *norm_heap = NULL;
+            const char *lower = pt_lower_span_buf(h, strlen(h), norm_buf, sizeof(norm_buf), &norm_heap);
+            if (lower != NULL) {
+                indexed = pt_regex_host_map_append(&v->host_map, lower, item_idx);
+            }
+            free(norm_heap);
+        }
+    }
+    if (!indexed) {
+        pt_index_vec_push(&v->unanchored, item_idx);
+    }
+}
+
+static void pt_regex_vec_push(pt_regex_vec_t *v, void *compiled, int32_t raw_index, pt_net_rule_action_t action) {
+    pt_regex_vec_push_anchored(v, compiled, raw_index, action, NULL);
 }
 
 static void pt_regex_vec_destroy(pt_regex_vec_t *v, const pt_net_regex_ops_t *ops) {
@@ -1441,6 +1717,8 @@ static void pt_regex_vec_destroy(pt_regex_vec_t *v, const pt_net_regex_ops_t *op
     v->items = NULL;
     v->count = 0;
     v->cap = 0;
+    pt_regex_host_map_destroy(&v->host_map);
+    pt_index_vec_destroy(&v->unanchored);
 }
 
 static void pt_host_bucket_insert(pt_host_bucket_t *b, const char *rule, int32_t order_idx, int32_t raw_index,
@@ -1509,16 +1787,19 @@ static bool pt_host_bucket_lookup(const pt_host_bucket_t *b, const char *lower_h
         }
     }
 
-    for (size_t i = 0; i < b->wildcards.count; i++) {
-        const pt_pattern_entry_t *w = &b->wildcards.items[i];
-        if (found && w->order_idx >= best_order) {
-            break;
-        }
-        if (fnmatch(w->pattern, lower_host, FNM_CASEFOLD) == 0) {
-            found = true;
-            best_raw = w->raw_index;
-            best_act = w->action;
-            break;
+    if (b->wildcards.count > 0) {
+        size_t host_len = strlen(lower_host);
+        for (size_t i = 0; i < b->wildcards.count; i++) {
+            const pt_pattern_entry_t *w = &b->wildcards.items[i];
+            if (found && w->order_idx >= best_order) {
+                break;
+            }
+            if (pt_wildcard_entry_matches(w, lower_host, host_len)) {
+                found = true;
+                best_raw = w->raw_index;
+                best_act = w->action;
+                break;
+            }
         }
     }
 
@@ -1542,10 +1823,17 @@ static bool pt_url_rules_lookup(const pt_pattern_vec_t *literals, const pt_patte
     pt_net_rule_action_t best_act = PT_NET_ACTION_PASS;
 
     bool has_path = (lower_path != NULL && lower_path[0] != '\0');
+    size_t url_len = (lower_url != NULL) ? strlen(lower_url) : 0U;
+    size_t path_len = has_path ? strlen(lower_path) : 0U;
     for (size_t i = 0; i < literals->count; i++) {
         const pt_pattern_entry_t *e = &literals->items[i];
-        if ((lower_url != NULL && strstr(lower_url, e->pattern) != NULL) ||
-            (has_path && strstr(lower_path, e->pattern) != NULL)) {
+        bool matched = false;
+        if (lower_url != NULL) {
+            matched = (url_len >= e->pattern_len && memmem(lower_url, url_len, e->pattern, e->pattern_len) != NULL);
+        } else if (has_path) {
+            matched = (path_len >= e->pattern_len && memmem(lower_path, path_len, e->pattern, e->pattern_len) != NULL);
+        }
+        if (matched) {
             found = true;
             best_order = e->order_idx;
             best_raw = e->raw_index;
@@ -1558,8 +1846,9 @@ static bool pt_url_rules_lookup(const pt_pattern_vec_t *literals, const pt_patte
         if (found && e->order_idx >= best_order) {
             break;
         }
-        if ((lower_url != NULL && fnmatch(e->pattern, lower_url, FNM_CASEFOLD) == 0) ||
-            (has_path && fnmatch(e->pattern, lower_path, FNM_CASEFOLD) == 0)) {
+        bool allow_path_wc = (has_path && !(e->wc_kind == PT_WC_PREFIX && e->pattern_len > 1U && e->pattern[0] != '/'));
+        if ((lower_url != NULL && pt_wildcard_entry_matches(e, lower_url, url_len)) ||
+            (allow_path_wc && pt_wildcard_entry_matches(e, lower_path, path_len))) {
             found = true;
             best_raw = e->raw_index;
             best_act = e->action;
@@ -1935,7 +2224,11 @@ pt_net_rule_set_t *pt_net_rule_set_compile(const char *const *raw_lines, size_t 
             free(pure_host);
             if (re != NULL) {
                 if (pact.sets_mitm) {
-                    pt_route_regex_rule(set, &pact, re, NULL, raw_idx, &dns_host_order);
+                    if (pact.action == PT_NET_ACTION_MITM_BYPASS) {
+                        pt_regex_vec_push_anchored(&set->mitm_bypass_regexes, re, raw_idx, pact.action, auth_host);
+                    } else {
+                        pt_regex_vec_push_anchored(&set->mitm_decrypt_regexes, re, raw_idx, pact.action, auth_host);
+                    }
                     if (auth_host != NULL && auth_host[0] != '\0') {
                         if (pact.action == PT_NET_ACTION_MITM_BYPASS) {
                             pt_host_bucket_insert(&set->mitm_bypass_hosts, auth_host, mitm_byp_host_order++, raw_idx,
@@ -1946,7 +2239,7 @@ pt_net_rule_set_t *pt_net_rule_set_compile(const char *const *raw_lines, size_t 
                         }
                     }
                 } else if (pact.is_allow) {
-                    pt_regex_vec_push(&set->allow_regexes, re, raw_idx, PT_NET_ACTION_ALLOW);
+                    pt_regex_vec_push_anchored(&set->allow_regexes, re, raw_idx, PT_NET_ACTION_ALLOW, auth_host);
                     bool auth_has_non_star = false;
                     if (auth_host != NULL) {
                         for (const char *c = auth_host; *c != '\0'; c++) {
@@ -1963,7 +2256,7 @@ pt_net_rule_set_t *pt_net_rule_set_compile(const char *const *raw_lines, size_t 
                         set->has_hostless_allow = true;
                     }
                 } else {
-                    pt_regex_vec_push(&set->block_regexes, re, raw_idx, pact.action);
+                    pt_regex_vec_push_anchored(&set->block_regexes, re, raw_idx, pact.action, auth_host);
                 }
                 free(auth_host);
                 free(mutable_expr);
@@ -2147,7 +2440,9 @@ static void pt_set_result(const pt_net_rule_set_t *set, pt_net_rule_action_t act
     out_result->matched_rule = pt_set_raw_rule(set, raw_index);
 }
 
-static char *pt_extract_lower_url_path(const char *lower_url) {
+static const char *pt_extract_lower_url_path_buf(const char *lower_url, char *stack_buf, size_t stack_cap,
+                                                 char **out_heap) {
+    *out_heap = NULL;
     if (lower_url == NULL || lower_url[0] == '\0') {
         return NULL;
     }
@@ -2174,30 +2469,101 @@ static char *pt_extract_lower_url_path(const char *lower_url) {
     while (*end != '\0' && *end != '?' && *end != '#') {
         end++;
     }
-    return pt_dup_span(path_start, (size_t)(end - path_start));
+    size_t path_len = (size_t)(end - path_start);
+    char *dst = stack_buf;
+    if (path_len >= stack_cap) {
+        dst = (char *)malloc(path_len + 1U);
+        if (dst == NULL) {
+            return NULL;
+        }
+        *out_heap = dst;
+    }
+    if (path_len > 0) {
+        memcpy(dst, path_start, path_len);
+    }
+    dst[path_len] = '\0';
+    return dst;
 }
 
-static bool pt_eval_regex_vec(const pt_net_rule_set_t *set, const pt_regex_vec_t *v, const char *text,
-                              int32_t *out_raw_index, pt_net_rule_action_t *out_action) {
-    if (set == NULL || !set->has_regex_ops || set->regex_ops.matches == NULL || text == NULL || text[0] == '\0') {
+static bool pt_eval_regex_vec(const pt_net_rule_set_t *set, const pt_regex_vec_t *v, const char *lower_host,
+                              const char *text, int32_t *out_raw_index, pt_net_rule_action_t *out_action) {
+    if (set == NULL || v == NULL || v->count == 0 || !set->has_regex_ops || set->regex_ops.matches == NULL ||
+        text == NULL || text[0] == '\0') {
         return false;
     }
-    for (size_t i = 0; i < v->count; i++) {
-        if (set->regex_ops.matches(v->items[i].compiled, text, set->regex_ops.ctx)) {
-            if (out_raw_index != NULL) {
-                *out_raw_index = v->items[i].raw_index;
+    if (v->host_map.count == 0 || lower_host == NULL || lower_host[0] == '\0') {
+        for (size_t i = 0; i < v->count; i++) {
+            if (set->regex_ops.matches(v->items[i].compiled, text, set->regex_ops.ctx)) {
+                if (out_raw_index != NULL) {
+                    *out_raw_index = v->items[i].raw_index;
+                }
+                if (out_action != NULL) {
+                    *out_action = v->items[i].action;
+                }
+                return true;
             }
-            if (out_action != NULL) {
-                *out_action = v->items[i].action;
-            }
-            return true;
         }
+        return false;
+    }
+
+    char host_buf[256];
+    const char *host_cand = lower_host;
+    if (lower_host[0] != '[') {
+        const char *colon = strchr(lower_host, ':');
+        if (colon != NULL) {
+            size_t h_len = (size_t)(colon - lower_host);
+            if (h_len > 0 && h_len < sizeof(host_buf)) {
+                memcpy(host_buf, lower_host, h_len);
+                host_buf[h_len] = '\0';
+                host_cand = host_buf;
+            }
+        }
+    }
+
+    size_t best_idx = SIZE_MAX;
+    for (size_t i = 0; i < v->unanchored.count; i++) {
+        size_t idx = v->unanchored.indices[i];
+        if (set->regex_ops.matches(v->items[idx].compiled, text, set->regex_ops.ctx)) {
+            best_idx = idx;
+            break;
+        }
+    }
+
+    while (host_cand != NULL && host_cand[0] != '\0') {
+        const pt_index_vec_t *bucket = pt_regex_host_map_get(&v->host_map, host_cand);
+        if (bucket != NULL) {
+            for (size_t i = 0; i < bucket->count; i++) {
+                size_t idx = bucket->indices[i];
+                if (idx >= best_idx) {
+                    break;
+                }
+                if (set->regex_ops.matches(v->items[idx].compiled, text, set->regex_ops.ctx)) {
+                    best_idx = idx;
+                    break;
+                }
+            }
+        }
+        const char *dot = strchr(host_cand, '.');
+        if (dot == NULL || dot[1] == '\0') {
+            break;
+        }
+        host_cand = dot + 1;
+    }
+
+    if (best_idx != SIZE_MAX) {
+        if (out_raw_index != NULL) {
+            *out_raw_index = v->items[best_idx].raw_index;
+        }
+        if (out_action != NULL) {
+            *out_action = v->items[best_idx].action;
+        }
+        return true;
     }
     return false;
 }
 
-static bool pt_eval_host_probes_regex_vec(const pt_net_rule_set_t *set, const pt_regex_vec_t *v, const char *host_str,
-                                          int32_t *out_raw_index) {
+static bool pt_eval_host_probes_regex_vec(const pt_net_rule_set_t *set, const pt_regex_vec_t *v, const char *lower_host,
+                                          const char *host_str, int32_t *out_raw_index) {
     if (set == NULL || v->count == 0 || !set->has_regex_ops || set->regex_ops.matches == NULL || host_str == NULL ||
         host_str[0] == '\0') {
         return false;
@@ -2212,7 +2578,7 @@ static bool pt_eval_host_probes_regex_vec(const pt_net_rule_set_t *set, const pt
         pt_sb_append_str(&probe, kPrefixes[p]);
         pt_sb_append_n(&probe, host_str, h_len);
         pt_sb_append_ch(&probe, '/');
-        if (!probe.oom && pt_eval_regex_vec(set, v, probe.data, out_raw_index, NULL)) {
+        if (!probe.oom && pt_eval_regex_vec(set, v, lower_host, probe.data, out_raw_index, NULL)) {
             pt_sb_destroy(&probe);
             return true;
         }
@@ -2231,10 +2597,19 @@ bool pt_net_rule_set_eval_url(const pt_net_rule_set_t *set, const char *host, co
     size_t h_start = 0;
     size_t h_len = 0;
     pt_trim_span(host, &h_start, &h_len);
-    char *lower_host = (h_len > 0) ? pt_dup_lower_span(host + h_start, h_len) : NULL;
-    char *lower_url =
-        (url_string != NULL && url_string[0] != '\0') ? pt_dup_lower_span(url_string, strlen(url_string)) : NULL;
-    char *lower_path = pt_extract_lower_url_path(lower_url);
+    char host_stack[512];
+    char url_stack[512];
+    char path_stack[512];
+    char *host_heap = NULL;
+    char *url_heap = NULL;
+    char *path_heap = NULL;
+    const char *lower_host =
+        (h_len > 0) ? pt_lower_span_buf(host + h_start, h_len, host_stack, sizeof(host_stack), &host_heap) : NULL;
+    const char *lower_url =
+        (url_string != NULL && url_string[0] != '\0')
+            ? pt_lower_span_buf(url_string, strlen(url_string), url_stack, sizeof(url_stack), &url_heap)
+            : NULL;
+    const char *lower_path = pt_extract_lower_url_path_buf(lower_url, path_stack, sizeof(path_stack), &path_heap);
 
     int32_t matched_raw = -1;
     pt_net_rule_action_t matched_act = PT_NET_ACTION_PASS;
@@ -2243,7 +2618,7 @@ bool pt_net_rule_set_eval_url(const pt_net_rule_set_t *set, const char *host, co
         pt_set_result(set, PT_NET_ACTION_ALLOW, matched_raw, out_result);
         goto done_hit;
     }
-    if (pt_eval_regex_vec(set, &set->allow_regexes, url_string, &matched_raw, NULL)) {
+    if (pt_eval_regex_vec(set, &set->allow_regexes, lower_host, url_string, &matched_raw, NULL)) {
         pt_set_result(set, PT_NET_ACTION_ALLOW, matched_raw, out_result);
         goto done_hit;
     }
@@ -2257,7 +2632,7 @@ bool pt_net_rule_set_eval_url(const pt_net_rule_set_t *set, const char *host, co
         pt_set_result(set, matched_act, matched_raw, out_result);
         goto done_hit;
     }
-    if (pt_eval_regex_vec(set, &set->block_regexes, url_string, &matched_raw, &matched_act)) {
+    if (pt_eval_regex_vec(set, &set->block_regexes, lower_host, url_string, &matched_raw, &matched_act)) {
         pt_set_result(set, matched_act, matched_raw, out_result);
         goto done_hit;
     }
@@ -2267,15 +2642,15 @@ bool pt_net_rule_set_eval_url(const pt_net_rule_set_t *set, const char *host, co
         goto done_hit;
     }
 
-    free(lower_host);
-    free(lower_url);
-    free(lower_path);
+    free(host_heap);
+    free(url_heap);
+    free(path_heap);
     return false;
 
 done_hit:
-    free(lower_host);
-    free(lower_url);
-    free(lower_path);
+    free(host_heap);
+    free(url_heap);
+    free(path_heap);
     return true;
 }
 
@@ -2291,7 +2666,9 @@ bool pt_net_rule_set_eval_host_tunnel(const pt_net_rule_set_t *set, const char *
     if (h_len == 0) {
         return false;
     }
-    char *lower_host = pt_dup_lower_span(host + h_start, h_len);
+    char host_stack[512];
+    char *host_heap = NULL;
+    const char *lower_host = pt_lower_span_buf(host + h_start, h_len, host_stack, sizeof(host_stack), &host_heap);
     if (lower_host == NULL) {
         return false;
     }
@@ -2299,21 +2676,21 @@ bool pt_net_rule_set_eval_host_tunnel(const pt_net_rule_set_t *set, const char *
     int32_t block_raw = -1;
     pt_net_rule_action_t block_act = PT_NET_ACTION_PASS;
     if (!pt_host_bucket_lookup(&set->block_hosts, lower_host, &block_raw, &block_act)) {
-        free(lower_host);
+        free(host_heap);
         return false;
     }
 
     int32_t allow_raw = -1;
     if (pt_host_bucket_lookup(&set->allow_hosts, lower_host, &allow_raw, NULL) ||
         pt_host_bucket_lookup(&set->dns_exempt_hosts, lower_host, &allow_raw, NULL) ||
-        pt_eval_host_probes_regex_vec(set, &set->dns_exempt_regexes, host + h_start, &allow_raw)) {
+        pt_eval_host_probes_regex_vec(set, &set->dns_exempt_regexes, lower_host, host + h_start, &allow_raw)) {
         pt_set_result(set, PT_NET_ACTION_ALLOW, allow_raw, out_result);
-        free(lower_host);
+        free(host_heap);
         return true;
     }
 
     pt_set_result(set, block_act, block_raw, out_result);
-    free(lower_host);
+    free(host_heap);
     return true;
 }
 
@@ -2330,7 +2707,11 @@ static bool pt_match_legacy_mitm_patterns(const char *lower_host, const char *co
         }
         bool hit = false;
         if (strchr(pat, '*') != NULL) {
-            hit = (fnmatch(pat, lower_host, FNM_CASEFOLD) == 0);
+            if (strpbrk(pat, "[\\") == NULL) {
+                hit = pt_glob_match_ascii(pat, lower_host);
+            } else {
+                hit = (fnmatch(pat, lower_host, 0) == 0);
+            }
         } else {
             const char *clean = (pat[0] == '.') ? (pat + 1) : pat;
             size_t c_len = strlen(clean);
@@ -2359,39 +2740,51 @@ bool pt_net_rule_set_eval_mitm_scope(const pt_net_rule_set_t *set, const char *h
     size_t h_start = 0;
     size_t h_len = 0;
     pt_trim_span(host, &h_start, &h_len);
-    char *lower_host = (h_len > 0) ? pt_dup_lower_span(host + h_start, h_len) : NULL;
-    char *lower_url =
-        (url_or_null != NULL && url_or_null[0] != '\0') ? pt_dup_lower_span(url_or_null, strlen(url_or_null)) : NULL;
-    char *lower_path = pt_extract_lower_url_path(lower_url);
+    char host_stack[512];
+    char url_stack[512];
+    char path_stack[512];
+    char *host_heap = NULL;
+    char *url_heap = NULL;
+    char *path_heap = NULL;
+    const char *lower_host =
+        (h_len > 0) ? pt_lower_span_buf(host + h_start, h_len, host_stack, sizeof(host_stack), &host_heap) : NULL;
+    const char *lower_url =
+        (url_or_null != NULL && url_or_null[0] != '\0')
+            ? pt_lower_span_buf(url_or_null, strlen(url_or_null), url_stack, sizeof(url_stack), &url_heap)
+            : NULL;
+    const char *lower_path = pt_extract_lower_url_path_buf(lower_url, path_stack, sizeof(path_stack), &path_heap);
     int32_t matched_raw = -1;
 
     if (set != NULL) {
         /* 1. Explicit NO-MITM / PASSTHROUGH takes precedence */
         if ((lower_host != NULL && pt_host_bucket_lookup(&set->mitm_bypass_hosts, lower_host, &matched_raw, NULL)) ||
-            (lower_url != NULL && (pt_eval_regex_vec(set, &set->mitm_bypass_regexes, url_or_null, &matched_raw, NULL) ||
-                                   pt_url_rules_lookup(&set->mitm_bypass_literal_urls, &set->mitm_bypass_wildcard_urls,
-                                                       lower_url, lower_path, &matched_raw, NULL))) ||
+            (lower_url != NULL &&
+             (pt_eval_regex_vec(set, &set->mitm_bypass_regexes, lower_host, url_or_null, &matched_raw, NULL) ||
+              pt_url_rules_lookup(&set->mitm_bypass_literal_urls, &set->mitm_bypass_wildcard_urls, lower_url,
+                                  lower_path, &matched_raw, NULL))) ||
             (lower_url == NULL && lower_host != NULL &&
-             pt_eval_host_probes_regex_vec(set, &set->mitm_bypass_host_regexes, host + h_start, &matched_raw))) {
+             pt_eval_host_probes_regex_vec(set, &set->mitm_bypass_host_regexes, lower_host, host + h_start,
+                                           &matched_raw))) {
             pt_set_result(set, PT_NET_ACTION_MITM_BYPASS, matched_raw, out_result);
-            free(lower_host);
-            free(lower_url);
-            free(lower_path);
+            free(host_heap);
+            free(url_heap);
+            free(path_heap);
             return false;
         }
 
         /* 2. Explicit MITM / DECRYPT */
         if ((lower_host != NULL && pt_host_bucket_lookup(&set->mitm_decrypt_hosts, lower_host, &matched_raw, NULL)) ||
             (lower_url != NULL &&
-             (pt_eval_regex_vec(set, &set->mitm_decrypt_regexes, url_or_null, &matched_raw, NULL) ||
+             (pt_eval_regex_vec(set, &set->mitm_decrypt_regexes, lower_host, url_or_null, &matched_raw, NULL) ||
               pt_url_rules_lookup(&set->mitm_decrypt_literal_urls, &set->mitm_decrypt_wildcard_urls, lower_url,
                                   lower_path, &matched_raw, NULL))) ||
             (lower_url == NULL && lower_host != NULL &&
-             pt_eval_host_probes_regex_vec(set, &set->mitm_decrypt_host_regexes, host + h_start, &matched_raw))) {
+             pt_eval_host_probes_regex_vec(set, &set->mitm_decrypt_host_regexes, lower_host, host + h_start,
+                                           &matched_raw))) {
             pt_set_result(set, PT_NET_ACTION_MITM_DECRYPT, matched_raw, out_result);
-            free(lower_host);
-            free(lower_url);
-            free(lower_path);
+            free(host_heap);
+            free(url_heap);
+            free(path_heap);
             return true;
         }
     }
@@ -2399,8 +2792,8 @@ bool pt_net_rule_set_eval_mitm_scope(const pt_net_rule_set_t *set, const char *h
     /* 3. Legacy mitmAllHosts / mitmHostPatterns fallback */
     bool decrypt = legacy_mitm_all_hosts || pt_match_legacy_mitm_patterns(lower_host, legacy_patterns, legacy_count);
     pt_set_result(set, decrypt ? PT_NET_ACTION_MITM_DECRYPT : PT_NET_ACTION_MITM_BYPASS, -1, out_result);
-    free(lower_host);
-    free(lower_url);
-    free(lower_path);
+    free(host_heap);
+    free(url_heap);
+    free(path_heap);
     return decrypt;
 }

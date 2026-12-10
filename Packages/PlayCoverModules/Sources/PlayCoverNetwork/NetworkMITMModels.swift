@@ -376,7 +376,9 @@ public struct MITMCaptureEntry: Codable, Identifiable, Equatable, Sendable {
         requestBody: Data?,
         requestBodyTruncated: Bool,
         responseBody: Data?,
-        responseBodyTruncated: Bool
+        responseBodyTruncated: Bool,
+        originalRequestBody: Data?? = nil,
+        originalResponseBody: Data?? = nil
     ) -> MITMCaptureEntry {
         MITMCaptureEntry(
             id: id,
@@ -402,9 +404,9 @@ public struct MITMCaptureEntry: Codable, Identifiable, Equatable, Sendable {
             matchedRuleIndex: matchedRuleIndex,
             appliedMutations: appliedMutations,
             originalRequestHeaders: originalRequestHeaders,
-            originalRequestBody: originalRequestBody,
+            originalRequestBody: originalRequestBody ?? self.originalRequestBody,
             originalResponseHeaders: originalResponseHeaders,
-            originalResponseBody: originalResponseBody,
+            originalResponseBody: originalResponseBody ?? self.originalResponseBody,
             isReplayed: isReplayed,
             isWebSocket: isWebSocket,
             isMetadataOnly: isMetadataOnly,

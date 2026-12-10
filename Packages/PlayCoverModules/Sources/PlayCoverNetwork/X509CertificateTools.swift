@@ -159,6 +159,45 @@ private enum ASN1DER {
     }
 
     static func generalizedOrUTCTime(_ date: Date) -> Data {
+        let secsDouble = floor(date.timeIntervalSince1970)
+        if secsDouble >= Double(Int64.min / 2), secsDouble <= Double(Int64.max / 2) {
+            var rawTime = time_t(Int64(secsDouble))
+            var tmVal = tm()
+            if gmtime_r(&rawTime, &tmVal) != nil {
+                let year = Int(tmVal.tm_year) + 1900
+                let month = Int(tmVal.tm_mon) + 1
+                let day = Int(tmVal.tm_mday)
+                let hour = Int(tmVal.tm_hour)
+                let minute = Int(tmVal.tm_min)
+                let second = Int(tmVal.tm_sec)
+                if year >= 1950 && year <= 2049 {
+                    let y2 = year % 100
+                    let bytes: [UInt8] = [
+                        UInt8(48 + y2 / 10), UInt8(48 + y2 % 10),
+                        UInt8(48 + month / 10), UInt8(48 + month % 10),
+                        UInt8(48 + day / 10), UInt8(48 + day % 10),
+                        UInt8(48 + hour / 10), UInt8(48 + hour % 10),
+                        UInt8(48 + minute / 10), UInt8(48 + minute % 10),
+                        UInt8(48 + second / 10), UInt8(48 + second % 10),
+                        0x5A
+                    ]
+                    return tlv(tag: 0x17, payload: Data(bytes))
+                }
+                if year >= 0 && year <= 9999 {
+                    let bytes: [UInt8] = [
+                        UInt8(48 + (year / 1000) % 10), UInt8(48 + (year / 100) % 10),
+                        UInt8(48 + (year / 10) % 10), UInt8(48 + year % 10),
+                        UInt8(48 + month / 10), UInt8(48 + month % 10),
+                        UInt8(48 + day / 10), UInt8(48 + day % 10),
+                        UInt8(48 + hour / 10), UInt8(48 + hour % 10),
+                        UInt8(48 + minute / 10), UInt8(48 + minute % 10),
+                        UInt8(48 + second / 10), UInt8(48 + second % 10),
+                        0x5A
+                    ]
+                    return tlv(tag: 0x18, payload: Data(bytes))
+                }
+            }
+        }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
         let year = calendar.component(.year, from: date)
@@ -424,20 +463,38 @@ public enum X509CertificateGenerator {
     }
 }
 
-public final class X509LeafIssuer: Sendable {
-    private let rootCertDER: Data
-    private let rootSecCertData: Data
+public final class X509LeafIssuer: @unchecked Sendable {
+    private struct SecIdentityBox: @unchecked Sendable {
+        let value: sec_identity_t
+    }
+
+    private struct LeafCacheEntry: Sendable {
+        var der: Data
+        var identity: SecIdentityBox?
+        var stamp: UInt64
+    }
+
+    private struct LeafCacheState: Sendable {
+        var entries: [String: LeafCacheEntry] = [:]
+        var nextStamp: UInt64 = 0
+    }
+
+    private static let maxCachedHosts = 256
+
     private let rootKey: P256.Signing.PrivateKey
-    private let rootSKI: Data
     private let rootSubjectNameDER: Data
     private let rootNotAfter: Date?
+    private let rootSecCert: SecCertificate
 
-    private let leafKey: P256.Signing.PrivateKey
-    private let leafKeyAttrData: Data
-    private let cachedDERByHost = Mutex<[String: Data]>([:])
+    private let leafSecKey: SecKey
+    private let sigAlgDER: Data
+    private let leafSPKIDER: Data
+    private let staticPrefixExtensionsDER: [Data]
+    private let staticSuffixExtensionsDER: [Data]
+    private let cacheState = Mutex<LeafCacheState>(LeafCacheState())
 
     public init(rootCertificateDER: Data, rootPrivateKeyDER: Data) throws {
-        guard SecCertificateCreateWithData(nil, rootCertificateDER as CFData) != nil else {
+        guard let rootCert = SecCertificateCreateWithData(nil, rootCertificateDER as CFData) else {
             throw X509Error.invalidCertificateData
         }
         let parsedKey: P256.Signing.PrivateKey
@@ -446,32 +503,30 @@ public final class X509LeafIssuer: Sendable {
         } catch {
             throw X509Error.invalidPrivateKeyData
         }
-        self.rootCertDER = rootCertificateDER
-        self.rootSecCertData = rootCertificateDER
-        self.rootKey = parsedKey
-        self.rootSKI = Data(SHA256.hash(data: parsedKey.publicKey.x963Representation).prefix(20))
-        self.rootSubjectNameDER = try Self.extractSubjectNameDER(fromCertificateDER: rootCertificateDER)
-        self.rootNotAfter = (try? X509CertificateInspector.inspect(der: rootCertificateDER))?.notAfter
-        self.leafKey = P256.Signing.PrivateKey()
-        self.leafKeyAttrData = leafKey.x963Representation
-    }
-
-    public func leafCertificateDER(for host: String) throws -> Data {
-        let normalized = Self.normalizeHost(host)
-        if let existing = cachedDERByHost.withLock({ $0[normalized] }) {
-            return existing
+        let rootSKI = Data(SHA256.hash(data: parsedKey.publicKey.x963Representation).prefix(20))
+        let leafKey = P256.Signing.PrivateKey()
+        let keyAttrs: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+            kSecAttrKeySizeInBits as String: 256
+        ]
+        var err: Unmanaged<CFError>?
+        guard let secKey = SecKeyCreateWithData(
+            leafKey.x963Representation as CFData,
+            keyAttrs as CFDictionary,
+            &err
+        ) else {
+            let reason = err?.takeRetainedValue().localizedDescription ?? "SecKeyCreateWithData returned nil"
+            throw X509Error.secIdentityCreationFailed(reason)
         }
 
-        let now = Date()
-        // <= 397 days per Apple TLS certificate lifetime policy, clamped to Root CA notAfter.
-        let desiredNotAfter = now.addingTimeInterval(365 * 86_400)
-        let notAfter = rootNotAfter.map { min(desiredNotAfter, $0) } ?? desiredNotAfter
-        let notBefore = min(now.addingTimeInterval(-300), notAfter)
-
-        let sigAlg = ASN1DER.sequence([try ASN1DER.oid(X509CertificateGenerator.oidECDSAWithSHA256)])
-        let subject = ASN1DER.name(commonName: normalized, organization: "MacOver MITM")
-        let spki = leafKey.publicKey.derRepresentation
-        let leafSKI = Data(SHA256.hash(data: leafKey.publicKey.x963Representation).prefix(20))
+        self.rootSecCert = rootCert
+        self.rootKey = parsedKey
+        self.rootSubjectNameDER = try Self.extractSubjectNameDER(fromCertificateDER: rootCertificateDER)
+        self.rootNotAfter = (try? X509CertificateInspector.inspect(der: rootCertificateDER))?.notAfter
+        self.leafSecKey = secKey
+        self.sigAlgDER = ASN1DER.sequence([try ASN1DER.oid(X509CertificateGenerator.oidECDSAWithSHA256)])
+        self.leafSPKIDER = leafKey.publicKey.derRepresentation
 
         let basicConstraints = try ASN1DER.extensionEntry(
             oid: X509CertificateGenerator.oidBasicConstraints,
@@ -489,11 +544,7 @@ public final class X509LeafIssuer: Sendable {
             critical: false,
             value: ASN1DER.sequence([try ASN1DER.oid(X509CertificateGenerator.oidServerAuth)])
         )
-        let san = try ASN1DER.extensionEntry(
-            oid: X509CertificateGenerator.oidSubjectAltName,
-            critical: false,
-            value: Self.buildSANSequence(for: normalized)
-        )
+        let leafSKI = Data(SHA256.hash(data: leafKey.publicKey.x963Representation).prefix(20))
         let skiExt = try ASN1DER.extensionEntry(
             oid: X509CertificateGenerator.oidSubjectKeyID,
             critical: false,
@@ -504,64 +555,132 @@ public final class X509LeafIssuer: Sendable {
             critical: false,
             value: ASN1DER.sequence([ASN1DER.tlv(tag: 0x80, payload: rootSKI)])
         )
+        self.staticPrefixExtensionsDER = [basicConstraints, keyUsage, eku]
+        self.staticSuffixExtensionsDER = [skiExt, akiExt]
+    }
+
+    public func leafCertificateDER(for host: String) throws -> Data {
+        let normalized = Self.normalizeHost(host)
+        if let existing = cacheState.withLock({ state -> Data? in
+            guard var entry = state.entries[normalized] else { return nil }
+            state.nextStamp &+= 1
+            entry.stamp = state.nextStamp
+            state.entries[normalized] = entry
+            return entry.der
+        }) {
+            return existing
+        }
+
+        let certDER = try buildLeafCertificateDER(normalizedHost: normalized)
+        cacheState.withLock { state in
+            if state.entries[normalized] == nil {
+                Self.evictLRUIfNeeded(&state)
+                state.nextStamp &+= 1
+                state.entries[normalized] = LeafCacheEntry(der: certDER, identity: nil, stamp: state.nextStamp)
+            }
+        }
+        return certDER
+    }
+
+    public func makeSecIdentity(for host: String) throws -> sec_identity_t {
+        let normalized = Self.normalizeHost(host)
+        let cached = cacheState.withLock { state -> (der: Data?, identity: SecIdentityBox?) in
+            guard var entry = state.entries[normalized] else {
+                return (nil, nil)
+            }
+            state.nextStamp &+= 1
+            entry.stamp = state.nextStamp
+            state.entries[normalized] = entry
+            return (entry.der, entry.identity)
+        }
+        if let cachedIdentity = cached.identity {
+            return cachedIdentity.value
+        }
+
+        let leafDER = try cached.der ?? buildLeafCertificateDER(normalizedHost: normalized)
+        guard let leafCert = SecCertificateCreateWithData(nil, leafDER as CFData) else {
+            throw X509Error.invalidCertificateData
+        }
+        guard let secIdentity = SecIdentityCreate(nil, leafCert, leafSecKey) else {
+            throw X509Error.secIdentityCreationFailed("SecIdentityCreate returned nil")
+        }
+        let chain: [SecCertificate] = [rootSecCert]
+        guard let nwIdentity = sec_identity_create_with_certificates(secIdentity, chain as CFArray) else {
+            throw X509Error.secIdentityCreationFailed("sec_identity_create_with_certificates returned nil")
+        }
+
+        let boxed = SecIdentityBox(value: nwIdentity)
+        let resolvedBox = cacheState.withLock { state -> SecIdentityBox in
+            state.nextStamp &+= 1
+            if var entry = state.entries[normalized] {
+                if let existingIdentity = entry.identity {
+                    entry.stamp = state.nextStamp
+                    state.entries[normalized] = entry
+                    return existingIdentity
+                }
+                entry.der = leafDER
+                entry.identity = boxed
+                entry.stamp = state.nextStamp
+                state.entries[normalized] = entry
+            } else {
+                Self.evictLRUIfNeeded(&state)
+                state.entries[normalized] = LeafCacheEntry(
+                    der: leafDER,
+                    identity: boxed,
+                    stamp: state.nextStamp
+                )
+            }
+            return boxed
+        }
+        return resolvedBox.value
+    }
+
+    private func buildLeafCertificateDER(normalizedHost: String) throws -> Data {
+        let now = Date()
+        // <= 397 days per Apple TLS certificate lifetime policy, clamped to Root CA notAfter.
+        let desiredNotAfter = now.addingTimeInterval(365 * 86_400)
+        let notAfter = rootNotAfter.map { min(desiredNotAfter, $0) } ?? desiredNotAfter
+        let notBefore = min(now.addingTimeInterval(-300), notAfter)
+
+        let subject = ASN1DER.name(commonName: normalizedHost, organization: "MacOver MITM")
+        let san = try ASN1DER.extensionEntry(
+            oid: X509CertificateGenerator.oidSubjectAltName,
+            critical: false,
+            value: Self.buildSANSequence(for: normalizedHost)
+        )
+        var extensions: [Data] = []
+        extensions.reserveCapacity(staticPrefixExtensionsDER.count + 1 + staticSuffixExtensionsDER.count)
+        extensions.append(contentsOf: staticPrefixExtensionsDER)
+        extensions.append(san)
+        extensions.append(contentsOf: staticSuffixExtensionsDER)
 
         let tbs = ASN1DER.sequence([
             ASN1DER.explicitTag(0, payload: ASN1DER.integer(2)),
             ASN1DER.positiveUnsignedInteger(X509CertificateGenerator.randomSerial()),
-            sigAlg,
+            sigAlgDER,
             rootSubjectNameDER,
             ASN1DER.sequence([
                 ASN1DER.generalizedOrUTCTime(notBefore),
                 ASN1DER.generalizedOrUTCTime(notAfter)
             ]),
             subject,
-            spki,
-            ASN1DER.explicitTag(
-                3,
-                payload: ASN1DER.sequence([basicConstraints, keyUsage, eku, san, skiExt, akiExt])
-            )
+            leafSPKIDER,
+            ASN1DER.explicitTag(3, payload: ASN1DER.sequence(extensions))
         ])
 
         let signature = try rootKey.signature(for: tbs)
-        let certDER = ASN1DER.sequence([
+        return ASN1DER.sequence([
             tbs,
-            sigAlg,
+            sigAlgDER,
             ASN1DER.bitString(signature.derRepresentation)
         ])
-
-        cachedDERByHost.withLock { cache in
-            if cache.count > 256 {
-                cache.removeAll(keepingCapacity: true)
-            }
-            cache[normalized] = certDER
-        }
-        return certDER
     }
 
-    public func makeSecIdentity(for host: String) throws -> sec_identity_t {
-        let leafDER = try leafCertificateDER(for: host)
-        guard let leafCert = SecCertificateCreateWithData(nil, leafDER as CFData),
-              let rootCert = SecCertificateCreateWithData(nil, rootSecCertData as CFData) else {
-            throw X509Error.invalidCertificateData
+    private static func evictLRUIfNeeded(_ state: inout LeafCacheState) {
+        guard state.entries.count >= maxCachedHosts else { return }
+        if let oldestKey = state.entries.min(by: { $0.value.stamp < $1.value.stamp })?.key {
+            state.entries.removeValue(forKey: oldestKey)
         }
-        var err: Unmanaged<CFError>?
-        let keyAttrs: [String: Any] = [
-            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
-            kSecAttrKeySizeInBits as String: 256
-        ]
-        guard let secKey = SecKeyCreateWithData(leafKeyAttrData as CFData, keyAttrs as CFDictionary, &err) else {
-            let reason = err?.takeRetainedValue().localizedDescription ?? "SecKeyCreateWithData returned nil"
-            throw X509Error.secIdentityCreationFailed(reason)
-        }
-        guard let secIdentity = SecIdentityCreate(nil, leafCert, secKey) else {
-            throw X509Error.secIdentityCreationFailed("SecIdentityCreate returned nil")
-        }
-        let chain: [SecCertificate] = [rootCert]
-        guard let nwIdentity = sec_identity_create_with_certificates(secIdentity, chain as CFArray) else {
-            throw X509Error.secIdentityCreationFailed("sec_identity_create_with_certificates returned nil")
-        }
-        return nwIdentity
     }
 
     private static func normalizeHost(_ host: String) -> String {

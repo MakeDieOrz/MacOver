@@ -271,11 +271,32 @@ public enum NetworkReplayClient {
             || lower.contains("bearer")
     }
 
+    private struct CachedDNSEntry {
+        let addresses: [String]
+        let expiresAt: ContinuousClock.Instant
+        var lastUsedTick: UInt64
+    }
+
+    private struct DNSWaiter {
+        let id: UUID
+        let deliver: @Sendable ([String]) -> Void
+    }
+
+    private struct DNSCacheState {
+        var entries: [String: CachedDNSEntry] = [:]
+        var inFlight: [String: [DNSWaiter]] = [:]
+        var tick: UInt64 = 0
+    }
+
+    private static let maxDNSCacheEntries = 512
+    private static let dnsCacheTTL: Duration = .seconds(30)
+    private static let dnsState = Mutex<DNSCacheState>(DNSCacheState())
+
     private static let dnsOperationQueue: OperationQueue = {
         let queue = OperationQueue()
         queue.name = "app.makedie.MacOver.NetworkReplayClient.dns"
-        queue.qualityOfService = .utility
-        queue.maxConcurrentOperationCount = 4
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 16
         return queue
     }()
 
@@ -292,15 +313,40 @@ public enum NetworkReplayClient {
         return nil
     }
 
-    public static func resolveHostAddressesSync(_ host: String) -> [String] {
-        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
-            cleanHost = String(cleanHost.dropFirst().dropLast())
+    private static func lookupCachedDNS(for key: String) -> [String]? {
+        let now = ContinuousClock.now
+        return dnsState.withLock { state -> [String]? in
+            guard var entry = state.entries[key] else { return nil }
+            if entry.expiresAt <= now {
+                state.entries.removeValue(forKey: key)
+                return nil
+            }
+            state.tick &+= 1
+            entry.lastUsedTick = state.tick
+            state.entries[key] = entry
+            return entry.addresses
         }
-        guard !cleanHost.isEmpty else { return [] }
-        if LocalMITMProxyServer.isIPLiteral(cleanHost) {
-            return [cleanHost]
+    }
+
+    private static func storeCachedDNS(_ addresses: [String], for key: String) {
+        guard !addresses.isEmpty else { return }
+        let expires = ContinuousClock.now.advanced(by: dnsCacheTTL)
+        dnsState.withLock { state in
+            state.tick &+= 1
+            if state.entries[key] == nil && state.entries.count >= maxDNSCacheEntries {
+                if let evictKey = state.entries.min(by: { $0.value.lastUsedTick < $1.value.lastUsedTick })?.key {
+                    state.entries.removeValue(forKey: evictKey)
+                }
+            }
+            state.entries[key] = CachedDNSEntry(
+                addresses: addresses,
+                expiresAt: expires,
+                lastUsedTick: state.tick
+            )
         }
+    }
+
+    private static func uncachedResolveHostAddressesSync(_ cleanHost: String) -> [String] {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
@@ -339,6 +385,24 @@ public enum NetworkReplayClient {
         return resolved
     }
 
+    public static func resolveHostAddressesSync(_ host: String) -> [String] {
+        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        guard !cleanHost.isEmpty else { return [] }
+        if LocalMITMProxyServer.isIPLiteral(cleanHost) {
+            return [cleanHost]
+        }
+        let cacheKey = cleanHost.lowercased()
+        if let cached = lookupCachedDNS(for: cacheKey) {
+            return cached
+        }
+        let resolved = uncachedResolveHostAddressesSync(cleanHost)
+        storeCachedDNS(resolved, for: cacheKey)
+        return resolved
+    }
+
     /// Resolves host addresses off the Swift cooperative thread pool on a bounded queue with timeout.
     public static func resolveHostAddressesAsync(
         _ host: String,
@@ -352,27 +416,73 @@ public enum NetworkReplayClient {
         if LocalMITMProxyServer.isIPLiteral(cleanHost) {
             return [cleanHost]
         }
+        let cacheKey = cleanHost.lowercased()
+        if let cached = lookupCachedDNS(for: cacheKey) {
+            return cached
+        }
+
         let hostToResolve = cleanHost
         return await withCheckedContinuation { continuation in
             let settled = Mutex(false)
-            let timeout = max(0.25, timeoutSeconds)
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
-                if settled.withLock({ done -> Bool in
-                    guard !done else { return false }
-                    done = true
-                    return true
-                }) {
-                    continuation.resume(returning: [])
-                }
-            }
-            dnsOperationQueue.addOperation {
-                let addrs = resolveHostAddressesSync(hostToResolve)
+            let waiterID = UUID()
+            let deliver: @Sendable ([String]) -> Void = { addrs in
                 if settled.withLock({ done -> Bool in
                     guard !done else { return false }
                     done = true
                     return true
                 }) {
                     continuation.resume(returning: addrs)
+                }
+            }
+
+            let timeout = max(0.25, timeoutSeconds)
+            let (cachedHit, shouldEnqueue) = dnsState.withLock { state -> ([String]?, Bool) in
+                let now = ContinuousClock.now
+                if var entry = state.entries[cacheKey], entry.expiresAt > now {
+                    state.tick &+= 1
+                    entry.lastUsedTick = state.tick
+                    state.entries[cacheKey] = entry
+                    return (entry.addresses, false)
+                }
+                if state.inFlight[cacheKey] != nil {
+                    state.inFlight[cacheKey]?.append(DNSWaiter(id: waiterID, deliver: deliver))
+                    return (nil, false)
+                }
+                state.inFlight[cacheKey] = [DNSWaiter(id: waiterID, deliver: deliver)]
+                return (nil, true)
+            }
+
+            if let cachedHit {
+                deliver(cachedHit)
+                return
+            }
+
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) {
+                let removed = dnsState.withLock { state -> Bool in
+                    guard var list = state.inFlight[cacheKey] else { return false }
+                    let before = list.count
+                    list.removeAll { $0.id == waiterID }
+                    if list.isEmpty {
+                        state.inFlight.removeValue(forKey: cacheKey)
+                    } else {
+                        state.inFlight[cacheKey] = list
+                    }
+                    return list.count < before
+                }
+                if removed {
+                    deliver([])
+                }
+            }
+            guard shouldEnqueue else { return }
+
+            dnsOperationQueue.addOperation {
+                let addrs = uncachedResolveHostAddressesSync(hostToResolve)
+                storeCachedDNS(addrs, for: cacheKey)
+                let waiters = dnsState.withLock { state in
+                    state.inFlight.removeValue(forKey: cacheKey) ?? []
+                }
+                for waiter in waiters {
+                    waiter.deliver(addrs)
                 }
             }
         }

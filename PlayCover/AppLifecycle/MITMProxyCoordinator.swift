@@ -12,13 +12,20 @@ final class MITMProxyCoordinator {
 
     private(set) var activePorts: [String: UInt16] = [:]
     private(set) var capturedEntries: [String: [MITMCaptureEntry]] = [:]
+    private(set) var captureRevisions: [String: UInt64] = [:]
     private(set) var certificateRevisions: [String: Int] = [:]
 
-    private var servers: [String: LocalMITMProxyServer] = [:]
-    private var captureStores: [String: TrafficCaptureStore] = [:]
-    private var observerTasks: [String: Task<Void, Never>] = [:]
-    private var launchGenerations: [String: UInt64] = [:]
-    private var activeClientPIDs: [String: Set<pid_t>] = [:]
+    @ObservationIgnored private var servers: [String: LocalMITMProxyServer] = [:]
+    @ObservationIgnored private var captureStores: [String: TrafficCaptureStore] = [:]
+    @ObservationIgnored private var observerTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var launchGenerations: [String: UInt64] = [:]
+    @ObservationIgnored private var activeClientPIDs: [String: Set<pid_t>] = [:]
+    @ObservationIgnored private var lastAppliedServerConfig: [String: MITMServerConfiguration] = [:]
+    @ObservationIgnored private var lastSyncedCertInjectState: [String: Bool] = [:]
+    @ObservationIgnored private var lastAppliedCertRevision: [String: Int] = [:]
+    @ObservationIgnored private var liveConfigVersions: [String: UInt64] = [:]
+    @ObservationIgnored private var pendingCertSyncTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var cachedDryRunEngine: (patterns: [String], engine: CanonicalNetworkRuleEngine)?
 
     init(
         certificatesBaseURL: URL = PlayTools.playCoverContainer.appendingPathComponent("Certificates"),
@@ -51,15 +58,25 @@ final class MITMProxyCoordinator {
         capturedEntries[bundleID] ?? []
     }
 
+    func entry(id: UUID, for bundleID: String) -> MITMCaptureEntry? {
+        captureStores[bundleID]?.entry(id: id)
+            ?? capturedEntries[bundleID]?.first(where: { $0.id == id })
+    }
+
     func clearCaptures(for bundleID: String) {
-        captureStore(for: bundleID).clear()
-        capturedEntries[bundleID] = []
+        let store = captureStore(for: bundleID)
+        store.clear()
+        let snap = store.snapshot()
+        capturedEntries[bundleID] = snap.entries
+        captureRevisions[bundleID] = snap.revision
     }
 
     func appendPreviewEntry(_ entry: MITMCaptureEntry) {
         let store = captureStore(for: entry.bundleID)
         store.append(entry)
-        capturedEntries[entry.bundleID] = store.entries()
+        let snap = store.snapshot()
+        capturedEntries[entry.bundleID] = snap.entries
+        captureRevisions[entry.bundleID] = snap.revision
     }
 
     func exportHAR(for bundleID: String, redactSensitive: Bool = true) throws -> Data {
@@ -75,7 +92,14 @@ final class MITMProxyCoordinator {
     }
 
     func dryRunRules(method: String, urlString: String, settings: AppSettingsData) -> NetworkRuleDryRunResult {
-        let engine = CanonicalNetworkRuleEngine(rawPatterns: settings.blockedURLPatterns)
+        let engine: CanonicalNetworkRuleEngine
+        if let cached = cachedDryRunEngine, cached.patterns == settings.blockedURLPatterns {
+            engine = cached.engine
+        } else {
+            let compiled = CanonicalNetworkRuleEngine(rawPatterns: settings.blockedURLPatterns)
+            cachedDryRunEngine = (settings.blockedURLPatterns, compiled)
+            engine = compiled
+        }
         return engine.dryRun(
             method: method,
             urlString: urlString,
@@ -109,7 +133,9 @@ final class MITMProxyCoordinator {
             blockLoopbackTargets: blockLoopbackTargets
         )
         if observerTasks[bundleID] == nil {
-            capturedEntries[bundleID] = store.entries()
+            let snap = store.snapshot()
+            capturedEntries[bundleID] = snap.entries
+            captureRevisions[bundleID] = snap.revision
         }
         return replayed
     }
@@ -118,6 +144,7 @@ final class MITMProxyCoordinator {
         let shouldInject = settings.enableCustomCertificates || settings.networkProxyMode == "builtInMITM"
         do {
             try certificateStore.syncRuntimeCertificates(for: bundleID, enabled: shouldInject)
+            lastSyncedCertInjectState[bundleID] = shouldInject
             bumpCertificateRevision(for: bundleID)
             if servers[bundleID] != nil {
                 Task { [weak self] in
@@ -163,6 +190,7 @@ final class MITMProxyCoordinator {
             await stopServer(for: bundleID)
             guard launchGenerations[bundleID] == generation else { return }
             try? certificateStore.syncRuntimeCertificates(for: bundleID, enabled: false)
+            lastSyncedCertInjectState[bundleID] = false
             if app.settings.settings.mitmRuntimePort != 0 {
                 app.settings.update { $0.mitmRuntimePort = 0 }
                 _ = app.settings.flush()
@@ -172,6 +200,13 @@ final class MITMProxyCoordinator {
 
         let currentSettings = app.settings.settings
         if currentSettings.networkProxyMode != "builtInMITM" {
+            if !currentSettings.enableCustomCertificates,
+               servers[bundleID] == nil,
+               lastSyncedCertInjectState[bundleID] == false,
+               currentSettings.mitmRuntimePort == 0 {
+                _ = ensureFlowObserver(for: bundleID)
+                return
+            }
             await stopServer(for: bundleID)
             guard launchGenerations[bundleID] == generation else { return }
             _ = ensureFlowObserver(for: bundleID)
@@ -179,6 +214,7 @@ final class MITMProxyCoordinator {
                 for: bundleID,
                 enabled: currentSettings.enableCustomCertificates
             )
+            lastSyncedCertInjectState[bundleID] = currentSettings.enableCustomCertificates
             if currentSettings.mitmRuntimePort != 0 {
                 app.settings.update { $0.mitmRuntimePort = 0 }
                 _ = app.settings.flush()
@@ -191,6 +227,7 @@ final class MITMProxyCoordinator {
 
         let rootCA = try certificateStore.ensureBuiltInRootCA(for: bundleID)
         try certificateStore.syncRuntimeCertificates(for: bundleID, enabled: true)
+        lastSyncedCertInjectState[bundleID] = true
         bumpCertificateRevision(for: bundleID)
 
         let store = captureStore(for: bundleID)
@@ -212,6 +249,8 @@ final class MITMProxyCoordinator {
             return
         }
         servers[bundleID] = server
+        lastAppliedServerConfig[bundleID] = serverConfig
+        lastAppliedCertRevision[bundleID] = certificateRevisions[bundleID] ?? 0
         activePorts[bundleID] = boundPort
         attachCaptureObserver(for: bundleID, store: store)
 
@@ -245,6 +284,7 @@ final class MITMProxyCoordinator {
     func prepareForHostTermination(apps: [PlayApp]) {
         for bundleID in launchGenerations.keys {
             _ = bumpLaunchGeneration(for: bundleID)
+            liveConfigVersions[bundleID, default: 0] &+= 1
         }
         activeClientPIDs.removeAll()
         for app in apps where app.settings.settings.mitmRuntimePort != 0 {
@@ -258,17 +298,47 @@ final class MITMProxyCoordinator {
         observerTasks.removeAll()
         servers.removeAll()
         activePorts.removeAll()
+        lastAppliedServerConfig.removeAll()
+        lastAppliedCertRevision.removeAll()
         for server in runningServers {
             server.stopImmediately()
         }
     }
 
     func updateLiveConfiguration(for bundleID: String, settings: AppSettingsData) async {
+        let version = (liveConfigVersions[bundleID] ?? 0) &+ 1
+        liveConfigVersions[bundleID] = version
+
+        while let priorCertSync = pendingCertSyncTasks[bundleID] {
+            await priorCertSync.value
+            guard liveConfigVersions[bundleID] == version else { return }
+        }
+
         let shouldInject = settings.enableCustomCertificates || settings.networkProxyMode == "builtInMITM"
-        try? certificateStore.syncRuntimeCertificates(for: bundleID, enabled: shouldInject)
-        if let server = servers[bundleID] {
-            let serverConfig = makeServerConfiguration(bundleID: bundleID, settings: settings)
+        if lastSyncedCertInjectState[bundleID] != shouldInject {
+            let store = certificateStore
+            let syncTask = Task { @MainActor [weak self] in
+                await Task.detached(priority: .userInitiated) {
+                    _ = try? store.syncRuntimeCertificates(for: bundleID, enabled: shouldInject)
+                }.value
+                self?.lastSyncedCertInjectState[bundleID] = shouldInject
+                self?.pendingCertSyncTasks.removeValue(forKey: bundleID)
+            }
+            pendingCertSyncTasks[bundleID] = syncTask
+            await syncTask.value
+            guard liveConfigVersions[bundleID] == version else { return }
+        }
+
+        guard let server = servers[bundleID] else { return }
+        let serverConfig = makeServerConfiguration(bundleID: bundleID, settings: settings)
+        if lastAppliedServerConfig[bundleID] != serverConfig {
+            lastAppliedServerConfig[bundleID] = serverConfig
             await server.updateConfiguration(serverConfig)
+            guard liveConfigVersions[bundleID] == version else { return }
+        }
+        let currentRev = certificateRevisions[bundleID] ?? 0
+        if lastAppliedCertRevision[bundleID] != currentRev {
+            lastAppliedCertRevision[bundleID] = currentRev
             await reloadRootCAIfNeeded(for: bundleID)
         }
     }
@@ -277,6 +347,7 @@ final class MITMProxyCoordinator {
         guard let server = servers[bundleID] else {
             return
         }
+        lastAppliedCertRevision[bundleID] = certificateRevisions[bundleID] ?? 0
         let customAnchors = certificateStore.enabledCustomAnchorDERs(for: bundleID)
         await server.updateUpstreamCustomAnchors(customAnchors)
 
@@ -310,11 +381,14 @@ final class MITMProxyCoordinator {
     }
 
     private func stopServer(for bundleID: String) async {
+        liveConfigVersions[bundleID, default: 0] &+= 1
         observerTasks[bundleID]?.cancel()
         observerTasks.removeValue(forKey: bundleID)
         if let server = servers.removeValue(forKey: bundleID) {
             await server.stop()
         }
+        lastAppliedServerConfig.removeValue(forKey: bundleID)
+        lastAppliedCertRevision.removeValue(forKey: bundleID)
         activePorts.removeValue(forKey: bundleID)
     }
 
@@ -330,10 +404,12 @@ final class MITMProxyCoordinator {
     private func attachCaptureObserver(for bundleID: String, store: TrafficCaptureStore) {
         observerTasks[bundleID]?.cancel()
         observerTasks[bundleID] = Task { [weak self] in
-            let stream = store.updates()
+            let stream = store.snapshotUpdates()
             for await snapshot in stream {
                 if Task.isCancelled { break }
-                self?.capturedEntries[bundleID] = snapshot
+                guard let self else { break }
+                self.capturedEntries[bundleID] = snapshot.entries
+                self.captureRevisions[bundleID] = snapshot.revision
             }
         }
     }

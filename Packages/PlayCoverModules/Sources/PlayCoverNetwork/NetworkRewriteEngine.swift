@@ -93,16 +93,68 @@ public struct RewriteRequestPlan: Sendable {
 }
 
 public struct NetworkRewriteEngine: Sendable {
+    private struct CompiledRewriteRule: Sendable {
+        let rule: NetworkRewriteRule
+        let allowedMethods: Set<String>
+        let allowedStatusCodes: Set<Int>
+        let compiledPattern: CanonicalNetworkRuleEngine.CompiledRewritePattern
+        let appliesToRequest: Bool
+        let appliesToResponseHeaders: Bool
+        let appliesToResponseBody: Bool
+
+        var appliesToResponse: Bool {
+            appliesToResponseHeaders || appliesToResponseBody
+        }
+
+        init(_ rule: NetworkRewriteRule) {
+            self.rule = rule
+            self.allowedMethods = Set(rule.matcher.methods.map { $0.uppercased() })
+            self.allowedStatusCodes = Set(rule.matcher.statusCodes)
+            self.compiledPattern = CanonicalNetworkRuleEngine.CompiledRewritePattern(rule.matcher.urlPattern)
+            switch rule.action {
+            case .delay, .fault, .mockResponse, .redirect, .mapRemote:
+                self.appliesToRequest = true
+                self.appliesToResponseHeaders = false
+                self.appliesToResponseBody = false
+            case let .modifyHeaders(phase, _, _):
+                self.appliesToRequest = (phase == .request)
+                self.appliesToResponseHeaders = (phase == .response)
+                self.appliesToResponseBody = false
+            case let .replaceBody(phase, _, _, _), let .jsonPatchBody(phase, _):
+                self.appliesToRequest = (phase == .request)
+                self.appliesToResponseHeaders = false
+                self.appliesToResponseBody = (phase == .response)
+            }
+        }
+
+        func matches(upperMethod: String, host: String, urlString: String, lowerURL: String, statusCode: Int?) -> Bool {
+            if !allowedMethods.isEmpty && !allowedMethods.contains(upperMethod) {
+                return false
+            }
+            if let statusCode, !allowedStatusCodes.isEmpty && !allowedStatusCodes.contains(statusCode) {
+                return false
+            }
+            return compiledPattern.matches(host: host, urlString: urlString, lowerURL: lowerURL)
+        }
+    }
+
     public let rules: [NetworkRewriteRule]
-    private let enabledRules: [NetworkRewriteRule]
+    private let compiledRules: [CompiledRewriteRule]
+    private let requestCompiledRules: [CompiledRewriteRule]
+    private let responseCompiledRules: [CompiledRewriteRule]
+    private let responseBodyCompiledRules: [CompiledRewriteRule]
 
     public init(rules: [NetworkRewriteRule]) {
         self.rules = rules
-        self.enabledRules = rules.filter(\.enabled)
+        let enabled = rules.filter(\.enabled).map(CompiledRewriteRule.init)
+        self.compiledRules = enabled
+        self.requestCompiledRules = enabled.filter(\.appliesToRequest)
+        self.responseCompiledRules = enabled.filter(\.appliesToResponse)
+        self.responseBodyCompiledRules = enabled.filter(\.appliesToResponseBody)
     }
 
     public var isEmpty: Bool {
-        enabledRules.isEmpty
+        compiledRules.isEmpty
     }
 
     public func matchingRules(
@@ -111,25 +163,45 @@ public struct NetworkRewriteEngine: Sendable {
         urlString: String,
         statusCode: Int? = nil
     ) -> [NetworkRewriteRule] {
+        matchingRules(in: compiledRules, method: method, host: host, urlString: urlString, statusCode: statusCode)
+    }
+
+    public func matchingResponseRules(
+        method: String,
+        host: String,
+        urlString: String,
+        statusCode: Int
+    ) -> [NetworkRewriteRule] {
+        matchingRules(
+            in: responseCompiledRules,
+            method: method,
+            host: host,
+            urlString: urlString,
+            statusCode: statusCode
+        )
+    }
+
+    private func matchingRules(
+        in candidates: [CompiledRewriteRule],
+        method: String,
+        host: String,
+        urlString: String,
+        statusCode: Int?
+    ) -> [NetworkRewriteRule] {
+        guard !candidates.isEmpty else { return [] }
         let upperMethod = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        return enabledRules.filter { rule in
-            if !rule.matcher.methods.isEmpty {
-                let allowed = Set(rule.matcher.methods.map { $0.uppercased() })
-                if !allowed.contains(upperMethod) {
-                    return false
-                }
-            }
-            if let statusCode, !rule.matcher.statusCodes.isEmpty {
-                if !rule.matcher.statusCodes.contains(statusCode) {
-                    return false
-                }
-            }
-            return CanonicalNetworkRuleEngine.matchesRewritePattern(
-                rule.matcher.urlPattern,
-                host: host,
-                urlString: urlString
-            )
+        let lowerURL = urlString.lowercased()
+        var matched: [NetworkRewriteRule] = []
+        for candidate in candidates where candidate.matches(
+            upperMethod: upperMethod,
+            host: host,
+            urlString: urlString,
+            lowerURL: lowerURL,
+            statusCode: statusCode
+        ) {
+            matched.append(candidate.rule)
         }
+        return matched
     }
 
     // swiftlint:disable:next function_parameter_count
@@ -139,15 +211,34 @@ public struct NetworkRewriteEngine: Sendable {
         host: String,
         port: Int,
         urlString: String,
-        headers: [(name: String, value: String)]
+        headers: [(name: String, value: String)],
+        existingHeaderMap: [String: String]? = nil
     ) -> RewriteRequestPlan {
+        guard !requestCompiledRules.isEmpty else {
+            return RewriteRequestPlan(
+                requestHeaders: headers,
+                requestHeaderMap: existingHeaderMap ?? Self.headerMap(from: headers)
+            )
+        }
+        let matches = matchingRules(
+            in: requestCompiledRules,
+            method: method,
+            host: host,
+            urlString: urlString,
+            statusCode: nil
+        )
+        guard !matches.isEmpty else {
+            return RewriteRequestPlan(
+                requestHeaders: headers,
+                requestHeaderMap: existingHeaderMap ?? Self.headerMap(from: headers)
+            )
+        }
+        let initialHeaderMap = existingHeaderMap ?? Self.headerMap(from: headers)
         var workingHeaders = headers
         var plan = RewriteRequestPlan(
             requestHeaders: headers,
-            requestHeaderMap: Self.headerMap(from: headers)
+            requestHeaderMap: initialHeaderMap
         )
-        let matches = matchingRules(method: method, host: host, urlString: urlString, statusCode: nil)
-        guard !matches.isEmpty else { return plan }
 
         for rule in matches {
             switch rule.action {
@@ -264,20 +355,24 @@ public struct NetworkRewriteEngine: Sendable {
             }
         }
         plan.requestHeaders = workingHeaders
-        plan.requestHeaderMap = Self.headerMap(from: workingHeaders)
+        if plan.headersModified {
+            plan.requestHeaderMap = Self.headerMap(from: workingHeaders)
+        }
         return plan
     }
 
     public func needsResponseBodyBuffering(method: String, host: String, urlString: String, statusCode: Int) -> Bool {
-        let matches = matchingRules(method: method, host: host, urlString: urlString, statusCode: statusCode)
-        return matches.contains { rule in
-            switch rule.action {
-            case .replaceBody(phase: .response, _, _, _),
-                 .jsonPatchBody(phase: .response, _):
-                return true
-            default:
-                return false
-            }
+        guard !responseBodyCompiledRules.isEmpty else { return false }
+        let upperMethod = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let lowerURL = urlString.lowercased()
+        return responseBodyCompiledRules.contains { candidate in
+            candidate.matches(
+                upperMethod: upperMethod,
+                host: host,
+                urlString: urlString,
+                lowerURL: lowerURL,
+                statusCode: statusCode
+            )
         }
     }
 
@@ -309,8 +404,22 @@ public struct NetworkRewriteEngine: Sendable {
         headersModified: Bool,
         bodyModified: Bool
     ) {
-        let matches = matchingRules(method: method, host: host, urlString: urlString, statusCode: statusCode)
-        guard !matches.isEmpty else {
+        let matches = matchingResponseRules(method: method, host: host, urlString: urlString, statusCode: statusCode)
+        return applyResponseMutations(matchedRules: matches, headers: headers, rawBody: rawBody)
+    }
+
+    public func applyResponseMutations(
+        matchedRules: [NetworkRewriteRule],
+        headers: [(name: String, value: String)],
+        rawBody: Data?
+    ) -> (
+        headers: [(name: String, value: String)],
+        body: Data?,
+        mutations: [MITMMutationRecord],
+        headersModified: Bool,
+        bodyModified: Bool
+    ) {
+        guard !matchedRules.isEmpty else {
             return (headers, rawBody, [], false, false)
         }
         var workingHeaders = headers
@@ -318,7 +427,7 @@ public struct NetworkRewriteEngine: Sendable {
         var headersModified = false
         var bodyRules: [NetworkRewriteRule] = []
 
-        for rule in matches {
+        for rule in matchedRules {
             switch rule.action {
             case let .modifyHeaders(phase, set, remove) where phase == .response:
                 workingHeaders = Self.applyHeaderMutations(workingHeaders, set: set, remove: remove)
@@ -583,11 +692,11 @@ public struct NetworkRewriteEngine: Sendable {
         pattern: String,
         options: NSRegularExpression.Options = []
     ) -> NSRegularExpression? {
-        guard isSafeRegexPattern(pattern) else { return nil }
         let key = RegexCacheKey(pattern: pattern, optionsRawValue: options.rawValue)
         if let cached = regexCache.withLock({ $0.entries[key] }) {
             return cached
         }
+        guard isSafeRegexPattern(pattern) else { return nil }
         guard let compiled = try? NSRegularExpression(pattern: pattern, options: options) else {
             return nil
         }
@@ -660,13 +769,17 @@ public struct NetworkRewriteEngine: Sendable {
 
     public static func headerMap(from headers: [(name: String, value: String)]) -> [String: String] {
         var map: [String: String] = [:]
+        map.reserveCapacity(headers.count)
+        var lowerToKey: [String: String] = [:]
+        lowerToKey.reserveCapacity(headers.count)
         for (name, value) in headers {
-            if let existing = map.first(where: { $0.key.lowercased() == name.lowercased() }) {
-                map.removeValue(forKey: existing.key)
-                map[name] = "\(existing.value), \(value)"
+            let lower = name.lowercased()
+            if let existingKey = lowerToKey[lower], let existingValue = map.removeValue(forKey: existingKey) {
+                map[name] = "\(existingValue), \(value)"
             } else {
                 map[name] = value
             }
+            lowerToKey[lower] = name
         }
         return map
     }

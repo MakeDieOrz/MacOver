@@ -102,27 +102,82 @@ private enum CloseDelimitedBufferPreRead: Sendable {
     case overflow(bufferedPrefix: Data)
 }
 
-private actor BufferedConnection {
+actor BufferedConnection {
+    private static let sharedTimerQueue = DispatchQueue(
+        label: "app.makedie.MacOver.MITMProxy.connTimer",
+        qos: .utility
+    )
+
     nonisolated let connection: NWConnection
     private var buffer = Data()
+    private var readOffset = 0
+    private var idleTimer: DispatchSourceTimer?
 
     init(connection: NWConnection) {
         self.connection = connection
     }
 
+    deinit {
+        idleTimer?.setEventHandler {}
+        idleTimer?.cancel()
+    }
+
+    var hasBufferedUnreadBytes: Bool {
+        readOffset < buffer.count
+    }
+
+    private func compactIfNeeded() {
+        if readOffset >= buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+            readOffset = 0
+        } else if readOffset >= 65_536 {
+            let remaining = buffer.count - readOffset
+            let compacted = buffer.withUnsafeBytes { raw -> Data in
+                guard let base = raw.baseAddress else { return Data() }
+                return Data(bytes: base.advanced(by: readOffset), count: remaining)
+            }
+            buffer = compacted
+            readOffset = 0
+        }
+    }
+
+    private func armIdleTimer(timeoutSeconds: Double) {
+        let timer: DispatchSourceTimer
+        if let existing = idleTimer {
+            timer = existing
+        } else {
+            let created = DispatchSource.makeTimerSource(queue: Self.sharedTimerQueue)
+            let conn = connection
+            created.setEventHandler {
+                conn.cancel()
+            }
+            created.resume()
+            idleTimer = created
+            timer = created
+        }
+        timer.schedule(deadline: .now() + max(1.0, timeoutSeconds), leeway: .milliseconds(250))
+    }
+
+    private func disarmIdleTimer() {
+        idleTimer?.schedule(deadline: .distantFuture, leeway: .seconds(60))
+    }
+
     func drainRemainder() -> Data {
-        let out = buffer
+        guard readOffset < buffer.count else {
+            buffer.removeAll(keepingCapacity: false)
+            readOffset = 0
+            return Data()
+        }
+        let out = readOffset == 0 ? buffer : Data(buffer[readOffset...])
         buffer.removeAll(keepingCapacity: false)
+        readOffset = 0
         return out
     }
 
     func receiveChunk(idleTimeoutSeconds: Double = 120.0) async throws -> Data {
         let conn = connection
-        let timeoutTask = Task {
-            try await Task.sleep(for: .seconds(max(1.0, idleTimeoutSeconds)))
-            conn.cancel()
-        }
-        defer { timeoutTask.cancel() }
+        armIdleTimer(timeoutSeconds: idleTimeoutSeconds)
+        defer { disarmIdleTimer() }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
@@ -144,7 +199,8 @@ private actor BufferedConnection {
 
     func readUpTo(maxCount: Int) async throws -> Data {
         guard maxCount > 0 else { return Data() }
-        if buffer.isEmpty {
+        if readOffset >= buffer.count {
+            compactIfNeeded()
             let chunk = try await receiveChunk()
             if chunk.isEmpty {
                 return Data()
@@ -154,21 +210,30 @@ private actor BufferedConnection {
             }
             buffer.append(chunk)
         }
-        let takeCount = min(maxCount, buffer.count)
-        let out = Data(buffer.prefix(takeCount))
-        buffer.removeFirst(takeCount)
+        let available = buffer.count - readOffset
+        let takeCount = min(maxCount, available)
+        let out = Data(buffer[readOffset..<(readOffset + takeCount)])
+        readOffset += takeCount
+        compactIfNeeded()
         return out
     }
 
     func readHeaderBlock(maxBytes: Int = 131_072) async throws -> Data? {
         let delimiter = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
+        var scanFrom = readOffset
         while true {
-            if let range = buffer.range(of: delimiter) {
-                let block = buffer[..<range.lowerBound]
-                buffer.removeSubrange(..<range.upperBound)
-                return Data(block)
+            if buffer.count - readOffset >= 4 {
+                let searchStart = max(readOffset, scanFrom)
+                if searchStart < buffer.count,
+                   let range = buffer.range(of: delimiter, in: searchStart..<buffer.endIndex) {
+                    let block = Data(buffer[readOffset..<range.lowerBound])
+                    readOffset = range.upperBound
+                    compactIfNeeded()
+                    return block
+                }
+                scanFrom = max(readOffset, buffer.count - 3)
             }
-            if buffer.count > maxBytes {
+            if buffer.count - readOffset > maxBytes {
                 throw MITMProxyError.invalidHTTPRequest("HTTP header exceeds \(maxBytes) bytes")
             }
             let chunk = try await receiveChunk()
@@ -181,38 +246,50 @@ private actor BufferedConnection {
 
     func readExact(count: Int) async throws -> Data {
         guard count > 0 else { return Data() }
-        while buffer.count < count {
+        while (buffer.count - readOffset) < count {
             let chunk = try await receiveChunk()
             if chunk.isEmpty {
+                let got = buffer.count - readOffset
                 throw MITMProxyError.upstreamConnectionFailed(
-                    "Premature EOF while reading HTTP body (expected \(count) bytes, got \(buffer.count))"
+                    "Premature EOF while reading HTTP body (expected \(count) bytes, got \(got))"
                 )
             }
             buffer.append(chunk)
         }
-        let out = Data(buffer.prefix(count))
-        buffer.removeFirst(count)
+        let out = Data(buffer[readOffset..<(readOffset + count)])
+        readOffset += count
+        compactIfNeeded()
         return out
     }
 
     func readLine(maxBytes: Int = 16_384) async throws -> String? {
         let crlf = Data([0x0D, 0x0A])
+        var scanFrom = readOffset
         while true {
-            if let range = buffer.range(of: crlf) {
-                let lineData = buffer[..<range.lowerBound]
-                if lineData.count > maxBytes {
-                    throw MITMProxyError.invalidHTTPRequest("HTTP line exceeds \(maxBytes) bytes")
+            if buffer.count - readOffset >= 2 {
+                let searchStart = max(readOffset, scanFrom)
+                if searchStart < buffer.count,
+                   let range = buffer.range(of: crlf, in: searchStart..<buffer.endIndex) {
+                    let lineLen = range.lowerBound - readOffset
+                    if lineLen > maxBytes {
+                        throw MITMProxyError.invalidHTTPRequest("HTTP line exceeds \(maxBytes) bytes")
+                    }
+                    let lineBytes = Data(buffer[readOffset..<range.lowerBound])
+                    readOffset = range.upperBound
+                    compactIfNeeded()
+                    return String(data: lineBytes, encoding: .utf8) ?? String(data: lineBytes, encoding: .isoLatin1)
                 }
-                buffer.removeSubrange(..<range.upperBound)
-                let lineBytes = Data(lineData)
-                return String(data: lineBytes, encoding: .utf8) ?? String(data: lineBytes, encoding: .isoLatin1)
+                scanFrom = max(readOffset, buffer.count - 1)
             }
-            if buffer.count > maxBytes {
+            if (buffer.count - readOffset) > maxBytes {
                 throw MITMProxyError.invalidHTTPRequest("HTTP line exceeds \(maxBytes) bytes")
             }
             let chunk = try await receiveChunk()
             if chunk.isEmpty {
-                if buffer.isEmpty { return nil }
+                if readOffset >= buffer.count {
+                    compactIfNeeded()
+                    return nil
+                }
                 throw MITMProxyError.upstreamConnectionFailed("Premature EOF before CRLF in HTTP stream")
             }
             buffer.append(chunk)
@@ -259,7 +336,7 @@ private actor BufferedConnection {
         }
     }
 
-    func streamFixedLength(
+    fileprivate func streamFixedLength(
         count: Int,
         to destination: BufferedConnection?,
         captureLimit: Int,
@@ -319,7 +396,7 @@ private actor BufferedConnection {
         }
     }
 
-    func streamChunkedBody(
+    fileprivate func streamChunkedBody(
         to destination: BufferedConnection?,
         captureLimit: Int,
         initialCaptured: Data = Data(),
@@ -344,11 +421,28 @@ private actor BufferedConnection {
             }
 
             let sizeHeader = "\(String(chunkSize, radix: 16))\r\n"
+            totalBytes += sizeHeader.utf8.count
+            var remaining = chunkSize
+            if remaining <= 65_536 {
+                let payload = try await readExact(count: remaining)
+                let trailingCRLF = try await readExact(count: 2)
+                guard trailingCRLF == Data([0x0D, 0x0A]) else {
+                    throw MITMProxyError.invalidHTTPRequest("Missing CRLF after HTTP chunk payload")
+                }
+                if let destination {
+                    var combined = Data(capacity: sizeHeader.utf8.count + payload.count + 2)
+                    combined.append(contentsOf: sizeHeader.utf8)
+                    combined.append(payload)
+                    combined.append(contentsOf: [0x0D, 0x0A])
+                    try await destination.writeAll(combined)
+                }
+                Self.appendCaptured(payload, into: &captured, truncated: &truncated, limit: captureLimit)
+                totalBytes += remaining + 2
+                continue
+            }
             if let destination {
                 try await destination.writeAll(Data(sizeHeader.utf8))
             }
-            totalBytes += sizeHeader.utf8.count
-            var remaining = chunkSize
             while remaining > 0 {
                 let chunk = try await readUpTo(maxCount: min(65_536, remaining))
                 if chunk.isEmpty {
@@ -375,7 +469,7 @@ private actor BufferedConnection {
         return StreamCaptureSummary(data: captured, truncated: truncated, totalBytes: totalBytes)
     }
 
-    func streamUntilEOF(
+    fileprivate func streamUntilEOF(
         to destination: BufferedConnection?,
         captureLimit: Int,
         initialCaptured: Data = Data(),
@@ -434,6 +528,67 @@ public actor LocalMITMProxyServer {
         var stopped = false
         var listeners: [UUID: NWListener] = [:]
         var connections: [UUID: NWConnection] = [:]
+        var countedClientTokens: Set<UUID> = []
+    }
+
+    private struct SecCertificateBox: @unchecked Sendable {
+        let cert: SecCertificate
+    }
+
+    private struct RuntimeSnapshot: Sendable {
+        var config: MITMServerConfiguration
+        var ruleEngine: CanonicalNetworkRuleEngine
+        var rewriteEngine: NetworkRewriteEngine
+        var upstreamCustomAnchors: [SecCertificateBox]
+        var anchorsGeneration: UInt64
+        var boundListenPort: UInt16
+        var allowedClientPIDs: Set<pid_t>?
+        var terminatorPorts: Set<UInt16>
+        var stopped: Bool
+    }
+
+    private struct UpstreamPoolKey: Hashable, Sendable {
+        let targetHost: String
+        let connectHost: String
+        let sniHost: String
+        let port: UInt16
+        let useTLS: Bool
+        let anchorsGeneration: UInt64
+        let upstreamProxyHost: String?
+        let upstreamProxyPort: UInt16?
+    }
+
+    private struct PooledUpstreamConnection: @unchecked Sendable {
+        let conn: NWConnection
+        let stream: BufferedConnection
+        let token: UUID
+        let lastUsed: ContinuousClock.Instant
+    }
+
+    private struct UpstreamPoolState: @unchecked Sendable {
+        var buckets: [UpstreamPoolKey: [PooledUpstreamConnection]] = [:]
+        var lruOrder: [(key: UpstreamPoolKey, token: UUID)] = []
+        var totalCount = 0
+    }
+
+    private struct CachedPIDExecInfo: Sendable {
+        let execPath: String
+        let standardizedPath: String
+        let resolvedPath: String
+        let isAppleHelper: Bool
+    }
+
+    private struct PIDIdentityKey: Hashable, Sendable {
+        let pid: pid_t
+        let startSec: UInt64
+        let startUSec: UInt64
+    }
+
+    private struct CachedSystemProxyConfig: Sendable {
+        let host: String
+        let port: UInt16
+        let isSOCKS: Bool
+        let exceptions: [String]
     }
 
     private var leafIssuer: X509LeafIssuer
@@ -446,20 +601,34 @@ public actor LocalMITMProxyServer {
     private var cachedRuleEngine: CanonicalNetworkRuleEngine
     private var cachedRewriteEngine: NetworkRewriteEngine
     private let allowedClientBundlePrefixes: [String]?
-    private let queue = DispatchQueue(label: "app.makedie.MacOver.MITMProxy", qos: .userInitiated)
+    private let queue = DispatchQueue(
+        label: "app.makedie.MacOver.MITMProxy",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private let listenerQueue = DispatchQueue(
+        label: "app.makedie.MacOver.MITMProxy.listener",
+        qos: .userInitiated
+    )
+    private let runtimeSnapshot: Mutex<RuntimeSnapshot>
     private let shutdownHandles = Mutex<ShutdownHandles>(ShutdownHandles())
+    private let internalBridgePorts = Mutex<Set<UInt32>>([])
+    private let upstreamPool = Mutex<UpstreamPoolState>(UpstreamPoolState())
+    private let pidExecCache = Mutex<[PIDIdentityKey: CachedPIDExecInfo]>([:])
+    private static let cachedSystemProxy = Mutex<(
+        config: CachedSystemProxyConfig?,
+        expiresAt: ContinuousClock.Instant
+    )?>(nil)
     private var listener: NWListener?
     private var listenerToken: UUID?
     private var boundListenPort: UInt16 = 0
     private var isStopped = false
-    private var activeConnections: [UUID: NWConnection] = [:]
-    private var countedClientConnections: Set<UUID> = []
     private var terminators: [String: (port: UInt16, listener: NWListener, token: UUID)] = [:]
     private var activeTerminatorHandshakes: [String: Int] = [:]
     private var pendingTerminators: [String: Task<UInt16, Error>] = [:]
     private var terminatorOrder: [String] = []
     private let maxTerminators = 256
-    private var cachedDynamicHelperPIDs: [pid_t] = []
+    private let cachedDynamicHelperPIDs = Mutex<[pid_t]>([])
     private let maxCachedDynamicHelperPIDs = 16
 
     public init(
@@ -478,15 +647,30 @@ public actor LocalMITMProxyServer {
         )
         self.rootCertificateDER = rootCertificateDER
         self.config = configuration
-        self.cachedRuleEngine = CanonicalNetworkRuleEngine(rawPatterns: configuration.blockedURLPatterns)
-        self.cachedRewriteEngine = NetworkRewriteEngine(rules: configuration.rewriteRules)
+        let ruleEngine = CanonicalNetworkRuleEngine(rawPatterns: configuration.blockedURLPatterns)
+        let rewriteEngine = NetworkRewriteEngine(rules: configuration.rewriteRules)
+        self.cachedRuleEngine = ruleEngine
+        self.cachedRewriteEngine = rewriteEngine
         self.captureStore = captureStore ?? TrafficCaptureStore(bundleID: configuration.bundleID)
         var anchors = upstreamCustomAnchorDERs
         if let upstreamTrustOverrideDER {
             anchors.append(upstreamTrustOverrideDER)
         }
         self.upstreamCustomAnchorDERs = anchors
+        let parsedAnchors = anchors.compactMap { SecCertificateCreateWithData(nil, $0 as CFData) }
+            .map { SecCertificateBox(cert: $0) }
         self.allowedClientPIDs = allowedClientPIDs
+        self.runtimeSnapshot = Mutex(RuntimeSnapshot(
+            config: configuration,
+            ruleEngine: ruleEngine,
+            rewriteEngine: rewriteEngine,
+            upstreamCustomAnchors: parsedAnchors,
+            anchorsGeneration: 1,
+            boundListenPort: 0,
+            allowedClientPIDs: allowedClientPIDs,
+            terminatorPorts: [],
+            stopped: false
+        ))
         if let bundleURL = allowedClientAppBundleURL {
             var prefixes: [String] = []
             let resolved = bundleURL.resolvingSymlinksInPath().standardizedFileURL.path
@@ -504,17 +688,39 @@ public actor LocalMITMProxyServer {
     }
 
     public func updateConfiguration(_ newConfig: MITMServerConfiguration) {
+        let shouldDrainPool = config.hostOverrides != newConfig.hostOverrides
+            || config.blockLoopbackTargets != newConfig.blockLoopbackTargets
+        let newRuleEngine = CanonicalNetworkRuleEngine(rawPatterns: newConfig.blockedURLPatterns)
+        let newRewriteEngine = NetworkRewriteEngine(rules: newConfig.rewriteRules)
         self.config = newConfig
-        self.cachedRuleEngine = CanonicalNetworkRuleEngine(rawPatterns: newConfig.blockedURLPatterns)
-        self.cachedRewriteEngine = NetworkRewriteEngine(rules: newConfig.rewriteRules)
+        self.cachedRuleEngine = newRuleEngine
+        self.cachedRewriteEngine = newRewriteEngine
+        runtimeSnapshot.withLock {
+            $0.config = newConfig
+            $0.ruleEngine = newRuleEngine
+            $0.rewriteEngine = newRewriteEngine
+        }
+        if shouldDrainPool {
+            drainUpstreamPool()
+        }
     }
 
     public func updateUpstreamCustomAnchors(_ ders: [Data]) {
         self.upstreamCustomAnchorDERs = ders
+        let parsedAnchors = ders.compactMap { SecCertificateCreateWithData(nil, $0 as CFData) }
+            .map { SecCertificateBox(cert: $0) }
+        runtimeSnapshot.withLock {
+            $0.upstreamCustomAnchors = parsedAnchors
+            $0.anchorsGeneration &+= 1
+        }
+        drainUpstreamPool()
     }
 
     public func updateAllowedClientPIDs(_ pids: Set<pid_t>?) {
         self.allowedClientPIDs = pids
+        runtimeSnapshot.withLock {
+            $0.allowedClientPIDs = pids
+        }
     }
 
     var currentStaticAllowedClientPIDs: Set<pid_t>? {
@@ -539,19 +745,44 @@ public actor LocalMITMProxyServer {
         }
         terminators.removeAll()
         terminatorOrder.removeAll()
+        runtimeSnapshot.withLock { $0.terminatorPorts.removeAll() }
+    }
+
+    private nonisolated func drainUpstreamPool() {
+        let evicted = upstreamPool.withLock { pool -> [PooledUpstreamConnection] in
+            var all: [PooledUpstreamConnection] = []
+            for list in pool.buckets.values {
+                all.append(contentsOf: list)
+            }
+            pool.buckets.removeAll()
+            pool.lruOrder.removeAll()
+            pool.totalCount = 0
+            return all
+        }
+        for entry in evicted {
+            entry.conn.cancel()
+            unregisterShutdownConnection(token: entry.token)
+        }
     }
 
     public nonisolated func stopImmediately() {
-        let (listenersToCancel, connectionsToCancel) = shutdownHandles.withLock { state -> (
-            [NWListener], [NWConnection]
+        runtimeSnapshot.withLock { $0.stopped = true }
+        let (listenersToCancel, connectionsToCancel, countedCount) = shutdownHandles.withLock { state -> (
+            [NWListener], [NWConnection], Int
         ) in
             state.stopped = true
             let ls = Array(state.listeners.values)
             let cs = Array(state.connections.values)
+            let counted = state.countedClientTokens.count
             state.listeners.removeAll()
             state.connections.removeAll()
-            return (ls, cs)
+            state.countedClientTokens.removeAll()
+            return (ls, cs, counted)
         }
+        for _ in 0..<countedCount {
+            captureStore.decrementActiveConnections()
+        }
+        drainUpstreamPool()
         for listener in listenersToCancel {
             listener.cancel()
         }
@@ -560,7 +791,7 @@ public actor LocalMITMProxyServer {
         }
     }
 
-    private func registerShutdownListener(_ listener: NWListener) -> UUID {
+    private nonisolated func registerShutdownListener(_ listener: NWListener) -> UUID {
         let token = UUID()
         let alreadyStopped = shutdownHandles.withLock { state -> Bool in
             if state.stopped { return true }
@@ -573,23 +804,39 @@ public actor LocalMITMProxyServer {
         return token
     }
 
-    private func unregisterShutdownListener(token: UUID) {
+    private nonisolated func unregisterShutdownListener(token: UUID) {
         shutdownHandles.withLock { _ = $0.listeners.removeValue(forKey: token) }
     }
 
-    private func registerShutdownConnection(_ connection: NWConnection, token: UUID) {
+    private nonisolated func registerShutdownConnection(
+        _ connection: NWConnection,
+        token: UUID,
+        isCountedClient: Bool = false
+    ) {
         let alreadyStopped = shutdownHandles.withLock { state -> Bool in
             if state.stopped { return true }
             state.connections[token] = connection
+            if isCountedClient {
+                state.countedClientTokens.insert(token)
+            }
             return false
+        }
+        if isCountedClient && !alreadyStopped {
+            captureStore.incrementActiveConnections()
         }
         if alreadyStopped {
             connection.cancel()
         }
     }
 
-    private func unregisterShutdownConnection(token: UUID) {
-        shutdownHandles.withLock { _ = $0.connections.removeValue(forKey: token) }
+    private nonisolated func unregisterShutdownConnection(token: UUID) {
+        let wasCounted = shutdownHandles.withLock { state -> Bool in
+            _ = state.connections.removeValue(forKey: token)
+            return state.countedClientTokens.remove(token) != nil
+        }
+        if wasCounted {
+            captureStore.decrementActiveConnections()
+        }
     }
 
     @discardableResult
@@ -598,13 +845,15 @@ public actor LocalMITMProxyServer {
             return port
         }
         isStopped = false
+        runtimeSnapshot.withLock { $0.stopped = false }
         shutdownHandles.withLock { $0.stopped = false }
 
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = false
-        let nwPort: NWEndpoint.Port = config.listenPort == 0
+        let configuredPort = config.listenPort
+        let nwPort: NWEndpoint.Port = configuredPort == 0
             ? .any
-            : (NWEndpoint.Port(rawValue: config.listenPort) ?? .any)
+            : (NWEndpoint.Port(rawValue: configuredPort) ?? .any)
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: nwPort)
 
         let newListener = try NWListener(using: params)
@@ -613,14 +862,23 @@ public actor LocalMITMProxyServer {
                 connection.cancel()
                 return
             }
-            Task {
-                await self.acceptClientConnection(connection)
+            guard self.shouldAcceptClientConnection(connection) else {
+                connection.cancel()
+                return
             }
+            Task {
+                await self.acceptAdmittedClientConnection(connection)
+            }
+        }
+
+        if configuredPort != 0 {
+            self.boundListenPort = configuredPort
+            runtimeSnapshot.withLock { $0.boundListenPort = configuredPort }
         }
 
         let boundPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
             let settled = Mutex(false)
-            newListener.stateUpdateHandler = { state in
+            newListener.stateUpdateHandler = { [weak self] state in
                 let shouldSettle = settled.withLock { done -> Bool in
                     guard !done else { return false }
                     switch state {
@@ -634,7 +892,9 @@ public actor LocalMITMProxyServer {
                 guard shouldSettle else { return }
                 switch state {
                 case .ready:
-                    if let port = newListener.port?.rawValue {
+                    let resolvedPort = newListener.port?.rawValue ?? (configuredPort == 0 ? nil : configuredPort)
+                    if let port = resolvedPort {
+                        self?.runtimeSnapshot.withLock { $0.boundListenPort = port }
                         continuation.resume(returning: port)
                     } else {
                         continuation.resume(throwing: MITMProxyError.failedToStartListener("Missing bound port"))
@@ -647,7 +907,7 @@ public actor LocalMITMProxyServer {
                     break
                 }
             }
-            newListener.start(queue: self.queue)
+            newListener.start(queue: self.listenerQueue)
         }
 
         if isStopped || shutdownHandles.withLock({ $0.stopped }) {
@@ -657,11 +917,17 @@ public actor LocalMITMProxyServer {
         self.listener = newListener
         self.listenerToken = registerShutdownListener(newListener)
         self.boundListenPort = boundPort
+        runtimeSnapshot.withLock { $0.boundListenPort = boundPort }
         return boundPort
     }
 
     public func stop() {
         isStopped = true
+        runtimeSnapshot.withLock {
+            $0.stopped = true
+            $0.boundListenPort = 0
+            $0.terminatorPorts.removeAll()
+        }
         if let listenerToken {
             unregisterShutdownListener(token: listenerToken)
             self.listenerToken = nil
@@ -673,15 +939,6 @@ public actor LocalMITMProxyServer {
             pending.cancel()
         }
         pendingTerminators.removeAll()
-        for (token, conn) in activeConnections {
-            conn.cancel()
-            unregisterShutdownConnection(token: token)
-        }
-        activeConnections.removeAll()
-        for _ in countedClientConnections {
-            captureStore.decrementActiveConnections()
-        }
-        countedClientConnections.removeAll()
         for entry in terminators.values {
             entry.listener.cancel()
             unregisterShutdownListener(token: entry.token)
@@ -691,47 +948,44 @@ public actor LocalMITMProxyServer {
         stopImmediately()
     }
 
-    private func acceptClientConnection(_ connection: NWConnection) {
-        if allowedClientPIDs != nil || allowedClientBundlePrefixes != nil {
-            var admitted = false
-            if let allowedPIDs = allowedClientPIDs,
-               Self.isLoopbackPeerOwnedByAnyPID(
-                   endpoint: connection.endpoint,
-                   targetPIDs: allowedPIDs,
-                   listenPort: boundListenPort
-               ) {
-                admitted = true
-            } else if let bundlePrefixes = allowedClientBundlePrefixes,
-                      let peerPort = Self.extractLoopbackPeerPort(from: connection.endpoint) {
-                admitted = admitDynamicPeer(peerPort: peerPort, bundlePrefixes: bundlePrefixes)
-            }
-            guard admitted else {
-                connection.cancel()
-                return
-            }
+    private nonisolated func shouldAcceptClientConnection(_ connection: NWConnection) -> Bool {
+        let snapshot = runtimeSnapshot.withLock { $0 }
+        let allowedPIDs = snapshot.allowedClientPIDs
+        let listenPort = snapshot.boundListenPort
+        guard allowedPIDs != nil || allowedClientBundlePrefixes != nil else {
+            return true
         }
+        if let allowedPIDs,
+           Self.isLoopbackPeerOwnedByAnyPID(
+               endpoint: connection.endpoint,
+               targetPIDs: allowedPIDs,
+               listenPort: listenPort
+           ) {
+            return true
+        }
+        if let bundlePrefixes = allowedClientBundlePrefixes,
+           let peerPort = Self.extractLoopbackPeerPort(from: connection.endpoint) {
+            return admitDynamicPeerNonisolated(
+                peerPort: peerPort,
+                bundlePrefixes: bundlePrefixes,
+                listenPort: listenPort
+            )
+        }
+        return false
+    }
+
+    private func acceptAdmittedClientConnection(_ connection: NWConnection) {
         let token = UUID()
-        activeConnections[token] = connection
-        countedClientConnections.insert(token)
-        captureStore.incrementActiveConnections()
-        registerShutdownConnection(connection, token: token)
+        registerShutdownConnection(connection, token: token, isCountedClient: true)
         connection.start(queue: queue)
 
         Task {
             defer {
                 connection.cancel()
-                Task { self.removeConnection(token: token) }
+                self.unregisterShutdownConnection(token: token)
             }
             await handleProxyClient(connection)
         }
-    }
-
-    private func removeConnection(token: UUID) {
-        activeConnections.removeValue(forKey: token)
-        if countedClientConnections.remove(token) != nil {
-            captureStore.decrementActiveConnections()
-        }
-        unregisterShutdownConnection(token: token)
     }
 
     private static func constantTimeEqual(_ lhs: Data, _ rhs: Data) -> Bool {
@@ -819,51 +1073,110 @@ public actor LocalMITMProxyServer {
         findSameUIDLookup: @Sendable (UInt16, UInt16) -> pid_t? = { peerPort, listenPort in
             LocalMITMProxyServer.findSameUIDPeerPID(peerPort: peerPort, listenPort: listenPort)
         },
-        executablePathLookup: @Sendable (pid_t) -> String? = LocalMITMProxyServer.executablePath(for:),
+        executablePathLookup: (@Sendable (pid_t) -> String?)? = nil,
         responsiblePIDLookup: @Sendable (pid_t) -> pid_t? = LocalMITMProxyServer.responsiblePID(for:)
     ) -> Bool {
-        // Fast path: check bounded helper PID hint cache (WebKit.Networking / nsurlsessiond / helpers),
-        // always re-verifying shouldAdmitDynamicPeer (including responsiblePID == appPID) so shared
-        // XPC daemons or recycled PIDs can never bypass per-app isolation.
-        for (idx, cachedPID) in cachedDynamicHelperPIDs.enumerated()
-        where portOwnerLookup(cachedPID, peerPort, boundListenPort) {
-            if Self.shouldAdmitDynamicPeer(
-                peerPID: cachedPID,
-                bundlePrefixes: bundlePrefixes,
-                executablePathLookup: executablePathLookup,
-                responsiblePIDLookup: responsiblePIDLookup
-            ) {
+        admitDynamicPeerNonisolated(
+            peerPort: peerPort,
+            bundlePrefixes: bundlePrefixes,
+            listenPort: boundListenPort,
+            portOwnerLookup: portOwnerLookup,
+            findSameUIDLookup: findSameUIDLookup,
+            executablePathLookup: executablePathLookup,
+            responsiblePIDLookup: responsiblePIDLookup
+        )
+    }
+
+    private nonisolated func admitDynamicPeerNonisolated(
+        peerPort: UInt16,
+        bundlePrefixes: [String],
+        listenPort: UInt16,
+        portOwnerLookup: @Sendable (pid_t, UInt16, UInt16) -> Bool = { pid, peerPort, listenPort in
+            LocalMITMProxyServer.process(pid, ownsLocalTCPPort: peerPort, connectedToPort: listenPort)
+        },
+        findSameUIDLookup: @Sendable (UInt16, UInt16) -> pid_t? = { peerPort, listenPort in
+            LocalMITMProxyServer.findSameUIDPeerPID(peerPort: peerPort, listenPort: listenPort)
+        },
+        executablePathLookup: (@Sendable (pid_t) -> String?)? = nil,
+        responsiblePIDLookup: @Sendable (pid_t) -> pid_t? = LocalMITMProxyServer.responsiblePID(for:)
+    ) -> Bool {
+        let resolvedExecLookup: @Sendable (pid_t) -> String? = executablePathLookup ?? { pid in
+            self.cachedExecutableInfo(for: pid)?.execPath
+        }
+        let cachedCandidates = cachedDynamicHelperPIDs.withLock { $0 }
+        for (idx, cachedPID) in cachedCandidates.enumerated()
+        where portOwnerLookup(cachedPID, peerPort, listenPort) {
+            let admitted: Bool
+            if executablePathLookup == nil {
+                admitted = self.shouldAdmitDynamicPeerCached(
+                    peerPID: cachedPID,
+                    bundlePrefixes: bundlePrefixes,
+                    responsiblePIDLookup: responsiblePIDLookup
+                )
+            } else {
+                admitted = Self.shouldAdmitDynamicPeer(
+                    peerPID: cachedPID,
+                    bundlePrefixes: bundlePrefixes,
+                    executablePathLookup: resolvedExecLookup,
+                    responsiblePIDLookup: responsiblePIDLookup
+                )
+            }
+            if admitted {
                 if idx > 0 {
-                    cachedDynamicHelperPIDs.remove(at: idx)
-                    cachedDynamicHelperPIDs.insert(cachedPID, at: 0)
+                    cachedDynamicHelperPIDs.withLock { list in
+                        if let pos = list.firstIndex(of: cachedPID), pos > 0 {
+                            list.remove(at: pos)
+                            list.insert(cachedPID, at: 0)
+                        }
+                    }
                 }
                 return true
             }
-            cachedDynamicHelperPIDs.remove(at: idx)
+            cachedDynamicHelperPIDs.withLock { list in
+                list.removeAll { $0 == cachedPID }
+            }
             return false
         }
-        guard let peerPID = findSameUIDLookup(peerPort, boundListenPort),
-              Self.shouldAdmitDynamicPeer(
-                  peerPID: peerPID,
-                  bundlePrefixes: bundlePrefixes,
-                  executablePathLookup: executablePathLookup,
-                  responsiblePIDLookup: responsiblePIDLookup
-              ) else {
+        guard let peerPID = findSameUIDLookup(peerPort, listenPort) else {
             return false
         }
-        if let execPath = executablePathLookup(peerPID),
-           Self.isAppleSystemNetworkHelperPath(execPath) {
-            cachedDynamicHelperPIDs.removeAll { $0 == peerPID }
-            cachedDynamicHelperPIDs.insert(peerPID, at: 0)
-            if cachedDynamicHelperPIDs.count > maxCachedDynamicHelperPIDs {
-                cachedDynamicHelperPIDs.removeLast(cachedDynamicHelperPIDs.count - maxCachedDynamicHelperPIDs)
+        let admitted: Bool
+        let isAppleHelper: Bool
+        if executablePathLookup == nil {
+            admitted = self.shouldAdmitDynamicPeerCached(
+                peerPID: peerPID,
+                bundlePrefixes: bundlePrefixes,
+                responsiblePIDLookup: responsiblePIDLookup
+            )
+            isAppleHelper = admitted && (self.cachedExecutableInfo(for: peerPID)?.isAppleHelper == true)
+        } else {
+            admitted = Self.shouldAdmitDynamicPeer(
+                peerPID: peerPID,
+                bundlePrefixes: bundlePrefixes,
+                executablePathLookup: resolvedExecLookup,
+                responsiblePIDLookup: responsiblePIDLookup
+            )
+            isAppleHelper = admitted && (
+                resolvedExecLookup(peerPID).map(Self.isAppleSystemNetworkHelperPath) ?? false
+            )
+        }
+        guard admitted else {
+            return false
+        }
+        if isAppleHelper {
+            cachedDynamicHelperPIDs.withLock { list in
+                list.removeAll { $0 == peerPID }
+                list.insert(peerPID, at: 0)
+                if list.count > maxCachedDynamicHelperPIDs {
+                    list.removeLast(list.count - maxCachedDynamicHelperPIDs)
+                }
             }
         }
         return true
     }
 
     var currentCachedDynamicHelperPIDs: [pid_t] {
-        cachedDynamicHelperPIDs
+        cachedDynamicHelperPIDs.withLock { $0 }
     }
 
     private static func findSameUIDPeerPID(peerPort: UInt16, listenPort: UInt16) -> pid_t? {
@@ -943,6 +1256,67 @@ public actor LocalMITMProxyServer {
         return false
     }
 
+    private nonisolated func cachedExecutableInfo(for pid: pid_t) -> CachedPIDExecInfo? {
+        var bsdInfo = proc_bsdinfo()
+        let bsdSize = proc_pidinfo(
+            pid,
+            PROC_PIDTBSDINFO,
+            0,
+            &bsdInfo,
+            Int32(MemoryLayout<proc_bsdinfo>.size)
+        )
+        let pidKey: PIDIdentityKey? = bsdSize == Int32(MemoryLayout<proc_bsdinfo>.size)
+            ? PIDIdentityKey(pid: pid, startSec: bsdInfo.pbi_start_tvsec, startUSec: bsdInfo.pbi_start_tvusec)
+            : nil
+
+        if let pidKey, let hit = pidExecCache.withLock({ $0[pidKey] }) {
+            return hit
+        }
+        guard let execPath = Self.executablePath(for: pid) else { return nil }
+        let standardized = URL(fileURLWithPath: execPath).standardizedFileURL.path
+        let resolved = URL(fileURLWithPath: execPath).resolvingSymlinksInPath().standardizedFileURL.path
+        let isAppleHelper = [standardized, resolved].contains { path in
+            (path.hasPrefix("/System/") && path.hasSuffix("/com.apple.WebKit.Networking"))
+                || path == "/usr/libexec/nsurlsessiond"
+        }
+        let info = CachedPIDExecInfo(
+            execPath: execPath,
+            standardizedPath: standardized,
+            resolvedPath: resolved,
+            isAppleHelper: isAppleHelper
+        )
+        if let pidKey {
+            pidExecCache.withLock { cache in
+                if cache.count >= 256, let victim = cache.keys.first {
+                    cache.removeValue(forKey: victim)
+                }
+                cache[pidKey] = info
+            }
+        }
+        return info
+    }
+
+    private nonisolated func shouldAdmitDynamicPeerCached(
+        peerPID: pid_t,
+        bundlePrefixes: [String],
+        responsiblePIDLookup: (pid_t) -> pid_t?
+    ) -> Bool {
+        guard let info = cachedExecutableInfo(for: peerPID) else { return false }
+        if bundlePrefixes.contains(where: { info.standardizedPath.hasPrefix($0) || info.resolvedPath.hasPrefix($0) }) {
+            return true
+        }
+        if info.isAppleHelper,
+           let respPID = responsiblePIDLookup(peerPID),
+           respPID > 0,
+           let respInfo = cachedExecutableInfo(for: respPID),
+           bundlePrefixes.contains(where: {
+               respInfo.standardizedPath.hasPrefix($0) || respInfo.resolvedPath.hasPrefix($0)
+           }) {
+            return true
+        }
+        return false
+    }
+
     private static func executablePath(for pid: pid_t) -> String? {
         var buffer = [CChar](repeating: 0, count: 4096)
         let len = proc_pidpath(pid, &buffer, UInt32(buffer.count))
@@ -956,13 +1330,20 @@ public actor LocalMITMProxyServer {
         ownsLocalTCPPort port: UInt16,
         connectedToPort remotePort: UInt16 = 0
     ) -> Bool {
-        let estimatedSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        guard estimatedSize > 0 else { return false }
         let fdInfoSize = MemoryLayout<proc_fdinfo>.stride
-        let count = Int(estimatedSize) / fdInfoSize + 16
-        var fdInfos = [proc_fdinfo](repeating: proc_fdinfo(), count: count)
-        let actualSize = fdInfos.withUnsafeMutableBytes { raw -> Int32 in
+        var fdInfos = [proc_fdinfo](repeating: proc_fdinfo(), count: 256)
+        var actualSize = fdInfos.withUnsafeMutableBytes { raw -> Int32 in
             proc_pidinfo(pid, PROC_PIDLISTFDS, 0, raw.baseAddress, Int32(raw.count))
+        }
+        if actualSize >= Int32(fdInfos.count * fdInfoSize) {
+            let estimatedSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            if estimatedSize > actualSize {
+                let count = Int(estimatedSize) / fdInfoSize + 32
+                fdInfos = [proc_fdinfo](repeating: proc_fdinfo(), count: count)
+                actualSize = fdInfos.withUnsafeMutableBytes { raw -> Int32 in
+                    proc_pidinfo(pid, PROC_PIDLISTFDS, 0, raw.baseAddress, Int32(raw.count))
+                }
+            }
         }
         guard actualSize > 0 else { return false }
         let fdCount = Int(actualSize) / fdInfoSize
@@ -993,21 +1374,26 @@ public actor LocalMITMProxyServer {
         return false
     }
 
-    private func isBlockedLoopbackOrSelfTarget(host: String, port: Int) -> String? {
+    private nonisolated func isBlockedLoopbackOrSelfTarget(
+        host: String,
+        port: Int,
+        snapshot: RuntimeSnapshot
+    ) -> String? {
         guard port > 0, port <= 65_535 else { return nil }
-        let resolvedHost = config.hostOverrides[host.lowercased()] ?? host
+        let lowerHost = host.lowercased()
+        let resolvedHost = snapshot.config.hostOverrides[lowerHost] ?? host
         let isHostLoopback = Self.isLoopbackHost(host)
         let isResolvedLoopback = Self.isLoopbackHost(resolvedHost)
         if isHostLoopback || isResolvedLoopback {
             let targetPort = UInt16(port)
-            if boundListenPort > 0 && targetPort == boundListenPort {
+            if snapshot.boundListenPort > 0 && targetPort == snapshot.boundListenPort {
                 return "Blocked self-proxy loop"
             }
-            if terminators.values.contains(where: { $0.port == targetPort }) {
+            if snapshot.terminatorPorts.contains(targetPort) {
                 return "Blocked self-proxy loop"
             }
         }
-        if config.blockLoopbackTargets && config.hostOverrides[host.lowercased()] == nil {
+        if snapshot.config.blockLoopbackTargets && snapshot.config.hostOverrides[lowerHost] == nil {
             if Self.isBlockedSSRFTargetIP(host) || Self.isBlockedSSRFTargetIP(resolvedHost) {
                 return "Blocked loopback or private SSRF destination"
             }
@@ -1015,20 +1401,21 @@ public actor LocalMITMProxyServer {
         return nil
     }
 
-    private func handleProxyClient(_ connection: NWConnection) async {
+    private nonisolated func handleProxyClient(_ connection: NWConnection) async {
         let stream = BufferedConnection(connection: connection)
         let connectStart = ContinuousClock.now
         var activeConnectTarget: (host: String, port: Int)?
         do {
             while !Task.isCancelled {
                 guard let headerData = try await stream.readHeaderBlock(),
-                      let req = parseHTTPRequestHead(headerData) else {
+                      let req = Self.parseHTTPRequestHead(headerData) else {
                     return
                 }
+                let snapshot = runtimeSnapshot.withLock { $0 }
 
                 if !Self.isProxyAuthorizationValid(
                     headers: req.headers,
-                    requiredToken: config.requiredProxyAuthToken
+                    requiredToken: snapshot.config.requiredProxyAuthToken
                 ) {
                     let resp = Data(
                         (
@@ -1056,7 +1443,7 @@ public actor LocalMITMProxyServer {
                         try? await stream.writeAll(resp)
                         return
                     }
-                    if let blockReason = isBlockedLoopbackOrSelfTarget(host: host, port: port) {
+                    if let blockReason = isBlockedLoopbackOrSelfTarget(host: host, port: port, snapshot: snapshot) {
                         let resp = Self.simpleResponse(
                             code: 403,
                             reason: "Forbidden",
@@ -1065,7 +1452,7 @@ public actor LocalMITMProxyServer {
                         try? await stream.writeAll(resp)
                         let authorityHost = Self.formatAuthorityHost(host)
                         captureStore.append(MITMCaptureEntry(
-                            bundleID: config.bundleID,
+                            bundleID: snapshot.config.bundleID,
                             method: "CONNECT",
                             scheme: "https",
                             host: host,
@@ -1080,12 +1467,11 @@ public actor LocalMITMProxyServer {
                         return
                     }
                     activeConnectTarget = (host, port)
-                    let currentConfig = config
-                    let mitmScope = cachedRuleEngine.evaluateMITMScope(
+                    let mitmScope = snapshot.ruleEngine.evaluateMITMScope(
                         host: host,
                         urlString: nil,
-                        mitmAllHosts: currentConfig.mitmAllHosts,
-                        legacyPatterns: currentConfig.mitmHostPatterns
+                        mitmAllHosts: snapshot.config.mitmAllHosts,
+                        legacyPatterns: snapshot.config.mitmHostPatterns
                     )
                     if mitmScope.decrypt {
                         try await handleCONNECTMITM(
@@ -1097,7 +1483,8 @@ public actor LocalMITMProxyServer {
                         try await handleCONNECTTunnel(
                             host: host,
                             port: port,
-                            clientStream: stream
+                            clientStream: stream,
+                            snapshot: snapshot
                         )
                     }
                     return
@@ -1106,19 +1493,20 @@ public actor LocalMITMProxyServer {
                 if Self.shouldSend100Continue(headers: req.headerMap) {
                     try await stream.writeAll(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
                 }
-                let keepAlive = await handlePlainHTTPRequest(req, clientStream: stream)
+                let keepAlive = await handlePlainHTTPRequest(req, clientStream: stream, snapshot: snapshot)
                 if !keepAlive {
                     return
                 }
             }
         } catch {
             if let target = activeConnectTarget {
+                let bundleID = runtimeSnapshot.withLock { $0.config.bundleID }
                 let portSuffix = target.port == 443 ? "" : ":\(target.port)"
                 let authorityHost = Self.formatAuthorityHost(target.host)
                 let errMsg = error.localizedDescription
                 try? await stream.writeAll(Self.simpleResponse(code: 502, reason: "Bad Gateway", body: errMsg))
                 captureStore.append(MITMCaptureEntry(
-                    bundleID: config.bundleID,
+                    bundleID: bundleID,
                     method: "CONNECT",
                     scheme: "https",
                     host: target.host,
@@ -1134,17 +1522,18 @@ public actor LocalMITMProxyServer {
         }
     }
 
-    private func handleCONNECTTunnel(
+    private nonisolated func handleCONNECTTunnel(
         host: String,
         port: Int,
-        clientStream: BufferedConnection
+        clientStream: BufferedConnection,
+        snapshot: RuntimeSnapshot
     ) async throws {
         let start = ContinuousClock.now
-        let currentConfig = config
+        let currentConfig = snapshot.config
         let authorityHost = Self.formatAuthorityHost(host)
         let fullURL = "https://\(authorityHost)\(port == 443 ? "" : ":\(port)")/"
         if currentConfig.enableNetworkRules {
-            let attr = cachedRuleEngine.evaluateHostForTunnelWithAttribution(host: host)
+            let attr = snapshot.ruleEngine.evaluateHostForTunnelWithAttribution(host: host)
             if case .block = attr.decision {
                 let forbidden = Self.simpleResponse(code: 403, reason: "Forbidden", body: "Blocked by MacOver")
                 try await clientStream.writeAll(forbidden)
@@ -1170,14 +1559,13 @@ public actor LocalMITMProxyServer {
         let upstream = try await connectTCP(
             targetHost: host,
             connectHost: connectHost,
-            port: UInt16(clamping: port)
+            port: UInt16(clamping: port),
+            snapshot: snapshot
         )
         let upstreamToken = UUID()
-        activeConnections[upstreamToken] = upstream
         registerShutdownConnection(upstream, token: upstreamToken)
         defer {
             upstream.cancel()
-            activeConnections.removeValue(forKey: upstreamToken)
             unregisterShutdownConnection(token: upstreamToken)
         }
 
@@ -1212,13 +1600,15 @@ public actor LocalMITMProxyServer {
         let cacheKey = "\(host.lowercased()):\(port)"
         let terminatorPort = try await getOrCreateTerminator(host: host, upstreamPort: port)
         activeTerminatorHandshakes[cacheKey, default: 0] += 1
+        let snapshot = runtimeSnapshot.withLock { $0 }
         let bridgeConn: NWConnection
         do {
             bridgeConn = try await connectTCP(
                 targetHost: "127.0.0.1",
                 connectHost: "127.0.0.1",
                 port: terminatorPort,
-                allowInternalTerminator: true
+                allowInternalTerminator: true,
+                snapshot: snapshot
             )
         } catch {
             releaseTerminatorHandshake(cacheKey: cacheKey)
@@ -1226,11 +1616,15 @@ public actor LocalMITMProxyServer {
         }
         releaseTerminatorHandshake(cacheKey: cacheKey)
         let bridgeToken = UUID()
-        activeConnections[bridgeToken] = bridgeConn
         registerShutdownConnection(bridgeConn, token: bridgeToken)
+        let bridgePortKey: UInt32? = bridgeConn.currentPath?.localEndpoint.flatMap {
+            Self.extractLoopbackPeerPort(from: $0)
+        }.map { (UInt32($0) << 16) | UInt32(terminatorPort) }
         defer {
+            if let bridgePortKey {
+                internalBridgePorts.withLock { _ = $0.remove(bridgePortKey) }
+            }
             bridgeConn.cancel()
-            activeConnections.removeValue(forKey: bridgeToken)
             unregisterShutdownConnection(token: bridgeToken)
         }
 
@@ -1276,19 +1670,33 @@ public actor LocalMITMProxyServer {
             params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
 
             let selfPID = getpid()
+            let boundTerminatorPort = Mutex<UInt16>(0)
             let termListener = try NWListener(using: params)
             termListener.newConnectionHandler = { [weak server = self] tlsConn in
-                guard let server,
-                      Self.isLoopbackPeerOwnedByAnyPID(
-                          endpoint: tlsConn.endpoint,
-                          targetPIDs: [selfPID]
-                      ) else {
+                guard let server else {
                     tlsConn.cancel()
                     return
                 }
-                Task {
-                    await server.handleDecryptedHTTPSConnection(tlsConn, targetHost: host, targetPort: upstreamPort)
+                let termPort = boundTerminatorPort.withLock { $0 }
+                var admitted = false
+                if let peerPort = Self.extractLoopbackPeerPort(from: tlsConn.endpoint) {
+                    if termPort > 0 {
+                        let key = (UInt32(peerPort) << 16) | UInt32(termPort)
+                        admitted = server.internalBridgePorts.withLock { $0.contains(key) }
+                    }
+                    if !admitted {
+                        admitted = Self.isLoopbackPeerOwnedByAnyPID(
+                            endpoint: tlsConn.endpoint,
+                            targetPIDs: [selfPID],
+                            listenPort: termPort
+                        )
+                    }
                 }
+                guard admitted else {
+                    tlsConn.cancel()
+                    return
+                }
+                server.handleDecryptedHTTPSConnection(tlsConn, targetHost: host, targetPort: upstreamPort)
             }
 
             let boundPort: UInt16
@@ -1311,6 +1719,7 @@ public actor LocalMITMProxyServer {
                             switch state {
                             case .ready:
                                 if let port = termListener.port?.rawValue {
+                                    boundTerminatorPort.withLock { $0 = port }
                                     continuation.resume(returning: port)
                                 } else {
                                     let err = MITMProxyError.failedToStartListener("Missing TLS terminator port")
@@ -1371,18 +1780,19 @@ public actor LocalMITMProxyServer {
                 unregisterShutdownListener(token: entry.token)
             }
         }
+        let portSet = Set(terminators.values.map(\.port))
+        runtimeSnapshot.withLock { $0.terminatorPorts = portSet }
         return port
     }
 
-    private func handleDecryptedHTTPSConnection(
+    private nonisolated func handleDecryptedHTTPSConnection(
         _ connection: NWConnection,
         targetHost: String,
         targetPort: Int
     ) {
         let token = UUID()
-        activeConnections[token] = connection
         registerShutdownConnection(connection, token: token)
-        let bundleID = config.bundleID
+        let bundleID = runtimeSnapshot.withLock { $0.config.bundleID }
         let store = captureStore
         let didReceiveRequest = Mutex(false)
         let loggedHandshakeError = Mutex(false)
@@ -1429,13 +1839,13 @@ public actor LocalMITMProxyServer {
             defer {
                 logTLSErrorIfNeeded("TLS handshake aborted before HTTP request")
                 connection.cancel()
-                Task { self.removeConnection(token: token) }
+                self.unregisterShutdownConnection(token: token)
             }
             let stream = BufferedConnection(connection: connection)
             while !Task.isCancelled {
                 do {
                     guard let headerData = try await stream.readHeaderBlock(),
-                          let head = parseHTTPRequestHead(headerData) else {
+                          let head = Self.parseHTTPRequestHead(headerData) else {
                         logTLSErrorIfNeeded("TLS connection closed before HTTP request")
                         break
                     }
@@ -1449,6 +1859,7 @@ public actor LocalMITMProxyServer {
                     if Self.shouldSend100Continue(headers: head.headerMap) {
                         try await stream.writeAll(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
                     }
+                    let snapshot = runtimeSnapshot.withLock { $0 }
                     let keepAlive = await forwardSingleRequest(
                         head,
                         target: ForwardTarget(
@@ -1458,7 +1869,8 @@ public actor LocalMITMProxyServer {
                             useTLS: true,
                             dispositionOnSuccess: .decrypted
                         ),
-                        clientStream: stream
+                        clientStream: stream,
+                        snapshot: snapshot
                     )
                     if !keepAlive { break }
                 } catch {
@@ -1470,9 +1882,10 @@ public actor LocalMITMProxyServer {
     }
 
     @discardableResult
-    private func handlePlainHTTPRequest(
+    private nonisolated func handlePlainHTTPRequest(
         _ req: ParsedHTTPRequestHead,
-        clientStream: BufferedConnection
+        clientStream: BufferedConnection,
+        snapshot: RuntimeSnapshot
     ) async -> Bool {
         let parsed = Self.resolvePlainHTTPTarget(req.target, headers: req.headerMap)
         if parsed.host.isEmpty || parsed.port <= 0 || parsed.port > 65_535 {
@@ -1482,13 +1895,13 @@ public actor LocalMITMProxyServer {
             return false
         }
         let useTLS = parsed.scheme == "https"
-        if let blockReason = isBlockedLoopbackOrSelfTarget(host: parsed.host, port: parsed.port) {
+        if let blockReason = isBlockedLoopbackOrSelfTarget(host: parsed.host, port: parsed.port, snapshot: snapshot) {
             try? await clientStream.writeAll(
                 Self.simpleResponse(code: 403, reason: "Forbidden", body: blockReason)
             )
             let authorityHost = Self.formatAuthorityHost(parsed.host)
             captureStore.append(MITMCaptureEntry(
-                bundleID: config.bundleID,
+                bundleID: snapshot.config.bundleID,
                 method: req.method,
                 scheme: parsed.scheme,
                 host: parsed.host,
@@ -1518,7 +1931,8 @@ public actor LocalMITMProxyServer {
                 useTLS: useTLS,
                 dispositionOnSuccess: .forwarded
             ),
-            clientStream: clientStream
+            clientStream: clientStream,
+            snapshot: snapshot
         )
     }
 
@@ -1531,10 +1945,11 @@ public actor LocalMITMProxyServer {
     }
 
     @discardableResult
-    private func forwardSingleRequest(
+    private nonisolated func forwardSingleRequest(
         _ req: ParsedHTTPRequestHead,
         target: ForwardTarget,
-        clientStream: BufferedConnection
+        clientStream: BufferedConnection,
+        snapshot: RuntimeSnapshot
     ) async -> Bool {
         let scheme = target.scheme
         let host = target.host
@@ -1542,7 +1957,7 @@ public actor LocalMITMProxyServer {
         let useTLS = target.useTLS
         let dispositionOnSuccess = target.dispositionOnSuccess
         let clockStart = ContinuousClock.now
-        let currentConfig = config
+        let currentConfig = snapshot.config
         let defaultPort = useTLS ? 443 : 80
         let portSuffix = port == defaultPort ? "" : ":\(port)"
         let authorityHost = Self.formatAuthorityHost(host)
@@ -1561,7 +1976,7 @@ public actor LocalMITMProxyServer {
         }
 
         if currentConfig.enableNetworkRules {
-            let attr = cachedRuleEngine.evaluateWithAttribution(host: host, urlString: fullURL)
+            let attr = snapshot.ruleEngine.evaluateWithAttribution(host: host, urlString: fullURL)
             if case let .block(action) = attr.decision {
                 let capturedReq = await Self.drainRequestBodyBestEffort(
                     framing: reqFraming,
@@ -1595,11 +2010,18 @@ public actor LocalMITMProxyServer {
                     contentType = "text/plain"
                     disposition = .blocked
                 }
+                let canReuse = Self.canReuseAfterSyntheticResponse(
+                    clientKeepAlive: clientKeepAlive,
+                    framing: reqFraming,
+                    drainedSuccessfully: capturedReq != nil
+                )
                 let rawResp = Self.simpleResponse(
                     code: statusCode,
                     reason: reason,
                     contentType: contentType,
-                    body: bodyText
+                    body: bodyText,
+                    method: req.method,
+                    keepAlive: canReuse
                 )
                 let reqEstBytes = req.method.utf8.count + fullURL.utf8.count + (capturedReq?.totalBytes ?? 0)
                 captureStore.recordTxBytes(UInt64(reqEstBytes))
@@ -1624,18 +2046,19 @@ public actor LocalMITMProxyServer {
                     matchedRule: attr.matchedRule,
                     matchedRuleIndex: attr.matchedRuleIndex
                 ))
-                return false
+                return canReuse
             }
         }
 
         let rewriteLimit = max(1024, currentConfig.rewriteBufferLimit)
-        let plan = cachedRewriteEngine.planRequest(
+        let plan = snapshot.rewriteEngine.planRequest(
             method: req.method,
             scheme: scheme,
             host: host,
             port: port,
             urlString: fullURL,
-            headers: req.headers
+            headers: req.headers,
+            existingHeaderMap: req.headerMap
         )
         if plan.totalDelayMs > 0 {
             try? await Task.sleep(for: .milliseconds(plan.totalDelayMs))
@@ -1675,7 +2098,18 @@ public actor LocalMITMProxyServer {
                 case let .httpStatus(code):
                     let reason = Self.reasonPhrase(for: code)
                     let msg = "Injected fault: HTTP \(code) \(reason)"
-                    let rawResp = Self.simpleResponse(code: code, reason: reason, body: msg)
+                    let canReuse = Self.canReuseAfterSyntheticResponse(
+                        clientKeepAlive: clientKeepAlive,
+                        framing: reqFraming,
+                        drainedSuccessfully: capturedReq != nil
+                    )
+                    let rawResp = Self.simpleResponse(
+                        code: code,
+                        reason: reason,
+                        body: msg,
+                        method: req.method,
+                        keepAlive: canReuse
+                    )
                     captureStore.recordRxBytes(UInt64(rawResp.count))
                     try? await clientStream.writeAll(rawResp)
                     captureStore.append(MITMCaptureEntry(
@@ -1696,7 +2130,7 @@ public actor LocalMITMProxyServer {
                         disposition: .rewritten,
                         appliedMutations: plan.mutations
                     ))
-                    return false
+                    return canReuse
                 }
             }
 
@@ -1709,10 +2143,17 @@ public actor LocalMITMProxyServer {
                 if !respHeaders.contains(where: { $0.name.lowercased() == "content-type" }) {
                     respHeaders.append(("Content-Type", "application/json; charset=utf-8"))
                 }
+                let canReuse = Self.canReuseAfterSyntheticResponse(
+                    clientKeepAlive: clientKeepAlive,
+                    framing: reqFraming,
+                    drainedSuccessfully: capturedReq != nil
+                )
                 let rawResp = Self.serializeSyntheticResponse(
                     statusCode: mock.statusCode,
                     headers: respHeaders,
-                    body: mock.body
+                    body: mock.body,
+                    method: req.method,
+                    keepAlive: canReuse
                 )
                 captureStore.recordRxBytes(UInt64(rawResp.count))
                 try? await clientStream.writeAll(rawResp)
@@ -1734,7 +2175,7 @@ public actor LocalMITMProxyServer {
                     disposition: .mocked,
                     appliedMutations: plan.mutations
                 ))
-                return false
+                return canReuse
             }
 
             if let redir = plan.redirect {
@@ -1743,10 +2184,17 @@ public actor LocalMITMProxyServer {
                     ("Location", safeLocation),
                     ("Content-Type", "text/plain")
                 ]
+                let canReuse = Self.canReuseAfterSyntheticResponse(
+                    clientKeepAlive: clientKeepAlive,
+                    framing: reqFraming,
+                    drainedSuccessfully: capturedReq != nil
+                )
                 let rawResp = Self.serializeSyntheticResponse(
                     statusCode: redir.statusCode,
                     headers: redirHeaders,
-                    body: Data()
+                    body: Data(),
+                    method: req.method,
+                    keepAlive: canReuse
                 )
                 captureStore.recordRxBytes(UInt64(rawResp.count))
                 try? await clientStream.writeAll(rawResp)
@@ -1768,7 +2216,7 @@ public actor LocalMITMProxyServer {
                     disposition: .redirected,
                     appliedMutations: plan.mutations
                 ))
-                return false
+                return canReuse
             }
         }
 
@@ -1859,7 +2307,11 @@ public actor LocalMITMProxyServer {
                 ))
                 return false
             }
-            if let blockReason = isBlockedLoopbackOrSelfTarget(host: effectiveHost, port: effectivePort) {
+            if let blockReason = isBlockedLoopbackOrSelfTarget(
+                host: effectiveHost,
+                port: effectivePort,
+                snapshot: snapshot
+            ) {
                 let capturedReq = await Self.drainRequestBodyBestEffort(
                     framing: reqFraming,
                     stream: clientStream,
@@ -1899,7 +2351,15 @@ public actor LocalMITMProxyServer {
         let didWriteResponseHead = Mutex(false)
         var capturedReqSummary = StreamCaptureSummary(data: Data(), truncated: false, totalBytes: 0)
         var reqBodyModified = false
-        var effectiveReqMap = NetworkRewriteEngine.headerMap(from: effectiveReqHeaders)
+        var effectiveReqMap: [String: String]
+        if plan.headersModified || plan.mapRemoteTarget != nil {
+            effectiveReqMap = NetworkRewriteEngine.headerMap(from: effectiveReqHeaders)
+        } else {
+            effectiveReqMap = req.headerMap
+        }
+
+        let isWebSocketUpgrade = req.headers.contains { $0.name.lowercased() == "upgrade" }
+            && Self.connectionTokens(from: req.headers).contains("upgrade")
 
         var upstreamConn: NWConnection?
         var upstreamConnToken: UUID?
@@ -1907,7 +2367,6 @@ public actor LocalMITMProxyServer {
         defer {
             upstreamConn?.cancel()
             if let token = upstreamConnToken {
-                activeConnections.removeValue(forKey: token)
                 unregisterShutdownConnection(token: token)
             }
         }
@@ -1915,6 +2374,8 @@ public actor LocalMITMProxyServer {
         do {
             var bufferedReqResult: (body: Data, framing: HTTPBodyFraming)?
             var reqStreamedToUpstream = false
+            let connectHost = currentConfig.hostOverrides[effectiveHost.lowercased()] ?? effectiveHost
+            let effectivePortU16 = UInt16(clamping: effectivePort)
 
             if plan.needsRequestBodyBuffering, Self.canBufferBody(framing: reqFraming, limit: rewriteLimit) {
                 switch reqFraming {
@@ -1927,36 +2388,29 @@ public actor LocalMITMProxyServer {
                             truncated: rawData.count > captureLimit,
                             totalBytes: rawData.count
                         )
-                        let bodyOut = cachedRewriteEngine.applyRequestBodyMutations(
+                        let bodyOut = snapshot.rewriteEngine.applyRequestBodyMutations(
                             rawBody: rawData,
                             headers: effectiveReqHeaders,
                             rules: plan.requestBodyRules
                         )
                         effectiveReqHeaders = bodyOut.headers
-                        effectiveReqMap = NetworkRewriteEngine.headerMap(from: effectiveReqHeaders)
+                        if bodyOut.modified {
+                            effectiveReqMap = NetworkRewriteEngine.headerMap(from: effectiveReqHeaders)
+                        }
                         reqBodyModified = bodyOut.modified
                         allMutations.append(contentsOf: bodyOut.mutations)
                         bufferedReqResult = (bodyOut.body, .contentLength(bodyOut.body.count))
                     case let .overflow(bufferedPrefix, nextChunkSize):
-                        let connectHost = currentConfig.hostOverrides[effectiveHost.lowercased()] ?? effectiveHost
-                        let conn: NWConnection
-                        if effectiveUseTLS {
-                            conn = try await connectTLS(
-                                targetHost: effectiveHost,
-                                connectHost: connectHost,
-                                sniHost: effectiveHost,
-                                port: UInt16(clamping: effectivePort)
-                            )
-                        } else {
-                            conn = try await connectTCP(
-                                targetHost: effectiveHost,
-                                connectHost: connectHost,
-                                port: UInt16(clamping: effectivePort)
-                            )
-                        }
+                        let dialSpec = UpstreamDialSpec(
+                            targetHost: effectiveHost,
+                            connectHost: connectHost,
+                            sniHost: effectiveHost,
+                            port: effectivePortU16,
+                            useTLS: effectiveUseTLS
+                        )
+                        let conn = try await dialUpstreamConnection(dialSpec, snapshot: snapshot)
                         let token = UUID()
                         upstreamConnToken = token
-                        activeConnections[token] = conn
                         registerShutdownConnection(conn, token: token)
                         upstreamConn = conn
                         let upStream = BufferedConnection(connection: conn)
@@ -1995,13 +2449,15 @@ public actor LocalMITMProxyServer {
                     )
                     capturedReqSummary = rawSummary
                     if !rawSummary.truncated {
-                        let bodyOut = cachedRewriteEngine.applyRequestBodyMutations(
+                        let bodyOut = snapshot.rewriteEngine.applyRequestBodyMutations(
                             rawBody: rawSummary.data,
                             headers: effectiveReqHeaders,
                             rules: plan.requestBodyRules
                         )
                         effectiveReqHeaders = bodyOut.headers
-                        effectiveReqMap = NetworkRewriteEngine.headerMap(from: effectiveReqHeaders)
+                        if bodyOut.modified {
+                            effectiveReqMap = NetworkRewriteEngine.headerMap(from: effectiveReqHeaders)
+                        }
                         reqBodyModified = bodyOut.modified
                         allMutations.append(contentsOf: bodyOut.mutations)
                         bufferedReqResult = (bodyOut.body, .contentLength(bodyOut.body.count))
@@ -2013,35 +2469,52 @@ public actor LocalMITMProxyServer {
                 bufferedReqResult = nil
             }
 
-            if upstreamStream == nil {
-                let connectHost = currentConfig.hostOverrides[effectiveHost.lowercased()] ?? effectiveHost
-                let conn: NWConnection
-                if effectiveUseTLS {
-                    conn = try await connectTLS(
-                        targetHost: effectiveHost,
-                        connectHost: connectHost,
-                        sniHost: effectiveHost,
-                        port: UInt16(clamping: effectivePort)
-                    )
+            let upstreamDialSpec = UpstreamDialSpec(
+                targetHost: effectiveHost,
+                connectHost: connectHost,
+                sniHost: effectiveHost,
+                port: effectivePortU16,
+                useTLS: effectiveUseTLS
+            )
+            let poolKey = Self.makeUpstreamPoolKey(upstreamDialSpec, snapshot: snapshot)
+
+            let smallPoolBodyLimit = 65_536
+            if !reqStreamedToUpstream && !isWebSocketUpgrade && bufferedReqResult == nil,
+               case let .contentLength(len) = reqFraming,
+               len <= smallPoolBodyLimit,
+               hasPooledUpstream(for: poolKey) {
+                if len == 0 {
+                    bufferedReqResult = (Data(), .contentLength(0))
                 } else {
-                    conn = try await connectTCP(
-                        targetHost: effectiveHost,
-                        connectHost: connectHost,
-                        port: UInt16(clamping: effectivePort)
+                    let bodyData = try await clientStream.readExact(count: len)
+                    capturedReqSummary = StreamCaptureSummary(
+                        data: bodyData.count <= captureLimit ? bodyData : Data(bodyData.prefix(captureLimit)),
+                        truncated: bodyData.count > captureLimit,
+                        totalBytes: bodyData.count
                     )
+                    bufferedReqResult = (bodyData, .contentLength(len))
                 }
-                let token = UUID()
-                upstreamConnToken = token
-                activeConnections[token] = conn
-                registerShutdownConnection(conn, token: token)
-                upstreamConn = conn
-                upstreamStream = BufferedConnection(connection: conn)
-            }
-            guard let upstreamConn, let upstreamStream else {
-                throw MITMProxyError.upstreamConnectionFailed("Missing upstream connection")
             }
 
-            if !reqStreamedToUpstream {
+            let methodUpper = req.method.uppercased()
+            let isIdempotentMethod = methodUpper == "GET"
+                || methodUpper == "HEAD"
+                || methodUpper == "OPTIONS"
+                || methodUpper == "TRACE"
+            let allowPooledCheckout = !isWebSocketUpgrade
+                && isIdempotentMethod
+                && (bufferedReqResult != nil || reqFraming == .none)
+            let allowRetry = isIdempotentMethod
+            let poolIdleTTL: Duration = .seconds(20)
+            var respHead: ParsedHTTPResponseHead?
+
+            if !reqStreamedToUpstream,
+               allowPooledCheckout,
+               let pooled = checkoutPooledUpstream(for: poolKey, maxIdleTTL: poolIdleTTL) {
+                upstreamConn = pooled.conn
+                upstreamConnToken = pooled.token
+                upstreamStream = pooled.stream
+
                 let effectiveHead = ParsedHTTPRequestHead(
                     method: req.method,
                     target: effectivePath,
@@ -2056,34 +2529,148 @@ public actor LocalMITMProxyServer {
                     path: effectivePath,
                     framing: bufferedReqResult?.framing ?? reqFraming
                 )
+                var wroteInterimToClient = false
+                do {
+                    if let bufferedReq = bufferedReqResult {
+                        var fullWire = wireHead
+                        if !bufferedReq.body.isEmpty {
+                            fullWire.append(bufferedReq.body)
+                        }
+                        try await pooled.stream.writeAll(fullWire)
+                    } else {
+                        try await pooled.stream.writeAll(wireHead)
+                    }
+                    while true {
+                        guard let respHeadData = try await pooled.stream.readHeaderBlock(),
+                              let parsed = Self.parseHTTPResponseHead(respHeadData) else {
+                            throw MITMProxyError.upstreamConnectionFailed(
+                                "Pooled upstream closed before response from \(effectiveHost)"
+                            )
+                        }
+                        if (100..<200).contains(parsed.statusCode) && parsed.statusCode != 101 {
+                            if parsed.statusCode != 100 {
+                                let interimWire = Self.serializeResponseHeadForClient(
+                                    parsed,
+                                    method: req.method,
+                                    framing: .none
+                                )
+                                captureStore.recordRxBytes(UInt64(interimWire.count))
+                                try await clientStream.writeAll(interimWire)
+                                wroteInterimToClient = true
+                            }
+                            continue
+                        }
+                        respHead = parsed
+                        captureStore.recordTxBytes(UInt64(wireHead.count + (bufferedReqResult?.body.count ?? 0)))
+                        break
+                    }
+                } catch {
+                    if error is CancellationError {
+                        throw error
+                    }
+                    if wroteInterimToClient || !allowRetry {
+                        pooled.conn.cancel()
+                        unregisterShutdownConnection(token: pooled.token)
+                        upstreamConn = nil
+                        upstreamConnToken = nil
+                        upstreamStream = nil
+                        throw error
+                    }
+                    pooled.conn.cancel()
+                    unregisterShutdownConnection(token: pooled.token)
+                    upstreamConn = nil
+                    upstreamConnToken = nil
+                    upstreamStream = nil
+                }
+            }
 
-                if let bufferedReq = bufferedReqResult {
-                    var fullWire = wireHead
-                    fullWire.append(bufferedReq.body)
-                    captureStore.recordTxBytes(UInt64(fullWire.count))
-                    try await upstreamStream.writeAll(fullWire)
-                } else {
-                    switch reqFraming {
-                    case .none, .closeDelimited:
-                        captureStore.recordTxBytes(UInt64(wireHead.count))
-                        try await upstreamStream.writeAll(wireHead)
-                    case let .contentLength(len):
-                        capturedReqSummary = try await clientStream.streamFixedLength(
-                            count: len,
-                            to: upstreamStream,
-                            captureLimit: captureLimit,
-                            leadingWirePrefix: wireHead
-                        )
-                        captureStore.recordTxBytes(UInt64(wireHead.count + capturedReqSummary.totalBytes))
-                    case .chunked:
-                        try await upstreamStream.writeAll(wireHead)
-                        capturedReqSummary = try await clientStream.streamChunkedBody(
-                            to: upstreamStream,
-                            captureLimit: captureLimit
-                        )
-                        captureStore.recordTxBytes(UInt64(wireHead.count + capturedReqSummary.totalBytes))
+            if respHead == nil {
+                if upstreamStream == nil {
+                    let conn = try await dialUpstreamConnection(upstreamDialSpec, snapshot: snapshot)
+                    let token = UUID()
+                    upstreamConnToken = token
+                    registerShutdownConnection(conn, token: token)
+                    upstreamConn = conn
+                    upstreamStream = BufferedConnection(connection: conn)
+                }
+                guard let upStream = upstreamStream else {
+                    throw MITMProxyError.upstreamConnectionFailed("Missing upstream connection")
+                }
+
+                if !reqStreamedToUpstream {
+                    let effectiveHead = ParsedHTTPRequestHead(
+                        method: req.method,
+                        target: effectivePath,
+                        version: req.version,
+                        headers: effectiveReqHeaders,
+                        headerMap: effectiveReqMap
+                    )
+                    let wireHead = Self.serializeRequestHeadForUpstream(
+                        effectiveHead,
+                        host: effectiveHost,
+                        portSuffix: effectivePortSuffix,
+                        path: effectivePath,
+                        framing: bufferedReqResult?.framing ?? reqFraming
+                    )
+
+                    if let bufferedReq = bufferedReqResult {
+                        var fullWire = wireHead
+                        if !bufferedReq.body.isEmpty {
+                            fullWire.append(bufferedReq.body)
+                        }
+                        captureStore.recordTxBytes(UInt64(fullWire.count))
+                        try await upStream.writeAll(fullWire)
+                    } else {
+                        switch reqFraming {
+                        case .none, .closeDelimited:
+                            captureStore.recordTxBytes(UInt64(wireHead.count))
+                            try await upStream.writeAll(wireHead)
+                        case let .contentLength(len):
+                            capturedReqSummary = try await clientStream.streamFixedLength(
+                                count: len,
+                                to: upStream,
+                                captureLimit: captureLimit,
+                                leadingWirePrefix: wireHead
+                            )
+                            captureStore.recordTxBytes(UInt64(wireHead.count + capturedReqSummary.totalBytes))
+                        case .chunked:
+                            try await upStream.writeAll(wireHead)
+                            capturedReqSummary = try await clientStream.streamChunkedBody(
+                                to: upStream,
+                                captureLimit: captureLimit
+                            )
+                            captureStore.recordTxBytes(UInt64(wireHead.count + capturedReqSummary.totalBytes))
+                        }
                     }
                 }
+
+                while true {
+                    guard let respHeadData = try await upStream.readHeaderBlock(),
+                          let parsed = Self.parseHTTPResponseHead(respHeadData) else {
+                        throw MITMProxyError.upstreamConnectionFailed("Empty HTTP response from \(effectiveHost)")
+                    }
+                    if (100..<200).contains(parsed.statusCode) && parsed.statusCode != 101 {
+                        if parsed.statusCode != 100 {
+                            let interimWire = Self.serializeResponseHeadForClient(
+                                parsed,
+                                method: req.method,
+                                framing: .none
+                            )
+                            captureStore.recordRxBytes(UInt64(interimWire.count))
+                            try await clientStream.writeAll(interimWire)
+                        }
+                        continue
+                    }
+                    respHead = parsed
+                    break
+                }
+            }
+
+            guard let resolvedUpstreamConn = upstreamConn,
+                  let resolvedUpstreamStream = upstreamStream,
+                  let resolvedUpstreamToken = upstreamConnToken,
+                  let resolvedRespHead = respHead else {
+                throw MITMProxyError.upstreamConnectionFailed("Missing upstream state")
             }
 
             let loggedReqHeaders = (plan.headersModified || reqBodyModified) ? effectiveReqMap : req.headerMap
@@ -2096,31 +2683,13 @@ public actor LocalMITMProxyServer {
                 loggedReqBody = nil
             }
 
-            var respHead: ParsedHTTPResponseHead
-            while true {
-                guard let respHeadData = try await upstreamStream.readHeaderBlock(),
-                      let parsed = parseHTTPResponseHead(respHeadData) else {
-                    throw MITMProxyError.upstreamConnectionFailed("Empty HTTP response from \(effectiveHost)")
-                }
-                if (100..<200).contains(parsed.statusCode) && parsed.statusCode != 101 {
-                    if parsed.statusCode != 100 {
-                        let interimWire = Self.serializeResponseHeadForClient(
-                            parsed,
-                            method: req.method,
-                            framing: .none
-                        )
-                        captureStore.recordRxBytes(UInt64(interimWire.count))
-                        try await clientStream.writeAll(interimWire)
-                    }
-                    continue
-                }
-                respHead = parsed
-                break
-            }
-
-            if respHead.statusCode == 101 {
-                var upgradeWire = Self.serializeResponseHeadForClient(respHead, method: req.method, framing: .none)
-                let upstreamExtra = await upstreamStream.drainRemainder()
+            if resolvedRespHead.statusCode == 101 {
+                var upgradeWire = Self.serializeResponseHeadForClient(
+                    resolvedRespHead,
+                    method: req.method,
+                    framing: .none
+                )
+                let upstreamExtra = await resolvedUpstreamStream.drainRemainder()
                 if !upstreamExtra.isEmpty {
                     upgradeWire.append(upstreamExtra)
                 }
@@ -2141,7 +2710,7 @@ public actor LocalMITMProxyServer {
                     requestBody: loggedReqBody,
                     requestBodyTruncated: capturedReqSummary.truncated,
                     statusCode: 101,
-                    responseHeaders: respHead.headerMap,
+                    responseHeaders: resolvedRespHead.headerMap,
                     responseBody: nil,
                     durationMs: Self.elapsedMs(since: clockStart),
                     disposition: dispositionOnSuccess,
@@ -2152,7 +2721,7 @@ public actor LocalMITMProxyServer {
                 ))
                 await Self.pumpBidirectional(
                     client: clientStream.connection,
-                    upstream: upstreamConn,
+                    upstream: resolvedUpstreamConn,
                     initialUpstreamBytes: await clientStream.drainRemainder(),
                     byteStore: captureStore,
                     wsEntryID: wsEntryID,
@@ -2162,21 +2731,29 @@ public actor LocalMITMProxyServer {
             }
 
             let respFraming = try Self.determineResponseBodyFraming(
-                statusCode: respHead.statusCode,
+                statusCode: resolvedRespHead.statusCode,
                 method: req.method,
-                headers: respHead.headers
+                headers: resolvedRespHead.headers
             )
-            let needsRespBodyRewrite = cachedRewriteEngine.needsResponseBodyBuffering(
+            let matchedRespRules = snapshot.rewriteEngine.matchingResponseRules(
                 method: req.method,
                 host: host,
                 urlString: fullURL,
-                statusCode: respHead.statusCode
+                statusCode: resolvedRespHead.statusCode
             )
+            let needsRespBodyRewrite = matchedRespRules.contains { rule in
+                switch rule.action {
+                case .replaceBody(let phase, _, _, _), .jsonPatchBody(let phase, _):
+                    return phase == .response
+                default:
+                    return false
+                }
+            }
             let canBufferRespBody = needsRespBodyRewrite
                 && Self.canBufferBody(framing: respFraming, limit: rewriteLimit)
 
             let capturedRespSummary: StreamCaptureSummary
-            var finalRespHead = respHead
+            var finalRespHead = resolvedRespHead
             var finalRespFraming = respFraming
             var finalRespBodyForLog: Data?
             var origRespHeaders: [String: String]?
@@ -2185,7 +2762,10 @@ public actor LocalMITMProxyServer {
             if canBufferRespBody {
                 switch respFraming {
                 case .chunked:
-                    let preRead = try await Self.readChunkedUpToLimit(stream: upstreamStream, limit: rewriteLimit)
+                    let preRead = try await Self.readChunkedUpToLimit(
+                        stream: resolvedUpstreamStream,
+                        limit: rewriteLimit
+                    )
                     switch preRead {
                     case let .complete(rawData):
                         capturedRespSummary = StreamCaptureSummary(
@@ -2194,32 +2774,30 @@ public actor LocalMITMProxyServer {
                             totalBytes: rawData.count
                         )
                         var bodyToSend = rawData
-                        let respOut = cachedRewriteEngine.applyResponseMutations(
-                            method: req.method,
-                            host: host,
-                            urlString: fullURL,
-                            statusCode: respHead.statusCode,
-                            headers: respHead.headers,
+                        let respOut = snapshot.rewriteEngine.applyResponseMutations(
+                            matchedRules: matchedRespRules,
+                            headers: resolvedRespHead.headers,
                             rawBody: rawData
                         )
                         if respOut.headersModified || respOut.bodyModified {
                             allMutations.append(contentsOf: respOut.mutations)
                             if respOut.headersModified {
-                                origRespHeaders = respHead.headerMap
+                                origRespHeaders = resolvedRespHead.headerMap
                             }
                             if respOut.bodyModified, let updatedBody = respOut.body {
                                 origRespBody = currentConfig.captureBodies ? rawData : nil
                                 bodyToSend = updatedBody
                             }
                             finalRespHead = ParsedHTTPResponseHead(
-                                statusCode: respHead.statusCode,
-                                reasonPhrase: respHead.reasonPhrase,
-                                version: respHead.version,
+                                statusCode: resolvedRespHead.statusCode,
+                                reasonPhrase: resolvedRespHead.reasonPhrase,
+                                version: resolvedRespHead.version,
                                 headers: respOut.headers,
-                                headerMap: NetworkRewriteEngine.headerMap(from: respOut.headers)
+                                headerMap: respOut.headersModified
+                                    ? NetworkRewriteEngine.headerMap(from: respOut.headers)
+                                    : resolvedRespHead.headerMap
                             )
                         }
-                        // Issue #9: complete de-chunked payload must always be sent with Content-Length.
                         finalRespFraming = .contentLength(bodyToSend.count)
                         let wireRespHead = Self.serializeResponseHeadForClient(
                             finalRespHead,
@@ -2234,21 +2812,18 @@ public actor LocalMITMProxyServer {
                         try await clientStream.writeAll(combined)
                         finalRespBodyForLog = currentConfig.captureBodies ? bodyToSend : nil
                     case let .overflow(bufferedPrefix, nextChunkSize):
-                        let headerRespOut = cachedRewriteEngine.applyResponseMutations(
-                            method: req.method,
-                            host: host,
-                            urlString: fullURL,
-                            statusCode: respHead.statusCode,
-                            headers: respHead.headers,
+                        let headerRespOut = snapshot.rewriteEngine.applyResponseMutations(
+                            matchedRules: matchedRespRules,
+                            headers: resolvedRespHead.headers,
                             rawBody: nil
                         )
                         if headerRespOut.headersModified {
-                            origRespHeaders = respHead.headerMap
+                            origRespHeaders = resolvedRespHead.headerMap
                             allMutations.append(contentsOf: headerRespOut.mutations)
                             finalRespHead = ParsedHTTPResponseHead(
-                                statusCode: respHead.statusCode,
-                                reasonPhrase: respHead.reasonPhrase,
-                                version: respHead.version,
+                                statusCode: resolvedRespHead.statusCode,
+                                reasonPhrase: resolvedRespHead.reasonPhrase,
+                                version: resolvedRespHead.version,
                                 headers: headerRespOut.headers,
                                 headerMap: NetworkRewriteEngine.headerMap(from: headerRespOut.headers)
                             )
@@ -2262,7 +2837,7 @@ public actor LocalMITMProxyServer {
                         didWriteResponseHead.withLock { $0 = true }
                         try await clientStream.writeAll(wireRespHead)
                         let summary = try await Self.forwardChunkedRemainder(
-                            from: upstreamStream,
+                            from: resolvedUpstreamStream,
                             to: clientStream,
                             bufferedPrefix: bufferedPrefix,
                             nextChunkSize: nextChunkSize,
@@ -2274,7 +2849,7 @@ public actor LocalMITMProxyServer {
                     }
                 case .closeDelimited:
                     let preRead = try await Self.readCloseDelimitedUpToLimit(
-                        stream: upstreamStream,
+                        stream: resolvedUpstreamStream,
                         limit: rewriteLimit
                     )
                     switch preRead {
@@ -2285,29 +2860,28 @@ public actor LocalMITMProxyServer {
                             totalBytes: rawData.count
                         )
                         var bodyToSend = rawData
-                        let respOut = cachedRewriteEngine.applyResponseMutations(
-                            method: req.method,
-                            host: host,
-                            urlString: fullURL,
-                            statusCode: respHead.statusCode,
-                            headers: respHead.headers,
+                        let respOut = snapshot.rewriteEngine.applyResponseMutations(
+                            matchedRules: matchedRespRules,
+                            headers: resolvedRespHead.headers,
                             rawBody: rawData
                         )
                         if respOut.headersModified || respOut.bodyModified {
                             allMutations.append(contentsOf: respOut.mutations)
                             if respOut.headersModified {
-                                origRespHeaders = respHead.headerMap
+                                origRespHeaders = resolvedRespHead.headerMap
                             }
                             if respOut.bodyModified, let updatedBody = respOut.body {
                                 origRespBody = currentConfig.captureBodies ? rawData : nil
                                 bodyToSend = updatedBody
                             }
                             finalRespHead = ParsedHTTPResponseHead(
-                                statusCode: respHead.statusCode,
-                                reasonPhrase: respHead.reasonPhrase,
-                                version: respHead.version,
+                                statusCode: resolvedRespHead.statusCode,
+                                reasonPhrase: resolvedRespHead.reasonPhrase,
+                                version: resolvedRespHead.version,
                                 headers: respOut.headers,
-                                headerMap: NetworkRewriteEngine.headerMap(from: respOut.headers)
+                                headerMap: respOut.headersModified
+                                    ? NetworkRewriteEngine.headerMap(from: respOut.headers)
+                                    : resolvedRespHead.headerMap
                             )
                         }
                         finalRespFraming = .contentLength(bodyToSend.count)
@@ -2324,21 +2898,18 @@ public actor LocalMITMProxyServer {
                         try await clientStream.writeAll(combined)
                         finalRespBodyForLog = currentConfig.captureBodies ? bodyToSend : nil
                     case let .overflow(bufferedPrefix):
-                        let headerRespOut = cachedRewriteEngine.applyResponseMutations(
-                            method: req.method,
-                            host: host,
-                            urlString: fullURL,
-                            statusCode: respHead.statusCode,
-                            headers: respHead.headers,
+                        let headerRespOut = snapshot.rewriteEngine.applyResponseMutations(
+                            matchedRules: matchedRespRules,
+                            headers: resolvedRespHead.headers,
                             rawBody: nil
                         )
                         if headerRespOut.headersModified {
-                            origRespHeaders = respHead.headerMap
+                            origRespHeaders = resolvedRespHead.headerMap
                             allMutations.append(contentsOf: headerRespOut.mutations)
                             finalRespHead = ParsedHTTPResponseHead(
-                                statusCode: respHead.statusCode,
-                                reasonPhrase: respHead.reasonPhrase,
-                                version: respHead.version,
+                                statusCode: resolvedRespHead.statusCode,
+                                reasonPhrase: resolvedRespHead.reasonPhrase,
+                                version: resolvedRespHead.version,
                                 headers: headerRespOut.headers,
                                 headerMap: NetworkRewriteEngine.headerMap(from: headerRespOut.headers)
                             )
@@ -2359,7 +2930,7 @@ public actor LocalMITMProxyServer {
                             limit: captureLimit
                         )
                         try await clientStream.writeAll(bufferedPrefix)
-                        let summary = try await upstreamStream.streamUntilEOF(
+                        let summary = try await resolvedUpstreamStream.streamUntilEOF(
                             to: clientStream,
                             captureLimit: captureLimit,
                             initialCaptured: initialCaptured,
@@ -2373,34 +2944,33 @@ public actor LocalMITMProxyServer {
                 default:
                     capturedRespSummary = try await Self.readBufferedBody(
                         framing: respFraming,
-                        stream: upstreamStream,
+                        stream: resolvedUpstreamStream,
                         limit: rewriteLimit
                     )
                     var bodyToSend = capturedRespSummary.data
                     if !capturedRespSummary.truncated {
-                        let respOut = cachedRewriteEngine.applyResponseMutations(
-                            method: req.method,
-                            host: host,
-                            urlString: fullURL,
-                            statusCode: respHead.statusCode,
-                            headers: respHead.headers,
+                        let respOut = snapshot.rewriteEngine.applyResponseMutations(
+                            matchedRules: matchedRespRules,
+                            headers: resolvedRespHead.headers,
                             rawBody: capturedRespSummary.data
                         )
                         if respOut.headersModified || respOut.bodyModified {
                             allMutations.append(contentsOf: respOut.mutations)
                             if respOut.headersModified {
-                                origRespHeaders = respHead.headerMap
+                                origRespHeaders = resolvedRespHead.headerMap
                             }
                             if respOut.bodyModified, let updatedBody = respOut.body {
                                 origRespBody = currentConfig.captureBodies ? capturedRespSummary.data : nil
                                 bodyToSend = updatedBody
                             }
                             finalRespHead = ParsedHTTPResponseHead(
-                                statusCode: respHead.statusCode,
-                                reasonPhrase: respHead.reasonPhrase,
-                                version: respHead.version,
+                                statusCode: resolvedRespHead.statusCode,
+                                reasonPhrase: resolvedRespHead.reasonPhrase,
+                                version: resolvedRespHead.version,
                                 headers: respOut.headers,
-                                headerMap: NetworkRewriteEngine.headerMap(from: respOut.headers)
+                                headerMap: respOut.headersModified
+                                    ? NetworkRewriteEngine.headerMap(from: respOut.headers)
+                                    : resolvedRespHead.headerMap
                             )
                         }
                     }
@@ -2419,24 +2989,23 @@ public actor LocalMITMProxyServer {
                     finalRespBodyForLog = currentConfig.captureBodies ? bodyToSend : nil
                 }
             } else {
-                let headerRespOut = cachedRewriteEngine.applyResponseMutations(
-                    method: req.method,
-                    host: host,
-                    urlString: fullURL,
-                    statusCode: respHead.statusCode,
-                    headers: respHead.headers,
-                    rawBody: nil
-                )
-                if headerRespOut.headersModified {
-                    origRespHeaders = respHead.headerMap
-                    allMutations.append(contentsOf: headerRespOut.mutations)
-                    finalRespHead = ParsedHTTPResponseHead(
-                        statusCode: respHead.statusCode,
-                        reasonPhrase: respHead.reasonPhrase,
-                        version: respHead.version,
-                        headers: headerRespOut.headers,
-                        headerMap: NetworkRewriteEngine.headerMap(from: headerRespOut.headers)
+                if !matchedRespRules.isEmpty {
+                    let headerRespOut = snapshot.rewriteEngine.applyResponseMutations(
+                        matchedRules: matchedRespRules,
+                        headers: resolvedRespHead.headers,
+                        rawBody: nil
                     )
+                    if headerRespOut.headersModified {
+                        origRespHeaders = resolvedRespHead.headerMap
+                        allMutations.append(contentsOf: headerRespOut.mutations)
+                        finalRespHead = ParsedHTTPResponseHead(
+                            statusCode: resolvedRespHead.statusCode,
+                            reasonPhrase: resolvedRespHead.reasonPhrase,
+                            version: resolvedRespHead.version,
+                            headers: headerRespOut.headers,
+                            headerMap: NetworkRewriteEngine.headerMap(from: headerRespOut.headers)
+                        )
+                    }
                 }
                 let wireRespHead = Self.serializeResponseHeadForClient(
                     finalRespHead,
@@ -2451,7 +3020,7 @@ public actor LocalMITMProxyServer {
                     try await clientStream.writeAll(wireRespHead)
                     capturedRespSummary = StreamCaptureSummary(data: Data(), truncated: false, totalBytes: 0)
                 case let .contentLength(len):
-                    capturedRespSummary = try await upstreamStream.streamFixedLength(
+                    capturedRespSummary = try await resolvedUpstreamStream.streamFixedLength(
                         count: len,
                         to: clientStream,
                         captureLimit: captureLimit,
@@ -2464,7 +3033,7 @@ public actor LocalMITMProxyServer {
                 case .chunked:
                     didWriteResponseHead.withLock { $0 = true }
                     try await clientStream.writeAll(wireRespHead)
-                    capturedRespSummary = try await upstreamStream.streamChunkedBody(
+                    capturedRespSummary = try await resolvedUpstreamStream.streamChunkedBody(
                         to: clientStream,
                         captureLimit: captureLimit
                     )
@@ -2472,7 +3041,7 @@ public actor LocalMITMProxyServer {
                 case .closeDelimited:
                     didWriteResponseHead.withLock { $0 = true }
                     try await clientStream.writeAll(wireRespHead)
-                    capturedRespSummary = try await upstreamStream.streamUntilEOF(
+                    capturedRespSummary = try await resolvedUpstreamStream.streamUntilEOF(
                         to: clientStream,
                         captureLimit: captureLimit
                     )
@@ -2507,6 +3076,27 @@ public actor LocalMITMProxyServer {
                 originalResponseBody: origRespBody
             ))
 
+            let hasUnreadUpstreamBytes = await resolvedUpstreamStream.hasBufferedUnreadBytes
+            let canReuseUpstream = !isWebSocketUpgrade
+                && respFraming != .closeDelimited
+                && Self.shouldKeepAlive(version: resolvedRespHead.version, headers: resolvedRespHead.headers)
+                && !hasUnreadUpstreamBytes
+                && resolvedUpstreamConn.state == .ready
+            if canReuseUpstream {
+                upstreamConn = nil
+                upstreamConnToken = nil
+                upstreamStream = nil
+                checkinPooledUpstream(
+                    PooledUpstreamConnection(
+                        conn: resolvedUpstreamConn,
+                        stream: resolvedUpstreamStream,
+                        token: resolvedUpstreamToken,
+                        lastUsed: .now
+                    ),
+                    for: poolKey
+                )
+            }
+
             if finalRespFraming == .closeDelimited {
                 return false
             }
@@ -2540,11 +3130,149 @@ public actor LocalMITMProxyServer {
         }
     }
 
-    private func validateResolvedRemoteEndpoint(
+    private struct UpstreamDialSpec {
+        let targetHost: String
+        let connectHost: String
+        let sniHost: String
+        let port: UInt16
+        let useTLS: Bool
+    }
+
+    private nonisolated static func makeUpstreamPoolKey(
+        _ spec: UpstreamDialSpec,
+        snapshot: RuntimeSnapshot
+    ) -> UpstreamPoolKey {
+        let proxy = resolvedSystemProxy(
+            targetHost: spec.targetHost,
+            listenPort: snapshot.boundListenPort,
+            hostOverrides: snapshot.config.hostOverrides
+        )
+        return UpstreamPoolKey(
+            targetHost: spec.targetHost.lowercased(),
+            connectHost: spec.connectHost.lowercased(),
+            sniHost: spec.sniHost.lowercased(),
+            port: spec.port,
+            useTLS: spec.useTLS,
+            anchorsGeneration: snapshot.anchorsGeneration,
+            upstreamProxyHost: proxy?.host.lowercased(),
+            upstreamProxyPort: proxy?.port
+        )
+    }
+
+    private nonisolated func hasPooledUpstream(for key: UpstreamPoolKey) -> Bool {
+        upstreamPool.withLock { pool in
+            !(pool.buckets[key]?.isEmpty ?? true)
+        }
+    }
+
+    private nonisolated func dialUpstreamConnection(
+        _ spec: UpstreamDialSpec,
+        snapshot: RuntimeSnapshot
+    ) async throws -> NWConnection {
+        if spec.useTLS {
+            return try await connectTLS(
+                targetHost: spec.targetHost,
+                connectHost: spec.connectHost,
+                sniHost: spec.sniHost,
+                port: spec.port,
+                snapshot: snapshot
+            )
+        }
+        return try await connectTCP(
+            targetHost: spec.targetHost,
+            connectHost: spec.connectHost,
+            port: spec.port,
+            snapshot: snapshot
+        )
+    }
+
+    private nonisolated func checkoutPooledUpstream(
+        for key: UpstreamPoolKey,
+        maxIdleTTL: Duration = .seconds(20)
+    ) -> PooledUpstreamConnection? {
+        let now = ContinuousClock.now
+        var staleToCancel: [PooledUpstreamConnection] = []
+        let selected: PooledUpstreamConnection? = upstreamPool.withLock { pool in
+            guard var bucket = pool.buckets[key], !bucket.isEmpty else {
+                return nil
+            }
+            var chosen: PooledUpstreamConnection?
+            while let candidate = bucket.popLast() {
+                pool.lruOrder.removeAll { $0.token == candidate.token }
+                pool.totalCount = max(0, pool.totalCount - 1)
+                if candidate.conn.state != .ready || now > candidate.lastUsed.advanced(by: maxIdleTTL) {
+                    staleToCancel.append(candidate)
+                    continue
+                }
+                chosen = candidate
+                break
+            }
+            if bucket.isEmpty {
+                pool.buckets.removeValue(forKey: key)
+            } else {
+                pool.buckets[key] = bucket
+            }
+            return chosen
+        }
+        for stale in staleToCancel {
+            stale.conn.cancel()
+            unregisterShutdownConnection(token: stale.token)
+        }
+        return selected
+    }
+
+    private nonisolated func checkinPooledUpstream(_ entry: PooledUpstreamConnection, for key: UpstreamPoolKey) {
+        if runtimeSnapshot.withLock({ $0.stopped }) || entry.conn.state != .ready {
+            entry.conn.cancel()
+            unregisterShutdownConnection(token: entry.token)
+            return
+        }
+        let maxPerOrigin = 8
+        let maxTotal = 64
+        var evicted: [PooledUpstreamConnection] = []
+        upstreamPool.withLock { pool in
+            var bucket = pool.buckets[key] ?? []
+            while bucket.count >= maxPerOrigin {
+                let victim = bucket.removeFirst()
+                pool.lruOrder.removeAll { $0.token == victim.token }
+                pool.totalCount = max(0, pool.totalCount - 1)
+                evicted.append(victim)
+            }
+            while pool.totalCount >= maxTotal, !pool.lruOrder.isEmpty {
+                let oldest = pool.lruOrder.removeFirst()
+                if oldest.key == key {
+                    if let idx = bucket.firstIndex(where: { $0.token == oldest.token }) {
+                        evicted.append(bucket.remove(at: idx))
+                        pool.totalCount = max(0, pool.totalCount - 1)
+                    }
+                } else if var otherBucket = pool.buckets[oldest.key],
+                          let idx = otherBucket.firstIndex(where: { $0.token == oldest.token }) {
+                    evicted.append(otherBucket.remove(at: idx))
+                    pool.totalCount = max(0, pool.totalCount - 1)
+                    if otherBucket.isEmpty {
+                        pool.buckets.removeValue(forKey: oldest.key)
+                    } else {
+                        pool.buckets[oldest.key] = otherBucket
+                    }
+                }
+            }
+            bucket.append(entry)
+            pool.buckets[key] = bucket
+            pool.lruOrder.append((key: key, token: entry.token))
+            pool.totalCount += 1
+        }
+        for victim in evicted {
+            victim.conn.cancel()
+            unregisterShutdownConnection(token: victim.token)
+        }
+    }
+
+    private nonisolated func validateResolvedRemoteEndpoint(
         of conn: NWConnection,
         targetHost: String,
         allowInternalTerminator: Bool,
-        upstreamProxy: (host: String, port: UInt16)? = nil
+        upstreamProxy: (host: String, port: UInt16)? = nil,
+        snapshot: RuntimeSnapshot
     ) throws {
         guard !allowInternalTerminator else { return }
         guard let remoteEndpoint = conn.currentPath?.remoteEndpoint,
@@ -2565,11 +3293,11 @@ public actor LocalMITMProxyServer {
         guard Self.isBlockedSSRFTargetIP(resolvedHost) else { return }
         let resolvedPort = port.rawValue
         if Self.isLoopbackHost(resolvedHost) {
-            if boundListenPort > 0 && resolvedPort == boundListenPort {
+            if snapshot.boundListenPort > 0 && resolvedPort == snapshot.boundListenPort {
                 conn.cancel()
                 throw MITMProxyError.upstreamConnectionFailed("Blocked resolved self-proxy loop")
             }
-            if terminators.values.contains(where: { $0.port == resolvedPort }) {
+            if snapshot.terminatorPorts.contains(resolvedPort) {
                 conn.cancel()
                 throw MITMProxyError.upstreamConnectionFailed("Blocked resolved self-proxy loop")
             }
@@ -2581,7 +3309,7 @@ public actor LocalMITMProxyServer {
                 return
             }
         }
-        if config.blockLoopbackTargets && config.hostOverrides[targetHost.lowercased()] == nil {
+        if snapshot.config.blockLoopbackTargets && snapshot.config.hostOverrides[targetHost.lowercased()] == nil {
             conn.cancel()
             throw MITMProxyError.upstreamConnectionFailed(
                 "Blocked resolved loopback/private destination: \(resolvedHost)"
@@ -2589,16 +3317,17 @@ public actor LocalMITMProxyServer {
         }
     }
 
-    private func resolveConnectHostBeforeSocket(
+    private nonisolated func resolveConnectHostBeforeSocket(
         targetHost: String,
         connectHost: String,
         allowInternalTerminator: Bool,
-        upstreamProxy: (host: String, port: UInt16)?
+        upstreamProxy: (host: String, port: UInt16)?,
+        snapshot: RuntimeSnapshot
     ) async throws -> String {
         guard upstreamProxy == nil,
               !allowInternalTerminator,
-              config.blockLoopbackTargets,
-              config.hostOverrides[targetHost.lowercased()] == nil else {
+              snapshot.config.blockLoopbackTargets,
+              snapshot.config.hostOverrides[targetHost.lowercased()] == nil else {
             return connectHost
         }
         let addrs = await NetworkReplayClient.resolveHostAddressesAsync(connectHost)
@@ -2621,36 +3350,59 @@ public actor LocalMITMProxyServer {
         port: UInt16,
         allowInternalTerminator: Bool = false
     ) async throws -> NWConnection {
+        let snapshot = runtimeSnapshot.withLock { $0 }
+        return try await connectTCP(
+            targetHost: targetHost,
+            connectHost: connectHost,
+            port: port,
+            allowInternalTerminator: allowInternalTerminator,
+            snapshot: snapshot
+        )
+    }
+
+    private nonisolated func connectTCP(
+        targetHost: String,
+        connectHost: String,
+        port: UInt16,
+        allowInternalTerminator: Bool = false,
+        snapshot: RuntimeSnapshot
+    ) async throws -> NWConnection {
         let params = NWParameters.tcp
         let upstreamProxy = Self.applyUpstreamProxyIfAvailable(
             to: params,
             targetHost: targetHost,
-            listenPort: boundListenPort,
-            hostOverrides: config.hostOverrides
+            listenPort: snapshot.boundListenPort,
+            hostOverrides: snapshot.config.hostOverrides
         )
         let validatedHost = try await resolveConnectHostBeforeSocket(
             targetHost: targetHost,
             connectHost: connectHost,
             allowInternalTerminator: allowInternalTerminator,
-            upstreamProxy: upstreamProxy
+            upstreamProxy: upstreamProxy,
+            snapshot: snapshot
         )
         let nwPort = NWEndpoint.Port(rawValue: port) ?? .http
         let conn = NWConnection(host: NWEndpoint.Host(validatedHost), port: nwPort, using: params)
-        try await waitForReady(conn)
+        try await waitForReady(
+            conn,
+            registerInternalBridgeTerminatorPort: allowInternalTerminator ? port : nil
+        )
         try validateResolvedRemoteEndpoint(
             of: conn,
             targetHost: targetHost,
             allowInternalTerminator: allowInternalTerminator,
-            upstreamProxy: upstreamProxy
+            upstreamProxy: upstreamProxy,
+            snapshot: snapshot
         )
         return conn
     }
 
-    private func connectTLS(
+    private nonisolated func connectTLS(
         targetHost: String,
         connectHost: String,
         sniHost: String,
-        port: UInt16
+        port: UInt16,
+        snapshot: RuntimeSnapshot
     ) async throws -> NWConnection {
         let tlsOptions = NWProtocolTLS.Options()
         // RFC 6066 §3: literal IPv4 and IPv6 addresses are forbidden in TLS SNI HostName.
@@ -2659,13 +3411,12 @@ public actor LocalMITMProxyServer {
         }
         sec_protocol_options_add_tls_application_protocol(tlsOptions.securityProtocolOptions, "http/1.1")
 
-        let customAnchors = upstreamCustomAnchorDERs.compactMap { der in
-            SecCertificateCreateWithData(nil, der as CFData)
-        }
+        let customAnchors = snapshot.upstreamCustomAnchors
         if !customAnchors.isEmpty {
+            let cfAnchors = customAnchors.map(\.cert)
             sec_protocol_options_set_verify_block(tlsOptions.securityProtocolOptions, { _, secTrust, completion in
                 let trustRef = sec_trust_copy_ref(secTrust).takeRetainedValue()
-                SecTrustSetAnchorCertificates(trustRef, customAnchors as CFArray)
+                SecTrustSetAnchorCertificates(trustRef, cfAnchors as CFArray)
                 SecTrustSetAnchorCertificatesOnly(trustRef, false)
                 var cfErr: CFError?
                 let ok = SecTrustEvaluateWithError(trustRef, &cfErr)
@@ -2677,14 +3428,15 @@ public actor LocalMITMProxyServer {
         let upstreamProxy = Self.applyUpstreamProxyIfAvailable(
             to: params,
             targetHost: targetHost,
-            listenPort: boundListenPort,
-            hostOverrides: config.hostOverrides
+            listenPort: snapshot.boundListenPort,
+            hostOverrides: snapshot.config.hostOverrides
         )
         let validatedHost = try await resolveConnectHostBeforeSocket(
             targetHost: targetHost,
             connectHost: connectHost,
             allowInternalTerminator: false,
-            upstreamProxy: upstreamProxy
+            upstreamProxy: upstreamProxy,
+            snapshot: snapshot
         )
         let nwPort = NWEndpoint.Port(rawValue: port) ?? .https
         let conn = NWConnection(host: NWEndpoint.Host(validatedHost), port: nwPort, using: params)
@@ -2693,7 +3445,8 @@ public actor LocalMITMProxyServer {
             of: conn,
             targetHost: targetHost,
             allowInternalTerminator: false,
-            upstreamProxy: upstreamProxy
+            upstreamProxy: upstreamProxy,
+            snapshot: snapshot
         )
         return conn
     }
@@ -2871,24 +3624,45 @@ public actor LocalMITMProxyServer {
         return false
     }
 
-    @discardableResult
-    private static func applyUpstreamProxyIfAvailable(
-        to params: NWParameters,
+    private nonisolated static func resolvedSystemProxy(
         targetHost: String,
         listenPort: UInt16,
         hostOverrides: [String: String]
-    ) -> (host: String, port: UInt16)? {
+    ) -> CachedSystemProxyConfig? {
         let lowerTarget = targetHost.lowercased()
         if hostOverrides[lowerTarget] != nil || isLoopbackHost(lowerTarget) {
             return nil
         }
+        let now = ContinuousClock.now
+        let selected: CachedSystemProxyConfig?
+        let cachedEntry = cachedSystemProxy.withLock { state -> (found: Bool, config: CachedSystemProxyConfig?) in
+            guard let state, state.expiresAt > now else { return (false, nil) }
+            return (true, state.config)
+        }
+        if cachedEntry.found {
+            selected = cachedEntry.config
+        } else {
+            let parsed = readCurrentSystemProxyConfig()
+            cachedSystemProxy.withLock {
+                $0 = (parsed, now.advanced(by: .seconds(5)))
+            }
+            selected = parsed
+        }
+        guard let proxy = selected else { return nil }
+        if listenPort > 0 && proxy.port == listenPort && isLoopbackHost(proxy.host) {
+            return nil
+        }
+        if hostMatchesProxyExceptions(lowerTarget, exceptions: proxy.exceptions) {
+            return nil
+        }
+        return proxy
+    }
+
+    private nonisolated static func readCurrentSystemProxyConfig() -> CachedSystemProxyConfig? {
         guard let proxyDict = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
             return nil
         }
-        if let exceptions = proxyDict["ExceptionsList"] as? [String],
-           hostMatchesProxyExceptions(lowerTarget, exceptions: exceptions) {
-            return nil
-        }
+        let exceptions = proxyDict["ExceptionsList"] as? [String] ?? []
 
         func validProxyEndpoint(enableKey: String, hostKey: String, portKey: String) -> (String, UInt16)? {
             guard (proxyDict[enableKey] as? NSNumber)?.boolValue == true,
@@ -2898,49 +3672,63 @@ public actor LocalMITMProxyServer {
                   rawPort > 0 && rawPort <= 65_535 else {
                 return nil
             }
-            if listenPort > 0 && UInt16(rawPort) == listenPort && isLoopbackHost(pHost) {
-                return nil
-            }
             return (pHost, UInt16(rawPort))
         }
 
-        var proxyConfig: ProxyConfiguration?
-        var selectedEndpoint: (host: String, port: UInt16)?
         if let (pHost, pPort) = validProxyEndpoint(
             enableKey: "HTTPSEnable", hostKey: "HTTPSProxy", portKey: "HTTPSPort"
-        ), let nwPort = NWEndpoint.Port(rawValue: pPort) {
-            proxyConfig = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: .init(pHost), port: nwPort))
-            selectedEndpoint = (pHost, pPort)
-        } else if let (pHost, pPort) = validProxyEndpoint(
-            enableKey: "HTTPEnable", hostKey: "HTTPProxy", portKey: "HTTPPort"
-        ), let nwPort = NWEndpoint.Port(rawValue: pPort) {
-            proxyConfig = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: .init(pHost), port: nwPort))
-            selectedEndpoint = (pHost, pPort)
-        } else if let (pHost, pPort) = validProxyEndpoint(
-            enableKey: "SOCKSEnable", hostKey: "SOCKSProxy", portKey: "SOCKSPort"
-        ), let nwPort = NWEndpoint.Port(rawValue: pPort) {
-            proxyConfig = ProxyConfiguration(socksv5Proxy: .hostPort(host: .init(pHost), port: nwPort))
-            selectedEndpoint = (pHost, pPort)
+        ) {
+            return CachedSystemProxyConfig(host: pHost, port: pPort, isSOCKS: false, exceptions: exceptions)
         }
-
-        guard var resolvedProxy = proxyConfig else { return nil }
-        resolvedProxy.allowFailover = true
-        let privacyCtx = NWParameters.PrivacyContext(description: "MacOverMITMUpstream")
-        privacyCtx.proxyConfigurations = [resolvedProxy]
-        params.setPrivacyContext(privacyCtx)
-        return selectedEndpoint
+        if let (pHost, pPort) = validProxyEndpoint(
+            enableKey: "HTTPEnable", hostKey: "HTTPProxy", portKey: "HTTPPort"
+        ) {
+            return CachedSystemProxyConfig(host: pHost, port: pPort, isSOCKS: false, exceptions: exceptions)
+        }
+        if let (pHost, pPort) = validProxyEndpoint(
+            enableKey: "SOCKSEnable", hostKey: "SOCKSProxy", portKey: "SOCKSPort"
+        ) {
+            return CachedSystemProxyConfig(host: pHost, port: pPort, isSOCKS: true, exceptions: exceptions)
+        }
+        return nil
     }
 
-    private func waitForReady(_ connection: NWConnection, timeoutSeconds: Double = 15.0) async throws {
-        if isStopped {
+    @discardableResult
+    private static func applyUpstreamProxyIfAvailable(
+        to params: NWParameters,
+        targetHost: String,
+        listenPort: UInt16,
+        hostOverrides: [String: String]
+    ) -> (host: String, port: UInt16)? {
+        guard let proxy = resolvedSystemProxy(
+            targetHost: targetHost,
+            listenPort: listenPort,
+            hostOverrides: hostOverrides
+        ), let nwPort = NWEndpoint.Port(rawValue: proxy.port) else {
+            return nil
+        }
+        var proxyConfig: ProxyConfiguration = proxy.isSOCKS
+            ? ProxyConfiguration(socksv5Proxy: .hostPort(host: .init(proxy.host), port: nwPort))
+            : ProxyConfiguration(httpCONNECTProxy: .hostPort(host: .init(proxy.host), port: nwPort))
+        proxyConfig.allowFailover = true
+        let privacyCtx = NWParameters.PrivacyContext(description: "MacOverMITMUpstream")
+        privacyCtx.proxyConfigurations = [proxyConfig]
+        params.setPrivacyContext(privacyCtx)
+        return (proxy.host, proxy.port)
+    }
+
+    private nonisolated func waitForReady(
+        _ connection: NWConnection,
+        timeoutSeconds: Double = 15.0,
+        registerInternalBridgeTerminatorPort: UInt16? = nil
+    ) async throws {
+        if runtimeSnapshot.withLock({ $0.stopped }) {
             connection.cancel()
             throw MITMProxyError.upstreamConnectionFailed("Server stopped")
         }
         let token = UUID()
-        activeConnections[token] = connection
         registerShutdownConnection(connection, token: token)
         defer {
-            activeConnections.removeValue(forKey: token)
             unregisterShutdownConnection(token: token)
         }
 
@@ -2968,6 +3756,12 @@ public actor LocalMITMProxyServer {
                         guard shouldSettle else { return }
                         switch state {
                         case .ready:
+                            if let termPort = registerInternalBridgeTerminatorPort,
+                               let localEndpoint = connection.currentPath?.localEndpoint,
+                               let localPort = Self.extractLoopbackPeerPort(from: localEndpoint) {
+                                let key = (UInt32(localPort) << 16) | UInt32(termPort)
+                                self.internalBridgePorts.withLock { _ = $0.insert(key) }
+                            }
                             continuation.resume()
                         case let .waiting(error):
                             connection.cancel()
@@ -3035,12 +3829,31 @@ public actor LocalMITMProxyServer {
         }
     }
 
-    private func parseHTTPRequestHead(_ data: Data) -> ParsedHTTPRequestHead? {
+    private static func appendHeaderMapValueIndexed(
+        _ value: String,
+        forName name: String,
+        lowerToKey: inout [String: String],
+        into map: inout [String: String]
+    ) {
+        let lowerName = name.lowercased()
+        if let existingKey = lowerToKey[lowerName], let existing = map[existingKey] {
+            if lowerName == "set-cookie" {
+                map[existingKey] = existing + "\n" + value
+            } else {
+                map[existingKey] = existing + ", " + value
+            }
+        } else {
+            lowerToKey[lowerName] = name
+            map[name] = value
+        }
+    }
+
+    private static func parseHTTPRequestHead(_ data: Data) -> ParsedHTTPRequestHead? {
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             return nil
         }
         let lines = text.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first, !Self.hasBareCRorLF(requestLine) else { return nil }
+        guard let requestLine = lines.first, !hasBareCRorLF(requestLine) else { return nil }
         let parts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
         guard parts.count >= 2 else { return nil }
 
@@ -3049,18 +3862,22 @@ public actor LocalMITMProxyServer {
         let version = parts.count >= 3 ? String(parts[2]) : "HTTP/1.1"
 
         var headers: [(String, String)] = []
+        headers.reserveCapacity(max(0, lines.count - 1))
         var map: [String: String] = [:]
+        map.reserveCapacity(max(0, lines.count - 1))
+        var lowerToKey: [String: String] = [:]
+        lowerToKey.reserveCapacity(max(0, lines.count - 1))
         for line in lines.dropFirst() {
             if line.isEmpty { continue }
-            guard !Self.hasBareCRorLF(line),
+            guard !hasBareCRorLF(line),
                   let colon = line.firstIndex(of: ":") else {
                 return nil
             }
             let name = String(line[..<colon])
-            guard Self.isValidHeaderName(name) else { return nil }
+            guard isValidHeaderName(name) else { return nil }
             let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
             headers.append((name, value))
-            Self.appendHeaderMapValue(value, forName: name, into: &map)
+            appendHeaderMapValueIndexed(value, forName: name, lowerToKey: &lowerToKey, into: &map)
         }
         return ParsedHTTPRequestHead(
             method: method,
@@ -3071,30 +3888,34 @@ public actor LocalMITMProxyServer {
         )
     }
 
-    private func parseHTTPResponseHead(_ data: Data) -> ParsedHTTPResponseHead? {
+    private static func parseHTTPResponseHead(_ data: Data) -> ParsedHTTPResponseHead? {
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             return nil
         }
         let lines = text.components(separatedBy: "\r\n")
-        guard let statusLine = lines.first, !Self.hasBareCRorLF(statusLine) else { return nil }
+        guard let statusLine = lines.first, !hasBareCRorLF(statusLine) else { return nil }
         let parts = statusLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
         guard parts.count >= 2, let code = Int(parts[1]) else { return nil }
 
         let version = String(parts[0])
         let reason = parts.count >= 3 ? String(parts[2]) : HTTPURLResponse.localizedString(forStatusCode: code)
         var headers: [(String, String)] = []
+        headers.reserveCapacity(max(0, lines.count - 1))
         var map: [String: String] = [:]
+        map.reserveCapacity(max(0, lines.count - 1))
+        var lowerToKey: [String: String] = [:]
+        lowerToKey.reserveCapacity(max(0, lines.count - 1))
         for line in lines.dropFirst() {
             if line.isEmpty { continue }
-            guard !Self.hasBareCRorLF(line),
+            guard !hasBareCRorLF(line),
                   let colon = line.firstIndex(of: ":") else {
                 return nil
             }
             let name = String(line[..<colon])
-            guard Self.isValidHeaderName(name) else { return nil }
+            guard isValidHeaderName(name) else { return nil }
             let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
             headers.append((name, value))
-            Self.appendHeaderMapValue(value, forName: name, into: &map)
+            appendHeaderMapValueIndexed(value, forName: name, lowerToKey: &lowerToKey, into: &map)
         }
         return ParsedHTTPResponseHead(
             statusCode: code,
@@ -3277,7 +4098,7 @@ public actor LocalMITMProxyServer {
             let safeHost = NetworkRewriteEngine.sanitizeHeaderValue(formatAuthorityHost(host))
             headerLines.append("Host: \(safeHost)\(portSuffix)")
         }
-        headerLines.append(isWebSocketUpgrade ? "Connection: Upgrade" : "Connection: close")
+        headerLines.append(isWebSocketUpgrade ? "Connection: Upgrade" : "Connection: keep-alive")
         switch framing {
         case .chunked:
             headerLines.append("Transfer-Encoding: chunked")
@@ -3426,45 +4247,67 @@ public actor LocalMITMProxyServer {
         var captured = Data()
         var truncated = false
         if !bufferedPrefix.isEmpty {
-            let prefixHeader = Data("\(String(bufferedPrefix.count, radix: 16))\r\n".utf8)
-            try await dest.writeAll(prefixHeader)
-            try await dest.writeAll(bufferedPrefix)
-            try await dest.writeAll(Data([0x0D, 0x0A]))
+            let prefixHeader = "\(String(bufferedPrefix.count, radix: 16))\r\n"
+            var combined = Data(capacity: prefixHeader.utf8.count + bufferedPrefix.count + 2)
+            combined.append(contentsOf: prefixHeader.utf8)
+            combined.append(bufferedPrefix)
+            combined.append(contentsOf: [0x0D, 0x0A])
+            try await dest.writeAll(combined)
             BufferedConnection.appendCaptured(
                 bufferedPrefix,
                 into: &captured,
                 truncated: &truncated,
                 limit: captureLimit
             )
-            totalBytes += prefixHeader.count + bufferedPrefix.count + 2
+            totalBytes += combined.count
         }
-        let currentHeader = Data("\(String(nextChunkSize, radix: 16))\r\n".utf8)
-        try await dest.writeAll(currentHeader)
-        totalBytes += currentHeader.count
-        var remaining = nextChunkSize
-        while remaining > 0 {
-            let chunk = try await stream.readUpTo(maxCount: min(65_536, remaining))
-            if chunk.isEmpty {
-                throw MITMProxyError.upstreamConnectionFailed(
-                    "Premature EOF mid-chunk (\(remaining) bytes remaining)"
-                )
+        let currentHeader = "\(String(nextChunkSize, radix: 16))\r\n"
+        totalBytes += currentHeader.utf8.count
+        if nextChunkSize <= 65_536 {
+            let payload = try await stream.readExact(count: nextChunkSize)
+            let trailingCRLF = try await stream.readExact(count: 2)
+            guard trailingCRLF == Data([0x0D, 0x0A]) else {
+                throw MITMProxyError.invalidHTTPRequest("Missing CRLF after HTTP chunk payload")
             }
-            try await dest.writeAll(chunk)
+            var combined = Data(capacity: currentHeader.utf8.count + payload.count + 2)
+            combined.append(contentsOf: currentHeader.utf8)
+            combined.append(payload)
+            combined.append(contentsOf: [0x0D, 0x0A])
+            try await dest.writeAll(combined)
             BufferedConnection.appendCaptured(
-                chunk,
+                payload,
                 into: &captured,
                 truncated: &truncated,
                 limit: captureLimit
             )
-            totalBytes += chunk.count
-            remaining -= chunk.count
+            totalBytes += payload.count + 2
+        } else {
+            try await dest.writeAll(Data(currentHeader.utf8))
+            var remaining = nextChunkSize
+            while remaining > 0 {
+                let chunk = try await stream.readUpTo(maxCount: min(65_536, remaining))
+                if chunk.isEmpty {
+                    throw MITMProxyError.upstreamConnectionFailed(
+                        "Premature EOF mid-chunk (\(remaining) bytes remaining)"
+                    )
+                }
+                try await dest.writeAll(chunk)
+                BufferedConnection.appendCaptured(
+                    chunk,
+                    into: &captured,
+                    truncated: &truncated,
+                    limit: captureLimit
+                )
+                totalBytes += chunk.count
+                remaining -= chunk.count
+            }
+            let trailingCRLF = try await stream.readExact(count: 2)
+            guard trailingCRLF == Data([0x0D, 0x0A]) else {
+                throw MITMProxyError.invalidHTTPRequest("Missing CRLF after HTTP chunk payload")
+            }
+            try await dest.writeAll(Data([0x0D, 0x0A]))
+            totalBytes += 2
         }
-        let trailingCRLF = try await stream.readExact(count: 2)
-        guard trailingCRLF == Data([0x0D, 0x0A]) else {
-            throw MITMProxyError.invalidHTTPRequest("Missing CRLF after HTTP chunk payload")
-        }
-        try await dest.writeAll(Data([0x0D, 0x0A]))
-        totalBytes += 2
         return try await stream.streamChunkedBody(
             to: dest,
             captureLimit: captureLimit,
@@ -3513,20 +4356,56 @@ public actor LocalMITMProxyServer {
         }
     }
 
+    private static func canReuseAfterSyntheticResponse(
+        clientKeepAlive: Bool,
+        framing: HTTPBodyFraming,
+        drainedSuccessfully: Bool
+    ) -> Bool {
+        guard clientKeepAlive else { return false }
+        switch framing {
+        case .none:
+            return true
+        case let .contentLength(len):
+            return len == 0 || drainedSuccessfully
+        case .chunked:
+            return drainedSuccessfully
+        case .closeDelimited:
+            return false
+        }
+    }
+
+    private static func responseMustSuppressBody(method: String?, statusCode: Int) -> Bool {
+        if method?.caseInsensitiveCompare("HEAD") == .orderedSame {
+            return true
+        }
+        return (100..<200).contains(statusCode) || statusCode == 204 || statusCode == 304
+    }
+
     private static func serializeSyntheticResponse(
         statusCode: Int,
         headers: [(name: String, value: String)],
-        body: Data
+        body: Data,
+        method: String? = nil,
+        keepAlive: Bool = false
     ) -> Data {
+        let suppressBody = responseMustSuppressBody(method: method, statusCode: statusCode)
+        let omitContentLength = (100..<200).contains(statusCode) || statusCode == 204
         var lines = ["HTTP/1.1 \(statusCode) \(reasonPhrase(for: statusCode))"]
         for (name, value) in headers {
             guard isValidHeaderName(name) else { continue }
+            if omitContentLength && name.caseInsensitiveCompare("content-length") == .orderedSame {
+                continue
+            }
             lines.append("\(name): \(NetworkRewriteEngine.sanitizeHeaderValue(value))")
         }
-        lines.append("Content-Length: \(body.count)")
-        lines.append("Connection: close")
+        if !omitContentLength {
+            lines.append("Content-Length: \(body.count)")
+        }
+        lines.append(keepAlive ? "Connection: keep-alive" : "Connection: close")
         var out = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
-        out.append(body)
+        if !suppressBody {
+            out.append(body)
+        }
         return out
     }
 
@@ -3534,15 +4413,24 @@ public actor LocalMITMProxyServer {
         code: Int,
         reason: String,
         contentType: String = "text/plain",
-        body: String
+        body: String,
+        method: String? = nil,
+        keepAlive: Bool = false
     ) -> Data {
+        let suppressBody = responseMustSuppressBody(method: method, statusCode: code)
+        let omitContentLength = (100..<200).contains(code) || code == 204
         let bodyData = Data(body.utf8)
-        let header = "HTTP/1.1 \(code) \(reason)\r\n" +
-            "Content-Type: \(contentType)\r\n" +
-            "Content-Length: \(bodyData.count)\r\n" +
-            "Connection: close\r\n\r\n"
+        let connectionValue = keepAlive ? "keep-alive" : "close"
+        var header = "HTTP/1.1 \(code) \(reason)\r\n" +
+            "Content-Type: \(contentType)\r\n"
+        if !omitContentLength {
+            header += "Content-Length: \(bodyData.count)\r\n"
+        }
+        header += "Connection: \(connectionValue)\r\n\r\n"
         var out = Data(header.utf8)
-        out.append(bodyData)
+        if !suppressBody {
+            out.append(bodyData)
+        }
         return out
     }
 

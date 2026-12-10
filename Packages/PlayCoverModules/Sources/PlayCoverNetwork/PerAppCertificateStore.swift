@@ -1,8 +1,27 @@
+import Darwin
 import Foundation
 import PlayCoverCore
+import Security
 import Synchronization
 
 private let certificateStoreLocks = Mutex<[String: NSLock]>([:])
+
+private struct CertFileStatKey: Equatable, Sendable {
+    let inode: UInt64
+    let size: Int64
+    let mtimeSec: Int
+    let mtimeNSec: Int
+}
+
+private struct CachedAppCertState: Sendable {
+    var indexStat: CertFileStatKey?
+    var records: [AppCertificateRecord]?
+    var customAnchors: [Data]?
+    var keyStat: CertFileStatKey?
+    var builtInMaterial: (record: AppCertificateRecord, certificateDER: Data, privateKeyDER: Data)?
+}
+
+private let certificateStoreCache = Mutex<[String: CachedAppCertState]>([:])
 
 public enum CertificateStoreError: Error, LocalizedError, Sendable {
     case invalidBundleIdentifier(String)
@@ -94,11 +113,48 @@ public struct PerAppCertificateStore: Sendable {
         return appSettingsBaseURL.appendingPathComponent("\(sanitized).plist.certs")
     }
 
+    private static func fileStatKey(for url: URL) -> CertFileStatKey? {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return nil }
+        return CertFileStatKey(
+            inode: UInt64(st.st_ino),
+            size: Int64(st.st_size),
+            mtimeSec: Int(st.st_mtimespec.tv_sec),
+            mtimeNSec: Int(st.st_mtimespec.tv_nsec)
+        )
+    }
+
+    private func invalidateCache(for dir: URL) {
+        let key = dir.standardizedFileURL.path
+        certificateStoreCache.withLock { _ = $0.removeValue(forKey: key) }
+    }
+
     public func builtInRootCAMaterial(
         for bundleID: String
     ) -> (record: AppCertificateRecord, certificateDER: Data, privateKeyDER: Data)? {
         guard let dir = try? appDirectoryURL(for: bundleID) else { return nil }
+        let dirKey = dir.standardizedFileURL.path
+        let indexURL = dir.appendingPathComponent("index.json")
         let keyURL = dir.appendingPathComponent("mitm-root-key.der")
+        let idxStat = Self.fileStatKey(for: indexURL)
+        let keyStat = Self.fileStatKey(for: keyURL)
+
+        if let idxStat, let keyStat,
+           let cached = certificateStoreCache.withLock({ state -> (
+               record: AppCertificateRecord,
+               certificateDER: Data,
+               privateKeyDER: Data
+           )? in
+               guard let entry = state[dirKey],
+                     entry.indexStat == idxStat,
+                     entry.keyStat == keyStat else {
+                   return nil
+               }
+               return entry.builtInMaterial
+           }) {
+            return cached
+        }
+
         let records = listCertificates(for: bundleID)
         guard let existing = records.first(where: { $0.source == .generatedBuiltIn }),
               let certURL = try? validatedDERURL(id: existing.id, in: dir),
@@ -106,11 +162,36 @@ public struct PerAppCertificateStore: Sendable {
               let keyDER = try? Data(contentsOf: keyURL) else {
             return nil
         }
-        return (existing, certDER, keyDER)
+        let material = (existing, certDER, keyDER)
+        if let idxStat, let keyStat {
+            certificateStoreCache.withLock { state in
+                var entry = state[dirKey] ?? CachedAppCertState()
+                if entry.indexStat == idxStat {
+                    entry.keyStat = keyStat
+                    entry.builtInMaterial = material
+                    state[dirKey] = entry
+                }
+            }
+        }
+        return material
     }
 
     public func enabledCustomAnchorDERs(for bundleID: String) -> [Data] {
         guard let dir = try? appDirectoryURL(for: bundleID) else { return [] }
+        let dirKey = dir.standardizedFileURL.path
+        let indexURL = dir.appendingPathComponent("index.json")
+        let idxStat = Self.fileStatKey(for: indexURL)
+
+        if let idxStat,
+           let cached = certificateStoreCache.withLock({ state -> [Data]? in
+               guard let entry = state[dirKey], entry.indexStat == idxStat else {
+                   return nil
+               }
+               return entry.customAnchors
+           }) {
+            return cached
+        }
+
         let records = listCertificates(for: bundleID).filter { $0.enabled && $0.source == .imported }
         var anchors: [Data] = []
         for record in records {
@@ -121,16 +202,42 @@ public struct PerAppCertificateStore: Sendable {
             }
             anchors.append(data)
         }
+        if let idxStat {
+            certificateStoreCache.withLock { state in
+                var entry = state[dirKey] ?? CachedAppCertState()
+                if entry.indexStat == idxStat {
+                    entry.customAnchors = anchors
+                    state[dirKey] = entry
+                }
+            }
+        }
         return anchors
     }
 
     public func listCertificates(for bundleID: String) -> [AppCertificateRecord] {
         guard let dir = try? appDirectoryURL(for: bundleID) else { return [] }
+        let dirKey = dir.standardizedFileURL.path
         let indexURL = dir.appendingPathComponent("index.json")
+        guard let idxStat = Self.fileStatKey(for: indexURL) else {
+            invalidateCache(for: dir)
+            return []
+        }
+        if let cached = certificateStoreCache.withLock({ state -> [AppCertificateRecord]? in
+            guard let entry = state[dirKey], entry.indexStat == idxStat else {
+                return nil
+            }
+            return entry.records
+        }) {
+            return cached
+        }
         guard let data = try? Data(contentsOf: indexURL) else { return [] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([AppCertificateRecord].self, from: data)) ?? []
+        let decoded = (try? decoder.decode([AppCertificateRecord].self, from: data)) ?? []
+        certificateStoreCache.withLock { state in
+            state[dirKey] = CachedAppCertState(indexStat: idxStat, records: decoded)
+        }
+        return decoded
     }
 
     @discardableResult
@@ -344,6 +451,7 @@ public struct PerAppCertificateStore: Sendable {
         withStoreLock(for: bundleID) {
             let fm = FileManager.default
             if let dir = try? appDirectoryURL(for: bundleID) {
+                invalidateCache(for: dir)
                 try? fm.removeItem(at: dir)
             }
             if let runtimeURL = try? runtimeBundleURL(for: bundleID) {
@@ -366,10 +474,18 @@ public struct PerAppCertificateStore: Sendable {
     }
 
     private func saveRecords(_ records: [AppCertificateRecord], in dir: URL) throws {
+        invalidateCache(for: dir)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(records)
         try data.write(to: dir.appendingPathComponent("index.json"), options: .atomic)
+        let indexURL = dir.appendingPathComponent("index.json")
+        if let idxStat = Self.fileStatKey(for: indexURL) {
+            let dirKey = dir.standardizedFileURL.path
+            certificateStoreCache.withLock { state in
+                state[dirKey] = CachedAppCertState(indexStat: idxStat, records: records)
+            }
+        }
     }
 }

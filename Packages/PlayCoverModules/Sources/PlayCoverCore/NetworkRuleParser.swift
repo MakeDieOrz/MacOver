@@ -92,6 +92,32 @@ private final class PTRegexBox {
     }
 }
 
+private struct RegexEvalTLSContext {
+    let cStringPtr: UnsafePointer<CChar>
+    let nsText: NSString
+    let utf16Length: Int
+}
+
+private let regexEvalTLSKey: pthread_key_t = {
+    var key = pthread_key_t(0)
+    pthread_key_create(&key, nil)
+    return key
+}()
+
+private func withActiveURLCString<R>(_ urlString: String, _ body: (UnsafePointer<CChar>) -> R) -> R {
+    let nsText = urlString as NSString
+    let utf16Length = nsText.length
+    return urlString.withCString { urlPtr in
+        var ctx = RegexEvalTLSContext(cStringPtr: urlPtr, nsText: nsText, utf16Length: utf16Length)
+        let prev = pthread_getspecific(regexEvalTLSKey)
+        return withUnsafeMutablePointer(to: &ctx) { ctxPtr in
+            pthread_setspecific(regexEvalTLSKey, ctxPtr)
+            defer { pthread_setspecific(regexEvalTLSKey, prev) }
+            return body(urlPtr)
+        }
+    }
+}
+
 private func makeSwiftRegexOps() -> pt_net_regex_ops_t {
     pt_net_regex_ops_t(
         compile: { patternPtr, _ in
@@ -105,8 +131,18 @@ private func makeSwiftRegexOps() -> pt_net_regex_ops_t {
         matches: { compiledPtr, textPtr, _ in
             guard let compiledPtr, let textPtr else { return false }
             let box = Unmanaged<PTRegexBox>.fromOpaque(compiledPtr).takeUnretainedValue()
+            if let rawCtx = pthread_getspecific(regexEvalTLSKey) {
+                let ctx = rawCtx.assumingMemoryBound(to: RegexEvalTLSContext.self).pointee
+                if ctx.cStringPtr == textPtr {
+                    return box.regex.firstMatch(
+                        in: ctx.nsText as String,
+                        options: [],
+                        range: NSRange(location: 0, length: ctx.utf16Length)
+                    ) != nil
+                }
+            }
             let text = String(cString: textPtr)
-            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            let range = NSRange(location: 0, length: (text as NSString).length)
             return box.regex.firstMatch(in: text, options: [], range: range) != nil
         },
         release: { compiledPtr, _ in
@@ -171,7 +207,7 @@ public struct CanonicalNetworkRuleEngine: Sendable {
         }
         var result = pt_net_eval_result_t(action: PT_NET_ACTION_PASS, matched_index: -1, matched_rule: nil)
         host.withCString { hostPtr in
-            urlString.withCString { urlPtr in
+            withActiveURLCString(urlString) { urlPtr in
                 _ = pt_net_rule_set_eval_url(setPtr, hostPtr, urlPtr, &result)
             }
         }
@@ -207,7 +243,7 @@ public struct CanonicalNetworkRuleEngine: Sendable {
         let shouldDecrypt: Bool = host.withCString { hostPtr in
             HandleBox.withCStringArray(legacyPatterns) { legacyPtrs, legacyCount in
                 if let urlString {
-                    return urlString.withCString { urlPtr in
+                    return withActiveURLCString(urlString) { urlPtr in
                         pt_net_rule_set_eval_mitm_scope(
                             setPtr,
                             hostPtr,
@@ -236,31 +272,54 @@ public struct CanonicalNetworkRuleEngine: Sendable {
         return MITMScopeDecision(decrypt: shouldDecrypt, matchedRuleIndex: idx, matchedRule: rule)
     }
 
-    public static func matchesRewritePattern(_ rawPattern: String, host: String, urlString: String) -> Bool {
-        let trimmed = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            return true
+    public struct CompiledRewritePattern: Sendable {
+        private let isMatchAll: Bool
+        private let ruleEngine: CanonicalNetworkRuleEngine?
+        private let lowerPattern: String
+        private let hasWildcard: Bool
+
+        public init(_ rawPattern: String) {
+            let trimmed = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                self.isMatchAll = true
+                self.ruleEngine = nil
+                self.lowerPattern = ""
+                self.hasWildcard = false
+                return
+            }
+            self.isMatchAll = false
+            let normalizedLine = trimmed.hasPrefix("@@") || trimmed.hasPrefix("!")
+                ? String(trimmed.dropFirst(trimmed.hasPrefix("@@") ? 2 : 1))
+                : trimmed
+            self.ruleEngine = CanonicalNetworkRuleEngine(rawPatterns: [normalizedLine])
+            self.lowerPattern = trimmed.lowercased()
+            self.hasWildcard = lowerPattern.contains("*")
         }
-        let normalizedLine = trimmed.hasPrefix("@@") || trimmed.hasPrefix("!")
-            ? String(trimmed.dropFirst(trimmed.hasPrefix("@@") ? 2 : 1))
-            : trimmed
-        let engine = CanonicalNetworkRuleEngine(rawPatterns: [normalizedLine])
-        if case .block = engine.evaluate(host: host, urlString: urlString) {
-            return true
-        }
-        let lowerURL = urlString.lowercased()
-        let lowerPat = trimmed.lowercased()
-        if !lowerPat.contains("*"), lowerURL.contains(lowerPat) {
-            return true
-        }
-        if lowerPat.contains("*") {
-            return lowerPat.withCString { patPtr in
-                lowerURL.withCString { urlPtr in
-                    Darwin.fnmatch(patPtr, urlPtr, FNM_CASEFOLD) == 0
+
+        public func matches(host: String, urlString: String, lowerURL: String? = nil) -> Bool {
+            if isMatchAll {
+                return true
+            }
+            if let ruleEngine, case .block = ruleEngine.evaluate(host: host, urlString: urlString) {
+                return true
+            }
+            let resolvedLowerURL = lowerURL ?? urlString.lowercased()
+            if !hasWildcard, resolvedLowerURL.contains(lowerPattern) {
+                return true
+            }
+            if hasWildcard {
+                return lowerPattern.withCString { patPtr in
+                    resolvedLowerURL.withCString { urlPtr in
+                        Darwin.fnmatch(patPtr, urlPtr, 0) == 0
+                    }
                 }
             }
+            return false
         }
-        return false
+    }
+
+    public static func matchesRewritePattern(_ rawPattern: String, host: String, urlString: String) -> Bool {
+        CompiledRewritePattern(rawPattern).matches(host: host, urlString: urlString)
     }
 
     public func dryRun(

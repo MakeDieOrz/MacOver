@@ -162,8 +162,27 @@ public enum HTTPBodyDecoder {
         )
     }
 
+    private static let hexDigits: [UInt8] = Array("0123456789ABCDEF".utf8)
+
     public static func hexString(for data: Data, maxBytes: Int = 4096) -> String {
-        data.prefix(maxBytes).map { String(format: "%02X", $0) }.joined(separator: " ")
+        let slice = data.prefix(maxBytes)
+        let count = slice.count
+        guard count > 0 else { return "" }
+        var out = [UInt8](repeating: 0x20, count: count * 3 - 1)
+        slice.withUnsafeBytes { rawBuf in
+            guard let src = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            out.withUnsafeMutableBufferPointer { dstBuf in
+                guard let dst = dstBuf.baseAddress else { return }
+                var outIdx = 0
+                for idx in 0..<count {
+                    let b = src[idx]
+                    dst[outIdx] = hexDigits[Int(b >> 4)]
+                    dst[outIdx + 1] = hexDigits[Int(b & 0x0F)]
+                    outIdx += 3
+                }
+            }
+        }
+        return String(bytes: out, encoding: .utf8) ?? ""
     }
 
     private static func hasGzipMagic(_ data: Data) -> Bool {
@@ -174,45 +193,48 @@ public enum HTTPBodyDecoder {
     }
 
     private static func gzipHeaderPayloadOffset(in bytes: Data, startingAt start: Int) -> Int? {
-        guard start + 10 <= bytes.count else { return nil }
-        guard bytes[start] == 0x1F, bytes[start + 1] == 0x8B, bytes[start + 2] == 0x08 else {
+        let base = bytes.startIndex
+        let total = bytes.count
+        guard start + 10 <= total else { return nil }
+        guard bytes[base + start] == 0x1F,
+              bytes[base + start + 1] == 0x8B,
+              bytes[base + start + 2] == 0x08 else {
             return nil
         }
-        let flg = bytes[start + 3]
+        let flg = bytes[base + start + 3]
         var pos = start + 10
         if (flg & 0x04) != 0 {
-            guard pos + 2 <= bytes.count else { return nil }
-            let extraLen = Int(bytes[pos]) | (Int(bytes[pos + 1]) << 8)
+            guard pos + 2 <= total else { return nil }
+            let extraLen = Int(bytes[base + pos]) | (Int(bytes[base + pos + 1]) << 8)
             pos += 2 + extraLen
-            guard pos <= bytes.count else { return nil }
+            guard pos <= total else { return nil }
         }
         if (flg & 0x08) != 0 {
-            guard let nulIdx = bytes[pos...].firstIndex(of: 0) else { return nil }
-            pos = nulIdx + 1
+            guard let nulIdx = bytes[(base + pos)...].firstIndex(of: 0) else { return nil }
+            pos = (nulIdx - base) + 1
         }
         if (flg & 0x10) != 0 {
-            guard let nulIdx = bytes[pos...].firstIndex(of: 0) else { return nil }
-            pos = nulIdx + 1
+            guard let nulIdx = bytes[(base + pos)...].firstIndex(of: 0) else { return nil }
+            pos = (nulIdx - base) + 1
         }
         if (flg & 0x02) != 0 {
-            guard pos + 2 <= bytes.count else { return nil }
+            guard pos + 2 <= total else { return nil }
             pos += 2
         }
-        return pos <= bytes.count ? pos : nil
+        return pos <= total ? pos : nil
     }
 
     private static func decompressGzip(
         _ input: Data,
         maxOutputBytes: Int
     ) -> (data: Data, truncated: Bool)? {
-        let bytes = Data(input)
         var offset = 0
         var output = Data()
         var anyMemberEnded = false
         var truncated = false
 
-        while offset + 10 <= bytes.count {
-            guard let payloadOffset = gzipHeaderPayloadOffset(in: bytes, startingAt: offset) else {
+        while offset + 10 <= input.count {
+            guard let payloadOffset = gzipHeaderPayloadOffset(in: input, startingAt: offset) else {
                 if output.isEmpty && !anyMemberEnded {
                     return nil
                 }
@@ -223,9 +245,9 @@ public enum HTTPBodyDecoder {
                 truncated = true
                 break
             }
-            let compressedSlice = Data(bytes[payloadOffset...])
             guard let member = decompressStream(
-                compressedSlice,
+                input,
+                startOffset: payloadOffset,
                 algorithm: COMPRESSION_ZLIB,
                 maxOutputBytes: remainingBudget
             ) else {
@@ -248,7 +270,7 @@ public enum HTTPBodyDecoder {
                 break
             }
             let nextOffset = payloadOffset + member.consumed + 8
-            if nextOffset >= bytes.count {
+            if nextOffset >= input.count {
                 break
             }
             offset = nextOffset
@@ -264,17 +286,18 @@ public enum HTTPBodyDecoder {
         _ input: Data,
         maxOutputBytes: Int
     ) -> (data: Data, truncated: Bool)? {
-        let bytes = Data(input)
-        if bytes.count >= 2 {
-            let cmf = bytes[0]
-            let flg = bytes[1]
+        if input.count >= 2 {
+            let base = input.startIndex
+            let cmf = input[base]
+            let flg = input[base + 1]
             let validMethod = (cmf & 0x0F) == 8 && (cmf >> 4) <= 7
             let validCheck = ((UInt16(cmf) << 8) | UInt16(flg)) % 31 == 0
             if validMethod && validCheck {
                 let payloadOffset = ((flg & 0x20) != 0) ? 6 : 2
-                if payloadOffset < bytes.count,
+                if payloadOffset < input.count,
                    let zlibOut = decompressStream(
-                       Data(bytes[payloadOffset...]),
+                       input,
+                       startOffset: payloadOffset,
                        algorithm: COMPRESSION_ZLIB,
                        maxOutputBytes: maxOutputBytes
                    ),
@@ -284,7 +307,8 @@ public enum HTTPBodyDecoder {
             }
         }
         guard let rawOut = decompressStream(
-            bytes,
+            input,
+            startOffset: 0,
             algorithm: COMPRESSION_ZLIB,
             maxOutputBytes: maxOutputBytes
         ), rawOut.ended || !rawOut.data.isEmpty else {
@@ -295,14 +319,17 @@ public enum HTTPBodyDecoder {
 
     private static func decompressStream(
         _ input: Data,
+        startOffset: Int = 0,
         algorithm: compression_algorithm,
         maxOutputBytes: Int
     ) -> (data: Data, consumed: Int, ended: Bool, truncated: Bool)? {
-        guard !input.isEmpty else { return nil }
+        guard startOffset >= 0, startOffset < input.count else { return nil }
         return input.withUnsafeBytes { rawBuf -> (Data, Int, Bool, Bool)? in
-            guard let baseAddr = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
+            guard let rawBase = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
                 return nil
             }
+            let srcCount = rawBuf.count - startOffset
+            let baseAddr = rawBase.advanced(by: startOffset)
             let scratchSize = 65_536
             let dstBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: scratchSize)
             defer { dstBuf.deallocate() }
@@ -311,7 +338,7 @@ public enum HTTPBodyDecoder {
                 dst_ptr: dstBuf,
                 dst_size: scratchSize,
                 src_ptr: baseAddr,
-                src_size: rawBuf.count,
+                src_size: srcCount,
                 state: nil
             )
             let initStatus = compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, algorithm)
@@ -321,7 +348,7 @@ public enum HTTPBodyDecoder {
             defer { compression_stream_destroy(&stream) }
 
             stream.src_ptr = baseAddr
-            stream.src_size = rawBuf.count
+            stream.src_size = srcCount
 
             var output = Data()
             var ended = false
@@ -366,7 +393,7 @@ public enum HTTPBodyDecoder {
                 }
             }
 
-            let consumed = rawBuf.count - stream.src_size
+            let consumed = srcCount - stream.src_size
             return (output, consumed, ended, truncated)
         }
     }

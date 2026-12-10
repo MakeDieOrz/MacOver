@@ -3042,6 +3042,689 @@ struct PlayCoverNetworkSPMTests {
         let respText = String(data: respData, encoding: .utf8) ?? ""
         #expect(respText.contains("421 Misdirected Request"))
     }
+
+    @Test
+    func wave1HostBucketedAdblockOrderingAndRewriteThroughputBenchmark() throws {
+        // 1. Verify exact rule ordering across anchored ||domain/path, unanchored regex, and allow rules
+        var patterns: [String] = []
+        for idx in 0..<450 {
+            patterns.append("||ad\(idx).tracker.test/beacon*")
+        }
+        patterns.append("@@||ad200.tracker.test/beacon/allow*")
+        patterns.append("/evil-unanchored-token/")
+        patterns.append("||ad10.tracker.test/beacon/special*,REJECT-200")
+        let engine = CanonicalNetworkRuleEngine(rawPatterns: patterns)
+
+        let allowAttr = engine.evaluateWithAttribution(
+            host: "sub.ad200.tracker.test",
+            urlString: "https://sub.ad200.tracker.test/beacon/allow/1"
+        )
+        #expect(allowAttr.decision == .allow)
+
+        let blockFirstAttr = engine.evaluateWithAttribution(
+            host: "ad10.tracker.test",
+            urlString: "https://ad10.tracker.test/beacon/special/evil-unanchored-token/"
+        )
+        #expect(blockFirstAttr.decision == .block(.defaultBlock))
+        #expect(blockFirstAttr.matchedRule == "||ad10.tracker.test/beacon*")
+
+        let mockAttr = engine.evaluateWithAttribution(
+            host: "ad10.tracker.test",
+            urlString: "https://ad10.tracker.test/other/path"
+        )
+        #expect(mockAttr.decision == .pass)
+
+        let unanchoredAttr = engine.evaluateWithAttribution(
+            host: "clean.example.test",
+            urlString: "https://clean.example.test/api/evil-unanchored-token/v1"
+        )
+        #expect(unanchoredAttr.decision == .block(.defaultBlock))
+
+        let missStart = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<1_000 {
+            let dec = engine.evaluate(host: "api.game.test", urlString: "https://api.game.test/v2/login?uid=42")
+            #expect(dec == .pass)
+        }
+        let missElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - missStart) / 1_000_000.0
+
+        // 2. Precompiled NetworkRewriteEngine throughput over 50 rules x 1,000 requests
+        let rewriteRules: [NetworkRewriteRule] = (0..<48).map { idx in
+            NetworkRewriteRule(
+                name: "rule-\(idx)",
+                matcher: NetworkRewriteMatcher(
+                    urlPattern: "||svc\(idx).game.test/v1/*",
+                    methods: ["GET", "POST"]
+                ),
+                action: .modifyHeaders(phase: .request, set: ["X-Rule": "\(idx)"], remove: [])
+            )
+        } + [
+            NetworkRewriteRule(
+                name: "resp-header",
+                matcher: NetworkRewriteMatcher(
+                    urlPattern: "||api.game.test/v2/*",
+                    methods: ["GET"],
+                    statusCodes: [200]
+                ),
+                action: .modifyHeaders(phase: .response, set: ["X-Matched": "1"], remove: [])
+            ),
+            NetworkRewriteRule(
+                name: "resp-json",
+                matcher: NetworkRewriteMatcher(urlPattern: "||other.game.test/*", methods: ["POST"]),
+                action: .jsonPatchBody(
+                    phase: .response,
+                    operations: [JSONBodyPatchOp(op: .set, path: "$.ok", valueJSON: "true")]
+                )
+            )
+        ]
+        let rewriteEngine = NetworkRewriteEngine(rules: rewriteRules)
+        let reqHeaders = [("Accept", "application/json"), ("User-Agent", "Game/1.0")]
+
+        let rwStart = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<1_000 {
+            let plan = rewriteEngine.planRequest(
+                method: "GET",
+                scheme: "https",
+                host: "api.game.test",
+                port: 443,
+                urlString: "https://api.game.test/v2/config",
+                headers: reqHeaders
+            )
+            #expect(!plan.isShortCircuited)
+            #expect(!rewriteEngine.needsResponseBodyBuffering(
+                method: "GET",
+                host: "api.game.test",
+                urlString: "https://api.game.test/v2/config",
+                statusCode: 200
+            ))
+            let resp = rewriteEngine.applyResponseMutations(
+                method: "GET",
+                host: "api.game.test",
+                urlString: "https://api.game.test/v2/config",
+                statusCode: 200,
+                headers: [("Content-Type", "application/json")],
+                rawBody: nil
+            )
+            #expect(resp.headersModified)
+        }
+        let rwElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - rwStart) / 1_000_000.0
+        print(
+            "[BENCH] 452-rule CanonicalNetworkRuleEngine x1000: \(String(format: "%.2f", missElapsedMs)) ms | " +
+                "50-rule NetworkRewriteEngine x1000: \(String(format: "%.2f", rwElapsedMs)) ms"
+        )
+        #expect(rwElapsedMs < 2_000.0)
+    }
+
+    @Test
+    func wave2AUpstreamKeepAliveReuseAndStaleSocketRetry() async throws {
+        let mitmCA = try X509CertificateGenerator.generateRootCA(commonName: "KeepAlive Test MITM CA")
+        let originParams = NWParameters.tcp
+        originParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+        let originListener = try NWListener(using: originParams)
+        let originQueue = DispatchQueue(label: "test.wave2a.keepalive.origin")
+        let acceptCount = Mutex<Int>(0)
+        let reqCount = Mutex<Int>(0)
+
+        originListener.newConnectionHandler = { conn in
+            acceptCount.withLock { $0 += 1 }
+            conn.start(queue: originQueue)
+            @Sendable func serveLoop(_ accumulated: Data) {
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, _ in
+                    var buf = accumulated
+                    if let data {
+                        buf.append(data)
+                    }
+                    let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
+                    while let range = buf.range(of: sep) {
+                        buf.removeSubrange(..<range.upperBound)
+                        let n = reqCount.withLock { c -> Int in
+                            c += 1
+                            return c
+                        }
+                        if n == 51 {
+                            conn.cancel()
+                            return
+                        }
+                        let body = "ok-\(n)"
+                        let resp = "HTTP/1.1 200 OK\r\n" +
+                            "Content-Length: \(body.utf8.count)\r\n" +
+                            "Connection: keep-alive\r\n\r\n\(body)"
+                        conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in })
+                    }
+                    if isComplete || (data == nil || data?.isEmpty == true) {
+                        return
+                    }
+                    serveLoop(buf)
+                }
+            }
+            serveLoop(Data())
+        }
+
+        let originPort: UInt16 = try await withCheckedThrowingContinuation { cont in
+            let settled = Mutex(false)
+            originListener.stateUpdateHandler = { state in
+                let ok = settled.withLock { done -> Bool in
+                    guard !done else { return false }
+                    switch state {
+                    case .ready, .failed, .cancelled:
+                        done = true
+                        return true
+                    default:
+                        return false
+                    }
+                }
+                guard ok else { return }
+                if case .ready = state, let p = originListener.port?.rawValue {
+                    cont.resume(returning: p)
+                } else {
+                    cont.resume(throwing: MITMProxyError.failedToStartListener("origin start failed"))
+                }
+            }
+            originListener.start(queue: originQueue)
+        }
+        defer { originListener.cancel() }
+
+        let config = MITMServerConfiguration(
+            bundleID: "com.example.keepalive",
+            listenPort: 0,
+            mitmAllHosts: false,
+            blockLoopbackTargets: false
+        )
+        let proxy = try LocalMITMProxyServer(
+            rootCertificateDER: mitmCA.certificateDER,
+            rootPrivateKeyDER: mitmCA.privateKeyDER,
+            configuration: config
+        )
+        let proxyPort = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        let proxyConn = NWConnection(
+            host: "127.0.0.1",
+            port: NWEndpoint.Port(rawValue: proxyPort) ?? .http,
+            using: .tcp
+        )
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let settled = Mutex(false)
+            proxyConn.stateUpdateHandler = { state in
+                let ok = settled.withLock { done -> Bool in
+                    guard !done else { return false }
+                    if case .ready = state { done = true; return true }
+                    if case .failed = state { done = true; return true }
+                    return false
+                }
+                guard ok else { return }
+                if case .ready = state {
+                    cont.resume()
+                } else {
+                    cont.resume(throwing: MITMProxyError.upstreamConnectionFailed("proxy connect failed"))
+                }
+            }
+            proxyConn.start(queue: originQueue)
+        }
+        defer { proxyConn.cancel() }
+
+        @Sendable func sendProxyHTTP(seq: Int) async throws -> String {
+            let wire = "GET http://127.0.0.1:\(originPort)/ping/\(seq) HTTP/1.1\r\n" +
+                "Host: 127.0.0.1:\(originPort)\r\n" +
+                "Connection: keep-alive\r\n\r\n"
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                proxyConn.send(content: Data(wire.utf8), completion: .contentProcessed { err in
+                    if let err { cont.resume(throwing: err) } else { cont.resume() }
+                })
+            }
+            let reply = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+                proxyConn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, _, err in
+                    if let data {
+                        cont.resume(returning: data)
+                    } else if let err {
+                        cont.resume(throwing: err)
+                    } else {
+                        cont.resume(returning: Data())
+                    }
+                }
+            }
+            return String(data: reply, encoding: .utf8) ?? ""
+        }
+
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        for idx in 1...50 {
+            let reply = try await sendProxyHTTP(seq: idx)
+            #expect(reply.contains("200 OK"))
+            #expect(reply.contains("ok-\(idx)"))
+        }
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+        let dialsDuring50 = acceptCount.withLock { $0 }
+        #expect(dialsDuring50 <= 2)
+
+        // Request #51 triggers origin close on pooled socket; proxy must seamlessly retry and deliver #52 (200 OK)
+        let retryReply = try await sendProxyHTTP(seq: 51)
+        #expect(retryReply.contains("200 OK"))
+        #expect(retryReply.contains("ok-52"))
+        #expect(acceptCount.withLock { $0 } >= dialsDuring50 + 1)
+
+        print(
+            "[BENCH] LocalMITMProxyServer 50 keep-alive HTTP requests: \(String(format: "%.2f", elapsedMs)) ms " +
+                "(origin TCP dials: \(dialsDuring50))"
+        )
+    }
+
+    @Test
+    func wave2ADNSCacheAndPerAppCertificateStoreStatCache() async throws {
+        async let r1 = NetworkReplayClient.resolveHostAddressesAsync("localhost")
+        async let r2 = NetworkReplayClient.resolveHostAddressesAsync("localhost")
+        async let r3 = NetworkReplayClient.resolveHostAddressesAsync("localhost")
+        let resolved = await [r1, r2, r3]
+        for list in resolved {
+            #expect(!list.isEmpty)
+        }
+        let cachedSync = NetworkReplayClient.resolveHostAddressesSync("localhost")
+        #expect(!cachedSync.isEmpty)
+
+        let fm = FileManager.default
+        let rootDir = fm.temporaryDirectory.appendingPathComponent("cert-cache-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: rootDir) }
+
+        let store = PerAppCertificateStore(
+            certificatesBaseURL: rootDir.appendingPathComponent("Certs", isDirectory: true),
+            appSettingsBaseURL: rootDir.appendingPathComponent("Settings", isDirectory: true)
+        )
+        let bundleID = "com.example.cachetest"
+        let rootCA = try store.ensureBuiltInRootCA(for: bundleID)
+        #expect(store.listCertificates(for: bundleID).count == 1)
+        #expect(store.builtInRootCAMaterial(for: bundleID)?.certificateDER == rootCA.certificateDER)
+
+        let extraCA = try X509CertificateGenerator.generateRootCA(commonName: "Extra Test CA")
+        let pemData = Data(X509CertificateInspector.exportPEM(der: extraCA.certificateDER).utf8)
+        let imported = try store.importCertificateData(pemData, label: "Extra", for: bundleID)
+        #expect(store.listCertificates(for: bundleID).count == 2)
+        #expect(store.enabledCustomAnchorDERs(for: bundleID) == [extraCA.certificateDER])
+
+        try store.setCertificateEnabled(id: imported[0].id, enabled: false, for: bundleID)
+        #expect(store.enabledCustomAnchorDERs(for: bundleID).isEmpty)
+
+        try store.deleteCertificate(id: imported[0].id, for: bundleID)
+        #expect(store.listCertificates(for: bundleID).count == 1)
+    }
+
+    @Test
+    func wave2BTrafficCaptureStoreRingBufferAndHTTPBodyDecoder() throws {
+        let store = TrafficCaptureStore(bundleID: "com.test.ring", maxEntries: 4)
+        var appendedIDs: [UUID] = []
+        for idx in 0..<7 {
+            let host = (idx % 2 == 0) ? "a.example.test" : "b.example.test"
+            let entry = MITMCaptureEntry(
+                bundleID: "com.test.ring",
+                method: "GET",
+                scheme: "https",
+                host: host,
+                port: 443,
+                path: "/\(idx)",
+                urlString: "https://\(host)/\(idx)",
+                statusCode: 200,
+                durationMs: Double(idx + 1),
+                disposition: .decrypted
+            )
+            appendedIDs.append(entry.id)
+            store.append(entry)
+        }
+
+        let retained = store.entries()
+        #expect(retained.count == 4)
+        #expect(retained.map(\.path) == ["/3", "/4", "/5", "/6"])
+        #expect(store.revision == 7)
+        for evictedID in appendedIDs.prefix(3) {
+            #expect(store.entry(id: evictedID) == nil)
+        }
+        for keptID in appendedIDs.suffix(4) {
+            #expect(store.entry(id: keptID)?.id == keptID)
+        }
+
+        let hostMap = Dictionary(uniqueKeysWithValues: store.statsSnapshot().topHosts.map { ($0.host, $0.count) })
+        #expect(hostMap["a.example.test"] == 2)
+        #expect(hostMap["b.example.test"] == 2)
+
+        store.clear()
+        #expect(store.entries().isEmpty)
+        #expect(store.revision == 8)
+        #expect(store.statsSnapshot().topHosts.isEmpty)
+
+        #expect(HTTPBodyDecoder.hexString(for: Data([0x00, 0x0A, 0xFF, 0x42])) == "00 0A FF 42")
+        let payload = Data(#"{"wave":"2b","ok":true}"#.utf8)
+        let compressed = payload.withUnsafeBytes { rawBuf -> Data in
+            guard let srcPtr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return Data() }
+            let dst = UnsafeMutablePointer<UInt8>.allocate(capacity: 1024)
+            defer { dst.deallocate() }
+            let written = compression_encode_buffer(dst, 1024, srcPtr, payload.count, nil, COMPRESSION_ZLIB)
+            return written > 0 ? Data(bytes: dst, count: written) : Data()
+        }
+        #expect(!compressed.isEmpty)
+        var gzipped = Data([0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF])
+        gzipped.append(compressed)
+        gzipped.append(contentsOf: [0, 0, 0, 0])
+        var isize = UInt32(truncatingIfNeeded: payload.count).littleEndian
+        withUnsafeBytes(of: &isize) { gzipped.append(contentsOf: $0) }
+        let decoded = HTTPBodyDecoder.decode(gzipped, headers: ["Content-Encoding": "gzip"])
+        #expect(!decoded.decodingFailed)
+        #expect(decoded.data == payload)
+    }
+
+    @Test
+    func bufferedConnectionCompactionOver160KBAndSnapshotUpdatesAtomicity() async throws {
+        // 1. Verify BufferedConnection.compactIfNeeded keeps buffer zero-indexed beyond >64 KB compactions
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: params)
+        let queue = DispatchQueue(label: "test.buffered.compact")
+
+        let serverConnBox = Mutex<NWConnection?>(nil)
+        listener.newConnectionHandler = { conn in
+            conn.start(queue: queue)
+            serverConnBox.withLock { $0 = conn }
+        }
+        let port: UInt16 = try await withCheckedThrowingContinuation { cont in
+            let settled = Mutex(false)
+            listener.stateUpdateHandler = { state in
+                guard !settled.withLock({ $0 }) else { return }
+                if case .ready = state, let bound = listener.port?.rawValue {
+                    settled.withLock { $0 = true }
+                    cont.resume(returning: bound)
+                } else if case let .failed(err) = state {
+                    settled.withLock { $0 = true }
+                    cont.resume(throwing: err)
+                }
+            }
+            listener.start(queue: queue)
+        }
+        defer { listener.cancel() }
+
+        let clientConn = NWConnection(
+            host: "127.0.0.1",
+            port: try #require(NWEndpoint.Port(rawValue: port)),
+            using: .tcp
+        )
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let settled = Mutex(false)
+            clientConn.stateUpdateHandler = { state in
+                guard !settled.withLock({ $0 }) else { return }
+                if case .ready = state {
+                    settled.withLock { $0 = true }
+                    cont.resume()
+                } else if case let .failed(err) = state {
+                    settled.withLock { $0 = true }
+                    cont.resume(throwing: err)
+                }
+            }
+            clientConn.start(queue: queue)
+        }
+        defer { clientConn.cancel() }
+
+        for _ in 0..<20 where serverConnBox.withLock({ $0 == nil }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let serverConn = try #require(serverConnBox.withLock { $0 })
+        defer { serverConn.cancel() }
+
+        var payload = Data(repeating: 0x41, count: 160_000)
+        for i in 0..<payload.count {
+            payload[i] = UInt8((i * 131 + 7) & 0x7F)
+        }
+        let headerSuffix = Data("GET /test HTTP/1.1\r\nHost: example.test\r\n\r\n".utf8)
+        var wire = payload
+        wire.append(headerSuffix)
+
+        serverConn.send(content: wire, completion: .contentProcessed { _ in
+            serverConn.send(content: Data(), contentContext: .finalMessage, isComplete: true, completion: .idempotent)
+        })
+
+        let buffered = BufferedConnection(connection: clientConn)
+        var received = Data()
+        while received.count < payload.count {
+            let need = min(17_000, payload.count - received.count)
+            let chunk = try await buffered.readUpTo(maxCount: need)
+            if chunk.isEmpty { break }
+            received.append(chunk)
+        }
+        #expect(received == payload)
+        let headerBlock = try await buffered.readHeaderBlock()
+        #expect(headerBlock == Data("GET /test HTTP/1.1\r\nHost: example.test".utf8))
+
+        // 2. Verify TrafficCaptureStore.snapshotUpdates pairs entries and revision atomically
+        let store = TrafficCaptureStore(bundleID: "com.example.snapatomic")
+        let stream = store.snapshotUpdates()
+        var iterator = stream.makeAsyncIterator()
+        let initial = await iterator.next()
+        #expect(initial?.entries.isEmpty == true)
+        #expect(initial?.revision == 0)
+
+        let entry = MITMCaptureEntry(
+            bundleID: "com.example.snapatomic",
+            method: "GET",
+            scheme: "https",
+            host: "snap.example.test",
+            port: 443,
+            path: "/ok",
+            urlString: "https://snap.example.test/ok",
+            statusCode: 200,
+            durationMs: 1.0,
+            disposition: .forwarded
+        )
+        store.append(entry)
+        let update = await iterator.next()
+        #expect(update?.entries.count == 1)
+        #expect(update?.revision == 1)
+    }
+
+    @Test
+    func trafficCaptureStoreEnforcesTotalBodyByteBudgetWithFIFOEviction() {
+        let store = TrafficCaptureStore(
+            bundleID: "com.example.bytebudget",
+            maxEntries: 50,
+            maxBodyBytes: 4096,
+            maxTotalBodyBytes: 3072
+        )
+        var ids: [UUID] = []
+        for idx in 0..<4 {
+            let entry = MITMCaptureEntry(
+                bundleID: "com.example.bytebudget",
+                method: "POST",
+                scheme: "https",
+                host: "api.example.test",
+                port: 443,
+                path: "/item/\(idx)",
+                urlString: "https://api.example.test/item/\(idx)",
+                requestBody: Data(repeating: UInt8(idx + 1), count: 1024),
+                statusCode: 200,
+                responseBody: Data(repeating: UInt8(idx + 10), count: 1024),
+                durationMs: 2.0,
+                disposition: .decrypted
+            )
+            ids.append(entry.id)
+            store.append(entry)
+        }
+
+        // Total appended body bytes = 4 * 2048 = 8192 > 3072; only newest entry (2048 B) fits cleanly.
+        let allEntries = store.entries()
+        #expect(allEntries.count == 4)
+        for i in 0..<3 {
+            let entry = store.entry(id: ids[i])
+            #expect(entry != nil)
+            #expect(entry?.requestBody == nil)
+            #expect(entry?.responseBody == nil)
+            #expect(entry?.requestBodyTruncated == true)
+            #expect(entry?.responseBodyTruncated == true)
+        }
+        let newest = store.entry(id: ids[3])
+        #expect(newest?.requestBody?.count == 1024)
+        #expect(newest?.responseBody?.count == 1024)
+    }
+
+    @Test
+    func trafficCaptureStoreWebSocketRingBufferRetainsNewestFramesChronologically() {
+        let store = TrafficCaptureStore(bundleID: "com.example.wsring")
+        let entryID = UUID()
+        for seq in 0..<250 {
+            let frame = MITMWebSocketFrame(
+                direction: seq.isMultiple(of: 2) ? .outbound : .inbound,
+                opcode: 0x1,
+                isText: true,
+                isFin: true,
+                payloadSize: seq + 1,
+                previewText: "frame-\(seq)",
+                payloadHex: ""
+            )
+            store.appendWebSocketFrame(frame, for: entryID)
+        }
+        let retained = store.webSocketFrames(for: entryID)
+        #expect(retained.count == 200)
+        #expect(retained.first?.previewText == "frame-50")
+        #expect(retained.last?.previewText == "frame-249")
+        #expect(store.statsSnapshot().wsFrameCount == 250)
+    }
+
+    @Test
+    func postAuditHeadKeepAliveNoFramingDesyncAndOriginalBodyBudget() async throws {
+        // 1. Original bodies are counted/clipped/stripped by TrafficCaptureStore.
+        let store = TrafficCaptureStore(
+            bundleID: "com.example.origbudget",
+            maxEntries: 20,
+            maxBodyBytes: 1024,
+            maxTotalBodyBytes: 4500
+        )
+        let entry1 = MITMCaptureEntry(
+            bundleID: "com.example.origbudget",
+            method: "POST",
+            scheme: "https",
+            host: "api.example.test",
+            port: 443,
+            path: "/first",
+            urlString: "https://api.example.test/first",
+            requestBody: Data(repeating: 0x41, count: 2048),
+            statusCode: 200,
+            responseBody: Data(repeating: 0x42, count: 2048),
+            durationMs: 1.0,
+            disposition: .rewritten,
+            originalRequestBody: Data(repeating: 0x43, count: 2048),
+            originalResponseBody: Data(repeating: 0x44, count: 2048)
+        )
+        let entry2 = MITMCaptureEntry(
+            bundleID: "com.example.origbudget",
+            method: "POST",
+            scheme: "https",
+            host: "api.example.test",
+            port: 443,
+            path: "/second",
+            urlString: "https://api.example.test/second",
+            requestBody: Data(repeating: 0x45, count: 512),
+            statusCode: 200,
+            responseBody: Data(repeating: 0x46, count: 512),
+            durationMs: 1.0,
+            disposition: .rewritten,
+            originalRequestBody: Data(repeating: 0x47, count: 512),
+            originalResponseBody: Data(repeating: 0x48, count: 512)
+        )
+        store.append(entry1)
+        let clippedFirst = try #require(store.entry(id: entry1.id))
+        #expect(clippedFirst.requestBody?.count == 1024)
+        #expect(clippedFirst.originalRequestBody?.count == 1024)
+        #expect(clippedFirst.originalResponseBody?.count == 1024)
+        store.append(entry2)
+        let evictedFirst = try #require(store.entry(id: entry1.id))
+        #expect(evictedFirst.requestBody == nil)
+        #expect(evictedFirst.responseBody == nil)
+        #expect(evictedFirst.originalRequestBody == nil)
+        #expect(evictedFirst.originalResponseBody == nil)
+
+        // 2. NetworkRewriteEngine.planRequest populates requestHeaderMap when rules don't match.
+        let emptyEngine = NetworkRewriteEngine(rules: [])
+        let emptyPlan = emptyEngine.planRequest(
+            method: "GET",
+            scheme: "https",
+            host: "example.test",
+            port: 443,
+            urlString: "https://example.test/ping",
+            headers: [("X-Trace-ID", "abc-123")],
+            existingHeaderMap: nil
+        )
+        #expect(emptyPlan.requestHeaderMap["X-Trace-ID"] == "abc-123")
+
+        // 3. HEAD followed by GET over same keep-alive socket has zero framing desynchronization.
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("HeadKeepAlive-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+        let certStore = PerAppCertificateStore(
+            certificatesBaseURL: tmpDir.appendingPathComponent("Certs", isDirectory: true),
+            appSettingsBaseURL: tmpDir.appendingPathComponent("Settings", isDirectory: true)
+        )
+        let caMaterial = try certStore.ensureBuiltInRootCA(for: "com.example.headkeepalive")
+        let mockRule = NetworkRewriteRule(
+            name: "Mock KeepAlive",
+            matcher: NetworkRewriteMatcher(urlPattern: "||head-test.example.test^"),
+            action: .mockResponse(
+                statusCode: 200,
+                headers: [:],
+                body: "{\"ok\":true}",
+                bodyIsBase64: false,
+                delayMs: 0
+            )
+        )
+        let server = try LocalMITMProxyServer(
+            rootCertificateDER: caMaterial.1,
+            rootPrivateKeyDER: caMaterial.2,
+            configuration: MITMServerConfiguration(
+                bundleID: "com.example.headkeepalive",
+                listenPort: 0,
+                mitmAllHosts: false,
+                rewriteRules: [mockRule]
+            )
+        )
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let sockFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        #expect(sockFD >= 0)
+        defer { if sockFD >= 0 { _ = Darwin.close(sockFD) } }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let connectRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.connect(sockFD, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        #expect(connectRC == 0)
+
+        let req1 = "HEAD http://head-test.example.test/item HTTP/1.1\r\n" +
+            "Host: head-test.example.test\r\nConnection: keep-alive\r\n\r\n"
+        let req2 = "GET http://head-test.example.test/item HTTP/1.1\r\n" +
+            "Host: head-test.example.test\r\nConnection: close\r\n\r\n"
+        let wire = Data((req1 + req2).utf8)
+        let sentCount = wire.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.send(sockFD, base, wire.count, 0)
+        }
+        #expect(sentCount == wire.count)
+
+        var responseBytes = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.recv(sockFD, &buf, buf.count, 0)
+            if n > 0 {
+                responseBytes.append(contentsOf: buf.prefix(n))
+            } else {
+                break
+            }
+        }
+        let responseText = try #require(String(bytes: responseBytes, encoding: .utf8))
+        let parts = responseText.components(separatedBy: "\r\n\r\n")
+        #expect(parts.count == 3)
+        #expect(parts[0].contains("HTTP/1.1 200 OK"))
+        #expect(parts[1].hasPrefix("HTTP/1.1 200 OK"))
+        #expect(parts[2] == "{\"ok\":true}")
+    }
 }
 
 private final class AtomicCallbackCounter: @unchecked Sendable {
