@@ -117,6 +117,180 @@ public enum LocalCodeSigningManager {
     public static let organizationName = "MakeDieOrz Local Machine"
     public static let appBundleIdentifier = "app.makedie.MacOver"
     public static let defaultAppPath = "/Applications/MacOver.app"
+    public static let preLaunchResignGuardEnvKey = "MACOVER_PRELAUNCH_RESIGN_DONE"
+    public static let lastAutoResignStampDefaultsKey = "macover.localSigning.lastAutoResignStamp"
+
+    public enum PreLaunchResignOutcome: Equatable, Sendable {
+        case skipped
+        case resignedAndReexecuted
+        case failed(String)
+    }
+
+    public static func isCurrentProcessSignedWithLocalCert() -> Bool {
+        var selfCode: SecCode?
+        guard SecCodeCopySelf(SecCSFlags(), &selfCode) == errSecSuccess,
+              let selfCode else {
+            return false
+        }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(selfCode, SecCSFlags(), &staticCode) == errSecSuccess,
+              let staticCode else {
+            return false
+        }
+        var rawInfo: CFDictionary?
+        let infoFlags = SecCSFlags(rawValue: kSecCSSigningInformation)
+        guard SecCodeCopySigningInformation(staticCode, infoFlags, &rawInfo) == errSecSuccess,
+              let info = rawInfo as? [String: Any],
+              let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate],
+              let leaf = certs.first,
+              let summary = SecCertificateCopySubjectSummary(leaf) as String? else {
+            return false
+        }
+        let recognizedNames = [certificateCommonName] + legacyCertificateCommonNames
+        return recognizedNames.contains(summary)
+    }
+
+    public static func hasLocalSigningCertificateCandidateInKeychain() -> Bool {
+        for name in [certificateCommonName] + legacyCertificateCommonNames {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassCertificate,
+                kSecMatchSubjectContains as String: name,
+                kSecMatchLimit as String: kSecMatchLimitOne,
+                kSecReturnRef as String: kCFBooleanFalse as Any
+            ]
+            var result: CFTypeRef?
+            if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func bundleAutoResignStamp(
+        bundle: Bundle = .main,
+        infoDictionary: [String: Any]? = nil,
+        fileManager: FileManager = .default
+    ) -> String {
+        let resolvedInfo = infoDictionary ?? bundle.infoDictionary
+        let shortVer = (resolvedInfo?["CFBundleShortVersionString"] as? String) ?? "0"
+        let buildVer = (resolvedInfo?["CFBundleVersion"] as? String) ?? "0"
+        let exeURL = bundle.executableURL
+            ?? bundle.bundleURL.appendingPathComponent("Contents/MacOS/MacOver")
+        let attrs = try? fileManager.attributesOfItem(atPath: exeURL.path)
+        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        return "\(shortVer)-\(buildVer)-\(Int64(mtime))-\(size)"
+    }
+
+    public static func shouldAutoResignOnStartup(
+        status: LocalSigningStatusSnapshot,
+        runningBundlePath: String,
+        currentStamp: String,
+        lastAttemptedStamp: String?
+    ) -> Bool {
+        guard case .certificateReadyNeedsResign = status.state,
+              status.isAppWritable,
+              !currentStamp.isEmpty,
+              currentStamp != lastAttemptedStamp else {
+            return false
+        }
+        let normalizedRunning = URL(fileURLWithPath: runningBundlePath).standardizedFileURL.path
+        let normalizedTarget = URL(fileURLWithPath: status.appPath).standardizedFileURL.path
+        return normalizedRunning == normalizedTarget && normalizedTarget.hasPrefix("/Applications/")
+    }
+
+    @discardableResult
+    public static func performPreLaunchAutoResignIfNeeded(
+        bundle: Bundle = .main,
+        infoDictionary: [String: Any]? = nil,
+        userDefaults: UserDefaults = .standard,
+        fileManager: FileManager = .default,
+        runningBundlePath: String? = nil,
+        executablePath executablePathOverride: String? = nil,
+        isWritable: ((String) -> Bool)? = nil,
+        isAlreadyReexeced: () -> Bool = { getenv(preLaunchResignGuardEnvKey) != nil },
+        clearReexecGuard: () -> Void = { unsetenv(preLaunchResignGuardEnvKey) },
+        isCurrentProcessSigned: () -> Bool = { isCurrentProcessSignedWithLocalCert() },
+        hasKeychainCandidate: () -> Bool = { hasLocalSigningCertificateCandidateInKeychain() },
+        inspectStatus: (String) -> LocalSigningStatusSnapshot = { appPath in
+            inspectStatus(appPath: appPath)
+        },
+        resignApp: (String) throws -> Void = { appPath in
+            try resignApp(at: appPath)
+        },
+        reexec: (String) -> Int32 = { executablePath in
+            setenv(preLaunchResignGuardEnvKey, "1", 1)
+            return executablePath.withCString { cPath in
+                Darwin.execv(cPath, CommandLine.unsafeArgv)
+            }
+        }
+    ) -> PreLaunchResignOutcome {
+        if isAlreadyReexeced() {
+            clearReexecGuard()
+            return .skipped
+        }
+
+        let runningPath = (runningBundlePath ?? bundle.bundleURL.path)
+        let normalizedRunning = URL(fileURLWithPath: runningPath).standardizedFileURL.path
+        let writableCheck = isWritable ?? { path in fileManager.isWritableFile(atPath: path) }
+        guard normalizedRunning.hasPrefix("/Applications/"),
+              normalizedRunning.hasSuffix(".app"),
+              writableCheck(normalizedRunning) else {
+            return .skipped
+        }
+
+        if isCurrentProcessSigned() {
+            return .skipped
+        }
+
+        let stamp = bundleAutoResignStamp(
+            bundle: bundle,
+            infoDictionary: infoDictionary,
+            fileManager: fileManager
+        )
+        let lastStamp = userDefaults.string(forKey: lastAutoResignStampDefaultsKey)
+        guard !stamp.isEmpty, stamp != lastStamp else {
+            return .skipped
+        }
+
+        guard hasKeychainCandidate() else {
+            return .skipped
+        }
+
+        let status = inspectStatus(normalizedRunning)
+        guard shouldAutoResignOnStartup(
+            status: status,
+            runningBundlePath: normalizedRunning,
+            currentStamp: stamp,
+            lastAttemptedStamp: lastStamp
+        ) else {
+            return .skipped
+        }
+
+        // Persist the attempt stamp before resigning so failure or re-exec can never loop.
+        userDefaults.set(stamp, forKey: lastAutoResignStampDefaultsKey)
+        userDefaults.synchronize()
+
+        do {
+            try resignApp(normalizedRunning)
+            let updated = inspectStatus(normalizedRunning)
+            guard updated.isAppSignedWithLocalCert else {
+                return .failed("Re-signed app did not report active local certificate.")
+            }
+            let targetExecutable = executablePathOverride
+                ?? (bundle.executableURL
+                    ?? bundle.bundleURL.appendingPathComponent("Contents/MacOS/MacOver")).path
+            let rc = reexec(targetExecutable)
+            if rc != 0 {
+                let errNum = errno
+                clearReexecGuard()
+                return .failed("Pre-launch re-exec failed with errno \(errNum).")
+            }
+            return .resignedAndReexecuted
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
 
     public static var defaultLoginKeychainPath: String {
         FileManager.default.homeDirectoryForCurrentUser

@@ -2531,4 +2531,164 @@ struct PlayCoverCoreSPMTests {
         baseline = decoded
         #expect(baseline.controllerResponseCurve == .exponential)
     }
+
+    @Test
+    func preLaunchAutoResignHandlesFastPathsAntiLoopAndReexec() throws {
+        let suiteName = "app.makedie.PlayCoverCoreTests.PreLaunchResign.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let sha = "9946600CC3C1CDC16BBF242FF06D680ED0E93D63"
+        let info: [String: Any] = [
+            "CFBundleShortVersionString": "1.3.0-beta3",
+            "CFBundleVersion": "139"
+        ]
+        let expectedStamp = LocalCodeSigningManager.bundleAutoResignStamp(infoDictionary: info)
+        let appPath = "/Applications/MacOver.app"
+        let execPath = "/Applications/MacOver.app/Contents/MacOS/MacOver"
+
+        // 1. Fast path when current process already holds local cert
+        var keychainChecked = 0
+        var inspectCount = 0
+        var resignCount = 0
+        let signedOutcome = LocalCodeSigningManager.performPreLaunchAutoResignIfNeeded(
+            infoDictionary: info,
+            userDefaults: defaults,
+            runningBundlePath: appPath,
+            executablePath: execPath,
+            isWritable: { _ in true },
+            isAlreadyReexeced: { false },
+            isCurrentProcessSigned: { true },
+            hasKeychainCandidate: {
+                keychainChecked += 1
+                return true
+            },
+            inspectStatus: { _ in
+                inspectCount += 1
+                fatalError("should not inspect")
+            },
+            resignApp: { _ in resignCount += 1 },
+            reexec: { _ in 0 }
+        )
+        #expect(signedOutcome == .skipped)
+        #expect(keychainChecked == 0 && inspectCount == 0 && resignCount == 0)
+
+        // 2. Fast path when no local cert exists in Keychain
+        let noCertOutcome = LocalCodeSigningManager.performPreLaunchAutoResignIfNeeded(
+            infoDictionary: info,
+            userDefaults: defaults,
+            runningBundlePath: appPath,
+            executablePath: execPath,
+            isWritable: { _ in true },
+            isAlreadyReexeced: { false },
+            isCurrentProcessSigned: { false },
+            hasKeychainCandidate: { false },
+            inspectStatus: { _ in
+                inspectCount += 1
+                fatalError("should not inspect")
+            },
+            resignApp: { _ in resignCount += 1 },
+            reexec: { _ in 0 }
+        )
+        #expect(noCertOutcome == .skipped)
+        #expect(inspectCount == 0 && resignCount == 0)
+
+        // 3. Anti-loop env guard clears itself and skips
+        var clearedGuard = false
+        let guardOutcome = LocalCodeSigningManager.performPreLaunchAutoResignIfNeeded(
+            infoDictionary: info,
+            userDefaults: defaults,
+            runningBundlePath: appPath,
+            executablePath: execPath,
+            isWritable: { _ in true },
+            isAlreadyReexeced: { true },
+            clearReexecGuard: { clearedGuard = true },
+            isCurrentProcessSigned: { false },
+            hasKeychainCandidate: { true }
+        )
+        #expect(guardOutcome == .skipped)
+        #expect(clearedGuard)
+
+        // 4. Resigns, persists stamp, and calls reexec on .certificateReadyNeedsResign
+        var isSignedOnDisk = false
+        var reexecPaths: [String] = []
+        let resignOutcome = LocalCodeSigningManager.performPreLaunchAutoResignIfNeeded(
+            infoDictionary: info,
+            userDefaults: defaults,
+            runningBundlePath: appPath,
+            executablePath: execPath,
+            isWritable: { _ in true },
+            isAlreadyReexeced: { false },
+            isCurrentProcessSigned: { false },
+            hasKeychainCandidate: { true },
+            inspectStatus: { path in
+                LocalSigningStatusSnapshot(
+                    state: isSignedOnDisk ? .active(sha1: sha) : .certificateReadyNeedsResign(sha1: sha),
+                    identitySHA1: sha,
+                    appPath: path,
+                    appSignatureSummary: isSignedOnDisk ? LocalCodeSigningManager.certificateCommonName : "ad-hoc",
+                    isAppSignedWithLocalCert: isSignedOnDisk,
+                    isAppWritable: true
+                )
+            },
+            resignApp: { _ in
+                resignCount += 1
+                isSignedOnDisk = true
+            },
+            reexec: { path in
+                reexecPaths.append(path)
+                return 0
+            }
+        )
+        #expect(resignOutcome == .resignedAndReexecuted)
+        #expect(resignCount == 1)
+        #expect(reexecPaths == [execPath])
+        #expect(defaults.string(forKey: LocalCodeSigningManager.lastAutoResignStampDefaultsKey) == expectedStamp)
+
+        // 5. Same stamp on subsequent launch skips resigning
+        let repeatOutcome = LocalCodeSigningManager.performPreLaunchAutoResignIfNeeded(
+            infoDictionary: info,
+            userDefaults: defaults,
+            runningBundlePath: appPath,
+            executablePath: execPath,
+            isWritable: { _ in true },
+            isAlreadyReexeced: { false },
+            isCurrentProcessSigned: { false },
+            hasKeychainCandidate: { true },
+            resignApp: { _ in resignCount += 1 }
+        )
+        #expect(repeatOutcome == .skipped)
+        #expect(resignCount == 1)
+
+        // 6. Resign error returns .failed without reexec
+        defaults.removeObject(forKey: LocalCodeSigningManager.lastAutoResignStampDefaultsKey)
+        let failOutcome = LocalCodeSigningManager.performPreLaunchAutoResignIfNeeded(
+            infoDictionary: info,
+            userDefaults: defaults,
+            runningBundlePath: appPath,
+            executablePath: execPath,
+            isWritable: { _ in true },
+            isAlreadyReexeced: { false },
+            isCurrentProcessSigned: { false },
+            hasKeychainCandidate: { true },
+            inspectStatus: { path in
+                LocalSigningStatusSnapshot(
+                    state: .certificateReadyNeedsResign(sha1: sha),
+                    identitySHA1: sha,
+                    appPath: path,
+                    appSignatureSummary: "ad-hoc",
+                    isAppSignedWithLocalCert: false,
+                    isAppWritable: true
+                )
+            },
+            resignApp: { _ in throw LocalCodeSigningError.codesignFailed("mock failure") },
+            reexec: { path in
+                reexecPaths.append(path)
+                return 0
+            }
+        )
+        #expect(failOutcome == .failed(LocalCodeSigningError.codesignFailed("mock failure").localizedDescription))
+        #expect(reexecPaths.count == 1)
+    }
 }

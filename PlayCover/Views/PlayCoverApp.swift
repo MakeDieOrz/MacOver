@@ -3,9 +3,22 @@
 //  PlayCover
 //
 
+import PlayCoverCore
 import SwiftUI
 
 @main
+@MainActor
+enum PlayCoverEntrypoint {
+    static func main() {
+        if !ProcessInfo.isRunningUnitTests {
+            if case .failed(let message) = LocalCodeSigningManager.performPreLaunchAutoResignIfNeeded() {
+                UpdaterViewModel.preLaunchLocalSigningError = message
+            }
+        }
+        PlayCoverApp.main()
+    }
+}
+
 struct PlayCoverApp: App {
     @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
     @State var updaterViewModel: UpdaterViewModel

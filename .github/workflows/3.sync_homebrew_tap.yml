@@ -4,6 +4,7 @@ on:
   release:
     types:
       - published
+      - edited
   workflow_dispatch:
     inputs:
       tag_name:
@@ -152,16 +153,179 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
+          import html
           import json
           import os
+          import re
           import urllib.request
           import xml.etree.ElementTree as ET
           from pathlib import Path
+          from typing import Dict, List, Optional, Tuple
 
           SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
           DC_NS = "http://purl.org/dc/elements/1.1/"
+          XML_NS = "http://www.w3.org/XML/1998/namespace"
           ET.register_namespace("sparkle", SPARKLE_NS)
           ET.register_namespace("dc", DC_NS)
+          XML_LANG_ATTR = f"{{{XML_NS}}}lang"
+
+          NOTES_STYLE = (
+              "<style>"
+              ":root{color-scheme:light dark;}"
+              "body{font-family:-apple-system,BlinkMacSystemFont,'Helvetica Neue',sans-serif;"
+              "font-size:13px;line-height:1.5;margin:12px 14px;word-wrap:break-word;}"
+              "h1,h2,h3,h4{margin:12px 0 6px;font-weight:600;}"
+              "h2{font-size:15px;}h3{font-size:13.5px;}h4{font-size:13px;}"
+              "p{margin:6px 0;}ul{margin:6px 0;padding-left:20px;}li{margin:3px 0;}"
+              "blockquote{margin:8px 0;padding:6px 10px;border-left:3px solid rgba(128,128,128,0.45);"
+              "background:rgba(128,128,128,0.08);border-radius:4px;}"
+              "code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;"
+              "padding:1px 4px;border-radius:4px;background:rgba(128,128,128,0.14);}"
+              "pre{margin:8px 0;padding:8px 10px;border-radius:6px;overflow-x:auto;"
+              "background:rgba(128,128,128,0.12);}"
+              "pre code{padding:0;background:none;}"
+              "</style>"
+          )
+
+          def format_inline(raw: str) -> str:
+              code_tokens = []
+
+              def save_code(m: re.Match) -> str:
+                  idx = len(code_tokens)
+                  code_tokens.append(f"<code>{html.escape(m.group(1), quote=False)}</code>")
+                  return f"\x00CODE{idx}\x00"
+
+              text = re.sub(r"`([^`]+)`", save_code, raw)
+              link_tokens = []
+
+              def save_md_link(m: re.Match) -> str:
+                  label, url = m.group(1), m.group(2).strip()
+                  if not re.match(r"^https?://", url, re.IGNORECASE):
+                      return html.escape(m.group(0), quote=False)
+                  idx = len(link_tokens)
+                  link_tokens.append(
+                      f'<a href="{html.escape(url, quote=True)}">{html.escape(label, quote=False)}</a>'
+                  )
+                  return f"\x00LINK{idx}\x00"
+
+              text = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", save_md_link, text)
+
+              def save_bare_link(m: re.Match) -> str:
+                  url = m.group(0)
+                  trailing = ""
+                  while url and url[-1] in ".,;:!?)":
+                      trailing = url[-1] + trailing
+                      url = url[:-1]
+                  idx = len(link_tokens)
+                  escaped_url = html.escape(url, quote=True)
+                  link_tokens.append(f'<a href="{escaped_url}">{html.escape(url, quote=False)}</a>')
+                  return f"\x00LINK{idx}\x00{html.escape(trailing, quote=False)}"
+
+              text = re.sub(r"https?://[^\s<>()]+", save_bare_link, text)
+              text = html.escape(text, quote=False)
+              text = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", text)
+              for idx, tok in enumerate(link_tokens):
+                  text = text.replace(f"\x00LINK{idx}\x00", tok)
+              for idx, tok in enumerate(code_tokens):
+                  text = text.replace(f"\x00CODE{idx}\x00", tok)
+              return text
+
+          def render_release_notes_html(md_text: str) -> str:
+              lines = md_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+              out = [NOTES_STYLE]
+              i = 0
+              n = len(lines)
+              while i < n:
+                  line = lines[i]
+                  stripped = line.strip()
+                  if not stripped:
+                      i += 1
+                      continue
+                  if stripped.startswith("```"):
+                      i += 1
+                      code_lines = []
+                      while i < n and not lines[i].strip().startswith("```"):
+                          code_lines.append(html.escape(lines[i], quote=False))
+                          i += 1
+                      if i < n:
+                          i += 1
+                      out.append(f"<pre><code>{chr(10).join(code_lines)}</code></pre>")
+                      continue
+                  hm = re.match(r"^(#{1,4})\s+(.+)$", stripped)
+                  if hm:
+                      lvl = len(hm.group(1))
+                      out.append(f"<h{lvl}>{format_inline(hm.group(2).strip())}</h{lvl}>")
+                      i += 1
+                      continue
+                  if stripped.startswith(">"):
+                      bq_lines = []
+                      while i < n and lines[i].strip().startswith(">"):
+                          bq_lines.append(format_inline(re.sub(r"^>\s?", "", lines[i].strip())))
+                          i += 1
+                      out.append(f"<blockquote><p>{'<br/>'.join(bq_lines)}</p></blockquote>")
+                      continue
+                  lm = re.match(r"^(\s*)[-*]\s+(.+)$", line)
+                  if lm:
+                      out.append("<ul>")
+                      in_nested = False
+                      while i < n:
+                          cur = re.match(r"^(\s*)[-*]\s+(.+)$", lines[i])
+                          if not cur:
+                              break
+                          indent = len(cur.group(1).replace("\t", "  "))
+                          item_html = format_inline(cur.group(2).strip())
+                          if indent >= 2:
+                              if not in_nested:
+                                  out.append("<ul>")
+                                  in_nested = True
+                              out.append(f"<li>{item_html}</li>")
+                          else:
+                              if in_nested:
+                                  out.append("</ul>")
+                                  in_nested = False
+                              out.append(f"<li>{item_html}</li>")
+                          i += 1
+                      if in_nested:
+                          out.append("</ul>")
+                      out.append("</ul>")
+                      continue
+                  para = []
+                  while i < n:
+                      s = lines[i].strip()
+                      if (
+                          not s
+                          or s.startswith("```")
+                          or s.startswith(">")
+                          or re.match(r"^#{1,4}\s+", s)
+                          or re.match(r"^\s*[-*]\s+", lines[i])
+                      ):
+                          break
+                      para.append(format_inline(s))
+                      i += 1
+                  if para:
+                      out.append(f"<p>{' '.join(para)}</p>")
+              return "".join(out)
+
+          def split_localized_release_notes(body: str) -> List[Tuple[Optional[str], str]]:
+              chunks = [c.strip() for c in re.split(r"(?m)^[ \t]*---[ \t]*\r?$", body or "") if c.strip()]
+              if not chunks:
+                  return []
+              by_lang: Dict[str, List[str]] = {}
+              for chunk in chunks:
+                  if re.search(r"[\u3040-\u30ff]", chunk):
+                      lang = "ja"
+                  elif re.search(r"[\u4e00-\u9fff]", chunk):
+                      lang = "zh-Hans"
+                  else:
+                      lang = "en"
+                  by_lang.setdefault(lang, []).append(chunk)
+              if len(by_lang) <= 1:
+                  return [(None, "\n\n".join(chunks))]
+              ordered = []
+              for lang in ("en", "zh-Hans", "ja"):
+                  if lang in by_lang:
+                      ordered.append((lang, "\n\n".join(by_lang[lang])))
+              return ordered
 
           headers = {
               "Accept": "application/vnd.github+json",
@@ -204,6 +368,22 @@ jobs:
                   channel_el.text = "prerelease"
               elif channel_el is not None:
                   item.remove(channel_el)
+
+              notes_link_tag = f"{{{SPARKLE_NS}}}fullReleaseNotesLink"
+              for existing_link in list(item.findall(notes_link_tag)):
+                  item.remove(existing_link)
+              html_url = str(release.get("html_url") or "").strip()
+              if html_url:
+                  notes_link_el = ET.SubElement(item, notes_link_tag)
+                  notes_link_el.text = html_url
+
+              for existing_desc in list(item.findall("description")):
+                  item.remove(existing_desc)
+              for lang, md_chunk in split_localized_release_notes(str(release.get("body") or "")):
+                  desc_el = ET.SubElement(item, "description")
+                  if lang:
+                      desc_el.set(XML_LANG_ATTR, lang)
+                  desc_el.text = render_release_notes_html(md_chunk)
 
               ver_el = item.find(f"{{{SPARKLE_NS}}}version")
               try:

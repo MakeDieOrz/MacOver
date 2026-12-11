@@ -264,6 +264,7 @@ jobs:
                 <sparkle:version>${BUILD_VER}</sparkle:version>
                 <sparkle:shortVersionString>${SHORT_VER}</sparkle:shortVersionString>
                 <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+                <sparkle:fullReleaseNotesLink>https://github.com/MakeDieOrz/MacOver/releases/tag/${{ env.TAG_NAME }}</sparkle:fullReleaseNotesLink>
                 <enclosure url="https://github.com/MakeDieOrz/MacOver/releases/download/${{ env.TAG_NAME }}/${DMG_NAME}" length="${DMG_LEN}" type="application/octet-stream" sparkle:edSignature="${ED_SIG}" />
           ${CHANNEL_LINE}
               </item>
