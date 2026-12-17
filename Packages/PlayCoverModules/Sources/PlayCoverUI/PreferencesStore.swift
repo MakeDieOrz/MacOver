@@ -31,7 +31,7 @@ public final class UIPreferences {
         if userDefaults.object(forKey: Self.showPlannedModulesKey) != nil {
             self.showPlannedModules = userDefaults.bool(forKey: Self.showPlannedModulesKey)
         } else {
-            self.showPlannedModules = true
+            self.showPlannedModules = false
         }
         self.hideDockWhenIdle = userDefaults.bool(forKey: Self.hideDockWhenIdleKey)
     }

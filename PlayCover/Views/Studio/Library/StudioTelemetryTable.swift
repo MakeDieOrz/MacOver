@@ -63,6 +63,7 @@ nonisolated struct StudioLibraryTableRow: Identifiable, Sendable {
 }
 
 struct StudioTelemetryTable: View {
+    @Environment(\.locale) private var locale
     @Environment(AppNavigationState.self) private var navState
     @Environment(PlayCoverDependencies.self) private var dependencies
     @Environment(MCContainerRuntimeCoordinator.self) private var containerRuntime: MCContainerRuntimeCoordinator?
@@ -75,6 +76,7 @@ struct StudioTelemetryTable: View {
     let onClearPlayChain: (PlayApp) -> Void
 
     @State private var selectedRowID: String?
+    @State private var pendingContainerUninstall: (record: MCInstalledContainerAppRecord, removeDedicated: Bool)?
     @State private var sortOrder: [KeyPathComparator<StudioLibraryTableRow>] = [
         KeyPathComparator(\StudioLibraryTableRow.sortRunningRank),
         KeyPathComparator(\StudioLibraryTableRow.sortName)
@@ -162,6 +164,34 @@ struct StudioTelemetryTable: View {
             rowContextMenu(for: selectedIDs.first, rows: rows)
         } primaryAction: { selectedIDs in
             handlePrimaryAction(rowID: selectedIDs.first, rows: rows)
+        }
+        .alert(
+            "playapp.deleteConfirm",
+            isPresented: Binding(
+                get: { pendingContainerUninstall != nil },
+                set: { if !$0 { pendingContainerUninstall = nil } }
+            )
+        ) {
+            Button("button.Cancel", role: .cancel) {
+                pendingContainerUninstall = nil
+            }
+            Button("action.uninstall", role: .destructive) {
+                if let pending = pendingContainerUninstall, let runtime = containerRuntime {
+                    pendingContainerUninstall = nil
+                    Task {
+                        await runtime.uninstallLibraryContainerApp(
+                            pending.record,
+                            removeDedicatedContainer: pending.removeDedicated
+                        )
+                    }
+                }
+            }
+        } message: {
+            let key = (pendingContainerUninstall?.removeDedicated == true)
+                ? "containers.confirm.uninstallAppAndRemoveContainer.message"
+                : "containers.confirm.uninstallApp.message"
+            let name = pendingContainerUninstall?.record.name ?? ""
+            Text(String(format: MCLocalizer.localized(key, locale: locale), name))
         }
     }
 
@@ -394,9 +424,7 @@ struct StudioTelemetryTable: View {
                     }
                     Divider()
                     Button("action.uninstall", systemImage: "trash", role: .destructive) {
-                        Task {
-                            await runtime.uninstallLibraryContainerApp(record, removeDedicatedContainer: false)
-                        }
+                        pendingContainerUninstall = (record, false)
                     }
                     .disabled(!runtime.isVPhoneInstalled || runtime.isBusy)
                     if record.isDedicatedContainer {
@@ -405,9 +433,7 @@ struct StudioTelemetryTable: View {
                             systemImage: "trash.slash",
                             role: .destructive
                         ) {
-                            Task {
-                                await runtime.uninstallLibraryContainerApp(record, removeDedicatedContainer: true)
-                            }
+                            pendingContainerUninstall = (record, true)
                         }
                         .disabled(!runtime.isVPhoneInstalled || runtime.isBusy)
                     }

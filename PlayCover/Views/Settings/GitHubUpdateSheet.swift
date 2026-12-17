@@ -97,80 +97,82 @@ struct GitHubUpdateSheet: View {
 
     @ViewBuilder
     private var homebrewStatusAndAlertsSection: some View {
-        if updaterViewModel.homebrewRequiresTapTrust {
-            infoCard(
-                icon: "checkmark.shield.fill",
-                tint: .accentColor,
-                titleKey: "updates.homebrew.trustTitle",
-                bodyKey: "updates.homebrew.trustDescription"
-            )
-        } else if updaterViewModel.homebrewEnvironment.status != .brewUnavailable {
-            switch updaterViewModel.homebrewEnvironment.status {
-            case .managedByHomebrew:
-                if updaterViewModel.homebrewEnvironment.isApplicationsWritable {
-                    infoCard(
-                        icon: "shippingbox.fill",
-                        tint: .secondary,
-                        titleKey: nil,
-                        bodyKey: "updates.homebrew.managedBanner",
-                        warningKey: updaterViewModel.homebrewEnvironment.isRunningOutsideApplications
-                            ? "updates.homebrew.outsideApplicationsNote"
-                            : nil
-                    )
-                } else {
-                    infoCard(
-                        icon: "exclamationmark.triangle.fill",
-                        tint: .orange,
-                        titleKey: nil,
-                        bodyKey: "updates.homebrew.notWritableNote"
-                    )
-                }
-            case .brewAvailableNotManaged:
-                if updaterViewModel.homebrewEnvironment.isApplicationsWritable {
-                    migrationCard
-                } else {
-                    infoCard(
-                        icon: "exclamationmark.triangle.fill",
-                        tint: .orange,
-                        titleKey: nil,
-                        bodyKey: "updates.homebrew.notWritableNote"
-                    )
-                }
-            case .brewUnavailable:
-                EmptyView()
-            }
-        }
-
-        let displayedError = updaterViewModel.homebrewUpdateErrorMessage
-            ?? updaterViewModel.lastHomebrewFailureReport.map {
-                UpdaterViewModel.formattedPreviousFailureMessage($0)
-            }
-        if let errorMessage = displayedError {
-            HStack(alignment: .top, spacing: MCSpacing.small) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                    .padding(.top, 1)
-                Text(verbatim: errorMessage)
-                    .font(.caption)
-                    .foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                if updaterViewModel.hasHomebrewUpdateLogFile {
-                    Button("updates.homebrew.revealLog") {
-                        updaterViewModel.openHomebrewUpdateLog()
+        if updaterViewModel.availableGitHubRelease?.isPrerelease != true {
+            if updaterViewModel.homebrewRequiresTapTrust {
+                infoCard(
+                    icon: "checkmark.shield.fill",
+                    tint: .accentColor,
+                    titleKey: "updates.homebrew.trustTitle",
+                    bodyKey: "updates.homebrew.trustDescription"
+                )
+            } else if updaterViewModel.homebrewEnvironment.status != .brewUnavailable {
+                switch updaterViewModel.homebrewEnvironment.status {
+                case .managedByHomebrew:
+                    if updaterViewModel.homebrewEnvironment.isApplicationsWritable {
+                        infoCard(
+                            icon: "shippingbox.fill",
+                            tint: .secondary,
+                            titleKey: nil,
+                            bodyKey: "updates.homebrew.managedBanner",
+                            warningKey: updaterViewModel.homebrewEnvironment.isRunningOutsideApplications
+                                ? "updates.homebrew.outsideApplicationsNote"
+                                : nil
+                        )
+                    } else {
+                        infoCard(
+                            icon: "exclamationmark.triangle.fill",
+                            tint: .orange,
+                            titleKey: nil,
+                            bodyKey: "updates.homebrew.notWritableNote"
+                        )
                     }
-                    .buttonStyle(.mcSecondary)
+                case .brewAvailableNotManaged:
+                    if updaterViewModel.homebrewEnvironment.isApplicationsWritable {
+                        migrationCard
+                    } else {
+                        infoCard(
+                            icon: "exclamationmark.triangle.fill",
+                            tint: .orange,
+                            titleKey: nil,
+                            bodyKey: "updates.homebrew.notWritableNote"
+                        )
+                    }
+                case .brewUnavailable:
+                    EmptyView()
                 }
             }
-            .padding(MCSpacing.small)
-            .background(
-                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                    .fill(Color.orange.opacity(0.10))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                    .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
-            )
+
+            let displayedError = updaterViewModel.homebrewUpdateErrorMessage
+                ?? updaterViewModel.lastHomebrewFailureReport.map {
+                    UpdaterViewModel.formattedPreviousFailureMessage($0)
+                }
+            if let errorMessage = displayedError {
+                HStack(alignment: .top, spacing: MCSpacing.small) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .padding(.top, 1)
+                    Text(verbatim: errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    if updaterViewModel.hasHomebrewUpdateLogFile {
+                        Button("updates.homebrew.revealLog") {
+                            updaterViewModel.openHomebrewUpdateLog()
+                        }
+                        .buttonStyle(.mcSecondary)
+                    }
+                }
+                .padding(MCSpacing.small)
+                .background(
+                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                        .fill(Color.orange.opacity(0.10))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
+                )
+            }
         }
     }
 

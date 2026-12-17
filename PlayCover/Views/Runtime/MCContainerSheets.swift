@@ -98,6 +98,7 @@ struct MCContainerCreateSheet: View {
     private func submit() {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedIPA = ipaPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expandedIPA = trimmedIPA.isEmpty ? "" : (trimmedIPA as NSString).expandingTildeInPath
         let options = MCContainerRunOptions(
             createOptions: MCContainerCreateOptions(
                 imageReference: selectedImageRef,
@@ -109,7 +110,7 @@ struct MCContainerCreateSheet: View {
                 isolatedKeys: isolatedKeys,
                 autoRemove: autoRemove
             ),
-            ipaPath: trimmedIPA.isEmpty ? nil : trimmedIPA,
+            ipaPath: expandedIPA.isEmpty ? nil : expandedIPA,
             launchEntrypoint: true
         )
         isPresented = false
@@ -228,12 +229,17 @@ struct MCCoverfileBuildSheet: View {
                     isPresented = false
                 }
                 Button("containers.action.buildCoverfile") {
-                    let ctxURL = URL(fileURLWithPath: contextPath, isDirectory: true)
+                    let cleanContext = (
+                        contextPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString
+                    ).expandingTildeInPath
+                    let ctxURL = URL(fileURLWithPath: cleanContext, isDirectory: true)
+                    let trimmedCoverfile = coverfilePath.trimmingCharacters(in: .whitespacesAndNewlines)
                     let fileURL: URL
-                    if coverfilePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if trimmedCoverfile.isEmpty {
                         fileURL = ctxURL.appendingPathComponent("Coverfile")
                     } else {
-                        fileURL = URL(fileURLWithPath: coverfilePath)
+                        let expandedCoverfile = (trimmedCoverfile as NSString).expandingTildeInPath
+                        fileURL = URL(fileURLWithPath: expandedCoverfile)
                     }
                     let cleanTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
@@ -288,11 +294,15 @@ struct MCContainerCommitSheet: View {
 
     @State private var newTag = "snapshot:latest"
 
+    private var liveContainer: MCContainerRecord {
+        runtime.containers.first(where: { $0.id == container.id }) ?? container
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("containers.commit.title")
                 .font(.title3.bold())
-            Text(verbatim: "\(container.name) (\(container.shortID))")
+            Text(verbatim: "\(liveContainer.name) (\(liveContainer.shortID))")
                 .font(MCTypography.captionMono)
                 .foregroundStyle(.secondary)
             TextField("containers.build.tag", text: $newTag)
@@ -304,12 +314,16 @@ struct MCContainerCommitSheet: View {
                 Button("containers.action.commit") {
                     let trimmed = newTag.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
-                        _ = await runtime.commitContainer(id: container.id, newTag: trimmed)
+                        _ = await runtime.commitContainer(id: liveContainer.id, newTag: trimmed)
                         onClose()
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(newTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || runtime.isBusy)
+                .disabled(
+                    newTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || liveContainer.state != .stopped
+                        || runtime.isBusy
+                )
             }
         }
         .padding(20)
@@ -336,30 +350,34 @@ struct MCContainerDetailSheet: View {
     @State private var commandLine = "ps aux"
     @State private var crashesOnly = false
 
+    private var liveContainer: MCContainerRecord {
+        runtime.containers.first(where: { $0.id == container.id }) ?? container
+    }
+
     private var snapshots: [MCContainerSnapshotRecord] {
-        runtime.snapshotsByContainerID[container.id] ?? []
+        runtime.snapshotsByContainerID[liveContainer.id] ?? []
     }
 
     private var guestApps: [MCGuestAppInfo] {
-        runtime.guestAppsByContainerID[container.id] ?? []
+        runtime.guestAppsByContainerID[liveContainer.id] ?? []
     }
 
     private var isLive: Bool {
-        container.state == .running || container.state == .booting
+        liveContainer.state == .running || liveContainer.state == .booting
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: container.name)
+                    Text(verbatim: liveContainer.name)
                         .font(.title3.bold())
-                    Text(verbatim: "\(container.shortID) - \(container.imageReference)")
+                    Text(verbatim: "\(liveContainer.shortID) - \(liveContainer.imageReference)")
                         .font(MCTypography.captionMono)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                MCStatusPill(verbatim: container.state.rawValue, tone: isLive ? .positive : .neutral)
+                MCStatusPill(verbatim: liveContainer.state.rawValue, tone: isLive ? .positive : .neutral)
             }
 
             Picker("", selection: $tab) {
@@ -579,9 +597,10 @@ struct MCInstallToContainerSheet: View {
             return false
         }
         let trimmed = ipaPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expanded = (trimmed as NSString).expandingTildeInPath
         var isDirectory: ObjCBool = false
         guard !trimmed.isEmpty,
-              FileManager.default.fileExists(atPath: trimmed, isDirectory: &isDirectory),
+              FileManager.default.fileExists(atPath: expanded, isDirectory: &isDirectory),
               !isDirectory.boolValue,
               (ipaFileSizeBytes ?? 1) > 0 else {
             return false

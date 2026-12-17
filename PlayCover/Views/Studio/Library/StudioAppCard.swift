@@ -317,6 +317,7 @@ struct StudioAppCard: View {
 
 struct StudioContainerAppCard: View {
     @Environment(\.appearsActive) private var appearsActive
+    @Environment(\.locale) private var locale
     @Environment(MCContainerRuntimeCoordinator.self) private var runtime
     @Environment(AppsVM.self) private var appsVM: AppsVM?
     @Environment(AppNavigationState.self) private var navState
@@ -326,6 +327,7 @@ struct StudioContainerAppCard: View {
     let shell: StudioShellState
 
     @State private var isHovered = false
+    @State private var pendingUninstallRemoveContainer: Bool?
 
     private var isContainerLive: Bool {
         guard let state = container?.state else { return false }
@@ -391,9 +393,7 @@ struct StudioContainerAppCard: View {
             }
             Divider()
             Button("action.uninstall", systemImage: "trash", role: .destructive) {
-                Task {
-                    await runtime.uninstallLibraryContainerApp(app, removeDedicatedContainer: false)
-                }
+                pendingUninstallRemoveContainer = false
             }
             .disabled(!runtime.isVPhoneInstalled || runtime.isBusy)
             if app.isDedicatedContainer {
@@ -402,12 +402,34 @@ struct StudioContainerAppCard: View {
                     systemImage: "trash.slash",
                     role: .destructive
                 ) {
-                    Task {
-                        await runtime.uninstallLibraryContainerApp(app, removeDedicatedContainer: true)
-                    }
+                    pendingUninstallRemoveContainer = true
                 }
                 .disabled(!runtime.isVPhoneInstalled || runtime.isBusy)
             }
+        }
+        .alert(
+            "playapp.deleteConfirm",
+            isPresented: Binding(
+                get: { pendingUninstallRemoveContainer != nil },
+                set: { if !$0 { pendingUninstallRemoveContainer = nil } }
+            )
+        ) {
+            Button("button.Cancel", role: .cancel) {
+                pendingUninstallRemoveContainer = nil
+            }
+            Button("action.uninstall", role: .destructive) {
+                if let removeContainer = pendingUninstallRemoveContainer {
+                    pendingUninstallRemoveContainer = nil
+                    Task {
+                        await runtime.uninstallLibraryContainerApp(app, removeDedicatedContainer: removeContainer)
+                    }
+                }
+            }
+        } message: {
+            let key = (pendingUninstallRemoveContainer == true)
+                ? "containers.confirm.uninstallAppAndRemoveContainer.message"
+                : "containers.confirm.uninstallApp.message"
+            Text(String(format: MCLocalizer.localized(key, locale: locale), app.name))
         }
     }
 

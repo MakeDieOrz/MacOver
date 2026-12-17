@@ -189,7 +189,7 @@ enum StudioWorkspaceSettingsSlot: MCWorkspaceModuleProvider {
 }
 
 private struct StudioWorkspaceSettingsContent: View {
-    @AppStorage(StudioWorkspaceSettingsKeys.showPlannedModules) private var showPlannedModules = true
+    @AppStorage(StudioWorkspaceSettingsKeys.showPlannedModules) private var showPlannedModules = false
     @AppStorage(StudioWorkspaceSettingsKeys.hideDockWhenIdle) private var hideDockWhenIdle = false
 
     var body: some View {

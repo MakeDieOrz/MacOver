@@ -23,7 +23,7 @@ struct StudioCommandCenterView: View {
     let shell: StudioShellState
     let registry: MCWorkspaceModuleRegistry
 
-    @AppStorage(StudioWorkspaceSettingsKeys.showPlannedModules) private var showPlannedModules = true
+    @AppStorage(StudioWorkspaceSettingsKeys.showPlannedModules) private var showPlannedModules = false
     @State private var playToolsInstalled: Bool?
 
     private var vphoneReport: MCHostPreflightReport? {

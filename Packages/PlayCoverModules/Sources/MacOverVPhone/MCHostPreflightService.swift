@@ -90,10 +90,15 @@ public final class MCHostPreflightService: Sendable {
         let csrOutput = csrConfig == nil ? (probe.readCSRUtilOutput() ?? "") : ""
         let bootArgs = probe.readBootArgs() ?? ""
         let bundle = try? toolchain.resolveActiveBundle()
-        let sameAPFSVolume = MCVPhoneToolchainManager.areOnSameAPFSVolume(
-            toolchain.config.vphoneRootURL,
-            toolchain.config.vphoneRootURL.appendingPathComponent("machines", isDirectory: true)
-        )
+        let sameAPFSVolume: Bool
+        if let bundle {
+            sameAPFSVolume = MCVPhoneToolchainManager.areOnSameAPFSVolume(
+                toolchain.config.vphoneRootURL,
+                URL(fileURLWithPath: bundle.bundlePath)
+            )
+        } else {
+            sameAPFSVolume = false
+        }
 
         var cliPreflightPassed: Bool?
         var cliPreflightSummary: String?

@@ -39,6 +39,8 @@ struct MCContainerWorkspaceView: View {
     @State private var showBuildSheet = false
     @State private var commitTargetContainer: MCContainerRecord?
     @State private var detailContainer: MCContainerRecord?
+    @State private var pendingRemoveContainer: MCContainerRecord?
+    @State private var pendingRemoveImage: MCImageRecord?
 
     private var filteredContainers: [MCContainerRecord] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -79,6 +81,64 @@ struct MCContainerWorkspaceView: View {
         .accessibilityIdentifier("studio.containers")
         .task {
             await runtime.refreshAll(runCLIPreflight: false, reconcile: false)
+            consumeSelectedContainerSelection()
+        }
+        .onChange(of: runtime.selectedContainerID) { _, _ in
+            consumeSelectedContainerSelection()
+        }
+        .onChange(of: runtime.containers) { _, _ in
+            consumeSelectedContainerSelection()
+        }
+        .alert(
+            "containers.confirm.removeContainer.title",
+            isPresented: Binding(
+                get: { pendingRemoveContainer != nil },
+                set: { if !$0 { pendingRemoveContainer = nil } }
+            )
+        ) {
+            Button("button.Cancel", role: .cancel) {
+                pendingRemoveContainer = nil
+            }
+            Button("containers.action.remove", role: .destructive) {
+                if let target = pendingRemoveContainer {
+                    pendingRemoveContainer = nil
+                    let force = target.state == .running
+                        || target.state == .paused
+                        || target.state == .booting
+                    Task { await runtime.removeContainer(id: target.id, force: force) }
+                }
+            }
+        } message: {
+            Text(
+                String(
+                    format: MCLocalizer.localized("containers.confirm.removeContainer.message", locale: locale),
+                    pendingRemoveContainer?.name ?? ""
+                )
+            )
+        }
+        .alert(
+            "containers.confirm.removeImage.title",
+            isPresented: Binding(
+                get: { pendingRemoveImage != nil },
+                set: { if !$0 { pendingRemoveImage = nil } }
+            )
+        ) {
+            Button("button.Cancel", role: .cancel) {
+                pendingRemoveImage = nil
+            }
+            Button("containers.action.remove", role: .destructive) {
+                if let target = pendingRemoveImage {
+                    pendingRemoveImage = nil
+                    Task { await runtime.removeImage(id: target.id, force: false) }
+                }
+            }
+        } message: {
+            Text(
+                String(
+                    format: MCLocalizer.localized("containers.confirm.removeImage.message", locale: locale),
+                    pendingRemoveImage?.references.first ?? pendingRemoveImage?.shortID ?? ""
+                )
+            )
         }
         .sheet(isPresented: $showCreateSheet) {
             MCContainerCreateSheet(
@@ -348,10 +408,12 @@ struct MCContainerWorkspaceView: View {
                 }
                 .buttonStyle(.mcSecondary)
 
-                Button("containers.action.commit") {
-                    commitTargetContainer = container
+                if container.state == .stopped {
+                    Button("containers.action.commit") {
+                        commitTargetContainer = container
+                    }
+                    .buttonStyle(.mcSecondary)
                 }
-                .buttonStyle(.mcSecondary)
             } else if container.state == .running || container.state == .booting {
                 Button("containers.action.pause") {
                     Task { await runtime.pauseContainer(id: container.id) }
@@ -385,8 +447,7 @@ struct MCContainerWorkspaceView: View {
             .help("containers.action.inspect")
 
             Button(role: .destructive) {
-                let force = container.state == .running || container.state == .paused || container.state == .booting
-                Task { await runtime.removeContainer(id: container.id, force: force) }
+                pendingRemoveContainer = container
             } label: {
                 Image(systemName: "trash")
             }
@@ -476,7 +537,7 @@ struct MCContainerWorkspaceView: View {
                 .buttonStyle(.mcProminent)
                 Spacer(minLength: 0)
                 Button(role: .destructive) {
-                    Task { await runtime.removeImage(id: image.id, force: false) }
+                    pendingRemoveImage = image
                 } label: {
                     Image(systemName: "trash")
                 }
@@ -615,6 +676,16 @@ struct MCContainerWorkspaceView: View {
                 .padding(.top, MCSpacing.small)
             }
         }
+    }
+
+    private func consumeSelectedContainerSelection() {
+        guard let selectedID = runtime.selectedContainerID,
+              let match = runtime.containers.first(where: { $0.id == selectedID }) else {
+            return
+        }
+        selectedTab = .containers
+        detailContainer = match
+        runtime.selectedContainerID = nil
     }
 
     private func chooseBundle() {

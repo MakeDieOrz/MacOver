@@ -20,9 +20,13 @@ enum GitHubUpdatePresentationTarget: Equatable, Sendable {
 nonisolated final class MacOverSparkleUpdaterDelegate: NSObject, SPUUpdaterDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var allowedChannelsStorage: Set<String>
+    private let baseFeedURL: String?
+    private var cacheBusterToken: String?
 
-    init(channel: MacOverReleaseChannel) {
+    init(channel: MacOverReleaseChannel, baseFeedURL: String? = nil) {
         self.allowedChannelsStorage = channel.sparkleAllowedChannels
+        let trimmed = baseFeedURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.baseFeedURL = (trimmed?.isEmpty == false) ? trimmed : nil
         super.init()
     }
 
@@ -36,9 +40,31 @@ nonisolated final class MacOverSparkleUpdaterDelegate: NSObject, SPUUpdaterDeleg
         }
     }
 
+    func armCacheBuster(timestamp: TimeInterval = Date().timeIntervalSince1970) {
+        lock.withLock {
+            cacheBusterToken = String(Int(timestamp))
+        }
+    }
+
+    func currentFeedURLString() -> String? {
+        let (feed, token) = lock.withLock { (baseFeedURL, cacheBusterToken) }
+        guard let feed, !feed.isEmpty else { return nil }
+        guard let token else { return feed }
+        guard var components = URLComponents(string: feed) else { return feed }
+        var items = (components.queryItems ?? []).filter { $0.name != "t" }
+        items.append(URLQueryItem(name: "t", value: token))
+        components.queryItems = items
+        return components.string ?? feed
+    }
+
     func allowedChannels(for updater: SPUUpdater) -> Set<String> {
         _ = updater
         return currentAllowedChannels
+    }
+
+    func feedURLString(for updater: SPUUpdater) -> String? {
+        _ = updater
+        return currentFeedURLString()
     }
 }
 
@@ -102,9 +128,17 @@ final class UpdaterViewModel {
         didSet {
             guard releaseChannel != oldValue else { return }
             userDefaults.set(releaseChannel.rawValue, forKey: Self.releaseChannelKey)
+            currentCheckTask?.cancel()
+            currentCheckTask = nil
+            isCheckingGitHubUpdates = false
+            pendingManualPresentationTarget = nil
+            userDefaults.removeObject(forKey: Self.skippedGitHubTagKey)
+            userDefaults.removeObject(forKey: "SUSkippedVersion")
             sparkleDelegate.updateChannel(releaseChannel)
+            sparkleDelegate.armCacheBuster()
             if !isHomebrewUpdating {
                 availableGitHubRelease = nil
+                showGitHubUpdatePrompt = false
                 githubUpdateStatusMessage = nil
                 githubUpdateStatusIsError = false
             }
@@ -113,6 +147,14 @@ final class UpdaterViewModel {
 
     func currentSparkleAllowedChannels() -> Set<String> {
         sparkleDelegate.currentAllowedChannels
+    }
+
+    func currentSparkleFeedURLString() -> String? {
+        sparkleDelegate.currentFeedURLString()
+    }
+
+    func armSparkleCacheBuster(timestamp: TimeInterval = Date().timeIntervalSince1970) {
+        sparkleDelegate.armCacheBuster(timestamp: timestamp)
     }
 
     var shouldUseSparkleUpdater: Bool {
@@ -224,7 +266,10 @@ final class UpdaterViewModel {
             resolvedChannel = MacOverReleaseChannel.defaultChannel(forVersion: self.currentAppVersion)
         }
         self.releaseChannel = resolvedChannel
-        let delegate = MacOverSparkleUpdaterDelegate(channel: resolvedChannel)
+        let delegate = MacOverSparkleUpdaterDelegate(
+            channel: resolvedChannel,
+            baseFeedURL: resolvedInfo?["SUFeedURL"] as? String
+        )
         self.sparkleDelegate = delegate
 
         let detectedHomebrew = ProcessInfo.isRunningUnitTests
@@ -337,6 +382,7 @@ final class UpdaterViewModel {
         guard !ProcessInfo.isRunningUnitTests else { return }
         if shouldUseSparkleUpdater {
             guard canCheckForUpdates else { return }
+            sparkleDelegate.armCacheBuster()
             updaterController.checkForUpdates(nil)
         } else {
             checkForGitHubUpdates(userInitiated: true, presentationTarget: presentationTarget)
@@ -517,17 +563,21 @@ final class UpdaterViewModel {
                     channel: self.releaseChannel,
                     currentVersion: self.currentAppVersion
                 ) {
+                    let skippedTag = self.userDefaults.string(forKey: Self.skippedGitHubTagKey)
+                    if !wasManual && skippedTag == release.tagName {
+                        self.availableGitHubRelease = nil
+                        self.githubUpdateStatusIsError = false
+                        self.githubUpdateStatusMessage = nil
+                        return
+                    }
                     self.availableGitHubRelease = release
                     self.githubUpdateStatusIsError = false
                     self.githubUpdateStatusMessage = String(
                         format: NSLocalizedString("updates.github.statusAvailable", comment: ""),
                         release.tagName
                     )
-                    let skippedTag = self.userDefaults.string(forKey: Self.skippedGitHubTagKey)
-                    if wasManual || skippedTag != release.tagName {
-                        self.githubUpdatePresentationTarget = resolvedTarget
-                        self.showGitHubUpdatePrompt = true
-                    }
+                    self.githubUpdatePresentationTarget = resolvedTarget
+                    self.showGitHubUpdatePrompt = true
                 } else {
                     self.availableGitHubRelease = nil
                     if wasManual || self.lastHomebrewFailureReport == nil {
@@ -581,6 +631,9 @@ final class UpdaterViewModel {
         if let tag = availableGitHubRelease?.tagName {
             userDefaults.set(tag, forKey: Self.skippedGitHubTagKey)
         }
+        availableGitHubRelease = nil
+        githubUpdateStatusMessage = nil
+        githubUpdateStatusIsError = false
         closeGitHubUpdatePrompt()
     }
 
