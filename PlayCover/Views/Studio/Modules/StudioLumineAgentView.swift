@@ -12,6 +12,47 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct StudioLumineAgentView: View {
+    private enum SafetyBudgetPreset: String, CaseIterable {
+        case short
+        case standard
+        case extended
+        case unlimited
+
+        var turns: Int {
+            switch self {
+            case .short: return 3_000
+            case .standard: return 9_000
+            case .extended: return 18_000
+            case .unlimited: return 0
+            }
+        }
+
+        var minutes: Int {
+            switch self {
+            case .short: return 15
+            case .standard: return 30
+            case .extended: return 60
+            case .unlimited: return 0
+            }
+        }
+
+        var labelKey: LocalizedStringKey {
+            switch self {
+            case .short: return "lumine.session.budget.short"
+            case .standard: return "lumine.session.budget.standard"
+            case .extended: return "lumine.session.budget.extended"
+            case .unlimited: return "lumine.session.budget.unlimited"
+            }
+        }
+
+        static func matching(turns: Int, minutes: Int) -> SafetyBudgetPreset {
+            if turns == 0 && minutes == 0 { return .unlimited }
+            if turns <= 3_000 && minutes <= 15 { return .short }
+            if turns >= 18_000 || minutes >= 60 { return .extended }
+            return .standard
+        }
+    }
+
     let context: MCWorkspaceModuleContext
 
     @State private var selectedBundleID: String = ""
@@ -90,6 +131,7 @@ struct StudioLumineAgentView: View {
                 }
                 .labelsHidden()
                 .frame(maxWidth: 220)
+                .disabled(coordinator.isRunning)
             }
             MCSettingRow("lumine.session.template") {
                 Picker("", selection: $coordinator.selectedTemplateID) {
@@ -104,6 +146,32 @@ struct StudioLumineAgentView: View {
                 TextField("", text: $coordinator.currentInstruction)
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 220)
+            }
+            MCToggleRow(
+                titleKey: "lumine.session.adaptiveReasoning",
+                isOn: $coordinator.enableAdaptiveReasoning
+            )
+            .disabled(coordinator.isRunning)
+            MCSettingRow("lumine.session.safetyBudget") {
+                Picker("", selection: Binding(
+                    get: {
+                        SafetyBudgetPreset.matching(
+                            turns: coordinator.maxTurnsPerSession,
+                            minutes: coordinator.maxDurationMinutes
+                        )
+                    },
+                    set: { preset in
+                        coordinator.maxTurnsPerSession = preset.turns
+                        coordinator.maxDurationMinutes = preset.minutes
+                    }
+                )) {
+                    ForEach(SafetyBudgetPreset.allCases, id: \.self) { preset in
+                        Text(preset.labelKey).tag(preset)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 220)
+                .disabled(coordinator.isRunning)
             }
             HStack(spacing: MCSpacing.small) {
                 Button {
@@ -182,6 +250,7 @@ struct StudioLumineAgentView: View {
                 }
                 .labelsHidden()
                 .frame(maxWidth: 220)
+                .disabled(coordinator.isRunning)
             }
             if let current = coordinator.selectedEndpoint, current.isRemoteNetworkEndpoint {
                 MCToggleRow(
@@ -199,7 +268,7 @@ struct StudioLumineAgentView: View {
                     .foregroundStyle(.secondary)
                 TextField("Name", text: $newEndpointName)
                     .textFieldStyle(.roundedBorder)
-                TextField("https://api.example.com/v1", text: $newEndpointURL)
+                TextField("https://api.example.com", text: $newEndpointURL)
                     .textFieldStyle(.roundedBorder)
                 HStack(spacing: MCSpacing.small) {
                     TextField("Model", text: $newEndpointModel)
@@ -349,6 +418,7 @@ struct StudioLumineAgentView: View {
                         }
                         .labelsHidden()
                         .frame(maxWidth: 230)
+                        .disabled(coordinator.isRunning)
 
                         if let selected = coordinator.installedLocalModels.first(where: {
                             $0.directoryPath == coordinator.selectedLocalModelPath
@@ -491,7 +561,10 @@ struct StudioLumineAgentView: View {
             tone: .accent
         ) {
             MCSettingRow("lumine.telemetry.turns") {
-                Text(verbatim: "\(coordinator.turnCount)")
+                let turnsText = coordinator.maxTurnsPerSession > 0
+                    ? "\(coordinator.turnCount) / \(coordinator.maxTurnsPerSession)"
+                    : "\(coordinator.turnCount)"
+                Text(verbatim: turnsText)
                     .font(MCTypography.tabularStrong)
             }
             MCSettingRow("lumine.telemetry.guestMode") {

@@ -260,6 +260,27 @@ nonisolated final class SCWindowFrameBuffer: NSObject, SCStreamOutput, SCStreamD
 }
 
 nonisolated final class LumineSCStreamCapture: @unchecked Sendable {
+    private final class ViewportCropState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var axContentFrame: CGRect?
+        private var axTitlebarHeight: Double?
+        private var targetViewport: CGSize?
+
+        func update(axContentFrame: CGRect?, axTitlebarHeight: Double?, targetViewport: CGSize?) {
+            lock.withLock {
+                self.axContentFrame = axContentFrame
+                self.axTitlebarHeight = axTitlebarHeight
+                self.targetViewport = targetViewport
+            }
+        }
+
+        func snapshot() -> (axContentFrame: CGRect?, axTitlebarHeight: Double?, targetViewport: CGSize?) {
+            lock.withLock {
+                (axContentFrame, axTitlebarHeight, targetViewport)
+            }
+        }
+    }
+
     struct CapturedFrame: Sendable {
         let image: CGImage
         let timestampNs: UInt64
@@ -274,24 +295,34 @@ nonisolated final class LumineSCStreamCapture: @unchecked Sendable {
         }
     }
 
-    private let buffer = SCWindowFrameBuffer(
-        queueLabel: "app.makedie.MacOver.LumineSCStreamCapture",
-        qos: .userInteractive
-    ) { rawImage, windowFrame in
-        let mapping = AXAccessibilityEngine.resolveContentViewportMapping(
-            windowFrame: windowFrame,
-            imagePixelSize: CGSize(width: rawImage.width, height: rawImage.height)
-        )
-        var cropped = rawImage
-        let cropRect = mapping.cropPixelRect.integral
-        if cropRect.width >= 32,
-           cropRect.height >= 32,
-           cropRect.maxX <= CGFloat(rawImage.width),
-           cropRect.maxY <= CGFloat(rawImage.height),
-           let piece = rawImage.cropping(to: cropRect) {
-            cropped = piece
+    private let viewportState = ViewportCropState()
+    private let buffer: SCWindowFrameBuffer
+
+    init() {
+        let state = viewportState
+        self.buffer = SCWindowFrameBuffer(
+            queueLabel: "app.makedie.MacOver.LumineSCStreamCapture",
+            qos: .userInteractive
+        ) { rawImage, windowFrame in
+            let snap = state.snapshot()
+            let mapping = AXAccessibilityEngine.resolveContentViewportMapping(
+                windowFrame: windowFrame,
+                imagePixelSize: CGSize(width: rawImage.width, height: rawImage.height),
+                axContentFrame: snap.axContentFrame,
+                axTitlebarHeight: snap.axTitlebarHeight,
+                targetViewport: snap.targetViewport
+            )
+            var cropped = rawImage
+            let cropRect = mapping.cropPixelRect.integral
+            if cropRect.width >= 32,
+               cropRect.height >= 32,
+               cropRect.maxX <= CGFloat(rawImage.width),
+               cropRect.maxY <= CGFloat(rawImage.height),
+               let piece = rawImage.cropping(to: cropRect) {
+                cropped = piece
+            }
+            return (cropped, mapping.mappedLogicalSize)
         }
-        return (cropped, mapping.contentLogicalSize)
     }
 
     static func hasScreenRecordingPermission() -> Bool {
@@ -322,7 +353,11 @@ nonisolated final class LumineSCStreamCapture: @unchecked Sendable {
         buffer.consumeError()
     }
 
-    func start(pid: pid_t, preset: LumineFramePreset = .local544p) async throws {
+    func start(
+        pid: pid_t,
+        preset: LumineFramePreset = .local544p,
+        targetViewport: CGSize? = nil
+    ) async throws {
         guard Self.hasScreenRecordingPermission() else {
             throw LumineCaptureError.screenRecordingPermissionDenied
         }
@@ -338,6 +373,16 @@ nonisolated final class LumineSCStreamCapture: @unchecked Sendable {
         }) else {
             throw LumineCaptureError.windowNotFound(pid)
         }
+
+        let metrics = AXAccessibilityEngine.queryWindowContentMetricsDirect(
+            pid: pid,
+            windowFrame: targetWindow.frame
+        )
+        viewportState.update(
+            axContentFrame: metrics.contentFrame,
+            axTitlebarHeight: metrics.titlebarHeight,
+            targetViewport: targetViewport
+        )
 
         let maxWidth = Double(max(128, min(2560, Int(preset.pixelSize.width))))
         let maxHeight = Double(max(128, min(1600, Int(preset.pixelSize.height))))

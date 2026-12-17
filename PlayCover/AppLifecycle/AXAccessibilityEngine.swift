@@ -394,29 +394,29 @@ actor AXAccessibilityEngine {
         var hasInteractive = false
     }
 
-    private func extractWindowContentMetrics(
+    private nonisolated static func extractWindowContentMetricsStatic(
         from window: AXUIElement,
         windowFrame: CGRect
     ) -> (contentFrame: CGRect?, titlebarHeight: Double?) {
         var contentFrame: CGRect?
         var titlebarHeight: Double?
-        let children = copyAttribute(window, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        let children = copyAttributeStatic(window, kAXChildrenAttribute) as? [AXUIElement] ?? []
         for child in children {
             var valuesRef: CFArray?
             let batchErr = AXUIElementCopyMultipleAttributeValues(
                 child,
-                Self.childContentAttributesCFArray,
+                childContentAttributesCFArray,
                 [],
                 &valuesRef
             )
             let childRect: UITreeRect?
             let role: String
             if batchErr == .success, let arr = valuesRef as? [AnyObject], arr.count == 3 {
-                childRect = decodeFrame(posVal: arr[0], sizeVal: arr[1])
+                childRect = decodeFrameStatic(posVal: arr[0], sizeVal: arr[1])
                 role = (arr[2] as? String) ?? ""
             } else {
-                childRect = readFrame(child)
-                role = (copyAttribute(child, kAXRoleAttribute) as? String) ?? ""
+                childRect = readFrameStatic(child)
+                role = (copyAttributeStatic(child, kAXRoleAttribute) as? String) ?? ""
             }
             guard let childRect else { continue }
             let cgRect = CGRect(x: childRect.x, y: childRect.y, width: childRect.width, height: childRect.height)
@@ -443,6 +443,41 @@ actor AXAccessibilityEngine {
         return (contentFrame, titlebarHeight)
     }
 
+    private func extractWindowContentMetrics(
+        from window: AXUIElement,
+        windowFrame: CGRect
+    ) -> (contentFrame: CGRect?, titlebarHeight: Double?) {
+        Self.extractWindowContentMetricsStatic(from: window, windowFrame: windowFrame)
+    }
+
+    nonisolated static func queryWindowContentMetricsDirect(
+        pid: pid_t,
+        windowFrame: CGRect
+    ) -> (contentFrame: CGRect?, titlebarHeight: Double?) {
+        guard isProcessTrusted(prompt: false) else {
+            return (nil, nil)
+        }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.5)
+        var windows = copyAttributeStatic(appElement, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        if windows.isEmpty, let focused = copyElementAttributeStatic(appElement, kAXFocusedWindowAttribute) {
+            windows = [focused]
+        }
+        guard !windows.isEmpty else { return (nil, nil) }
+        let matched = windows.min { lhs, rhs in
+            let lf = readFrameStatic(lhs)
+            let rf = readFrameStatic(rhs)
+            let ld = lf.map {
+                abs($0.width - windowFrame.width) + abs($0.height - windowFrame.height)
+            } ?? .greatestFiniteMagnitude
+            let rd = rf.map {
+                abs($0.width - windowFrame.width) + abs($0.height - windowFrame.height)
+            } ?? .greatestFiniteMagnitude
+            return ld < rd
+        } ?? windows[0]
+        return extractWindowContentMetricsStatic(from: matched, windowFrame: windowFrame)
+    }
+
     private func queryWindowContentMetrics(
         pid: pid_t,
         windowFrame: CGRect
@@ -458,33 +493,14 @@ actor AXAccessibilityEngine {
         if let cached = viewportMetricsCache[key], nowNs &- cached.timestampNs < 5_000_000_000 {
             return (cached.contentFrame, cached.titlebarHeight)
         }
-        guard Self.isProcessTrusted(prompt: false) else {
-            return (nil, nil)
+        let metrics = Self.queryWindowContentMetricsDirect(pid: pid, windowFrame: windowFrame)
+        if Self.isProcessTrusted(prompt: false) {
+            viewportMetricsCache[key] = CachedViewportMetrics(
+                contentFrame: metrics.contentFrame,
+                titlebarHeight: metrics.titlebarHeight,
+                timestampNs: nowNs
+            )
         }
-        let appElement = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appElement, 0.5)
-        var windows = copyAttribute(appElement, kAXWindowsAttribute) as? [AXUIElement] ?? []
-        if windows.isEmpty, let focused = copyElementAttribute(appElement, kAXFocusedWindowAttribute) {
-            windows = [focused]
-        }
-        guard !windows.isEmpty else { return (nil, nil) }
-        let matched = windows.min { lhs, rhs in
-            let lf = readFrame(lhs)
-            let rf = readFrame(rhs)
-            let ld = lf.map {
-                abs($0.width - windowFrame.width) + abs($0.height - windowFrame.height)
-            } ?? .greatestFiniteMagnitude
-            let rd = rf.map {
-                abs($0.width - windowFrame.width) + abs($0.height - windowFrame.height)
-            } ?? .greatestFiniteMagnitude
-            return ld < rd
-        } ?? windows[0]
-        let metrics = extractWindowContentMetrics(from: matched, windowFrame: windowFrame)
-        viewportMetricsCache[key] = CachedViewportMetrics(
-            contentFrame: metrics.contentFrame,
-            titlebarHeight: metrics.titlebarHeight,
-            timestampNs: nowNs
-        )
         return metrics
     }
 
@@ -976,19 +992,30 @@ actor AXAccessibilityEngine {
         }
     }
 
-    private func copyAttribute(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    private nonisolated static func copyAttributeStatic(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
         var value: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
         guard err == .success else { return nil }
         return value
     }
 
-    private func copyElementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
-        guard let raw = copyAttribute(element, attribute),
+    private func copyAttribute(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+        Self.copyAttributeStatic(element, attribute)
+    }
+
+    private nonisolated static func copyElementAttributeStatic(
+        _ element: AXUIElement,
+        _ attribute: String
+    ) -> AXUIElement? {
+        guard let raw = copyAttributeStatic(element, attribute),
               CFGetTypeID(raw) == AXUIElementGetTypeID() else {
             return nil
         }
         return unsafeDowncast(raw, to: AXUIElement.self)
+    }
+
+    private func copyElementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+        Self.copyElementAttributeStatic(element, attribute)
     }
 
     private func copyActions(_ element: AXUIElement) -> [String] {
@@ -1000,7 +1027,7 @@ actor AXAccessibilityEngine {
         return list
     }
 
-    private func decodeFrame(posVal: AnyObject?, sizeVal: AnyObject?) -> UITreeRect? {
+    private nonisolated static func decodeFrameStatic(posVal: AnyObject?, sizeVal: AnyObject?) -> UITreeRect? {
         guard let posVal,
               let sizeVal,
               CFGetTypeID(posVal) == AXValueGetTypeID(),
@@ -1018,11 +1045,19 @@ actor AXAccessibilityEngine {
         return UITreeRect(x: point.x, y: point.y, width: size.width, height: size.height)
     }
 
-    private func readFrame(_ element: AXUIElement) -> UITreeRect? {
-        decodeFrame(
-            posVal: copyAttribute(element, kAXPositionAttribute),
-            sizeVal: copyAttribute(element, kAXSizeAttribute)
+    private func decodeFrame(posVal: AnyObject?, sizeVal: AnyObject?) -> UITreeRect? {
+        Self.decodeFrameStatic(posVal: posVal, sizeVal: sizeVal)
+    }
+
+    private nonisolated static func readFrameStatic(_ element: AXUIElement) -> UITreeRect? {
+        decodeFrameStatic(
+            posVal: copyAttributeStatic(element, kAXPositionAttribute),
+            sizeVal: copyAttributeStatic(element, kAXSizeAttribute)
         )
+    }
+
+    private func readFrame(_ element: AXUIElement) -> UITreeRect? {
+        Self.readFrameStatic(element)
     }
 
     private func stringifyValue(_ value: CFTypeRef?) -> String? {

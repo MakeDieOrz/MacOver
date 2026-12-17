@@ -173,6 +173,25 @@ public actor LumineWireClient {
         pinnedSystemPromptSHA256 = nil
     }
 
+    public static func resolveEndpointURL(baseURL: URL, path: String) throws -> URL {
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            throw LumineWireError.securityPolicy(.invalidURL)
+        }
+        var basePath = components.path
+        while basePath.hasSuffix("/") {
+            basePath.removeLast()
+        }
+        if basePath.lowercased().hasSuffix("/v1"),
+           path == "/health" || path == "/reset" || path.hasPrefix("/v1/") {
+            basePath.removeLast(3)
+        }
+        components.path = basePath + path
+        guard let targetURL = components.url else {
+            throw LumineWireError.securityPolicy(.invalidURL)
+        }
+        return targetURL
+    }
+
     public static func sha256Hex(_ string: String) -> String {
         POSIXFileIO.sha256Hex(string)
     }
@@ -220,14 +239,7 @@ public actor LumineWireClient {
         let token = resolvedBearerToken()
         switch endpoint.transport {
         case .http(let baseURL):
-            guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
-                throw LumineWireError.securityPolicy(.invalidURL)
-            }
-            let basePath = components.path == "/" ? "" : components.path
-            components.path = basePath + path
-            guard let targetURL = components.url else {
-                throw LumineWireError.securityPolicy(.invalidURL)
-            }
+            let targetURL = try Self.resolveEndpointURL(baseURL: baseURL, path: path)
             var request = URLRequest(url: targetURL)
             request.httpMethod = method
             request.setValue("application/json", forHTTPHeaderField: "Accept")
