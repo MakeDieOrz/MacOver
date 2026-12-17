@@ -23,12 +23,23 @@ __attribute__((visibility("hidden"))) NSError *pt_compat_make_error(const char *
                                                                     NSString *fallbackDomain,
                                                                     NSInteger code,
                                                                     NSString *description);
-__attribute__((visibility("hidden"))) void pt_compat_swizzle_instance_if_defined(Class cls,
-                                                                                 SEL origSel,
-                                                                                 SEL hookSel);
-__attribute__((visibility("hidden"))) void pt_compat_swizzle_class_if_defined(Class cls,
-                                                                              SEL origSel,
-                                                                              SEL hookSel);
+__attribute__((visibility("hidden")))
+@interface PTCompatProxyBase : NSObject
++ (const char *)pt_compatTargetClassName;
++ (BOOL)pt_compatReturnsFallbackVoidSignature;
+@end
+
+__attribute__((visibility("hidden"))) void pt_compat_async_err(void (^completion)(NSError *error), NSError *error);
+__attribute__((visibility("hidden"))) void pt_compat_async_obj(id completion, id value);
+__attribute__((visibility("hidden"))) void pt_compat_async_obj_err(id completion, id value, NSError *error);
+__attribute__((visibility("hidden"))) void pt_compat_async_bool_err(void (^completion)(BOOL ok, NSError *error),
+                                                                    BOOL ok,
+                                                                    NSError *error);
+__attribute__((visibility("hidden"))) void pt_compat_async_int_err(void (^completion)(NSInteger value, NSError *error),
+                                                                   NSInteger value,
+                                                                   NSError *error);
+__attribute__((visibility("hidden"))) void pt_compat_async_main_bool(void (^completion)(BOOL ok), BOOL ok);
+__attribute__((visibility("hidden"))) const char *pt_compat_get_block_signature(id blockObj);
 
 __attribute__((visibility("hidden"))) void ps_install_cloudkit_coredata_compat_if_loaded(void);
 __attribute__((visibility("hidden"))) void ps_install_services_compat_if_loaded(void);

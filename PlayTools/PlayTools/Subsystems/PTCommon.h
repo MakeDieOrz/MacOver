@@ -104,6 +104,11 @@ typedef struct {
     const char *gpu_arch;
     uint32_t gpu_cores;
     const char *gpu_gen;
+    int min_ios_major;
+    int max_ios_major;
+    int32_t board_id;
+    uint32_t mg_product_type;
+    BOOL has_face_id;
 } pt_device_profile_t;
 
 typedef enum {

@@ -42,6 +42,33 @@ static void pt_tag_internal_overlay_object(id obj) {
     pt_tag_internal_overlay_object_with_kind(obj, kPTInternalOverlayTagDefault);
 }
 
+static void pt_tag_overlay_view_and_layer(UIView *view) {
+    pt_tag_internal_overlay_object(view);
+    pt_tag_internal_overlay_object(view.layer);
+}
+
+static UIView *pt_make_overlay_subview(UIView *parent, UIColor *bg, BOOL clips) {
+    UIView *v = [[UIView alloc] initWithFrame:CGRectZero];
+    v.backgroundColor = bg;
+    v.clipsToBounds = clips;
+    v.autoresizesSubviews = NO;
+    pt_tag_overlay_view_and_layer(v);
+    [parent addSubview:v];
+    return v;
+}
+
+static inline BOOL pt_rect_is_usable(CGRect r) {
+    return (!CGRectIsEmpty(r) && CGRectGetWidth(r) > 1.0 && CGRectGetHeight(r) > 1.0);
+}
+
+static inline void pt_dispatch_on_main(dispatch_block_t block) {
+    if ([NSThread isMainThread]) {
+        block();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), block);
+    }
+}
+
 static BOOL pt_is_tagged_internal_overlay(id obj) {
     if (obj == nil) {
         return NO;
@@ -121,66 +148,60 @@ static BOOL pt_is_text_input_responder(UIResponder *responder) {
            [responder isKindOfClass:[UISearchBar class]];
 }
 
-static UIView *pt_resolve_custom_input_view(UIResponder *responder, UIInputViewController * __autoreleasing *outInputVC) {
-    if (outInputVC != NULL) {
-        *outInputVC = nil;
-    }
-    if (responder == nil || [responder isKindOfClass:[UIApplication class]]) {
-        return nil;
+static UIView *pt_resolve_custom_responder_view(UIResponder *responder,
+                                                SEL viewSel,
+                                                SEL vcSel,
+                                                UIInputViewController * __autoreleasing *outVC) {
+    if (outVC != NULL) {
+        *outVC = nil;
     }
     UIView *v = nil;
-    if ([responder respondsToSelector:@selector(inputView)]) {
-        v = [responder inputView];
+    if ([responder respondsToSelector:viewSel]) {
+        v = ((UIView *(*)(id, SEL))objc_msgSend)(responder, viewSel);
     }
-    if (v == nil && pt_is_text_input_responder(responder) && [responder respondsToSelector:@selector(inputViewController)]) {
-        UIInputViewController *ivc = [responder inputViewController];
-        if ([ivc isKindOfClass:[UIViewController class]]) {
-            v = ivc.view;
-            if (outInputVC != NULL && v != nil) {
-                *outInputVC = ivc;
+    if (v == nil && pt_is_text_input_responder(responder) && [responder respondsToSelector:vcSel]) {
+        UIInputViewController *vc = ((UIInputViewController *(*)(id, SEL))objc_msgSend)(responder, vcSel);
+        if ([vc isKindOfClass:[UIViewController class]]) {
+            v = vc.view;
+            if (outVC != NULL && v != nil) {
+                *outVC = vc;
             }
         }
     }
     if (![v isKindOfClass:[UIView class]] || pt_is_system_keyboard_view(v)) {
-        if (outInputVC != NULL) {
-            *outInputVC = nil;
+        if (outVC != NULL) {
+            *outVC = nil;
         }
         return nil;
     }
     return v;
 }
 
+static UIView *pt_resolve_custom_input_view(UIResponder *responder, UIInputViewController * __autoreleasing *outInputVC) {
+    if (responder == nil || [responder isKindOfClass:[UIApplication class]]) {
+        if (outInputVC != NULL) {
+            *outInputVC = nil;
+        }
+        return nil;
+    }
+    return pt_resolve_custom_responder_view(
+        responder, @selector(inputView), @selector(inputViewController), outInputVC);
+}
+
 static UIView *pt_resolve_custom_accessory_view(UIResponder *responder,
                                                 UIView *inputView,
                                                 UIInputViewController * __autoreleasing *outAccessoryVC) {
-    if (outAccessoryVC != NULL) {
-        *outAccessoryVC = nil;
-    }
     if (responder == nil || inputView == nil) {
-        return nil;
-    }
-    UIView *acc = nil;
-    if ([responder respondsToSelector:@selector(inputAccessoryView)]) {
-        acc = [responder inputAccessoryView];
-    }
-    if (acc == nil && pt_is_text_input_responder(responder) && [responder respondsToSelector:@selector(inputAccessoryViewController)]) {
-        UIInputViewController *avc = [responder inputAccessoryViewController];
-        if ([avc isKindOfClass:[UIViewController class]]) {
-            acc = avc.view;
-            if (outAccessoryVC != NULL && acc != nil) {
-                *outAccessoryVC = avc;
-            }
-        }
-    }
-    if (![acc isKindOfClass:[UIView class]] || pt_is_system_keyboard_view(acc)) {
         if (outAccessoryVC != NULL) {
             *outAccessoryVC = nil;
         }
         return nil;
     }
+    UIView *acc = pt_resolve_custom_responder_view(
+        responder, @selector(inputAccessoryView), @selector(inputAccessoryViewController), outAccessoryVC);
     // Some custom keyboards embed their accessory toolbar directly inside their
     // custom inputView. Never reparent it out of inputView.
-    if (acc == inputView || [acc isDescendantOfView:inputView] || [inputView isDescendantOfView:acc]) {
+    if (acc != nil && (acc == inputView || [acc isDescendantOfView:inputView] || [inputView isDescendantOfView:acc])) {
         if (outAccessoryVC != NULL) {
             *outAccessoryVC = nil;
         }
@@ -230,6 +251,26 @@ static CGFloat pt_measure_view_height(UIView *view,
     return MIN(MAX(measured, minHeight), effectiveMax);
 }
 
+#define PT_DEFINE_CLOAKED_OBJECT(SPOOF_CLASS, DESC_EXPR) \
+- (Class)class { \
+    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) { \
+        return (SPOOF_CLASS); \
+    } \
+    return [super class]; \
+} \
+- (NSString *)description { \
+    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) { \
+        return (DESC_EXPR); \
+    } \
+    return [super description]; \
+} \
+- (NSString *)debugDescription { \
+    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) { \
+        return (DESC_EXPR); \
+    } \
+    return [super debugDescription]; \
+}
+
 __attribute__((visibility("hidden")))
 @interface PTCustomInputHostContainerView : UIView
 @property (nonatomic, strong, readonly) UIView *dockView;
@@ -246,68 +287,24 @@ __attribute__((visibility("hidden")))
         self.backgroundColor = [UIColor clearColor];
         self.opaque = NO;
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        pt_tag_internal_overlay_object(self);
-        pt_tag_internal_overlay_object(self.layer);
+        pt_tag_overlay_view_and_layer(self);
 
-        _dockView = [[UIView alloc] initWithFrame:CGRectZero];
+        _dockView = pt_make_overlay_subview(self, [UIColor secondarySystemBackgroundColor], NO);
         _dockView.hidden = YES;
-        _dockView.clipsToBounds = NO;
-        _dockView.autoresizesSubviews = NO;
-        _dockView.backgroundColor = [UIColor secondarySystemBackgroundColor];
         _dockView.layer.shadowColor = [UIColor blackColor].CGColor;
         _dockView.layer.shadowOpacity = 0.14f;
         _dockView.layer.shadowOffset = CGSizeMake(0.0, -2.0);
         _dockView.layer.shadowRadius = 6.0;
-        pt_tag_internal_overlay_object(_dockView);
-        pt_tag_internal_overlay_object(_dockView.layer);
-        [self addSubview:_dockView];
 
-        _accessorySlotView = [[UIView alloc] initWithFrame:CGRectZero];
-        _accessorySlotView.backgroundColor = [UIColor clearColor];
-        _accessorySlotView.clipsToBounds = YES;
-        _accessorySlotView.autoresizesSubviews = NO;
-        pt_tag_internal_overlay_object(_accessorySlotView);
-        pt_tag_internal_overlay_object(_accessorySlotView.layer);
-        [_dockView addSubview:_accessorySlotView];
-
-        _inputSlotView = [[UIView alloc] initWithFrame:CGRectZero];
-        _inputSlotView.backgroundColor = [UIColor clearColor];
-        _inputSlotView.clipsToBounds = NO;
-        _inputSlotView.autoresizesSubviews = NO;
-        pt_tag_internal_overlay_object(_inputSlotView);
-        pt_tag_internal_overlay_object(_inputSlotView.layer);
-        [_dockView addSubview:_inputSlotView];
-
-        _topHairlineView = [[UIView alloc] initWithFrame:CGRectZero];
-        _topHairlineView.backgroundColor = [UIColor separatorColor];
+        _accessorySlotView = pt_make_overlay_subview(_dockView, [UIColor clearColor], YES);
+        _inputSlotView = pt_make_overlay_subview(_dockView, [UIColor clearColor], NO);
+        _topHairlineView = pt_make_overlay_subview(_dockView, [UIColor separatorColor], NO);
         _topHairlineView.userInteractionEnabled = NO;
-        pt_tag_internal_overlay_object(_topHairlineView);
-        pt_tag_internal_overlay_object(_topHairlineView.layer);
-        [_dockView addSubview:_topHairlineView];
     }
     return self;
 }
 
-- (Class)class {
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return [UIView class];
-    }
-    return [super class];
-}
-
-- (NSString *)description {
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return [NSString stringWithFormat:@"<UIInputSetContainerView: %p; frame = %@>", self, NSStringFromCGRect(self.frame)];
-    }
-    return [super description];
-}
-
-- (NSString *)debugDescription {
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return [NSString stringWithFormat:@"<UIInputSetContainerView: %p; frame = %@>", self, NSStringFromCGRect(self.frame)];
-    }
-    return [super debugDescription];
-}
+PT_DEFINE_CLOAKED_OBJECT([UIView class], ([NSString stringWithFormat:@"<UIInputSetContainerView: %p; frame = %@>", self, NSStringFromCGRect(self.frame)]))
 
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     (void)event;
@@ -376,26 +373,7 @@ __attribute__((visibility("hidden")))
     return UIStatusBarStyleDefault;
 }
 
-- (Class)class {
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return [UIViewController class];
-    }
-    return [super class];
-}
-
-- (NSString *)description {
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return [NSString stringWithFormat:@"<UIInputWindowController: %p>", self];
-    }
-    return [super description];
-}
-
-- (NSString *)debugDescription {
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return [NSString stringWithFormat:@"<UIInputWindowController: %p>", self];
-    }
-    return [super debugDescription];
-}
+PT_DEFINE_CLOAKED_OBJECT([UIViewController class], ([NSString stringWithFormat:@"<UIInputWindowController: %p>", self]))
 
 @end
 
@@ -406,26 +384,7 @@ __attribute__((visibility("hidden")))
 
 @implementation PTCustomInputWindow
 
-- (Class)class {
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return [UIWindow class];
-    }
-    return [super class];
-}
-
-- (NSString *)description {
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return [NSString stringWithFormat:@"<UIRemoteKeyboardWindow: %p; frame = %@>", self, NSStringFromCGRect(self.frame)];
-    }
-    return [super description];
-}
-
-- (NSString *)debugDescription {
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return [NSString stringWithFormat:@"<UIRemoteKeyboardWindow: %p; frame = %@>", self, NSStringFromCGRect(self.frame)];
-    }
-    return [super debugDescription];
-}
+PT_DEFINE_CLOAKED_OBJECT([UIWindow class], ([NSString stringWithFormat:@"<UIRemoteKeyboardWindow: %p; frame = %@>", self, NSStringFromCGRect(self.frame)]))
 
 - (BOOL)_canBecomeKeyWindow {
     return NO;
@@ -460,6 +419,8 @@ __attribute__((visibility("hidden")))
 }
 
 @end
+
+#undef PT_DEFINE_CLOAKED_OBJECT
 
 typedef struct {
     BOOL valid;
@@ -584,20 +545,28 @@ static void pt_notify_container_did_layout(PTCustomInputHostContainerView *conta
     return CGRectIntersectsRect(win.bounds, inWin);
 }
 
+- (void)detachAllHostedViews {
+    [self detachView:&_hostedInputView
+              hostVC:&_hostedInputVC
+          savedState:&_savedInputState
+         constraints:_inputPinnedConstraints];
+    [self detachView:&_hostedAccessoryView
+              hostVC:&_hostedAccessoryVC
+          savedState:&_savedAccessoryState
+         constraints:_accessoryPinnedConstraints];
+}
+
+static inline BOOL pt_is_slot_of_container(UIView *sv, PTCustomInputHostContainerView *c) {
+    return (c != nil && (sv == c.inputSlotView || sv == c.accessorySlotView));
+}
+
 - (void)ensureOverlayWindowForScene:(UIWindowScene *)scene targetWindow:(UIWindow *)targetWindow {
     if (_overlayWindow != nil && _overlayWindow.windowScene == scene) {
         _overlayRootVC.targetAppWindow = targetWindow;
         return;
     }
     if (_overlayWindow != nil) {
-        [self detachView:&_hostedInputView
-                  hostVC:&_hostedInputVC
-              savedState:&_savedInputState
-             constraints:_inputPinnedConstraints];
-        [self detachView:&_hostedAccessoryView
-                  hostVC:&_hostedAccessoryVC
-              savedState:&_savedAccessoryState
-             constraints:_accessoryPinnedConstraints];
+        [self detachAllHostedViews];
         _overlayWindow.hidden = YES;
         _overlayWindow.rootViewController = nil;
         _overlayWindow = nil;
@@ -607,9 +576,7 @@ static void pt_notify_container_did_layout(PTCustomInputHostContainerView *conta
     _overlayRootVC = [[PTCustomInputRootViewController alloc] init];
     _overlayRootVC.targetAppWindow = targetWindow;
     pt_tag_internal_overlay_object(_overlayRootVC);
-    (void)_overlayRootVC.view;
-    pt_tag_internal_overlay_object(_overlayRootVC.view);
-    pt_tag_internal_overlay_object(_overlayRootVC.view.layer);
+    pt_tag_overlay_view_and_layer(_overlayRootVC.view);
 
     _overlayWindow = [[PTCustomInputWindow alloc] initWithWindowScene:scene];
     _overlayWindow.backgroundColor = [UIColor clearColor];
@@ -649,15 +616,11 @@ static void pt_notify_container_did_layout(PTCustomInputHostContainerView *conta
         [vc willMoveToParentViewController:nil];
     }
     if (v != nil) {
-        PTCustomInputHostContainerView *container = [self activeContainerView];
-        if (v.superview != nil &&
-            ((container != nil && (v.superview == container.inputSlotView || v.superview == container.accessorySlotView)) ||
-             (_overlayRootVC != nil &&
-              (v.superview == _overlayRootVC.hostContainerView.inputSlotView ||
-               v.superview == _overlayRootVC.hostContainerView.accessorySlotView)) ||
-             (_fallbackContainer != nil &&
-              (v.superview == _fallbackContainer.inputSlotView ||
-               v.superview == _fallbackContainer.accessorySlotView)))) {
+        UIView *sv = v.superview;
+        if (sv != nil &&
+            (pt_is_slot_of_container(sv, [self activeContainerView]) ||
+             pt_is_slot_of_container(sv, _overlayRootVC.hostContainerView) ||
+             pt_is_slot_of_container(sv, _fallbackContainer))) {
             [v removeFromSuperview];
         }
         if (savedState->valid) {
@@ -893,18 +856,18 @@ static void pt_notify_container_did_layout(PTCustomInputHostContainerView *conta
         }
         [self ensureOverlayWindowForScene:targetWindow.windowScene targetWindow:targetWindow];
         CGRect sceneBounds = targetWindow.frame;
-        if (CGRectIsEmpty(sceneBounds) || CGRectGetWidth(sceneBounds) <= 1.0 || CGRectGetHeight(sceneBounds) <= 1.0) {
+        if (!pt_rect_is_usable(sceneBounds)) {
             if (@available(macCatalyst 16.0, iOS 16.0, *)) {
                 sceneBounds = targetWindow.windowScene.effectiveGeometry.coordinateSpace.bounds;
             }
         }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        if (CGRectIsEmpty(sceneBounds) || CGRectGetWidth(sceneBounds) <= 1.0 || CGRectGetHeight(sceneBounds) <= 1.0) {
+        if (!pt_rect_is_usable(sceneBounds)) {
             sceneBounds = targetWindow.windowScene.coordinateSpace.bounds;
         }
 #pragma clang diagnostic pop
-        if (CGRectIsEmpty(sceneBounds) || CGRectGetWidth(sceneBounds) <= 1.0 || CGRectGetHeight(sceneBounds) <= 1.0) {
+        if (!pt_rect_is_usable(sceneBounds)) {
             sceneBounds = targetWindow.windowScene.screen.bounds;
         }
         _overlayWindow.frame = sceneBounds;
@@ -1143,8 +1106,7 @@ static void pt_notify_container_did_layout(PTCustomInputHostContainerView *conta
         host->_isAnimatingDismiss = NO;
         host->_pendingHideBeginFrame = CGRectZero;
         host->_pendingHideEndFrame = CGRectZero;
-        [host detachView:&host->_hostedInputView hostVC:&host->_hostedInputVC savedState:&host->_savedInputState constraints:host->_inputPinnedConstraints];
-        [host detachView:&host->_hostedAccessoryView hostVC:&host->_hostedAccessoryVC savedState:&host->_savedAccessoryState constraints:host->_accessoryPinnedConstraints];
+        [host detachAllHostedViews];
         if (host->_overlayRootVC != nil) {
             host->_overlayRootVC.hostContainerView.dockView.hidden = YES;
             host->_overlayRootVC.targetAppWindow = nil;
@@ -1223,12 +1185,11 @@ static void pt_notify_container_did_layout(PTCustomInputHostContainerView *conta
     [self presentResponder:active];
 }
 
-- (void)scheduleEvaluationForBecomeFirstResponder:(UIResponder *)responder {
-    if (responder == nil) {
+- (void)scheduleEvaluationForResponder:(UIResponder *)responder requireFirstResponder:(BOOL)requireFirstResponder {
+    if (responder == nil || (requireFirstResponder && ![responder isFirstResponder])) {
         return;
     }
-    BOOL wantsCustom = pt_responder_has_custom_input(responder);
-    if (!wantsCustom && ![self hasActivePresentation]) {
+    if (!pt_responder_has_custom_input(responder) && ![self hasActivePresentation]) {
         return;
     }
     _transitionGeneration++;
@@ -1247,6 +1208,10 @@ static void pt_notify_container_did_layout(PTCustomInputHostContainerView *conta
             [strongSelf evaluateCurrentState];
         }
     });
+}
+
+- (void)scheduleEvaluationForBecomeFirstResponder:(UIResponder *)responder {
+    [self scheduleEvaluationForResponder:responder requireFirstResponder:NO];
 }
 
 - (void)scheduleEvaluationForResignFirstResponder:(UIResponder *)responder {
@@ -1269,29 +1234,7 @@ static void pt_notify_container_did_layout(PTCustomInputHostContainerView *conta
 }
 
 - (void)scheduleEvaluationForReloadInputViews:(UIResponder *)responder {
-    if (responder == nil || ![responder isFirstResponder]) {
-        return;
-    }
-    BOOL wantsCustom = pt_responder_has_custom_input(responder);
-    if (!wantsCustom && ![self hasActivePresentation]) {
-        return;
-    }
-    _transitionGeneration++;
-    uint64_t expectedGen = _transitionGeneration;
-    __weak UIResponder *weakResponder = responder;
-    __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        PTCustomInputViewHost *strongSelf = weakSelf;
-        if (strongSelf == nil || strongSelf->_transitionGeneration != expectedGen) {
-            return;
-        }
-        UIResponder *strongResponder = weakResponder;
-        if (strongResponder != nil && [strongResponder isFirstResponder]) {
-            [strongSelf presentResponder:strongResponder];
-        } else {
-            [strongSelf evaluateCurrentState];
-        }
-    });
+    [self scheduleEvaluationForResponder:responder requireFirstResponder:YES];
 }
 
 - (void)handleTextInputDidBegin:(UIResponder *)responder {
@@ -1335,13 +1278,9 @@ static void pt_notify_container_did_layout(PTCustomInputHostContainerView *conta
     BOOL became = [self pm_ptkb_becomeFirstResponder];
     if (became && [self isKindOfClass:[UIResponder class]]) {
         UIResponder *resp = (UIResponder *)self;
-        if ([NSThread isMainThread]) {
+        pt_dispatch_on_main(^{
             [[PTCustomInputViewHost sharedHost] scheduleEvaluationForBecomeFirstResponder:resp];
-        } else {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [[PTCustomInputViewHost sharedHost] scheduleEvaluationForBecomeFirstResponder:resp];
-            });
-        }
+        });
     }
     return became;
 }
@@ -1350,13 +1289,9 @@ static void pt_notify_container_did_layout(PTCustomInputHostContainerView *conta
     BOOL resigned = [self pm_ptkb_resignFirstResponder];
     if (resigned && [self isKindOfClass:[UIResponder class]]) {
         UIResponder *resp = (UIResponder *)self;
-        if ([NSThread isMainThread]) {
+        pt_dispatch_on_main(^{
             [[PTCustomInputViewHost sharedHost] scheduleEvaluationForResignFirstResponder:resp];
-        } else {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [[PTCustomInputViewHost sharedHost] scheduleEvaluationForResignFirstResponder:resp];
-            });
-        }
+        });
     }
     return resigned;
 }
@@ -1365,13 +1300,9 @@ static void pt_notify_container_did_layout(PTCustomInputHostContainerView *conta
     [self pm_ptkb_reloadInputViews];
     if ([self isKindOfClass:[UIResponder class]]) {
         UIResponder *resp = (UIResponder *)self;
-        if ([NSThread isMainThread]) {
+        pt_dispatch_on_main(^{
             [[PTCustomInputViewHost sharedHost] scheduleEvaluationForReloadInputViews:resp];
-        } else {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [[PTCustomInputViewHost sharedHost] scheduleEvaluationForReloadInputViews:resp];
-            });
-        }
+        });
     }
 }
 
@@ -1418,62 +1349,50 @@ __attribute__((visibility("hidden"))) void ps_install_custom_input_view_host(voi
 
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        pt_register_hidden_class("PTCustomInputWindow");
-        pt_register_hidden_class("PTCustomInputRootViewController");
-        pt_register_hidden_class("PTCustomInputHostContainerView");
-        pt_register_hidden_class("PTCustomInputViewHost");
+        static const char * const kHiddenClasses[] = {
+            "PTCustomInputWindow",
+            "PTCustomInputRootViewController",
+            "PTCustomInputHostContainerView",
+            "PTCustomInputViewHost"
+        };
+        for (size_t i = 0; i < sizeof(kHiddenClasses) / sizeof(kHiddenClasses[0]); i++) {
+            pt_register_hidden_class(kHiddenClasses[i]);
+        }
         ps_register_custom_input_class_overrides([PTCustomInputWindow class]);
         ps_register_custom_input_class_overrides([PTCustomInputRootViewController class]);
         ps_register_custom_input_class_overrides([PTCustomInputHostContainerView class]);
 
-        Class responderCls = objc_getClass("UIResponder");
-        if (responderCls != Nil) {
-            ps_swizzle_instance_method(responderCls,
-                                       @selector(becomeFirstResponder),
-                                       @selector(pm_ptkb_becomeFirstResponder));
-            ps_swizzle_instance_method(responderCls,
-                                       @selector(resignFirstResponder),
-                                       @selector(pm_ptkb_resignFirstResponder));
-            ps_swizzle_instance_method(responderCls,
-                                       @selector(reloadInputViews),
-                                       @selector(pm_ptkb_reloadInputViews));
-        }
+        static const ps_swizzle_entry_t kResponderEntries[] = {
+            { "becomeFirstResponder", "pm_ptkb_becomeFirstResponder", NO },
+            { "resignFirstResponder", "pm_ptkb_resignFirstResponder", NO },
+            { "reloadInputViews", "pm_ptkb_reloadInputViews", NO },
+        };
+        (void)ps_swizzle_class_entries("UIResponder", kResponderEntries, sizeof(kResponderEntries) / sizeof(kResponderEntries[0]));
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         NSOperationQueue *mainQueue = [NSOperationQueue mainQueue];
-
-        [nc addObserverForName:UITextFieldTextDidBeginEditingNotification
-                        object:nil
-                         queue:mainQueue
-                    usingBlock:^(NSNotification *note) {
-                        if ([note.object isKindOfClass:[UIResponder class]]) {
-                            [[PTCustomInputViewHost sharedHost] handleTextInputDidBegin:(UIResponder *)note.object];
-                        }
-                    }];
-        [nc addObserverForName:UITextFieldTextDidEndEditingNotification
-                        object:nil
-                         queue:mainQueue
-                    usingBlock:^(NSNotification *note) {
-                        if ([note.object isKindOfClass:[UIResponder class]]) {
-                            [[PTCustomInputViewHost sharedHost] handleTextInputDidEnd:(UIResponder *)note.object];
-                        }
-                    }];
-        [nc addObserverForName:UITextViewTextDidBeginEditingNotification
-                        object:nil
-                         queue:mainQueue
-                    usingBlock:^(NSNotification *note) {
-                        if ([note.object isKindOfClass:[UIResponder class]]) {
-                            [[PTCustomInputViewHost sharedHost] handleTextInputDidBegin:(UIResponder *)note.object];
-                        }
-                    }];
-        [nc addObserverForName:UITextViewTextDidEndEditingNotification
-                        object:nil
-                         queue:mainQueue
-                    usingBlock:^(NSNotification *note) {
-                        if ([note.object isKindOfClass:[UIResponder class]]) {
-                            [[PTCustomInputViewHost sharedHost] handleTextInputDidEnd:(UIResponder *)note.object];
-                        }
-                    }];
+        NSArray<NSNotificationName> *beginNames = @[
+            UITextFieldTextDidBeginEditingNotification,
+            UITextViewTextDidBeginEditingNotification
+        ];
+        NSArray<NSNotificationName> *endNames = @[
+            UITextFieldTextDidEndEditingNotification,
+            UITextViewTextDidEndEditingNotification
+        ];
+        for (NSNotificationName n in beginNames) {
+            [nc addObserverForName:n object:nil queue:mainQueue usingBlock:^(NSNotification *note) {
+                if ([note.object isKindOfClass:[UIResponder class]]) {
+                    [[PTCustomInputViewHost sharedHost] handleTextInputDidBegin:(UIResponder *)note.object];
+                }
+            }];
+        }
+        for (NSNotificationName n in endNames) {
+            [nc addObserverForName:n object:nil queue:mainQueue usingBlock:^(NSNotification *note) {
+                if ([note.object isKindOfClass:[UIResponder class]]) {
+                    [[PTCustomInputViewHost sharedHost] handleTextInputDidEnd:(UIResponder *)note.object];
+                }
+            }];
+        }
         [nc addObserverForName:UIWindowDidBecomeHiddenNotification
                         object:nil
                          queue:mainQueue

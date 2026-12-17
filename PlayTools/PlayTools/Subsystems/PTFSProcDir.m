@@ -334,11 +334,6 @@ static int pt_sanitize_proc_fd_or_fileport_buffer(int ret,
                    (size_t)ret >= sizeof(pt_socket_fdinfo_t)) {
             pt_socket_fdinfo_t sfi;
             memcpy(&sfi, buffer, sizeof(sfi));
-            if (!is_fileport && pt_is_hidden_fd(fd_or_fileport)) {
-                memset(buffer, 0, sizeof(pt_socket_fdinfo_t));
-                errno = EBADF;
-                return raw_syscall_abi ? -1 : 0;
-            }
             if (sfi.psi.soi_family == AF_UNIX || sfi.psi.soi_kind == SOCKINFO_UN) {
                 BOOL drop_a = pt_sanitize_sockaddr_un_in_place(&sfi.psi.soi_proto.pri_un.unsi_addr.ua_sun, caller);
                 BOOL drop_c = pt_sanitize_sockaddr_un_in_place(&sfi.psi.soi_proto.pri_un.unsi_caddr.ua_sun, caller);
@@ -364,25 +359,30 @@ static int pt_sanitize_proc_fd_or_fileport_buffer(int ret,
     return ret;
 }
 
-static int pt_fs_proc_pidfdinfo_ex(int pid,
-                                     int fd,
-                                     int flavor,
-                                     void *buffer,
-                                     int buffersize,
-                                     const void *caller,
-                                     BOOL raw_syscall_abi) {
+extern int proc_pidfileportinfo(int pid, uint32_t fileport, int flavor, void *buffer, int buffersize);
+
+static int pt_fs_proc_fd_or_fileport_info_ex(int pid,
+                                             uint32_t fd_or_port,
+                                             BOOL is_fileport,
+                                             int flavor,
+                                             void *buffer,
+                                             int buffersize,
+                                             const void *caller,
+                                             BOOL raw_syscall_abi) {
     BOOL is_sys = pt_is_effective_system_or_playtools_caller(caller);
     if (!is_sys && pid != 0 && pid != getpid()) {
         errno = ESRCH;
         return raw_syscall_abi ? -1 : 0;
     }
-    if (!is_sys && pt_is_hidden_fd(fd)) {
+    if (!is_sys && !is_fileport && pt_is_hidden_fd((int)fd_or_port)) {
         errno = EBADF;
         return raw_syscall_abi ? -1 : 0;
     }
     int saved_errno = errno;
     errno = 0;
-    int ret = proc_pidfdinfo(pid, fd, flavor, buffer, buffersize);
+    int ret = is_fileport
+        ? proc_pidfileportinfo(pid, fd_or_port, flavor, buffer, buffersize)
+        : proc_pidfdinfo(pid, (int)fd_or_port, flavor, buffer, buffersize);
     int call_errno = errno;
     if (ret < 0 || call_errno != 0) {
         errno = (call_errno != 0) ? call_errno : ESRCH;
@@ -394,44 +394,7 @@ static int pt_fs_proc_pidfdinfo_ex(int pid,
     }
     if (!is_sys) {
         int san_ret = pt_sanitize_proc_fd_or_fileport_buffer(
-            ret, pid, fd, NO, flavor, buffer, caller, raw_syscall_abi);
-        if (san_ret != ret) {
-            return san_ret;
-        }
-    }
-    errno = saved_errno;
-    return ret;
-}
-
-extern int proc_pidfileportinfo(int pid, uint32_t fileport, int flavor, void *buffer, int buffersize);
-
-static int pt_fs_proc_pidfileportinfo_ex(int pid,
-                                         uint32_t fileport,
-                                         int flavor,
-                                         void *buffer,
-                                         int buffersize,
-                                         const void *caller,
-                                         BOOL raw_syscall_abi) {
-    BOOL is_sys = pt_is_effective_system_or_playtools_caller(caller);
-    if (!is_sys && pid != 0 && pid != getpid()) {
-        errno = ESRCH;
-        return raw_syscall_abi ? -1 : 0;
-    }
-    int saved_errno = errno;
-    errno = 0;
-    int ret = proc_pidfileportinfo(pid, fileport, flavor, buffer, buffersize);
-    int call_errno = errno;
-    if (ret < 0 || call_errno != 0) {
-        errno = (call_errno != 0) ? call_errno : ESRCH;
-        return raw_syscall_abi ? -1 : 0;
-    }
-    if (ret == 0) {
-        errno = saved_errno;
-        return 0;
-    }
-    if (!is_sys) {
-        int san_ret = pt_sanitize_proc_fd_or_fileport_buffer(
-            ret, pid, (int)fileport, YES, flavor, buffer, caller, raw_syscall_abi);
+            ret, pid, (int)fd_or_port, is_fileport, flavor, buffer, caller, raw_syscall_abi);
         if (san_ret != ret) {
             return san_ret;
         }
@@ -447,20 +410,20 @@ int pt_fs_proc_pidfileportinfo_syscall_with_caller(int pid,
                                                    void *buffer,
                                                    int buffersize,
                                                    const void *caller) {
-    return pt_fs_proc_pidfileportinfo_ex(pid, fileport, flavor, buffer, buffersize, caller, YES);
+    return pt_fs_proc_fd_or_fileport_info_ex(pid, fileport, YES, flavor, buffer, buffersize, caller, YES);
 }
 
 static int pt_proc_pidfileportinfo(int pid, uint32_t fileport, int flavor, void *buffer, int buffersize) {
-    return pt_fs_proc_pidfileportinfo_ex(pid, fileport, flavor, buffer, buffersize, __builtin_return_address(0), NO);
+    return pt_fs_proc_fd_or_fileport_info_ex(pid, fileport, YES, flavor, buffer, buffersize, __builtin_return_address(0), NO);
 }
 
 __attribute__((visibility("hidden")))
 int pt_fs_proc_pidfdinfo_syscall_with_caller(int pid, int fd, int flavor, void *buffer, int buffersize, const void *caller) {
-    return pt_fs_proc_pidfdinfo_ex(pid, fd, flavor, buffer, buffersize, caller, YES);
+    return pt_fs_proc_fd_or_fileport_info_ex(pid, (uint32_t)fd, NO, flavor, buffer, buffersize, caller, YES);
 }
 
 static int pt_proc_pidfdinfo(int pid, int fd, int flavor, void *buffer, int buffersize) {
-    return pt_fs_proc_pidfdinfo_ex(pid, fd, flavor, buffer, buffersize, __builtin_return_address(0), NO);
+    return pt_fs_proc_fd_or_fileport_info_ex(pid, (uint32_t)fd, NO, flavor, buffer, buffersize, __builtin_return_address(0), NO);
 }
 
 static void pt_sanitize_vnode_vip_path(char *vip_path, size_t cap, const void *caller, const char *fallback) {
@@ -531,6 +494,78 @@ BOOL pt_fs_probe_hidden_region_path(uintptr_t addr, const void *caller) {
         }
     }
     return NO;
+}
+
+static BOOL pt_proc_should_hide_fd_or_fileport_entry(int self_pid,
+                                                      uint32_t fd_or_port,
+                                                      BOOL is_fileport,
+                                                      uint32_t fdtype,
+                                                      BOOL bypass_active,
+                                                      const void *caller) {
+    if (!is_fileport && pt_is_hidden_fd((int)fd_or_port)) {
+        return YES;
+    }
+    if (fdtype == PROX_FDTYPE_VNODE) {
+        struct vnode_fdinfowithpath vfi;
+        int vret = is_fileport
+            ? proc_pidfileportinfo(self_pid, fd_or_port, PROC_PIDFDVNODEPATHINFO, &vfi, (int)sizeof(vfi))
+            : proc_pidfdinfo(self_pid, (int)fd_or_port, PROC_PIDFDVNODEPATHINFO, &vfi, (int)sizeof(vfi));
+        if (vret > 0 && (size_t)vret >= sizeof(vfi) &&
+            pt_is_sensitive_host_fd_path(vfi.pvip.vip_path, caller)) {
+            return YES;
+        }
+    } else if (bypass_active && fdtype == PROX_FDTYPE_SOCKET) {
+        pt_socket_fdinfo_t sfi;
+        memset(&sfi, 0, sizeof(sfi));
+        int sret = is_fileport
+            ? proc_pidfileportinfo(self_pid, fd_or_port, PROC_PIDFDSOCKETINFO, &sfi, (int)sizeof(sfi))
+            : proc_pidfdinfo(self_pid, (int)fd_or_port, PROC_PIDFDSOCKETINFO, &sfi, (int)sizeof(sfi));
+        if (sret > 0 && (size_t)sret >= sizeof(sfi)) {
+            if (sfi.psi.soi_family == AF_UNIX || sfi.psi.soi_kind == SOCKINFO_UN) {
+                char pa[sizeof(sfi.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path) + 1];
+                char pc[sizeof(sfi.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path) + 1];
+                size_t la = strnlen(sfi.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path, sizeof(pa) - 1U);
+                size_t lc = strnlen(sfi.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path, sizeof(pc) - 1U);
+                memcpy(pa, sfi.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path, la);
+                pa[la] = '\0';
+                memcpy(pc, sfi.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path, lc);
+                pc[lc] = '\0';
+                if (pt_is_sensitive_unix_socket_path(pa, caller) ||
+                    pt_is_sensitive_unix_socket_path(pc, caller)) {
+                    return YES;
+                }
+            } else if (pt_sanitize_inet_socket_fdinfo((int)fd_or_port, is_fileport, &sfi) < 0) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static void pt_sanitize_proc_bsdinfo_in_place(struct proc_bsdinfo *binfo, BOOL bypass_active) {
+    binfo->pbi_flags &= ~(uint32_t)PROC_FLAG_TRACED;
+    binfo->pbi_ppid = 1;
+    if (bypass_active) {
+        if (binfo->pbi_gid == 20U) {
+            binfo->pbi_gid = 501U;
+        }
+        if (binfo->pbi_rgid == 20U) {
+            binfo->pbi_rgid = 501U;
+        }
+        if (binfo->pbi_svgid == 20U) {
+            binfo->pbi_svgid = 501U;
+        }
+        pt_sanitize_proc_name_buf(binfo->pbi_comm, sizeof(binfo->pbi_comm));
+        pt_sanitize_proc_name_buf(binfo->pbi_name, sizeof(binfo->pbi_name));
+    }
+}
+
+static void pt_sanitize_proc_taskinfo_in_place(struct proc_taskinfo *pti) {
+    int hidden = pt_count_hidden_threads_for_self();
+    if (hidden > 0 && pti->pti_threadnum > 1) {
+        int adj = pti->pti_threadnum - hidden;
+        pti->pti_threadnum = (adj >= 1) ? adj : 1;
+    }
 }
 
 static int pt_fs_proc_pidinfo_ex(int pid,
@@ -655,38 +690,9 @@ static int pt_fs_proc_pidinfo_ex(int pid,
                 struct proc_fdinfo *fds = (struct proc_fdinfo *)buffer;
                 int kept = 0;
                 for (int i = 0; i < count; i++) {
-                    if (pt_is_hidden_fd(fds[i].proc_fd)) {
+                    if (pt_proc_should_hide_fd_or_fileport_entry(
+                            self_pid, (uint32_t)fds[i].proc_fd, NO, fds[i].proc_fdtype, bypass_active, caller)) {
                         continue;
-                    }
-                    if (fds[i].proc_fdtype == PROX_FDTYPE_VNODE) {
-                        struct vnode_fdinfowithpath vfi;
-                        int vret = proc_pidfdinfo(self_pid, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &vfi, (int)sizeof(vfi));
-                        if (vret > 0 && (size_t)vret >= sizeof(vfi) &&
-                            pt_is_sensitive_host_fd_path(vfi.pvip.vip_path, caller)) {
-                            continue;
-                        }
-                    } else if (bypass_active && fds[i].proc_fdtype == PROX_FDTYPE_SOCKET) {
-                        pt_socket_fdinfo_t sfi;
-                        memset(&sfi, 0, sizeof(sfi));
-                        int sret = proc_pidfdinfo(self_pid, fds[i].proc_fd, PROC_PIDFDSOCKETINFO, &sfi, (int)sizeof(sfi));
-                        if (sret > 0 && (size_t)sret >= sizeof(sfi)) {
-                            if (sfi.psi.soi_family == AF_UNIX || sfi.psi.soi_kind == SOCKINFO_UN) {
-                                char pa[sizeof(sfi.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path) + 1];
-                                char pc[sizeof(sfi.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path) + 1];
-                                size_t la = strnlen(sfi.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path, sizeof(pa) - 1U);
-                                size_t lc = strnlen(sfi.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path, sizeof(pc) - 1U);
-                                memcpy(pa, sfi.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path, la);
-                                pa[la] = '\0';
-                                memcpy(pc, sfi.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path, lc);
-                                pc[lc] = '\0';
-                                if (pt_is_sensitive_unix_socket_path(pa, caller) ||
-                                    pt_is_sensitive_unix_socket_path(pc, caller)) {
-                                    continue;
-                                }
-                            } else if (pt_sanitize_inet_socket_fdinfo(fds[i].proc_fd, NO, &sfi) < 0) {
-                                continue;
-                            }
-                        }
                     }
                     if (kept != i) {
                         fds[kept] = fds[i];
@@ -703,35 +709,9 @@ static int pt_fs_proc_pidinfo_ex(int pid,
                 struct proc_fileportinfo *ports = (struct proc_fileportinfo *)buffer;
                 int kept = 0;
                 for (int i = 0; i < count; i++) {
-                    if (ports[i].proc_fdtype == PROX_FDTYPE_VNODE) {
-                        struct vnode_fdinfowithpath vfi;
-                        int vret = proc_pidfileportinfo(self_pid, ports[i].proc_fileport, PROC_PIDFDVNODEPATHINFO, &vfi, (int)sizeof(vfi));
-                        if (vret > 0 && (size_t)vret >= sizeof(vfi) &&
-                            pt_is_sensitive_host_fd_path(vfi.pvip.vip_path, caller)) {
-                            continue;
-                        }
-                    } else if (bypass_active && ports[i].proc_fdtype == PROX_FDTYPE_SOCKET) {
-                        pt_socket_fdinfo_t sfi;
-                        memset(&sfi, 0, sizeof(sfi));
-                        int sret = proc_pidfileportinfo(self_pid, ports[i].proc_fileport, PROC_PIDFDSOCKETINFO, &sfi, (int)sizeof(sfi));
-                        if (sret > 0 && (size_t)sret >= sizeof(sfi)) {
-                            if (sfi.psi.soi_family == AF_UNIX || sfi.psi.soi_kind == SOCKINFO_UN) {
-                                char pa[sizeof(sfi.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path) + 1];
-                                char pc[sizeof(sfi.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path) + 1];
-                                size_t la = strnlen(sfi.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path, sizeof(pa) - 1U);
-                                size_t lc = strnlen(sfi.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path, sizeof(pc) - 1U);
-                                memcpy(pa, sfi.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path, la);
-                                pa[la] = '\0';
-                                memcpy(pc, sfi.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path, lc);
-                                pc[lc] = '\0';
-                                if (pt_is_sensitive_unix_socket_path(pa, caller) ||
-                                    pt_is_sensitive_unix_socket_path(pc, caller)) {
-                                    continue;
-                                }
-                            } else if (pt_sanitize_inet_socket_fdinfo((int)ports[i].proc_fileport, YES, &sfi) < 0) {
-                                continue;
-                            }
-                        }
+                    if (pt_proc_should_hide_fd_or_fileport_entry(
+                            self_pid, ports[i].proc_fileport, YES, ports[i].proc_fdtype, bypass_active, caller)) {
+                        continue;
                     }
                     if (kept != i) {
                         ports[kept] = ports[i];
@@ -790,58 +770,22 @@ static int pt_fs_proc_pidinfo_ex(int pid,
 
         case PROC_PIDTBSDINFO:
             if ((size_t)ret >= sizeof(struct proc_bsdinfo)) {
-                struct proc_bsdinfo *binfo = (struct proc_bsdinfo *)buffer;
-                binfo->pbi_flags &= ~(uint32_t)PROC_FLAG_TRACED;
-                binfo->pbi_ppid = 1;
-                if (bypass_active) {
-                    if (binfo->pbi_gid == 20U) {
-                        binfo->pbi_gid = 501U;
-                    }
-                    if (binfo->pbi_rgid == 20U) {
-                        binfo->pbi_rgid = 501U;
-                    }
-                    if (binfo->pbi_svgid == 20U) {
-                        binfo->pbi_svgid = 501U;
-                    }
-                    pt_sanitize_proc_name_buf(binfo->pbi_comm, sizeof(binfo->pbi_comm));
-                    pt_sanitize_proc_name_buf(binfo->pbi_name, sizeof(binfo->pbi_name));
-                }
+                pt_sanitize_proc_bsdinfo_in_place((struct proc_bsdinfo *)buffer, bypass_active);
             }
             break;
 
         case PROC_PIDTASKINFO:
             if (bypass_active && (size_t)ret >= sizeof(struct proc_taskinfo)) {
-                struct proc_taskinfo *pti = (struct proc_taskinfo *)buffer;
-                int hidden = pt_count_hidden_threads_for_self();
-                if (hidden > 0 && pti->pti_threadnum > 1) {
-                    int adj = pti->pti_threadnum - hidden;
-                    pti->pti_threadnum = (adj >= 1) ? adj : 1;
-                }
+                pt_sanitize_proc_taskinfo_in_place((struct proc_taskinfo *)buffer);
             }
             break;
 
         case PROC_PIDTASKALLINFO:
             if ((size_t)ret >= sizeof(struct proc_taskallinfo)) {
                 struct proc_taskallinfo *tinfo = (struct proc_taskallinfo *)buffer;
-                tinfo->pbsd.pbi_flags &= ~(uint32_t)PROC_FLAG_TRACED;
-                tinfo->pbsd.pbi_ppid = 1;
+                pt_sanitize_proc_bsdinfo_in_place(&tinfo->pbsd, bypass_active);
                 if (bypass_active) {
-                    if (tinfo->pbsd.pbi_gid == 20U) {
-                        tinfo->pbsd.pbi_gid = 501U;
-                    }
-                    if (tinfo->pbsd.pbi_rgid == 20U) {
-                        tinfo->pbsd.pbi_rgid = 501U;
-                    }
-                    if (tinfo->pbsd.pbi_svgid == 20U) {
-                        tinfo->pbsd.pbi_svgid = 501U;
-                    }
-                    pt_sanitize_proc_name_buf(tinfo->pbsd.pbi_comm, sizeof(tinfo->pbsd.pbi_comm));
-                    pt_sanitize_proc_name_buf(tinfo->pbsd.pbi_name, sizeof(tinfo->pbsd.pbi_name));
-                    int hidden = pt_count_hidden_threads_for_self();
-                    if (hidden > 0 && tinfo->ptinfo.pti_threadnum > 1) {
-                        int adj = tinfo->ptinfo.pti_threadnum - hidden;
-                        tinfo->ptinfo.pti_threadnum = (adj >= 1) ? adj : 1;
-                    }
+                    pt_sanitize_proc_taskinfo_in_place(&tinfo->ptinfo);
                 }
             }
             break;
@@ -934,6 +878,17 @@ static int pt_proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int 
     return pt_fs_proc_pidinfo_with_caller(pid, flavor, arg, buffer, buffersize, __builtin_return_address(0));
 }
 
+static int pt_write_single_pid_result(int pid, void *buffer, int buffersize) {
+    if (buffer == NULL || buffersize <= 0) {
+        return (int)sizeof(int);
+    }
+    if (buffersize < (int)sizeof(int)) {
+        return 0;
+    }
+    *(int *)buffer = pid;
+    return (int)sizeof(int);
+}
+
 static int pt_fs_proc_listpids_ex(uint32_t type,
                                   uint32_t typeinfo,
                                   void *buffer,
@@ -942,14 +897,7 @@ static int pt_fs_proc_listpids_ex(uint32_t type,
                                   BOOL raw_syscall_abi) {
     if (!pt_is_effective_system_or_playtools_caller(caller)) {
         if (type == PROC_ALL_PIDS || typeinfo == 0 || (uid_t)typeinfo == getuid() || typeinfo == 501U) {
-            if (buffer == NULL || buffersize <= 0) {
-                return (int)sizeof(int);
-            }
-            if (buffersize < (int)sizeof(int)) {
-                return 0;
-            }
-            *(int *)buffer = getpid();
-            return (int)sizeof(int);
+            return pt_write_single_pid_result(getpid(), buffer, buffersize);
         }
         return 0;
     }
@@ -976,14 +924,7 @@ static int pt_proc_listpids(uint32_t type, uint32_t typeinfo, void *buffer, int 
 
 static int pt_proc_listallpids(void *buffer, int buffersize) {
     if (!pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        if (buffer == NULL || buffersize <= 0) {
-            return (int)sizeof(int);
-        }
-        if (buffersize < (int)sizeof(int)) {
-            return 0;
-        }
-        *(int *)buffer = getpid();
-        return (int)sizeof(int);
+        return pt_write_single_pid_result(getpid(), buffer, buffersize);
     }
     return proc_listallpids(buffer, buffersize);
 }
@@ -1064,14 +1005,7 @@ static int pt_proc_listpidspath(uint32_t type,
             return 0;
         }
         if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
-            if (buffer == NULL || buffersize <= 0) {
-                return (int)sizeof(int);
-            }
-            if (buffersize < (int)sizeof(int)) {
-                return 0;
-            }
-            *(int *)buffer = getpid();
-            return (int)sizeof(int);
+            return pt_write_single_pid_result(getpid(), buffer, buffersize);
         }
     }
     int cap_bytes = (buffer != NULL && buffersize > 0) ? buffersize : 0;
@@ -1107,14 +1041,7 @@ static int pt_proc_listpidspath(uint32_t type,
     if (!found) {
         return 0;
     }
-    if (buffer == NULL || buffersize <= 0) {
-        return (int)sizeof(int);
-    }
-    if (buffersize < (int)sizeof(int)) {
-        return 0;
-    }
-    *(int *)buffer = self_pid;
-    return (int)sizeof(int);
+    return pt_write_single_pid_result(self_pid, buffer, buffersize);
 }
 
 extern int pt_orig_proc_pidoriginatorinfo(int, void *, int) __asm__("_proc_pidoriginatorinfo") __attribute__((weak_import));
@@ -1150,14 +1077,7 @@ static int pt_proc_listpgrppids(pid_t pgrpid, void *buffer, int buffersize) {
     if (pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         if (pgrpid == getpgrp()) {
-            if (buffer == NULL || buffersize <= 0) {
-                return (int)sizeof(int);
-            }
-            if (buffersize < (int)sizeof(int)) {
-                return 0;
-            }
-            *(int *)buffer = getpid();
-            return (int)sizeof(int);
+            return pt_write_single_pid_result(getpid(), buffer, buffersize);
         }
         return 0;
     }
@@ -1281,9 +1201,9 @@ static void pt_dir_cached_invalidate(DIR *dirp, int dfd) {
     }
 }
 
-static DIR *pt_opendir(const char *name) {
+static DIR *pt_opendir_common(const char *name, BOOL use_flags, int flags, const void *caller) {
     char vbuf[PATH_MAX];
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path(name, __builtin_return_address(0), vbuf, sizeof(vbuf), &name);
+    pt_fs_path_disposition_t disp = pt_prepare_fs_path(name, caller, vbuf, sizeof(vbuf), &name);
     if (disp == PT_FS_PATH_HIDDEN) {
         errno = ENOENT;
         return NULL;
@@ -1292,29 +1212,19 @@ static DIR *pt_opendir(const char *name) {
         errno = EPERM;
         return NULL;
     }
-    DIR *d = opendir(name);
+    DIR *d = use_flags ? __opendir2(name, flags) : opendir(name);
     if (d != NULL) {
         pt_dir_cached_invalidate(d, dirfd(d));
     }
     return d;
 }
 
+static DIR *pt_opendir(const char *name) {
+    return pt_opendir_common(name, NO, 0, __builtin_return_address(0));
+}
+
 static DIR *pt_opendir2(const char *name, int flags) {
-    char vbuf[PATH_MAX];
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path(name, __builtin_return_address(0), vbuf, sizeof(vbuf), &name);
-    if (disp == PT_FS_PATH_HIDDEN) {
-        errno = ENOENT;
-        return NULL;
-    }
-    if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
-        errno = EPERM;
-        return NULL;
-    }
-    DIR *d = __opendir2(name, flags);
-    if (d != NULL) {
-        pt_dir_cached_invalidate(d, dirfd(d));
-    }
-    return d;
+    return pt_opendir_common(name, YES, flags, __builtin_return_address(0));
 }
 
 static DIR *pt_fdopendir(int fd) {
@@ -1493,75 +1403,6 @@ __attribute__((visibility("hidden"))) BOOL pt_should_hide_dirent(const char *d_n
 }
 
 extern ssize_t pt_orig_getdirentries64(int fd, void *buf, size_t bufsize, off_t *position) __asm("___getdirentries64") __attribute__((weak_import));
-
-__attribute__((visibility("hidden")))
-ssize_t pt_fs_getdirentries64_syscall_with_caller(int fd, void *buf, size_t bufsize, off_t *position, const void *caller) {
-    BOOL is_sys = pt_is_effective_system_or_playtools_caller(caller);
-    if (!is_sys && pt_is_hidden_fd(fd)) {
-        errno = EBADF;
-        return -1;
-    }
-    if (is_sys || !pt_is_bypass_enabled()) {
-        return pt_orig_getdirentries64(fd, buf, bufsize, position);
-    }
-    char dirpath[PATH_MAX];
-    dirpath[0] = '\0';
-    int saved_errno = errno;
-    if (fd >= 0 && fcntl(fd, F_GETPATH, dirpath) != -1 && pt_is_sensitive_host_fd_path(dirpath, caller)) {
-        errno = EBADF;
-        return -1;
-    }
-    errno = saved_errno;
-    int is_sys_int = 0;
-    int in_data_root = (dirpath[0] != '\0') ? (pt_path_equals_real_data_root(dirpath) ? 1 : 0) : -1;
-    for (int guard = 0; guard < 256; guard++) {
-        ssize_t nbytes = pt_orig_getdirentries64(fd, buf, bufsize, position);
-        if (nbytes <= 0 || buf == NULL) {
-            return nbytes;
-        }
-        uint8_t *base = (uint8_t *)buf;
-        size_t total = (size_t)nbytes;
-        size_t read_off = 0;
-        size_t write_off = 0;
-        while (read_off + offsetof(struct dirent, d_name) < total) {
-            const struct dirent *ent = (const struct dirent *)(base + read_off);
-            uint16_t reclen = ent->d_reclen;
-            if (reclen < offsetof(struct dirent, d_name) || read_off + reclen > total) {
-                size_t rem = total - read_off;
-                if (write_off != read_off) {
-                    memmove(base + write_off, base + read_off, rem);
-                }
-                write_off += rem;
-                break;
-            }
-            char namebuf[NAME_MAX + 1];
-            size_t max_name = (size_t)reclen - offsetof(struct dirent, d_name);
-            size_t nlen = (ent->d_namlen < max_name) ? (size_t)ent->d_namlen : max_name;
-            if (nlen >= sizeof(namebuf)) {
-                nlen = sizeof(namebuf) - 1U;
-            }
-            memcpy(namebuf, ent->d_name, nlen);
-            namebuf[nlen] = '\0';
-            if (!pt_should_hide_dirent(namebuf, ent->d_type, caller, &is_sys_int, &in_data_root,
-                                       NULL, fd, (dirpath[0] != '\0') ? dirpath : NULL)) {
-                if (write_off != read_off) {
-                    memmove(base + write_off, base + read_off, reclen);
-                }
-                write_off += reclen;
-            }
-            read_off += reclen;
-        }
-        if (write_off > 0) {
-            return (ssize_t)write_off;
-        }
-    }
-    return 0;
-}
-
-static ssize_t pt_getdirentries64(int fd, void *buf, size_t bufsize, off_t *position) {
-    return pt_fs_getdirentries64_syscall_with_caller(fd, buf, bufsize, position, __builtin_return_address(0));
-}
-
 extern int pt_orig_getdirentries(int fd, char *buf, int nbytes, long *basep) __asm("_getdirentries");
 
 typedef struct __attribute__((packed)) {
@@ -1571,8 +1412,13 @@ typedef struct __attribute__((packed)) {
     uint8_t  d_namlen;
 } pt_legacy_dirent_hdr_t;
 
-__attribute__((visibility("hidden")))
-ssize_t pt_fs_getdirentries_syscall_with_caller(int fd, void *buf, size_t bufsize, long *basep, const void *caller) {
+static ssize_t pt_fs_getdirentries_common(int fd,
+                                          void *buf,
+                                          size_t bufsize,
+                                          BOOL is_64,
+                                          off_t *position,
+                                          long *basep,
+                                          const void *caller) {
     int cap_bytes = (bufsize > (size_t)INT_MAX) ? INT_MAX : (int)bufsize;
     BOOL is_sys = pt_is_effective_system_or_playtools_caller(caller);
     if (!is_sys && pt_is_hidden_fd(fd)) {
@@ -1580,7 +1426,9 @@ ssize_t pt_fs_getdirentries_syscall_with_caller(int fd, void *buf, size_t bufsiz
         return -1;
     }
     if (is_sys || !pt_is_bypass_enabled()) {
-        return (ssize_t)pt_orig_getdirentries(fd, (char *)buf, cap_bytes, basep);
+        return is_64
+            ? pt_orig_getdirentries64(fd, buf, bufsize, position)
+            : (ssize_t)pt_orig_getdirentries(fd, (char *)buf, cap_bytes, basep);
     }
     char dirpath[PATH_MAX];
     dirpath[0] = '\0';
@@ -1592,20 +1440,35 @@ ssize_t pt_fs_getdirentries_syscall_with_caller(int fd, void *buf, size_t bufsiz
     errno = saved_errno;
     int is_sys_int = 0;
     int in_data_root = (dirpath[0] != '\0') ? (pt_path_equals_real_data_root(dirpath) ? 1 : 0) : -1;
+    const size_t hdr_sz = is_64 ? offsetof(struct dirent, d_name) : sizeof(pt_legacy_dirent_hdr_t);
     for (int guard = 0; guard < 256; guard++) {
-        int nbytes = pt_orig_getdirentries(fd, (char *)buf, cap_bytes, basep);
+        ssize_t nbytes = is_64
+            ? pt_orig_getdirentries64(fd, buf, bufsize, position)
+            : (ssize_t)pt_orig_getdirentries(fd, (char *)buf, cap_bytes, basep);
         if (nbytes <= 0 || buf == NULL) {
-            return (ssize_t)nbytes;
+            return nbytes;
         }
         uint8_t *base = (uint8_t *)buf;
         size_t total = (size_t)nbytes;
         size_t read_off = 0;
         size_t write_off = 0;
-        const size_t hdr_sz = sizeof(pt_legacy_dirent_hdr_t);
         while (read_off + hdr_sz < total) {
-            pt_legacy_dirent_hdr_t hdr;
-            memcpy(&hdr, base + read_off, hdr_sz);
-            uint16_t reclen = hdr.d_reclen;
+            uint16_t reclen = 0;
+            uint8_t dtype = DT_UNKNOWN;
+            uint16_t namlen = 0;
+            if (is_64) {
+                struct dirent hdr64;
+                memcpy(&hdr64, base + read_off, hdr_sz);
+                reclen = hdr64.d_reclen;
+                dtype = hdr64.d_type;
+                namlen = hdr64.d_namlen;
+            } else {
+                pt_legacy_dirent_hdr_t hdr32;
+                memcpy(&hdr32, base + read_off, hdr_sz);
+                reclen = hdr32.d_reclen;
+                dtype = hdr32.d_type;
+                namlen = hdr32.d_namlen;
+            }
             if (reclen < hdr_sz || read_off + reclen > total) {
                 size_t rem = total - read_off;
                 if (write_off != read_off) {
@@ -1616,13 +1479,13 @@ ssize_t pt_fs_getdirentries_syscall_with_caller(int fd, void *buf, size_t bufsiz
             }
             char namebuf[NAME_MAX + 1];
             size_t max_name = (size_t)reclen - hdr_sz;
-            size_t nlen = (hdr.d_namlen < max_name) ? (size_t)hdr.d_namlen : max_name;
+            size_t nlen = ((size_t)namlen < max_name) ? (size_t)namlen : max_name;
             if (nlen >= sizeof(namebuf)) {
                 nlen = sizeof(namebuf) - 1U;
             }
             memcpy(namebuf, base + read_off + hdr_sz, nlen);
             namebuf[nlen] = '\0';
-            if (!pt_should_hide_dirent(namebuf, hdr.d_type, caller, &is_sys_int, &in_data_root,
+            if (!pt_should_hide_dirent(namebuf, dtype, caller, &is_sys_int, &in_data_root,
                                        NULL, fd, (dirpath[0] != '\0') ? dirpath : NULL)) {
                 if (write_off != read_off) {
                     memmove(base + write_off, base + read_off, reclen);
@@ -1636,6 +1499,20 @@ ssize_t pt_fs_getdirentries_syscall_with_caller(int fd, void *buf, size_t bufsiz
         }
     }
     return 0;
+}
+
+__attribute__((visibility("hidden")))
+ssize_t pt_fs_getdirentries64_syscall_with_caller(int fd, void *buf, size_t bufsize, off_t *position, const void *caller) {
+    return pt_fs_getdirentries_common(fd, buf, bufsize, YES, position, NULL, caller);
+}
+
+static ssize_t pt_getdirentries64(int fd, void *buf, size_t bufsize, off_t *position) {
+    return pt_fs_getdirentries64_syscall_with_caller(fd, buf, bufsize, position, __builtin_return_address(0));
+}
+
+__attribute__((visibility("hidden")))
+ssize_t pt_fs_getdirentries_syscall_with_caller(int fd, void *buf, size_t bufsize, long *basep, const void *caller) {
+    return pt_fs_getdirentries_common(fd, buf, bufsize, NO, NULL, basep, caller);
 }
 
 static int pt_getdirentries(int fd, char *buf, int nbytes, long *basep) {
@@ -1786,70 +1663,6 @@ static const char *pt_resolve_scandir_target_path(int dirfd,
     return out_buf;
 }
 
-static int pt_scandir(const char *dirname,
-                      struct dirent ***namelist,
-                      int (*select_fn)(const struct dirent *),
-                      int (*compar_fn)(const struct dirent **, const struct dirent **)) {
-    const void *caller = __builtin_return_address(0);
-    int is_sys_caller = -1;
-    char vbuf[PATH_MAX];
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path_cached_caller(dirname, caller, vbuf, sizeof(vbuf), &dirname, &is_sys_caller);
-    if (disp == PT_FS_PATH_HIDDEN) {
-        errno = ENOENT;
-        return -1;
-    }
-    if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
-        errno = EPERM;
-        return -1;
-    }
-    if (is_sys_caller < 0) {
-        is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
-    }
-    BOOL app_bypass = (is_sys_caller == 0 && pt_is_bypass_enabled());
-    int count = scandir(dirname, namelist, app_bypass ? NULL : select_fn, app_bypass ? NULL : compar_fn);
-    if (!app_bypass) {
-        return count;
-    }
-    char resolved_dir_buf[PATH_MAX];
-    const char *resolved_dir = (count >= 0)
-        ? pt_resolve_scandir_target_path(AT_FDCWD, dirname, resolved_dir_buf, sizeof(resolved_dir_buf))
-        : NULL;
-    return pt_finish_scandir_results(namelist, count, resolved_dir != NULL ? resolved_dir : dirname, -1,
-                                     select_fn, compar_fn, nil, nil, caller, is_sys_caller);
-}
-
-static int pt_scandir_b(const char *dirname,
-                        struct dirent ***namelist,
-                        int (^select_blk)(const struct dirent *),
-                        int (^compar_blk)(const struct dirent **, const struct dirent **)) {
-    const void *caller = __builtin_return_address(0);
-    int is_sys_caller = -1;
-    char vbuf[PATH_MAX];
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path_cached_caller(dirname, caller, vbuf, sizeof(vbuf), &dirname, &is_sys_caller);
-    if (disp == PT_FS_PATH_HIDDEN) {
-        errno = ENOENT;
-        return -1;
-    }
-    if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
-        errno = EPERM;
-        return -1;
-    }
-    if (is_sys_caller < 0) {
-        is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
-    }
-    BOOL app_bypass = (is_sys_caller == 0 && pt_is_bypass_enabled());
-    int count = scandir_b(dirname, namelist, app_bypass ? nil : select_blk, app_bypass ? nil : compar_blk);
-    if (!app_bypass) {
-        return count;
-    }
-    char resolved_dir_buf[PATH_MAX];
-    const char *resolved_dir = (count >= 0)
-        ? pt_resolve_scandir_target_path(AT_FDCWD, dirname, resolved_dir_buf, sizeof(resolved_dir_buf))
-        : NULL;
-    return pt_finish_scandir_results(namelist, count, resolved_dir != NULL ? resolved_dir : dirname, -1,
-                                     NULL, NULL, select_blk, compar_blk, caller, is_sys_caller);
-}
-
 extern int pt_orig_scandirat(int, const char *, struct dirent ***, int (*)(const struct dirent *),
                              int (*)(const struct dirent **, const struct dirent **))
     __asm("_scandirat") __attribute__((weak_import));
@@ -1863,50 +1676,136 @@ extern int pt_orig_fdscandir_b(int, struct dirent ***, int (^)(const struct dire
                                int (^)(const struct dirent **, const struct dirent **))
     __asm("_fdscandir_b") __attribute__((weak_import));
 
+typedef enum {
+    PT_SCANDIR_PATH = 0,
+    PT_SCANDIR_AT,
+    PT_SCANDIR_FD
+} pt_scandir_mode_t;
+
+static int pt_scandir_common(pt_scandir_mode_t mode,
+                             int dirfd,
+                             const char *dirname,
+                             struct dirent ***namelist,
+                             int (*select_fn)(const struct dirent *),
+                             int (*compar_fn)(const struct dirent **, const struct dirent **),
+                             int (^select_blk)(const struct dirent *),
+                             int (^compar_blk)(const struct dirent **, const struct dirent **),
+                             BOOL use_block,
+                             const void *caller) {
+    BOOL is_sys_early = NO;
+    int is_sys_caller = -1;
+    char vbuf[PATH_MAX];
+    if (mode != PT_SCANDIR_PATH) {
+        is_sys_early = pt_is_effective_system_or_playtools_caller(caller);
+        if (!is_sys_early && pt_is_bypass_enabled() && pt_is_compat13_7_active()) {
+            errno = ENOSYS;
+            return -1;
+        }
+        if (pt_fd_is_sensitive(dirfd, caller)) {
+            errno = EBADF;
+            return -1;
+        }
+    }
+    if (mode != PT_SCANDIR_FD) {
+        pt_fs_path_disposition_t disp = (mode == PT_SCANDIR_AT)
+            ? pt_prepare_fs_path_at_cached_caller(dirfd, dirname, caller, vbuf, sizeof(vbuf), &dirname, &is_sys_caller, NO)
+            : pt_prepare_fs_path_cached_caller(dirname, caller, vbuf, sizeof(vbuf), &dirname, &is_sys_caller);
+        if (disp == PT_FS_PATH_HIDDEN) {
+            errno = ENOENT;
+            return -1;
+        }
+        if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
+            errno = EPERM;
+            return -1;
+        }
+        if (is_sys_caller < 0) {
+            is_sys_caller = (mode == PT_SCANDIR_AT ? is_sys_early : pt_is_effective_system_or_playtools_caller(caller)) ? 1 : 0;
+        }
+    } else {
+        is_sys_caller = is_sys_early ? 1 : 0;
+    }
+    BOOL app_bypass = (is_sys_caller == 0 && pt_is_bypass_enabled());
+    int count = 0;
+    if (mode == PT_SCANDIR_PATH) {
+        count = use_block
+            ? scandir_b(dirname, namelist, app_bypass ? nil : select_blk, app_bypass ? nil : compar_blk)
+            : scandir(dirname, namelist, app_bypass ? NULL : select_fn, app_bypass ? NULL : compar_fn);
+    } else if (mode == PT_SCANDIR_AT) {
+        if (use_block) {
+            if (&pt_orig_scandirat_b == NULL) {
+                errno = ENOSYS;
+                return -1;
+            }
+            count = pt_orig_scandirat_b(dirfd, dirname, namelist, app_bypass ? nil : select_blk, app_bypass ? nil : compar_blk);
+        } else {
+            if (&pt_orig_scandirat == NULL) {
+                errno = ENOSYS;
+                return -1;
+            }
+            count = pt_orig_scandirat(dirfd, dirname, namelist, app_bypass ? NULL : select_fn, app_bypass ? NULL : compar_fn);
+        }
+    } else {
+        if (use_block) {
+            if (&pt_orig_fdscandir_b == NULL) {
+                errno = ENOSYS;
+                return -1;
+            }
+            count = pt_orig_fdscandir_b(dirfd, namelist, app_bypass ? nil : select_blk, app_bypass ? nil : compar_blk);
+        } else {
+            if (&pt_orig_fdscandir == NULL) {
+                errno = ENOSYS;
+                return -1;
+            }
+            count = pt_orig_fdscandir(dirfd, namelist, app_bypass ? NULL : select_fn, app_bypass ? NULL : compar_fn);
+        }
+    }
+    if (!app_bypass) {
+        return count;
+    }
+    char resolved_dir_buf[PATH_MAX];
+    const char *resolved_dir = NULL;
+    int check_fd = dirfd;
+    if (mode != PT_SCANDIR_FD) {
+        if (count >= 0) {
+            resolved_dir = pt_resolve_scandir_target_path(
+                mode == PT_SCANDIR_AT ? dirfd : AT_FDCWD, dirname, resolved_dir_buf, sizeof(resolved_dir_buf));
+        }
+        if (mode == PT_SCANDIR_PATH) {
+            if (resolved_dir == NULL) {
+                resolved_dir = dirname;
+            }
+            check_fd = -1;
+        } else if (resolved_dir != NULL) {
+            check_fd = -1;
+        }
+    }
+    return pt_finish_scandir_results(namelist, count, resolved_dir, check_fd,
+                                     select_fn, compar_fn, select_blk, compar_blk, caller, is_sys_caller);
+}
+
+static int pt_scandir(const char *dirname,
+                      struct dirent ***namelist,
+                      int (*select_fn)(const struct dirent *),
+                      int (*compar_fn)(const struct dirent **, const struct dirent **)) {
+    return pt_scandir_common(PT_SCANDIR_PATH, AT_FDCWD, dirname, namelist,
+                             select_fn, compar_fn, nil, nil, NO, __builtin_return_address(0));
+}
+
+static int pt_scandir_b(const char *dirname,
+                        struct dirent ***namelist,
+                        int (^select_blk)(const struct dirent *),
+                        int (^compar_blk)(const struct dirent **, const struct dirent **)) {
+    return pt_scandir_common(PT_SCANDIR_PATH, AT_FDCWD, dirname, namelist,
+                             NULL, NULL, select_blk, compar_blk, YES, __builtin_return_address(0));
+}
+
 static int pt_scandirat(int dirfd,
                         const char *dirname,
                         struct dirent ***namelist,
                         int (*select_fn)(const struct dirent *),
                         int (*compar_fn)(const struct dirent **, const struct dirent **)) {
-    const void *caller = __builtin_return_address(0);
-    BOOL is_sys_early = pt_is_effective_system_or_playtools_caller(caller);
-    if (!is_sys_early && pt_is_bypass_enabled() && pt_is_compat13_7_active()) {
-        errno = ENOSYS;
-        return -1;
-    }
-    if (pt_fd_is_sensitive(dirfd, caller)) {
-        errno = EBADF;
-        return -1;
-    }
-    int is_sys_caller = -1;
-    char vbuf[PATH_MAX];
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path_at_cached_caller(dirfd, dirname, caller, vbuf, sizeof(vbuf), &dirname, &is_sys_caller, NO);
-    if (disp == PT_FS_PATH_HIDDEN) {
-        errno = ENOENT;
-        return -1;
-    }
-    if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
-        errno = EPERM;
-        return -1;
-    }
-    if (is_sys_caller < 0) {
-        is_sys_caller = is_sys_early ? 1 : 0;
-    }
-    BOOL app_bypass = (is_sys_caller == 0 && pt_is_bypass_enabled());
-    if (&pt_orig_scandirat == NULL) {
-        errno = ENOSYS;
-        return -1;
-    }
-    int count = pt_orig_scandirat(dirfd, dirname, namelist, app_bypass ? NULL : select_fn, app_bypass ? NULL : compar_fn);
-    if (!app_bypass) {
-        return count;
-    }
-    char resolved_dir_buf[PATH_MAX];
-    const char *resolved_dir = (count >= 0)
-        ? pt_resolve_scandir_target_path(dirfd, dirname, resolved_dir_buf, sizeof(resolved_dir_buf))
-        : NULL;
-    return pt_finish_scandir_results(namelist, count, resolved_dir, (resolved_dir != NULL) ? -1 : dirfd,
-                                     select_fn, compar_fn, nil, nil, caller, is_sys_caller);
+    return pt_scandir_common(PT_SCANDIR_AT, dirfd, dirname, namelist,
+                             select_fn, compar_fn, nil, nil, NO, __builtin_return_address(0));
 }
 
 static int pt_scandirat_b(int dirfd,
@@ -1914,111 +1813,24 @@ static int pt_scandirat_b(int dirfd,
                           struct dirent ***namelist,
                           int (^select_blk)(const struct dirent *),
                           int (^compar_blk)(const struct dirent **, const struct dirent **)) {
-    const void *caller = __builtin_return_address(0);
-    BOOL is_sys_early = pt_is_effective_system_or_playtools_caller(caller);
-    if (!is_sys_early && pt_is_bypass_enabled() && pt_is_compat13_7_active()) {
-        errno = ENOSYS;
-        return -1;
-    }
-    if (pt_fd_is_sensitive(dirfd, caller)) {
-        errno = EBADF;
-        return -1;
-    }
-    int is_sys_caller = -1;
-    char vbuf[PATH_MAX];
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path_at_cached_caller(dirfd, dirname, caller, vbuf, sizeof(vbuf), &dirname, &is_sys_caller, NO);
-    if (disp == PT_FS_PATH_HIDDEN) {
-        errno = ENOENT;
-        return -1;
-    }
-    if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
-        errno = EPERM;
-        return -1;
-    }
-    if (is_sys_caller < 0) {
-        is_sys_caller = is_sys_early ? 1 : 0;
-    }
-    BOOL app_bypass = (is_sys_caller == 0 && pt_is_bypass_enabled());
-    if (&pt_orig_scandirat_b == NULL) {
-        errno = ENOSYS;
-        return -1;
-    }
-    int count = pt_orig_scandirat_b(dirfd, dirname, namelist, app_bypass ? nil : select_blk, app_bypass ? nil : compar_blk);
-    if (!app_bypass) {
-        return count;
-    }
-    char resolved_dir_buf[PATH_MAX];
-    const char *resolved_dir = (count >= 0)
-        ? pt_resolve_scandir_target_path(dirfd, dirname, resolved_dir_buf, sizeof(resolved_dir_buf))
-        : NULL;
-    return pt_finish_scandir_results(namelist, count, resolved_dir, (resolved_dir != NULL) ? -1 : dirfd,
-                                     NULL, NULL, select_blk, compar_blk, caller, is_sys_caller);
+    return pt_scandir_common(PT_SCANDIR_AT, dirfd, dirname, namelist,
+                             NULL, NULL, select_blk, compar_blk, YES, __builtin_return_address(0));
 }
 
 static int pt_fdscandir(int dirfd,
                         struct dirent ***namelist,
                         int (*select_fn)(const struct dirent *),
                         int (*compar_fn)(const struct dirent **, const struct dirent **)) {
-    const void *caller = __builtin_return_address(0);
-    BOOL is_sys = pt_is_effective_system_or_playtools_caller(caller);
-    if (!is_sys && pt_is_bypass_enabled() && pt_is_compat13_7_active()) {
-        errno = ENOSYS;
-        return -1;
-    }
-    if (pt_fd_is_sensitive(dirfd, caller)) {
-        errno = EBADF;
-        return -1;
-    }
-    BOOL app_bypass = (!is_sys && pt_is_bypass_enabled());
-    if (&pt_orig_fdscandir == NULL) {
-        errno = ENOSYS;
-        return -1;
-    }
-    int count = pt_orig_fdscandir(dirfd, namelist, app_bypass ? NULL : select_fn, app_bypass ? NULL : compar_fn);
-    if (!app_bypass) {
-        return count;
-    }
-    return pt_finish_scandir_results(namelist, count, NULL, dirfd, select_fn, compar_fn, nil, nil, caller, 0);
+    return pt_scandir_common(PT_SCANDIR_FD, dirfd, NULL, namelist,
+                             select_fn, compar_fn, nil, nil, NO, __builtin_return_address(0));
 }
 
 static int pt_fdscandir_b(int dirfd,
                           struct dirent ***namelist,
                           int (^select_blk)(const struct dirent *),
                           int (^compar_blk)(const struct dirent **, const struct dirent **)) {
-    const void *caller = __builtin_return_address(0);
-    BOOL is_sys = pt_is_effective_system_or_playtools_caller(caller);
-    if (!is_sys && pt_is_bypass_enabled() && pt_is_compat13_7_active()) {
-        errno = ENOSYS;
-        return -1;
-    }
-    if (pt_fd_is_sensitive(dirfd, caller)) {
-        errno = EBADF;
-        return -1;
-    }
-    BOOL app_bypass = (!is_sys && pt_is_bypass_enabled());
-    if (&pt_orig_fdscandir_b == NULL) {
-        errno = ENOSYS;
-        return -1;
-    }
-    int count = pt_orig_fdscandir_b(dirfd, namelist, app_bypass ? nil : select_blk, app_bypass ? nil : compar_blk);
-    if (!app_bypass) {
-        return count;
-    }
-    return pt_finish_scandir_results(namelist, count, NULL, dirfd, NULL, NULL, select_blk, compar_blk, caller, 0);
-}
-
-static int pt_mkdir(const char *path, mode_t mode) {
-    char vbuf[PATH_MAX];
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path(path, __builtin_return_address(0), vbuf, sizeof(vbuf), &path);
-    if (disp == PT_FS_PATH_HIDDEN) {
-        errno = ENOENT;
-        return -1;
-    }
-    if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
-        errno = EEXIST;
-        return -1;
-    }
-    return mkdir(path, mode);
+    return pt_scandir_common(PT_SCANDIR_FD, dirfd, NULL, namelist,
+                             NULL, NULL, select_blk, compar_blk, YES, __builtin_return_address(0));
 }
 
 __attribute__((visibility("hidden"))) BOOL pt_prepare_fs_path_for_modify(int dirfd,
@@ -2040,23 +1852,25 @@ __attribute__((visibility("hidden"))) BOOL pt_prepare_fs_path_for_modify(int dir
     return YES;
 }
 
-static int pt_mkdirat(int fd, const char *path, mode_t mode) {
+static int pt_mkdir(const char *path, mode_t mode) {
     char vbuf[PATH_MAX];
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path_at(fd, path, __builtin_return_address(0), vbuf, sizeof(vbuf), &path);
-    if (disp == PT_FS_PATH_HIDDEN) {
-        errno = ENOENT;
+    if (!pt_prepare_fs_path_for_modify(AT_FDCWD, path, __builtin_return_address(0), vbuf, sizeof(vbuf), &path, EEXIST)) {
         return -1;
     }
-    if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
-        errno = EEXIST;
+    return mkdir(path, mode);
+}
+
+static int pt_mkdirat(int fd, const char *path, mode_t mode) {
+    char vbuf[PATH_MAX];
+    if (!pt_prepare_fs_path_for_modify(fd, path, __builtin_return_address(0), vbuf, sizeof(vbuf), &path, EEXIST)) {
         return -1;
     }
     return mkdirat(fd, path, mode);
 }
 
-static int pt_mkpath_np(const char *path, mode_t omode) {
+static int pt_mkpath_common(BOOL is_at, int dfd, const char *path, mode_t omode, const void *caller) {
     char vbuf[PATH_MAX];
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path(path, __builtin_return_address(0), vbuf, sizeof(vbuf), &path);
+    pt_fs_path_disposition_t disp = pt_prepare_fs_path_at(is_at ? dfd : AT_FDCWD, path, caller, vbuf, sizeof(vbuf), &path);
     if (disp == PT_FS_PATH_HIDDEN) {
         errno = ENOENT;
         return -1;
@@ -2064,20 +1878,15 @@ static int pt_mkpath_np(const char *path, mode_t omode) {
     if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
         return 0;
     }
-    return mkpath_np(path, omode);
+    return is_at ? mkpathat_np(dfd, path, omode) : mkpath_np(path, omode);
+}
+
+static int pt_mkpath_np(const char *path, mode_t omode) {
+    return pt_mkpath_common(NO, AT_FDCWD, path, omode, __builtin_return_address(0));
 }
 
 static int pt_mkpathat_np(int dfd, const char *path, mode_t omode) {
-    char vbuf[PATH_MAX];
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path_at(dfd, path, __builtin_return_address(0), vbuf, sizeof(vbuf), &path);
-    if (disp == PT_FS_PATH_HIDDEN) {
-        errno = ENOENT;
-        return -1;
-    }
-    if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
-        return 0;
-    }
-    return mkpathat_np(dfd, path, omode);
+    return pt_mkpath_common(YES, dfd, path, omode, __builtin_return_address(0));
 }
 
 static int pt_rmdir(const char *path) {

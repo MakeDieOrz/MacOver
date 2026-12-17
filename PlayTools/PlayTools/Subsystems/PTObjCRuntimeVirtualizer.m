@@ -148,7 +148,6 @@ static void pt_ensure_internal_hidden_classes_registered(void) {
             "_TtC11AKInterface8AKPlugin",
             "PTFakeMetaTouch",
             "PTPendingTouchOp",
-            "PTSwizzleHooks",
             "PTSwizzleLoader",
             "PlayShadowLoader",
             "PSSwizzleHooks",
@@ -160,6 +159,7 @@ static void pt_ensure_internal_hidden_classes_registered(void) {
             "PSNetworkRuleSnapshot",
             "PSTrustCustomState",
             "PSVirtualMotionState",
+            "PSVirtualMotionChannel",
             "PSVirtualAltimeterState",
             "PSVirtualPedometerState",
             "PSVirtualAttitudePayload",
@@ -177,6 +177,8 @@ static void pt_ensure_internal_hidden_classes_registered(void) {
             "PSVirtualFileReadScope",
             "PSVFileTaskState",
             "PSNotifFilterProxy",
+            "PTCompatProxyBase",
+            "PTCompatActivityAssertion",
             "PTCompatUNUserNotificationCenter",
             "PTCompatUNNotificationSettings",
             "PTCompatCKContainer",
@@ -209,48 +211,25 @@ static BOOL pt_is_hidden_playtools_class_name(const char *name) {
     if (name == NULL || name[0] == '\0') {
         return NO;
     }
-    if (PT_HAS_PREFIX_LIT(name, "_TtC9PlayTools") ||
-        PT_HAS_PREFIX_LIT(name, "_TtCC9PlayTools") ||
-        PT_HAS_PREFIX_LIT(name, "_TtGC9PlayTools") ||
-        PT_HAS_PREFIX_LIT(name, "PlayTools.") ||
-        strstr(name, "9PlayTools") != NULL ||
-        strstr(name, "PlayTools") != NULL ||
-        strstr(name, "PlayCover") != NULL ||
-        strstr(name, "MacOver") != NULL ||
-        strstr(name, "11AKInterface") != NULL ||
-        PT_HAS_PREFIX_LIT(name, "AKInterface") ||
-        strcmp(name, "AKPlugin") == 0 ||
-        strcmp(name, "PlayLoader") == 0 ||
-        PT_HAS_PREFIX_LIT(name, "PlaySettings") ||
-        PT_HAS_PREFIX_LIT(name, "PlayScreen") ||
-        PT_HAS_PREFIX_LIT(name, "PlayInput") ||
-        PT_HAS_PREFIX_LIT(name, "PlayKeychain") ||
-        PT_HAS_PREFIX_LIT(name, "PlayInfo") ||
-        PT_HAS_PREFIX_LIT(name, "PTFake") ||
-        PT_HAS_PREFIX_LIT(name, "PTPendingTouch") ||
-        PT_HAS_PREFIX_LIT(name, "PTSwizzle") ||
-        PT_HAS_PREFIX_LIT(name, "PTCustomInput") ||
-        PT_HAS_PREFIX_LIT(name, "PTNetwork") ||
-        PT_HAS_PREFIX_LIT(name, "PTPlugin") ||
-        PT_HAS_PREFIX_LIT(name, "PTSafeMode") ||
-        PT_HAS_PREFIX_LIT(name, "PTCompat") ||
-        PT_HAS_PREFIX_LIT(name, "PlayShadow") ||
-        PT_HAS_PREFIX_LIT(name, "PSSwizzleHooks") ||
-        PT_HAS_PREFIX_LIT(name, "PSNotifFilterProxy") ||
-        PT_HAS_PREFIX_LIT(name, "PSResolvedPreviewItem") ||
-        PT_HAS_PREFIX_LIT(name, "PSQLDataSourceProxy") ||
-        PT_HAS_PREFIX_LIT(name, "PSNetworkRuleSnapshot") ||
-        PT_HAS_PREFIX_LIT(name, "PSTrustCustomState") ||
-        PT_HAS_PREFIX_LIT(name, "PSVirtual") ||
-        PT_HAS_PREFIX_LIT(name, "PSVCamWeakBox") ||
-        PT_HAS_PREFIX_LIT(name, "PSVFileTaskState") ||
-        PT_HAS_PREFIX_LIT(name, "PSMTL") ||
-        strcmp(name, "MediaVolumeLoader") == 0 ||
-        strcmp(name, "BackgroundControllerLoader") == 0 ||
-        strcmp(name, "BatteryLevelLoader") == 0) {
-        return YES;
-    }
-    return NO;
+    static const char *const kPrefixes[] = {
+        "_TtC9PlayTools", "_TtCC9PlayTools", "_TtGC9PlayTools", "PlayTools.",
+        "AKInterface", "PlaySettings", "PlayScreen", "PlayInput", "PlayKeychain",
+        "PlayInfo", "PTFake", "PTPendingTouch", "PTSwizzle", "PTCustomInput",
+        "PTNetwork", "PTPlugin", "PTSafeMode", "PTCompat", "PlayShadow",
+        "PSSwizzleHooks", "PSNotifFilterProxy", "PSResolvedPreviewItem",
+        "PSQLDataSourceProxy", "PSNetworkRuleSnapshot", "PSTrustCustomState",
+        "PSVirtual", "PSVCamWeakBox", "PSVFileTaskState", "PSMTL"
+    };
+    static const char *const kSubstrs[] = {
+        "PlayTools", "PlayCover", "MacOver", "11AKInterface"
+    };
+    static const char *const kExact[] = {
+        "AKPlugin", "PlayLoader", "MediaVolumeLoader",
+        "BackgroundControllerLoader", "BatteryLevelLoader"
+    };
+    return pt_cstr_has_any_prefix(name, kPrefixes, sizeof(kPrefixes) / sizeof(kPrefixes[0])) ||
+           pt_cstr_has_any_substr(name, kSubstrs, sizeof(kSubstrs) / sizeof(kSubstrs[0])) ||
+           pt_cstr_in_list(name, kExact, sizeof(kExact) / sizeof(kExact[0]));
 }
 
 static BOOL pt_parse_agx_gpu_class_name(const char *name,
@@ -299,6 +278,17 @@ static os_unfair_lock s_agx_virt_lock = OS_UNFAIR_LOCK_INIT;
 static pt_agx_virt_entry_t s_agx_virt_cache[PT_AGX_VIRT_CACHE_CAP];
 static size_t s_agx_virt_count = 0;
 
+static const char *pt_agx_virt_find_locked(Class cls, const char *raw_name, const char *gpu_gen) {
+    for (size_t i = 0; i < s_agx_virt_count; i++) {
+        if (((cls != Nil && s_agx_virt_cache[i].cls == cls) ||
+             (s_agx_virt_cache[i].raw_name != NULL && strcmp(s_agx_virt_cache[i].raw_name, raw_name) == 0)) &&
+            s_agx_virt_cache[i].gpu_gen != NULL && strcmp(s_agx_virt_cache[i].gpu_gen, gpu_gen) == 0) {
+            return s_agx_virt_cache[i].virt_name;
+        }
+    }
+    return NULL;
+}
+
 static const char *pt_virtualize_agx_class_name(const char *raw_name, Class cls) {
     size_t prefix_len = 0;
     const char *suffix = NULL;
@@ -309,16 +299,11 @@ static const char *pt_virtualize_agx_class_name(const char *raw_name, Class cls)
     const char *gpu_gen = (eff_gen != NULL && eff_gen[0] != '\0') ? eff_gen : "G13G";
 
     os_unfair_lock_lock(&s_agx_virt_lock);
-    for (size_t i = 0; i < s_agx_virt_count; i++) {
-        if (((cls != Nil && s_agx_virt_cache[i].cls == cls) ||
-             (s_agx_virt_cache[i].raw_name != NULL && strcmp(s_agx_virt_cache[i].raw_name, raw_name) == 0)) &&
-            s_agx_virt_cache[i].gpu_gen != NULL && strcmp(s_agx_virt_cache[i].gpu_gen, gpu_gen) == 0) {
-            const char *res = s_agx_virt_cache[i].virt_name;
-            os_unfair_lock_unlock(&s_agx_virt_lock);
-            return res;
-        }
-    }
+    const char *cached = pt_agx_virt_find_locked(cls, raw_name, gpu_gen);
     os_unfair_lock_unlock(&s_agx_virt_lock);
+    if (cached != NULL) {
+        return cached;
+    }
 
     char built[256];
     int n = snprintf(built, sizeof(built), "%.*s%s%s",
@@ -331,15 +316,11 @@ static const char *pt_virtualize_agx_class_name(const char *raw_name, Class cls)
         return raw_name;
     }
     os_unfair_lock_lock(&s_agx_virt_lock);
-    for (size_t i = 0; i < s_agx_virt_count; i++) {
-        if (((cls != Nil && s_agx_virt_cache[i].cls == cls) ||
-             (s_agx_virt_cache[i].raw_name != NULL && strcmp(s_agx_virt_cache[i].raw_name, raw_name) == 0)) &&
-            s_agx_virt_cache[i].gpu_gen != NULL && strcmp(s_agx_virt_cache[i].gpu_gen, gpu_gen) == 0) {
-            const char *res = s_agx_virt_cache[i].virt_name;
-            os_unfair_lock_unlock(&s_agx_virt_lock);
-            free(dup);
-            return res;
-        }
+    cached = pt_agx_virt_find_locked(cls, raw_name, gpu_gen);
+    if (cached != NULL) {
+        os_unfair_lock_unlock(&s_agx_virt_lock);
+        free(dup);
+        return cached;
     }
     if (s_agx_virt_count < PT_AGX_VIRT_CACHE_CAP) {
         s_agx_virt_cache[s_agx_virt_count++] = (pt_agx_virt_entry_t){
@@ -438,25 +419,17 @@ static BOOL pt_is_hidden_objc_protocol_name_extended(const char *pname) {
     if (pt_is_hidden_objc_protocol_name(pname)) {
         return YES;
     }
-    if (PT_HAS_PREFIX_LIT(pname, "_UINS") ||
-        PT_HAS_PREFIX_LIT(pname, "UINS") ||
-        PT_HAS_PREFIX_LIT(pname, "PSExternalSwizzle") ||
-        PT_HAS_PREFIX_LIT(pname, "PSPlayShadow") ||
-        PT_HAS_PREFIX_LIT(pname, "_TtP9PlayTools") ||
-        strstr(pname, "9PlayTools") != NULL ||
-        strstr(pname, "PlayTools") != NULL ||
-        strstr(pname, "PlayCover") != NULL ||
-        strstr(pname, "MacOver") != NULL ||
-        PT_HAS_PREFIX_LIT(pname, "NSAccessibility") ||
-        strcmp(pname, "NSTextInputClient") == 0 ||
-        strcmp(pname, "NSValidatedUserInterfaceItem") == 0 ||
-        strcmp(pname, "NSUserInterfaceValidations") == 0 ||
-        strcmp(pname, "NSMenuItemValidation") == 0 ||
-        strcmp(pname, "NSToolbarItemValidation") == 0 ||
-        strcmp(pname, "NSServicesMenuRequestor") == 0) {
-        return YES;
-    }
-    return NO;
+    static const char *const kPrefixes[] = {
+        "_UINS", "UINS", "PSExternalSwizzle", "PSPlayShadow", "_TtP9PlayTools", "NSAccessibility"
+    };
+    static const char *const kSubstrs[] = { "PlayTools", "PlayCover", "MacOver" };
+    static const char *const kExact[] = {
+        "NSTextInputClient", "NSValidatedUserInterfaceItem", "NSUserInterfaceValidations",
+        "NSMenuItemValidation", "NSToolbarItemValidation", "NSServicesMenuRequestor"
+    };
+    return pt_cstr_has_any_prefix(pname, kPrefixes, sizeof(kPrefixes) / sizeof(kPrefixes[0])) ||
+           pt_cstr_has_any_substr(pname, kSubstrs, sizeof(kSubstrs) / sizeof(kSubstrs[0])) ||
+           pt_cstr_in_list(pname, kExact, sizeof(kExact) / sizeof(kExact[0]));
 }
 
 #define PT_PROTO_HIDE_CACHE_SIZE 2048U
@@ -472,22 +445,15 @@ static BOOL pt_should_hide_objc_protocol(__unsafe_unretained Protocol *proto, co
     if (proto == nil) {
         return NO;
     }
-    uintptr_t pkey = (uintptr_t)(__bridge const void *)proto;
-    uint64_t dyld_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
-    BOOL cacheable = ((pkey >> 48) == 0ULL && (pkey & 0x3ULL) == 0ULL);
-    size_t slot = 0;
-    uint64_t tag_prefix = 0;
-    if (cacheable) {
-        slot = (size_t)(((pkey >> 2) * 11400714819323198485ULL) >> 53) & (PT_PROTO_HIDE_CACHE_SIZE - 1U);
-        tag_prefix = ((dyld_gen & 0xFFFFULL) << 48) | (uint64_t)pkey;
-        uint64_t entry = atomic_load_explicit(&s_proto_hide_cache[slot], memory_order_relaxed);
-        if ((entry & ~0x3ULL) == tag_prefix && (entry & 0x1ULL) != 0ULL) {
-            return ((entry & 0x2ULL) != 0ULL);
-        }
+    const void *paddr = (__bridge const void *)proto;
+    uint64_t dyld_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire) & 0xFFFFULL;
+    pt_ptr_bool_cache_key_t ck;
+    BOOL cached = NO;
+    if (pt_ptr_bool_cache_try_get(s_proto_hide_cache, PT_PROTO_HIDE_CACHE_SIZE, paddr, dyld_gen, 0x3U, &ck, &cached)) {
+        return cached;
     }
 
     BOOL hide = NO;
-    const void *paddr = (__bridge const void *)proto;
     const struct mach_header *mh = dyld_image_header_containing_address(paddr);
     if (mh != NULL && pt_is_hidden_dyld_image_header(mh)) {
         hide = YES;
@@ -506,10 +472,7 @@ static BOOL pt_should_hide_objc_protocol(__unsafe_unretained Protocol *proto, co
             }
         }
     }
-    if (cacheable) {
-        uint64_t val = tag_prefix | (hide ? 0x3ULL : 0x1ULL);
-        atomic_store_explicit(&s_proto_hide_cache[slot], val, memory_order_relaxed);
-    }
+    pt_ptr_bool_cache_put(s_proto_hide_cache, &ck, hide);
     return hide;
 }
 
@@ -632,25 +595,18 @@ static BOOL pt_should_hide_resolved_objc_class_with_image_uncached(const char *n
 }
 
 static BOOL pt_should_hide_resolved_objc_class_with_image(const char *name, Class cls, const char *preloaded_img) {
-    uintptr_t ckey = (cls != Nil) ? (uintptr_t)(__bridge const void *)cls : 0U;
+    const void *cptr = (cls != Nil) ? (__bridge const void *)cls : NULL;
     const char *cname = (cls != Nil) ? class_getName(cls) : NULL;
-    BOOL cacheable = (cls != Nil && (ckey >> 48) == 0ULL && (ckey & 0x3ULL) == 0ULL &&
-                      (name == NULL || (cname != NULL && (name == cname || strcmp(name, cname) == 0))));
-    size_t slot = 0U;
-    uint64_t tag_prefix = 0ULL;
-    if (cacheable) {
-        uint64_t gen = pt_cls_cache_gen();
-        slot = (size_t)(((ckey >> 2) * 11400714819323198485ULL) >> 52) & (PT_CLS_HIDE_CACHE_SIZE - 1U);
-        tag_prefix = (gen << 48) | (uint64_t)ckey;
-        uint64_t entry = atomic_load_explicit(&s_cls_hide_cache[slot], memory_order_relaxed);
-        if ((entry & ~0x3ULL) == tag_prefix && (entry & 0x1ULL) != 0ULL) {
-            return ((entry & 0x2ULL) != 0ULL);
-        }
+    BOOL can_cache = (cls != Nil && (name == NULL || (cname != NULL && (name == cname || strcmp(name, cname) == 0))));
+    pt_ptr_bool_cache_key_t ck = { .cacheable = NO };
+    BOOL cached = NO;
+    if (can_cache &&
+        pt_ptr_bool_cache_try_get(s_cls_hide_cache, PT_CLS_HIDE_CACHE_SIZE, cptr, pt_cls_cache_gen(), 0x3U, &ck, &cached)) {
+        return cached;
     }
     BOOL hide = pt_should_hide_resolved_objc_class_with_image_uncached(name != NULL ? name : cname, cls, preloaded_img);
-    if (cacheable) {
-        uint64_t val = tag_prefix | (hide ? 0x3ULL : 0x1ULL);
-        atomic_store_explicit(&s_cls_hide_cache[slot], val, memory_order_relaxed);
+    if (can_cache) {
+        pt_ptr_bool_cache_put(s_cls_hide_cache, &ck, hide);
     }
     return hide;
 }
@@ -659,127 +615,13 @@ __attribute__((visibility("hidden"))) BOOL pt_should_hide_resolved_objc_class(co
     return pt_should_hide_resolved_objc_class_with_image(name, cls, NULL);
 }
 
-static const void *pt_objc_getClass(const char *name) {
-    if (name != NULL && pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        Class agxVirt = pt_lookup_virtualized_agx_class(name);
-        if (agxVirt != Nil) {
-            return (__bridge const void *)agxVirt;
-        }
-        if (pt_is_hidden_playtools_class_name(name) || pt_parse_agx_gpu_class_name(name, NULL, NULL)) {
-            PT_DEBUG_TRACE("dyld", "hid class=%s", name);
-            return NULL;
-        }
-        if (pt_is_hidden_objc_class(name)) {
-            if (name[0] == 'N' && name[1] == 'S') {
-                const void *cls = pt_orig_objc_getClass(name);
-                if (cls != NULL && !pt_should_hide_resolved_objc_class(name, (__bridge Class)cls)) {
-                    return cls;
-                }
-            }
-            PT_DEBUG_TRACE("dyld", "hid class=%s", name);
-            return NULL;
-        }
-        const void *cls = pt_orig_objc_getClass(name);
-        if (cls != NULL && pt_should_hide_resolved_objc_class(name, (__bridge Class)cls)) {
-            PT_DEBUG_TRACE("dyld", "hid resolved class=%s", name);
-            return NULL;
-        }
-        return cls;
-    }
-    return pt_orig_objc_getClass(name);
-}
-
-static const void *pt_objc_lookUpClass(const char *name) {
-    if (name != NULL && pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        Class agxVirt = pt_lookup_virtualized_agx_class(name);
-        if (agxVirt != Nil) {
-            return (__bridge const void *)agxVirt;
-        }
-        if (pt_is_hidden_playtools_class_name(name) || pt_parse_agx_gpu_class_name(name, NULL, NULL)) {
-            PT_DEBUG_TRACE("dyld", "hid class=%s", name);
-            return NULL;
-        }
-        if (pt_is_hidden_objc_class(name)) {
-            if (name[0] == 'N' && name[1] == 'S') {
-                const void *cls = pt_orig_objc_lookUpClass(name);
-                if (cls != NULL && !pt_should_hide_resolved_objc_class(name, (__bridge Class)cls)) {
-                    return cls;
-                }
-            }
-            PT_DEBUG_TRACE("dyld", "hid class=%s", name);
-            return NULL;
-        }
-        const void *cls = pt_orig_objc_lookUpClass(name);
-        if (cls != NULL && pt_should_hide_resolved_objc_class(name, (__bridge Class)cls)) {
-            PT_DEBUG_TRACE("dyld", "hid resolved class=%s", name);
-            return NULL;
-        }
-        return cls;
-    }
-    return pt_orig_objc_lookUpClass(name);
-}
-
-static const void *pt_objc_getMetaClass(const char *name) {
-    if (name != NULL && pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        Class agxVirt = pt_lookup_virtualized_agx_class(name);
-        if (agxVirt != Nil) {
-            return (__bridge const void *)object_getClass((id)agxVirt);
-        }
-        if (pt_is_hidden_playtools_class_name(name) || pt_parse_agx_gpu_class_name(name, NULL, NULL)) {
-            PT_DEBUG_TRACE("dyld", "hid metaclass=%s", name);
-            return NULL;
-        }
-        if (pt_is_hidden_objc_class(name)) {
-            if (name[0] == 'N' && name[1] == 'S') {
-                const void *cls = pt_orig_objc_lookUpClass(name);
-                if (cls != NULL && !pt_should_hide_resolved_objc_class(name, (__bridge Class)cls)) {
-                    return pt_orig_objc_getMetaClass(name);
-                }
-            }
-            PT_DEBUG_TRACE("dyld", "hid metaclass=%s", name);
-            return NULL;
-        }
-        const void *cls = pt_orig_objc_lookUpClass(name);
-        if (cls != NULL && pt_should_hide_resolved_objc_class(name, (__bridge Class)cls)) {
-            PT_DEBUG_TRACE("dyld", "hid resolved metaclass=%s", name);
-            return NULL;
-        }
-    }
-    return pt_orig_objc_getMetaClass(name);
-}
-
-static const void *pt_objc_getRequiredClass(const char *name) {
-    if (name != NULL && pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        Class agxVirt = pt_lookup_virtualized_agx_class(name);
-        if (agxVirt != Nil) {
-            return (__bridge const void *)agxVirt;
-        }
-        if (pt_is_hidden_playtools_class_name(name) || pt_parse_agx_gpu_class_name(name, NULL, NULL)) {
-            PT_DEBUG_TRACE("dyld", "hid required class=%s", name);
-            return NULL;
-        }
-        if (pt_is_hidden_objc_class(name)) {
-            if (name[0] == 'N' && name[1] == 'S') {
-                const void *cls = pt_orig_objc_lookUpClass(name);
-                if (cls != NULL && !pt_should_hide_resolved_objc_class(name, (__bridge Class)cls)) {
-                    return pt_orig_objc_getRequiredClass(name);
-                }
-            }
-            PT_DEBUG_TRACE("dyld", "hid required class=%s", name);
-            return NULL;
-        }
-        const void *cls = pt_orig_objc_lookUpClass(name);
-        if (cls != NULL && pt_should_hide_resolved_objc_class(name, (__bridge Class)cls)) {
-            PT_DEBUG_TRACE("dyld", "hid resolved required class=%s", name);
-            return NULL;
-        }
-    }
-    return pt_orig_objc_getRequiredClass(name);
-}
+typedef enum {
+    PT_CLS_LOOKUP_GET = 0,
+    PT_CLS_LOOKUP_LOOKUP = 1,
+    PT_CLS_LOOKUP_META = 2,
+    PT_CLS_LOOKUP_REQUIRED = 3,
+    PT_CLS_LOOKUP_NSCLASS = 4
+} pt_cls_lookup_kind_t;
 
 static const char *pt_copy_cfstring_utf8_for_lookup(CFStringRef str,
                                                     char stack_buf[256],
@@ -809,50 +651,97 @@ static const char *pt_copy_cfstring_utf8_for_lookup(CFStringRef str,
     return NULL;
 }
 
-static const void *pt_NSClassFromString(CFStringRef aClassName) {
-    if (aClassName != NULL && pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        char buf[256];
-        char *heap_buf = NULL;
-        const char *cstr = pt_copy_cfstring_utf8_for_lookup(aClassName, buf, &heap_buf);
-        if (cstr != NULL) {
-            Class agxVirt = pt_lookup_virtualized_agx_class(cstr);
-            if (agxVirt != Nil) {
-                free(heap_buf);
-                return (__bridge const void *)agxVirt;
-            }
-            if (pt_is_hidden_playtools_class_name(cstr) || pt_parse_agx_gpu_class_name(cstr, NULL, NULL)) {
-                PT_DEBUG_TRACE("dyld", "hid class=%s", cstr);
-                free(heap_buf);
-                return NULL;
-            }
-            if (pt_is_hidden_objc_class(cstr)) {
-                if (cstr[0] == 'N' && cstr[1] == 'S') {
-                    const void *cls = pt_orig_NSClassFromString(aClassName);
-                    if (cls != NULL && !pt_should_hide_resolved_objc_class(cstr, (__bridge Class)cls)) {
-                        free(heap_buf);
-                        return cls;
-                    }
-                }
-                PT_DEBUG_TRACE("dyld", "hid class=%s", cstr);
-                free(heap_buf);
-                return NULL;
-            }
-        }
-        const void *cls = pt_orig_NSClassFromString(aClassName);
-        if (cls != NULL) {
-            const char *resolved_name = class_getName((__bridge Class)cls);
-            const char *check_name = (resolved_name != NULL && resolved_name[0] != '\0') ? resolved_name : cstr;
-            if (pt_should_hide_resolved_objc_class(check_name, (__bridge Class)cls)) {
-                PT_DEBUG_TRACE("dyld", "hid resolved class=%s", check_name != NULL ? check_name : "(null)");
-                free(heap_buf);
-                return NULL;
-            }
-        }
-        free(heap_buf);
-        return cls;
+static const void *pt_orig_class_lookup_call(pt_cls_lookup_kind_t kind, const char *name, CFStringRef cfName) {
+    switch (kind) {
+        case PT_CLS_LOOKUP_GET: return pt_orig_objc_getClass(name);
+        case PT_CLS_LOOKUP_LOOKUP: return pt_orig_objc_lookUpClass(name);
+        case PT_CLS_LOOKUP_META: return pt_orig_objc_getMetaClass(name);
+        case PT_CLS_LOOKUP_REQUIRED: return pt_orig_objc_getRequiredClass(name);
+        case PT_CLS_LOOKUP_NSCLASS: return pt_orig_NSClassFromString(cfName);
     }
-    return pt_orig_NSClassFromString(aClassName);
+}
+
+static const void *pt_lookup_class_common(pt_cls_lookup_kind_t kind,
+                                          const char *name,
+                                          CFStringRef cfName,
+                                          const void *caller) {
+    BOOL has_input = (kind == PT_CLS_LOOKUP_NSCLASS) ? (cfName != NULL) : (name != NULL);
+    if (!has_input || !pt_is_bypass_enabled() || pt_is_effective_system_or_playtools_caller(caller)) {
+        return pt_orig_class_lookup_call(kind, name, cfName);
+    }
+    char stack_buf[256];
+    char *heap_buf = NULL;
+    const char *cstr = (kind == PT_CLS_LOOKUP_NSCLASS)
+        ? pt_copy_cfstring_utf8_for_lookup(cfName, stack_buf, &heap_buf)
+        : name;
+    if (cstr != NULL) {
+        Class agxVirt = pt_lookup_virtualized_agx_class(cstr);
+        if (agxVirt != Nil) {
+            free(heap_buf);
+            return (kind == PT_CLS_LOOKUP_META)
+                ? (__bridge const void *)object_getClass((id)agxVirt)
+                : (__bridge const void *)agxVirt;
+        }
+        if (pt_is_hidden_playtools_class_name(cstr) || pt_parse_agx_gpu_class_name(cstr, NULL, NULL)) {
+            PT_DEBUG_TRACE("dyld", "hid class=%s", cstr);
+            free(heap_buf);
+            return NULL;
+        }
+        if (pt_is_hidden_objc_class(cstr)) {
+            if (cstr[0] == 'N' && cstr[1] == 'S') {
+                const void *probe = (kind == PT_CLS_LOOKUP_GET || kind == PT_CLS_LOOKUP_NSCLASS)
+                    ? pt_orig_class_lookup_call(kind, cstr, cfName)
+                    : pt_orig_objc_lookUpClass(cstr);
+                if (probe != NULL && !pt_should_hide_resolved_objc_class(cstr, (__bridge Class)probe)) {
+                    const void *ret = (kind == PT_CLS_LOOKUP_META || kind == PT_CLS_LOOKUP_REQUIRED)
+                        ? pt_orig_class_lookup_call(kind, cstr, cfName)
+                        : probe;
+                    free(heap_buf);
+                    return ret;
+                }
+            }
+            PT_DEBUG_TRACE("dyld", "hid class=%s", cstr);
+            free(heap_buf);
+            return NULL;
+        }
+    }
+    const void *cls = (kind == PT_CLS_LOOKUP_META || kind == PT_CLS_LOOKUP_REQUIRED)
+        ? pt_orig_objc_lookUpClass(cstr)
+        : pt_orig_class_lookup_call(kind, cstr, cfName);
+    if (cls != NULL) {
+        const char *resolved_name = (kind == PT_CLS_LOOKUP_NSCLASS) ? class_getName((__bridge Class)cls) : NULL;
+        const char *check_name = (resolved_name != NULL && resolved_name[0] != '\0') ? resolved_name : cstr;
+        if (pt_should_hide_resolved_objc_class(check_name, (__bridge Class)cls)) {
+            PT_DEBUG_TRACE("dyld", "hid resolved class=%s", check_name != NULL ? check_name : "(null)");
+            free(heap_buf);
+            return NULL;
+        }
+    }
+    free(heap_buf);
+    if (kind == PT_CLS_LOOKUP_META || kind == PT_CLS_LOOKUP_REQUIRED) {
+        return pt_orig_class_lookup_call(kind, name, cfName);
+    }
+    return cls;
+}
+
+static const void *pt_objc_getClass(const char *name) {
+    return pt_lookup_class_common(PT_CLS_LOOKUP_GET, name, NULL, __builtin_return_address(0));
+}
+
+static const void *pt_objc_lookUpClass(const char *name) {
+    return pt_lookup_class_common(PT_CLS_LOOKUP_LOOKUP, name, NULL, __builtin_return_address(0));
+}
+
+static const void *pt_objc_getMetaClass(const char *name) {
+    return pt_lookup_class_common(PT_CLS_LOOKUP_META, name, NULL, __builtin_return_address(0));
+}
+
+static const void *pt_objc_getRequiredClass(const char *name) {
+    return pt_lookup_class_common(PT_CLS_LOOKUP_REQUIRED, name, NULL, __builtin_return_address(0));
+}
+
+static const void *pt_NSClassFromString(CFStringRef aClassName) {
+    return pt_lookup_class_common(PT_CLS_LOOKUP_NSCLASS, NULL, aClassName, __builtin_return_address(0));
 }
 
 static inline uint64_t pt_fnv1a_cstr(const char *s) {
@@ -1005,132 +894,223 @@ static const void *pt_NSProtocolFromString(__unsafe_unretained NSString *namestr
     return pt_orig_NSProtocolFromString(namestr);
 }
 
-static Protocol * __unsafe_unretained *pt_objc_copyProtocolList(unsigned int *outCount) {
-    unsigned int count = 0;
-    Protocol * __unsafe_unretained *protos = objc_copyProtocolList(&count);
-    if (protos != NULL && pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        unsigned int writeIdx = 0;
-        for (unsigned int i = 0; i < count; i++) {
-            Protocol * __unsafe_unretained p = protos[i];
-            if (p != nil && pt_should_hide_objc_protocol(p, NULL)) {
-                continue;
-            }
-            protos[writeIdx++] = p;
-        }
-        if (writeIdx == 0) {
-            free(protos);
-            if (outCount != NULL) {
-                *outCount = 0;
-            }
-            return NULL;
-        }
-        protos[writeIdx] = NULL;
-        if (outCount != NULL) {
-            *outCount = writeIdx;
-        }
-        return protos;
+#define PT_FINISH_COMPACTED_LIST(arr, writeIdx, outCount, null_val) do { \
+    if ((writeIdx) == 0U) { \
+        free((void *)(arr)); \
+        if ((outCount) != NULL) *(outCount) = 0U; \
+        return NULL; \
+    } \
+    (arr)[(writeIdx)] = (null_val); \
+    if ((outCount) != NULL) *(outCount) = (writeIdx); \
+    return (arr); \
+} while (0)
+
+typedef enum {
+    PT_HG_MTL_DEVICE = 1,
+    PT_HG_PROCESS_INFO = 2,
+    PT_HG_WINDOW_SCENE = 3,
+    PT_HG_APP_OR_VC = 4,
+    PT_HG_UI_CONTROL = 5,
+    PT_HG_UI_BUTTON = 6,
+    PT_HG_TRAIT_COLLECTION = 7,
+    PT_HG_CL_MANAGER = 8,
+    PT_HG_MTL_COMPILE_OPTS = 9,
+    PT_HG_CADISPLAYLINK = 10,
+    PT_HG_UI_ACTION = 11,
+    PT_HG_GC_CONTROLLER = 12,
+    PT_HG_UI_IMAGE = 13,
+} pt_hidden_cls_group_t;
+
+enum {
+    PT_HR_COMPAT13 = 1U << 0,
+    PT_HR_INST_SEL = 1U << 1,
+    PT_HR_CLS_SEL  = 1U << 2,
+    PT_HR_PROP     = 1U << 3,
+};
+
+typedef struct {
+    const char *name;
+    uint16_t group;
+    uint16_t flags;
+} pt_hidden_member_rule_t;
+
+static const pt_hidden_member_rule_t kHiddenMemberRules[] = {
+    // MTLDevice always-hidden
+    { "isLowPower", PT_HG_MTL_DEVICE, PT_HR_INST_SEL },
+    { "lowPower", PT_HG_MTL_DEVICE, PT_HR_PROP },
+    { "isHeadless", PT_HG_MTL_DEVICE, PT_HR_INST_SEL },
+    { "headless", PT_HG_MTL_DEVICE, PT_HR_PROP },
+    { "isRemovable", PT_HG_MTL_DEVICE, PT_HR_INST_SEL },
+    { "removable", PT_HG_MTL_DEVICE, PT_HR_PROP },
+    { "location", PT_HG_MTL_DEVICE, PT_HR_INST_SEL | PT_HR_PROP },
+    { "locationNumber", PT_HG_MTL_DEVICE, PT_HR_INST_SEL | PT_HR_PROP },
+    { "peerGroupID", PT_HG_MTL_DEVICE, PT_HR_INST_SEL | PT_HR_PROP },
+    { "peerIndex", PT_HG_MTL_DEVICE, PT_HR_INST_SEL | PT_HR_PROP },
+    { "peerCount", PT_HG_MTL_DEVICE, PT_HR_INST_SEL | PT_HR_PROP },
+    // MTLDevice compat13-hidden
+    { "recommendedMaxWorkingSetSize", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "architecture", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "supportsBCTextureCompression", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "supports32BitFloatFiltering", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "supports32BitMSAA", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "supportsRaytracing", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "supportsRaytracingFromRender", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "supportsPrimitiveMotionBlur", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "supportsFunctionPointers", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "supportsFunctionPointersFromRender", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "supportsDynamicLibraries", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "supportsRenderDynamicLibraries", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "supportsPullModelInterpolation", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "supportsShaderBarycentricCoordinates", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "areBarycentricCoordsSupported", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "barycentricCoordsSupported", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_PROP },
+    { "supportsQueryTextureLOD", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "supportsCounterSampling:", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "counterSets", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "sparseTileSizeInBytes", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "newDynamicLibrary:error:", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "newDynamicLibraryWithURL:error:", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "newVisibleFunctionTableWithDescriptor:", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "newLibraryWithStitchedDescriptor:error:", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "newLibraryWithStitchedDescriptor:completionHandler:", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "newAccelerationStructureWithSize:", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "newAccelerationStructureWithDescriptor:", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "newBinaryArchiveWithDescriptor:error:", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "newCounterSampleBufferWithDescriptor:error:", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "newIntersectionFunctionTableWithDescriptor:", PT_HG_MTL_DEVICE, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    // ProcessInfo
+    { "macCatalystVersionIsAtLeastVersion:", PT_HG_PROCESS_INFO, PT_HR_INST_SEL },
+    { "macCatalystVersion", PT_HG_PROCESS_INFO, PT_HR_INST_SEL | PT_HR_PROP },
+    { "automaticTerminationSupportEnabled", PT_HG_PROCESS_INFO, PT_HR_INST_SEL | PT_HR_PROP },
+    { "setAutomaticTerminationSupportEnabled:", PT_HG_PROCESS_INFO, PT_HR_INST_SEL },
+    { "disableAutomaticTermination:", PT_HG_PROCESS_INFO, PT_HR_INST_SEL },
+    { "enableAutomaticTermination:", PT_HG_PROCESS_INFO, PT_HR_INST_SEL },
+    { "disableSuddenTermination", PT_HG_PROCESS_INFO, PT_HR_INST_SEL },
+    { "enableSuddenTermination", PT_HG_PROCESS_INFO, PT_HR_INST_SEL },
+    { "userName", PT_HG_PROCESS_INFO, PT_HR_INST_SEL | PT_HR_PROP },
+    { "fullUserName", PT_HG_PROCESS_INFO, PT_HR_INST_SEL | PT_HR_PROP },
+    { "isiOSAppOnMac", PT_HG_PROCESS_INFO, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "iOSAppOnMac", PT_HG_PROCESS_INFO, PT_HR_COMPAT13 | PT_HR_PROP },
+    { "isiOSAppOnVision", PT_HG_PROCESS_INFO, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "iOSAppOnVision", PT_HG_PROCESS_INFO, PT_HR_COMPAT13 | PT_HR_PROP },
+    // WindowScene
+    { "titlebar", PT_HG_WINDOW_SCENE, PT_HR_INST_SEL | PT_HR_PROP },
+    { "sizeRestrictions", PT_HG_WINDOW_SCENE, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    // UIApplication / UIViewController
+    { "toggleKeymapEditor:", PT_HG_APP_OR_VC, PT_HR_INST_SEL },
+    { "rotateView:", PT_HG_APP_OR_VC, PT_HR_INST_SEL },
+    // UIControl
+    { "addAction:forControlEvents:", PT_HG_UI_CONTROL, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "removeAction:forControlEvents:", PT_HG_UI_CONTROL, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "removeActionForIdentifier:forControlEvents:", PT_HG_UI_CONTROL, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "enumerateEventHandlers:", PT_HG_UI_CONTROL, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "contextMenuInteraction", PT_HG_UI_CONTROL, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "isContextMenuInteractionEnabled", PT_HG_UI_CONTROL, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "contextMenuInteractionEnabled", PT_HG_UI_CONTROL, PT_HR_COMPAT13 | PT_HR_PROP },
+    { "setContextMenuInteractionEnabled:", PT_HG_UI_CONTROL, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "showsMenuAsPrimaryAction", PT_HG_UI_CONTROL, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "setShowsMenuAsPrimaryAction:", PT_HG_UI_CONTROL, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    // UIButton
+    { "initWithFrame:primaryAction:", PT_HG_UI_BUTTON, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "menu", PT_HG_UI_BUTTON, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "setMenu:", PT_HG_UI_BUTTON, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "buttonWithType:primaryAction:", PT_HG_UI_BUTTON, PT_HR_COMPAT13 | PT_HR_CLS_SEL },
+    { "systemButtonWithPrimaryAction:", PT_HG_UI_BUTTON, PT_HR_COMPAT13 | PT_HR_CLS_SEL },
+    // UITraitCollection
+    { "activeAppearance", PT_HG_TRAIT_COLLECTION, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "toolbarItemPresentationSize", PT_HG_TRAIT_COLLECTION, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    // CLLocationManager
+    { "accuracyAuthorization", PT_HG_CL_MANAGER, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "requestTemporaryFullAccuracyAuthorizationWithPurposeKey:completion:", PT_HG_CL_MANAGER, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    // MTLCompileOptions
+    { "libraryType", PT_HG_MTL_COMPILE_OPTS, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "setLibraryType:", PT_HG_MTL_COMPILE_OPTS, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    { "preserveInvariance", PT_HG_MTL_COMPILE_OPTS, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "setPreserveInvariance:", PT_HG_MTL_COMPILE_OPTS, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    // CADisplayLink
+    { "preferredFrameRateRange", PT_HG_CADISPLAYLINK, PT_HR_COMPAT13 | PT_HR_INST_SEL | PT_HR_PROP },
+    { "setPreferredFrameRateRange:", PT_HG_CADISPLAYLINK, PT_HR_COMPAT13 | PT_HR_INST_SEL },
+    // UIAction / GCController / UIImage
+    { "actionWithHandler:", PT_HG_UI_ACTION, PT_HR_COMPAT13 | PT_HR_CLS_SEL },
+    { "shouldMonitorBackgroundEvents", PT_HG_GC_CONTROLLER, PT_HR_COMPAT13 | PT_HR_CLS_SEL | PT_HR_PROP },
+    { "setShouldMonitorBackgroundEvents:", PT_HG_GC_CONTROLLER, PT_HR_COMPAT13 | PT_HR_CLS_SEL },
+    { "systemImageNamed:variableValue:withConfiguration:", PT_HG_UI_IMAGE, PT_HR_COMPAT13 | PT_HR_CLS_SEL },
+};
+
+static BOOL pt_class_is_or_inherits_from(Class cls, const char *targetName) {
+    if (cls == Nil || targetName == NULL) {
+        return NO;
     }
-    if (outCount != NULL) {
-        *outCount = count;
+    for (Class cur = cls; cur != Nil; cur = class_getSuperclass(cur)) {
+        const char *cname = class_getName(cur);
+        if (cname != NULL && strcmp(cname, targetName) == 0) {
+            return YES;
+        }
     }
-    return protos;
+    return NO;
+}
+
+static BOOL pt_class_is_mtl_device(Class cls) {
+    if (cls == Nil) {
+        return NO;
+    }
+    if (pt_class_is_or_inherits_from(cls, "_MTLDevice")) {
+        return YES;
+    }
+    const char *cname = class_getName(cls);
+    return (cname != NULL &&
+            strstr(cname, "Device") != NULL &&
+            (strstr(cname, "MTL") != NULL || strstr(cname, "AGX") != NULL));
+}
+
+static BOOL pt_class_matches_group(Class cls, pt_hidden_cls_group_t group) {
+    switch (group) {
+        case PT_HG_MTL_DEVICE: return pt_class_is_mtl_device(cls);
+        case PT_HG_PROCESS_INFO: return pt_class_is_or_inherits_from(cls, "NSProcessInfo") || pt_class_is_or_inherits_from(cls, "_NSSwiftProcessInfo");
+        case PT_HG_WINDOW_SCENE: return pt_class_is_or_inherits_from(cls, "UIWindowScene");
+        case PT_HG_APP_OR_VC: return pt_class_is_or_inherits_from(cls, "UIApplication") || pt_class_is_or_inherits_from(cls, "UIViewController");
+        case PT_HG_UI_CONTROL: return pt_class_is_or_inherits_from(cls, "UIControl");
+        case PT_HG_UI_BUTTON: return pt_class_is_or_inherits_from(cls, "UIButton");
+        case PT_HG_TRAIT_COLLECTION: return pt_class_is_or_inherits_from(cls, "UITraitCollection");
+        case PT_HG_CL_MANAGER: return pt_class_is_or_inherits_from(cls, "CLLocationManager");
+        case PT_HG_MTL_COMPILE_OPTS: return pt_class_is_or_inherits_from(cls, "MTLCompileOptions");
+        case PT_HG_CADISPLAYLINK: return pt_class_is_or_inherits_from(cls, "CADisplayLink");
+        case PT_HG_UI_ACTION: return pt_class_is_or_inherits_from(cls, "UIAction");
+        case PT_HG_GC_CONTROLLER: return pt_class_is_or_inherits_from(cls, "GCController");
+        case PT_HG_UI_IMAGE: return pt_class_is_or_inherits_from(cls, "UIImage");
+    }
+    return NO;
+}
+
+static BOOL pt_rules_match_group_and_name(pt_hidden_cls_group_t group,
+                                          const char *name,
+                                          uint16_t required_flag,
+                                          BOOL includeCompat13) {
+    if (name == NULL || name[0] == '\0') {
+        return NO;
+    }
+    char c0 = name[0];
+    for (size_t i = 0; i < sizeof(kHiddenMemberRules) / sizeof(kHiddenMemberRules[0]); i++) {
+        const pt_hidden_member_rule_t *r = &kHiddenMemberRules[i];
+        if (r->group == group &&
+            (r->flags & required_flag) != 0U &&
+            (includeCompat13 || (r->flags & PT_HR_COMPAT13) == 0U) &&
+            r->name[0] == c0 &&
+            strcmp(r->name, name) == 0) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 static BOOL pt_is_hidden_mtl_device_selector_name(const char *sname, BOOL includeCompat13) {
-    if (sname == NULL || sname[0] == '\0') {
-        return NO;
-    }
-    if (strcmp(sname, "isLowPower") == 0 ||
-        strcmp(sname, "isHeadless") == 0 ||
-        strcmp(sname, "isRemovable") == 0 ||
-        strcmp(sname, "location") == 0 ||
-        strcmp(sname, "locationNumber") == 0 ||
-        strcmp(sname, "peerGroupID") == 0 ||
-        strcmp(sname, "peerIndex") == 0 ||
-        strcmp(sname, "peerCount") == 0) {
-        return YES;
-    }
-    if (includeCompat13) {
-        if (strcmp(sname, "recommendedMaxWorkingSetSize") == 0 ||
-            strcmp(sname, "architecture") == 0 ||
-            strcmp(sname, "supportsBCTextureCompression") == 0 ||
-            strcmp(sname, "supports32BitFloatFiltering") == 0 ||
-            strcmp(sname, "supports32BitMSAA") == 0 ||
-            strcmp(sname, "supportsRaytracing") == 0 ||
-            strcmp(sname, "supportsRaytracingFromRender") == 0 ||
-            strcmp(sname, "supportsPrimitiveMotionBlur") == 0 ||
-            strcmp(sname, "supportsFunctionPointers") == 0 ||
-            strcmp(sname, "supportsFunctionPointersFromRender") == 0 ||
-            strcmp(sname, "supportsDynamicLibraries") == 0 ||
-            strcmp(sname, "supportsRenderDynamicLibraries") == 0 ||
-            strcmp(sname, "supportsPullModelInterpolation") == 0 ||
-            strcmp(sname, "supportsShaderBarycentricCoordinates") == 0 ||
-            strcmp(sname, "areBarycentricCoordsSupported") == 0 ||
-            strcmp(sname, "supportsQueryTextureLOD") == 0 ||
-            strcmp(sname, "supportsCounterSampling:") == 0 ||
-            strcmp(sname, "counterSets") == 0 ||
-            strcmp(sname, "sparseTileSizeInBytes") == 0 ||
-            strcmp(sname, "newDynamicLibrary:error:") == 0 ||
-            strcmp(sname, "newDynamicLibraryWithURL:error:") == 0 ||
-            strcmp(sname, "newVisibleFunctionTableWithDescriptor:") == 0 ||
-            strcmp(sname, "newLibraryWithStitchedDescriptor:error:") == 0 ||
-            strcmp(sname, "newLibraryWithStitchedDescriptor:completionHandler:") == 0 ||
-            strcmp(sname, "newAccelerationStructureWithSize:") == 0 ||
-            strcmp(sname, "newAccelerationStructureWithDescriptor:") == 0 ||
-            strcmp(sname, "newBinaryArchiveWithDescriptor:error:") == 0 ||
-            strcmp(sname, "newCounterSampleBufferWithDescriptor:error:") == 0 ||
-            strcmp(sname, "newIntersectionFunctionTableWithDescriptor:") == 0) {
-            return YES;
-        }
-    }
-    return NO;
-}
-
-static BOOL pt_is_hidden_mtl_device_property_name(const char *pname, BOOL includeCompat13) {
-    if (pname == NULL || pname[0] == '\0') {
-        return NO;
-    }
-    if (strcmp(pname, "lowPower") == 0 ||
-        strcmp(pname, "headless") == 0 ||
-        strcmp(pname, "removable") == 0 ||
-        strcmp(pname, "location") == 0 ||
-        strcmp(pname, "locationNumber") == 0 ||
-        strcmp(pname, "peerGroupID") == 0 ||
-        strcmp(pname, "peerIndex") == 0 ||
-        strcmp(pname, "peerCount") == 0) {
-        return YES;
-    }
-    if (includeCompat13) {
-        if (strcmp(pname, "recommendedMaxWorkingSetSize") == 0 ||
-            strcmp(pname, "architecture") == 0 ||
-            strcmp(pname, "supportsBCTextureCompression") == 0 ||
-            strcmp(pname, "supports32BitFloatFiltering") == 0 ||
-            strcmp(pname, "supports32BitMSAA") == 0 ||
-            strcmp(pname, "supportsDynamicLibraries") == 0 ||
-            strcmp(pname, "supportsRenderDynamicLibraries") == 0 ||
-            strcmp(pname, "supportsRaytracing") == 0 ||
-            strcmp(pname, "supportsRaytracingFromRender") == 0 ||
-            strcmp(pname, "supportsPrimitiveMotionBlur") == 0 ||
-            strcmp(pname, "supportsFunctionPointers") == 0 ||
-            strcmp(pname, "supportsFunctionPointersFromRender") == 0 ||
-            strcmp(pname, "supportsPullModelInterpolation") == 0 ||
-            strcmp(pname, "supportsShaderBarycentricCoordinates") == 0 ||
-            strcmp(pname, "barycentricCoordsSupported") == 0 ||
-            strcmp(pname, "supportsQueryTextureLOD") == 0 ||
-            strcmp(pname, "counterSets") == 0 ||
-            strcmp(pname, "sparseTileSizeInBytes") == 0) {
-            return YES;
-        }
-    }
-    return NO;
+    return pt_rules_match_group_and_name(PT_HG_MTL_DEVICE, sname, PT_HR_INST_SEL, includeCompat13);
 }
 
 static BOOL pt_is_hidden_protocol_property_name(const char *protoName, const char *pname) {
     if (pname == NULL || pname[0] == '\0') {
         return NO;
     }
-    BOOL compat13 = pt_is_compat13_7_active();
     if (strstr(pname, "macCatalyst") != NULL ||
         strstr(pname, "iOSAppOnMac") != NULL ||
         strstr(pname, "iOSAppOnVision") != NULL) {
@@ -1139,34 +1119,161 @@ static BOOL pt_is_hidden_protocol_property_name(const char *protoName, const cha
     if (protoName == NULL || protoName[0] == '\0') {
         return NO;
     }
+    pt_hidden_cls_group_t grp = (pt_hidden_cls_group_t)0;
     if (strcmp(protoName, "MTLDevice") == 0) {
-        return pt_is_hidden_mtl_device_property_name(pname, compat13);
+        grp = PT_HG_MTL_DEVICE;
+    } else if (strstr(protoName, "WindowScene") != NULL) {
+        grp = PT_HG_WINDOW_SCENE;
+    } else if (strstr(protoName, "ProcessInfo") != NULL) {
+        grp = PT_HG_PROCESS_INFO;
+    } else if (strcmp(protoName, "UIControl") == 0 || strcmp(protoName, "UIControlProtocol") == 0) {
+        grp = PT_HG_UI_CONTROL;
+    } else {
+        return NO;
     }
-    if (strstr(protoName, "WindowScene") != NULL) {
-        if (strcmp(pname, "titlebar") == 0) {
+    return pt_rules_match_group_and_name(grp, pname, PT_HR_PROP, pt_is_compat13_7_active());
+}
+
+#define PT_HIDDEN_STATIC_SEL_SLOTS 512U
+static SEL s_hidden_static_sel_set[PT_HIDDEN_STATIC_SEL_SLOTS];
+
+static inline size_t pt_static_sel_hash(SEL s) {
+    uint64_t h = ((uint64_t)(((uintptr_t)s) >> 2) * 11400714819323198485ULL);
+    return (size_t)((h >> 55) & (PT_HIDDEN_STATIC_SEL_SLOTS - 1U));
+}
+
+static void pt_init_hidden_static_sel_set(void) {
+    for (size_t i = 0; i < sizeof(kHiddenMemberRules) / sizeof(kHiddenMemberRules[0]); i++) {
+        if ((kHiddenMemberRules[i].flags & (PT_HR_INST_SEL | PT_HR_CLS_SEL)) == 0U) {
+            continue;
+        }
+        SEL s = sel_registerName(kHiddenMemberRules[i].name);
+        if (s == NULL) {
+            continue;
+        }
+        size_t slot = pt_static_sel_hash(s);
+        while (s_hidden_static_sel_set[slot] != NULL && s_hidden_static_sel_set[slot] != s) {
+            slot = (slot + 1U) & (PT_HIDDEN_STATIC_SEL_SLOTS - 1U);
+        }
+        s_hidden_static_sel_set[slot] = s;
+    }
+}
+
+static inline BOOL pt_is_in_hidden_static_sel_set(SEL aSelector) {
+    if (aSelector == NULL) {
+        return NO;
+    }
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ pt_init_hidden_static_sel_set(); });
+    size_t slot = pt_static_sel_hash(aSelector);
+    for (size_t probe = 0; probe < PT_HIDDEN_STATIC_SEL_SLOTS; probe++) {
+        SEL cur = s_hidden_static_sel_set[slot];
+        if (cur == NULL) {
+            return NO;
+        }
+        if (cur == aSelector) {
             return YES;
         }
-        if (compat13 && strcmp(pname, "sizeRestrictions") == 0) {
-            return YES;
-        }
+        slot = (slot + 1U) & (PT_HIDDEN_STATIC_SEL_SLOTS - 1U);
     }
-    if (strstr(protoName, "ProcessInfo") != NULL) {
-        if (strcmp(pname, "macCatalystVersion") == 0 ||
-            strcmp(pname, "automaticTerminationSupportEnabled") == 0 ||
-            strcmp(pname, "userName") == 0 ||
-            strcmp(pname, "fullUserName") == 0) {
-            return YES;
-        }
+    return NO;
+}
+
+static inline BOOL pt_sel_maybe_hidden_static(SEL sel) {
+    if (pt_is_in_hidden_static_sel_set(sel)) {
+        return YES;
     }
-    if (compat13 && (strcmp(protoName, "UIControl") == 0 ||
-                     strcmp(protoName, "UIControlProtocol") == 0)) {
-        if (strcmp(pname, "showsMenuAsPrimaryAction") == 0 ||
-            strcmp(pname, "contextMenuInteraction") == 0 ||
-            strcmp(pname, "contextMenuInteractionEnabled") == 0) {
+    const char *sname = sel_getName(sel);
+    return (sname != NULL && PT_HAS_PREFIX_LIT(sname, "pm_menu_"));
+}
+
+static BOOL pt_is_hidden_static_method_filtered(Class cls, SEL sel, BOOL isClassMethod, BOOL wantCompat13) {
+    if (cls == Nil || sel == NULL || !pt_is_bypass_enabled() ||
+        (wantCompat13 && !pt_is_compat13_7_active()) ||
+        !pt_sel_maybe_hidden_static(sel)) {
+        return NO;
+    }
+    const char *sname = sel_getName(sel);
+    if (sname == NULL || sname[0] == '\0') {
+        return NO;
+    }
+    if (!wantCompat13 && !isClassMethod && PT_HAS_PREFIX_LIT(sname, "pm_menu_")) {
+        return pt_class_matches_group(cls, PT_HG_APP_OR_VC);
+    }
+    uint16_t sel_flag = isClassMethod ? PT_HR_CLS_SEL : PT_HR_INST_SEL;
+    char c0 = sname[0];
+    for (size_t i = 0; i < sizeof(kHiddenMemberRules) / sizeof(kHiddenMemberRules[0]); i++) {
+        const pt_hidden_member_rule_t *r = &kHiddenMemberRules[i];
+        BOOL is_c13 = (r->flags & PT_HR_COMPAT13) != 0U;
+        if (is_c13 == wantCompat13 &&
+            (r->flags & sel_flag) != 0U &&
+            r->name[0] == c0 &&
+            strcmp(r->name, sname) == 0 &&
+            pt_class_matches_group(cls, (pt_hidden_cls_group_t)r->group)) {
             return YES;
         }
     }
     return NO;
+}
+
+static BOOL pt_is_hidden_macos_only_method(Class cls, SEL sel, BOOL isClassMethod) {
+    return pt_is_hidden_static_method_filtered(cls, sel, isClassMethod, NO);
+}
+
+static BOOL pt_is_hidden_post13_7_method(Class cls, SEL sel, BOOL isClassMethod) {
+    return pt_is_hidden_static_method_filtered(cls, sel, isClassMethod, YES);
+}
+
+static BOOL pt_is_hidden_objc_property(Class cls, const char *pname) {
+    if (cls == Nil || pname == NULL || pname[0] == '\0' || !pt_is_bypass_enabled()) {
+        return NO;
+    }
+    BOOL compat13 = pt_is_compat13_7_active();
+    char c0 = pname[0];
+    for (size_t i = 0; i < sizeof(kHiddenMemberRules) / sizeof(kHiddenMemberRules[0]); i++) {
+        const pt_hidden_member_rule_t *r = &kHiddenMemberRules[i];
+        if ((r->flags & PT_HR_PROP) != 0U &&
+            (compat13 || (r->flags & PT_HR_COMPAT13) == 0U) &&
+            r->name[0] == c0 &&
+            strcmp(r->name, pname) == 0 &&
+            pt_class_matches_group(cls, (pt_hidden_cls_group_t)r->group)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static Protocol * __unsafe_unretained *pt_filter_protocol_list_in_place(Protocol * __unsafe_unretained *protos,
+                                                                         unsigned int count,
+                                                                         unsigned int *outCount) {
+    if (protos != NULL && count > 0) {
+        unsigned int writeIdx = 0;
+        for (unsigned int i = 0; i < count; i++) {
+            Protocol * __unsafe_unretained p = protos[i];
+            if (p != nil && pt_should_hide_objc_protocol(p, NULL)) {
+                continue;
+            }
+            protos[writeIdx++] = p;
+        }
+        PT_FINISH_COMPACTED_LIST(protos, writeIdx, outCount, nil);
+    }
+    if (outCount != NULL) {
+        *outCount = count;
+    }
+    return protos;
+}
+
+static Protocol * __unsafe_unretained *pt_objc_copyProtocolList(unsigned int *outCount) {
+    unsigned int count = 0;
+    Protocol * __unsafe_unretained *protos = objc_copyProtocolList(&count);
+    if (protos != NULL && pt_is_bypass_enabled() &&
+        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        return pt_filter_protocol_list_in_place(protos, count, outCount);
+    }
+    if (outCount != NULL) {
+        *outCount = count;
+    }
+    return protos;
 }
 
 static Protocol * __unsafe_unretained *pt_class_copyProtocolList(Class cls, unsigned int *outCount) {
@@ -1180,26 +1287,7 @@ static Protocol * __unsafe_unretained *pt_class_copyProtocolList(Class cls, unsi
     Protocol * __unsafe_unretained *protos = class_copyProtocolList(cls, &count);
     if (protos != NULL && count > 0 && pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        unsigned int writeIdx = 0;
-        for (unsigned int i = 0; i < count; i++) {
-            Protocol * __unsafe_unretained p = protos[i];
-            if (p != nil && pt_should_hide_objc_protocol(p, NULL)) {
-                continue;
-            }
-            protos[writeIdx++] = p;
-        }
-        if (writeIdx == 0) {
-            free(protos);
-            if (outCount != NULL) {
-                *outCount = 0;
-            }
-            return NULL;
-        }
-        protos[writeIdx] = NULL;
-        if (outCount != NULL) {
-            *outCount = writeIdx;
-        }
-        return protos;
+        return pt_filter_protocol_list_in_place(protos, count, outCount);
     }
     if (outCount != NULL) {
         *outCount = count;
@@ -1212,10 +1300,9 @@ static BOOL pt_class_conformsToProtocol(Class cls, __unsafe_unretained Protocol 
         return NO;
     }
     if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        if (pt_should_hide_objc_protocol(protocol, NULL)) {
-            return NO;
-        }
+        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
+        pt_should_hide_objc_protocol(protocol, NULL)) {
+        return NO;
     }
     return class_conformsToProtocol(cls, protocol);
 }
@@ -1225,11 +1312,9 @@ static BOOL pt_protocol_conformsToProtocol(__unsafe_unretained Protocol *proto, 
         return NO;
     }
     if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        if (pt_should_hide_objc_protocol(proto, NULL) ||
-            pt_should_hide_objc_protocol(other, NULL)) {
-            return NO;
-        }
+        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
+        (pt_should_hide_objc_protocol(proto, NULL) || pt_should_hide_objc_protocol(other, NULL))) {
+        return NO;
     }
     return protocol_conformsToProtocol(proto, other);
 }
@@ -1249,44 +1334,7 @@ static objc_property_t *pt_filter_protocol_properties(__unsafe_unretained Protoc
             }
             props[writeIdx++] = p;
         }
-        if (writeIdx == 0) {
-            free(props);
-            if (outCount != NULL) {
-                *outCount = 0;
-            }
-            return NULL;
-        }
-        props[writeIdx] = NULL;
-        if (outCount != NULL) {
-            *outCount = writeIdx;
-        }
-        return props;
-    }
-    if (outCount != NULL) {
-        *outCount = count;
-    }
-    return props;
-}
-
-static objc_property_t *pt_protocol_copyPropertyList(__unsafe_unretained Protocol *proto, unsigned int *outCount) {
-    if (proto == nil) {
-        if (outCount != NULL) {
-            *outCount = 0;
-        }
-        return NULL;
-    }
-    const void *caller = __builtin_return_address(0);
-    BOOL appCaller = (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller));
-    if (appCaller && pt_should_hide_objc_protocol(proto, NULL)) {
-        if (outCount != NULL) {
-            *outCount = 0;
-        }
-        return NULL;
-    }
-    unsigned int count = 0;
-    objc_property_t *props = protocol_copyPropertyList(proto, &count);
-    if (appCaller) {
-        return pt_filter_protocol_properties(proto, props, count, outCount);
+        PT_FINISH_COMPACTED_LIST(props, writeIdx, outCount, NULL);
     }
     if (outCount != NULL) {
         *outCount = count;
@@ -1300,17 +1348,18 @@ extern objc_property_t *pt_orig_protocol_copyPropertyList2(__unsafe_unretained P
                                                            BOOL isInstanceProperty)
     __asm__("_protocol_copyPropertyList2") __attribute__((weak_import));
 
-static objc_property_t *pt_protocol_copyPropertyList2(__unsafe_unretained Protocol *proto,
-                                                      unsigned int *outCount,
-                                                      BOOL isRequiredProperty,
-                                                      BOOL isInstanceProperty) {
-    if (proto == nil || pt_orig_protocol_copyPropertyList2 == NULL) {
+static objc_property_t *pt_protocol_copy_property_list_common(__unsafe_unretained Protocol *proto,
+                                                              unsigned int *outCount,
+                                                              BOOL isList2,
+                                                              BOOL isRequiredProperty,
+                                                              BOOL isInstanceProperty,
+                                                              const void *caller) {
+    if (proto == nil || (isList2 && pt_orig_protocol_copyPropertyList2 == NULL)) {
         if (outCount != NULL) {
             *outCount = 0;
         }
         return NULL;
     }
-    const void *caller = __builtin_return_address(0);
     BOOL appCaller = (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller));
     if (appCaller && pt_should_hide_objc_protocol(proto, NULL)) {
         if (outCount != NULL) {
@@ -1319,7 +1368,9 @@ static objc_property_t *pt_protocol_copyPropertyList2(__unsafe_unretained Protoc
         return NULL;
     }
     unsigned int count = 0;
-    objc_property_t *props = pt_orig_protocol_copyPropertyList2(proto, &count, isRequiredProperty, isInstanceProperty);
+    objc_property_t *props = isList2
+        ? pt_orig_protocol_copyPropertyList2(proto, &count, isRequiredProperty, isInstanceProperty)
+        : protocol_copyPropertyList(proto, &count);
     if (appCaller) {
         return pt_filter_protocol_properties(proto, props, count, outCount);
     }
@@ -1327,6 +1378,18 @@ static objc_property_t *pt_protocol_copyPropertyList2(__unsafe_unretained Protoc
         *outCount = count;
     }
     return props;
+}
+
+static objc_property_t *pt_protocol_copyPropertyList(__unsafe_unretained Protocol *proto, unsigned int *outCount) {
+    return pt_protocol_copy_property_list_common(proto, outCount, NO, NO, NO, __builtin_return_address(0));
+}
+
+static objc_property_t *pt_protocol_copyPropertyList2(__unsafe_unretained Protocol *proto,
+                                                      unsigned int *outCount,
+                                                      BOOL isRequiredProperty,
+                                                      BOOL isInstanceProperty) {
+    return pt_protocol_copy_property_list_common(
+        proto, outCount, YES, isRequiredProperty, isInstanceProperty, __builtin_return_address(0));
 }
 
 static objc_property_t pt_protocol_getProperty(__unsafe_unretained Protocol *proto,
@@ -1339,10 +1402,8 @@ static objc_property_t pt_protocol_getProperty(__unsafe_unretained Protocol *pro
     const void *caller = __builtin_return_address(0);
     if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
         const char *protoName = protocol_getName(proto);
-        if (pt_should_hide_objc_protocol(proto, protoName)) {
-            return NULL;
-        }
-        if (pt_is_hidden_protocol_property_name(protoName, name)) {
+        if (pt_should_hide_objc_protocol(proto, protoName) ||
+            pt_is_hidden_protocol_property_name(protoName, name)) {
             return NULL;
         }
     }
@@ -1390,27 +1451,8 @@ static Protocol * __unsafe_unretained *pt_protocol_copyProtocolList(__unsafe_unr
     }
     unsigned int count = 0;
     Protocol * __unsafe_unretained *protos = protocol_copyProtocolList(proto, &count);
-    if (appCaller && protos != NULL && count > 0) {
-        unsigned int writeIdx = 0;
-        for (unsigned int i = 0; i < count; i++) {
-            Protocol * __unsafe_unretained p = protos[i];
-            if (p != nil && pt_should_hide_objc_protocol(p, NULL)) {
-                continue;
-            }
-            protos[writeIdx++] = p;
-        }
-        if (writeIdx == 0) {
-            free(protos);
-            if (outCount != NULL) {
-                *outCount = 0;
-            }
-            return NULL;
-        }
-        protos[writeIdx] = NULL;
-        if (outCount != NULL) {
-            *outCount = writeIdx;
-        }
-        return protos;
+    if (appCaller) {
+        return pt_filter_protocol_list_in_place(protos, count, outCount);
     }
     if (outCount != NULL) {
         *outCount = count;
@@ -1744,6 +1786,115 @@ static BOOL pt_is_disallowed_versioned_framework_probe(const char *path) {
              strstr(path, ".bundle/Contents/MacOS/") != NULL));
 }
 
+static void **pt_merge_dedup_ptr_arrays(void **const arrays[8],
+                                          const unsigned int counts[8],
+                                          size_t cand_count,
+                                          BOOL compare_cstr,
+                                          unsigned int *out_count) {
+    size_t total_raw = 0;
+    size_t non_null = 0;
+    size_t first_idx = 0;
+    for (size_t c = 0; c < cand_count; c++) {
+        if (arrays[c] != NULL) {
+            if (non_null == 0) {
+                first_idx = c;
+            }
+            non_null++;
+            total_raw += counts[c];
+        }
+    }
+    if (non_null == 0) {
+        *out_count = 0;
+        return NULL;
+    }
+    if (non_null == 1) {
+        *out_count = counts[first_idx];
+        return arrays[first_idx];
+    }
+    void **merged = (void **)malloc((total_raw + 1U) * sizeof(void *));
+    if (merged == NULL) {
+        for (size_t c = 0; c < cand_count; c++) {
+            free((void *)arrays[c]);
+        }
+        *out_count = 0;
+        return NULL;
+    }
+    size_t ht_cap = 64U;
+    while (ht_cap < total_raw * 2U && ht_cap < (1U << 22)) {
+        ht_cap <<= 1U;
+    }
+    const void **ht = (const void **)calloc(ht_cap, sizeof(const void *));
+    size_t ht_mask = ht_cap - 1U;
+    unsigned int count = 0;
+    for (size_t c = 0; c < cand_count; c++) {
+        if (arrays[c] == NULL) {
+            continue;
+        }
+        for (unsigned int k = 0; k < counts[c]; k++) {
+            void *elem = arrays[c][k];
+            if (elem == NULL) {
+                continue;
+            }
+            BOOL dup = NO;
+            if (ht != NULL) {
+                size_t slot = (compare_cstr
+                    ? (size_t)pt_fnv1a_cstr((const char *)elem)
+                    : (size_t)(((uintptr_t)elem >> 3) * 11400714819323198485ULL >> 42)) & ht_mask;
+                for (size_t probe = 0; probe < ht_cap; probe++) {
+                    const void *entry = ht[slot];
+                    if (entry == NULL) {
+                        ht[slot] = elem;
+                        break;
+                    }
+                    if (entry == elem || (compare_cstr && strcmp((const char *)entry, (const char *)elem) == 0)) {
+                        dup = YES;
+                        break;
+                    }
+                    slot = (slot + 1U) & ht_mask;
+                }
+            } else {
+                for (unsigned int m = 0; m < count; m++) {
+                    if (merged[m] == elem || (compare_cstr && strcmp((const char *)merged[m], (const char *)elem) == 0)) {
+                        dup = YES;
+                        break;
+                    }
+                }
+            }
+            if (!dup) {
+                merged[count++] = elem;
+            }
+        }
+        free((void *)arrays[c]);
+    }
+    free((void *)ht);
+    merged[count] = NULL;
+    *out_count = count;
+    return merged;
+}
+
+static BOOL pt_should_hide_image_probe_path(const char *orig_image, const char *image, const void *caller) {
+    BOOL hidden_path = pt_is_reverse_mapped_iossupport(orig_image, image)
+        ? pt_is_hidden_path(orig_image, caller)
+        : pt_is_hidden_path(image, caller);
+    return (pt_is_disallowed_versioned_framework_probe(orig_image) ||
+            pt_is_hidden_dyld_image_name(image) ||
+            pt_is_post13_7_hidden_framework_path(orig_image) ||
+            pt_is_post13_7_hidden_framework_path(image) ||
+            hidden_path);
+}
+
+static Class *pt_filter_class_list_in_place(Class *classes, unsigned int count, unsigned int *outCount) {
+    unsigned int writeIdx = 0;
+    for (unsigned int i = 0; i < count; i++) {
+        Class cls = classes[i];
+        if (cls != Nil && pt_should_hide_resolved_objc_class(class_getName(cls), cls)) {
+            continue;
+        }
+        classes[writeIdx++] = cls;
+    }
+    PT_FINISH_COMPACTED_LIST(classes, writeIdx, outCount, Nil);
+}
+
 static const char **pt_objc_copy_merged_class_names_for_path(const char *image, unsigned int *outCount) {
     const char *cand_paths[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
     char storage[8][PATH_MAX];
@@ -1751,130 +1902,40 @@ static const char **pt_objc_copy_merged_class_names_for_path(const char *image, 
 
     const char **arrays[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
     unsigned int counts[8] = { 0 };
-    size_t total_raw = 0;
-    size_t non_null_arrays = 0;
-    size_t first_idx = 0;
     for (size_t c = 0; c < cand_count; c++) {
-        const char *cp = cand_paths[c];
-        if (cp == NULL) {
-            continue;
-        }
-        arrays[c] = objc_copyClassNamesForImage(cp, &counts[c]);
-        if (arrays[c] != NULL) {
-            if (non_null_arrays == 0) {
-                first_idx = c;
-            }
-            non_null_arrays++;
-            total_raw += counts[c];
+        if (cand_paths[c] != NULL) {
+            arrays[c] = objc_copyClassNamesForImage(cand_paths[c], &counts[c]);
         }
     }
-
-    const char **names = NULL;
     unsigned int count = 0;
-    if (non_null_arrays == 1) {
-        names = arrays[first_idx];
-        count = counts[first_idx];
-    } else if (non_null_arrays > 1) {
-        names = (const char **)malloc((total_raw + 1U) * sizeof(const char *));
-        if (names != NULL) {
-            size_t ht_cap = 64U;
-            while (ht_cap < total_raw * 2U && ht_cap < (1U << 22)) {
-                ht_cap <<= 1U;
-            }
-            const char **ht = (const char **)calloc(ht_cap, sizeof(const char *));
-            size_t ht_mask = ht_cap - 1U;
-            for (size_t c = 0; c < cand_count; c++) {
-                if (arrays[c] == NULL) {
-                    continue;
-                }
-                for (unsigned int k = 0; k < counts[c]; k++) {
-                    const char *cname = arrays[c][k];
-                    if (cname == NULL) {
-                        continue;
-                    }
-                    BOOL dup = NO;
-                    if (ht != NULL) {
-                        size_t slot = (size_t)pt_fnv1a_cstr(cname) & ht_mask;
-                        for (size_t probe = 0; probe < ht_cap; probe++) {
-                            const char *entry = ht[slot];
-                            if (entry == NULL) {
-                                ht[slot] = cname;
-                                break;
-                            }
-                            if (entry == cname || strcmp(entry, cname) == 0) {
-                                dup = YES;
-                                break;
-                            }
-                            slot = (slot + 1U) & ht_mask;
-                        }
-                    } else {
-                        for (unsigned int m = 0; m < count; m++) {
-                            if (names[m] == cname || strcmp(names[m], cname) == 0) {
-                                dup = YES;
-                                break;
-                            }
-                        }
-                    }
-                    if (!dup) {
-                        names[count++] = cname;
-                    }
-                }
-                free((void *)arrays[c]);
-            }
-            free((void *)ht);
-            names[count] = NULL;
-        } else {
-            for (size_t c = 0; c < cand_count; c++) {
-                free((void *)arrays[c]);
-            }
-        }
-    }
-
+    const char **names = (const char **)pt_merge_dedup_ptr_arrays(
+        (void **const *)arrays, counts, cand_count, YES, &count);
     if (names != NULL) {
         unsigned int writeIdx = pt_filter_class_names_in_place(names, count);
-        if (writeIdx == 0) {
-            free((void *)names);
-            names = NULL;
-        }
-        if (outCount != NULL) {
-            *outCount = writeIdx;
-        }
-    } else if (outCount != NULL) {
+        PT_FINISH_COMPACTED_LIST(names, writeIdx, outCount, NULL);
+    }
+    if (outCount != NULL) {
         *outCount = 0;
     }
-    return names;
+    return NULL;
 }
 
 static const char **pt_objc_copyClassNamesForImage(const char *image, unsigned int *outCount) {
     if (image == NULL) {
-        if (outCount != NULL) {
-            *outCount = 0;
-        }
+        if (outCount != NULL) *outCount = 0;
         return NULL;
     }
     const char *orig_image = image;
     char resolved_buf[PATH_MAX];
     image = pt_resolve_virtual_bundle_path(image, resolved_buf, sizeof(resolved_buf));
     if (image == NULL) {
-        if (outCount != NULL) {
-            *outCount = 0;
-        }
+        if (outCount != NULL) *outCount = 0;
         return NULL;
     }
     const void *caller = __builtin_return_address(0);
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(caller)) {
-        BOOL hidden_path = pt_is_reverse_mapped_iossupport(orig_image, image)
-            ? pt_is_hidden_path(orig_image, caller)
-            : pt_is_hidden_path(image, caller);
-        if (pt_is_disallowed_versioned_framework_probe(orig_image) ||
-            pt_is_hidden_dyld_image_name(image) ||
-            pt_is_post13_7_hidden_framework_path(orig_image) ||
-            pt_is_post13_7_hidden_framework_path(image) ||
-            hidden_path) {
-            if (outCount != NULL) {
-                *outCount = 0;
-            }
+    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
+        if (pt_should_hide_image_probe_path(orig_image, image, caller)) {
+            if (outCount != NULL) *outCount = 0;
             return NULL;
         }
         return pt_objc_copy_merged_class_names_for_path(image, outCount);
@@ -1887,139 +1948,42 @@ extern Class *pt_orig_objc_copyClassesForImage(const char *image, unsigned int *
 
 static Class *pt_objc_copyClassesForImage(const char *image, unsigned int *outCount) {
     if (pt_orig_objc_copyClassesForImage == NULL || image == NULL) {
-        if (outCount != NULL) {
-            *outCount = 0;
-        }
+        if (outCount != NULL) *outCount = 0;
         return NULL;
     }
     const char *orig_image = image;
     char resolved_buf[PATH_MAX];
     image = pt_resolve_virtual_bundle_path(image, resolved_buf, sizeof(resolved_buf));
     if (image == NULL) {
-        if (outCount != NULL) {
-            *outCount = 0;
-        }
+        if (outCount != NULL) *outCount = 0;
         return NULL;
     }
     const void *caller = __builtin_return_address(0);
     if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
-        BOOL hidden_path = pt_is_reverse_mapped_iossupport(orig_image, image)
-            ? pt_is_hidden_path(orig_image, caller)
-            : pt_is_hidden_path(image, caller);
-        if (pt_is_disallowed_versioned_framework_probe(orig_image) ||
-            pt_is_hidden_dyld_image_name(image) ||
-            pt_is_post13_7_hidden_framework_path(orig_image) ||
-            pt_is_post13_7_hidden_framework_path(image) ||
-            hidden_path) {
-            if (outCount != NULL) {
-                *outCount = 0;
-            }
+        if (pt_should_hide_image_probe_path(orig_image, image, caller)) {
+            if (outCount != NULL) *outCount = 0;
             return NULL;
         }
         const char *cand_paths[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
         char storage[8][PATH_MAX];
         size_t cand_count = pt_collect_candidate_image_paths_for_ios_path(image, cand_paths, storage, 8);
-        Class *arrays[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+        void **arrays[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
         unsigned int counts[8] = { 0 };
-        size_t total_raw = 0;
-        size_t non_null = 0;
-        size_t first_idx = 0;
         for (size_t c = 0; c < cand_count; c++) {
-            if (cand_paths[c] == NULL) {
-                continue;
-            }
-            arrays[c] = pt_orig_objc_copyClassesForImage(cand_paths[c], &counts[c]);
-            if (arrays[c] != NULL) {
-                if (non_null == 0) {
-                    first_idx = c;
-                }
-                non_null++;
-                total_raw += counts[c];
+            if (cand_paths[c] != NULL) {
+                Class *raw = pt_orig_objc_copyClassesForImage(cand_paths[c], &counts[c]);
+                memcpy(&arrays[c], &raw, sizeof(raw));
             }
         }
-        Class *classes = NULL;
         unsigned int count = 0;
-        if (non_null == 1) {
-            classes = arrays[first_idx];
-            count = counts[first_idx];
-        } else if (non_null > 1) {
-            classes = (Class *)malloc((total_raw + 1U) * sizeof(Class));
-            if (classes != NULL) {
-                size_t ht_cap = 64U;
-                while (ht_cap < total_raw * 2U && ht_cap < (1U << 22)) {
-                    ht_cap <<= 1U;
-                }
-                const void **ht = (const void **)calloc(ht_cap, sizeof(const void *));
-                size_t ht_mask = ht_cap - 1U;
-                for (size_t c = 0; c < cand_count; c++) {
-                    if (arrays[c] == NULL) {
-                        continue;
-                    }
-                    for (unsigned int k = 0; k < counts[c]; k++) {
-                        Class cls = arrays[c][k];
-                        if (cls == Nil) {
-                            continue;
-                        }
-                        const void *cptr = (__bridge const void *)cls;
-                        BOOL dup = NO;
-                        if (ht != NULL) {
-                            size_t slot = (size_t)(((uintptr_t)cptr >> 3) * 11400714819323198485ULL >> 42) & ht_mask;
-                            for (size_t probe = 0; probe < ht_cap; probe++) {
-                                const void *entry = ht[slot];
-                                if (entry == NULL) {
-                                    ht[slot] = cptr;
-                                    break;
-                                }
-                                if (entry == cptr) {
-                                    dup = YES;
-                                    break;
-                                }
-                                slot = (slot + 1U) & ht_mask;
-                            }
-                        } else {
-                            for (unsigned int m = 0; m < count; m++) {
-                                if (classes[m] == cls) {
-                                    dup = YES;
-                                    break;
-                                }
-                            }
-                        }
-                        if (!dup) {
-                            classes[count++] = cls;
-                        }
-                    }
-                    free(arrays[c]);
-                }
-                free((void *)ht);
-                classes[count] = Nil;
-            } else {
-                for (size_t c = 0; c < cand_count; c++) {
-                    free(arrays[c]);
-                }
-            }
-        }
+        void **merged = pt_merge_dedup_ptr_arrays(arrays, counts, cand_count, NO, &count);
+        Class *classes = NULL;
+        memcpy(&classes, &merged, sizeof(classes));
         if (classes != NULL) {
-            unsigned int writeIdx = 0;
-            for (unsigned int i = 0; i < count; i++) {
-                Class cls = classes[i];
-                if (cls != Nil && pt_should_hide_resolved_objc_class(class_getName(cls), cls)) {
-                    continue;
-                }
-                classes[writeIdx++] = cls;
-            }
-            if (writeIdx == 0) {
-                free(classes);
-                classes = NULL;
-            } else {
-                classes[writeIdx] = Nil;
-            }
-            if (outCount != NULL) {
-                *outCount = writeIdx;
-            }
-        } else if (outCount != NULL) {
-            *outCount = 0;
+            return pt_filter_class_list_in_place(classes, count, outCount);
         }
-        return classes;
+        if (outCount != NULL) *outCount = 0;
+        return NULL;
     }
     return pt_orig_objc_copyClassesForImage(image, outCount);
 }
@@ -2029,35 +1993,14 @@ extern Class *pt_orig_objc_copyRealizedClassList(unsigned int *outCount)
 
 static Class *pt_objc_copyRealizedClassList(unsigned int *outCount) {
     if (pt_orig_objc_copyRealizedClassList == NULL) {
-        if (outCount != NULL) {
-            *outCount = 0;
-        }
+        if (outCount != NULL) *outCount = 0;
         return NULL;
     }
     unsigned int count = 0;
     Class *classes = pt_orig_objc_copyRealizedClassList(&count);
     if (classes != NULL && pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        unsigned int writeIdx = 0;
-        for (unsigned int i = 0; i < count; i++) {
-            Class cls = classes[i];
-            if (cls != Nil && pt_should_hide_resolved_objc_class(class_getName(cls), cls)) {
-                continue;
-            }
-            classes[writeIdx++] = cls;
-        }
-        if (writeIdx == 0) {
-            free(classes);
-            if (outCount != NULL) {
-                *outCount = 0;
-            }
-            return NULL;
-        }
-        classes[writeIdx] = Nil;
-        if (outCount != NULL) {
-            *outCount = writeIdx;
-        }
-        return classes;
+        return pt_filter_class_list_in_place(classes, count, outCount);
     }
     if (outCount != NULL) {
         *outCount = count;
@@ -2176,26 +2119,7 @@ static Class *pt_objc_copy_class_list_for_caller(unsigned int *outCount, const v
     Class *classes = objc_copyClassList(&count);
     if (classes != NULL && pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(caller)) {
-        unsigned int writeIdx = 0;
-        for (unsigned int i = 0; i < count; i++) {
-            Class cls = classes[i];
-            if (cls != Nil && pt_should_hide_resolved_objc_class(class_getName(cls), cls)) {
-                continue;
-            }
-            classes[writeIdx++] = cls;
-        }
-        if (writeIdx == 0) {
-            free(classes);
-            if (outCount != NULL) {
-                *outCount = 0;
-            }
-            return NULL;
-        }
-        classes[writeIdx] = Nil;
-        if (outCount != NULL) {
-            *outCount = writeIdx;
-        }
-        return classes;
+        return pt_filter_class_list_in_place(classes, count, outCount);
     }
     if (outCount != NULL) {
         *outCount = count;
@@ -2226,346 +2150,6 @@ static int pt_objc_getClassList(Class *buffer, int bufferCount) {
     }
     free(classes);
     return (int)count;
-}
-
-static BOOL pt_class_is_or_inherits_from(Class cls, const char *targetName) {
-    if (cls == Nil || targetName == NULL) {
-        return NO;
-    }
-    for (Class cur = cls; cur != Nil; cur = class_getSuperclass(cur)) {
-        const char *cname = class_getName(cur);
-        if (cname != NULL && strcmp(cname, targetName) == 0) {
-            return YES;
-        }
-    }
-    return NO;
-}
-
-static BOOL pt_class_is_mtl_device(Class cls) {
-    if (cls == Nil) {
-        return NO;
-    }
-    if (pt_class_is_or_inherits_from(cls, "_MTLDevice")) {
-        return YES;
-    }
-    const char *cname = class_getName(cls);
-    return (cname != NULL &&
-            strstr(cname, "Device") != NULL &&
-            (strstr(cname, "MTL") != NULL || strstr(cname, "AGX") != NULL));
-}
-
-#define PT_HIDDEN_STATIC_SEL_SLOTS 512U
-static SEL s_hidden_static_sel_set[PT_HIDDEN_STATIC_SEL_SLOTS];
-
-static inline size_t pt_static_sel_hash(SEL s) {
-    uint64_t h = ((uint64_t)(((uintptr_t)s) >> 2) * 11400714819323198485ULL);
-    return (size_t)((h >> 55) & (PT_HIDDEN_STATIC_SEL_SLOTS - 1U));
-}
-
-static void pt_init_hidden_static_sel_set(void) {
-    static const char *const kHiddenStaticSelectors[] = {
-        // MTLDevice always-hidden (8)
-        "isLowPower",
-        "isHeadless",
-        "isRemovable",
-        "location",
-        "locationNumber",
-        "peerGroupID",
-        "peerIndex",
-        "peerCount",
-        // MTLDevice compat13-hidden (29)
-        "recommendedMaxWorkingSetSize",
-        "architecture",
-        "supportsBCTextureCompression",
-        "supports32BitFloatFiltering",
-        "supports32BitMSAA",
-        "supportsRaytracing",
-        "supportsRaytracingFromRender",
-        "supportsPrimitiveMotionBlur",
-        "supportsFunctionPointers",
-        "supportsFunctionPointersFromRender",
-        "supportsDynamicLibraries",
-        "supportsRenderDynamicLibraries",
-        "supportsPullModelInterpolation",
-        "supportsShaderBarycentricCoordinates",
-        "areBarycentricCoordsSupported",
-        "supportsQueryTextureLOD",
-        "supportsCounterSampling:",
-        "counterSets",
-        "sparseTileSizeInBytes",
-        "newDynamicLibrary:error:",
-        "newDynamicLibraryWithURL:error:",
-        "newVisibleFunctionTableWithDescriptor:",
-        "newLibraryWithStitchedDescriptor:error:",
-        "newLibraryWithStitchedDescriptor:completionHandler:",
-        "newAccelerationStructureWithSize:",
-        "newAccelerationStructureWithDescriptor:",
-        "newBinaryArchiveWithDescriptor:error:",
-        "newCounterSampleBufferWithDescriptor:error:",
-        "newIntersectionFunctionTableWithDescriptor:",
-        // macOS-only instance methods (13)
-        "macCatalystVersionIsAtLeastVersion:",
-        "macCatalystVersion",
-        "automaticTerminationSupportEnabled",
-        "setAutomaticTerminationSupportEnabled:",
-        "disableAutomaticTermination:",
-        "enableAutomaticTermination:",
-        "disableSuddenTermination",
-        "enableSuddenTermination",
-        "userName",
-        "fullUserName",
-        "titlebar",
-        "toggleKeymapEditor:",
-        "rotateView:",
-        // post-13.7 instance methods (25)
-        "addAction:forControlEvents:",
-        "removeAction:forControlEvents:",
-        "removeActionForIdentifier:forControlEvents:",
-        "enumerateEventHandlers:",
-        "contextMenuInteraction",
-        "isContextMenuInteractionEnabled",
-        "setContextMenuInteractionEnabled:",
-        "showsMenuAsPrimaryAction",
-        "setShowsMenuAsPrimaryAction:",
-        "initWithFrame:primaryAction:",
-        "menu",
-        "setMenu:",
-        "isiOSAppOnMac",
-        "isiOSAppOnVision",
-        "sizeRestrictions",
-        "activeAppearance",
-        "toolbarItemPresentationSize",
-        "accuracyAuthorization",
-        "requestTemporaryFullAccuracyAuthorizationWithPurposeKey:completion:",
-        "libraryType",
-        "setLibraryType:",
-        "preserveInvariance",
-        "setPreserveInvariance:",
-        "preferredFrameRateRange",
-        "setPreferredFrameRateRange:",
-        // post-13.7 class methods (6)
-        "buttonWithType:primaryAction:",
-        "systemButtonWithPrimaryAction:",
-        "actionWithHandler:",
-        "shouldMonitorBackgroundEvents",
-        "setShouldMonitorBackgroundEvents:",
-        "systemImageNamed:variableValue:withConfiguration:",
-    };
-    for (size_t i = 0; i < sizeof(kHiddenStaticSelectors) / sizeof(kHiddenStaticSelectors[0]); i++) {
-        SEL s = sel_registerName(kHiddenStaticSelectors[i]);
-        if (s == NULL) {
-            continue;
-        }
-        size_t slot = pt_static_sel_hash(s);
-        while (s_hidden_static_sel_set[slot] != NULL && s_hidden_static_sel_set[slot] != s) {
-            slot = (slot + 1U) & (PT_HIDDEN_STATIC_SEL_SLOTS - 1U);
-        }
-        s_hidden_static_sel_set[slot] = s;
-    }
-}
-
-static inline BOOL pt_is_in_hidden_static_sel_set(SEL aSelector) {
-    if (aSelector == NULL) {
-        return NO;
-    }
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        pt_init_hidden_static_sel_set();
-    });
-    size_t slot = pt_static_sel_hash(aSelector);
-    for (size_t probe = 0; probe < PT_HIDDEN_STATIC_SEL_SLOTS; probe++) {
-        SEL cur = s_hidden_static_sel_set[slot];
-        if (cur == NULL) {
-            return NO;
-        }
-        if (cur == aSelector) {
-            return YES;
-        }
-        slot = (slot + 1U) & (PT_HIDDEN_STATIC_SEL_SLOTS - 1U);
-    }
-    return NO;
-}
-
-static inline BOOL pt_sel_maybe_hidden_static(SEL sel) {
-    if (pt_is_in_hidden_static_sel_set(sel)) {
-        return YES;
-    }
-    const char *sname = sel_getName(sel);
-    return (sname != NULL && sname[0] == 'p' && sname[1] == 'm' && sname[2] == '_' &&
-            strncmp(sname, "pm_menu_", 8) == 0);
-}
-
-static BOOL pt_is_hidden_macos_only_method(Class cls, SEL sel, BOOL isClassMethod) {
-    if (cls == Nil || sel == NULL || !pt_is_bypass_enabled() || !pt_sel_maybe_hidden_static(sel)) {
-        return NO;
-    }
-    const char *sname = sel_getName(sel);
-    if (sname == NULL || sname[0] == '\0') {
-        return NO;
-    }
-    if (!isClassMethod) {
-        if (pt_is_hidden_mtl_device_selector_name(sname, NO)) {
-            return pt_class_is_mtl_device(cls);
-        }
-        if (strcmp(sname, "macCatalystVersionIsAtLeastVersion:") == 0 ||
-            strcmp(sname, "macCatalystVersion") == 0 ||
-            strcmp(sname, "automaticTerminationSupportEnabled") == 0 ||
-            strcmp(sname, "setAutomaticTerminationSupportEnabled:") == 0 ||
-            strcmp(sname, "disableAutomaticTermination:") == 0 ||
-            strcmp(sname, "enableAutomaticTermination:") == 0 ||
-            strcmp(sname, "disableSuddenTermination") == 0 ||
-            strcmp(sname, "enableSuddenTermination") == 0 ||
-            strcmp(sname, "userName") == 0 ||
-            strcmp(sname, "fullUserName") == 0) {
-            return pt_class_is_or_inherits_from(cls, "NSProcessInfo") ||
-                   pt_class_is_or_inherits_from(cls, "_NSSwiftProcessInfo");
-        }
-        if (strcmp(sname, "titlebar") == 0) {
-            return pt_class_is_or_inherits_from(cls, "UIWindowScene");
-        }
-        if (PT_HAS_PREFIX_LIT(sname, "pm_menu_") ||
-            strcmp(sname, "toggleKeymapEditor:") == 0 ||
-            strcmp(sname, "rotateView:") == 0) {
-            return pt_class_is_or_inherits_from(cls, "UIApplication") ||
-                   pt_class_is_or_inherits_from(cls, "UIViewController");
-        }
-    }
-    return NO;
-}
-
-static BOOL pt_is_hidden_post13_7_method(Class cls, SEL sel, BOOL isClassMethod) {
-    if (cls == Nil || sel == NULL || !pt_is_compat13_7_active() || !pt_is_bypass_enabled() ||
-        !pt_sel_maybe_hidden_static(sel)) {
-        return NO;
-    }
-    const char *sname = sel_getName(sel);
-    if (sname == NULL || sname[0] == '\0') {
-        return NO;
-    }
-    if (!isClassMethod) {
-        if (strcmp(sname, "addAction:forControlEvents:") == 0 ||
-            strcmp(sname, "removeAction:forControlEvents:") == 0 ||
-            strcmp(sname, "removeActionForIdentifier:forControlEvents:") == 0 ||
-            strcmp(sname, "enumerateEventHandlers:") == 0 ||
-            strcmp(sname, "contextMenuInteraction") == 0 ||
-            strcmp(sname, "isContextMenuInteractionEnabled") == 0 ||
-            strcmp(sname, "setContextMenuInteractionEnabled:") == 0 ||
-            strcmp(sname, "showsMenuAsPrimaryAction") == 0 ||
-            strcmp(sname, "setShowsMenuAsPrimaryAction:") == 0) {
-            return pt_class_is_or_inherits_from(cls, "UIControl");
-        }
-        if (strcmp(sname, "initWithFrame:primaryAction:") == 0 ||
-            strcmp(sname, "menu") == 0 ||
-            strcmp(sname, "setMenu:") == 0) {
-            return pt_class_is_or_inherits_from(cls, "UIButton");
-        }
-        if (strcmp(sname, "isiOSAppOnMac") == 0 ||
-            strcmp(sname, "isiOSAppOnVision") == 0) {
-            return pt_class_is_or_inherits_from(cls, "NSProcessInfo") ||
-                   pt_class_is_or_inherits_from(cls, "_NSSwiftProcessInfo");
-        }
-        if (strcmp(sname, "sizeRestrictions") == 0) {
-            return pt_class_is_or_inherits_from(cls, "UIWindowScene");
-        }
-        if (strcmp(sname, "activeAppearance") == 0 ||
-            strcmp(sname, "toolbarItemPresentationSize") == 0) {
-            return pt_class_is_or_inherits_from(cls, "UITraitCollection");
-        }
-        if (strcmp(sname, "accuracyAuthorization") == 0 ||
-            strcmp(sname, "requestTemporaryFullAccuracyAuthorizationWithPurposeKey:completion:") == 0) {
-            return pt_class_is_or_inherits_from(cls, "CLLocationManager");
-        }
-        if (pt_is_hidden_mtl_device_selector_name(sname, YES)) {
-            return pt_class_is_mtl_device(cls);
-        }
-        if (strcmp(sname, "libraryType") == 0 ||
-            strcmp(sname, "setLibraryType:") == 0 ||
-            strcmp(sname, "preserveInvariance") == 0 ||
-            strcmp(sname, "setPreserveInvariance:") == 0) {
-            return pt_class_is_or_inherits_from(cls, "MTLCompileOptions");
-        }
-        if (strcmp(sname, "preferredFrameRateRange") == 0 ||
-            strcmp(sname, "setPreferredFrameRateRange:") == 0) {
-            return pt_class_is_or_inherits_from(cls, "CADisplayLink");
-        }
-    } else {
-        if (strcmp(sname, "buttonWithType:primaryAction:") == 0 ||
-            strcmp(sname, "systemButtonWithPrimaryAction:") == 0) {
-            return pt_class_is_or_inherits_from(cls, "UIButton");
-        }
-        if (strcmp(sname, "actionWithHandler:") == 0) {
-            return pt_class_is_or_inherits_from(cls, "UIAction");
-        }
-        if (strcmp(sname, "shouldMonitorBackgroundEvents") == 0 ||
-            strcmp(sname, "setShouldMonitorBackgroundEvents:") == 0) {
-            return pt_class_is_or_inherits_from(cls, "GCController");
-        }
-        if (strcmp(sname, "systemImageNamed:variableValue:withConfiguration:") == 0) {
-            return pt_class_is_or_inherits_from(cls, "UIImage");
-        }
-    }
-    return NO;
-}
-
-static BOOL pt_is_hidden_objc_property(Class cls, const char *pname) {
-    if (cls == Nil || pname == NULL || pname[0] == '\0' || !pt_is_bypass_enabled()) {
-        return NO;
-    }
-    if (pt_is_hidden_mtl_device_property_name(pname, NO)) {
-        return pt_class_is_mtl_device(cls);
-    }
-    if (strcmp(pname, "titlebar") == 0) {
-        return pt_class_is_or_inherits_from(cls, "UIWindowScene");
-    }
-    if (strcmp(pname, "macCatalystVersion") == 0 ||
-        strcmp(pname, "automaticTerminationSupportEnabled") == 0 ||
-        strcmp(pname, "userName") == 0 ||
-        strcmp(pname, "fullUserName") == 0) {
-        return pt_class_is_or_inherits_from(cls, "NSProcessInfo") ||
-               pt_class_is_or_inherits_from(cls, "_NSSwiftProcessInfo");
-    }
-    if (!pt_is_compat13_7_active()) {
-        return NO;
-    }
-    if (strcmp(pname, "iOSAppOnMac") == 0 ||
-        strcmp(pname, "isiOSAppOnMac") == 0 ||
-        strcmp(pname, "iOSAppOnVision") == 0 ||
-        strcmp(pname, "isiOSAppOnVision") == 0) {
-        return pt_class_is_or_inherits_from(cls, "NSProcessInfo") ||
-               pt_class_is_or_inherits_from(cls, "_NSSwiftProcessInfo");
-    }
-    if (strcmp(pname, "sizeRestrictions") == 0) {
-        return pt_class_is_or_inherits_from(cls, "UIWindowScene");
-    }
-    if (strcmp(pname, "showsMenuAsPrimaryAction") == 0 ||
-        strcmp(pname, "contextMenuInteraction") == 0 ||
-        strcmp(pname, "contextMenuInteractionEnabled") == 0) {
-        return pt_class_is_or_inherits_from(cls, "UIControl");
-    }
-    if (strcmp(pname, "menu") == 0) {
-        return pt_class_is_or_inherits_from(cls, "UIButton");
-    }
-    if (strcmp(pname, "shouldMonitorBackgroundEvents") == 0) {
-        return pt_class_is_or_inherits_from(cls, "GCController");
-    }
-    if (strcmp(pname, "activeAppearance") == 0 ||
-        strcmp(pname, "toolbarItemPresentationSize") == 0) {
-        return pt_class_is_or_inherits_from(cls, "UITraitCollection");
-    }
-    if (strcmp(pname, "accuracyAuthorization") == 0) {
-        return pt_class_is_or_inherits_from(cls, "CLLocationManager");
-    }
-    if (pt_is_hidden_mtl_device_property_name(pname, YES)) {
-        return pt_class_is_mtl_device(cls);
-    }
-    if (strcmp(pname, "libraryType") == 0 ||
-        strcmp(pname, "preserveInvariance") == 0) {
-        return pt_class_is_or_inherits_from(cls, "MTLCompileOptions");
-    }
-    if (strcmp(pname, "preferredFrameRateRange") == 0) {
-        return pt_class_is_or_inherits_from(cls, "CADisplayLink");
-    }
-    return NO;
 }
 
 static inline BOOL pt_is_playtools_injected_method(Method m, SEL sel) {
@@ -2723,24 +2307,23 @@ static IMP pt_resolve_guest_visible_swizzled_imp(Method m, IMP imp) {
     return imp;
 }
 
-static Method pt_class_getInstanceMethod(Class cls, SEL name) {
+static Method pt_class_get_method_common(Class cls, SEL name, BOOL isClassMethod, const void *caller) {
     if (!pt_is_valid_user_pointer((__bridge const void *)cls) ||
         !pt_is_valid_user_pointer((const void *)name)) {
         return NULL;
     }
-    const void *caller = __builtin_return_address(0);
     int is_sys_caller = -1;
     if (pt_is_bypass_enabled()) {
-        BOOL isMeta = class_isMetaClass(cls);
-        if (pt_is_hidden_post13_7_method(cls, name, isMeta) ||
-            pt_is_hidden_macos_only_method(cls, name, isMeta)) {
+        BOOL checkMeta = isClassMethod ? YES : class_isMetaClass(cls);
+        if (pt_is_hidden_post13_7_method(cls, name, checkMeta) ||
+            pt_is_hidden_macos_only_method(cls, name, checkMeta)) {
             is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
             if (is_sys_caller == 0) {
                 return NULL;
             }
         }
     }
-    Method m = class_getInstanceMethod(cls, name);
+    Method m = isClassMethod ? class_getClassMethod(cls, name) : class_getInstanceMethod(cls, name);
     if (m != NULL && pt_is_bypass_enabled() && pt_is_playtools_injected_method(m, name)) {
         if (is_sys_caller < 0) {
             is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
@@ -2752,31 +2335,12 @@ static Method pt_class_getInstanceMethod(Class cls, SEL name) {
     return m;
 }
 
+static Method pt_class_getInstanceMethod(Class cls, SEL name) {
+    return pt_class_get_method_common(cls, name, NO, __builtin_return_address(0));
+}
+
 static Method pt_class_getClassMethod(Class cls, SEL name) {
-    if (!pt_is_valid_user_pointer((__bridge const void *)cls) ||
-        !pt_is_valid_user_pointer((const void *)name)) {
-        return NULL;
-    }
-    const void *caller = __builtin_return_address(0);
-    int is_sys_caller = -1;
-    if (pt_is_bypass_enabled() &&
-        (pt_is_hidden_post13_7_method(cls, name, YES) ||
-         pt_is_hidden_macos_only_method(cls, name, YES))) {
-        is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
-        if (is_sys_caller == 0) {
-            return NULL;
-        }
-    }
-    Method m = class_getClassMethod(cls, name);
-    if (m != NULL && pt_is_bypass_enabled() && pt_is_playtools_injected_method(m, name)) {
-        if (is_sys_caller < 0) {
-            is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
-        }
-        if (is_sys_caller == 0) {
-            return NULL;
-        }
-    }
-    return m;
+    return pt_class_get_method_common(cls, name, YES, __builtin_return_address(0));
 }
 
 static IMP pt_method_getImplementation(Method m) {
@@ -2795,14 +2359,11 @@ static IMP pt_method_getImplementation(Method m) {
     return imp;
 }
 
-static IMP pt_class_getMethodImplementation(Class cls, SEL name) {
-    if (!pt_is_valid_user_pointer((__bridge const void *)cls) ||
-        !pt_is_valid_user_pointer((const void *)name)) {
-        return NULL;
-    }
-    const void *caller = __builtin_return_address(0);
+extern IMP pt_orig_object_getMethodImplementation(__unsafe_unretained id obj, SEL name) __asm__("_object_getMethodImplementation") __attribute__((weak_import));
+
+static IMP pt_get_method_imp_common(Class cls, __unsafe_unretained id obj, SEL name, BOOL isObjectForm, const void *caller) {
     int is_sys_caller = -1;
-    if (pt_is_bypass_enabled()) {
+    if (cls != Nil && pt_is_bypass_enabled()) {
         BOOL isMeta = class_isMetaClass(cls);
         if (pt_is_hidden_post13_7_method(cls, name, isMeta) ||
             pt_is_hidden_macos_only_method(cls, name, isMeta)) {
@@ -2812,8 +2373,10 @@ static IMP pt_class_getMethodImplementation(Class cls, SEL name) {
             }
         }
     }
-    IMP imp = class_getMethodImplementation(cls, name);
-    if (imp != NULL && pt_is_bypass_enabled()) {
+    IMP imp = isObjectForm
+        ? ((&pt_orig_object_getMethodImplementation != NULL) ? pt_orig_object_getMethodImplementation(obj, name) : NULL)
+        : class_getMethodImplementation(cls, name);
+    if (imp != NULL && cls != Nil && pt_is_bypass_enabled()) {
         if (is_sys_caller < 0) {
             is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
         }
@@ -2828,39 +2391,19 @@ static IMP pt_class_getMethodImplementation(Class cls, SEL name) {
     return imp;
 }
 
-extern IMP pt_orig_object_getMethodImplementation(__unsafe_unretained id obj, SEL name) __asm__("_object_getMethodImplementation") __attribute__((weak_import));
+static IMP pt_class_getMethodImplementation(Class cls, SEL name) {
+    if (!pt_is_valid_user_pointer((__bridge const void *)cls) ||
+        !pt_is_valid_user_pointer((const void *)name)) {
+        return NULL;
+    }
+    return pt_get_method_imp_common(cls, nil, name, NO, __builtin_return_address(0));
+}
 
 static IMP pt_object_getMethodImplementation(__unsafe_unretained id obj, SEL name) {
     if (obj == nil || !pt_is_valid_user_pointer((const void *)name)) {
         return (&pt_orig_object_getMethodImplementation != NULL) ? pt_orig_object_getMethodImplementation(obj, name) : NULL;
     }
-    const void *caller = __builtin_return_address(0);
-    Class cls = object_getClass(obj);
-    int is_sys_caller = -1;
-    if (cls != Nil && pt_is_bypass_enabled()) {
-        BOOL isMeta = class_isMetaClass(cls);
-        if (pt_is_hidden_post13_7_method(cls, name, isMeta) ||
-            pt_is_hidden_macos_only_method(cls, name, isMeta)) {
-            is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
-            if (is_sys_caller == 0) {
-                return class_getMethodImplementation(cls, sel_registerName("__pt_ps_nonexistent_sel_lookup__"));
-            }
-        }
-    }
-    IMP imp = (&pt_orig_object_getMethodImplementation != NULL) ? pt_orig_object_getMethodImplementation(obj, name) : NULL;
-    if (imp != NULL && cls != Nil && pt_is_bypass_enabled()) {
-        if (is_sys_caller < 0) {
-            is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
-        }
-        if (is_sys_caller == 0) {
-            Method m = class_getInstanceMethod(cls, name);
-            if (m != NULL && pt_is_playtools_injected_method(m, name)) {
-                return class_getMethodImplementation(cls, sel_registerName("__pt_ps_nonexistent_sel_lookup__"));
-            }
-            return pt_resolve_guest_visible_swizzled_imp(m, imp);
-        }
-    }
-    return imp;
+    return pt_get_method_imp_common(object_getClass(obj), obj, name, YES, __builtin_return_address(0));
 }
 
 static Method *pt_class_copyMethodList(Class cls, unsigned int *outCount) {
@@ -2883,18 +2426,7 @@ static Method *pt_class_copyMethodList(Class cls, unsigned int *outCount) {
             }
             methods[writeIdx++] = m;
         }
-        if (writeIdx == 0) {
-            free(methods);
-            if (outCount != NULL) {
-                *outCount = 0;
-            }
-            return NULL;
-        }
-        methods[writeIdx] = NULL;
-        if (outCount != NULL) {
-            *outCount = writeIdx;
-        }
-        return methods;
+        PT_FINISH_COMPACTED_LIST(methods, writeIdx, outCount, NULL);
     }
     if (outCount != NULL) {
         *outCount = count;
@@ -2964,14 +2496,76 @@ __attribute__((visibility("hidden"))) BOOL pt_is_msg_forward_imp(IMP imp) {
     if (stripped == pt_strip_code_ptr((const void *)&_objc_msgForward)) {
         return YES;
     }
-#if !defined(__arm64__) && !defined(__aarch64__)
-    if (stripped == pt_strip_code_ptr((const void *)&_objc_msgForward_stret)) {
-        return YES;
-    }
-#endif
     if (s_nsobject_notFoundIMP != NULL &&
         stripped == pt_strip_code_ptr((const void *)s_nsobject_notFoundIMP)) {
         return YES;
+    }
+    return NO;
+}
+
+static const void *pt_resolve_effective_cloaked_orig(Method m,
+                                                      const void *cloaked_orig,
+                                                      BOOL already_checked_backup,
+                                                      Method backup_m,
+                                                      IMP *io_hook_imp,
+                                                      IMP *io_backup_orig) {
+    const void *effective = cloaked_orig;
+    if (already_checked_backup ||
+        pt_lookup_swizzled_method_backup(m, &backup_m, io_hook_imp, io_backup_orig)) {
+        if (backup_m != NULL) {
+            IMP cur_bk = method_getImplementation(backup_m);
+            if (cur_bk != NULL && !pt_is_msg_forward_imp(cur_bk)) {
+                effective = (const void *)cur_bk;
+            }
+        }
+    }
+    return effective;
+}
+
+// Returns YES if caller should return `*out_ret` immediately; otherwise caller mutates with `*out_new_imp`
+// and if `*out_return_prev` is YES returns `*out_prev_ret` instead of the raw setter return value.
+static BOOL pt_prepare_protected_method_mutation(Method m,
+                                                 IMP imp,
+                                                 IMP *out_ret,
+                                                 IMP *out_new_imp,
+                                                 BOOL *out_return_prev,
+                                                 IMP *out_prev_ret) {
+    *out_new_imp = imp;
+    *out_return_prev = NO;
+    IMP cur = method_getImplementation(m);
+    BOOL isMsgForward = pt_is_msg_forward_imp(imp);
+    Method backup_m = NULL;
+    IMP hook_imp = NULL;
+    IMP backup_orig = NULL;
+    BOOL has_backup = (cur != NULL) && pt_lookup_swizzled_method_backup(m, &backup_m, &hook_imp, &backup_orig);
+    if (!isMsgForward &&
+        has_backup &&
+        backup_m != NULL &&
+        hook_imp != NULL &&
+        pt_strip_code_ptr((const void *)cur) == pt_strip_code_ptr((const void *)hook_imp)) {
+        IMP prev_backup = method_setImplementation(backup_m, imp);
+        *out_ret = prev_backup ?: backup_orig;
+        return YES;
+    }
+    const void *cloaked_orig = (cur != NULL) ? pt_lookup_swizzled_raw_orig_imp((const void *)cur) : NULL;
+    if (cloaked_orig != NULL) {
+        IMP effective_orig = (IMP)pt_resolve_effective_cloaked_orig(
+            m, cloaked_orig, backup_m != NULL, backup_m, &hook_imp, &backup_orig);
+        pt_record_protected_method(m, cur, effective_orig);
+        if (pt_strip_code_ptr((const void *)imp) == pt_strip_code_ptr((const void *)effective_orig)) {
+            *out_ret = effective_orig;
+            return YES;
+        }
+        *out_return_prev = YES;
+        *out_prev_ret = cur;
+        return NO;
+    }
+    IMP saved_hook = NULL;
+    IMP saved_orig = NULL;
+    if (pt_lookup_protected_method(m, &saved_hook, &saved_orig) &&
+        saved_hook != NULL &&
+        pt_strip_code_ptr((const void *)imp) == pt_strip_code_ptr((const void *)saved_orig)) {
+        *out_new_imp = saved_hook;
     }
     return NO;
 }
@@ -2980,54 +2574,25 @@ static IMP pt_method_setImplementation(Method m, IMP imp) {
     if (m == NULL || imp == NULL) {
         return NULL;
     }
+    IMP new_imp = imp;
     if (pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         SEL sel = method_getName(m);
         if (sel != NULL && pt_is_playtools_injected_method(m, sel)) {
             return NULL;
         }
-        IMP cur = method_getImplementation(m);
-        BOOL isMsgForward = pt_is_msg_forward_imp(imp);
-        Method backup_m = NULL;
-        IMP hook_imp = NULL;
-        IMP backup_orig = NULL;
-        if (!isMsgForward &&
-            cur != NULL &&
-            pt_lookup_swizzled_method_backup(m, &backup_m, &hook_imp, &backup_orig) &&
-            backup_m != NULL &&
-            hook_imp != NULL &&
-            pt_strip_code_ptr((const void *)cur) == pt_strip_code_ptr((const void *)hook_imp)) {
-            IMP prev_backup = method_setImplementation(backup_m, imp);
-            return prev_backup ?: backup_orig;
+        IMP quick_ret = NULL;
+        IMP prev_ret = NULL;
+        BOOL return_prev = NO;
+        if (pt_prepare_protected_method_mutation(m, imp, &quick_ret, &new_imp, &return_prev, &prev_ret)) {
+            return quick_ret;
         }
-        const void *cloaked_orig = (cur != NULL) ? pt_lookup_swizzled_raw_orig_imp((const void *)cur) : NULL;
-        if (cloaked_orig != NULL) {
-            IMP effective_orig = (IMP)cloaked_orig;
-            if (backup_m != NULL ||
-                pt_lookup_swizzled_method_backup(m, &backup_m, &hook_imp, &backup_orig)) {
-                if (backup_m != NULL) {
-                    IMP cur_backup = method_getImplementation(backup_m);
-                    if (cur_backup != NULL && !pt_is_msg_forward_imp(cur_backup)) {
-                        effective_orig = cur_backup;
-                    }
-                }
-            }
-            pt_record_protected_method(m, cur, effective_orig);
-            if (pt_strip_code_ptr((const void *)imp) == pt_strip_code_ptr((const void *)effective_orig)) {
-                return effective_orig;
-            }
-            (void)method_setImplementation(m, imp);
-            return cur;
-        }
-        IMP saved_hook = NULL;
-        IMP saved_orig = NULL;
-        if (pt_lookup_protected_method(m, &saved_hook, &saved_orig) &&
-            saved_hook != NULL &&
-            pt_strip_code_ptr((const void *)imp) == pt_strip_code_ptr((const void *)saved_orig)) {
-            return method_setImplementation(m, saved_hook);
+        if (return_prev) {
+            (void)method_setImplementation(m, new_imp);
+            return prev_ret;
         }
     }
-    return method_setImplementation(m, imp);
+    return method_setImplementation(m, new_imp);
 }
 
 static IMP pt_class_replaceMethod(Class cls, SEL name, IMP imp, const char *types) {
@@ -3036,6 +2601,7 @@ static IMP pt_class_replaceMethod(Class cls, SEL name, IMP imp, const char *type
         !pt_is_valid_user_pointer((const void *)name)) {
         return NULL;
     }
+    IMP new_imp = imp;
     if (pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         Method m = class_getInstanceMethod(cls, name);
@@ -3045,61 +2611,58 @@ static IMP pt_class_replaceMethod(Class cls, SEL name, IMP imp, const char *type
         Class superCls = class_getSuperclass(cls);
         Method superM = (superCls != Nil) ? class_getInstanceMethod(superCls, name) : NULL;
         if (m != NULL && m != superM) {
-            IMP cur = method_getImplementation(m);
-            BOOL isMsgForward = pt_is_msg_forward_imp(imp);
-            Method backup_m = NULL;
-            IMP hook_imp = NULL;
-            IMP backup_orig = NULL;
-            if (!isMsgForward &&
-                cur != NULL &&
-                pt_lookup_swizzled_method_backup(m, &backup_m, &hook_imp, &backup_orig) &&
-                backup_m != NULL &&
-                hook_imp != NULL &&
-                pt_strip_code_ptr((const void *)cur) == pt_strip_code_ptr((const void *)hook_imp)) {
-                IMP prev_backup = method_setImplementation(backup_m, imp);
-                return prev_backup ?: backup_orig;
+            IMP quick_ret = NULL;
+            IMP prev_ret = NULL;
+            BOOL return_prev = NO;
+            if (pt_prepare_protected_method_mutation(m, imp, &quick_ret, &new_imp, &return_prev, &prev_ret)) {
+                return quick_ret;
             }
-            const void *cloaked_orig = (cur != NULL) ? pt_lookup_swizzled_raw_orig_imp((const void *)cur) : NULL;
-            if (cloaked_orig != NULL) {
-                IMP effective_orig = (IMP)cloaked_orig;
-                if (backup_m != NULL ||
-                    pt_lookup_swizzled_method_backup(m, &backup_m, &hook_imp, &backup_orig)) {
-                    if (backup_m != NULL) {
-                        IMP cur_backup = method_getImplementation(backup_m);
-                        if (cur_backup != NULL && !pt_is_msg_forward_imp(cur_backup)) {
-                            effective_orig = cur_backup;
-                        }
-                    }
-                }
-                pt_record_protected_method(m, cur, effective_orig);
-                if (pt_strip_code_ptr((const void *)imp) == pt_strip_code_ptr((const void *)effective_orig)) {
-                    return effective_orig;
-                }
-                (void)class_replaceMethod(cls, name, imp, types);
-                return cur;
-            }
-            IMP saved_hook = NULL;
-            IMP saved_orig = NULL;
-            if (pt_lookup_protected_method(m, &saved_hook, &saved_orig) &&
-                saved_hook != NULL &&
-                pt_strip_code_ptr((const void *)imp) == pt_strip_code_ptr((const void *)saved_orig)) {
-                return class_replaceMethod(cls, name, saved_hook, types);
+            if (return_prev) {
+                (void)class_replaceMethod(cls, name, new_imp, types);
+                return prev_ret;
             }
         }
     }
-    return class_replaceMethod(cls, name, imp, types);
+    return class_replaceMethod(cls, name, new_imp, types);
+}
+
+static void pt_exchange_try_redirect_backup(Method m, Method *eff, IMP *imp, BOOL other_is_msg_fwd) {
+    Method backup = NULL;
+    IMP hook = NULL;
+    IMP backupOrig = NULL;
+    if (!other_is_msg_fwd &&
+        *imp != NULL &&
+        pt_lookup_swizzled_method_backup(m, &backup, &hook, &backupOrig) &&
+        backup != NULL && hook != NULL &&
+        pt_strip_code_ptr((const void *)*imp) == pt_strip_code_ptr((const void *)hook)) {
+        *eff = backup;
+        *imp = NULL;
+    }
+}
+
+static BOOL pt_exchange_check_cloaked_orig(Method m, Method eff, IMP imp, IMP other_imp, const void **out_orig) {
+    const void *orig = (imp != NULL) ? pt_lookup_swizzled_raw_orig_imp((const void *)imp) : NULL;
+    if (orig != NULL) {
+        Method bk = NULL;
+        IMP hook = NULL;
+        IMP bkOrig = NULL;
+        orig = pt_resolve_effective_cloaked_orig(m, orig, NO, bk, &hook, &bkOrig);
+        pt_record_protected_method(eff, imp, (IMP)orig);
+        if (other_imp != NULL && pt_strip_code_ptr((const void *)other_imp) == pt_strip_code_ptr(orig)) {
+            return NO;
+        }
+    }
+    *out_orig = orig;
+    return YES;
 }
 
 static void pt_method_exchangeImplementations(Method m1, Method m2) {
     if (m1 == NULL || m2 == NULL) {
         return;
     }
-    Method eff1 = m1;
-    Method eff2 = m2;
-    IMP imp1 = NULL;
-    IMP imp2 = NULL;
-    const void *orig1 = NULL;
-    const void *orig2 = NULL;
+    Method eff1 = m1, eff2 = m2;
+    IMP imp1 = NULL, imp2 = NULL;
+    const void *orig1 = NULL, *orig2 = NULL;
     BOOL appCaller = (pt_is_bypass_enabled() &&
                       !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
     if (appCaller) {
@@ -3111,58 +2674,13 @@ static void pt_method_exchangeImplementations(Method m1, Method m2) {
         }
         imp1 = method_getImplementation(m1);
         imp2 = method_getImplementation(m2);
-        Method backup1 = NULL, backup2 = NULL;
-        IMP hook1 = NULL, hook2 = NULL;
-        IMP backupOrig1 = NULL, backupOrig2 = NULL;
         BOOL imp1IsMsgFwd = pt_is_msg_forward_imp(imp1);
         BOOL imp2IsMsgFwd = pt_is_msg_forward_imp(imp2);
-        if (!imp2IsMsgFwd &&
-            imp1 != NULL &&
-            pt_lookup_swizzled_method_backup(m1, &backup1, &hook1, &backupOrig1) &&
-            backup1 != NULL && hook1 != NULL &&
-            pt_strip_code_ptr((const void *)imp1) == pt_strip_code_ptr((const void *)hook1)) {
-            eff1 = backup1;
-            imp1 = NULL;
-        }
-        if (!imp1IsMsgFwd &&
-            imp2 != NULL &&
-            pt_lookup_swizzled_method_backup(m2, &backup2, &hook2, &backupOrig2) &&
-            backup2 != NULL && hook2 != NULL &&
-            pt_strip_code_ptr((const void *)imp2) == pt_strip_code_ptr((const void *)hook2)) {
-            eff2 = backup2;
-            imp2 = NULL;
-        }
-        orig1 = (imp1 != NULL) ? pt_lookup_swizzled_raw_orig_imp((const void *)imp1) : NULL;
-        orig2 = (imp2 != NULL) ? pt_lookup_swizzled_raw_orig_imp((const void *)imp2) : NULL;
-        if (orig1 != NULL) {
-            if (backup1 != NULL ||
-                pt_lookup_swizzled_method_backup(m1, &backup1, &hook1, &backupOrig1)) {
-                if (backup1 != NULL) {
-                    IMP cur_bk1 = method_getImplementation(backup1);
-                    if (cur_bk1 != NULL && !pt_is_msg_forward_imp(cur_bk1)) {
-                        orig1 = (const void *)cur_bk1;
-                    }
-                }
-            }
-            pt_record_protected_method(eff1, imp1, (IMP)orig1);
-            if (imp2 != NULL && pt_strip_code_ptr((const void *)imp2) == pt_strip_code_ptr(orig1)) {
-                return;
-            }
-        }
-        if (orig2 != NULL) {
-            if (backup2 != NULL ||
-                pt_lookup_swizzled_method_backup(m2, &backup2, &hook2, &backupOrig2)) {
-                if (backup2 != NULL) {
-                    IMP cur_bk2 = method_getImplementation(backup2);
-                    if (cur_bk2 != NULL && !pt_is_msg_forward_imp(cur_bk2)) {
-                        orig2 = (const void *)cur_bk2;
-                    }
-                }
-            }
-            pt_record_protected_method(eff2, imp2, (IMP)orig2);
-            if (imp1 != NULL && pt_strip_code_ptr((const void *)imp1) == pt_strip_code_ptr(orig2)) {
-                return;
-            }
+        pt_exchange_try_redirect_backup(m1, &eff1, &imp1, imp2IsMsgFwd);
+        pt_exchange_try_redirect_backup(m2, &eff2, &imp2, imp1IsMsgFwd);
+        if (!pt_exchange_check_cloaked_orig(m1, eff1, imp1, imp2, &orig1) ||
+            !pt_exchange_check_cloaked_orig(m2, eff2, imp2, imp1, &orig2)) {
+            return;
         }
     }
     method_exchangeImplementations(eff1, eff2);
@@ -3180,18 +2698,12 @@ static BOOL pt_is_hidden_objc_ivar_type_str(const char *s) {
     if (s == NULL || s[0] == '\0') {
         return NO;
     }
-    return (strstr(s, "UINS") != NULL ||
-            strstr(s, "NSWindow") != NULL ||
-            strstr(s, "NSView") != NULL ||
-            strstr(s, "NSApplication") != NULL ||
-            strstr(s, "NSMenu") != NULL ||
-            strstr(s, "NSToolbar") != NULL ||
-            strstr(s, "NSTouchBar") != NULL ||
-            strstr(s, "NSCursor") != NULL ||
-            strstr(s, "PlayTools") != NULL ||
-            strstr(s, "PlayCover") != NULL ||
-            strstr(s, "MacOver") != NULL ||
-            strstr(s, "AGXG") != NULL);
+    static const char *const kTypeTokens[] = {
+        "UINS", "NSWindow", "NSView", "NSApplication", "NSMenu",
+        "NSToolbar", "NSTouchBar", "NSCursor", "PlayTools",
+        "PlayCover", "MacOver", "AGXG"
+    };
+    return pt_cstr_has_any_substr(s, kTypeTokens, sizeof(kTypeTokens) / sizeof(kTypeTokens[0]));
 }
 
 static BOOL pt_is_class_in_app_bundle(Class cls) {
@@ -3236,34 +2748,22 @@ static BOOL pt_ivar_is_inherited_from_non_app_class(Class cls, const char *name,
 
 static BOOL pt_is_hidden_objc_ivar(Ivar ivar, const char *ivarName) {
     const char *name = (ivarName != NULL) ? ivarName : ((ivar != NULL) ? ivar_getName(ivar) : NULL);
+    static const char *const kIvarSubstrs[] = {
+        "UINS", "NSWindow", "NSMenu", "NSToolbar", "NSTouchBar", "NSCursor",
+        "PlayTools", "PlayCover", "MacOver", "MacCatalyst", "macCatalyst", "iOSAppOnMac"
+    };
     if (name != NULL &&
-        (strstr(name, "UINS") != NULL ||
-         PT_HAS_PREFIX_LIT(name, "_uins") ||
-         strstr(name, "NSWindow") != NULL ||
-         strstr(name, "NSMenu") != NULL ||
-         strstr(name, "NSToolbar") != NULL ||
-         strstr(name, "NSTouchBar") != NULL ||
-         strstr(name, "NSCursor") != NULL ||
-         strstr(name, "PlayTools") != NULL ||
-         strstr(name, "PlayCover") != NULL ||
-         strstr(name, "MacOver") != NULL ||
-         strstr(name, "MacCatalyst") != NULL ||
-         strstr(name, "macCatalyst") != NULL ||
-         strstr(name, "iOSAppOnMac") != NULL)) {
+        (PT_HAS_PREFIX_LIT(name, "_uins") ||
+         pt_cstr_has_any_substr(name, kIvarSubstrs, sizeof(kIvarSubstrs) / sizeof(kIvarSubstrs[0])))) {
         return YES;
     }
     const char *enc = (ivar != NULL) ? ivar_getTypeEncoding(ivar) : NULL;
-    if (enc != NULL && pt_is_hidden_objc_ivar_type_str(enc)) {
-        return YES;
-    }
-    return NO;
+    return (enc != NULL && pt_is_hidden_objc_ivar_type_str(enc));
 }
 
 static Ivar *pt_class_copyIvarList(Class cls, unsigned int *outCount) {
     if (!pt_is_valid_user_pointer((__bridge const void *)cls)) {
-        if (outCount != NULL) {
-            *outCount = 0;
-        }
+        if (outCount != NULL) *outCount = 0;
         return NULL;
     }
     unsigned int count = 0;
@@ -3279,18 +2779,7 @@ static Ivar *pt_class_copyIvarList(Class cls, unsigned int *outCount) {
             }
             ivars[writeIdx++] = iv;
         }
-        if (writeIdx == 0) {
-            free(ivars);
-            if (outCount != NULL) {
-                *outCount = 0;
-            }
-            return NULL;
-        }
-        ivars[writeIdx] = NULL;
-        if (outCount != NULL) {
-            *outCount = writeIdx;
-        }
-        return ivars;
+        PT_FINISH_COMPACTED_LIST(ivars, writeIdx, outCount, NULL);
     }
     if (outCount != NULL) {
         *outCount = count;
@@ -3298,34 +2787,27 @@ static Ivar *pt_class_copyIvarList(Class cls, unsigned int *outCount) {
     return ivars;
 }
 
-static Ivar pt_class_getInstanceVariable(Class cls, const char *name) {
+static Ivar pt_class_get_ivar_common(Class cls, const char *name, BOOL isClassVar, const void *caller) {
     if (!pt_is_valid_user_pointer((__bridge const void *)cls) ||
         !pt_is_valid_user_pointer(name)) {
         return NULL;
     }
-    Ivar iv = class_getInstanceVariable(cls, name);
+    Ivar iv = isClassVar ? class_getClassVariable(cls, name) : class_getInstanceVariable(cls, name);
     if (iv != NULL && pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_ivar_is_inherited_from_non_app_class(cls, name, iv, NO) &&
+        !pt_is_effective_system_or_playtools_caller(caller) &&
+        pt_ivar_is_inherited_from_non_app_class(cls, name, iv, isClassVar) &&
         pt_is_hidden_objc_ivar(iv, name)) {
         return NULL;
     }
     return iv;
 }
 
+static Ivar pt_class_getInstanceVariable(Class cls, const char *name) {
+    return pt_class_get_ivar_common(cls, name, NO, __builtin_return_address(0));
+}
+
 static Ivar pt_class_getClassVariable(Class cls, const char *name) {
-    if (!pt_is_valid_user_pointer((__bridge const void *)cls) ||
-        !pt_is_valid_user_pointer(name)) {
-        return NULL;
-    }
-    Ivar iv = class_getClassVariable(cls, name);
-    if (iv != NULL && pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_ivar_is_inherited_from_non_app_class(cls, name, iv, YES) &&
-        pt_is_hidden_objc_ivar(iv, name)) {
-        return NULL;
-    }
-    return iv;
+    return pt_class_get_ivar_common(cls, name, YES, __builtin_return_address(0));
 }
 
 static const char *pt_ivar_getTypeEncoding(Ivar v) {
@@ -3403,18 +2885,7 @@ static objc_property_t *pt_class_copyPropertyList(Class cls, unsigned int *outCo
             }
             props[writeIdx++] = p;
         }
-        if (writeIdx == 0) {
-            free(props);
-            if (outCount != NULL) {
-                *outCount = 0;
-            }
-            return NULL;
-        }
-        props[writeIdx] = NULL;
-        if (outCount != NULL) {
-            *outCount = writeIdx;
-        }
-        return props;
+        PT_FINISH_COMPACTED_LIST(props, writeIdx, outCount, NULL);
     }
     if (outCount != NULL) {
         *outCount = count;
@@ -3559,6 +3030,19 @@ static Class pt_visible_superclass_without_name_lookup(Class cls) {
     return (nsObj != NULL) ? (__bridge Class)nsObj : cls;
 }
 
+static const void *pt_cloak_hidden_obj_class(__unsafe_unretained id obj, Class cls, BOOL no_name_lookup) {
+    if (class_isMetaClass(cls)) {
+        Class target = (__bridge Class)(__bridge const void *)obj;
+        Class vis = no_name_lookup
+            ? pt_visible_superclass_without_name_lookup(target)
+            : pt_visible_superclass_for_hidden_class(target);
+        return (__bridge const void *)((vis != Nil) ? object_getClass((__bridge id)(__bridge const void *)vis) : cls);
+    }
+    return (__bridge const void *)(no_name_lookup
+        ? pt_visible_superclass_without_name_lookup(cls)
+        : pt_visible_superclass_for_hidden_class(cls));
+}
+
 static const void *pt_object_getClass(__unsafe_unretained id obj) {
     if (obj == nil) {
         return NULL;
@@ -3581,18 +3065,12 @@ static const void *pt_object_getClass(__unsafe_unretained id obj) {
         BOOL is_swift_pi = (swift_pi != NULL && cls_ptr == swift_pi && pt_is_compat13_7_active());
         BOOL is_pt_cls = (!is_swift_pi &&
                           (pt_is_address_in_playtools(cls_ptr) || pt_is_hidden_runtime_class_ptr(cls_ptr)));
-        if (is_swift_pi || is_pt_cls) {
-            if (!pt_is_effective_system_or_playtools_caller(caller)) {
-                if (is_swift_pi) {
-                    const void *ns_pi = atomic_load_explicit(&s_cached_ns_pi_cls_ptr, memory_order_acquire);
-                    return (ns_pi != NULL) ? ns_pi : cls_ptr;
-                }
-                if (class_isMetaClass(cls)) {
-                    Class vis = pt_visible_superclass_without_name_lookup((__bridge Class)(__bridge const void *)obj);
-                    return (__bridge const void *)((vis != Nil) ? object_getClass((__bridge id)(__bridge const void *)vis) : cls);
-                }
-                return (__bridge const void *)pt_visible_superclass_without_name_lookup(cls);
+        if ((is_swift_pi || is_pt_cls) && !pt_is_effective_system_or_playtools_caller(caller)) {
+            if (is_swift_pi) {
+                const void *ns_pi = atomic_load_explicit(&s_cached_ns_pi_cls_ptr, memory_order_acquire);
+                return (ns_pi != NULL) ? ns_pi : cls_ptr;
             }
+            return pt_cloak_hidden_obj_class(obj, cls, YES);
         }
         return cls_ptr;
     }
@@ -3602,23 +3080,18 @@ static const void *pt_object_getClass(__unsafe_unretained id obj) {
         return (__bridge const void *)cls;
     }
     if (pt_is_hidden_runtime_class_ptr((__bridge const void *)cls)) {
-        if (class_isMetaClass(cls)) {
-            Class vis = pt_visible_superclass_for_hidden_class((__bridge Class)(__bridge const void *)obj);
-            return (__bridge const void *)((vis != Nil) ? object_getClass((__bridge id)(__bridge const void *)vis) : cls);
-        }
-        return (__bridge const void *)pt_visible_superclass_for_hidden_class(cls);
+        return pt_cloak_hidden_obj_class(obj, cls, NO);
     }
     const char *cname = class_getName(cls);
     if (cname == NULL || !pt_is_fast_cloakable_class_name(cname)) {
         pt_vis_cls_fast_cache_store_uncloaked(cls, vis_slot, vis_tag);
         return (__bridge const void *)cls;
     }
-    if (cname[0] == 'A' && cname[1] == 'G' && cname[2] == 'X') {
+    if (cname[0] == 'A' && cname[1] == 'G' && cname[2] == 'X' &&
+        pt_parse_agx_gpu_class_name(cname, NULL, NULL)) {
         // Record AGX class virtualization mapping so NSClassFromString stays consistent.
-        if (pt_parse_agx_gpu_class_name(cname, NULL, NULL)) {
-            (void)pt_virtualize_agx_class_name(cname, cls);
-            return (__bridge const void *)cls;
-        }
+        (void)pt_virtualize_agx_class_name(cname, cls);
+        return (__bridge const void *)cls;
     }
     if (cname[0] == '_' && cname[1] == 'N' &&
         pt_is_compat13_7_active() &&
@@ -3628,11 +3101,7 @@ static const void *pt_object_getClass(__unsafe_unretained id obj) {
     if (pt_is_hidden_playtools_class_name(cname) ||
         pt_is_registered_hidden_class(cname) ||
         pt_is_class_in_hidden_image(cls)) {
-        if (class_isMetaClass(cls)) {
-            Class vis = pt_visible_superclass_for_hidden_class((__bridge Class)(__bridge const void *)obj);
-            return (__bridge const void *)((vis != Nil) ? object_getClass((__bridge id)(__bridge const void *)vis) : cls);
-        }
-        return (__bridge const void *)pt_visible_superclass_for_hidden_class(cls);
+        return pt_cloak_hidden_obj_class(obj, cls, NO);
     }
     pt_vis_cls_fast_cache_store_uncloaked(cls, vis_slot, vis_tag);
     return (__bridge const void *)cls;
@@ -3713,207 +3182,127 @@ static NSString *pt_NSStringFromClass(Class aClass) {
 extern int32_t NSVersionOfRunTimeLibrary(const char *libraryName);
 extern int32_t NSVersionOfLinkTimeLibrary(const char *libraryName);
 
-static int32_t pt_compat13_library_version(const char *libraryName) {
+static int32_t pt_spoofed_short_library_version_if_needed(const char *libraryName, int32_t orig) {
     if (libraryName == NULL || libraryName[0] == '\0') {
-        return -1;
+        return orig;
     }
-    if (strcmp(libraryName, "Foundation") == 0 || strcmp(libraryName, "CoreFoundation") == 0) {
-        return (1677 << 16) | (104 << 8);
+    uint32_t clamp = pt_get_compat_version_clamp();
+    BOOL is13 = (clamp == 0x000D0700U);
+    BOOL is18 = (clamp == 0x00120300U);
+    if (!is13 && !is18) {
+        return orig;
     }
-    if (strcmp(libraryName, "UIKit") == 0 || strcmp(libraryName, "UIKitCore") == 0) {
-        return (3698 << 16) | (54 << 8);
+    static const struct {
+        const char *name;
+        int32_t v13;
+        int32_t v18;
+    } kLibVersions[] = {
+        { "Foundation", (1677 << 16) | (104 << 8), (3339 << 16) },
+        { "CoreFoundation", (1677 << 16) | (104 << 8), (3339 << 16) },
+        { "UIKit", (3698 << 16) | (54 << 8), (8315 << 16) },
+        { "UIKitCore", (3698 << 16) | (54 << 8), (8315 << 16) },
+        { "WebKit", (609 << 16) | (4 << 8), -1 },
+        { "JavaScriptCore", (609 << 16) | (4 << 8), -1 },
+        { "CFNetwork", (1128 << 16), -1 },
+        { "CoreGraphics", (1355 << 16) | (13 << 8), -1 },
+        { "QuartzCore", (841 << 16) | (20 << 8), -1 },
+        { "Metal", (212 << 16) | (7 << 8), -1 },
+        { "CoreMotion", (2418 << 16) | (2 << 8), -1 },
+        { "AVFoundation", (1800 << 16) | (12 << 8), -1 },
+        { "Security", (59306 << 16) | (140 << 8), -1 },
+        { "System", (1281 << 16) | (100 << 8), (1351 << 16) },
+        { "libSystem.B", (1281 << 16) | (100 << 8), (1351 << 16) },
+        { "objc", (781 << 16) | (2 << 8), (940 << 16) },
+        { "libobjc.A", (781 << 16) | (2 << 8), (940 << 16) },
+        { "Photos", (161 << 16), -1 },
+        { "GameController", (101 << 16), -1 },
+        { "SwiftUI", (1403 << 16), -1 },
+        { "CoreLocation", (2400 << 16), -1 },
+        { "CoreText", (644 << 16), -1 },
+        { "CoreImage", (940 << 16), -1 },
+        { "ImageIO", (1972 << 16), -1 },
+        { "Network", (1880 << 16), -1 },
+        { "CoreAudio", (1104 << 16), -1 },
+        { "AudioToolbox", (1104 << 16), -1 },
+        { "CoreBluetooth", (1256 << 16), -1 },
+        { "StoreKit", (379 << 16), -1 },
+        { "dispatch", (1173 << 16) | (100 << 8), -1 },
+        { "libdispatch", (1173 << 16) | (100 << 8), -1 },
+        { "dyld", (750 << 16) | (6 << 8), (1260 << 16) },
+        { "libdyld", (750 << 16) | (6 << 8), (1260 << 16) },
+        { "swiftCore", (1103 << 16) | (8 << 8), -1 },
+        { "libswiftCore", (1103 << 16) | (8 << 8), -1 },
+        { "icucore", (64200 << 16) | (1 << 8), -1 },
+        { "libicucore.A", (64200 << 16) | (1 << 8), -1 },
+    };
+    for (size_t i = 0; i < sizeof(kLibVersions) / sizeof(kLibVersions[0]); i++) {
+        if (strcmp(libraryName, kLibVersions[i].name) == 0) {
+            int32_t v = is13 ? kLibVersions[i].v13 : kLibVersions[i].v18;
+            return (v != -1) ? v : orig;
+        }
     }
-    if (strcmp(libraryName, "WebKit") == 0 || strcmp(libraryName, "JavaScriptCore") == 0) {
-        return (609 << 16) | (4 << 8);
-    }
-    if (strcmp(libraryName, "CFNetwork") == 0) {
-        return (1128 << 16);
-    }
-    if (strcmp(libraryName, "CoreGraphics") == 0) {
-        return (1355 << 16) | (13 << 8);
-    }
-    if (strcmp(libraryName, "QuartzCore") == 0) {
-        return (841 << 16) | (20 << 8);
-    }
-    if (strcmp(libraryName, "Metal") == 0) {
-        return (212 << 16) | (7 << 8);
-    }
-    if (strcmp(libraryName, "CoreMotion") == 0) {
-        return (2418 << 16) | (2 << 8);
-    }
-    if (strcmp(libraryName, "AVFoundation") == 0) {
-        return (1800 << 16) | (12 << 8);
-    }
-    if (strcmp(libraryName, "Security") == 0) {
-        return (59306 << 16) | (140 << 8);
-    }
-    if (strcmp(libraryName, "System") == 0 || strcmp(libraryName, "libSystem.B") == 0) {
-        return (1281 << 16) | (100 << 8);
-    }
-    if (strcmp(libraryName, "objc") == 0 || strcmp(libraryName, "libobjc.A") == 0) {
-        return (781 << 16) | (2 << 8);
-    }
-    if (strcmp(libraryName, "Photos") == 0) {
-        return (161 << 16);
-    }
-    if (strcmp(libraryName, "GameController") == 0) {
-        return (101 << 16);
-    }
-    if (strcmp(libraryName, "SwiftUI") == 0) {
-        return (1403 << 16);
-    }
-    if (strcmp(libraryName, "CoreLocation") == 0) {
-        return (2400 << 16);
-    }
-    if (strcmp(libraryName, "CoreText") == 0) {
-        return (644 << 16);
-    }
-    if (strcmp(libraryName, "CoreImage") == 0) {
-        return (940 << 16);
-    }
-    if (strcmp(libraryName, "ImageIO") == 0) {
-        return (1972 << 16);
-    }
-    if (strcmp(libraryName, "Network") == 0) {
-        return (1880 << 16);
-    }
-    if (strcmp(libraryName, "CoreAudio") == 0 || strcmp(libraryName, "AudioToolbox") == 0) {
-        return (1104 << 16);
-    }
-    if (strcmp(libraryName, "CoreBluetooth") == 0) {
-        return (1256 << 16);
-    }
-    if (strcmp(libraryName, "StoreKit") == 0) {
-        return (379 << 16);
-    }
-    if (strcmp(libraryName, "dispatch") == 0 || strcmp(libraryName, "libdispatch") == 0) {
-        return (1173 << 16) | (100 << 8);
-    }
-    if (strcmp(libraryName, "dyld") == 0 || strcmp(libraryName, "libdyld") == 0) {
-        return (750 << 16) | (6 << 8);
-    }
-    if (strcmp(libraryName, "swiftCore") == 0 || strcmp(libraryName, "libswiftCore") == 0) {
-        return (1103 << 16) | (8 << 8);
-    }
-    if (strcmp(libraryName, "icucore") == 0 || strcmp(libraryName, "libicucore.A") == 0) {
-        return (64200 << 16) | (1 << 8);
-    }
-    return -1;
-}
-
-static int32_t pt_compat18_library_version(const char *libraryName) {
-    if (libraryName == NULL || libraryName[0] == '\0') {
-        return -1;
-    }
-    if (strcmp(libraryName, "Foundation") == 0 || strcmp(libraryName, "CoreFoundation") == 0) {
-        return (3339 << 16);
-    }
-    if (strcmp(libraryName, "UIKit") == 0 || strcmp(libraryName, "UIKitCore") == 0) {
-        return (8315 << 16);
-    }
-    if (strcmp(libraryName, "System") == 0 || strcmp(libraryName, "libSystem.B") == 0) {
-        return (1351 << 16);
-    }
-    if (strcmp(libraryName, "objc") == 0 || strcmp(libraryName, "libobjc.A") == 0) {
-        return (940 << 16);
-    }
-    if (strcmp(libraryName, "dyld") == 0 || strcmp(libraryName, "libdyld") == 0) {
-        return (1260 << 16);
-    }
-    return -1;
+    return orig;
 }
 
 static BOOL pt_is_hidden_short_library_name(const char *libraryName) {
     if (libraryName == NULL || libraryName[0] == '\0') {
         return NO;
     }
+    static const char *const kHiddenSubstrs[] = { "PlayTools", "AKInterface", "UserPlugins" };
+    static const char *const kHiddenExact[] = {
+        "Rosetta", "libRosetta", "oah", "liboah", "UniversalAccess", "SMC"
+    };
+    static const char *const kCompat13Exact[] = {
+        "swift_Concurrency", "libswift_Concurrency",
+        "swift_StringProcessing", "libswift_StringProcessing"
+    };
     if (pt_is_registered_hidden_module(libraryName) ||
-        strstr(libraryName, "PlayTools") != NULL ||
-        strstr(libraryName, "AKInterface") != NULL ||
-        strstr(libraryName, "UserPlugins") != NULL ||
+        pt_cstr_has_any_substr(libraryName, kHiddenSubstrs, sizeof(kHiddenSubstrs) / sizeof(kHiddenSubstrs[0])) ||
         PT_HAS_PREFIX_LIT(libraryName, "AGXMetal") ||
-        strcmp(libraryName, "Rosetta") == 0 ||
-        strcmp(libraryName, "libRosetta") == 0 ||
-        strcmp(libraryName, "oah") == 0 ||
-        strcmp(libraryName, "liboah") == 0 ||
-        strcmp(libraryName, "UniversalAccess") == 0 ||
-        strcmp(libraryName, "SMC") == 0) {
-        return YES;
-    }
-    if (pt_is_compat13_7_active() &&
-        (strcmp(libraryName, "swift_Concurrency") == 0 ||
-         strcmp(libraryName, "libswift_Concurrency") == 0 ||
-         strcmp(libraryName, "swift_StringProcessing") == 0 ||
-         strcmp(libraryName, "libswift_StringProcessing") == 0)) {
+        pt_cstr_in_list(libraryName, kHiddenExact, sizeof(kHiddenExact) / sizeof(kHiddenExact[0])) ||
+        (pt_is_compat13_7_active() &&
+         pt_cstr_in_list(libraryName, kCompat13Exact, sizeof(kCompat13Exact) / sizeof(kCompat13Exact[0])))) {
         return YES;
     }
     char fwPath[256];
     int n = snprintf(fwPath, sizeof(fwPath), "/%s.framework/%s", libraryName, libraryName);
-    if (n > 0 && (size_t)n < sizeof(fwPath)) {
-        if (pt_is_macos_only_framework_path(fwPath) ||
-            pt_is_post13_7_hidden_framework_path(fwPath)) {
-            return YES;
-        }
+    if (n > 0 && (size_t)n < sizeof(fwPath) &&
+        (pt_is_macos_only_framework_path(fwPath) || pt_is_post13_7_hidden_framework_path(fwPath))) {
+        return YES;
     }
-    n = snprintf(fwPath, sizeof(fwPath), "/usr/lib/%s.dylib", libraryName);
-    if (n > 0 && (size_t)n < sizeof(fwPath)) {
-        if (pt_is_hidden_dyld_image_name(fwPath) ||
-            pt_is_post13_7_hidden_framework_path(fwPath)) {
-            return YES;
-        }
-    }
-    n = snprintf(fwPath, sizeof(fwPath), "/usr/lib/lib%s.dylib", libraryName);
-    if (n > 0 && (size_t)n < sizeof(fwPath)) {
-        if (pt_is_hidden_dyld_image_name(fwPath) ||
-            pt_is_post13_7_hidden_framework_path(fwPath)) {
+    static const char *const kLibFmts[] = { "/usr/lib/%s.dylib", "/usr/lib/lib%s.dylib" };
+    for (size_t i = 0; i < sizeof(kLibFmts) / sizeof(kLibFmts[0]); i++) {
+        n = snprintf(fwPath, sizeof(fwPath), kLibFmts[i], libraryName);
+        if (n > 0 && (size_t)n < sizeof(fwPath) &&
+            (pt_is_hidden_dyld_image_name(fwPath) || pt_is_post13_7_hidden_framework_path(fwPath))) {
             return YES;
         }
     }
     return NO;
 }
 
-static int32_t pt_spoofed_short_library_version_if_needed(const char *libraryName, int32_t orig) {
-    uint32_t clamp = pt_get_compat_version_clamp();
-    if (clamp == 0x000D0700U) {
-        int32_t spoofed = pt_compat13_library_version(libraryName);
-        if (spoofed != -1) {
-            return spoofed;
-        }
-    } else if (clamp == 0x00120300U) {
-        int32_t spoofed = pt_compat18_library_version(libraryName);
-        if (spoofed != -1) {
-            return spoofed;
-        }
+static int32_t pt_ns_version_of_library_common(const char *libraryName,
+                                               const void *caller,
+                                               int32_t (*orig_fn)(const char *)) {
+    BOOL appCaller = (libraryName != NULL &&
+                      pt_is_bypass_enabled() &&
+                      !pt_is_effective_system_or_playtools_caller(caller));
+    if (appCaller && pt_is_hidden_short_library_name(libraryName)) {
+        return -1;
+    }
+    int32_t orig = orig_fn(libraryName);
+    if (orig != -1 && appCaller) {
+        return pt_spoofed_short_library_version_if_needed(libraryName, orig);
     }
     return orig;
 }
 
 static int32_t pt_NSVersionOfRunTimeLibrary(const char *libraryName) {
-    BOOL appCaller = (libraryName != NULL &&
-                      pt_is_bypass_enabled() &&
-                      !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
-    if (appCaller && pt_is_hidden_short_library_name(libraryName)) {
-        return -1;
-    }
-    int32_t orig = NSVersionOfRunTimeLibrary(libraryName);
-    if (orig != -1 && appCaller) {
-        return pt_spoofed_short_library_version_if_needed(libraryName, orig);
-    }
-    return orig;
+    return pt_ns_version_of_library_common(libraryName, __builtin_return_address(0), NSVersionOfRunTimeLibrary);
 }
 
 static int32_t pt_NSVersionOfLinkTimeLibrary(const char *libraryName) {
-    BOOL appCaller = (libraryName != NULL &&
-                      pt_is_bypass_enabled() &&
-                      !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
-    if (appCaller && pt_is_hidden_short_library_name(libraryName)) {
-        return -1;
-    }
-    int32_t orig = NSVersionOfLinkTimeLibrary(libraryName);
-    if (orig != -1 && appCaller) {
-        return pt_spoofed_short_library_version_if_needed(libraryName, orig);
-    }
-    return orig;
+    return pt_ns_version_of_library_common(libraryName, __builtin_return_address(0), NSVersionOfLinkTimeLibrary);
 }
 #pragma clang diagnostic pop
 
@@ -4091,6 +3480,24 @@ static BOOL pt_can_safely_apply_backup_code_signature(const struct mach_header_6
     return YES;
 }
 
+static BOOL pt_copy_lc_str_from_cmd(const struct load_command *lc,
+                                    size_t min_hdr_size,
+                                    uint32_t str_offset,
+                                    char *out_buf,
+                                    size_t out_cap) {
+    if (lc->cmdsize < min_hdr_size || str_offset < min_hdr_size || str_offset >= lc->cmdsize) {
+        return NO;
+    }
+    size_t maxn = lc->cmdsize - str_offset;
+    size_t slen = strnlen((const char *)lc + str_offset, maxn);
+    if (slen >= out_cap) {
+        return NO;
+    }
+    memcpy(out_buf, (const char *)lc + str_offset, slen);
+    out_buf[slen] = '\0';
+    return YES;
+}
+
 static BOOL pt_mach_header_64_needs_shadow(const struct mach_header_64 *mh) {
     if (mh == NULL || mh->magic != MH_MAGIC_64 || (mh->flags & MH_DYLIB_IN_CACHE) != 0) {
         return NO;
@@ -4130,38 +3537,21 @@ static BOOL pt_mach_header_64_needs_shadow(const struct mach_header_64 *mh) {
             return YES;
         } else if ((lc->cmd == LC_LOAD_DYLIB || lc->cmd == LC_LOAD_WEAK_DYLIB ||
                     lc->cmd == LC_REEXPORT_DYLIB || lc->cmd == LC_LOAD_UPWARD_DYLIB ||
-                    lc->cmd == LC_LAZY_LOAD_DYLIB || lc->cmd == LC_ID_DYLIB) &&
-                   lc->cmdsize >= sizeof(struct dylib_command)) {
+                    lc->cmd == LC_LAZY_LOAD_DYLIB || lc->cmd == LC_ID_DYLIB)) {
+            char nbuf[PATH_MAX];
             const struct dylib_command *dc = (const struct dylib_command *)lc;
-            uint32_t noff = dc->dylib.name.offset;
-            if (noff >= sizeof(struct dylib_command) && noff < lc->cmdsize) {
-                char nbuf[PATH_MAX];
-                size_t maxn = lc->cmdsize - noff;
-                size_t slen = strnlen((const char *)lc + noff, maxn);
-                if (slen < sizeof(nbuf)) {
-                    memcpy(nbuf, (const char *)lc + noff, slen);
-                    nbuf[slen] = '\0';
-                    if (pt_lc_dylib_name_should_drop(nbuf) ||
-                        strncmp(nbuf, "/System/iOSSupport/", 19) == 0) {
-                        return YES;
-                    }
-                }
+            if (lc->cmdsize >= sizeof(struct dylib_command) &&
+                pt_copy_lc_str_from_cmd(lc, sizeof(struct dylib_command), dc->dylib.name.offset, nbuf, sizeof(nbuf)) &&
+                (pt_lc_dylib_name_should_drop(nbuf) || strncmp(nbuf, "/System/iOSSupport/", 19) == 0)) {
+                return YES;
             }
-        } else if (lc->cmd == LC_RPATH && lc->cmdsize >= sizeof(struct rpath_command)) {
+        } else if (lc->cmd == LC_RPATH) {
+            char pbuf[PATH_MAX];
             const struct rpath_command *rc = (const struct rpath_command *)lc;
-            uint32_t poff = rc->path.offset;
-            if (poff >= sizeof(struct rpath_command) && poff < lc->cmdsize) {
-                char pbuf[PATH_MAX];
-                size_t maxp = lc->cmdsize - poff;
-                size_t slen = strnlen((const char *)lc + poff, maxp);
-                if (slen < sizeof(pbuf)) {
-                    memcpy(pbuf, (const char *)lc + poff, slen);
-                    pbuf[slen] = '\0';
-                    if (pt_lc_dylib_name_should_drop(pbuf) ||
-                        strncmp(pbuf, "/System/iOSSupport", 18) == 0) {
-                        return YES;
-                    }
-                }
+            if (lc->cmdsize >= sizeof(struct rpath_command) &&
+                pt_copy_lc_str_from_cmd(lc, sizeof(struct rpath_command), rc->path.offset, pbuf, sizeof(pbuf)) &&
+                (pt_lc_dylib_name_should_drop(pbuf) || strncmp(pbuf, "/System/iOSSupport", 18) == 0)) {
+                return YES;
             }
         }
         off += lc->cmdsize;
@@ -4293,22 +3683,14 @@ BOOL pt_build_sanitized_mach_header_copy(const struct mach_header_64 *src_mh,
         if (cmd == LC_LOAD_DYLIB || cmd == LC_LOAD_WEAK_DYLIB ||
             cmd == LC_REEXPORT_DYLIB || cmd == LC_LOAD_UPWARD_DYLIB ||
             cmd == LC_LAZY_LOAD_DYLIB || cmd == LC_ID_DYLIB) {
+            char nbuf[PATH_MAX];
             if (cmdsize < sizeof(struct dylib_command)) {
                 continue;
             }
             const struct dylib_command *dc = (const struct dylib_command *)lc;
-            uint32_t noff = dc->dylib.name.offset;
-            if (noff < sizeof(struct dylib_command) || noff >= cmdsize) {
+            if (!pt_copy_lc_str_from_cmd(lc, sizeof(struct dylib_command), dc->dylib.name.offset, nbuf, sizeof(nbuf))) {
                 continue;
             }
-            char nbuf[PATH_MAX];
-            size_t maxn = cmdsize - noff;
-            size_t slen = strnlen((const char *)lc + noff, maxn);
-            if (slen >= sizeof(nbuf)) {
-                continue;
-            }
-            memcpy(nbuf, (const char *)lc + noff, slen);
-            nbuf[slen] = '\0';
             char rewritten[PATH_MAX];
             const char *replacement = NULL;
             if (pt_lc_dylib_name_should_drop(nbuf)) {
@@ -4355,22 +3737,14 @@ BOOL pt_build_sanitized_mach_header_copy(const struct mach_header_64 *src_mh,
             }
         }
         if (cmd == LC_RPATH) {
+            char pbuf[PATH_MAX];
             if (cmdsize < sizeof(struct rpath_command)) {
                 continue;
             }
             const struct rpath_command *rc = (const struct rpath_command *)lc;
-            uint32_t poff = rc->path.offset;
-            if (poff < sizeof(struct rpath_command) || poff >= cmdsize) {
+            if (!pt_copy_lc_str_from_cmd(lc, sizeof(struct rpath_command), rc->path.offset, pbuf, sizeof(pbuf))) {
                 continue;
             }
-            char pbuf[PATH_MAX];
-            size_t maxp = cmdsize - poff;
-            size_t slen = strnlen((const char *)lc + poff, maxp);
-            if (slen >= sizeof(pbuf)) {
-                continue;
-            }
-            memcpy(pbuf, (const char *)lc + poff, slen);
-            pbuf[slen] = '\0';
             if (pt_lc_dylib_name_should_drop(pbuf) ||
                 strncmp(pbuf, "/System/iOSSupport", 18) == 0) {
                 continue;
@@ -4719,6 +4093,32 @@ __attribute__((visibility("hidden"))) void pt_sanitize_main_image_header_early(v
     }
 }
 
+static BOOL pt_inplace_mh_record_checked(const struct mach_header *mh, BOOL fail_if_present) {
+    os_unfair_lock_lock(&s_inplace_mh_lock);
+    for (size_t i = 0; i < s_inplace_mh_checked_count; i++) {
+        if (s_inplace_mh_checked[i] == mh) {
+            os_unfair_lock_unlock(&s_inplace_mh_lock);
+            return fail_if_present ? NO : YES;
+        }
+    }
+    if (s_inplace_mh_checked_count >= s_inplace_mh_checked_cap) {
+        size_t new_cap = (s_inplace_mh_checked_cap == 0U) ? 64U : (s_inplace_mh_checked_cap * 2U);
+        if (new_cap <= 16384U) {
+            const struct mach_header **grown =
+                (const struct mach_header **)realloc(s_inplace_mh_checked, new_cap * sizeof(const struct mach_header *));
+            if (grown != NULL) {
+                s_inplace_mh_checked = grown;
+                s_inplace_mh_checked_cap = new_cap;
+            }
+        }
+    }
+    if (s_inplace_mh_checked_count < s_inplace_mh_checked_cap) {
+        s_inplace_mh_checked[s_inplace_mh_checked_count++] = mh;
+    }
+    os_unfair_lock_unlock(&s_inplace_mh_lock);
+    return YES;
+}
+
 static void pt_try_sanitize_mach_header_page0_impl(const struct mach_header *mh, BOOL allow_early_exec_page) {
     if (mh == NULL || !pt_is_bypass_enabled() || !pt_is_valid_user_pointer((const void *)mh)) {
         return;
@@ -4731,29 +4131,8 @@ static void pt_try_sanitize_mach_header_page0_impl(const struct mach_header *mh,
     if ((mh64->flags & 0x80000000U) != 0U) {
         return;
     }
-    if (!allow_early_exec_page) {
-        os_unfair_lock_lock(&s_inplace_mh_lock);
-        for (size_t i = 0; i < s_inplace_mh_checked_count; i++) {
-            if (s_inplace_mh_checked[i] == mh) {
-                os_unfair_lock_unlock(&s_inplace_mh_lock);
-                return;
-            }
-        }
-        if (s_inplace_mh_checked_count >= s_inplace_mh_checked_cap) {
-            size_t new_cap = (s_inplace_mh_checked_cap == 0U) ? 64U : (s_inplace_mh_checked_cap * 2U);
-            if (new_cap <= 16384U) {
-                const struct mach_header **grown =
-                    (const struct mach_header **)realloc(s_inplace_mh_checked, new_cap * sizeof(const struct mach_header *));
-                if (grown != NULL) {
-                    s_inplace_mh_checked = grown;
-                    s_inplace_mh_checked_cap = new_cap;
-                }
-            }
-        }
-        if (s_inplace_mh_checked_count < s_inplace_mh_checked_cap) {
-            s_inplace_mh_checked[s_inplace_mh_checked_count++] = mh;
-        }
-        os_unfair_lock_unlock(&s_inplace_mh_lock);
+    if (!allow_early_exec_page && !pt_inplace_mh_record_checked(mh, YES)) {
+        return;
     }
 
     if (pt_is_hidden_dyld_image_header(mh)) {
@@ -4848,31 +4227,7 @@ static void pt_try_sanitize_mach_header_page0_impl(const struct mach_header *mh,
                                  FALSE,
                                  VM_PROT_READ);
             }
-            os_unfair_lock_lock(&s_inplace_mh_lock);
-            BOOL already_cached = NO;
-            for (size_t i = 0; i < s_inplace_mh_checked_count; i++) {
-                if (s_inplace_mh_checked[i] == mh) {
-                    already_cached = YES;
-                    break;
-                }
-            }
-            if (!already_cached) {
-                if (s_inplace_mh_checked_count >= s_inplace_mh_checked_cap) {
-                    size_t new_cap = (s_inplace_mh_checked_cap == 0U) ? 64U : (s_inplace_mh_checked_cap * 2U);
-                    if (new_cap <= 16384U) {
-                        const struct mach_header **grown =
-                            (const struct mach_header **)realloc(s_inplace_mh_checked, new_cap * sizeof(const struct mach_header *));
-                        if (grown != NULL) {
-                            s_inplace_mh_checked = grown;
-                            s_inplace_mh_checked_cap = new_cap;
-                        }
-                    }
-                }
-                if (s_inplace_mh_checked_count < s_inplace_mh_checked_cap) {
-                    s_inplace_mh_checked[s_inplace_mh_checked_count++] = mh;
-                }
-            }
-            os_unfair_lock_unlock(&s_inplace_mh_lock);
+            (void)pt_inplace_mh_record_checked(mh, NO);
         }
     }
     free(scratch);
@@ -5390,31 +4745,40 @@ static int pt_dladdr(const void *addr, Dl_info *info) {
 }
 
 
-static BOOL (*s_orig_nsobject_respondsToSelector)(__unsafe_unretained id, SEL, SEL) = NULL;
-static BOOL (*s_orig_nsobject_instancesRespondToSelector)(__unsafe_unretained id, SEL, SEL) = NULL;
-static id (*s_orig_nsobject_methodSignatureForSelector)(__unsafe_unretained id, SEL, SEL) = NULL;
-static id (*s_orig_nsobject_instanceMethodSignatureForSelector)(__unsafe_unretained id, SEL, SEL) = NULL;
-static IMP (*s_orig_nsobject_methodForSelector)(__unsafe_unretained id, SEL, SEL) = NULL;
-static IMP (*s_orig_nsobject_instanceMethodForSelector)(__unsafe_unretained id, SEL, SEL) = NULL;
-static BOOL (*s_orig_nsobject_conformsToProtocol_inst)(__unsafe_unretained id, SEL, __unsafe_unretained Protocol *) = NULL;
-static BOOL (*s_orig_nsobject_conformsToProtocol_cls)(__unsafe_unretained id, SEL, __unsafe_unretained Protocol *) = NULL;
+typedef BOOL (*pt_nsobj_bool_sel_fn)(__unsafe_unretained id, SEL, SEL);
+typedef id (*pt_nsobj_id_sel_fn)(__unsafe_unretained id, SEL, SEL);
+typedef IMP (*pt_nsobj_imp_sel_fn)(__unsafe_unretained id, SEL, SEL);
+typedef BOOL (*pt_nsobj_bool_proto_fn)(__unsafe_unretained id, SEL, __unsafe_unretained Protocol *);
 
-static BOOL ps_hook_nsobject_conformsToProtocol_inst(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained Protocol *proto) {
+static _Atomic(IMP) s_orig_nsobject_respondsToSelector = NULL;
+static _Atomic(IMP) s_orig_nsobject_instancesRespondToSelector = NULL;
+static _Atomic(IMP) s_orig_nsobject_methodSignatureForSelector = NULL;
+static _Atomic(IMP) s_orig_nsobject_instanceMethodSignatureForSelector = NULL;
+static _Atomic(IMP) s_orig_nsobject_methodForSelector = NULL;
+static _Atomic(IMP) s_orig_nsobject_instanceMethodForSelector = NULL;
+static _Atomic(IMP) s_orig_nsobject_conformsToProtocol_inst = NULL;
+static _Atomic(IMP) s_orig_nsobject_conformsToProtocol_cls = NULL;
+
+static BOOL ps_nsobject_conforms_common(__unsafe_unretained id self,
+                                        SEL _cmd,
+                                        __unsafe_unretained Protocol *proto,
+                                        const void *caller,
+                                        _Atomic(IMP) *origSlot) {
     if (proto != nil && pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
+        !pt_is_effective_system_or_playtools_caller(caller) &&
         pt_should_hide_objc_protocol(proto, NULL)) {
         return NO;
     }
-    return s_orig_nsobject_conformsToProtocol_inst ? s_orig_nsobject_conformsToProtocol_inst(self, _cmd, proto) : NO;
+    IMP orig = atomic_load_explicit(origSlot, memory_order_acquire);
+    return orig != NULL ? ((pt_nsobj_bool_proto_fn)orig)(self, _cmd, proto) : NO;
+}
+
+static BOOL ps_hook_nsobject_conformsToProtocol_inst(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained Protocol *proto) {
+    return ps_nsobject_conforms_common(self, _cmd, proto, __builtin_return_address(0), &s_orig_nsobject_conformsToProtocol_inst);
 }
 
 static BOOL ps_hook_nsobject_conformsToProtocol_cls(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained Protocol *proto) {
-    if (proto != nil && pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_should_hide_objc_protocol(proto, NULL)) {
-        return NO;
-    }
-    return s_orig_nsobject_conformsToProtocol_cls ? s_orig_nsobject_conformsToProtocol_cls(self, _cmd, proto) : NO;
+    return ps_nsobject_conforms_common(self, _cmd, proto, __builtin_return_address(0), &s_orig_nsobject_conformsToProtocol_cls);
 }
 
 static inline BOOL ps_should_hide_selector_for_target_class(Class targetCls, SEL aSelector, const void *caller) {
@@ -5455,7 +4819,8 @@ static BOOL ps_hook_nsobject_respondsToSelector(__unsafe_unretained id self, SEL
     if (!pt_is_valid_user_pointer((const void *)aSelector)) {
         return NO;
     }
-    BOOL orig = s_orig_nsobject_respondsToSelector ? s_orig_nsobject_respondsToSelector(self, _cmd, aSelector) : NO;
+    IMP origFn = atomic_load_explicit(&s_orig_nsobject_respondsToSelector, memory_order_acquire);
+    BOOL orig = origFn != NULL ? ((pt_nsobj_bool_sel_fn)origFn)(self, _cmd, aSelector) : NO;
     if (orig && ps_should_hide_selector_for_target_class(object_getClass(self), aSelector, __builtin_return_address(0))) {
         return NO;
     }
@@ -5466,7 +4831,8 @@ static BOOL ps_hook_nsobject_instancesRespondToSelector(__unsafe_unretained id s
     if (!pt_is_valid_user_pointer((const void *)aSelector)) {
         return NO;
     }
-    BOOL orig = s_orig_nsobject_instancesRespondToSelector ? s_orig_nsobject_instancesRespondToSelector(self, _cmd, aSelector) : NO;
+    IMP origFn = atomic_load_explicit(&s_orig_nsobject_instancesRespondToSelector, memory_order_acquire);
+    BOOL orig = origFn != NULL ? ((pt_nsobj_bool_sel_fn)origFn)(self, _cmd, aSelector) : NO;
     if (orig && ps_should_hide_selector_for_target_class((__bridge Class)(__bridge const void *)self, aSelector, __builtin_return_address(0))) {
         return NO;
     }
@@ -5480,7 +4846,8 @@ static id ps_hook_nsobject_methodSignatureForSelector(__unsafe_unretained id sel
     if (ps_should_hide_selector_for_target_class(object_getClass(self), aSelector, __builtin_return_address(0))) {
         return nil;
     }
-    return s_orig_nsobject_methodSignatureForSelector ? s_orig_nsobject_methodSignatureForSelector(self, _cmd, aSelector) : nil;
+    IMP origFn = atomic_load_explicit(&s_orig_nsobject_methodSignatureForSelector, memory_order_acquire);
+    return origFn != NULL ? ((pt_nsobj_id_sel_fn)origFn)(self, _cmd, aSelector) : nil;
 }
 
 static id ps_hook_nsobject_instanceMethodSignatureForSelector(__unsafe_unretained id self, SEL _cmd, SEL aSelector) {
@@ -5490,47 +4857,42 @@ static id ps_hook_nsobject_instanceMethodSignatureForSelector(__unsafe_unretaine
     if (ps_should_hide_selector_for_target_class((__bridge Class)(__bridge const void *)self, aSelector, __builtin_return_address(0))) {
         return nil;
     }
-    return s_orig_nsobject_instanceMethodSignatureForSelector ? s_orig_nsobject_instanceMethodSignatureForSelector(self, _cmd, aSelector) : nil;
+    IMP origFn = atomic_load_explicit(&s_orig_nsobject_instanceMethodSignatureForSelector, memory_order_acquire);
+    return origFn != NULL ? ((pt_nsobj_id_sel_fn)origFn)(self, _cmd, aSelector) : nil;
+}
+
+static IMP ps_nsobject_method_for_sel_common(__unsafe_unretained id self,
+                                             SEL _cmd,
+                                             Class cls,
+                                             SEL aSelector,
+                                             const void *caller,
+                                             _Atomic(IMP) *origSlot) {
+    if (pt_is_valid_user_pointer((const void *)aSelector) &&
+        ps_should_hide_selector_for_target_class(cls, aSelector, caller) &&
+        s_nsobject_notFoundIMP != NULL) {
+        return s_nsobject_notFoundIMP;
+    }
+    IMP origFn = atomic_load_explicit(origSlot, memory_order_acquire);
+    IMP imp = origFn != NULL ? ((pt_nsobj_imp_sel_fn)origFn)(self, _cmd, aSelector) : s_nsobject_notFoundIMP;
+    if (imp != NULL &&
+        pt_is_bypass_enabled() &&
+        !pt_is_effective_system_or_playtools_caller(caller)) {
+        Method m = (cls != Nil && pt_is_valid_user_pointer((const void *)aSelector))
+            ? class_getInstanceMethod(cls, aSelector)
+            : NULL;
+        return pt_resolve_guest_visible_swizzled_imp(m, imp);
+    }
+    return imp;
 }
 
 static IMP ps_hook_nsobject_methodForSelector(__unsafe_unretained id self, SEL _cmd, SEL aSelector) {
-    const void *caller = __builtin_return_address(0);
-    if (pt_is_valid_user_pointer((const void *)aSelector) &&
-        ps_should_hide_selector_for_target_class(object_getClass(self), aSelector, caller) &&
-        s_nsobject_notFoundIMP != NULL) {
-        return s_nsobject_notFoundIMP;
-    }
-    IMP imp = s_orig_nsobject_methodForSelector ? s_orig_nsobject_methodForSelector(self, _cmd, aSelector) : s_nsobject_notFoundIMP;
-    if (imp != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(caller)) {
-        Class cls = object_getClass(self);
-        Method m = (cls != Nil && pt_is_valid_user_pointer((const void *)aSelector))
-            ? class_getInstanceMethod(cls, aSelector)
-            : NULL;
-        return pt_resolve_guest_visible_swizzled_imp(m, imp);
-    }
-    return imp;
+    return ps_nsobject_method_for_sel_common(
+        self, _cmd, object_getClass(self), aSelector, __builtin_return_address(0), &s_orig_nsobject_methodForSelector);
 }
 
 static IMP ps_hook_nsobject_instanceMethodForSelector(__unsafe_unretained id self, SEL _cmd, SEL aSelector) {
-    const void *caller = __builtin_return_address(0);
-    if (pt_is_valid_user_pointer((const void *)aSelector) &&
-        ps_should_hide_selector_for_target_class((__bridge Class)(__bridge const void *)self, aSelector, caller) &&
-        s_nsobject_notFoundIMP != NULL) {
-        return s_nsobject_notFoundIMP;
-    }
-    IMP imp = s_orig_nsobject_instanceMethodForSelector ? s_orig_nsobject_instanceMethodForSelector(self, _cmd, aSelector) : s_nsobject_notFoundIMP;
-    if (imp != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(caller)) {
-        Class cls = (__bridge Class)(__bridge const void *)self;
-        Method m = (cls != Nil && pt_is_valid_user_pointer((const void *)aSelector))
-            ? class_getInstanceMethod(cls, aSelector)
-            : NULL;
-        return pt_resolve_guest_visible_swizzled_imp(m, imp);
-    }
-    return imp;
+    return ps_nsobject_method_for_sel_common(
+        self, _cmd, (__bridge Class)(__bridge const void *)self, aSelector, __builtin_return_address(0), &s_orig_nsobject_instanceMethodForSelector);
 }
 
 __attribute__((visibility("hidden"))) void ps_install_nsobject_reflection_hooks(void) {
@@ -5552,114 +4914,40 @@ __attribute__((visibility("hidden"))) void ps_install_nsobject_reflection_hooks(
         }
         Class nsObjMeta = object_getClass((id)nsObjCls);
         s_nsobject_notFoundIMP = [nsObjCls instanceMethodForSelector:sel_registerName("__pt_ps_nonexistent_sel_lookup__")];
-        Method m = class_getInstanceMethod(nsObjCls, @selector(respondsToSelector:));
-        if (m != NULL) {
-            IMP origBefore = method_getImplementation(m);
-            IMP hook = (IMP)ps_hook_nsobject_respondsToSelector;
-            if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
-                __atomic_store_n(&s_orig_nsobject_respondsToSelector, (BOOL (*)(id, SEL, SEL))origBefore, __ATOMIC_RELEASE);
-                IMP prev = class_replaceMethod(nsObjCls, @selector(respondsToSelector:), hook, method_getTypeEncoding(m));
-                IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
-                if (orig != origBefore) {
-                    __atomic_store_n(&s_orig_nsobject_respondsToSelector, (BOOL (*)(id, SEL, SEL))orig, __ATOMIC_RELEASE);
-                }
-                pt_register_swizzled_imp((const void *)hook, (const void *)orig);
+        const struct {
+            SEL sel;
+            BOOL isClassMethod;
+            IMP hook;
+            _Atomic(IMP) *origSlot;
+        } kHooks[] = {
+            { @selector(respondsToSelector:), NO, (IMP)ps_hook_nsobject_respondsToSelector, &s_orig_nsobject_respondsToSelector },
+            { @selector(instancesRespondToSelector:), YES, (IMP)ps_hook_nsobject_instancesRespondToSelector, &s_orig_nsobject_instancesRespondToSelector },
+            { @selector(methodSignatureForSelector:), NO, (IMP)ps_hook_nsobject_methodSignatureForSelector, &s_orig_nsobject_methodSignatureForSelector },
+            { @selector(instanceMethodSignatureForSelector:), YES, (IMP)ps_hook_nsobject_instanceMethodSignatureForSelector, &s_orig_nsobject_instanceMethodSignatureForSelector },
+            { @selector(methodForSelector:), NO, (IMP)ps_hook_nsobject_methodForSelector, &s_orig_nsobject_methodForSelector },
+            { @selector(instanceMethodForSelector:), YES, (IMP)ps_hook_nsobject_instanceMethodForSelector, &s_orig_nsobject_instanceMethodForSelector },
+            { @selector(conformsToProtocol:), NO, (IMP)ps_hook_nsobject_conformsToProtocol_inst, &s_orig_nsobject_conformsToProtocol_inst },
+            { @selector(conformsToProtocol:), YES, (IMP)ps_hook_nsobject_conformsToProtocol_cls, &s_orig_nsobject_conformsToProtocol_cls },
+        };
+        for (size_t i = 0; i < sizeof(kHooks) / sizeof(kHooks[0]); i++) {
+            Class targetCls = kHooks[i].isClassMethod ? nsObjMeta : nsObjCls;
+            if (targetCls == Nil) {
+                continue;
             }
-        }
-        m = class_getClassMethod(nsObjCls, @selector(instancesRespondToSelector:));
-        if (m != NULL && nsObjMeta != Nil) {
-            IMP origBefore = method_getImplementation(m);
-            IMP hook = (IMP)ps_hook_nsobject_instancesRespondToSelector;
-            if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
-                __atomic_store_n(&s_orig_nsobject_instancesRespondToSelector, (BOOL (*)(id, SEL, SEL))origBefore, __ATOMIC_RELEASE);
-                IMP prev = class_replaceMethod(nsObjMeta, @selector(instancesRespondToSelector:), hook, method_getTypeEncoding(m));
-                IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
-                if (orig != origBefore) {
-                    __atomic_store_n(&s_orig_nsobject_instancesRespondToSelector, (BOOL (*)(id, SEL, SEL))orig, __ATOMIC_RELEASE);
-                }
-                pt_register_swizzled_imp((const void *)hook, (const void *)orig);
+            Method m = kHooks[i].isClassMethod
+                ? class_getClassMethod(nsObjCls, kHooks[i].sel)
+                : class_getInstanceMethod(nsObjCls, kHooks[i].sel);
+            if (m == NULL) {
+                continue;
             }
-        }
-        m = class_getInstanceMethod(nsObjCls, @selector(methodSignatureForSelector:));
-        if (m != NULL) {
             IMP origBefore = method_getImplementation(m);
-            IMP hook = (IMP)ps_hook_nsobject_methodSignatureForSelector;
+            IMP hook = kHooks[i].hook;
             if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
-                __atomic_store_n(&s_orig_nsobject_methodSignatureForSelector, (id (*)(id, SEL, SEL))origBefore, __ATOMIC_RELEASE);
-                IMP prev = class_replaceMethod(nsObjCls, @selector(methodSignatureForSelector:), hook, method_getTypeEncoding(m));
+                atomic_store_explicit(kHooks[i].origSlot, origBefore, memory_order_release);
+                IMP prev = class_replaceMethod(targetCls, kHooks[i].sel, hook, method_getTypeEncoding(m));
                 IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
                 if (orig != origBefore) {
-                    __atomic_store_n(&s_orig_nsobject_methodSignatureForSelector, (id (*)(id, SEL, SEL))orig, __ATOMIC_RELEASE);
-                }
-                pt_register_swizzled_imp((const void *)hook, (const void *)orig);
-            }
-        }
-        m = class_getClassMethod(nsObjCls, @selector(instanceMethodSignatureForSelector:));
-        if (m != NULL && nsObjMeta != Nil) {
-            IMP origBefore = method_getImplementation(m);
-            IMP hook = (IMP)ps_hook_nsobject_instanceMethodSignatureForSelector;
-            if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
-                __atomic_store_n(&s_orig_nsobject_instanceMethodSignatureForSelector, (id (*)(id, SEL, SEL))origBefore, __ATOMIC_RELEASE);
-                IMP prev = class_replaceMethod(nsObjMeta, @selector(instanceMethodSignatureForSelector:), hook, method_getTypeEncoding(m));
-                IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
-                if (orig != origBefore) {
-                    __atomic_store_n(&s_orig_nsobject_instanceMethodSignatureForSelector, (id (*)(id, SEL, SEL))orig, __ATOMIC_RELEASE);
-                }
-                pt_register_swizzled_imp((const void *)hook, (const void *)orig);
-            }
-        }
-        m = class_getInstanceMethod(nsObjCls, @selector(methodForSelector:));
-        if (m != NULL) {
-            IMP origBefore = method_getImplementation(m);
-            IMP hook = (IMP)ps_hook_nsobject_methodForSelector;
-            if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
-                __atomic_store_n(&s_orig_nsobject_methodForSelector, (IMP (*)(id, SEL, SEL))origBefore, __ATOMIC_RELEASE);
-                IMP prev = class_replaceMethod(nsObjCls, @selector(methodForSelector:), hook, method_getTypeEncoding(m));
-                IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
-                if (orig != origBefore) {
-                    __atomic_store_n(&s_orig_nsobject_methodForSelector, (IMP (*)(id, SEL, SEL))orig, __ATOMIC_RELEASE);
-                }
-                pt_register_swizzled_imp((const void *)hook, (const void *)orig);
-            }
-        }
-        m = class_getClassMethod(nsObjCls, @selector(instanceMethodForSelector:));
-        if (m != NULL && nsObjMeta != Nil) {
-            IMP origBefore = method_getImplementation(m);
-            IMP hook = (IMP)ps_hook_nsobject_instanceMethodForSelector;
-            if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
-                __atomic_store_n(&s_orig_nsobject_instanceMethodForSelector, (IMP (*)(id, SEL, SEL))origBefore, __ATOMIC_RELEASE);
-                IMP prev = class_replaceMethod(nsObjMeta, @selector(instanceMethodForSelector:), hook, method_getTypeEncoding(m));
-                IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
-                if (orig != origBefore) {
-                    __atomic_store_n(&s_orig_nsobject_instanceMethodForSelector, (IMP (*)(id, SEL, SEL))orig, __ATOMIC_RELEASE);
-                }
-                pt_register_swizzled_imp((const void *)hook, (const void *)orig);
-            }
-        }
-        m = class_getInstanceMethod(nsObjCls, @selector(conformsToProtocol:));
-        if (m != NULL) {
-            IMP origBefore = method_getImplementation(m);
-            IMP hook = (IMP)ps_hook_nsobject_conformsToProtocol_inst;
-            if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
-                __atomic_store_n(&s_orig_nsobject_conformsToProtocol_inst, (BOOL (*)(id, SEL, Protocol *))origBefore, __ATOMIC_RELEASE);
-                IMP prev = class_replaceMethod(nsObjCls, @selector(conformsToProtocol:), hook, method_getTypeEncoding(m));
-                IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
-                if (orig != origBefore) {
-                    __atomic_store_n(&s_orig_nsobject_conformsToProtocol_inst, (BOOL (*)(id, SEL, Protocol *))orig, __ATOMIC_RELEASE);
-                }
-                pt_register_swizzled_imp((const void *)hook, (const void *)orig);
-            }
-        }
-        m = class_getClassMethod(nsObjCls, @selector(conformsToProtocol:));
-        if (m != NULL && nsObjMeta != Nil) {
-            IMP origBefore = method_getImplementation(m);
-            IMP hook = (IMP)ps_hook_nsobject_conformsToProtocol_cls;
-            if (origBefore != NULL && origBefore != hook && !pt_is_msg_forward_imp(origBefore)) {
-                __atomic_store_n(&s_orig_nsobject_conformsToProtocol_cls, (BOOL (*)(id, SEL, Protocol *))origBefore, __ATOMIC_RELEASE);
-                IMP prev = class_replaceMethod(nsObjMeta, @selector(conformsToProtocol:), hook, method_getTypeEncoding(m));
-                IMP orig = (prev != NULL && prev != hook) ? prev : origBefore;
-                if (orig != origBefore) {
-                    __atomic_store_n(&s_orig_nsobject_conformsToProtocol_cls, (BOOL (*)(id, SEL, Protocol *))orig, __ATOMIC_RELEASE);
+                    atomic_store_explicit(kHooks[i].origSlot, orig, memory_order_release);
                 }
                 pt_register_swizzled_imp((const void *)hook, (const void *)orig);
             }

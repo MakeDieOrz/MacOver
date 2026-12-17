@@ -1272,6 +1272,7 @@
 				"$(SRCROOT)/../Packages/PlayCoverModules/Sources/PlayCoverCore/VirtualSimulationModels.swift",
 				"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include/PTNetRuleCore.h",
 				"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/PTNetRuleCore.c",
+				"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/include/CPlayCoverLumineShm.h",
 				"$(SRCROOT)/PlayTools/Info.plist",
 				"$(SRCROOT)/PlayTools/Playtools.xcstrings",
 				"$(SRCROOT)/AKInterface-Bridging-Header.h",
@@ -1735,6 +1736,7 @@
 					"$(SRCROOT)/PlayTools",
 					"$(SRCROOT)/PlayTools/Subsystems",
 					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include",
+					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/include",
 				);
 				INFOPLIST_FILE = "$(SWIFT_MODULE_NAME)/Info.plist";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -1773,6 +1775,7 @@
 					"$(SRCROOT)/PlayTools",
 					"$(SRCROOT)/PlayTools/Subsystems",
 					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include",
+					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/include",
 				);
 				INFOPLIST_FILE = "$(SWIFT_MODULE_NAME)/Info.plist";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -1811,6 +1814,7 @@
 					"$(SRCROOT)/PlayTools",
 					"$(SRCROOT)/PlayTools/Subsystems",
 					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include",
+					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/include",
 				);
 				INFOPLIST_FILE = "$(SWIFT_MODULE_NAME)/Info.plist";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -1888,6 +1892,7 @@
 					"$(SRCROOT)/PlayTools",
 					"$(SRCROOT)/PlayTools/Subsystems",
 					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include",
+					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/include",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.makedie.PlayToolsTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -1909,6 +1914,7 @@
 					"$(SRCROOT)/PlayTools",
 					"$(SRCROOT)/PlayTools/Subsystems",
 					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include",
+					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/include",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.makedie.PlayToolsTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -1930,6 +1936,7 @@
 					"$(SRCROOT)/PlayTools",
 					"$(SRCROOT)/PlayTools/Subsystems",
 					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include",
+					"$(SRCROOT)/../Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/include",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.makedie.PlayToolsTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";

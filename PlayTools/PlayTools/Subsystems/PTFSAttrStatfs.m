@@ -337,6 +337,39 @@ static BOOL pt_dev_matches_root_volume(const char *dev, const char *root_dev) {
     return NO;
 }
 
+static void pt_zero_attr_ref_str(attrreference_t *ref, uintptr_t str_start, size_t avail_str) {
+    if (avail_str == 0) {
+        return;
+    }
+    size_t old_len = (size_t)ref->attr_length;
+    if (old_len > avail_str) {
+        old_len = avail_str;
+    }
+    if (old_len > 0) {
+        memset((void *)str_start, 0, old_len);
+    } else {
+        *(char *)str_start = '\0';
+    }
+    ref->attr_length = 1;
+}
+
+static BOOL pt_try_write_attr_ref_inline(attrreference_t *ref,
+                                         uintptr_t str_start,
+                                         size_t avail_str,
+                                         size_t old_len,
+                                         const char *str,
+                                         size_t slen) {
+    if (slen <= (size_t)ref->attr_length && slen <= avail_str) {
+        memcpy((void *)str_start, str, slen);
+        if (old_len > slen) {
+            memset((uint8_t *)str_start + slen, 0, old_len - slen);
+        }
+        ref->attr_length = (uint32_t)slen;
+        return YES;
+    }
+    return NO;
+}
+
 static void pt_write_attr_ref_replacement(char *rec_ptr,
                                           size_t max_rec_cap,
                                           attrreference_t *ref,
@@ -354,12 +387,7 @@ static void pt_write_attr_ref_replacement(char *rec_ptr,
         old_len = avail_str;
     }
     size_t vlen = strlen(replacement) + 1U;
-    if (vlen <= (size_t)ref->attr_length && vlen <= avail_str) {
-        memcpy((void *)str_start, replacement, vlen);
-        if (old_len > vlen) {
-            memset((uint8_t *)str_start + vlen, 0, old_len - vlen);
-        }
-        ref->attr_length = (uint32_t)vlen;
+    if (pt_try_write_attr_ref_inline(ref, str_start, avail_str, old_len, replacement, vlen)) {
         return;
     }
     if (can_grow_record && (size_t)rec_len <= max_rec_cap) {
@@ -379,44 +407,20 @@ static void pt_write_attr_ref_replacement(char *rec_ptr,
     }
     if (!is_mountpoint && strncmp(replacement, "/private/var/", 13) == 0) {
         const char *short_virt = replacement + 8;
-        size_t slen = strlen(short_virt) + 1U;
-        if (slen <= (size_t)ref->attr_length && slen <= avail_str) {
-            memcpy((void *)str_start, short_virt, slen);
-            if (old_len > slen) {
-                memset((uint8_t *)str_start + slen, 0, old_len - slen);
-            }
-            ref->attr_length = (uint32_t)slen;
+        if (pt_try_write_attr_ref_inline(ref, str_start, avail_str, old_len, short_virt, strlen(short_virt) + 1U)) {
             return;
         }
     }
-    if (is_mountpoint && avail_str >= 2 && ref->attr_length >= 2) {
-        memcpy((void *)str_start, "/", 2);
-        if (old_len > 2) {
-            memset((uint8_t *)str_start + 2, 0, old_len - 2);
-        }
-        ref->attr_length = 2;
+    if (is_mountpoint && pt_try_write_attr_ref_inline(ref, str_start, avail_str, old_len, "/", 2U)) {
         return;
     }
     if (strncmp(replacement, "/dev/disk0s1", 12) == 0) {
         static const char kShortDev[] = "/dev/disk0s1";
-        size_t dlen = sizeof(kShortDev);
-        if (dlen <= (size_t)ref->attr_length && dlen <= avail_str) {
-            memcpy((void *)str_start, kShortDev, dlen);
-            if (old_len > dlen) {
-                memset((uint8_t *)str_start + dlen, 0, old_len - dlen);
-            }
-            ref->attr_length = (uint32_t)dlen;
+        if (pt_try_write_attr_ref_inline(ref, str_start, avail_str, old_len, kShortDev, sizeof(kShortDev))) {
             return;
         }
     }
-    if (avail_str > 0) {
-        if (old_len > 0) {
-            memset((void *)str_start, 0, old_len);
-        } else {
-            *(char *)str_start = '\0';
-        }
-        ref->attr_length = 1;
-    }
+    pt_zero_attr_ref_str(ref, str_start, avail_str);
 }
 
 static void pt_sanitize_attr_path_ref(const struct attrlist *alist,
@@ -532,16 +536,7 @@ static void pt_sanitize_attr_path_ref(const struct attrlist *alist,
             probe = with_slash;
         }
         if (pt_is_sensitive_host_fd_path(probe, caller)) {
-            if (avail_str > 0) {
-                size_t old_len = (size_t)ref->attr_length;
-                if (old_len > avail_str) old_len = avail_str;
-                if (old_len > 0) {
-                    memset((void *)str_start, 0, old_len);
-                } else {
-                    *(char *)str_start = '\0';
-                }
-                ref->attr_length = 1;
-            }
+            pt_zero_attr_ref_str(ref, str_start, avail_str);
             return;
         }
         char vout[PATH_MAX];
@@ -555,18 +550,7 @@ static void pt_sanitize_attr_path_ref(const struct attrlist *alist,
     }
 
     if (pt_is_sensitive_host_fd_path(orig_copy, caller)) {
-        if (avail_str > 0) {
-            size_t old_len = (size_t)ref->attr_length;
-            if (old_len > avail_str) {
-                old_len = avail_str;
-            }
-            if (old_len > 0) {
-                memset((void *)str_start, 0, old_len);
-            } else {
-                *(char *)str_start = '\0';
-            }
-            ref->attr_length = 1;
-        }
+        pt_zero_attr_ref_str(ref, str_start, avail_str);
         return;
     }
     char vout[PATH_MAX];
@@ -575,6 +559,18 @@ static void pt_sanitize_attr_path_ref(const struct attrlist *alist,
         pt_write_attr_ref_replacement(rec_ptr, max_rec_cap, ref, str_start, avail_str,
                                       can_grow_record, virt, NO);
     }
+}
+
+static char *pt_attr_locate_field(const struct attrlist *alist,
+                                  char *rec_ptr,
+                                  uint32_t rec_len,
+                                  uint64_t options,
+                                  pt_attr_group_t group,
+                                  uint32_t bit,
+                                  size_t field_size) {
+    BOOL present = NO;
+    size_t off = pt_attr_offset_in_record(alist, rec_ptr, rec_len, options, group, bit, &present);
+    return (present && off + field_size <= rec_len) ? (rec_ptr + off) : NULL;
 }
 
 static void pt_sanitize_attr_scalars_in_record(const struct attrlist *alist,
@@ -592,61 +588,51 @@ static void pt_sanitize_attr_scalars_in_record(const struct attrlist *alist,
         return;
     }
     if ((alist->commonattr & ATTR_CMN_OWNERID) != 0 && is_synth_sysver) {
-        BOOL present = NO;
-        size_t off = pt_attr_offset_in_record(alist, rec_ptr, rec_len, options,
-                                              PT_ATTR_GROUP_COMMON, ATTR_CMN_OWNERID, &present);
-        if (present && off + sizeof(uid_t) <= rec_len) {
+        char *p = pt_attr_locate_field(alist, rec_ptr, rec_len, options, PT_ATTR_GROUP_COMMON, ATTR_CMN_OWNERID, sizeof(uid_t));
+        if (p != NULL) {
             uid_t u = 0;
-            memcpy(rec_ptr + off, &u, sizeof(u));
+            memcpy(p, &u, sizeof(u));
         }
     }
     if ((alist->commonattr & ATTR_CMN_GRPID) != 0) {
-        BOOL present = NO;
-        size_t off = pt_attr_offset_in_record(alist, rec_ptr, rec_len, options,
-                                              PT_ATTR_GROUP_COMMON, ATTR_CMN_GRPID, &present);
-        if (present && off + sizeof(gid_t) <= rec_len) {
+        char *p = pt_attr_locate_field(alist, rec_ptr, rec_len, options, PT_ATTR_GROUP_COMMON, ATTR_CMN_GRPID, sizeof(gid_t));
+        if (p != NULL) {
             gid_t g = 0;
-            memcpy(&g, rec_ptr + off, sizeof(g));
+            memcpy(&g, p, sizeof(g));
             if (is_synth_sysver) {
                 g = 0;
-                memcpy(rec_ptr + off, &g, sizeof(g));
+                memcpy(p, &g, sizeof(g));
             } else if (g == 20) {
                 g = 501;
-                memcpy(rec_ptr + off, &g, sizeof(g));
+                memcpy(p, &g, sizeof(g));
             }
         }
     }
     if ((alist->commonattr & ATTR_CMN_FLAGS) != 0) {
-        BOOL present = NO;
-        size_t off = pt_attr_offset_in_record(alist, rec_ptr, rec_len, options,
-                                              PT_ATTR_GROUP_COMMON, ATTR_CMN_FLAGS, &present);
-        if (present && off + sizeof(uint32_t) <= rec_len) {
+        char *p = pt_attr_locate_field(alist, rec_ptr, rec_len, options, PT_ATTR_GROUP_COMMON, ATTR_CMN_FLAGS, sizeof(uint32_t));
+        if (p != NULL) {
             uint32_t fl = 0;
-            memcpy(&fl, rec_ptr + off, sizeof(fl));
+            memcpy(&fl, p, sizeof(fl));
 #ifdef SF_RESTRICTED
             fl &= ~(uint32_t)SF_RESTRICTED;
 #endif
 #ifdef SF_FIRMLINK
             fl &= ~(uint32_t)SF_FIRMLINK;
 #endif
-            memcpy(rec_ptr + off, &fl, sizeof(fl));
+            memcpy(p, &fl, sizeof(fl));
         }
     }
     if ((alist->commonattr & ATTR_CMN_FNDRINFO) != 0) {
-        BOOL present = NO;
-        size_t off = pt_attr_offset_in_record(alist, rec_ptr, rec_len, options,
-                                              PT_ATTR_GROUP_COMMON, ATTR_CMN_FNDRINFO, &present);
-        if (present && off + 32U <= rec_len) {
-            memset(rec_ptr + off, 0, 32U);
+        char *p = pt_attr_locate_field(alist, rec_ptr, rec_len, options, PT_ATTR_GROUP_COMMON, ATTR_CMN_FNDRINFO, 32U);
+        if (p != NULL) {
+            memset(p, 0, 32U);
         }
     }
     if ((alist->commonattr & ATTR_CMN_DATA_PROTECT_FLAGS) != 0) {
-        BOOL present = NO;
-        size_t off = pt_attr_offset_in_record(alist, rec_ptr, rec_len, options,
-                                              PT_ATTR_GROUP_COMMON, ATTR_CMN_DATA_PROTECT_FLAGS, &present);
-        if (present && off + sizeof(uint32_t) <= rec_len) {
+        char *p = pt_attr_locate_field(alist, rec_ptr, rec_len, options, PT_ATTR_GROUP_COMMON, ATTR_CMN_DATA_PROTECT_FLAGS, sizeof(uint32_t));
+        if (p != NULL) {
             uint32_t dp = 0;
-            memcpy(&dp, rec_ptr + off, sizeof(dp));
+            memcpy(&dp, p, sizeof(dp));
             if (dp == 0U) {
                 int recorded = 0;
                 if (fd_for_dp >= 0) {
@@ -660,122 +646,136 @@ static void pt_sanitize_attr_scalars_in_record(const struct attrlist *alist,
                     errno = saved_errno;
                 }
                 dp = (recorded > 0) ? (uint32_t)recorded : 3U;
-                memcpy(rec_ptr + off, &dp, sizeof(dp));
+                memcpy(p, &dp, sizeof(dp));
             }
         }
     }
 #ifdef VOL_CAP_FMT_CASE_SENSITIVE
     if ((alist->volattr & ATTR_VOL_CAPABILITIES) != 0) {
-        BOOL present = NO;
-        size_t off = pt_attr_offset_in_record(alist, rec_ptr, rec_len, options,
-                                              PT_ATTR_GROUP_VOL, ATTR_VOL_CAPABILITIES, &present);
-        if (present && off + sizeof(vol_capabilities_attr_t) <= rec_len) {
+        char *p = pt_attr_locate_field(alist, rec_ptr, rec_len, options, PT_ATTR_GROUP_VOL, ATTR_VOL_CAPABILITIES, sizeof(vol_capabilities_attr_t));
+        if (p != NULL) {
             vol_capabilities_attr_t caps;
-            memcpy(&caps, rec_ptr + off, sizeof(caps));
+            memcpy(&caps, p, sizeof(caps));
             caps.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_CASE_SENSITIVE;
             caps.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_CASE_SENSITIVE;
-            memcpy(rec_ptr + off, &caps, sizeof(caps));
+            memcpy(p, &caps, sizeof(caps));
         }
     }
 #endif
 }
 
-static void pt_sanitize_attr_fullpath_in_record(const struct attrlist *alist,
-                                                char *rec_ptr,
-                                                size_t max_rec_cap,
-                                                uint64_t options,
-                                                BOOL can_grow_record,
-                                                int fd_for_dp,
-                                                const char *path_for_dp,
-                                                BOOL is_synth_sysver,
-                                                const void *caller) {
+static void pt_sanitize_attr_record_common(const struct attrlist *alist,
+                                           char *rec_ptr,
+                                           size_t max_rec_cap,
+                                           uint64_t options,
+                                           BOOL can_grow_record,
+                                           int fd_for_dp,
+                                           const char *path_for_dp,
+                                           BOOL is_synth_sysver,
+                                           const char *ancestor_path,
+                                           const void *caller) {
     if (alist == NULL || rec_ptr == NULL || max_rec_cap < sizeof(uint32_t)) {
         return;
     }
     pt_sanitize_attr_scalars_in_record(alist, rec_ptr, max_rec_cap, options, fd_for_dp, path_for_dp, is_synth_sysver);
-    if ((alist->commonattr & ATTR_CMN_NAME) != 0) {
-        pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                  PT_ATTR_GROUP_COMMON, ATTR_CMN_NAME, NO,
-                                  is_synth_sysver ? "SystemVersion.plist" : NULL, caller);
+    const char *name_ov = is_synth_sysver ? "SystemVersion.plist" : NULL;
+    const char *full_ov = is_synth_sysver ? "/System/Library/CoreServices/SystemVersion.plist" : NULL;
+    const char *mp_ov = is_synth_sysver ? "/" : NULL;
+    const char *vname_ov = is_synth_sysver ? "System" : NULL;
+    const char *vdev_ov = is_synth_sysver ? "/dev/disk0s1s1" : NULL;
+    const char *rel_ov = is_synth_sysver ? "System/Library/CoreServices/SystemVersion.plist" : NULL;
+    const char *nflink_ov = is_synth_sysver ? "/System/Library/CoreServices/SystemVersion.plist" : NULL;
+    if (ancestor_path != NULL) {
+        const char *base = strrchr(ancestor_path, '/');
+        name_ov = (base != NULL && base[1] != '\0') ? (base + 1) : "/";
+        full_ov = ancestor_path;
+        mp_ov = "/private/var";
+        vname_ov = "Data";
+        vdev_ov = "/dev/disk0s1s2";
+        rel_ov = (ancestor_path[0] == '/') ? (ancestor_path + 1) : ancestor_path;
+        nflink_ov = ancestor_path;
     }
-    if ((alist->commonattr & ATTR_CMN_FULLPATH) != 0) {
-        pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                  PT_ATTR_GROUP_COMMON, ATTR_CMN_FULLPATH, NO,
-                                  is_synth_sysver ? "/System/Library/CoreServices/SystemVersion.plist" : NULL, caller);
-    }
-    if ((alist->volattr & ATTR_VOL_MOUNTPOINT) != 0) {
-        pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                  PT_ATTR_GROUP_VOL, ATTR_VOL_MOUNTPOINT, YES,
-                                  is_synth_sysver ? "/" : NULL, caller);
-    }
-    if ((alist->volattr & ATTR_VOL_NAME) != 0) {
-        pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                  PT_ATTR_GROUP_VOL, ATTR_VOL_NAME, NO,
-                                  is_synth_sysver ? "System" : NULL, caller);
-    }
-    if ((alist->volattr & ATTR_VOL_MOUNTEDDEVICE) != 0) {
-        pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                  PT_ATTR_GROUP_VOL, ATTR_VOL_MOUNTEDDEVICE, NO,
-                                  is_synth_sysver ? "/dev/disk0s1s1" : NULL, caller);
+    struct {
+        uint32_t mask;
+        uint32_t bit;
+        pt_attr_group_t grp;
+        BOOL is_mp;
+        const char *ov;
+    } specs[] = {
+        { alist->commonattr, ATTR_CMN_NAME,          PT_ATTR_GROUP_COMMON, NO,  name_ov },
+        { alist->commonattr, ATTR_CMN_FULLPATH,      PT_ATTR_GROUP_COMMON, NO,  full_ov },
+        { alist->volattr,    ATTR_VOL_MOUNTPOINT,    PT_ATTR_GROUP_VOL,    YES, mp_ov },
+        { alist->volattr,    ATTR_VOL_NAME,          PT_ATTR_GROUP_VOL,    NO,  vname_ov },
+        { alist->volattr,    ATTR_VOL_MOUNTEDDEVICE, PT_ATTR_GROUP_VOL,    NO,  vdev_ov },
+    };
+    for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); i++) {
+        if ((specs[i].mask & specs[i].bit) != 0) {
+            pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
+                                      specs[i].grp, specs[i].bit, specs[i].is_mp, specs[i].ov, caller);
+        }
     }
     if ((options & FSOPT_ATTR_CMN_EXTENDED) != 0) {
         if ((alist->forkattr & ATTR_CMNEXT_RELPATH) != 0) {
             pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                      PT_ATTR_GROUP_FORK, ATTR_CMNEXT_RELPATH, NO,
-                                      is_synth_sysver ? "System/Library/CoreServices/SystemVersion.plist" : NULL, caller);
+                                      PT_ATTR_GROUP_FORK, ATTR_CMNEXT_RELPATH, NO, rel_ov, caller);
         }
         if ((alist->forkattr & ATTR_CMNEXT_NOFIRMLINKPATH) != 0) {
             pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                      PT_ATTR_GROUP_FORK, ATTR_CMNEXT_NOFIRMLINKPATH, NO,
-                                      is_synth_sysver ? "/System/Library/CoreServices/SystemVersion.plist" : NULL, caller);
+                                      PT_ATTR_GROUP_FORK, ATTR_CMNEXT_NOFIRMLINKPATH, NO, nflink_ov, caller);
         }
     }
 }
 
-static void pt_sanitize_attr_virtual_ancestor_record(const struct attrlist *alist,
-                                                     char *rec_ptr,
-                                                     size_t max_rec_cap,
-                                                     uint64_t options,
-                                                     BOOL can_grow_record,
-                                                     const char *ancestor_path,
-                                                     const void *caller) {
-    if (alist == NULL || rec_ptr == NULL || max_rec_cap < sizeof(uint32_t) || ancestor_path == NULL) {
-        return;
+static int pt_fs_getattrlist_common(BOOL is_at,
+                                    int fd,
+                                    const char *path,
+                                    void *attrList,
+                                    void *attrBuf,
+                                    size_t attrBufSize,
+                                    unsigned long options,
+                                    const void *caller) {
+    if (is_at && pt_fd_is_sensitive(fd, caller)) {
+        errno = EBADF;
+        return -1;
     }
-    pt_sanitize_attr_scalars_in_record(alist, rec_ptr, max_rec_cap, options, -1, NULL, NO);
-    const char *base = strrchr(ancestor_path, '/');
-    const char *name_override = (base != NULL && base[1] != '\0') ? (base + 1) : "/";
-    if ((alist->commonattr & ATTR_CMN_NAME) != 0) {
-        pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                  PT_ATTR_GROUP_COMMON, ATTR_CMN_NAME, NO, name_override, caller);
+    char vbuf[PATH_MAX];
+    const char *resolved = NULL;
+    pt_fs_path_disposition_t disp = pt_prepare_fs_path_at_ro(is_at ? fd : AT_FDCWD, path, caller, vbuf, sizeof(vbuf), &resolved);
+    if (disp == PT_FS_PATH_HIDDEN) {
+        errno = ENOENT;
+        return -1;
     }
-    if ((alist->commonattr & ATTR_CMN_FULLPATH) != 0) {
-        pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                  PT_ATTR_GROUP_COMMON, ATTR_CMN_FULLPATH, NO, ancestor_path, caller);
+    int ret = -1;
+    const char *ancestor_override = NULL;
+    const char *query_path = resolved;
+    if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
+        ancestor_override = (resolved != NULL) ? resolved : "/private/var/mobile";
+        pt_ensure_data_container_map();
+        query_path = (s_real_data_container_len > 0) ? s_real_data_container_dir : "/private/var";
+        ret = getattrlist(query_path, attrList, attrBuf, attrBufSize, (unsigned int)options);
+    } else {
+        ret = is_at
+            ? getattrlistat(fd, resolved, attrList, attrBuf, attrBufSize, options)
+            : getattrlist(resolved, attrList, attrBuf, attrBufSize, (unsigned int)options);
     }
-    if ((alist->volattr & ATTR_VOL_MOUNTPOINT) != 0) {
-        pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                  PT_ATTR_GROUP_VOL, ATTR_VOL_MOUNTPOINT, YES, "/private/var", caller);
+    if (ret == 0 && attrList != NULL && attrBuf != NULL && attrBufSize >= sizeof(uint32_t) &&
+        !pt_is_effective_system_or_playtools_caller(caller)) {
+        BOOL is_sysver = (ancestor_override == NULL) ? pt_is_synth_system_version_path(query_path) : NO;
+        const char *dp_path = (ancestor_override == NULL)
+            ? (is_at ? ((resolved != NULL && resolved[0] == '/') ? resolved : NULL) : query_path)
+            : NULL;
+        pt_sanitize_attr_record_common((const struct attrlist *)attrList,
+                                       (char *)attrBuf,
+                                       attrBufSize,
+                                       (uint64_t)options,
+                                       (options & FSOPT_REPORT_FULLSIZE) == 0,
+                                       -1,
+                                       dp_path,
+                                       is_sysver,
+                                       ancestor_override,
+                                       caller);
     }
-    if ((alist->volattr & ATTR_VOL_NAME) != 0) {
-        pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                  PT_ATTR_GROUP_VOL, ATTR_VOL_NAME, NO, "Data", caller);
-    }
-    if ((alist->volattr & ATTR_VOL_MOUNTEDDEVICE) != 0) {
-        pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                  PT_ATTR_GROUP_VOL, ATTR_VOL_MOUNTEDDEVICE, NO, "/dev/disk0s1s2", caller);
-    }
-    if ((options & FSOPT_ATTR_CMN_EXTENDED) != 0) {
-        if ((alist->forkattr & ATTR_CMNEXT_RELPATH) != 0) {
-            const char *rel_anc = (ancestor_path[0] == '/') ? (ancestor_path + 1) : ancestor_path;
-            pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                      PT_ATTR_GROUP_FORK, ATTR_CMNEXT_RELPATH, NO, rel_anc, caller);
-        }
-        if ((alist->forkattr & ATTR_CMNEXT_NOFIRMLINKPATH) != 0) {
-            pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                      PT_ATTR_GROUP_FORK, ATTR_CMNEXT_NOFIRMLINKPATH, NO, ancestor_path, caller);
-        }
-    }
+    return ret;
 }
 
 __attribute__((visibility("hidden")))
@@ -785,45 +785,7 @@ int pt_fs_getattrlist_with_caller(const char *path,
                                   size_t attrBufSize,
                                   unsigned int options,
                                   const void *caller) {
-    char vbuf[PATH_MAX];
-    const char *resolved = NULL;
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path_ro(path, caller, vbuf, sizeof(vbuf), &resolved);
-    if (disp == PT_FS_PATH_HIDDEN) {
-        errno = ENOENT;
-        return -1;
-    }
-    const char *ancestor_override = NULL;
-    const char *query_path = resolved;
-    if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
-        ancestor_override = (resolved != NULL) ? resolved : "/private/var/mobile";
-        pt_ensure_data_container_map();
-        query_path = (s_real_data_container_len > 0) ? s_real_data_container_dir : "/private/var";
-    }
-    int ret = getattrlist(query_path, attrList, attrBuf, attrBufSize, options);
-    if (ret == 0 && attrList != NULL && attrBuf != NULL && attrBufSize >= sizeof(uint32_t) &&
-        !pt_is_effective_system_or_playtools_caller(caller)) {
-        if (ancestor_override != NULL) {
-            pt_sanitize_attr_virtual_ancestor_record((const struct attrlist *)attrList,
-                                                     (char *)attrBuf,
-                                                     attrBufSize,
-                                                     (uint64_t)options,
-                                                     (options & FSOPT_REPORT_FULLSIZE) == 0,
-                                                     ancestor_override,
-                                                     caller);
-        } else {
-            BOOL is_sysver = pt_is_synth_system_version_path(query_path);
-            pt_sanitize_attr_fullpath_in_record((const struct attrlist *)attrList,
-                                                (char *)attrBuf,
-                                                attrBufSize,
-                                                (uint64_t)options,
-                                                (options & FSOPT_REPORT_FULLSIZE) == 0,
-                                                -1,
-                                                query_path,
-                                                is_sysver,
-                                                caller);
-        }
-    }
-    return ret;
+    return pt_fs_getattrlist_common(NO, AT_FDCWD, path, attrList, attrBuf, attrBufSize, (unsigned long)options, caller);
 }
 
 static int pt_getattrlist(const char *path, void *attrList, void *attrBuf, size_t attrBufSize, unsigned int options) {
@@ -851,15 +813,16 @@ int pt_fs_fgetattrlist_with_caller(int fd,
             is_sysver = YES;
         }
         errno = saved_errno;
-        pt_sanitize_attr_fullpath_in_record((const struct attrlist *)attrList,
-                                            (char *)attrBuf,
-                                            attrBufSize,
-                                            (uint64_t)options,
-                                            (options & FSOPT_REPORT_FULLSIZE) == 0,
-                                            fd,
-                                            NULL,
-                                            is_sysver,
-                                            caller);
+        pt_sanitize_attr_record_common((const struct attrlist *)attrList,
+                                       (char *)attrBuf,
+                                       attrBufSize,
+                                       (uint64_t)options,
+                                       (options & FSOPT_REPORT_FULLSIZE) == 0,
+                                       fd,
+                                       NULL,
+                                       is_sysver,
+                                       NULL,
+                                       caller);
     }
     return ret;
 }
@@ -876,51 +839,7 @@ int pt_fs_getattrlistat_with_caller(int fd,
                                     size_t attrBufSize,
                                     unsigned long options,
                                     const void *caller) {
-    if (pt_fd_is_sensitive(fd, caller)) {
-        errno = EBADF;
-        return -1;
-    }
-    char vbuf[PATH_MAX];
-    const char *resolved = NULL;
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path_at_ro(fd, path, caller, vbuf, sizeof(vbuf), &resolved);
-    if (disp == PT_FS_PATH_HIDDEN) {
-        errno = ENOENT;
-        return -1;
-    }
-    int ret = -1;
-    const char *ancestor_override = NULL;
-    if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
-        ancestor_override = (resolved != NULL) ? resolved : "/private/var/mobile";
-        pt_ensure_data_container_map();
-        const char *proxy = (s_real_data_container_len > 0) ? s_real_data_container_dir : "/private/var";
-        ret = getattrlist(proxy, attrList, attrBuf, attrBufSize, (unsigned int)options);
-    } else {
-        ret = getattrlistat(fd, resolved, attrList, attrBuf, attrBufSize, options);
-    }
-    if (ret == 0 && attrList != NULL && attrBuf != NULL && attrBufSize >= sizeof(uint32_t) &&
-        !pt_is_effective_system_or_playtools_caller(caller)) {
-        if (ancestor_override != NULL) {
-            pt_sanitize_attr_virtual_ancestor_record((const struct attrlist *)attrList,
-                                                     (char *)attrBuf,
-                                                     attrBufSize,
-                                                     (uint64_t)options,
-                                                     (options & FSOPT_REPORT_FULLSIZE) == 0,
-                                                     ancestor_override,
-                                                     caller);
-        } else {
-            BOOL is_sysver = pt_is_synth_system_version_path(resolved);
-            pt_sanitize_attr_fullpath_in_record((const struct attrlist *)attrList,
-                                                (char *)attrBuf,
-                                                attrBufSize,
-                                                (uint64_t)options,
-                                                (options & FSOPT_REPORT_FULLSIZE) == 0,
-                                                -1,
-                                                (resolved != NULL && resolved[0] == '/') ? resolved : NULL,
-                                                is_sysver,
-                                                caller);
-        }
-    }
-    return ret;
+    return pt_fs_getattrlist_common(YES, fd, path, attrList, attrBuf, attrBufSize, options, caller);
 }
 
 static int pt_getattrlistat(int fd, const char *path, void *attrList, void *attrBuf, size_t attrBufSize, unsigned long options) {
@@ -987,7 +906,7 @@ int pt_fs_getattrlistbulk_with_caller(int dirfd,
                 }
             }
             if (!hide) {
-                pt_sanitize_attr_fullpath_in_record(alist, read_ptr, rec_len, options, NO, -1, NULL, NO, caller);
+                pt_sanitize_attr_record_common(alist, read_ptr, rec_len, options, NO, -1, NULL, NO, NULL, caller);
                 if (write_ptr != read_ptr) {
                     memmove(write_ptr, read_ptr, rec_len);
                 }
@@ -1193,7 +1112,11 @@ __attribute__((visibility("hidden"))) int pt_filter_statfs_array(struct statfs *
 }
 
 __attribute__((visibility("hidden")))
-int pt_fs_statfs_with_caller(const char *path, struct statfs *buf, const void *caller) {
+int pt_fs_statfs_with_caller_ex(const char *path,
+                                struct statfs *buf,
+                                int (*ext_statfs_fn)(const char *, struct statfs *, int),
+                                int ext_flags,
+                                const void *caller) {
     int is_sys_caller = -1;
     char vbuf[PATH_MAX];
     pt_fs_path_disposition_t disp = pt_prepare_fs_path_cached_caller_ro(path, caller, vbuf, sizeof(vbuf), &path, &is_sys_caller);
@@ -1215,7 +1138,7 @@ int pt_fs_statfs_with_caller(const char *path, struct statfs *buf, const void *c
             is_synth_sysver = YES;
         }
     }
-    int ret = statfs(query_path, buf);
+    int ret = (ext_statfs_fn != NULL) ? ext_statfs_fn(query_path, buf, ext_flags) : statfs(query_path, buf);
     if (ret == 0 && buf != NULL) {
         pt_sanitize_statfs_entry(buf, caller, &is_sys_caller);
         if (is_synth_sysver && is_sys_caller == 0) {
@@ -1223,6 +1146,11 @@ int pt_fs_statfs_with_caller(const char *path, struct statfs *buf, const void *c
         }
     }
     return ret;
+}
+
+__attribute__((visibility("hidden")))
+int pt_fs_statfs_with_caller(const char *path, struct statfs *buf, const void *caller) {
+    return pt_fs_statfs_with_caller_ex(path, buf, NULL, 0, caller);
 }
 
 PT_INTERPOSE(pt_getattrlist, getattrlist)

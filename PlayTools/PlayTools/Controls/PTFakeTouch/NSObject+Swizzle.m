@@ -37,147 +37,21 @@ extern __attribute__((visibility("hidden"))) void pt_register_swizzled_imp(const
 extern __attribute__((visibility("hidden"))) void pt_register_swizzled_method_backup(Method orig_method, Method backup_method, IMP hook_imp, IMP orig_imp);
 extern __attribute__((visibility("hidden"))) void pt_register_hidden_swizzle_selector(SEL sel);
 extern __attribute__((visibility("hidden"))) BOOL pt_is_address_in_playtools(const void *addr);
-
-__attribute__((visibility("hidden")))
-@interface PTSwizzleHooks : NSObject
-@end
+extern __attribute__((visibility("hidden"))) IMP ps_lookup_orig_imp_and_push(os_unfair_lock *lock, CFMutableDictionaryRef dict, id self, BOOL *outPushed);
+extern __attribute__((visibility("hidden"))) void ps_pop_orig_imp_frame(BOOL pushed);
+extern __attribute__((visibility("hidden"))) void ps_replace_class_sel_storing_imp_cached(os_unfair_lock *lock, CFMutableDictionaryRef *dictPtr, void *cache, Class cls, SEL origSel, IMP hookIMP);
+extern __attribute__((visibility("hidden"))) void ps_replace_imp_with_backup(Class cls, SEL origSel, IMP hookIMP, IMP *outOrigIMP, BOOL isClassMethod);
 
 __attribute__((visibility("hidden")))
 @interface PTSwizzleLoader : NSObject
 @end
 
-void pt_swizzle_instance_method(Class cls, SEL origSelector, SEL newSelector)
-{
-    if (cls == Nil || origSelector == NULL || newSelector == NULL) {
-        return;
-    }
-    Method originalMethod = class_getInstanceMethod(cls, origSelector);
-    Method swizzledMethod = class_getInstanceMethod([PTSwizzleHooks class], newSelector);
-    if (!swizzledMethod) {
-        swizzledMethod = class_getInstanceMethod(cls, newSelector);
-    }
-    if (!originalMethod || !swizzledMethod) {
-        return;
-    }
-
-    IMP hookIMP = method_getImplementation(swizzledMethod);
-    IMP origIMP = method_getImplementation(originalMethod);
-    if (origIMP == NULL || origIMP == hookIMP || pt_is_msg_forward_imp(origIMP)) {
-        return;
-    }
-    const char *origTypes = method_getTypeEncoding(originalMethod);
-    const char *swizzledTypes = method_getTypeEncoding(swizzledMethod);
-    class_replaceMethod(cls, newSelector, origIMP, origTypes);
-    pt_register_hidden_swizzle_selector(newSelector);
-
-    IMP actualOrig = origIMP;
-    if (!class_addMethod(cls, origSelector, hookIMP, swizzledTypes)) {
-        IMP prevIMP = class_replaceMethod(cls, origSelector, hookIMP, swizzledTypes);
-        if (pt_is_msg_forward_imp(prevIMP)) {
-            class_replaceMethod(cls, origSelector, prevIMP, origTypes);
-            return;
-        }
-        actualOrig = (prevIMP != NULL && prevIMP != hookIMP) ? prevIMP : origIMP;
-        if (actualOrig != origIMP) {
-            class_replaceMethod(cls, newSelector, actualOrig, origTypes);
-        }
-    }
-    pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
-    pt_register_swizzled_method_backup(
-        class_getInstanceMethod(cls, origSelector),
-        class_getInstanceMethod(cls, newSelector),
-        hookIMP,
-        actualOrig
-    );
+static inline void pt_replace_instance_imp(Class cls, SEL origSel, IMP hookIMP, IMP *outOrigIMP) {
+    ps_replace_imp_with_backup(cls, origSel, hookIMP, outOrigIMP, NO);
 }
 
-static void pt_replace_instance_imp(Class cls, SEL origSel, IMP hookIMP, IMP *outOrigIMP) {
-    if (cls == Nil || origSel == NULL || hookIMP == NULL) {
-        return;
-    }
-    Method origMethod = class_getInstanceMethod(cls, origSel);
-    if (origMethod == NULL) {
-        return;
-    }
-    IMP prev = method_getImplementation(origMethod);
-    if (prev == NULL || prev == hookIMP || pt_is_msg_forward_imp(prev)) {
-        return;
-    }
-    const char *types = method_getTypeEncoding(origMethod);
-    if (outOrigIMP != NULL && __atomic_load_n(outOrigIMP, __ATOMIC_ACQUIRE) == NULL) {
-        __atomic_store_n(outOrigIMP, prev, __ATOMIC_RELEASE);
-    }
-    IMP replaced = class_replaceMethod(cls, origSel, hookIMP, types);
-    if (pt_is_msg_forward_imp(replaced)) {
-        class_replaceMethod(cls, origSel, replaced, types);
-        return;
-    }
-    IMP actualOrig = (replaced != NULL && replaced != hookIMP) ? replaced : prev;
-    if (outOrigIMP != NULL && actualOrig != prev) {
-        __atomic_store_n(outOrigIMP, actualOrig, __ATOMIC_RELEASE);
-    }
-    pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
-    char backupName[256];
-    const char *origName = sel_getName(origSel);
-    if (origName != NULL &&
-        snprintf(backupName, sizeof(backupName), "__pt_orig_%s", origName) < (int)sizeof(backupName)) {
-        SEL backupSel = sel_registerName(backupName);
-        if (backupSel != NULL) {
-            class_replaceMethod(cls, backupSel, actualOrig, types);
-            pt_register_hidden_swizzle_selector(backupSel);
-            pt_register_swizzled_method_backup(
-                class_getInstanceMethod(cls, origSel),
-                class_getInstanceMethod(cls, backupSel),
-                hookIMP,
-                actualOrig
-            );
-        }
-    }
-}
-
-static void pt_replace_class_imp(Class cls, SEL origSel, IMP hookIMP, IMP *outOrigIMP) {
-    if (cls == Nil || origSel == NULL || hookIMP == NULL) {
-        return;
-    }
-    Method origMethod = class_getClassMethod(cls, origSel);
-    if (origMethod == NULL) {
-        return;
-    }
-    Class metaCls = object_getClass((id)cls);
-    IMP prev = method_getImplementation(origMethod);
-    if (prev == NULL || prev == hookIMP || pt_is_msg_forward_imp(prev)) {
-        return;
-    }
-    const char *types = method_getTypeEncoding(origMethod);
-    if (outOrigIMP != NULL && __atomic_load_n(outOrigIMP, __ATOMIC_ACQUIRE) == NULL) {
-        __atomic_store_n(outOrigIMP, prev, __ATOMIC_RELEASE);
-    }
-    IMP replaced = class_replaceMethod(metaCls, origSel, hookIMP, types);
-    if (pt_is_msg_forward_imp(replaced)) {
-        class_replaceMethod(metaCls, origSel, replaced, types);
-        return;
-    }
-    IMP actualOrig = (replaced != NULL && replaced != hookIMP) ? replaced : prev;
-    if (outOrigIMP != NULL && actualOrig != prev) {
-        __atomic_store_n(outOrigIMP, actualOrig, __ATOMIC_RELEASE);
-    }
-    pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
-    char backupName[256];
-    const char *origName = sel_getName(origSel);
-    if (origName != NULL &&
-        snprintf(backupName, sizeof(backupName), "__pt_orig_cls_%s", origName) < (int)sizeof(backupName)) {
-        SEL backupSel = sel_registerName(backupName);
-        if (backupSel != NULL) {
-            class_replaceMethod(metaCls, backupSel, actualOrig, types);
-            pt_register_hidden_swizzle_selector(backupSel);
-            pt_register_swizzled_method_backup(
-                class_getInstanceMethod(metaCls, origSel),
-                class_getInstanceMethod(metaCls, backupSel),
-                hookIMP,
-                actualOrig
-            );
-        }
-    }
+static inline void pt_replace_class_imp(Class cls, SEL origSel, IMP hookIMP, IMP *outOrigIMP) {
+    ps_replace_imp_with_backup(cls, origSel, hookIMP, outOrigIMP, YES);
 }
 
 static os_unfair_lock s_swz_imp_lock = OS_UNFAIR_LOCK_INIT;
@@ -189,119 +63,16 @@ static CFMutableDictionaryRef s_orig_fbs_disp_hwid_imps = NULL;
 static CFMutableDictionaryRef s_orig_fbs_disp_pixelsize_imps = NULL;
 static CFMutableDictionaryRef s_orig_fbs_disp_pointscale_imps = NULL;
 
-#define PT_SWIZZLE_MAX_ACTIVE_FRAMES 32
-
-typedef struct {
-    const void *self_ptr;
-    CFMutableDictionaryRef dict;
-    Class dispatched_cls;
-} pt_swizzle_active_frame_t;
-
-typedef struct {
-    pt_swizzle_active_frame_t frames[PT_SWIZZLE_MAX_ACTIVE_FRAMES];
-    int depth;
-} pt_swizzle_active_stack_t;
-
-static _Thread_local pt_swizzle_active_stack_t tls_pt_swizzle_stack = { .depth = 0 };
-
-static Class pt_find_defining_class(Class cls, SEL origSel) {
-    for (Class c = cls; c != Nil; c = class_getSuperclass(c)) {
-        unsigned int count = 0;
-        Method *methods = class_copyMethodList(c, &count);
-        if (methods != NULL) {
-            BOOL found = NO;
-            for (unsigned int i = 0; i < count; i++) {
-                if (method_getName(methods[i]) == origSel) {
-                    found = YES;
-                    break;
-                }
-            }
-            free(methods);
-            if (found) {
-                return c;
-            }
-        }
-    }
-    return Nil;
-}
-
-static IMP pt_lookup_stored_imp_and_push(CFMutableDictionaryRef dict, id self, BOOL *outPushed) {
-    if (outPushed != NULL) {
-        *outPushed = NO;
-    }
-    if (self == nil || dict == NULL) {
-        return NULL;
-    }
-    Class startCls = object_getClass(self);
-    if (tls_pt_swizzle_stack.depth > 0) {
-        pt_swizzle_active_frame_t *top = &tls_pt_swizzle_stack.frames[tls_pt_swizzle_stack.depth - 1];
-        if (top->self_ptr == (__bridge const void *)self && top->dict == dict) {
-            startCls = class_getSuperclass(top->dispatched_cls);
-        }
-    }
-    os_unfair_lock_lock(&s_swz_imp_lock);
-    IMP origIMP = NULL;
-    Class matchedCls = Nil;
-    for (Class c = startCls; c != Nil; c = class_getSuperclass(c)) {
-        const void *val = CFDictionaryGetValue(dict, (__bridge const void *)c);
-        if (val != NULL) {
-            origIMP = (IMP)val;
-            matchedCls = c;
-            break;
-        }
-    }
-    os_unfair_lock_unlock(&s_swz_imp_lock);
-    if (origIMP != NULL && matchedCls != Nil && tls_pt_swizzle_stack.depth < PT_SWIZZLE_MAX_ACTIVE_FRAMES) {
-        tls_pt_swizzle_stack.frames[tls_pt_swizzle_stack.depth++] = (pt_swizzle_active_frame_t){
-            .self_ptr = (__bridge const void *)self,
-            .dict = dict,
-            .dispatched_cls = matchedCls
-        };
-        if (outPushed != NULL) {
-            *outPushed = YES;
-        }
-    }
-    return origIMP;
+static inline IMP pt_lookup_stored_imp_and_push(CFMutableDictionaryRef dict, id self, BOOL *outPushed) {
+    return ps_lookup_orig_imp_and_push(&s_swz_imp_lock, dict, self, outPushed);
 }
 
 static inline void pt_pop_stored_imp_frame(BOOL pushed) {
-    if (pushed && tls_pt_swizzle_stack.depth > 0) {
-        tls_pt_swizzle_stack.depth--;
-    }
+    ps_pop_orig_imp_frame(pushed);
 }
 
-static void pt_replace_storing_imp(CFMutableDictionaryRef *dictPtr, Class cls, SEL origSel, IMP hookIMP) {
-    if (cls == Nil || origSel == NULL || hookIMP == NULL) {
-        return;
-    }
-    while (cls != Nil && strncmp(class_getName(cls), "NSKVONotifying_", 15) == 0) {
-        cls = class_getSuperclass(cls);
-    }
-    Class ownerCls = pt_find_defining_class(cls, origSel);
-    if (ownerCls == Nil) {
-        return;
-    }
-    Method origMethod = class_getInstanceMethod(ownerCls, origSel);
-    if (origMethod == NULL) {
-        return;
-    }
-    IMP registeredOrigIMP = NULL;
-    os_unfair_lock_lock(&s_swz_imp_lock);
-    if (*dictPtr == NULL) {
-        *dictPtr = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, NULL, NULL);
-    }
-    if (*dictPtr != NULL && !CFDictionaryContainsKey(*dictPtr, (__bridge const void *)ownerCls)) {
-        IMP currentIMP = method_getImplementation(origMethod);
-        if (currentIMP != NULL && currentIMP != hookIMP && !pt_is_msg_forward_imp(currentIMP)) {
-            CFDictionarySetValue(*dictPtr, (__bridge const void *)ownerCls, (const void *)currentIMP);
-            class_replaceMethod(ownerCls, origSel, hookIMP, method_getTypeEncoding(origMethod));
-            registeredOrigIMP = currentIMP;
-        }
-    }
-    os_unfair_lock_unlock(&s_swz_imp_lock);
-    if (registeredOrigIMP != NULL) {
-        pt_register_swizzled_imp((const void *)hookIMP, (const void *)registeredOrigIMP);
-    }
+static inline void pt_replace_storing_imp(CFMutableDictionaryRef *dictPtr, Class cls, SEL origSel, IMP hookIMP) {
+    ps_replace_class_sel_storing_imp_cached(&s_swz_imp_lock, dictPtr, NULL, cls, origSel, hookIMP);
 }
 
 static CGRect (*s_orig_scene_frame)(id, SEL) = NULL;
@@ -715,6 +486,18 @@ static CGFloat pt_hook_screen_curEDR(id self, SEL _cmd) {
     return s_orig_screen_curEDR ? s_orig_screen_curEDR(self, _cmd) : 1.0;
 }
 
+#define PT_SWZ_CALL_STORED_IMP(dict, retType, fallbackVal) \
+    BOOL pushed = NO; \
+    IMP origIMP = pt_lookup_stored_imp_and_push((dict), self, &pushed); \
+    if (origIMP != NULL) { \
+        @try { \
+            return ((retType (*)(id, SEL))origIMP)(self, _cmd); \
+        } @finally { \
+            pt_pop_stored_imp_frame(pushed); \
+        } \
+    } \
+    return (fallbackVal)
+
 static CGSize pt_hook_screenmode_size(id self, SEL _cmd) {
     if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         double pxW = 0.0, pxH = 0.0;
@@ -722,32 +505,14 @@ static CGSize pt_hook_screenmode_size(id self, SEL _cmd) {
             return CGSizeMake(pxW, pxH);
         }
     }
-    BOOL pushed = NO;
-    IMP origIMP = pt_lookup_stored_imp_and_push(s_orig_screenmode_size_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((CGSize (*)(id, SEL))origIMP)(self, _cmd);
-        } @finally {
-            pt_pop_stored_imp_frame(pushed);
-        }
-    }
-    return CGSizeZero;
+    PT_SWZ_CALL_STORED_IMP(s_orig_screenmode_size_imps, CGSize, CGSizeZero);
 }
 
 static CGFloat pt_hook_screenmode_aspect(id self, SEL _cmd) {
     if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         return 1.0;
     }
-    BOOL pushed = NO;
-    IMP origIMP = pt_lookup_stored_imp_and_push(s_orig_screenmode_aspect_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((CGFloat (*)(id, SEL))origIMP)(self, _cmd);
-        } @finally {
-            pt_pop_stored_imp_frame(pushed);
-        }
-    }
-    return 1.0;
+    PT_SWZ_CALL_STORED_IMP(s_orig_screenmode_aspect_imps, CGFloat, 1.0);
 }
 
 static _Atomic(uintptr_t) s_swizzled_screenmode_cls = 0;
@@ -860,48 +625,21 @@ static NSString *pt_hook_fbs_disp_name(id self, SEL _cmd) {
     if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         return @"LCD";
     }
-    BOOL pushed = NO;
-    IMP origIMP = pt_lookup_stored_imp_and_push(s_orig_fbs_disp_name_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((NSString *(*)(id, SEL))origIMP)(self, _cmd);
-        } @finally {
-            pt_pop_stored_imp_frame(pushed);
-        }
-    }
-    return @"LCD";
+    PT_SWZ_CALL_STORED_IMP(s_orig_fbs_disp_name_imps, NSString *, @"LCD");
 }
 
 static NSString *pt_hook_fbs_disp_devname(id self, SEL _cmd) {
     if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         return @"Display";
     }
-    BOOL pushed = NO;
-    IMP origIMP = pt_lookup_stored_imp_and_push(s_orig_fbs_disp_devname_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((NSString *(*)(id, SEL))origIMP)(self, _cmd);
-        } @finally {
-            pt_pop_stored_imp_frame(pushed);
-        }
-    }
-    return @"Display";
+    PT_SWZ_CALL_STORED_IMP(s_orig_fbs_disp_devname_imps, NSString *, @"Display");
 }
 
 static id pt_hook_fbs_disp_hwid(id self, SEL _cmd) {
     if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         return nil;
     }
-    BOOL pushed = NO;
-    IMP origIMP = pt_lookup_stored_imp_and_push(s_orig_fbs_disp_hwid_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((id (*)(id, SEL))origIMP)(self, _cmd);
-        } @finally {
-            pt_pop_stored_imp_frame(pushed);
-        }
-    }
-    return nil;
+    PT_SWZ_CALL_STORED_IMP(s_orig_fbs_disp_hwid_imps, id, nil);
 }
 
 static CGSize pt_hook_fbs_disp_pixelSize(id self, SEL _cmd) {
@@ -911,16 +649,7 @@ static CGSize pt_hook_fbs_disp_pixelSize(id self, SEL _cmd) {
             return CGSizeMake(pxW, pxH);
         }
     }
-    BOOL pushed = NO;
-    IMP origIMP = pt_lookup_stored_imp_and_push(s_orig_fbs_disp_pixelsize_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((CGSize (*)(id, SEL))origIMP)(self, _cmd);
-        } @finally {
-            pt_pop_stored_imp_frame(pushed);
-        }
-    }
-    return CGSizeZero;
+    PT_SWZ_CALL_STORED_IMP(s_orig_fbs_disp_pixelsize_imps, CGSize, CGSizeZero);
 }
 
 static CGFloat pt_hook_fbs_disp_pointScale(id self, SEL _cmd) {
@@ -930,17 +659,10 @@ static CGFloat pt_hook_fbs_disp_pointScale(id self, SEL _cmd) {
             return (CGFloat)s;
         }
     }
-    BOOL pushed = NO;
-    IMP origIMP = pt_lookup_stored_imp_and_push(s_orig_fbs_disp_pointscale_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((CGFloat (*)(id, SEL))origIMP)(self, _cmd);
-        } @finally {
-            pt_pop_stored_imp_frame(pushed);
-        }
-    }
-    return 2.0;
+    PT_SWZ_CALL_STORED_IMP(s_orig_fbs_disp_pointscale_imps, CGFloat, 2.0);
 }
+
+#undef PT_SWZ_CALL_STORED_IMP
 
 static _Atomic(uintptr_t) s_swizzled_fbs_disp_cls = 0;
 
@@ -1156,9 +878,6 @@ static void pt_install_unity_keyboard_hook_if_loaded(void) {
     }
 }
 
-@implementation PTSwizzleHooks
-@end
-
 /*
  This class only exists to apply swizzles from the +load of a class that won't have any categories/extensions. The reason
  for not doing this in a C module initializer is that obj-c initialization happens before any __attribute__((constructor))
@@ -1176,6 +895,24 @@ static Class pt_resolve_frontboard_frame_class(Class sceneCoreCls, Class sceneCl
     return Nil;
 }
 
+static void pt_install_scene_frame_hooks(Class frameTargetCls, Class sceneCls, Class fbsModeCls, BOOL defaultMode) {
+    if (frameTargetCls != Nil) {
+        pt_replace_instance_imp(frameTargetCls, @selector(frame),
+                                (IMP)(defaultMode ? pt_hook_scene_frame_default : pt_hook_scene_frame),
+                                (IMP *)&s_orig_scene_frame);
+    }
+    if (sceneCls != Nil && class_getInstanceMethod(sceneCls, @selector(bounds)) != NULL) {
+        pt_replace_instance_imp(sceneCls, @selector(bounds),
+                                (IMP)(defaultMode ? pt_hook_scene_bounds_default : pt_hook_scene_bounds),
+                                (IMP *)&s_orig_scene_bounds);
+    }
+    if (fbsModeCls != Nil && class_getInstanceMethod(fbsModeCls, @selector(size)) != NULL) {
+        pt_replace_instance_imp(fbsModeCls, @selector(size),
+                                (IMP)(defaultMode ? pt_hook_fbs_mode_size_default : pt_hook_fbs_mode_size),
+                                (IMP *)&s_orig_fbs_mode_size);
+    }
+}
+
 @implementation PTSwizzleLoader
 + (void)load {
     pt_ensure_playloader_early_init();
@@ -1191,65 +928,28 @@ static Class pt_resolve_frontboard_frame_class(Class sceneCoreCls, Class sceneCl
         if (pt_is_bypass_enabled()) {
             pt_install_bypass_screen_hooks(NO);
         }
-    } else {
-        if ([[PlaySettings shared] resizableWindow]) {
-            pt_replace_instance_imp(objc_getClass("_UIApplicationInfoParser"), NSSelectorFromString(@"requiresFullScreen"), (IMP)pt_hook_requiresFullScreen, NULL);
+    } else if ([[PlaySettings shared] resizableWindow]) {
+        pt_replace_instance_imp(objc_getClass("_UIApplicationInfoParser"), NSSelectorFromString(@"requiresFullScreen"), (IMP)pt_hook_requiresFullScreen, NULL);
+        s_screenNativeResizableOnly = YES;
+        pt_install_bypass_screen_hooks(YES);
+    } else if ([[PlaySettings shared] adaptiveDisplay]) {
+        BOOL inverse = [[PlaySettings shared] inverseScreenValues];
+        s_screenNativeDefaultMode = inverse;
+        pt_install_scene_frame_hooks(frameTargetCls, sceneCls, fbsModeCls, inverse);
+        pt_install_bypass_screen_hooks(YES);
+        pt_replace_instance_imp(objc_getClass("UIDevice"), @selector(orientation), (IMP)pt_hook_device_orientation, (IMP *)&s_orig_device_orientation);
+    } else if ([[PlaySettings shared] windowFixMethod] == 1) {
+        if (pt_is_bypass_enabled()) {
             s_screenNativeResizableOnly = YES;
-            pt_install_bypass_screen_hooks(YES);
+            pt_install_bypass_screen_hooks(NO);
         }
-        else if ([[PlaySettings shared] adaptiveDisplay]) {
-            if ([[PlaySettings shared] inverseScreenValues]) {
-                s_screenNativeDefaultMode = YES;
-                if (frameTargetCls != Nil) {
-                    pt_replace_instance_imp(frameTargetCls, @selector(frame), (IMP)pt_hook_scene_frame_default, (IMP *)&s_orig_scene_frame);
-                }
-                if (sceneCls != Nil && class_getInstanceMethod(sceneCls, @selector(bounds)) != NULL) {
-                    pt_replace_instance_imp(sceneCls, @selector(bounds), (IMP)pt_hook_scene_bounds_default, (IMP *)&s_orig_scene_bounds);
-                }
-                if (fbsModeCls != Nil && class_getInstanceMethod(fbsModeCls, @selector(size)) != NULL) {
-                    pt_replace_instance_imp(fbsModeCls, @selector(size), (IMP)pt_hook_fbs_mode_size_default, (IMP *)&s_orig_fbs_mode_size);
-                }
-                pt_install_bypass_screen_hooks(YES);
-                pt_replace_instance_imp(objc_getClass("UIDevice"), @selector(orientation), (IMP)pt_hook_device_orientation, (IMP *)&s_orig_device_orientation);
-            } else {
-                s_screenNativeDefaultMode = NO;
-                if (frameTargetCls != Nil) {
-                    pt_replace_instance_imp(frameTargetCls, @selector(frame), (IMP)pt_hook_scene_frame, (IMP *)&s_orig_scene_frame);
-                }
-                if (sceneCls != Nil && class_getInstanceMethod(sceneCls, @selector(bounds)) != NULL) {
-                    pt_replace_instance_imp(sceneCls, @selector(bounds), (IMP)pt_hook_scene_bounds, (IMP *)&s_orig_scene_bounds);
-                }
-                if (fbsModeCls != Nil && class_getInstanceMethod(fbsModeCls, @selector(size)) != NULL) {
-                    pt_replace_instance_imp(fbsModeCls, @selector(size), (IMP)pt_hook_fbs_mode_size, (IMP *)&s_orig_fbs_mode_size);
-                }
-                pt_install_bypass_screen_hooks(YES);
-                pt_replace_instance_imp(objc_getClass("UIDevice"), @selector(orientation), (IMP)pt_hook_device_orientation, (IMP *)&s_orig_device_orientation);
-            }
+    } else {
+        s_screenNativeDefaultMode = YES;
+        if (![[PlaySettings shared] inverseScreenValues]) {
+            pt_install_scene_frame_hooks(frameTargetCls, sceneCls, fbsModeCls, YES);
         }
-        else {
-            if ([[PlaySettings shared] windowFixMethod] == 1) {
-                if (pt_is_bypass_enabled()) {
-                    s_screenNativeResizableOnly = YES;
-                    pt_install_bypass_screen_hooks(NO);
-                }
-            }
-            else {
-                s_screenNativeDefaultMode = YES;
-                if (![[PlaySettings shared] inverseScreenValues]) {
-                    if (frameTargetCls != Nil) {
-                        pt_replace_instance_imp(frameTargetCls, @selector(frame), (IMP)pt_hook_scene_frame_default, (IMP *)&s_orig_scene_frame);
-                    }
-                    if (sceneCls != Nil && class_getInstanceMethod(sceneCls, @selector(bounds)) != NULL) {
-                        pt_replace_instance_imp(sceneCls, @selector(bounds), (IMP)pt_hook_scene_bounds_default, (IMP *)&s_orig_scene_bounds);
-                    }
-                    if (fbsModeCls != Nil && class_getInstanceMethod(fbsModeCls, @selector(size)) != NULL) {
-                        pt_replace_instance_imp(fbsModeCls, @selector(size), (IMP)pt_hook_fbs_mode_size_default, (IMP *)&s_orig_fbs_mode_size);
-                    }
-                }
-                pt_install_bypass_screen_hooks(YES);
-                pt_replace_instance_imp(objc_getClass("UIDevice"), @selector(orientation), (IMP)pt_hook_device_orientation, (IMP *)&s_orig_device_orientation);
-            }
-        }
+        pt_install_bypass_screen_hooks(YES);
+        pt_replace_instance_imp(objc_getClass("UIDevice"), @selector(orientation), (IMP)pt_hook_device_orientation, (IMP *)&s_orig_device_orientation);
     }
 
     if (s_screenNativeDefaultMode) {

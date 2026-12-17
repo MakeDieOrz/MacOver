@@ -11,6 +11,33 @@ protocol Action: AnyObject, Sendable {
 }
 // Actions hold touch point IDs, perform fake touch
 
+private final class FloatingJoystickDelay: @unchecked Sendable {
+    private var generation: UInt64 = 0
+    private var pendingWorkItem: DispatchWorkItem?
+    private(set) var isInDelayWindow = false
+
+    func cancel() {
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
+        isInDelayWindow = false
+        generation &+= 1
+    }
+
+    func schedule(after delay: TimeInterval = 0.04, action: @escaping @Sendable () -> Void) {
+        cancel()
+        let gen = generation
+        isInDelayWindow = true
+        let workItem = DispatchWorkItem(qos: .userInitiated) { [weak self] in
+            guard let self, self.generation == gen else { return }
+            self.isInDelayWindow = false
+            self.pendingWorkItem = nil
+            action()
+        }
+        pendingWorkItem = workItem
+        PlayInput.touchQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+}
+
 class ButtonAction: Action, @unchecked Sendable {
     func invalidate() {
         PlayInput.touchQueue.async { [weak self] in
@@ -46,13 +73,8 @@ class ButtonAction: Action, @unchecked Sendable {
     }
 
     func update(pressed: Bool) {
-        if pressed {
-            Toucher.touchcam(point: point, phase: UITouch.Phase.began, tid: &id,
-                             actionName: "Button", keyName: keyName)
-        } else {
-            Toucher.touchcam(point: point, phase: UITouch.Phase.ended, tid: &id,
-                             actionName: "Button", keyName: keyName)
-        }
+        Toucher.touchcam(point: point, phase: pressed ? .began : .ended, tid: &id,
+                         actionName: "Button", keyName: keyName)
     }
 }
 
@@ -157,10 +179,8 @@ class ContinuousJoystickAction: Action, @unchecked Sendable {
     var sensitivity: CGFloat
     var mode: JoystickMode
     var begun = false
-    private var touchGeneration: UInt64 = 0
-    private var pendingFloatWorkItem: DispatchWorkItem?
+    private let floatDelay = FloatingJoystickDelay()
     private var latestFloatPoint: CGPoint = .zero
-    private var isInFloatDelayWindow = false
 
     init(data: Joystick) {
         self.center = CGPoint(
@@ -182,14 +202,14 @@ class ContinuousJoystickAction: Action, @unchecked Sendable {
         if dis < minimumDisplacement {
             if begun {
                 begun = false
-                cancelPendingFloatTransition()
+                floatDelay.cancel()
                 Toucher.touchcam(point: point, phase: UITouch.Phase.ended, tid: &id,
                                  actionName: "ControllerJoystick", keyName: key)
             }
         } else if !begun {
             begun = true
             beginTouch(point)
-        } else if isInFloatDelayWindow {
+        } else if floatDelay.isInDelayWindow {
             latestFloatPoint = point
         } else {
             Toucher.touchcam(point: point, phase: UITouch.Phase.moved, tid: &id,
@@ -197,39 +217,21 @@ class ContinuousJoystickAction: Action, @unchecked Sendable {
         }
     }
 
-    private func cancelPendingFloatTransition() {
-        pendingFloatWorkItem?.cancel()
-        pendingFloatWorkItem = nil
-        isInFloatDelayWindow = false
-        touchGeneration &+= 1
-    }
-
     func beginTouch(_ point: CGPoint) {
         if mode == .FIXED {
             Toucher.touchcam(point: point, phase: UITouch.Phase.began, tid: &id,
                              actionName: "ControllerJoystick", keyName: key)
         } else if mode == .FLOATING {
-            cancelPendingFloatTransition()
-            let generation = touchGeneration
+            floatDelay.cancel()
             latestFloatPoint = point
             Toucher.touchcam(point: self.center, phase: UITouch.Phase.began, tid: &id,
                              actionName: "ControllerJoystick", keyName: key)
             guard id != nil else { return }
-            isInFloatDelayWindow = true
-            let workItem = DispatchWorkItem(qos: .userInitiated) { [weak self] in
-                guard let self,
-                      self.touchGeneration == generation,
-                      self.begun,
-                      self.id != nil else {
-                    return
-                }
-                self.isInFloatDelayWindow = false
-                self.pendingFloatWorkItem = nil
+            floatDelay.schedule { [weak self] in
+                guard let self, self.begun, self.id != nil else { return }
                 Toucher.touchcam(point: self.latestFloatPoint, phase: UITouch.Phase.moved, tid: &self.id,
                                  actionName: "ControllerJoystick", keyName: self.key)
             }
-            pendingFloatWorkItem = workItem
-            PlayInput.touchQueue.asyncAfter(deadline: .now() + 0.04, execute: workItem)
         }
     }
 
@@ -259,7 +261,7 @@ class ContinuousJoystickAction: Action, @unchecked Sendable {
     func invalidate() {
         PlayInput.touchQueue.async { [weak self] in
             guard let self = self else { return }
-            self.cancelPendingFloatTransition()
+            self.floatDelay.cancel()
             let endPoint = self.position
             self.begun = false
             self.position = self.center
@@ -277,9 +279,7 @@ class JoystickAction: Action, @unchecked Sendable {
     var mode: JoystickMode
     var id: Int?
     private var keyPressed = [Bool](repeating: false, count: 4)
-    private var touchGeneration: UInt64 = 0
-    private var pendingFloatWorkItem: DispatchWorkItem?
-    private var isInFloatDelayWindow = false
+    private let floatDelay = FloatingJoystickDelay()
     init(keys: [Int], center: CGPoint, shift: CGFloat, mode: JoystickMode) {
         self.keys = keys
         self.center = center
@@ -309,17 +309,10 @@ class JoystickAction: Action, @unchecked Sendable {
             mode: data.mode ?? Joystick.defaultMode)
     }
 
-    private func cancelPendingFloatTransition() {
-        pendingFloatWorkItem?.cancel()
-        pendingFloatWorkItem = nil
-        isInFloatDelayWindow = false
-        touchGeneration &+= 1
-    }
-
     func invalidate() {
         PlayInput.touchQueue.async { [weak self] in
             guard let self = self else { return }
-            self.cancelPendingFloatTransition()
+            self.floatDelay.cancel()
             self.keyPressed = [Bool](repeating: false, count: 4)
             self.touch = self.center
             Toucher.touchcam(point: self.center, phase: UITouch.Phase.ended, tid: &self.id,
@@ -347,24 +340,12 @@ class JoystickAction: Action, @unchecked Sendable {
 
     func updateTouch(index: Int, pressed: Bool) {
         self.keyPressed[index] = pressed
-        let isPlus = index & 1 != 0
-        let realShift = isPlus ? shift : -shift
+        let realShift = (index & 1 != 0) ? shift : -shift
+        let offset: CGFloat = pressed ? realShift : (self.keyPressed[index ^ 1] ? -realShift : 0)
         if index > 1 {
-            if pressed {
-                touch.x = center.x + realShift
-            } else if self.keyPressed[index ^ 1] {
-                touch.x = center.x - realShift
-            } else {
-                touch.x = center.x
-            }
+            touch.x = center.x + offset
         } else {
-            if pressed {
-                touch.y = center.y + realShift
-            } else if self.keyPressed[index ^ 1] {
-                touch.y = center.y - realShift
-            } else {
-                touch.y = center.y
-            }
+            touch.y = center.y + offset
         }
     }
 
@@ -376,13 +357,13 @@ class JoystickAction: Action, @unchecked Sendable {
         let moving = id != nil
         if atCenter() {
             if moving {
-                cancelPendingFloatTransition()
+                floatDelay.cancel()
                 Toucher.touchcam(point: touch, phase: UITouch.Phase.ended, tid: &id,
                                  actionName: "KeyboardJoystick", keyName: "Keyboard")
             }
         } else {
             if moving {
-                if !isInFloatDelayWindow {
+                if !floatDelay.isInDelayWindow {
                     Toucher.touchcam(point: touch, phase: UITouch.Phase.moved, tid: &id,
                                      actionName: "KeyboardJoystick", keyName: "Keyboard")
                 }
@@ -394,25 +375,15 @@ class JoystickAction: Action, @unchecked Sendable {
 
     func handleFree() {
         handleCommon {
-            cancelPendingFloatTransition()
-            let generation = touchGeneration
+            floatDelay.cancel()
             Toucher.touchcam(point: self.center, phase: UITouch.Phase.began, tid: &id,
                              actionName: "KeyboardJoystick", keyName: "Keyboard")
             guard id != nil else { return }
-            isInFloatDelayWindow = true
-            let workItem = DispatchWorkItem(qos: .userInitiated) { [weak self] in
-                guard let self,
-                      self.touchGeneration == generation,
-                      self.id != nil else {
-                    return
-                }
-                self.isInFloatDelayWindow = false
-                self.pendingFloatWorkItem = nil
+            floatDelay.schedule { [weak self] in
+                guard let self, self.id != nil else { return }
                 Toucher.touchcam(point: self.touch, phase: UITouch.Phase.moved, tid: &self.id,
                                  actionName: "KeyboardJoystick", keyName: "Keyboard")
             }
-            pendingFloatWorkItem = workItem
-            PlayInput.touchQueue.asyncAfter(deadline: .now() + 0.04, execute: workItem)
         }
     }
 
@@ -506,32 +477,19 @@ final class LinearAgentCameraSwipe: @unchecked Sendable {
             scale: scale
         )
         for touchStep in steps {
+            let phase: UITouch.Phase
             switch touchStep.phase {
-            case .began:
-                Toucher.touchcam(
-                    point: touchStep.point,
-                    phase: .began,
-                    tid: &tid,
-                    actionName: "AgentCamera",
-                    keyName: KeyCodeNames.mouseMove
-                )
-            case .moved:
-                Toucher.touchcam(
-                    point: touchStep.point,
-                    phase: .moved,
-                    tid: &tid,
-                    actionName: "AgentCamera",
-                    keyName: KeyCodeNames.mouseMove
-                )
-            case .ended:
-                Toucher.touchcam(
-                    point: touchStep.point,
-                    phase: .ended,
-                    tid: &tid,
-                    actionName: "AgentCamera",
-                    keyName: KeyCodeNames.mouseMove
-                )
+            case .began: phase = .began
+            case .moved: phase = .moved
+            case .ended: phase = .ended
             }
+            Toucher.touchcam(
+                point: touchStep.point,
+                phase: phase,
+                tid: &tid,
+                actionName: "AgentCamera",
+                keyName: KeyCodeNames.mouseMove
+            )
         }
     }
 
@@ -592,20 +550,14 @@ final class SwipeAction: Action, @unchecked Sendable {
         }
     }
 
-    private func resumeTimerIfNeeded() {
+    private func setTimerSuspended(_ suspended: Bool) {
         timerLock.withLock {
-            if !isCancelled && isTimerSuspended {
-                isTimerSuspended = false
-                timer.resume()
-            }
-        }
-    }
-
-    private func suspendTimerIfNeeded() {
-        timerLock.withLock {
-            if !isCancelled && !isTimerSuspended {
-                isTimerSuspended = true
+            guard !isCancelled, isTimerSuspended != suspended else { return }
+            isTimerSuspended = suspended
+            if suspended {
                 timer.suspend()
+            } else {
+                timer.resume()
             }
         }
     }
@@ -661,7 +613,7 @@ final class SwipeAction: Action, @unchecked Sendable {
             counter = 0
             Toucher.touchcam(point: location, phase: UITouch.Phase.began, tid: &id,
                              actionName: actionName, keyName: keyName)
-            resumeTimerIfNeeded()
+            setTimerSuspended(false)
         } else {
             if shouldEdgeReset {
                 doLiftOff()
@@ -714,7 +666,7 @@ final class SwipeAction: Action, @unchecked Sendable {
                          actionName: actionName, keyName: keyName)
         // Touch might somehow fail to end
         if id == nil {
-            suspendTimerIfNeeded()
+            setTimerSuspended(true)
             delay(0.02) { [weak self] in
                 self?.cooldown = false
             }
@@ -727,7 +679,7 @@ final class SwipeAction: Action, @unchecked Sendable {
         PlayInput.touchQueue.async { [weak self] in
             guard let self = self else { return }
             self.doLiftOff()
-            self.suspendTimerIfNeeded()
+            self.setTimerSuspended(true)
         }
     }
 }
@@ -799,27 +751,32 @@ final class FakeRightLongPressAction: Action, @unchecked Sendable {
         ActionDispatcher.register(key: KeyCodeNames.fakeRightLongPress, handler: buttonLiftHandler)
     }
 
-    private func finishTouch(phase: UITouch.Phase) {
+    private func cancelAutoRelease() {
         autoReleaseWorkItem?.cancel()
         autoReleaseWorkItem = nil
-        ActionDispatcher.unregister(key: KeyCodeNames.fakeRightLongPress)
-        guard id != nil else { return }
-        Toucher.touchcam(point: state.anchorPoint, phase: phase, tid: &id,
+    }
+
+    private func sendTouch(point: CGPoint, phase: UITouch.Phase) {
+        Toucher.touchcam(point: point, phase: phase, tid: &id,
                          actionName: "FakeRightLongPress", keyName: "FakeRightLongPress")
     }
 
+    private func finishTouch(phase: UITouch.Phase) {
+        cancelAutoRelease()
+        ActionDispatcher.unregister(key: KeyCodeNames.fakeRightLongPress)
+        guard id != nil else { return }
+        sendTouch(point: state.anchorPoint, phase: phase)
+    }
+
     func buttonPressHandler(xValue: CGFloat, yValue: CGFloat) {
-        autoReleaseWorkItem?.cancel()
-        autoReleaseWorkItem = nil
+        cancelAutoRelease()
         let point = CGPoint(x: xValue, y: yValue)
         let previousAnchor = state.anchorPoint
         let (cancelledPrevious, generation) = state.begin(at: point)
         if cancelledPrevious && id != nil {
-            Toucher.touchcam(point: previousAnchor, phase: UITouch.Phase.cancelled, tid: &id,
-                             actionName: "FakeRightLongPress", keyName: "FakeRightLongPress")
+            sendTouch(point: previousAnchor, phase: .cancelled)
         }
-        Toucher.touchcam(point: point, phase: UITouch.Phase.began, tid: &id,
-                         actionName: "FakeRightLongPress", keyName: "FakeRightLongPress")
+        sendTouch(point: point, phase: .began)
         guard id != nil else {
             _ = state.invalidate()
             ActionDispatcher.unregister(key: KeyCodeNames.fakeRightLongPress)
@@ -832,7 +789,7 @@ final class FakeRightLongPressAction: Action, @unchecked Sendable {
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             if self.state.onMinimumHoldElapsed(generation: generation) {
-                self.finishTouch(phase: UITouch.Phase.ended)
+                self.finishTouch(phase: .ended)
             }
         }
         autoReleaseWorkItem = workItem
@@ -845,40 +802,35 @@ final class FakeRightLongPressAction: Action, @unchecked Sendable {
     func buttonLiftHandler(pressed: Bool) {
         guard !pressed else { return }
         if state.onPhysicalRelease() || id == nil {
-            finishTouch(phase: UITouch.Phase.ended)
+            finishTouch(phase: .ended)
         }
     }
 
     func movementHandler(xValue: CGFloat, yValue: CGFloat) {
         let nextPoint = CGPoint(x: xValue, y: yValue)
         guard state.allowMove(to: nextPoint) else { return }
-        Toucher.touchcam(point: nextPoint, phase: UITouch.Phase.moved, tid: &id,
-                         actionName: "FakeRightLongPress", keyName: "FakeRightLongPress")
+        sendTouch(point: nextPoint, phase: .moved)
     }
 
     /// Completes any active long-press touch cleanly on `PlayInput.touchQueue` before a left-click begins.
     func finishEarlyOnTouchQueue() {
-        autoReleaseWorkItem?.cancel()
-        autoReleaseWorkItem = nil
+        cancelAutoRelease()
         let endPoint = state.anchorPoint
         let wasActive = state.finishEarly()
         ActionDispatcher.unregister(key: KeyCodeNames.fakeRightLongPress)
         guard wasActive, id != nil else { return }
-        Toucher.touchcam(point: endPoint, phase: UITouch.Phase.ended, tid: &id,
-                         actionName: "FakeRightLongPress", keyName: "FakeRightLongPress")
+        sendTouch(point: endPoint, phase: .ended)
     }
 
     func invalidate() {
         ActionDispatcher.unregister(key: KeyCodeNames.fakeRightLongPress)
         PlayInput.touchQueue.async { [weak self] in
             guard let self else { return }
-            self.autoReleaseWorkItem?.cancel()
-            self.autoReleaseWorkItem = nil
+            self.cancelAutoRelease()
             let endPoint = self.state.anchorPoint
             _ = self.state.invalidate()
             guard self.id != nil else { return }
-            Toucher.touchcam(point: endPoint, phase: UITouch.Phase.cancelled, tid: &self.id,
-                             actionName: "FakeRightLongPress", keyName: "FakeRightLongPress")
+            self.sendTouch(point: endPoint, phase: .cancelled)
         }
     }
 }

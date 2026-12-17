@@ -16,6 +16,10 @@ nonisolated(unsafe) private var ptPluginPendingPaths = Set<String>()
 nonisolated(unsafe) private var ptPluginTrustedBridgePaths = Set<String>()
 nonisolated(unsafe) private var ptPluginDyldCallbackInstalled = false
 
+private func ptPluginCanonicalPath(_ url: URL) -> String {
+    url.resolvingSymlinksInPath().standardizedFileURL.path
+}
+
 private func ptPluginContainerDyldAddImageCallback(
     _ header: UnsafePointer<mach_header>?,
     _ vmaddrSlide: Int
@@ -28,7 +32,7 @@ private func ptPluginContainerDyldAddImageCallback(
         return
     }
     let pathStr = String(cString: fname)
-    let resolvedPath = URL(fileURLWithPath: pathStr).resolvingSymlinksInPath().standardizedFileURL.path
+    let resolvedPath = ptPluginCanonicalPath(URL(fileURLWithPath: pathStr))
     let (matchesPending, matchesTrusted) = ptPluginPendingPathsLock.withLock {
         (
             ptPluginPendingPaths.contains(pathStr) || ptPluginPendingPaths.contains(resolvedPath),
@@ -61,27 +65,15 @@ public struct PTSemanticVersion: Comparable, Equatable {
             .first
             .map(String.init) ?? trimmed
         let parts = core.split(separator: ".", omittingEmptySubsequences: false)
+        let nums = parts.compactMap { Int($0) }
         guard (1...3).contains(parts.count),
-              let maj = Int(parts[0]), maj >= 0 else {
+              nums.count == parts.count,
+              nums.allSatisfy({ $0 >= 0 }) else {
             return nil
         }
-        let minVal: Int
-        if parts.count >= 2 {
-            guard let parsedMin = Int(parts[1]), parsedMin >= 0 else { return nil }
-            minVal = parsedMin
-        } else {
-            minVal = 0
-        }
-        let patVal: Int
-        if parts.count == 3 {
-            guard let parsedPat = Int(parts[2]), parsedPat >= 0 else { return nil }
-            patVal = parsedPat
-        } else {
-            patVal = 0
-        }
-        self.major = maj
-        self.minor = minVal
-        self.patch = patVal
+        self.major = nums[0]
+        self.minor = nums.count >= 2 ? nums[1] : 0
+        self.patch = nums.count == 3 ? nums[2] : 0
     }
 
     public static func < (lhs: PTSemanticVersion, rhs: PTSemanticVersion) -> Bool {
@@ -103,15 +95,8 @@ public struct PTPluginManifest: Codable, Equatable {
     public let entrypoint: String
 
     enum CodingKeys: String, CodingKey {
-        case manifestVersion
-        case identifier
-        case name
-        case version
-        case minPlayToolsVersion
-        case targetBundleIdentifiers
-        case loadPriority
-        case capabilities
-        case entrypoint
+        case manifestVersion, identifier, name, version, minPlayToolsVersion
+        case targetBundleIdentifiers, loadPriority, capabilities, entrypoint
     }
 
     public init(
@@ -246,6 +231,19 @@ public final class PTPluginContainer: @unchecked Sendable {
         return checkFn(codeRef, checkFlags, nil) == errSecSuccess
     }
 
+    private static func canonicalURL(_ url: URL) -> URL {
+        url.resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    private static func canonicalPath(_ path: String) -> String {
+        ptPluginCanonicalPath(URL(fileURLWithPath: path))
+    }
+
+    private static func directoryPrefix(for url: URL) -> String {
+        let path = canonicalURL(url).path
+        return path.hasSuffix("/") ? path : (path + "/")
+    }
+
     private static func isNonSymlinkRegularFile(atPath path: String) -> Bool {
         var st = Darwin.stat()
         guard Darwin.lstat(path, &st) == 0 else { return false }
@@ -362,17 +360,32 @@ public final class PTPluginContainer: @unchecked Sendable {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         appendToRecords: Bool = false
     ) -> [PTPluginLoadRecord] {
+        func log(_ message: String, force: Bool = false) {
+            PTDiagnosticLogger.log(
+                message,
+                bundleIdentifier: currentBundleIdentifier,
+                force: force,
+                environment: environment,
+                explicitLogURL: diagnosticLogURL
+            )
+        }
+
+        func commitRecords(_ newRecords: [PTPluginLoadRecord]) -> [PTPluginLoadRecord] {
+            if appendToRecords {
+                lock.withLock { _loadRecords.append(contentsOf: newRecords) }
+            } else {
+                lock.withLock { _loadRecords = newRecords }
+            }
+            return newRecords
+        }
+
         var records: [PTPluginLoadRecord] = []
         guard let directory else {
-            if !appendToRecords {
-                lock.withLock { _loadRecords = [] }
-            }
-            return []
+            return commitRecords([])
         }
 
         let fm = FileManager.default
-        let resolvedDir = directory.resolvingSymlinksInPath().standardizedFileURL
-        let resolvedDirPrefix = resolvedDir.path.hasSuffix("/") ? resolvedDir.path : (resolvedDir.path + "/")
+        let resolvedDirPrefix = Self.directoryPrefix(for: directory)
         let directManifest = directory.appendingPathComponent(Self.manifestFilename)
         var manifestRoots: [(root: URL, manifestURL: URL)] = []
         var bareDylibs: [URL] = []
@@ -385,10 +398,7 @@ public final class PTPluginContainer: @unchecked Sendable {
                 includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                 options: [.skipsHiddenFiles]
             ) else {
-                if !appendToRecords {
-                    lock.withLock { _loadRecords = [] }
-                }
-                return []
+                return commitRecords([])
             }
 
             let sortedEntries = entries.sorted { $0.lastPathComponent < $1.lastPathComponent }
@@ -398,12 +408,7 @@ public final class PTPluginContainer: @unchecked Sendable {
                 let entryType = entrySt.st_mode & S_IFMT
                 if entryType == S_IFLNK {
                     if entry.pathExtension == "dylib" {
-                        PTDiagnosticLogger.log(
-                            "Skipping symlink bare plugin at \(entry.lastPathComponent)",
-                            bundleIdentifier: currentBundleIdentifier,
-                            environment: environment,
-                            explicitLogURL: diagnosticLogURL
-                        )
+                        log("Skipping symlink bare plugin at \(entry.lastPathComponent)")
                     }
                     continue
                 }
@@ -438,7 +443,7 @@ public final class PTPluginContainer: @unchecked Sendable {
                 )
                 switch resolution {
                 case .valid(let dylibURL):
-                    claimedPaths.insert(dylibURL.resolvingSymlinksInPath().standardizedFileURL.path)
+                    claimedPaths.insert(Self.canonicalURL(dylibURL).path)
                     readyDescriptors.append(PTPluginDescriptor(
                         manifest: manifest,
                         dylibURL: dylibURL,
@@ -450,7 +455,7 @@ public final class PTPluginContainer: @unchecked Sendable {
                         )
                     ))
                 case .bundleMismatch(let dylibURL):
-                    claimedPaths.insert(dylibURL.resolvingSymlinksInPath().standardizedFileURL.path)
+                    claimedPaths.insert(Self.canonicalURL(dylibURL).path)
                     records.append(PTPluginLoadRecord(
                         identifier: manifest.identifier,
                         dylibPath: dylibURL.path,
@@ -460,9 +465,7 @@ public final class PTPluginContainer: @unchecked Sendable {
                 case .invalid(let reason):
                     let rawTarget = item.root.appendingPathComponent(manifest.entrypoint).path
                     if !manifest.entrypoint.isEmpty {
-                        claimedPaths.insert(
-                            URL(fileURLWithPath: rawTarget).resolvingSymlinksInPath().standardizedFileURL.path
-                        )
+                        claimedPaths.insert(Self.canonicalPath(rawTarget))
                         claimedPaths.insert(URL(fileURLWithPath: rawTarget).standardizedFileURL.path)
                     }
                     records.append(PTPluginLoadRecord(
@@ -471,13 +474,7 @@ public final class PTPluginContainer: @unchecked Sendable {
                         isLegacySynthesized: false,
                         status: .validationFailed(reason)
                     ))
-                    PTDiagnosticLogger.log(
-                        "Plugin validation failed [\(manifest.identifier)]: \(reason)",
-                        bundleIdentifier: currentBundleIdentifier,
-                        force: true,
-                        environment: environment,
-                        explicitLogURL: diagnosticLogURL
-                    )
+                    log("Plugin validation failed [\(manifest.identifier)]: \(reason)", force: true)
                 }
             } catch {
                 let msg = "Manifest decode failed (\(fallbackId)): \(error.localizedDescription)"
@@ -487,18 +484,12 @@ public final class PTPluginContainer: @unchecked Sendable {
                     isLegacySynthesized: false,
                     status: .validationFailed(msg)
                 ))
-                PTDiagnosticLogger.log(
-                    msg,
-                    bundleIdentifier: currentBundleIdentifier,
-                    force: true,
-                    environment: environment,
-                    explicitLogURL: diagnosticLogURL
-                )
+                log(msg, force: true)
             }
         }
 
         for dylibURL in bareDylibs {
-            let resolvedDylib = dylibURL.resolvingSymlinksInPath().standardizedFileURL
+            let resolvedDylib = Self.canonicalURL(dylibURL)
             if claimedPaths.contains(resolvedDylib.path) || claimedPaths.contains(dylibURL.standardizedFileURL.path) {
                 continue
             }
@@ -546,26 +537,37 @@ public final class PTPluginContainer: @unchecked Sendable {
                 ))
             }
             if !readyDescriptors.isEmpty {
-                PTDiagnosticLogger.log(
-                    "Safe Mode active: skipped loading \(readyDescriptors.count) user plugin(s)",
-                    bundleIdentifier: currentBundleIdentifier,
-                    force: true,
-                    environment: environment,
-                    explicitLogURL: diagnosticLogURL
-                )
+                log("Safe Mode active: skipped loading \(readyDescriptors.count) user plugin(s)", force: true)
             }
-            if !appendToRecords {
-                lock.withLock { _loadRecords = records }
-            } else {
-                lock.withLock { _loadRecords.append(contentsOf: records) }
-            }
-            return records
+            return commitRecords(records)
         }
 
         Self.ensureDyldAddImageCallbackInstalled()
 
+        func updatePendingPaths(raw: String, resolved: String, trusted: Bool, insert: Bool) {
+            ptPluginPendingPathsLock.withLock {
+                if insert {
+                    ptPluginPendingPaths.insert(raw)
+                    ptPluginPendingPaths.insert(resolved)
+                    if trusted {
+                        ptPluginTrustedBridgePaths.insert(raw)
+                        ptPluginTrustedBridgePaths.insert(resolved)
+                    }
+                } else {
+                    ptPluginPendingPaths.remove(raw)
+                    ptPluginPendingPaths.remove(resolved)
+                    if trusted {
+                        ptPluginTrustedBridgePaths.remove(raw)
+                        ptPluginTrustedBridgePaths.remove(resolved)
+                    }
+                }
+            }
+        }
+
+        let builtInBridgeDir = Self.canonicalURL(Self.defaultBuiltInAutomationBridgeDirectory())
+
         for descriptor in readyDescriptors {
-            let resolvedURL = descriptor.dylibURL.resolvingSymlinksInPath().standardizedFileURL
+            let resolvedURL = Self.canonicalURL(descriptor.dylibURL)
             guard Self.isNonSymlinkRegularFile(atPath: descriptor.dylibURL.path),
                   codeSignatureValidator(resolvedURL) else {
                 let reason = "Code signature validation failed for '\(descriptor.dylibURL.lastPathComponent)'"
@@ -575,13 +577,7 @@ public final class PTPluginContainer: @unchecked Sendable {
                     isLegacySynthesized: descriptor.isLegacySynthesized,
                     status: .validationFailed(reason)
                 ))
-                PTDiagnosticLogger.log(
-                    "Plugin validation failed [\(descriptor.manifest.identifier)]: \(reason)",
-                    bundleIdentifier: currentBundleIdentifier,
-                    force: true,
-                    environment: environment,
-                    explicitLogURL: diagnosticLogURL
-                )
+                log("Plugin validation failed [\(descriptor.manifest.identifier)]: \(reason)", force: true)
                 continue
             }
 
@@ -593,29 +589,12 @@ public final class PTPluginContainer: @unchecked Sendable {
 
             let rawPath = descriptor.dylibURL.path
             let resolvedPath = resolvedURL.path
-            let builtInBridgeDir = Self.defaultBuiltInAutomationBridgeDirectory()
-                .resolvingSymlinksInPath()
-                .standardizedFileURL
             let isTrustedBridge = descriptor.dylibURL.lastPathComponent == "CoverUseBridge.dylib"
                 && (resolvedURL.deletingLastPathComponent().standardizedFileURL == builtInBridgeDir
                     || pt_has_automation_bootstrap())
-            ptPluginPendingPathsLock.withLock {
-                ptPluginPendingPaths.insert(rawPath)
-                ptPluginPendingPaths.insert(resolvedPath)
-                if isTrustedBridge {
-                    ptPluginTrustedBridgePaths.insert(rawPath)
-                    ptPluginTrustedBridgePaths.insert(resolvedPath)
-                }
-            }
+            updatePendingPaths(raw: rawPath, resolved: resolvedPath, trusted: isTrustedBridge, insert: true)
             defer {
-                ptPluginPendingPathsLock.withLock {
-                    ptPluginPendingPaths.remove(rawPath)
-                    ptPluginPendingPaths.remove(resolvedPath)
-                    if isTrustedBridge {
-                        ptPluginTrustedBridgePaths.remove(rawPath)
-                        ptPluginTrustedBridgePaths.remove(resolvedPath)
-                    }
-                }
+                updatePendingPaths(raw: rawPath, resolved: resolvedPath, trusted: isTrustedBridge, insert: false)
             }
 
             // Drain any stale dlerror before dlopen.
@@ -628,13 +607,7 @@ public final class PTPluginContainer: @unchecked Sendable {
                     isLegacySynthesized: descriptor.isLegacySynthesized,
                     status: .loaded
                 ))
-                PTDiagnosticLogger.log(
-                    "Loaded plugin \(descriptor.manifest.identifier) (\(descriptor.manifest.version))",
-                    bundleIdentifier: currentBundleIdentifier,
-                    force: false,
-                    environment: environment,
-                    explicitLogURL: diagnosticLogURL
-                )
+                log("Loaded plugin \(descriptor.manifest.identifier) (\(descriptor.manifest.version))")
             } else {
                 let errMsg = dlerrorHandler() ?? "unknown dlerror"
                 records.append(PTPluginLoadRecord(
@@ -643,23 +616,11 @@ public final class PTPluginContainer: @unchecked Sendable {
                     isLegacySynthesized: descriptor.isLegacySynthesized,
                     status: .failed(errMsg)
                 ))
-                PTDiagnosticLogger.log(
-                    "Failed to dlopen plugin \(descriptor.manifest.identifier) at "
-                        + "\(rawPath): \(errMsg)",
-                    bundleIdentifier: currentBundleIdentifier,
-                    force: true,
-                    environment: environment,
-                    explicitLogURL: diagnosticLogURL
-                )
+                log("Failed to dlopen plugin \(descriptor.manifest.identifier) at \(rawPath): \(errMsg)", force: true)
             }
         }
 
-        if !appendToRecords {
-            lock.withLock { _loadRecords = records }
-        } else {
-            lock.withLock { _loadRecords.append(contentsOf: records) }
-        }
-        return records
+        return commitRecords(records)
     }
 
     private enum ValidationResult {
@@ -707,10 +668,9 @@ public final class PTPluginContainer: @unchecked Sendable {
             return .invalid("Unsafe or invalid entrypoint '\(entry)'")
         }
 
-        let rootResolved = pluginRoot.resolvingSymlinksInPath().standardizedFileURL
         let rawCandidateURL = pluginRoot.standardizedFileURL.appendingPathComponent(entry)
-        let candidateResolved = rawCandidateURL.resolvingSymlinksInPath().standardizedFileURL
-        let rootPrefix = rootResolved.path.hasSuffix("/") ? rootResolved.path : (rootResolved.path + "/")
+        let candidateResolved = Self.canonicalURL(rawCandidateURL)
+        let rootPrefix = Self.directoryPrefix(for: pluginRoot)
 
         guard let minVer = PTSemanticVersion(manifest.minPlayToolsVersion),
               let curVer = PTSemanticVersion(currentPlayToolsVersion) else {
@@ -773,7 +733,7 @@ public final class PTPluginContainer: @unchecked Sendable {
             result.append(trimmed)
         }
 
-        let canonicalPath = dylibURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let canonicalPath = Self.canonicalURL(dylibURL).path
         let rawPath = dylibURL.standardizedFileURL.path
         let filename = dylibURL.lastPathComponent
         appendUnique(canonicalPath)
@@ -785,12 +745,12 @@ public final class PTPluginContainer: @unchecked Sendable {
     }
 
     private func registerLoadedHeader(matchingPath path: String, registerAsTrustedInternal: Bool = false) {
-        let resolvedPath = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedPath = Self.canonicalPath(path)
         let count = _dyld_image_count()
         for idx in 0..<count {
             guard let namePtr = _dyld_get_image_name(idx) else { continue }
             let imagePath = String(cString: namePtr)
-            let resolvedImagePath = URL(fileURLWithPath: imagePath).resolvingSymlinksInPath().standardizedFileURL.path
+            let resolvedImagePath = Self.canonicalPath(imagePath)
             if imagePath == path || imagePath == resolvedPath || resolvedImagePath == resolvedPath {
                 if let hdr = _dyld_get_image_header(idx) {
                     pt_register_hidden_image_header(UnsafeRawPointer(hdr))

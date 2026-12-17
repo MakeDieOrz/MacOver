@@ -12,13 +12,18 @@
 - (BOOL)isAgeRangeRequestAvailable;
 @end
 
-__attribute__((visibility("hidden"))) void ps_swizzle_instance_method(Class cls, SEL origSelector, SEL newSelector) {
+static void ps_swizzle_method_impl(Class cls, SEL origSelector, SEL newSelector, BOOL isClassMethod) {
     if (cls == Nil || origSelector == NULL || newSelector == NULL) {
         return;
     }
-    Method originalMethod = class_getInstanceMethod(cls, origSelector);
-    Method swizzledMethod = class_getInstanceMethod([PSSwizzleHooks class], newSelector);
-    if (!originalMethod || !swizzledMethod) {
+    Class targetCls = isClassMethod ? object_getClass((id)cls) : cls;
+    Method originalMethod = isClassMethod
+        ? class_getClassMethod(cls, origSelector)
+        : class_getInstanceMethod(cls, origSelector);
+    Method swizzledMethod = isClassMethod
+        ? class_getClassMethod([PSSwizzleHooks class], newSelector)
+        : class_getInstanceMethod([PSSwizzleHooks class], newSelector);
+    if (targetCls == Nil || !originalMethod || !swizzledMethod) {
         return;
     }
 
@@ -29,119 +34,172 @@ __attribute__((visibility("hidden"))) void ps_swizzle_instance_method(Class cls,
     if (origIMP == NULL || origIMP == hookIMP || pt_is_msg_forward_imp(origIMP)) {
         return;
     }
-    class_replaceMethod(cls, newSelector, origIMP, origTypes);
+    class_replaceMethod(targetCls, newSelector, origIMP, origTypes);
     pt_register_hidden_swizzle_selector(newSelector);
 
     IMP actualOrig = origIMP;
-    if (!class_addMethod(cls, origSelector, hookIMP, swizzledTypes)) {
-        IMP prevIMP = class_replaceMethod(cls, origSelector, hookIMP, swizzledTypes);
+    if (!class_addMethod(targetCls, origSelector, hookIMP, swizzledTypes)) {
+        IMP prevIMP = class_replaceMethod(targetCls, origSelector, hookIMP, swizzledTypes);
         if (pt_is_msg_forward_imp(prevIMP)) {
-            class_replaceMethod(cls, origSelector, prevIMP, origTypes);
+            class_replaceMethod(targetCls, origSelector, prevIMP, origTypes);
             return;
         }
         actualOrig = (prevIMP != NULL && prevIMP != hookIMP) ? prevIMP : origIMP;
         if (actualOrig != origIMP) {
-            class_replaceMethod(cls, newSelector, actualOrig, origTypes);
+            class_replaceMethod(targetCls, newSelector, actualOrig, origTypes);
         }
     }
     pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
     pt_register_swizzled_method_backup(
-        class_getInstanceMethod(cls, origSelector),
-        class_getInstanceMethod(cls, newSelector),
+        class_getInstanceMethod(targetCls, origSelector),
+        class_getInstanceMethod(targetCls, newSelector),
         hookIMP,
         actualOrig
     );
+}
+
+static void ps_replace_method_impl(Class cls, SEL origSelector, SEL newSelector, BOOL isClassMethod) {
+    if (cls == Nil || origSelector == NULL || newSelector == NULL) {
+        return;
+    }
+    Class targetCls = isClassMethod ? object_getClass((id)cls) : cls;
+    Method originalMethod = isClassMethod
+        ? class_getClassMethod(cls, origSelector)
+        : class_getInstanceMethod(cls, origSelector);
+    Method swizzledMethod = isClassMethod
+        ? class_getClassMethod([PSSwizzleHooks class], newSelector)
+        : class_getInstanceMethod([PSSwizzleHooks class], newSelector);
+    if (targetCls == Nil || !originalMethod || !swizzledMethod) {
+        return;
+    }
+    IMP hookIMP = method_getImplementation(swizzledMethod);
+    IMP origIMP = method_getImplementation(originalMethod);
+    if (origIMP == NULL || origIMP == hookIMP || pt_is_msg_forward_imp(origIMP)) {
+        return;
+    }
+    const char *origTypes = method_getTypeEncoding(originalMethod);
+    IMP prevIMP = class_replaceMethod(targetCls, origSelector, hookIMP, origTypes);
+    if (pt_is_msg_forward_imp(prevIMP)) {
+        class_replaceMethod(targetCls, origSelector, prevIMP, origTypes);
+        return;
+    }
+    IMP actualOrig = (prevIMP != NULL && prevIMP != hookIMP) ? prevIMP : origIMP;
+    pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
+}
+
+__attribute__((visibility("hidden"))) void ps_swizzle_instance_method(Class cls, SEL origSelector, SEL newSelector) {
+    ps_swizzle_method_impl(cls, origSelector, newSelector, NO);
 }
 
 __attribute__((visibility("hidden"))) void ps_replace_instance_method(Class cls, SEL origSelector, SEL newSelector) {
-    if (cls == Nil || origSelector == NULL || newSelector == NULL) {
-        return;
-    }
-    Method originalMethod = class_getInstanceMethod(cls, origSelector);
-    Method swizzledMethod = class_getInstanceMethod([PSSwizzleHooks class], newSelector);
-    if (!originalMethod || !swizzledMethod) {
-        return;
-    }
-    IMP hookIMP = method_getImplementation(swizzledMethod);
-    IMP origIMP = method_getImplementation(originalMethod);
-    if (origIMP == NULL || origIMP == hookIMP || pt_is_msg_forward_imp(origIMP)) {
-        return;
-    }
-    const char *origTypes = method_getTypeEncoding(originalMethod);
-    IMP prevIMP = class_replaceMethod(cls, origSelector, hookIMP, origTypes);
-    if (pt_is_msg_forward_imp(prevIMP)) {
-        class_replaceMethod(cls, origSelector, prevIMP, origTypes);
-        return;
-    }
-    IMP actualOrig = (prevIMP != NULL && prevIMP != hookIMP) ? prevIMP : origIMP;
-    pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
+    ps_replace_method_impl(cls, origSelector, newSelector, NO);
 }
 
 __attribute__((visibility("hidden"))) void ps_swizzle_class_method(Class cls, SEL origSelector, SEL newSelector) {
-    if (cls == Nil || origSelector == NULL || newSelector == NULL) {
-        return;
-    }
-    Class metaCls = object_getClass((id)cls);
-    Method originalMethod = class_getClassMethod(cls, origSelector);
-    Method swizzledMethod = class_getClassMethod([PSSwizzleHooks class], newSelector);
-    if (!originalMethod || !swizzledMethod) {
-        return;
-    }
-
-    const char *origTypes = method_getTypeEncoding(originalMethod);
-    const char *swizzledTypes = method_getTypeEncoding(swizzledMethod);
-    IMP hookIMP = method_getImplementation(swizzledMethod);
-    IMP origIMP = method_getImplementation(originalMethod);
-    if (origIMP == NULL || origIMP == hookIMP || pt_is_msg_forward_imp(origIMP)) {
-        return;
-    }
-    class_replaceMethod(metaCls, newSelector, origIMP, origTypes);
-    pt_register_hidden_swizzle_selector(newSelector);
-
-    IMP actualOrig = origIMP;
-    if (!class_addMethod(metaCls, origSelector, hookIMP, swizzledTypes)) {
-        IMP prevIMP = class_replaceMethod(metaCls, origSelector, hookIMP, swizzledTypes);
-        if (pt_is_msg_forward_imp(prevIMP)) {
-            class_replaceMethod(metaCls, origSelector, prevIMP, origTypes);
-            return;
-        }
-        actualOrig = (prevIMP != NULL && prevIMP != hookIMP) ? prevIMP : origIMP;
-        if (actualOrig != origIMP) {
-            class_replaceMethod(metaCls, newSelector, actualOrig, origTypes);
-        }
-    }
-    pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
-    pt_register_swizzled_method_backup(
-        class_getInstanceMethod(metaCls, origSelector),
-        class_getInstanceMethod(metaCls, newSelector),
-        hookIMP,
-        actualOrig
-    );
+    ps_swizzle_method_impl(cls, origSelector, newSelector, YES);
 }
 
 __attribute__((visibility("hidden"))) void ps_replace_class_method(Class cls, SEL origSelector, SEL newSelector) {
-    if (cls == Nil || origSelector == NULL || newSelector == NULL) {
+    ps_replace_method_impl(cls, origSelector, newSelector, YES);
+}
+
+__attribute__((visibility("hidden"))) void ps_replace_imp_with_backup(Class cls,
+                                                                      SEL origSel,
+                                                                      IMP hookIMP,
+                                                                      IMP *outOrigIMP,
+                                                                      BOOL isClassMethod) {
+    if (cls == Nil || origSel == NULL || hookIMP == NULL) {
         return;
     }
-    Class metaCls = object_getClass((id)cls);
-    Method originalMethod = class_getClassMethod(cls, origSelector);
-    Method swizzledMethod = class_getClassMethod([PSSwizzleHooks class], newSelector);
-    if (!originalMethod || !swizzledMethod) {
+    Class targetCls = isClassMethod ? object_getClass((id)cls) : cls;
+    Method origMethod = isClassMethod
+        ? class_getClassMethod(cls, origSel)
+        : class_getInstanceMethod(cls, origSel);
+    if (targetCls == Nil || origMethod == NULL) {
         return;
     }
-    IMP hookIMP = method_getImplementation(swizzledMethod);
-    IMP origIMP = method_getImplementation(originalMethod);
-    if (origIMP == NULL || origIMP == hookIMP || pt_is_msg_forward_imp(origIMP)) {
+    IMP prev = method_getImplementation(origMethod);
+    if (prev == NULL || prev == hookIMP || pt_is_msg_forward_imp(prev)) {
         return;
     }
-    const char *origTypes = method_getTypeEncoding(originalMethod);
-    IMP prevIMP = class_replaceMethod(metaCls, origSelector, hookIMP, origTypes);
-    if (pt_is_msg_forward_imp(prevIMP)) {
-        class_replaceMethod(metaCls, origSelector, prevIMP, origTypes);
+    const char *types = method_getTypeEncoding(origMethod);
+    if (outOrigIMP != NULL && __atomic_load_n(outOrigIMP, __ATOMIC_ACQUIRE) == NULL) {
+        __atomic_store_n(outOrigIMP, prev, __ATOMIC_RELEASE);
+    }
+    IMP replaced = class_replaceMethod(targetCls, origSel, hookIMP, types);
+    if (pt_is_msg_forward_imp(replaced)) {
+        class_replaceMethod(targetCls, origSel, replaced, types);
         return;
     }
-    IMP actualOrig = (prevIMP != NULL && prevIMP != hookIMP) ? prevIMP : origIMP;
+    IMP actualOrig = (replaced != NULL && replaced != hookIMP) ? replaced : prev;
+    if (outOrigIMP != NULL && actualOrig != prev) {
+        __atomic_store_n(outOrigIMP, actualOrig, __ATOMIC_RELEASE);
+    }
     pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
+    char backupName[256];
+    const char *origName = sel_getName(origSel);
+    if (origName != NULL &&
+        snprintf(backupName, sizeof(backupName), "%s%s",
+                 isClassMethod ? "__pt_orig_cls_" : "__pt_orig_", origName) < (int)sizeof(backupName)) {
+        SEL backupSel = sel_registerName(backupName);
+        if (backupSel != NULL) {
+            class_replaceMethod(targetCls, backupSel, actualOrig, types);
+            pt_register_hidden_swizzle_selector(backupSel);
+            pt_register_swizzled_method_backup(
+                class_getInstanceMethod(targetCls, origSel),
+                class_getInstanceMethod(targetCls, backupSel),
+                hookIMP,
+                actualOrig
+            );
+        }
+    }
+}
+
+__attribute__((visibility("hidden"))) void ps_install_dynamic_hook_groups(ps_dynamic_hook_group_t *groups,
+                                                                          size_t groupCount) {
+    if (groups == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < groupCount; i++) {
+        ps_dynamic_hook_group_t *g = &groups[i];
+        if (g->className == NULL ||
+            atomic_load_explicit(&g->installed, memory_order_acquire)) {
+            continue;
+        }
+        Class cls = objc_getClass(g->className);
+        if (cls == Nil) {
+            continue;
+        }
+        dispatch_once(&g->onceToken, ^{
+            for (size_t h = 0; h < g->hiddenClassCount; h++) {
+                if (g->hiddenClasses[h] != NULL) {
+                    pt_register_hidden_class(g->hiddenClasses[h]);
+                }
+            }
+            for (size_t s = 0; s < g->specCount; s++) {
+                const ps_dynamic_hook_spec_t *sp = &g->specs[s];
+                if (sp->origSelectorName == NULL || sp->hookSelectorName == NULL) {
+                    continue;
+                }
+                SEL origSel = sel_registerName(sp->origSelectorName);
+                SEL hookSel = sel_registerName(sp->hookSelectorName);
+                if (sp->flags & PS_HOOK_CLASS) {
+                    if (class_getClassMethod(cls, origSel) != NULL) {
+                        ps_swizzle_class_method(cls, origSel, hookSel);
+                    }
+                } else {
+                    if ((sp->flags & PS_HOOK_ONLY_IF_OWN_METHOD) &&
+                        !ps_class_defines_instance_method(cls, origSel)) {
+                        continue;
+                    }
+                    if (class_getInstanceMethod(cls, origSel) != NULL) {
+                        ps_swizzle_instance_method(cls, origSel, hookSel);
+                    }
+                }
+            }
+            atomic_store_explicit(&g->installed, true, memory_order_release);
+        });
+    }
 }
 
 @implementation PSSwizzleHooks
@@ -157,6 +215,35 @@ typedef struct {
 static _Thread_local ps_swizzle_active_stack_t tls_ps_swizzle_stack = { .depth = 0 };
 
 __attribute__((visibility("hidden"))) BOOL ps_class_defines_instance_method(Class cls, SEL sel);
+
+static inline void ps_push_active_frame(id self,
+                                         CFMutableDictionaryRef dict,
+                                         Class matchedCls,
+                                         BOOL *outPushed) {
+    if (matchedCls != Nil && tls_ps_swizzle_stack.depth < PS_SWIZZLE_MAX_ACTIVE_FRAMES) {
+        tls_ps_swizzle_stack.frames[tls_ps_swizzle_stack.depth++] = (ps_swizzle_active_frame_t){
+            .self_ptr = (__bridge const void *)self,
+            .dict = dict,
+            .dispatched_cls = matchedCls
+        };
+        if (outPushed != NULL) {
+            *outPushed = YES;
+        }
+    }
+}
+
+static inline void ps_invalidate_imp_inline_cache(ps_imp_inline_cache_t *cache) {
+    if (cache == NULL) {
+        return;
+    }
+    uint32_t curSeq = atomic_load_explicit(&cache->seq, memory_order_relaxed);
+    uint32_t oddSeq = (curSeq + 1U) | 1U;
+    atomic_store_explicit(&cache->seq, oddSeq, memory_order_release);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&cache->count, 0U, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&cache->seq, oddSeq + 1U, memory_order_release);
+}
 
 __attribute__((visibility("hidden"))) IMP ps_lookup_orig_imp_and_push(os_unfair_lock *lock, CFMutableDictionaryRef dict, id self, BOOL *outPushed) {
     if (outPushed != NULL) {
@@ -184,15 +271,8 @@ __attribute__((visibility("hidden"))) IMP ps_lookup_orig_imp_and_push(os_unfair_
         }
     }
     os_unfair_lock_unlock(lock);
-    if (origIMP != NULL && matchedCls != Nil && tls_ps_swizzle_stack.depth < PS_SWIZZLE_MAX_ACTIVE_FRAMES) {
-        tls_ps_swizzle_stack.frames[tls_ps_swizzle_stack.depth++] = (ps_swizzle_active_frame_t){
-            .self_ptr = (__bridge const void *)self,
-            .dict = dict,
-            .dispatched_cls = matchedCls
-        };
-        if (outPushed != NULL) {
-            *outPushed = YES;
-        }
+    if (origIMP != NULL) {
+        ps_push_active_frame(self, dict, matchedCls, outPushed);
     }
     return origIMP;
 }
@@ -240,16 +320,7 @@ __attribute__((visibility("hidden"))) IMP ps_lookup_orig_imp_cached_and_push(os_
             Class cachedMatchedCls = (__bridge Class)(const void *)matchedRaw;
             IMP cachedOrigIMP = (IMP)(const void *)impRaw;
             if (s1 == s2 && cachedOrigIMP != NULL && cachedMatchedCls != Nil) {
-                if (tls_ps_swizzle_stack.depth < PS_SWIZZLE_MAX_ACTIVE_FRAMES) {
-                    tls_ps_swizzle_stack.frames[tls_ps_swizzle_stack.depth++] = (ps_swizzle_active_frame_t){
-                        .self_ptr = (__bridge const void *)self,
-                        .dict = dict,
-                        .dispatched_cls = cachedMatchedCls
-                    };
-                    if (outPushed != NULL) {
-                        *outPushed = YES;
-                    }
-                }
+                ps_push_active_frame(self, dict, cachedMatchedCls, outPushed);
                 return cachedOrigIMP;
             }
         }
@@ -295,15 +366,8 @@ __attribute__((visibility("hidden"))) IMP ps_lookup_orig_imp_cached_and_push(os_
         }
     }
     os_unfair_lock_unlock(lock);
-    if (origIMP != NULL && matchedCls != Nil && tls_ps_swizzle_stack.depth < PS_SWIZZLE_MAX_ACTIVE_FRAMES) {
-        tls_ps_swizzle_stack.frames[tls_ps_swizzle_stack.depth++] = (ps_swizzle_active_frame_t){
-            .self_ptr = (__bridge const void *)self,
-            .dict = dict,
-            .dispatched_cls = matchedCls
-        };
-        if (outPushed != NULL) {
-            *outPushed = YES;
-        }
+    if (origIMP != NULL) {
+        ps_push_active_frame(self, dict, matchedCls, outPushed);
     }
     return origIMP;
 }
@@ -314,13 +378,13 @@ __attribute__((visibility("hidden"))) void ps_pop_orig_imp_frame(BOOL pushed) {
     }
 }
 
-__attribute__((visibility("hidden"))) void ps_swizzle_class_sel_storing_imp_cached(os_unfair_lock *lock,
-                                                                                  CFMutableDictionaryRef *dictPtr,
-                                                                                  ps_imp_inline_cache_t *cache,
-                                                                                  Class cls,
-                                                                                  SEL origSel,
-                                                                                  SEL hookSel) {
-    if (cls == Nil || origSel == NULL || hookSel == NULL) {
+__attribute__((visibility("hidden"))) void ps_replace_class_sel_storing_imp_cached(os_unfair_lock *lock,
+                                                                                     CFMutableDictionaryRef *dictPtr,
+                                                                                     ps_imp_inline_cache_t *cache,
+                                                                                     Class cls,
+                                                                                     SEL origSel,
+                                                                                     IMP hookIMP) {
+    if (cls == Nil || origSel == NULL || hookIMP == NULL) {
         return;
     }
     while (cls != Nil && strncmp(class_getName(cls), "NSKVONotifying_", 15) == 0) {
@@ -337,11 +401,9 @@ __attribute__((visibility("hidden"))) void ps_swizzle_class_sel_storing_imp_cach
         return;
     }
     Method origMethod = class_getInstanceMethod(ownerCls, origSel);
-    Method hookMethod = class_getInstanceMethod([PSSwizzleHooks class], hookSel);
-    if (origMethod == NULL || hookMethod == NULL) {
+    if (origMethod == NULL) {
         return;
     }
-    IMP hookIMP = method_getImplementation(hookMethod);
     const char *types = method_getTypeEncoding(origMethod);
     IMP registeredOrigIMP = NULL;
     os_unfair_lock_lock(lock);
@@ -353,32 +415,33 @@ __attribute__((visibility("hidden"))) void ps_swizzle_class_sel_storing_imp_cach
         IMP currentIMP = method_getImplementation(origMethod);
         if (currentIMP != NULL && currentIMP != hookIMP && !pt_is_msg_forward_imp(currentIMP)) {
             CFDictionarySetValue(*dictPtr, (__bridge const void *)ownerCls, (const void *)currentIMP);
-            if (cache != NULL) {
-                uint32_t curSeq = atomic_load_explicit(&cache->seq, memory_order_relaxed);
-                uint32_t oddSeq = (curSeq + 1U) | 1U;
-                atomic_store_explicit(&cache->seq, oddSeq, memory_order_release);
-                atomic_thread_fence(memory_order_release);
-                atomic_store_explicit(&cache->count, 0U, memory_order_relaxed);
-                atomic_thread_fence(memory_order_release);
-                atomic_store_explicit(&cache->seq, oddSeq + 1U, memory_order_release);
-            }
+            ps_invalidate_imp_inline_cache(cache);
             class_replaceMethod(ownerCls, origSel, hookIMP, types);
             registeredOrigIMP = currentIMP;
-            if (cache != NULL) {
-                uint32_t curSeq = atomic_load_explicit(&cache->seq, memory_order_relaxed);
-                uint32_t oddSeq = (curSeq + 1U) | 1U;
-                atomic_store_explicit(&cache->seq, oddSeq, memory_order_release);
-                atomic_thread_fence(memory_order_release);
-                atomic_store_explicit(&cache->count, 0U, memory_order_relaxed);
-                atomic_thread_fence(memory_order_release);
-                atomic_store_explicit(&cache->seq, oddSeq + 1U, memory_order_release);
-            }
+            ps_invalidate_imp_inline_cache(cache);
         }
     }
     os_unfair_lock_unlock(lock);
     if (registeredOrigIMP != NULL) {
         pt_register_swizzled_imp((const void *)hookIMP, (const void *)registeredOrigIMP);
     }
+}
+
+__attribute__((visibility("hidden"))) void ps_swizzle_class_sel_storing_imp_cached(os_unfair_lock *lock,
+                                                                                  CFMutableDictionaryRef *dictPtr,
+                                                                                  ps_imp_inline_cache_t *cache,
+                                                                                  Class cls,
+                                                                                  SEL origSel,
+                                                                                  SEL hookSel) {
+    if (hookSel == NULL) {
+        return;
+    }
+    Method hookMethod = class_getInstanceMethod([PSSwizzleHooks class], hookSel);
+    if (hookMethod == NULL) {
+        return;
+    }
+    ps_replace_class_sel_storing_imp_cached(
+        lock, dictPtr, cache, cls, origSel, method_getImplementation(hookMethod));
 }
 
 __attribute__((visibility("hidden"))) void ps_swizzle_class_sel_storing_imp(os_unfair_lock *lock,

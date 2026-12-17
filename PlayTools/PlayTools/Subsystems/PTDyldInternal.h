@@ -56,8 +56,6 @@ __attribute__((visibility("hidden"))) const char *pt_dyld_lookup_image_name_for_
 __attribute__((visibility("hidden"))) void pt_ensure_dyld_master_callbacks(void);
 __attribute__((visibility("hidden"))) const void *pt_strip_code_ptr(const void *p);
 __attribute__((visibility("hidden"))) const void *pt_resolve_interposed_target(const void *addr);
-__attribute__((visibility("hidden"))) BOOL pt_is_c_interposed_replacement(const void *addr);
-__attribute__((visibility("hidden"))) BOOL pt_is_swizzled_hook_imp(const void *addr);
 __attribute__((visibility("hidden"))) const void *pt_lookup_swizzled_raw_orig_imp(const void *addr);
 __attribute__((visibility("hidden"))) BOOL pt_is_registered_hidden_swizzle_selector(SEL sel);
 __attribute__((visibility("hidden"))) BOOL pt_is_swizzled_orig_imp(const void *addr);
@@ -73,5 +71,99 @@ __attribute__((visibility("hidden"))) const char *pt_dyld_sanitize_or_hide_image
 #ifdef __cplusplus
 }
 #endif
+
+static inline BOOL pt_cstr_has_prefix(const char *s, const char *prefix) {
+    if (s == NULL || prefix == NULL) {
+        return NO;
+    }
+    return (strncmp(s, prefix, strlen(prefix)) == 0);
+}
+
+static inline BOOL pt_cstr_in_list(const char *s, const char *const *list, size_t count) {
+    if (s == NULL || list == NULL) {
+        return NO;
+    }
+    char c0 = s[0];
+    for (size_t i = 0; i < count; i++) {
+        if (list[i][0] == c0 && strcmp(s, list[i]) == 0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static inline BOOL pt_cstr_has_any_prefix(const char *s, const char *const *list, size_t count) {
+    if (s == NULL || list == NULL) {
+        return NO;
+    }
+    char c0 = s[0];
+    for (size_t i = 0; i < count; i++) {
+        if (list[i][0] == c0 && strncmp(s, list[i], strlen(list[i])) == 0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static inline BOOL pt_cstr_has_any_substr(const char *s, const char *const *list, size_t count) {
+    if (s == NULL || list == NULL) {
+        return NO;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (strstr(s, list[i]) != NULL) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+typedef struct {
+    size_t slot;
+    uint64_t tag;
+    BOOL cacheable;
+} pt_ptr_bool_cache_key_t;
+
+static inline BOOL pt_ptr_bool_cache_try_get(_Atomic uint64_t *table,
+                                             size_t table_size,
+                                             const void *ptr,
+                                             uint64_t gen16,
+                                             uintptr_t align_mask,
+                                             pt_ptr_bool_cache_key_t *out_key,
+                                             BOOL *out_val) {
+    uintptr_t pkey = (uintptr_t)ptr;
+    if (ptr == NULL || (pkey >> 48) != 0ULL || (pkey & align_mask) != 0ULL) {
+        if (out_key != NULL) {
+            out_key->slot = 0U;
+            out_key->tag = 0ULL;
+            out_key->cacheable = NO;
+        }
+        return NO;
+    }
+    unsigned shift = (align_mask == 0x7U) ? 3U : 2U;
+    unsigned rshift = (unsigned)(64 - __builtin_ctzll((unsigned long long)table_size));
+    size_t slot = (size_t)(((uint64_t)(pkey >> shift) * 11400714819323198485ULL) >> rshift) & (table_size - 1U);
+    uint64_t tag = ((gen16 & 0xFFFFULL) << 48) | (uint64_t)pkey;
+    if (out_key != NULL) {
+        out_key->slot = slot;
+        out_key->tag = tag;
+        out_key->cacheable = YES;
+    }
+    uint64_t entry = atomic_load_explicit(&table[slot], memory_order_relaxed);
+    if ((entry & ~0x3ULL) == tag && (entry & 0x1ULL) != 0ULL) {
+        if (out_val != NULL) {
+            *out_val = ((entry & 0x2ULL) != 0ULL);
+        }
+        return YES;
+    }
+    return NO;
+}
+
+static inline void pt_ptr_bool_cache_put(_Atomic uint64_t *table,
+                                           const pt_ptr_bool_cache_key_t *k,
+                                           BOOL val) {
+    if (k != NULL && k->cacheable) {
+        atomic_store_explicit(&table[k->slot], k->tag | (val ? 0x3ULL : 0x1ULL), memory_order_relaxed);
+    }
+}
 
 #endif /* PTDyldInternal_h */

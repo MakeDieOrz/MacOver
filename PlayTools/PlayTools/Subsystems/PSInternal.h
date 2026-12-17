@@ -37,6 +37,7 @@
 #include <stdatomic.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 #import "../PTCallerAddressMath.h"
 #import <PlayTools/PlayTools-Swift.h>
@@ -125,16 +126,7 @@ characterEncodingName:(NSString *)characterEncodingName
 - (NSArray<Class> *) pm_ps_protocolClasses;
 - (NSDictionary *) pm_ps_connectionProxyDictionary;
 - (void) pm_ps_setConnectionProxyDictionary:(NSDictionary *)proxyDict;
-- (bool) pm_return_false;
-- (bool) pm_return_true;
-- (BOOL) pm_return_yes;
 - (BOOL) pm_return_no;
-- (id) pm_return_null;
-+ (void) pm_return_2_with_completion_handler:(void (^)(NSInteger))completionHandler;
-+ (NSInteger) pm_return_2;
-+ (bool) pm_clsm_return_false;
-+ (bool) pm_clsm_return_true;
-+ (BOOL) pm_clsm_return_yes;
 + (BOOL) pm_clsm_return_no;
 + (UIImage *) pm_ps_uiimage_systemImageNamed:(NSString *)name;
 + (UIImage *) pm_ps_uiimage_systemImageNamed:(NSString *)name withConfiguration:(UIImageConfiguration *)configuration;
@@ -246,10 +238,75 @@ characterEncodingName:(NSString *)characterEncodingName
 @end
 
 // Swizzle infrastructure (defined in PlayShadow.m)
+enum {
+    PS_HOOK_INSTANCE = 0,
+    PS_HOOK_CLASS = 1 << 0,
+    PS_HOOK_ONLY_IF_OWN_METHOD = 1 << 1
+};
+
+typedef struct {
+    const char *origSelectorName;
+    const char *hookSelectorName;
+    uint8_t flags;
+} ps_dynamic_hook_spec_t;
+
+typedef struct {
+    const char *className;
+    const ps_dynamic_hook_spec_t *specs;
+    size_t specCount;
+    const char *const *hiddenClasses;
+    size_t hiddenClassCount;
+    _Atomic bool installed;
+    dispatch_once_t onceToken;
+} ps_dynamic_hook_group_t;
+
+#define PS_ARRAY_COUNT(arr) (sizeof(arr) / sizeof((arr)[0]))
+#define PS_HOOK_SPEC_INST(orig, hook) { (orig), (hook), PS_HOOK_INSTANCE }
+#define PS_HOOK_SPEC_CLS(orig, hook) { (orig), (hook), PS_HOOK_CLASS }
+#define PS_HOOK_SPEC_OWN_INST(orig, hook) { (orig), (hook), PS_HOOK_ONLY_IF_OWN_METHOD }
+#define PS_HOOK_GROUP(cls, specArr) { (cls), (specArr), PS_ARRAY_COUNT(specArr), NULL, 0, false, 0 }
+#define PS_HOOK_GROUP_HIDDEN(cls, specArr, hiddenArr) { (cls), (specArr), PS_ARRAY_COUNT(specArr), (hiddenArr), PS_ARRAY_COUNT(hiddenArr), false, 0 }
+
+__attribute__((visibility("hidden"))) void ps_install_dynamic_hook_groups(
+    ps_dynamic_hook_group_t *groups,
+    size_t groupCount);
+__attribute__((visibility("hidden"))) void ps_replace_imp_with_backup(
+    Class cls,
+    SEL origSel,
+    IMP hookIMP,
+    IMP *outOrigIMP,
+    BOOL isClassMethod);
 __attribute__((visibility("hidden"))) void ps_swizzle_instance_method(Class cls, SEL origSelector, SEL newSelector);
 __attribute__((visibility("hidden"))) void ps_replace_instance_method(Class cls, SEL origSelector, SEL newSelector);
 __attribute__((visibility("hidden"))) void ps_swizzle_class_method(Class cls, SEL origSelector, SEL newSelector);
 __attribute__((visibility("hidden"))) void ps_replace_class_method(Class cls, SEL origSelector, SEL newSelector);
+
+typedef struct {
+    const char *origSel;
+    const char *hookSel;
+    BOOL isClassMethod;
+} ps_swizzle_entry_t;
+
+static inline BOOL ps_swizzle_class_entries(const char *clsName, const ps_swizzle_entry_t *entries, size_t count) {
+    Class cls = objc_getClass(clsName);
+    if (cls == Nil) {
+        return NO;
+    }
+    for (size_t i = 0; i < count; i++) {
+        SEL origSel = sel_registerName(entries[i].origSel);
+        SEL hookSel = sel_registerName(entries[i].hookSel);
+        if (entries[i].isClassMethod) {
+            if (class_getClassMethod(cls, origSel) != NULL) {
+                ps_swizzle_class_method(cls, origSel, hookSel);
+            }
+        } else {
+            if (class_getInstanceMethod(cls, origSel) != NULL) {
+                ps_swizzle_instance_method(cls, origSel, hookSel);
+            }
+        }
+    }
+    return YES;
+}
 __attribute__((visibility("hidden"))) void ps_install_nsobject_reflection_hooks(void);
 __attribute__((visibility("hidden"))) IMP ps_lookup_orig_imp_and_push(os_unfair_lock *lock, CFMutableDictionaryRef dict, id self, BOOL *outPushed);
 __attribute__((visibility("hidden"))) IMP ps_lookup_orig_imp_cached_and_push(os_unfair_lock *lock,
@@ -259,6 +316,12 @@ __attribute__((visibility("hidden"))) IMP ps_lookup_orig_imp_cached_and_push(os_
                                                                          BOOL *outPushed);
 __attribute__((visibility("hidden"))) void ps_pop_orig_imp_frame(BOOL pushed);
 __attribute__((visibility("hidden"))) void ps_swizzle_class_sel_storing_imp(os_unfair_lock *lock, CFMutableDictionaryRef *dictPtr, Class cls, SEL origSel, SEL hookSel);
+__attribute__((visibility("hidden"))) void ps_replace_class_sel_storing_imp_cached(os_unfair_lock *lock,
+                                                                                     CFMutableDictionaryRef *dictPtr,
+                                                                                     ps_imp_inline_cache_t *cache,
+                                                                                     Class cls,
+                                                                                     SEL origSel,
+                                                                                     IMP hookIMP);
 __attribute__((visibility("hidden"))) void ps_swizzle_class_sel_storing_imp_cached(os_unfair_lock *lock,
                                                                                   CFMutableDictionaryRef *dictPtr,
                                                                                   ps_imp_inline_cache_t *cache,
@@ -348,6 +411,62 @@ __attribute__((visibility("hidden"))) NSBundle *ps_hook_bundle_for_class(id self
 __attribute__((visibility("hidden"))) NSUUID *ps_hook_device_identifierForVendor(id self, SEL _cmd);
 __attribute__((visibility("hidden"))) NSURL *ps_virtualize_bundle_url_for_caller(NSURL *url, const void *caller);
 __attribute__((visibility("hidden"))) NSString *ps_app_settings_plist_path(void);
+
+typedef struct {
+    time_t lastCheck;
+    time_t lastMtimeSec;
+    long lastMtimeNsec;
+    BOOL lastExists;
+} ps_plist_mtime_state_t;
+
+static inline BOOL ps_app_settings_plist_poll(os_unfair_lock *lock,
+                                              ps_plist_mtime_state_t *state,
+                                              const uint64_t *generationPtr,
+                                              time_t now,
+                                              struct stat *outSt,
+                                              BOOL *outExists,
+                                              NSDictionary * __autoreleasing *outDict) {
+    NSString *plistPath = ps_app_settings_plist_path();
+    if (plistPath.length == 0) {
+        return NO;
+    }
+    struct stat st = {0};
+    pt_enter_internal_scope();
+    BOOL exists = (stat([plistPath fileSystemRepresentation], &st) == 0);
+    pt_leave_internal_scope();
+
+    os_unfair_lock_lock(lock);
+    BOOL unchanged = (exists == state->lastExists &&
+                      (!exists || (st.st_mtimespec.tv_sec == state->lastMtimeSec &&
+                                   st.st_mtimespec.tv_nsec == state->lastMtimeNsec)));
+    if (unchanged && *generationPtr > 0ULL) {
+        state->lastCheck = now;
+        os_unfair_lock_unlock(lock);
+        return NO;
+    }
+    os_unfair_lock_unlock(lock);
+
+    NSDictionary *dict = nil;
+    if (exists) {
+        pt_enter_internal_scope();
+        dict = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+        pt_leave_internal_scope();
+    }
+    *outSt = st;
+    *outExists = exists;
+    *outDict = dict;
+    return YES;
+}
+
+static inline void ps_app_settings_plist_commit_locked(ps_plist_mtime_state_t *state,
+                                                       BOOL exists,
+                                                       const struct stat *st,
+                                                       time_t now) {
+    state->lastExists = exists;
+    state->lastMtimeSec = exists ? st->st_mtimespec.tv_sec : 0;
+    state->lastMtimeNsec = exists ? st->st_mtimespec.tv_nsec : 0;
+    state->lastCheck = now;
+}
 __attribute__((visibility("hidden"))) BOOL ps_get_cached_ios_sysver(NSOperatingSystemVersion *outVer, NSString * __autoreleasing *outVerString);
 __attribute__((visibility("hidden"))) void ps_install_system_jailbreak_bypass_hooks(void);
 __attribute__((visibility("hidden"))) void ps_install_notification_center_hooks(void);

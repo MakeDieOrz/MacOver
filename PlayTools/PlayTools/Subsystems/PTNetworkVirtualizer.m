@@ -8,7 +8,37 @@
 
 static const char s_ptProxyInjectedTagKey = 0;
 
-__attribute__((visibility("hidden"))) void ps_swizzle_cfg_instance_methods_if_needed(Class concreteCfgCls) {
+typedef struct {
+    const char *origName;
+    const char *swizzledName;
+    BOOL isClass;
+    BOOL checkExists;
+} pt_net_swizzle_spec_t;
+
+static void ps_apply_net_swizzles(Class cls, const pt_net_swizzle_spec_t *specs, size_t count) {
+    if (cls == Nil) {
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        SEL orig = sel_registerName(specs[i].origName);
+        SEL swizzled = sel_registerName(specs[i].swizzledName);
+        if (specs[i].checkExists) {
+            BOOL ok = specs[i].isClass
+                ? [cls respondsToSelector:orig]
+                : [cls instancesRespondToSelector:orig];
+            if (!ok) {
+                continue;
+            }
+        }
+        if (specs[i].isClass) {
+            ps_swizzle_class_method(cls, orig, swizzled);
+        } else {
+            ps_swizzle_instance_method(cls, orig, swizzled);
+        }
+    }
+}
+
+static void ps_swizzle_cfg_instance_methods_if_needed(Class concreteCfgCls) {
     if (concreteCfgCls == Nil) {
         return;
     }
@@ -25,42 +55,50 @@ __attribute__((visibility("hidden"))) void ps_swizzle_cfg_instance_methods_if_ne
     }
     os_unfair_lock_unlock(&s_cfgSwizzleLock);
     if (!alreadyDone) {
-        ps_swizzle_instance_method(concreteCfgCls, @selector(setProtocolClasses:), @selector(pm_setProtocolClasses:));
-        ps_swizzle_instance_method(concreteCfgCls, @selector(protocolClasses), @selector(pm_ps_protocolClasses));
-        ps_swizzle_instance_method(concreteCfgCls, @selector(connectionProxyDictionary), @selector(pm_ps_connectionProxyDictionary));
-        if (class_getInstanceMethod(concreteCfgCls, @selector(setConnectionProxyDictionary:)) != NULL) {
-            ps_swizzle_instance_method(concreteCfgCls, @selector(setConnectionProxyDictionary:), @selector(pm_ps_setConnectionProxyDictionary:));
-        }
+        static const pt_net_swizzle_spec_t kCfgSwizzles[] = {
+            { "setProtocolClasses:", "pm_setProtocolClasses:", NO, NO },
+            { "protocolClasses", "pm_ps_protocolClasses", NO, NO },
+            { "connectionProxyDictionary", "pm_ps_connectionProxyDictionary", NO, NO },
+            { "setConnectionProxyDictionary:", "pm_ps_setConnectionProxyDictionary:", NO, YES },
+        };
+        ps_apply_net_swizzles(concreteCfgCls, kCfgSwizzles, sizeof(kCfgSwizzles) / sizeof(kCfgSwizzles[0]));
     }
 }
 
-__attribute__((visibility("hidden"))) BOOL ps_dict_has_active_proxy(NSDictionary *dict) {
+static BOOL ps_proxy_dict_entry_matches(NSDictionary *dict,
+                                        NSString *enableKey,
+                                        NSString *hostKey,
+                                        NSString *portKey,
+                                        NSString *expectedHost,
+                                        NSInteger expectedPort) {
+    id en = dict[enableKey];
+    id host = dict[hostKey];
+    if (![en respondsToSelector:@selector(boolValue)] || ![en boolValue] ||
+        ![host isKindOfClass:[NSString class]] || [(NSString *)host length] == 0) {
+        return NO;
+    }
+    if (expectedHost != nil && ![(NSString *)host isEqualToString:expectedHost]) {
+        return NO;
+    }
+    if (portKey == nil) {
+        return YES;
+    }
+    id port = dict[portKey];
+    if (![port respondsToSelector:@selector(integerValue)]) {
+        return NO;
+    }
+    NSInteger p = [port integerValue];
+    return (expectedPort > 0) ? (p == expectedPort) : (p > 0);
+}
+
+static BOOL ps_dict_has_active_proxy(NSDictionary *dict) {
     if (dict.count == 0) {
         return NO;
     }
-    BOOL httpEnabled = ([dict[@"HTTPEnable"] respondsToSelector:@selector(boolValue)] &&
-                        [dict[@"HTTPEnable"] boolValue] &&
-                        [dict[@"HTTPProxy"] isKindOfClass:[NSString class]] &&
-                        [(NSString *)dict[@"HTTPProxy"] length] > 0 &&
-                        [dict[@"HTTPPort"] respondsToSelector:@selector(integerValue)] &&
-                        [dict[@"HTTPPort"] integerValue] > 0);
-    BOOL httpsEnabled = ([dict[@"HTTPSEnable"] respondsToSelector:@selector(boolValue)] &&
-                         [dict[@"HTTPSEnable"] boolValue] &&
-                         [dict[@"HTTPSProxy"] isKindOfClass:[NSString class]] &&
-                         [(NSString *)dict[@"HTTPSProxy"] length] > 0 &&
-                         [dict[@"HTTPSPort"] respondsToSelector:@selector(integerValue)] &&
-                         [dict[@"HTTPSPort"] integerValue] > 0);
-    BOOL socksEnabled = ([dict[@"SOCKSEnable"] respondsToSelector:@selector(boolValue)] &&
-                         [dict[@"SOCKSEnable"] boolValue] &&
-                         [dict[@"SOCKSProxy"] isKindOfClass:[NSString class]] &&
-                         [(NSString *)dict[@"SOCKSProxy"] length] > 0 &&
-                         [dict[@"SOCKSPort"] respondsToSelector:@selector(integerValue)] &&
-                         [dict[@"SOCKSPort"] integerValue] > 0);
-    BOOL pacEnabled = ([dict[@"ProxyAutoConfigEnable"] respondsToSelector:@selector(boolValue)] &&
-                       [dict[@"ProxyAutoConfigEnable"] boolValue] &&
-                       [dict[@"ProxyAutoConfigURLString"] isKindOfClass:[NSString class]] &&
-                       [(NSString *)dict[@"ProxyAutoConfigURLString"] length] > 0);
-    return httpEnabled || httpsEnabled || socksEnabled || pacEnabled;
+    return ps_proxy_dict_entry_matches(dict, @"HTTPEnable", @"HTTPProxy", @"HTTPPort", nil, 0) ||
+           ps_proxy_dict_entry_matches(dict, @"HTTPSEnable", @"HTTPSProxy", @"HTTPSPort", nil, 0) ||
+           ps_proxy_dict_entry_matches(dict, @"SOCKSEnable", @"SOCKSProxy", @"SOCKSPort", nil, 0) ||
+           ps_proxy_dict_entry_matches(dict, @"ProxyAutoConfigEnable", @"ProxyAutoConfigURLString", nil, nil, 0);
 }
 
 static BOOL ps_proxy_dict_matches_snapshot(NSDictionary *dict, PSNetworkRuleSnapshot *snap) {
@@ -68,28 +106,26 @@ static BOOL ps_proxy_dict_matches_snapshot(NSDictionary *dict, PSNetworkRuleSnap
         return NO;
     }
     if (snap.proxyIsSOCKS5) {
-        id host = dict[@"SOCKSProxy"];
-        id port = dict[@"SOCKSPort"];
-        return ([dict[@"SOCKSEnable"] respondsToSelector:@selector(boolValue)] &&
-                [dict[@"SOCKSEnable"] boolValue] &&
-                [host isKindOfClass:[NSString class]] &&
-                [(NSString *)host isEqualToString:snap.proxyHost] &&
-                [port respondsToSelector:@selector(integerValue)] &&
-                [port integerValue] == snap.proxyPort);
+        return ps_proxy_dict_entry_matches(dict, @"SOCKSEnable", @"SOCKSProxy", @"SOCKSPort",
+                                           snap.proxyHost, snap.proxyPort);
     }
-    BOOL httpMatch = ([dict[@"HTTPEnable"] respondsToSelector:@selector(boolValue)] &&
-                      [dict[@"HTTPEnable"] boolValue] &&
-                      [dict[@"HTTPProxy"] isKindOfClass:[NSString class]] &&
-                      [(NSString *)dict[@"HTTPProxy"] isEqualToString:snap.proxyHost] &&
-                      [dict[@"HTTPPort"] respondsToSelector:@selector(integerValue)] &&
-                      [dict[@"HTTPPort"] integerValue] == snap.proxyPort);
-    BOOL httpsMatch = ([dict[@"HTTPSEnable"] respondsToSelector:@selector(boolValue)] &&
-                       [dict[@"HTTPSEnable"] boolValue] &&
-                       [dict[@"HTTPSProxy"] isKindOfClass:[NSString class]] &&
-                       [(NSString *)dict[@"HTTPSProxy"] isEqualToString:snap.proxyHost] &&
-                       [dict[@"HTTPSPort"] respondsToSelector:@selector(integerValue)] &&
-                       [dict[@"HTTPSPort"] integerValue] == snap.proxyPort);
-    return httpMatch || httpsMatch;
+    return ps_proxy_dict_entry_matches(dict, @"HTTPEnable", @"HTTPProxy", @"HTTPPort",
+                                       snap.proxyHost, snap.proxyPort) ||
+           ps_proxy_dict_entry_matches(dict, @"HTTPSEnable", @"HTTPSProxy", @"HTTPSPort",
+                                       snap.proxyHost, snap.proxyPort);
+}
+
+static BOOL ps_has_active_rules(PSNetworkRuleSnapshot *snap) {
+    return (snap != nil && snap.enabled &&
+            (snap.hostRuleCount > 0 || snap.urlRuleCount > 0 || snap.regexRuleCount > 0));
+}
+
+static BOOL ps_config_has_background_identifier(id config) {
+    if ([config respondsToSelector:@selector(identifier)]) {
+        NSString *ident = ((NSString *(*)(id, SEL))objc_msgSend)(config, @selector(identifier));
+        return ([ident isKindOfClass:[NSString class]] && ident.length > 0);
+    }
+    return NO;
 }
 
 static NSData *ps_permissive_ats_context_data(void) {
@@ -154,31 +190,40 @@ static Class ps_desired_block_protocol_class_for_config(NSURLSessionConfiguratio
     return objc_getClass("PTNetworkBlockProtocol");
 }
 
-static void ps_sync_block_protocol_in_config_protocols(NSURLSessionConfiguration *config) {
-    if (config == nil || [PTSafeMode isActive]) return;
-    if ([config respondsToSelector:@selector(identifier)] && config.identifier.length > 0) {
-        return;
-    }
+static NSArray<Class> *ps_build_block_protocol_classes(NSURLSessionConfiguration *config, NSArray<Class> *existing) {
     Class desiredCls = ps_desired_block_protocol_class_for_config(config);
+    if (desiredCls == Nil) {
+        return nil;
+    }
     Class stdCls = objc_getClass("PTNetworkBlockProtocol");
     Class directCls = objc_getClass("PTNetworkDirectBlockProtocol");
-    if (desiredCls == Nil) return;
-    NSArray *existing = [config respondsToSelector:@selector(pm_ps_protocolClasses)]
-        ? [(id)config pm_ps_protocolClasses]
-        : config.protocolClasses;
     Class otherCls = (desiredCls == directCls) ? stdCls : directCls;
     if (existing.count > 0 && existing.firstObject == desiredCls &&
         (otherCls == Nil || ![existing containsObject:otherCls])) {
+        return nil;
+    }
+    NSMutableArray<Class> *modified = existing ? [existing mutableCopy] : [NSMutableArray array];
+    if (stdCls != Nil) [modified removeObject:stdCls];
+    if (directCls != Nil) [modified removeObject:directCls];
+    [modified insertObject:desiredCls atIndex:0];
+    return modified;
+}
+
+static void ps_sync_block_protocol_in_config_protocols(NSURLSessionConfiguration *config) {
+    if (config == nil || [PTSafeMode isActive] || ps_config_has_background_identifier(config)) {
         return;
     }
-    NSMutableArray *protocols = existing ? [existing mutableCopy] : [NSMutableArray array];
-    if (stdCls != Nil) [protocols removeObject:stdCls];
-    if (directCls != Nil) [protocols removeObject:directCls];
-    [protocols insertObject:desiredCls atIndex:0];
+    NSArray *existing = [config respondsToSelector:@selector(pm_ps_protocolClasses)]
+        ? [(id)config pm_ps_protocolClasses]
+        : config.protocolClasses;
+    NSArray<Class> *updated = ps_build_block_protocol_classes(config, existing);
+    if (updated == nil) {
+        return;
+    }
     if ([config respondsToSelector:@selector(pm_setProtocolClasses:)]) {
-        [(id)config pm_setProtocolClasses:protocols];
+        [(id)config pm_setProtocolClasses:updated];
     } else {
-        config.protocolClasses = protocols;
+        config.protocolClasses = updated;
     }
 }
 
@@ -204,8 +249,6 @@ static BOOL ps_trust_accepted_by_custom_ca(SecTrustRef serverTrust, NSString *ho
     }
     return ps_evaluate_trust_with_custom_anchors(serverTrust, snap, NULL);
 }
-
-typedef void (*PTTrustChallengeForwardBlock)(void (^effectiveCompletion)(NSURLSessionAuthChallengeDisposition, NSURLCredential *));
 
 static void ps_handle_server_trust_challenge(
     NSURLAuthenticationChallenge *challenge,
@@ -307,67 +350,11 @@ static void ps_handle_url_session_trust_challenge(
 static const char s_ptWKNavTrustProxyKey = 0;
 static const char s_ptWKDataStoreProxyAppliedKey = 0;
 
-__attribute__((visibility("hidden")))
-@interface PTNetworkWKNavigationTrustProxy : NSProxy
-@property (nonatomic, weak, readonly, nullable) id target;
-- (instancetype)initWithTarget:(nullable id)target;
-@end
-
-@implementation PTNetworkWKNavigationTrustProxy
-
-- (instancetype)initWithTarget:(nullable id)target {
-    _target = target;
-    return self;
-}
-
-- (BOOL)respondsToSelector:(SEL)aSelector {
-    SEL wkChallengeSel = NSSelectorFromString(@"webView:didReceiveAuthenticationChallenge:completionHandler:");
-    if (aSelector == wkChallengeSel) {
-        return YES;
-    }
-    id target = _target;
-    return (target != nil && [target respondsToSelector:aSelector]);
-}
-
-- (BOOL)conformsToProtocol:(Protocol *)aProtocol {
-    id target = _target;
-    if (target != nil) {
-        return [target conformsToProtocol:aProtocol];
-    }
-    return [super conformsToProtocol:aProtocol];
-}
-
-- (BOOL)isKindOfClass:(Class)aClass {
-    id target = _target;
-    if (target != nil) {
-        return [target isKindOfClass:aClass];
-    }
-    return NO;
-}
-
-- (NSString *)description {
-    id target = _target;
-    return target != nil ? [target description] : @"<WKNavigationDelegate>";
-}
-
-- (NSString *)debugDescription {
-    id target = _target;
-    return target != nil ? [target debugDescription] : @"<WKNavigationDelegate>";
-}
-
-- (id)forwardingTargetForSelector:(SEL)aSelector {
-    SEL wkChallengeSel = NSSelectorFromString(@"webView:didReceiveAuthenticationChallenge:completionHandler:");
-    if (aSelector == wkChallengeSel) {
-        return nil;
-    }
-    return _target;
-}
-
-static NSMethodSignature *ps_signature_from_protocols_or_selector(Protocol * __unsafe_unretained *protos,
-                                                                  size_t protoCount,
-                                                                  SEL sel) {
+static NSMethodSignature *ps_signature_from_protocols(Protocol * __unsafe_unretained *protos,
+                                                      size_t protoCount,
+                                                      SEL sel) {
     if (sel == NULL) {
-        return [NSMethodSignature signatureWithObjCTypes:"v@:"];
+        return nil;
     }
     for (size_t i = 0; i < protoCount; i++) {
         Protocol *proto = protos[i];
@@ -383,7 +370,11 @@ static NSMethodSignature *ps_signature_from_protocols_or_selector(Protocol * __u
             }
         }
     }
-    const char *name = sel_getName(sel);
+    return nil;
+}
+
+static NSMethodSignature *ps_fallback_void_signature_for_selector(SEL sel) {
+    const char *name = (sel != NULL) ? sel_getName(sel) : NULL;
     size_t colons = 0;
     if (name != NULL) {
         for (const char *p = name; *p != '\0'; p++) {
@@ -397,9 +388,7 @@ static NSMethodSignature *ps_signature_from_protocols_or_selector(Protocol * __u
     types[0] = 'v';
     types[1] = '@';
     types[2] = ':';
-    for (size_t i = 0; i < colons; i++) {
-        types[3U + i] = '@';
-    }
+    memset(types + 3U, '@', colons);
     types[3U + colons] = '\0';
     return [NSMethodSignature signatureWithObjCTypes:types];
 }
@@ -422,18 +411,10 @@ static void ps_zero_invocation_return_value(NSInvocation *invocation) {
 }
 
 static NSMethodSignature *ps_wk_nav_fallback_signature(SEL sel) {
-    Protocol *wkNavProto = objc_getProtocol("WKNavigationDelegate");
-    if (wkNavProto != nil) {
-        struct objc_method_description desc = protocol_getMethodDescription(wkNavProto, sel, NO, YES);
-        if (desc.types == NULL) {
-            desc = protocol_getMethodDescription(wkNavProto, sel, YES, YES);
-        }
-        if (desc.types != NULL) {
-            NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:desc.types];
-            if (sig != nil) {
-                return sig;
-            }
-        }
+    Protocol * __unsafe_unretained wkNavProto = objc_getProtocol("WKNavigationDelegate");
+    NSMethodSignature *sig = ps_signature_from_protocols(&wkNavProto, 1U, sel);
+    if (sig != nil) {
+        return sig;
     }
     if (sel == NSSelectorFromString(@"webView:decidePolicyForNavigationAction:decisionHandler:") ||
         sel == NSSelectorFromString(@"webView:decidePolicyForNavigationResponse:decisionHandler:") ||
@@ -443,18 +424,68 @@ static NSMethodSignature *ps_wk_nav_fallback_signature(SEL sel) {
     if (sel == NSSelectorFromString(@"webView:decidePolicyForNavigationAction:preferences:decisionHandler:")) {
         return [NSMethodSignature signatureWithObjCTypes:"v@:@@@@?"];
     }
-    return ps_signature_from_protocols_or_selector(NULL, 0, sel);
+    return ps_fallback_void_signature_for_selector(sel);
+}
+
+#define PT_TRUST_PROXY_COMMON_METHODS(nilDesc) \
+    - (instancetype)initWithTarget:(nullable id)target { \
+        _target = target; \
+        return self; \
+    } \
+    - (BOOL)conformsToProtocol:(Protocol *)aProtocol { \
+        id target = _target; \
+        return (target != nil) ? [target conformsToProtocol:aProtocol] : [super conformsToProtocol:aProtocol]; \
+    } \
+    - (BOOL)isKindOfClass:(Class)aClass { \
+        id target = _target; \
+        return (target != nil) ? [target isKindOfClass:aClass] : NO; \
+    } \
+    - (NSString *)description { \
+        id target = _target; \
+        return (target != nil) ? [target description] : (nilDesc); \
+    } \
+    - (NSString *)debugDescription { \
+        id target = _target; \
+        return (target != nil) ? [target debugDescription] : (nilDesc); \
+    }
+
+static id ps_unwrap_trust_proxy_if_app(id del, Class proxyCls, const void *caller) {
+    if (del != nil && object_getClass(del) == proxyCls &&
+        !ps_is_effective_system_or_playtools_caller(caller)) {
+        return ((id (*)(id, SEL))objc_msgSend)(del, @selector(target));
+    }
+    return del;
+}
+
+__attribute__((visibility("hidden")))
+@interface PTNetworkWKNavigationTrustProxy : NSProxy
+@property (nonatomic, weak, readonly, nullable) id target;
+- (instancetype)initWithTarget:(nullable id)target;
+@end
+
+@implementation PTNetworkWKNavigationTrustProxy
+
+PT_TRUST_PROXY_COMMON_METHODS(@"<WKNavigationDelegate>")
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if (aSelector == NSSelectorFromString(@"webView:didReceiveAuthenticationChallenge:completionHandler:")) {
+        return YES;
+    }
+    id target = _target;
+    return (target != nil && [target respondsToSelector:aSelector]);
+}
+
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    if (aSelector == NSSelectorFromString(@"webView:didReceiveAuthenticationChallenge:completionHandler:")) {
+        return nil;
+    }
+    return _target;
 }
 
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {
     id target = _target;
-    if (target != nil) {
-        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
-        if (sig != nil) {
-            return sig;
-        }
-    }
-    return ps_wk_nav_fallback_signature(sel);
+    NSMethodSignature *sig = (target != nil) ? [target methodSignatureForSelector:sel] : nil;
+    return sig ?: ps_wk_nav_fallback_signature(sel);
 }
 
 - (void)forwardInvocation:(NSInvocation *)invocation {
@@ -467,12 +498,13 @@ static NSMethodSignature *ps_wk_nav_fallback_signature(SEL sel) {
     // Weak target deallocated before callback: invoke mandatory WebKit decision/completion
     // handlers with safe defaults so WebKit's CompletionHandlerCallChecker never aborts.
     NSUInteger numArgs = invocation.methodSignature.numberOfArguments;
-    if (sel == NSSelectorFromString(@"webView:decidePolicyForNavigationAction:decisionHandler:") && numArgs >= 5U) {
+    if ((sel == NSSelectorFromString(@"webView:decidePolicyForNavigationAction:decisionHandler:") ||
+         sel == NSSelectorFromString(@"webView:decidePolicyForNavigationResponse:decisionHandler:")) && numArgs >= 5U) {
         __unsafe_unretained id rawHandler = nil;
         [invocation getArgument:&rawHandler atIndex:4];
         void (^handler)(NSInteger) = rawHandler;
         if (handler != nil) {
-            handler(1); // WKNavigationActionPolicyAllow
+            handler(1); // WKNavigationActionPolicyAllow / WKNavigationResponsePolicyAllow
         }
         return;
     }
@@ -485,15 +517,6 @@ static NSMethodSignature *ps_wk_nav_fallback_signature(SEL sel) {
         void (^handler)(NSInteger, id) = rawHandler;
         if (handler != nil) {
             handler(1, prefs); // WKNavigationActionPolicyAllow
-        }
-        return;
-    }
-    if (sel == NSSelectorFromString(@"webView:decidePolicyForNavigationResponse:decisionHandler:") && numArgs >= 5U) {
-        __unsafe_unretained id rawHandler = nil;
-        [invocation getArgument:&rawHandler atIndex:4];
-        void (^handler)(NSInteger) = rawHandler;
-        if (handler != nil) {
-            handler(1); // WKNavigationResponsePolicyAllow
         }
         return;
     }
@@ -527,7 +550,7 @@ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredentia
 
 @end
 
-__attribute__((visibility("hidden"))) id ps_create_nw_proxy_config_for_snapshot(PSNetworkRuleSnapshot *snap) {
+static id ps_create_nw_proxy_config_for_snapshot(PSNetworkRuleSnapshot *snap) {
     if (snap == nil || snap.proxyHost.length == 0 || snap.proxyPort <= 0) {
         return nil;
     }
@@ -626,47 +649,21 @@ __attribute__((visibility("hidden")))
 
 @implementation PTNetworkSessionTrustProxy
 
-- (instancetype)initWithTarget:(nullable id)target {
-    _target = target;
-    return self;
-}
+PT_TRUST_PROXY_COMMON_METHODS(@"<NSURLSessionDelegate>")
+#undef PT_TRUST_PROXY_COMMON_METHODS
 
 - (BOOL)respondsToSelector:(SEL)aSelector {
     if (aSelector == @selector(URLSession:task:didReceiveChallenge:completionHandler:)) {
         return (_target != nil && [_target respondsToSelector:aSelector]);
     }
     if (aSelector == @selector(URLSession:didReceiveChallenge:completionHandler:)) {
-        if (_target == nil) {
-            return YES;
-        }
-        if (![_target respondsToSelector:@selector(URLSession:task:didReceiveChallenge:completionHandler:)]) {
+        if (_target == nil ||
+            ![_target respondsToSelector:@selector(URLSession:task:didReceiveChallenge:completionHandler:)]) {
             return YES;
         }
         return [_target respondsToSelector:aSelector];
     }
     return (_target != nil && [_target respondsToSelector:aSelector]);
-}
-
-- (BOOL)conformsToProtocol:(Protocol *)aProtocol {
-    if (_target != nil) {
-        return [_target conformsToProtocol:aProtocol];
-    }
-    return [super conformsToProtocol:aProtocol];
-}
-
-- (BOOL)isKindOfClass:(Class)aClass {
-    if (_target != nil) {
-        return [_target isKindOfClass:aClass];
-    }
-    return NO;
-}
-
-- (NSString *)description {
-    return _target != nil ? [_target description] : @"<NSURLSessionDelegate>";
-}
-
-- (NSString *)debugDescription {
-    return _target != nil ? [_target debugDescription] : @"<NSURLSessionDelegate>";
 }
 
 - (id)forwardingTargetForSelector:(SEL)aSelector {
@@ -692,7 +689,8 @@ __attribute__((visibility("hidden")))
         @protocol(NSURLSessionStreamDelegate),
         objc_getProtocol("NSURLSessionWebSocketDelegate")
     };
-    return ps_signature_from_protocols_or_selector(protos, sizeof(protos) / sizeof(protos[0]), sel);
+    return ps_signature_from_protocols(protos, sizeof(protos) / sizeof(protos[0]), sel)
+        ?: ps_fallback_void_signature_for_selector(sel);
 }
 
 - (void)forwardInvocation:(NSInvocation *)invocation {
@@ -714,18 +712,11 @@ __attribute__((visibility("hidden")))
         }
         return;
     }
-    if (sel == @selector(URLSession:task:needNewBodyStream:) && numArgs >= 5U) {
+    BOOL isStream = (sel == @selector(URLSession:task:needNewBodyStream:) && numArgs >= 5U);
+    BOOL isStreamOffset = (sel == NSSelectorFromString(@"URLSession:task:needNewBodyStreamFromOffset:completionHandler:") && numArgs >= 6U);
+    if (isStream || isStreamOffset) {
         __unsafe_unretained id rawHandler = nil;
-        [invocation getArgument:&rawHandler atIndex:4];
-        void (^handler)(NSInputStream *) = rawHandler;
-        if (handler != nil) {
-            handler(nil);
-        }
-        return;
-    }
-    if (sel == NSSelectorFromString(@"URLSession:task:needNewBodyStreamFromOffset:completionHandler:") && numArgs >= 6U) {
-        __unsafe_unretained id rawHandler = nil;
-        [invocation getArgument:&rawHandler atIndex:5];
+        [invocation getArgument:&rawHandler atIndex:(isStreamOffset ? 5 : 4)];
         void (^handler)(NSInputStream *) = rawHandler;
         if (handler != nil) {
             handler(nil);
@@ -808,8 +799,8 @@ static BOOL ps_is_loopback_host_cstr(const char *host) {
     return NO;
 }
 
-__attribute__((visibility("hidden"))) BOOL pt_net_flow_was_recently_recorded(const char *host, uint16_t port,
-                                                                             uint8_t new_source_layer) {
+static BOOL pt_net_flow_was_recently_recorded(const char *host, uint16_t port,
+                                              uint8_t new_source_layer) {
     if (ps_is_loopback_host_cstr(host)) {
         return YES;
     }
@@ -863,18 +854,50 @@ __attribute__((visibility("hidden"))) void pt_net_flow_emit_deduped(const char *
 }
 
 static uint8_t ps_net_flow_method_id(NSString *method) {
-    if (method.length == 0) {
+    const char *c = (method.length > 0) ? [method UTF8String] : NULL;
+    if (c == NULL) {
         return PT_NET_FLOW_METHOD_GET;
     }
-    if ([method caseInsensitiveCompare:@"GET"] == NSOrderedSame) return PT_NET_FLOW_METHOD_GET;
-    if ([method caseInsensitiveCompare:@"POST"] == NSOrderedSame) return PT_NET_FLOW_METHOD_POST;
-    if ([method caseInsensitiveCompare:@"PUT"] == NSOrderedSame) return PT_NET_FLOW_METHOD_PUT;
-    if ([method caseInsensitiveCompare:@"DELETE"] == NSOrderedSame) return PT_NET_FLOW_METHOD_DELETE;
-    if ([method caseInsensitiveCompare:@"HEAD"] == NSOrderedSame) return PT_NET_FLOW_METHOD_HEAD;
-    if ([method caseInsensitiveCompare:@"PATCH"] == NSOrderedSame) return PT_NET_FLOW_METHOD_PATCH;
-    if ([method caseInsensitiveCompare:@"OPTIONS"] == NSOrderedSame) return PT_NET_FLOW_METHOD_OPTIONS;
-    if ([method caseInsensitiveCompare:@"CONNECT"] == NSOrderedSame) return PT_NET_FLOW_METHOD_CONNECT;
+    static const struct { const char *name; uint8_t method_id; } kMethodMap[] = {
+        { "GET",     PT_NET_FLOW_METHOD_GET },
+        { "POST",    PT_NET_FLOW_METHOD_POST },
+        { "PUT",     PT_NET_FLOW_METHOD_PUT },
+        { "DELETE",  PT_NET_FLOW_METHOD_DELETE },
+        { "HEAD",    PT_NET_FLOW_METHOD_HEAD },
+        { "PATCH",   PT_NET_FLOW_METHOD_PATCH },
+        { "OPTIONS", PT_NET_FLOW_METHOD_OPTIONS },
+        { "CONNECT", PT_NET_FLOW_METHOD_CONNECT },
+    };
+    for (size_t i = 0; i < sizeof(kMethodMap) / sizeof(kMethodMap[0]); i++) {
+        if (strcasecmp(c, kMethodMap[i].name) == 0) {
+            return kMethodMap[i].method_id;
+        }
+    }
     return PT_NET_FLOW_METHOD_GET;
+}
+
+static BOOL ps_scheme_to_proto_and_port(NSString *scheme, uint8_t *outProto, uint16_t *outDefaultPort) {
+    if (scheme.length == 0) {
+        return NO;
+    }
+    static const struct { const char *name; uint8_t proto; uint16_t port; } kSchemeMap[] = {
+        { "http",  PT_NET_FLOW_PROTO_HTTP,  80 },
+        { "https", PT_NET_FLOW_PROTO_HTTPS, 443 },
+        { "ws",    PT_NET_FLOW_PROTO_WS,    80 },
+        { "wss",   PT_NET_FLOW_PROTO_WSS,   443 },
+    };
+    const char *s = [scheme UTF8String];
+    if (s == NULL) {
+        return NO;
+    }
+    for (size_t i = 0; i < sizeof(kSchemeMap) / sizeof(kSchemeMap[0]); i++) {
+        if (strcasecmp(s, kSchemeMap[i].name) == 0) {
+            if (outProto != NULL) *outProto = kSchemeMap[i].proto;
+            if (outDefaultPort != NULL) *outDefaultPort = kSchemeMap[i].port;
+            return YES;
+        }
+    }
+    return NO;
 }
 
 static BOOL ps_net_flow_url_parts(NSURL *url, uint8_t *outProto, uint16_t *outPort,
@@ -882,25 +905,9 @@ static BOOL ps_net_flow_url_parts(NSURL *url, uint8_t *outProto, uint16_t *outPo
     if (url == nil) {
         return NO;
     }
-    NSString *scheme = url.scheme.lowercaseString;
-    if (scheme.length == 0) {
-        return NO;
-    }
     uint8_t proto = 0;
     uint16_t defaultPort = 0;
-    if ([scheme isEqualToString:@"http"]) {
-        proto = PT_NET_FLOW_PROTO_HTTP;
-        defaultPort = 80;
-    } else if ([scheme isEqualToString:@"https"]) {
-        proto = PT_NET_FLOW_PROTO_HTTPS;
-        defaultPort = 443;
-    } else if ([scheme isEqualToString:@"ws"]) {
-        proto = PT_NET_FLOW_PROTO_WS;
-        defaultPort = 80;
-    } else if ([scheme isEqualToString:@"wss"]) {
-        proto = PT_NET_FLOW_PROTO_WSS;
-        defaultPort = 443;
-    } else {
+    if (!ps_scheme_to_proto_and_port(url.scheme, &proto, &defaultPort)) {
         return NO;
     }
     NSString *host = url.host;
@@ -910,10 +917,7 @@ static BOOL ps_net_flow_url_parts(NSURL *url, uint8_t *outProto, uint16_t *outPo
     uint16_t port = (url.port != nil && url.port.unsignedShortValue > 0)
         ? url.port.unsignedShortValue
         : defaultPort;
-    NSString *path = url.path;
-    if (path.length == 0) {
-        path = @"/";
-    }
+    NSString *path = (url.path.length > 0) ? url.path : @"/";
     if (url.query.length > 0) {
         path = [NSString stringWithFormat:@"%@?%@", path, url.query];
     }
@@ -961,6 +965,37 @@ static void ps_record_urlsession_flow(NSURL *url, NSString *httpMethod, BOOL isW
                              ps_net_flow_method_id(httpMethod), PT_NET_FLOW_SRC_URLSESSION, NULL);
 }
 
+static BOOL ps_shared_session_matches_locked(NSString *wantHost, NSInteger wantPort,
+                                              BOOL wantSOCKS5, BOOL wantCerts) {
+    return (s_ptSharedSession != nil &&
+            s_ptSharedSessionProxyPort == wantPort &&
+            s_ptSharedSessionProxyIsSOCKS5 == wantSOCKS5 &&
+            s_ptSharedSessionHasCustomCerts == wantCerts &&
+            [(s_ptSharedSessionProxyHost ?: @"") isEqualToString:wantHost]);
+}
+
+static BOOL ps_should_hide_injected_proxy(id owner, NSDictionary *dict, PSNetworkRuleSnapshot *snap, const void *caller) {
+    if (dict.count == 0 || ps_is_effective_system_or_playtools_caller(caller) ||
+        snap == nil || !snap.hideProxyFromApp || !pt_is_bypass_enabled()) {
+        return NO;
+    }
+    return [objc_getAssociatedObject(owner, &s_ptProxyInjectedTagKey) boolValue] ||
+           ps_proxy_dict_matches_snapshot(dict, snap);
+}
+
+typedef void (^PTURLSessionDataCompletion)(NSData *, NSURLResponse *, NSError *);
+typedef void (^PTURLSessionDownloadCompletion)(NSURL *, NSURLResponse *, NSError *);
+
+#define PT_URLSESSION_TASK_SWIZZLE(retType, decl, urlExpr, methodExpr, isWS, forwardCall) \
+    - (retType) decl { \
+        ps_record_urlsession_flow((urlExpr), (methodExpr), (isWS), __builtin_return_address(0)); \
+        BOOL prev = t_ptLoggingURLSessionFlow; \
+        t_ptLoggingURLSessionFlow = YES; \
+        retType task = [self forwardCall]; \
+        t_ptLoggingURLSessionFlow = prev; \
+        return task; \
+    }
+
 __attribute__((visibility("hidden")))
 @interface PSSwizzleHooks (PlayShadowNetwork)
 @end
@@ -986,18 +1021,9 @@ __attribute__((visibility("hidden")))
 }
 
 - (NSDictionary *) pm_ps_connectionProxyDictionary {
-    const void *caller = __builtin_return_address(0);
     NSDictionary *dict = [self pm_ps_connectionProxyDictionary];
-    if (dict.count == 0 || ps_is_effective_system_or_playtools_caller(caller)) {
-        return dict;
-    }
     PSNetworkRuleSnapshot *snap = [PTSafeMode isActive] ? nil : ps_get_network_snapshot();
-    if (snap != nil && snap.hideProxyFromApp && pt_is_bypass_enabled() &&
-        ([objc_getAssociatedObject(self, &s_ptProxyInjectedTagKey) boolValue] ||
-         ps_proxy_dict_matches_snapshot(dict, snap))) {
-        return nil;
-    }
-    return dict;
+    return ps_should_hide_injected_proxy(self, dict, snap, __builtin_return_address(0)) ? nil : dict;
 }
 
 - (void) pm_ps_setConnectionProxyDictionary:(NSDictionary *)proxyDict {
@@ -1005,18 +1031,16 @@ __attribute__((visibility("hidden")))
     if (snap != nil && snap.activeProxyDictionary.count > 0 && !ps_dict_has_active_proxy(proxyDict)) {
         [self pm_ps_setConnectionProxyDictionary:snap.activeProxyDictionary];
         objc_setAssociatedObject(self, &s_ptProxyInjectedTagKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        ps_sync_block_protocol_in_config_protocols((NSURLSessionConfiguration *)self);
-        return;
+    } else {
+        objc_setAssociatedObject(self, &s_ptProxyInjectedTagKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [self pm_ps_setConnectionProxyDictionary:proxyDict];
     }
-    objc_setAssociatedObject(self, &s_ptProxyInjectedTagKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [self pm_ps_setConnectionProxyDictionary:proxyDict];
     ps_sync_block_protocol_in_config_protocols((NSURLSessionConfiguration *)self);
 }
 
 - (NSArray<Class> *) pm_ps_protocolClasses {
-    const void *caller = __builtin_return_address(0);
     NSArray<Class> *classes = [self pm_ps_protocolClasses];
-    if (classes.count == 0 || ps_is_effective_system_or_playtools_caller(caller)) {
+    if (classes.count == 0 || ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         return classes;
     }
     Class protoCls = objc_getClass("PTNetworkBlockProtocol");
@@ -1033,32 +1057,12 @@ __attribute__((visibility("hidden")))
 }
 
 - (void) pm_setProtocolClasses:(NSArray<Class> *)protocolClasses {
-    if ([self respondsToSelector:@selector(identifier)]) {
-        NSString *ident = ((NSString *(*)(id, SEL))objc_msgSend)(self, @selector(identifier));
-        if ([ident isKindOfClass:[NSString class]] && ident.length > 0) {
-            [self pm_setProtocolClasses:protocolClasses];
-            return;
-        }
+    if (ps_config_has_background_identifier(self) || [PTSafeMode isActive]) {
+        [self pm_setProtocolClasses:protocolClasses];
+        return;
     }
-    if (![PTSafeMode isActive]) {
-        Class desiredCls = ps_desired_block_protocol_class_for_config((NSURLSessionConfiguration *)self);
-        Class stdCls = objc_getClass("PTNetworkBlockProtocol");
-        Class directCls = objc_getClass("PTNetworkDirectBlockProtocol");
-        if (desiredCls != Nil) {
-            Class otherCls = (desiredCls == directCls) ? stdCls : directCls;
-            BOOL alreadyGood = (protocolClasses.count > 0 && protocolClasses.firstObject == desiredCls &&
-                                (otherCls == Nil || ![protocolClasses containsObject:otherCls]));
-            if (!alreadyGood) {
-                NSMutableArray<Class> *modified = protocolClasses ? [protocolClasses mutableCopy] : [NSMutableArray array];
-                if (stdCls != Nil) [modified removeObject:stdCls];
-                if (directCls != Nil) [modified removeObject:directCls];
-                [modified insertObject:desiredCls atIndex:0];
-                [self pm_setProtocolClasses:modified];
-                return;
-            }
-        }
-    }
-    [self pm_setProtocolClasses:protocolClasses];
+    NSArray<Class> *updated = ps_build_block_protocol_classes((NSURLSessionConfiguration *)self, protocolClasses);
+    [self pm_setProtocolClasses:(updated ?: protocolClasses)];
 }
 
 + (NSURLSession *) pm_sharedSession {
@@ -1069,9 +1073,7 @@ __attribute__((visibility("hidden")))
     BOOL needsCustomSession = (snap != nil &&
                                (snap.customCertificates.count > 0 ||
                                 snap.activeProxyDictionary.count > 0 ||
-                                (snap.enabled && (snap.hostRuleCount > 0 ||
-                                                  snap.urlRuleCount > 0 ||
-                                                  snap.regexRuleCount > 0))));
+                                ps_has_active_rules(snap)));
     if (!needsCustomSession) {
         NSURLSession *stale = nil;
         os_unfair_lock_lock(&s_ptSharedSessionLock);
@@ -1095,14 +1097,11 @@ __attribute__((visibility("hidden")))
     BOOL wantCustomCerts = (snap.customCertificates.count > 0);
 
     os_unfair_lock_lock(&s_ptSharedSessionLock);
-    NSURLSession *existing = s_ptSharedSession;
-    BOOL matches = (existing != nil &&
-                    s_ptSharedSessionProxyPort == wantProxyPort &&
-                    s_ptSharedSessionProxyIsSOCKS5 == wantSOCKS5 &&
-                    s_ptSharedSessionHasCustomCerts == wantCustomCerts &&
-                    [(s_ptSharedSessionProxyHost ?: @"") isEqualToString:wantProxyHost]);
+    NSURLSession *existing = ps_shared_session_matches_locked(wantProxyHost, wantProxyPort, wantSOCKS5, wantCustomCerts)
+        ? s_ptSharedSession
+        : nil;
     os_unfair_lock_unlock(&s_ptSharedSessionLock);
-    if (matches) {
+    if (existing != nil) {
         return existing;
     }
 
@@ -1117,12 +1116,7 @@ __attribute__((visibility("hidden")))
 
     NSURLSession *toInvalidate = nil;
     os_unfair_lock_lock(&s_ptSharedSessionLock);
-    BOOL nowMatches = (s_ptSharedSession != nil &&
-                       s_ptSharedSessionProxyPort == wantProxyPort &&
-                       s_ptSharedSessionProxyIsSOCKS5 == wantSOCKS5 &&
-                       s_ptSharedSessionHasCustomCerts == wantCustomCerts &&
-                       [(s_ptSharedSessionProxyHost ?: @"") isEqualToString:wantProxyHost]);
-    if (nowMatches) {
+    if (ps_shared_session_matches_locked(wantProxyHost, wantProxyPort, wantSOCKS5, wantCustomCerts)) {
         toInvalidate = created;
         created = s_ptSharedSession;
     } else {
@@ -1143,9 +1137,7 @@ __attribute__((visibility("hidden")))
 + (NSURLSession *) pm_sessionWithConfiguration:(NSURLSessionConfiguration *)configuration {
     ps_inject_block_protocol_into_config(configuration);
     PSNetworkRuleSnapshot *snap = [PTSafeMode isActive] ? nil : ps_get_network_snapshot();
-    BOOL isBackground = ([configuration respondsToSelector:@selector(identifier)] &&
-                         configuration.identifier.length > 0);
-    if (snap != nil && snap.customCertificates.count > 0 && !isBackground) {
+    if (snap != nil && snap.customCertificates.count > 0 && !ps_config_has_background_identifier(configuration)) {
         PTNetworkSessionTrustProxy *proxy = [[PTNetworkSessionTrustProxy alloc] initWithTarget:nil];
         return [self pm_sessionWithConfiguration:configuration delegate:proxy delegateQueue:nil];
     }
@@ -1158,24 +1150,18 @@ __attribute__((visibility("hidden")))
     ps_inject_block_protocol_into_config(configuration);
     id<NSURLSessionDelegate> effectiveDelegate = delegate;
     PSNetworkRuleSnapshot *snap = [PTSafeMode isActive] ? nil : ps_get_network_snapshot();
-    BOOL isBackgroundWithoutDelegate = ([configuration respondsToSelector:@selector(identifier)] &&
-                                        configuration.identifier.length > 0 &&
-                                        delegate == nil);
-    if (snap != nil && snap.customCertificates.count > 0 && !isBackgroundWithoutDelegate) {
-        if (delegate == nil || object_getClass(delegate) != [PTNetworkSessionTrustProxy class]) {
-            effectiveDelegate = [[PTNetworkSessionTrustProxy alloc] initWithTarget:delegate];
-        }
+    BOOL isBackgroundWithoutDelegate = (delegate == nil && ps_config_has_background_identifier(configuration));
+    if (snap != nil && snap.customCertificates.count > 0 && !isBackgroundWithoutDelegate &&
+        (delegate == nil || object_getClass(delegate) != [PTNetworkSessionTrustProxy class])) {
+        effectiveDelegate = [[PTNetworkSessionTrustProxy alloc] initWithTarget:delegate];
     }
     return [self pm_sessionWithConfiguration:configuration delegate:effectiveDelegate delegateQueue:queue];
 }
 
 - (id<NSURLSessionDelegate>) pm_ps_sessionDelegate {
-    id del = [self pm_ps_sessionDelegate];
-    if (del != nil && object_getClass(del) == [PTNetworkSessionTrustProxy class] &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return ((PTNetworkSessionTrustProxy *)del).target;
-    }
-    return del;
+    return ps_unwrap_trust_proxy_if_app([self pm_ps_sessionDelegate],
+                                        [PTNetworkSessionTrustProxy class],
+                                        __builtin_return_address(0));
 }
 
 - (void) pm_ps_setTaskDelegate:(id<NSURLSessionTaskDelegate>)delegate {
@@ -1189,150 +1175,74 @@ __attribute__((visibility("hidden")))
 }
 
 - (id<NSURLSessionTaskDelegate>) pm_ps_taskDelegate {
-    id del = [self pm_ps_taskDelegate];
-    if (del != nil && object_getClass(del) == [PTNetworkSessionTrustProxy class] &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return ((PTNetworkSessionTrustProxy *)del).target;
-    }
-    return del;
+    return ps_unwrap_trust_proxy_if_app([self pm_ps_taskDelegate],
+                                        [PTNetworkSessionTrustProxy class],
+                                        __builtin_return_address(0));
 }
 
-- (NSURLSessionDataTask *) pm_ps_dataTaskWithRequest:(NSURLRequest *)request {
-    ps_record_urlsession_flow(request.URL, request.HTTPMethod, NO, __builtin_return_address(0));
-    BOOL prev = t_ptLoggingURLSessionFlow;
-    t_ptLoggingURLSessionFlow = YES;
-    NSURLSessionDataTask *task = [self pm_ps_dataTaskWithRequest:request];
-    t_ptLoggingURLSessionFlow = prev;
-    return task;
-}
+PT_URLSESSION_TASK_SWIZZLE(NSURLSessionDataTask *,
+    pm_ps_dataTaskWithRequest:(NSURLRequest *)request,
+    request.URL, request.HTTPMethod, NO,
+    pm_ps_dataTaskWithRequest:request)
+PT_URLSESSION_TASK_SWIZZLE(NSURLSessionDataTask *,
+    pm_ps_dataTaskWithRequest:(NSURLRequest *)request completionHandler:(PTURLSessionDataCompletion)completionHandler,
+    request.URL, request.HTTPMethod, NO,
+    pm_ps_dataTaskWithRequest:request completionHandler:completionHandler)
+PT_URLSESSION_TASK_SWIZZLE(NSURLSessionDataTask *,
+    pm_ps_dataTaskWithURL:(NSURL *)url,
+    url, @"GET", NO,
+    pm_ps_dataTaskWithURL:url)
+PT_URLSESSION_TASK_SWIZZLE(NSURLSessionDataTask *,
+    pm_ps_dataTaskWithURL:(NSURL *)url completionHandler:(PTURLSessionDataCompletion)completionHandler,
+    url, @"GET", NO,
+    pm_ps_dataTaskWithURL:url completionHandler:completionHandler)
+PT_URLSESSION_TASK_SWIZZLE(NSURLSessionUploadTask *,
+    pm_ps_uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData,
+    request.URL, request.HTTPMethod ?: @"POST", NO,
+    pm_ps_uploadTaskWithRequest:request fromData:bodyData)
+PT_URLSESSION_TASK_SWIZZLE(NSURLSessionUploadTask *,
+    pm_ps_uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData completionHandler:(PTURLSessionDataCompletion)completionHandler,
+    request.URL, request.HTTPMethod ?: @"POST", NO,
+    pm_ps_uploadTaskWithRequest:request fromData:bodyData completionHandler:completionHandler)
+PT_URLSESSION_TASK_SWIZZLE(NSURLSessionUploadTask *,
+    pm_ps_uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL,
+    request.URL, request.HTTPMethod ?: @"POST", NO,
+    pm_ps_uploadTaskWithRequest:request fromFile:fileURL)
+PT_URLSESSION_TASK_SWIZZLE(NSURLSessionUploadTask *,
+    pm_ps_uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL completionHandler:(PTURLSessionDataCompletion)completionHandler,
+    request.URL, request.HTTPMethod ?: @"POST", NO,
+    pm_ps_uploadTaskWithRequest:request fromFile:fileURL completionHandler:completionHandler)
+PT_URLSESSION_TASK_SWIZZLE(NSURLSessionDownloadTask *,
+    pm_ps_downloadTaskWithRequest:(NSURLRequest *)request,
+    request.URL, request.HTTPMethod, NO,
+    pm_ps_downloadTaskWithRequest:request)
+PT_URLSESSION_TASK_SWIZZLE(NSURLSessionDownloadTask *,
+    pm_ps_downloadTaskWithRequest:(NSURLRequest *)request completionHandler:(PTURLSessionDownloadCompletion)completionHandler,
+    request.URL, request.HTTPMethod, NO,
+    pm_ps_downloadTaskWithRequest:request completionHandler:completionHandler)
+PT_URLSESSION_TASK_SWIZZLE(NSURLSessionDownloadTask *,
+    pm_ps_downloadTaskWithURL:(NSURL *)url,
+    url, @"GET", NO,
+    pm_ps_downloadTaskWithURL:url)
+PT_URLSESSION_TASK_SWIZZLE(NSURLSessionDownloadTask *,
+    pm_ps_downloadTaskWithURL:(NSURL *)url completionHandler:(PTURLSessionDownloadCompletion)completionHandler,
+    url, @"GET", NO,
+    pm_ps_downloadTaskWithURL:url completionHandler:completionHandler)
+PT_URLSESSION_TASK_SWIZZLE(NSURLSessionWebSocketTask *,
+    pm_ps_webSocketTaskWithRequest:(NSURLRequest *)request,
+    request.URL, request.HTTPMethod ?: @"GET", YES,
+    pm_ps_webSocketTaskWithRequest:request)
+PT_URLSESSION_TASK_SWIZZLE(NSURLSessionWebSocketTask *,
+    pm_ps_webSocketTaskWithURL:(NSURL *)url,
+    url, @"GET", YES,
+    pm_ps_webSocketTaskWithURL:url)
 
-- (NSURLSessionDataTask *) pm_ps_dataTaskWithRequest:(NSURLRequest *)request
-                                   completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    ps_record_urlsession_flow(request.URL, request.HTTPMethod, NO, __builtin_return_address(0));
-    BOOL prev = t_ptLoggingURLSessionFlow;
-    t_ptLoggingURLSessionFlow = YES;
-    NSURLSessionDataTask *task = [self pm_ps_dataTaskWithRequest:request completionHandler:completionHandler];
-    t_ptLoggingURLSessionFlow = prev;
-    return task;
-}
-
-- (NSURLSessionDataTask *) pm_ps_dataTaskWithURL:(NSURL *)url {
-    ps_record_urlsession_flow(url, @"GET", NO, __builtin_return_address(0));
-    BOOL prev = t_ptLoggingURLSessionFlow;
-    t_ptLoggingURLSessionFlow = YES;
-    NSURLSessionDataTask *task = [self pm_ps_dataTaskWithURL:url];
-    t_ptLoggingURLSessionFlow = prev;
-    return task;
-}
-
-- (NSURLSessionDataTask *) pm_ps_dataTaskWithURL:(NSURL *)url
-                               completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    ps_record_urlsession_flow(url, @"GET", NO, __builtin_return_address(0));
-    BOOL prev = t_ptLoggingURLSessionFlow;
-    t_ptLoggingURLSessionFlow = YES;
-    NSURLSessionDataTask *task = [self pm_ps_dataTaskWithURL:url completionHandler:completionHandler];
-    t_ptLoggingURLSessionFlow = prev;
-    return task;
-}
-
-- (NSURLSessionUploadTask *) pm_ps_uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData {
-    ps_record_urlsession_flow(request.URL, request.HTTPMethod ?: @"POST", NO, __builtin_return_address(0));
-    BOOL prev = t_ptLoggingURLSessionFlow;
-    t_ptLoggingURLSessionFlow = YES;
-    NSURLSessionUploadTask *task = [self pm_ps_uploadTaskWithRequest:request fromData:bodyData];
-    t_ptLoggingURLSessionFlow = prev;
-    return task;
-}
-
-- (NSURLSessionUploadTask *) pm_ps_uploadTaskWithRequest:(NSURLRequest *)request
-                                                fromData:(NSData *)bodyData
-                                       completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    ps_record_urlsession_flow(request.URL, request.HTTPMethod ?: @"POST", NO, __builtin_return_address(0));
-    BOOL prev = t_ptLoggingURLSessionFlow;
-    t_ptLoggingURLSessionFlow = YES;
-    NSURLSessionUploadTask *task = [self pm_ps_uploadTaskWithRequest:request fromData:bodyData completionHandler:completionHandler];
-    t_ptLoggingURLSessionFlow = prev;
-    return task;
-}
-
-- (NSURLSessionUploadTask *) pm_ps_uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL {
-    ps_record_urlsession_flow(request.URL, request.HTTPMethod ?: @"POST", NO, __builtin_return_address(0));
-    BOOL prev = t_ptLoggingURLSessionFlow;
-    t_ptLoggingURLSessionFlow = YES;
-    NSURLSessionUploadTask *task = [self pm_ps_uploadTaskWithRequest:request fromFile:fileURL];
-    t_ptLoggingURLSessionFlow = prev;
-    return task;
-}
-
-- (NSURLSessionUploadTask *) pm_ps_uploadTaskWithRequest:(NSURLRequest *)request
-                                                fromFile:(NSURL *)fileURL
-                                       completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    ps_record_urlsession_flow(request.URL, request.HTTPMethod ?: @"POST", NO, __builtin_return_address(0));
-    BOOL prev = t_ptLoggingURLSessionFlow;
-    t_ptLoggingURLSessionFlow = YES;
-    NSURLSessionUploadTask *task = [self pm_ps_uploadTaskWithRequest:request fromFile:fileURL completionHandler:completionHandler];
-    t_ptLoggingURLSessionFlow = prev;
-    return task;
-}
-
-- (NSURLSessionDownloadTask *) pm_ps_downloadTaskWithRequest:(NSURLRequest *)request {
-    ps_record_urlsession_flow(request.URL, request.HTTPMethod, NO, __builtin_return_address(0));
-    BOOL prev = t_ptLoggingURLSessionFlow;
-    t_ptLoggingURLSessionFlow = YES;
-    NSURLSessionDownloadTask *task = [self pm_ps_downloadTaskWithRequest:request];
-    t_ptLoggingURLSessionFlow = prev;
-    return task;
-}
-
-- (NSURLSessionDownloadTask *) pm_ps_downloadTaskWithRequest:(NSURLRequest *)request
-                                           completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))completionHandler {
-    ps_record_urlsession_flow(request.URL, request.HTTPMethod, NO, __builtin_return_address(0));
-    BOOL prev = t_ptLoggingURLSessionFlow;
-    t_ptLoggingURLSessionFlow = YES;
-    NSURLSessionDownloadTask *task = [self pm_ps_downloadTaskWithRequest:request completionHandler:completionHandler];
-    t_ptLoggingURLSessionFlow = prev;
-    return task;
-}
-
-- (NSURLSessionDownloadTask *) pm_ps_downloadTaskWithURL:(NSURL *)url {
-    ps_record_urlsession_flow(url, @"GET", NO, __builtin_return_address(0));
-    BOOL prev = t_ptLoggingURLSessionFlow;
-    t_ptLoggingURLSessionFlow = YES;
-    NSURLSessionDownloadTask *task = [self pm_ps_downloadTaskWithURL:url];
-    t_ptLoggingURLSessionFlow = prev;
-    return task;
-}
-
-- (NSURLSessionDownloadTask *) pm_ps_downloadTaskWithURL:(NSURL *)url
-                                       completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))completionHandler {
-    ps_record_urlsession_flow(url, @"GET", NO, __builtin_return_address(0));
-    BOOL prev = t_ptLoggingURLSessionFlow;
-    t_ptLoggingURLSessionFlow = YES;
-    NSURLSessionDownloadTask *task = [self pm_ps_downloadTaskWithURL:url completionHandler:completionHandler];
-    t_ptLoggingURLSessionFlow = prev;
-    return task;
-}
-
-- (NSURLSessionWebSocketTask *) pm_ps_webSocketTaskWithRequest:(NSURLRequest *)request {
-    ps_record_urlsession_flow(request.URL, request.HTTPMethod ?: @"GET", YES, __builtin_return_address(0));
-    BOOL prev = t_ptLoggingURLSessionFlow;
-    t_ptLoggingURLSessionFlow = YES;
-    NSURLSessionWebSocketTask *task = [self pm_ps_webSocketTaskWithRequest:request];
-    t_ptLoggingURLSessionFlow = prev;
-    return task;
-}
-
-- (NSURLSessionWebSocketTask *) pm_ps_webSocketTaskWithURL:(NSURL *)url {
-    ps_record_urlsession_flow(url, @"GET", YES, __builtin_return_address(0));
-    BOOL prev = t_ptLoggingURLSessionFlow;
-    t_ptLoggingURLSessionFlow = YES;
-    NSURLSessionWebSocketTask *task = [self pm_ps_webSocketTaskWithURL:url];
-    t_ptLoggingURLSessionFlow = prev;
-    return task;
-}
+#undef PT_URLSESSION_TASK_SWIZZLE
 
 @end
 
+
+static BOOL ps_is_loopback_or_proxy_host(const char *host, PSNetworkRuleSnapshot *snap);
 
 __attribute__((visibility("hidden")))
 @interface PTNetworkBlockProtocol : NSURLProtocol {
@@ -1345,28 +1255,18 @@ __attribute__((visibility("hidden")))
 + (BOOL)canInitWithRequest:(NSURLRequest *)request {
     if (!ps_is_network_blocking_possibly_active()) return NO;
     NSURL *url = request.URL;
-    if (url == nil) return NO;
-    NSString *scheme = url.scheme;
-    if (scheme == nil) return NO;
-    BOOL isHTTP = ([scheme caseInsensitiveCompare:@"http"] == NSOrderedSame);
-    BOOL isHTTPS = ([scheme caseInsensitiveCompare:@"https"] == NSOrderedSame);
-    BOOL isWS = ([scheme caseInsensitiveCompare:@"ws"] == NSOrderedSame ||
-                 [scheme caseInsensitiveCompare:@"wss"] == NSOrderedSame);
-    if (!isHTTP && !isHTTPS && !isWS) {
+    uint8_t proto = 0;
+    if (url == nil || !ps_scheme_to_proto_and_port(url.scheme, &proto, NULL)) {
         return NO;
     }
     PSNetworkRuleSnapshot *snap = ps_get_network_rules();
     if (snap == nil || !snap.enabled) return NO;
+    BOOL isHTTP = (proto == PT_NET_FLOW_PROTO_HTTP);
+    BOOL isHTTPS = (proto == PT_NET_FLOW_PROTO_HTTPS);
     if ((isHTTP || isHTTPS) && snap.isBuiltInMITM && snap.proxyPort > 0 && snap.proxyHost.length > 0) {
         NSString *host = url.host;
         const char *hostCStr = (host.length > 0) ? [host UTF8String] : NULL;
-        BOOL isLoopback = (hostCStr == NULL ||
-                           strcasecmp(hostCStr, "localhost") == 0 ||
-                           strcmp(hostCStr, "127.0.0.1") == 0 ||
-                           strcmp(hostCStr, "::1") == 0 ||
-                           strcmp(hostCStr, "0.0.0.0") == 0 ||
-                           strcasecmp(hostCStr, snap.proxyHost.UTF8String) == 0);
-        if (!isLoopback) {
+        if (!ps_is_loopback_or_proxy_host(hostCStr, snap)) {
             if (isHTTP) {
                 // Route plaintext HTTP through LocalMITMProxyServer so rules are enforced and captured uniformly.
                 return NO;
@@ -1475,14 +1375,7 @@ __attribute__((visibility("hidden")))
 + (BOOL)canInitWithRequest:(NSURLRequest *)request {
     if (!ps_is_network_blocking_possibly_active()) return NO;
     NSURL *url = request.URL;
-    if (url == nil) return NO;
-    NSString *scheme = url.scheme;
-    if (scheme == nil) return NO;
-    BOOL isSupported = ([scheme caseInsensitiveCompare:@"http"] == NSOrderedSame ||
-                        [scheme caseInsensitiveCompare:@"https"] == NSOrderedSame ||
-                        [scheme caseInsensitiveCompare:@"ws"] == NSOrderedSame ||
-                        [scheme caseInsensitiveCompare:@"wss"] == NSOrderedSame);
-    if (!isSupported) {
+    if (url == nil || !ps_scheme_to_proto_and_port(url.scheme, NULL, NULL)) {
         return NO;
     }
     PSNetworkRuleSnapshot *snap = ps_get_network_rules();
@@ -1498,62 +1391,62 @@ __attribute__((visibility("hidden"))) void ps_install_network_blocker_hooks(void
     if ([PTSafeMode isActive]) {
         return;
     }
-    pt_register_hidden_class("PTNetworkBlockProtocol");
-    pt_register_hidden_class("PTNetworkDirectBlockProtocol");
-    pt_register_hidden_class("PTNetworkWKNavigationTrustProxy");
-    pt_register_hidden_class("PTNetworkSessionTrustProxy");
+    static const char *const kHiddenClasses[] = {
+        "PTNetworkBlockProtocol",
+        "PTNetworkDirectBlockProtocol",
+        "PTNetworkWKNavigationTrustProxy",
+        "PTNetworkSessionTrustProxy",
+    };
+    for (size_t i = 0; i < sizeof(kHiddenClasses) / sizeof(kHiddenClasses[0]); i++) {
+        pt_register_hidden_class(kHiddenClasses[i]);
+    }
     // Register unconditionally outside Safe Mode so live rule reloads work even when
     // rules start disabled at process launch; +canInitWithRequest: fast-exits atomically.
     [NSURLProtocol registerClass:[PTNetworkBlockProtocol class]];
     PSNetworkRuleSnapshot *snap = ps_get_network_snapshot();
-    if (snap != nil && snap.enabled &&
-        (snap.hostRuleCount > 0 || snap.urlRuleCount > 0 || snap.regexRuleCount > 0)) {
+    if (ps_has_active_rules(snap)) {
         PT_DEBUG_TRACE("network", "installing network blocker hooks hosts=%lu urls=%lu regex=%lu",
                        (unsigned long)snap.hostRuleCount,
                        (unsigned long)snap.urlRuleCount,
                        (unsigned long)snap.regexRuleCount);
     }
     Class cfgCls = objc_getClass("NSURLSessionConfiguration");
-    ps_swizzle_class_method(cfgCls, @selector(defaultSessionConfiguration), @selector(pm_defaultSessionConfiguration));
-    ps_swizzle_class_method(cfgCls, @selector(ephemeralSessionConfiguration), @selector(pm_ephemeralSessionConfiguration));
-    if ([cfgCls respondsToSelector:@selector(backgroundSessionConfigurationWithIdentifier:)]) {
-        ps_swizzle_class_method(cfgCls, @selector(backgroundSessionConfigurationWithIdentifier:), @selector(pm_backgroundSessionConfigurationWithIdentifier:));
-    }
+    static const pt_net_swizzle_spec_t kCfgClsSwizzles[] = {
+        { "defaultSessionConfiguration", "pm_defaultSessionConfiguration", YES, NO },
+        { "ephemeralSessionConfiguration", "pm_ephemeralSessionConfiguration", YES, NO },
+        { "backgroundSessionConfigurationWithIdentifier:", "pm_backgroundSessionConfigurationWithIdentifier:", YES, YES },
+    };
+    ps_apply_net_swizzles(cfgCls, kCfgClsSwizzles, sizeof(kCfgClsSwizzles) / sizeof(kCfgClsSwizzles[0]));
     NSURLSessionConfiguration *sampleCfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    Class concreteCfgCls = sampleCfg != nil ? object_getClass(sampleCfg) : cfgCls;
-    ps_swizzle_cfg_instance_methods_if_needed(concreteCfgCls);
-    Class sessionCls = objc_getClass("NSURLSession");
-    ps_swizzle_class_method(sessionCls, @selector(sharedSession), @selector(pm_sharedSession));
-    ps_swizzle_class_method(sessionCls, @selector(sessionWithConfiguration:), @selector(pm_sessionWithConfiguration:));
-    ps_swizzle_class_method(sessionCls, @selector(sessionWithConfiguration:delegate:delegateQueue:), @selector(pm_sessionWithConfiguration:delegate:delegateQueue:));
-    ps_swizzle_instance_method(sessionCls, @selector(delegate), @selector(pm_ps_sessionDelegate));
-    ps_swizzle_instance_method(sessionCls, @selector(dataTaskWithRequest:), @selector(pm_ps_dataTaskWithRequest:));
-    ps_swizzle_instance_method(sessionCls, @selector(dataTaskWithRequest:completionHandler:), @selector(pm_ps_dataTaskWithRequest:completionHandler:));
-    ps_swizzle_instance_method(sessionCls, @selector(dataTaskWithURL:), @selector(pm_ps_dataTaskWithURL:));
-    ps_swizzle_instance_method(sessionCls, @selector(dataTaskWithURL:completionHandler:), @selector(pm_ps_dataTaskWithURL:completionHandler:));
-    ps_swizzle_instance_method(sessionCls, @selector(uploadTaskWithRequest:fromData:), @selector(pm_ps_uploadTaskWithRequest:fromData:));
-    ps_swizzle_instance_method(sessionCls, @selector(uploadTaskWithRequest:fromData:completionHandler:), @selector(pm_ps_uploadTaskWithRequest:fromData:completionHandler:));
-    ps_swizzle_instance_method(sessionCls, @selector(uploadTaskWithRequest:fromFile:), @selector(pm_ps_uploadTaskWithRequest:fromFile:));
-    ps_swizzle_instance_method(sessionCls, @selector(uploadTaskWithRequest:fromFile:completionHandler:), @selector(pm_ps_uploadTaskWithRequest:fromFile:completionHandler:));
-    ps_swizzle_instance_method(sessionCls, @selector(downloadTaskWithRequest:), @selector(pm_ps_downloadTaskWithRequest:));
-    ps_swizzle_instance_method(sessionCls, @selector(downloadTaskWithRequest:completionHandler:), @selector(pm_ps_downloadTaskWithRequest:completionHandler:));
-    ps_swizzle_instance_method(sessionCls, @selector(downloadTaskWithURL:), @selector(pm_ps_downloadTaskWithURL:));
-    ps_swizzle_instance_method(sessionCls, @selector(downloadTaskWithURL:completionHandler:), @selector(pm_ps_downloadTaskWithURL:completionHandler:));
-    if ([sessionCls instancesRespondToSelector:@selector(webSocketTaskWithRequest:)]) {
-        ps_swizzle_instance_method(sessionCls, @selector(webSocketTaskWithRequest:), @selector(pm_ps_webSocketTaskWithRequest:));
-    }
-    if ([sessionCls instancesRespondToSelector:@selector(webSocketTaskWithURL:)]) {
-        ps_swizzle_instance_method(sessionCls, @selector(webSocketTaskWithURL:), @selector(pm_ps_webSocketTaskWithURL:));
-    }
-    Class taskCls = objc_getClass("NSURLSessionTask");
-    if (taskCls != Nil) {
-        if ([taskCls instancesRespondToSelector:@selector(setDelegate:)]) {
-            ps_swizzle_instance_method(taskCls, @selector(setDelegate:), @selector(pm_ps_setTaskDelegate:));
-        }
-        if ([taskCls instancesRespondToSelector:@selector(delegate)]) {
-            ps_swizzle_instance_method(taskCls, @selector(delegate), @selector(pm_ps_taskDelegate));
-        }
-    }
+    ps_swizzle_cfg_instance_methods_if_needed(sampleCfg != nil ? object_getClass(sampleCfg) : cfgCls);
+
+    static const pt_net_swizzle_spec_t kSessionSwizzles[] = {
+        { "sharedSession", "pm_sharedSession", YES, NO },
+        { "sessionWithConfiguration:", "pm_sessionWithConfiguration:", YES, NO },
+        { "sessionWithConfiguration:delegate:delegateQueue:", "pm_sessionWithConfiguration:delegate:delegateQueue:", YES, NO },
+        { "delegate", "pm_ps_sessionDelegate", NO, NO },
+        { "dataTaskWithRequest:", "pm_ps_dataTaskWithRequest:", NO, NO },
+        { "dataTaskWithRequest:completionHandler:", "pm_ps_dataTaskWithRequest:completionHandler:", NO, NO },
+        { "dataTaskWithURL:", "pm_ps_dataTaskWithURL:", NO, NO },
+        { "dataTaskWithURL:completionHandler:", "pm_ps_dataTaskWithURL:completionHandler:", NO, NO },
+        { "uploadTaskWithRequest:fromData:", "pm_ps_uploadTaskWithRequest:fromData:", NO, NO },
+        { "uploadTaskWithRequest:fromData:completionHandler:", "pm_ps_uploadTaskWithRequest:fromData:completionHandler:", NO, NO },
+        { "uploadTaskWithRequest:fromFile:", "pm_ps_uploadTaskWithRequest:fromFile:", NO, NO },
+        { "uploadTaskWithRequest:fromFile:completionHandler:", "pm_ps_uploadTaskWithRequest:fromFile:completionHandler:", NO, NO },
+        { "downloadTaskWithRequest:", "pm_ps_downloadTaskWithRequest:", NO, NO },
+        { "downloadTaskWithRequest:completionHandler:", "pm_ps_downloadTaskWithRequest:completionHandler:", NO, NO },
+        { "downloadTaskWithURL:", "pm_ps_downloadTaskWithURL:", NO, NO },
+        { "downloadTaskWithURL:completionHandler:", "pm_ps_downloadTaskWithURL:completionHandler:", NO, NO },
+        { "webSocketTaskWithRequest:", "pm_ps_webSocketTaskWithRequest:", NO, YES },
+        { "webSocketTaskWithURL:", "pm_ps_webSocketTaskWithURL:", NO, YES },
+    };
+    ps_apply_net_swizzles(objc_getClass("NSURLSession"), kSessionSwizzles, sizeof(kSessionSwizzles) / sizeof(kSessionSwizzles[0]));
+
+    static const pt_net_swizzle_spec_t kTaskSwizzles[] = {
+        { "setDelegate:", "pm_ps_setTaskDelegate:", NO, YES },
+        { "delegate", "pm_ps_taskDelegate", NO, YES },
+    };
+    ps_apply_net_swizzles(objc_getClass("NSURLSessionTask"), kTaskSwizzles, sizeof(kTaskSwizzles) / sizeof(kTaskSwizzles[0]));
     ps_install_webkit_network_hooks_if_loaded();
 }
 
@@ -1627,12 +1520,9 @@ __attribute__((visibility("hidden"))) void ps_install_network_blocker_hooks(void
 }
 
 - (id) pm_wk_navigationDelegate {
-    id del = [self pm_wk_navigationDelegate];
-    if (del != nil && object_getClass(del) == [PTNetworkWKNavigationTrustProxy class] &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return ((PTNetworkWKNavigationTrustProxy *)del).target;
-    }
-    return del;
+    return ps_unwrap_trust_proxy_if_app([self pm_wk_navigationDelegate],
+                                        [PTNetworkWKNavigationTrustProxy class],
+                                        __builtin_return_address(0));
 }
 
 @end
@@ -1676,37 +1566,21 @@ __attribute__((visibility("hidden"))) void ps_install_webkit_network_hooks_if_lo
     }
 
     if (needDS) {
-        SEL defSel = NSSelectorFromString(@"defaultDataStore");
-        SEL npSel = NSSelectorFromString(@"nonPersistentDataStore");
-        SEL idSel = NSSelectorFromString(@"dataStoreForIdentifier:");
-        SEL setProxySel = NSSelectorFromString(@"setProxyConfigurations:");
-        SEL getProxySel = NSSelectorFromString(@"proxyConfigurations");
-        if ([dsCls respondsToSelector:defSel]) {
-            ps_swizzle_class_method(dsCls, defSel, @selector(pm_wk_ds_defaultDataStore));
-        }
-        if ([dsCls respondsToSelector:npSel]) {
-            ps_swizzle_class_method(dsCls, npSel, @selector(pm_wk_ds_nonPersistentDataStore));
-        }
-        if ([dsCls respondsToSelector:idSel]) {
-            ps_swizzle_class_method(dsCls, idSel, @selector(pm_wk_ds_dataStoreForIdentifier:));
-        }
-        if ([dsCls instancesRespondToSelector:setProxySel]) {
-            ps_swizzle_instance_method(dsCls, setProxySel, @selector(pm_wk_ds_setProxyConfigurations:));
-        }
-        if ([dsCls instancesRespondToSelector:getProxySel]) {
-            ps_swizzle_instance_method(dsCls, getProxySel, @selector(pm_wk_ds_proxyConfigurations));
-        }
+        static const pt_net_swizzle_spec_t kDSSwizzles[] = {
+            { "defaultDataStore", "pm_wk_ds_defaultDataStore", YES, YES },
+            { "nonPersistentDataStore", "pm_wk_ds_nonPersistentDataStore", YES, YES },
+            { "dataStoreForIdentifier:", "pm_wk_ds_dataStoreForIdentifier:", YES, YES },
+            { "setProxyConfigurations:", "pm_wk_ds_setProxyConfigurations:", NO, YES },
+            { "proxyConfigurations", "pm_wk_ds_proxyConfigurations", NO, YES },
+        };
+        ps_apply_net_swizzles(dsCls, kDSSwizzles, sizeof(kDSSwizzles) / sizeof(kDSSwizzles[0]));
     }
-
     if (needWK) {
-        SEL setNavSel = NSSelectorFromString(@"setNavigationDelegate:");
-        SEL getNavSel = NSSelectorFromString(@"navigationDelegate");
-        if ([wkCls instancesRespondToSelector:setNavSel]) {
-            ps_swizzle_instance_method(wkCls, setNavSel, @selector(pm_wk_setNavigationDelegate:));
-        }
-        if ([wkCls instancesRespondToSelector:getNavSel]) {
-            ps_swizzle_instance_method(wkCls, getNavSel, @selector(pm_wk_navigationDelegate));
-        }
+        static const pt_net_swizzle_spec_t kWKSwizzles[] = {
+            { "setNavigationDelegate:", "pm_wk_setNavigationDelegate:", NO, YES },
+            { "navigationDelegate", "pm_wk_navigationDelegate", NO, YES },
+        };
+        ps_apply_net_swizzles(wkCls, kWKSwizzles, sizeof(kWKSwizzles) / sizeof(kWKSwizzles[0]));
     }
 }
 
@@ -1752,68 +1626,52 @@ static OSStatus pt_SecTrustGetTrustResult(SecTrustRef trust, SecTrustResultType 
     return SecTrustGetTrustResult(trust, result);
 }
 
-static SecKeyRef pt_SecTrustCopyKey(SecTrustRef trust) CF_RETURNS_RETAINED {
-    SecTrustRef clone = ps_trust_state_copy_evaluated_clone(trust);
-    if (clone != NULL) {
-        SecKeyRef key = SecTrustCopyKey(clone);
-        CFRelease(clone);
-        return key;
+#define PT_SECTRUST_CLONE_FORWARD_1(retType, attr, fn) \
+    static retType pt_##fn(SecTrustRef trust) attr { \
+        SecTrustRef clone = ps_trust_state_copy_evaluated_clone(trust); \
+        retType res = fn(clone != NULL ? clone : trust); \
+        if (clone != NULL) { CFRelease(clone); } \
+        return res; \
     }
-    return SecTrustCopyKey(trust);
-}
 
-static CFArrayRef pt_SecTrustCopyCertificateChain(SecTrustRef trust) CF_RETURNS_RETAINED {
-    SecTrustRef clone = ps_trust_state_copy_evaluated_clone(trust);
-    if (clone != NULL) {
-        CFArrayRef chain = SecTrustCopyCertificateChain(clone);
-        CFRelease(clone);
-        return chain;
-    }
-    return SecTrustCopyCertificateChain(trust);
-}
-
-static CFDictionaryRef pt_SecTrustCopyResult(SecTrustRef trust) CF_RETURNS_RETAINED {
-    SecTrustRef clone = ps_trust_state_copy_evaluated_clone(trust);
-    if (clone != NULL) {
-        CFDictionaryRef res = SecTrustCopyResult(clone);
-        CFRelease(clone);
-        return res;
-    }
-    return SecTrustCopyResult(trust);
-}
+PT_SECTRUST_CLONE_FORWARD_1(SecKeyRef, CF_RETURNS_RETAINED, SecTrustCopyKey)
+PT_SECTRUST_CLONE_FORWARD_1(CFArrayRef, CF_RETURNS_RETAINED, SecTrustCopyCertificateChain)
+PT_SECTRUST_CLONE_FORWARD_1(CFDictionaryRef, CF_RETURNS_RETAINED, SecTrustCopyResult)
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-static SecKeyRef pt_SecTrustCopyPublicKey(SecTrustRef trust) CF_RETURNS_RETAINED {
-    SecTrustRef clone = ps_trust_state_copy_evaluated_clone(trust);
-    if (clone != NULL) {
-        SecKeyRef key = SecTrustCopyPublicKey(clone);
-        CFRelease(clone);
-        return key;
-    }
-    return SecTrustCopyPublicKey(trust);
-}
-
-static CFIndex pt_SecTrustGetCertificateCount(SecTrustRef trust) {
-    SecTrustRef clone = ps_trust_state_copy_evaluated_clone(trust);
-    if (clone != NULL) {
-        CFIndex count = SecTrustGetCertificateCount(clone);
-        CFRelease(clone);
-        return count;
-    }
-    return SecTrustGetCertificateCount(trust);
-}
+PT_SECTRUST_CLONE_FORWARD_1(SecKeyRef, CF_RETURNS_RETAINED, SecTrustCopyPublicKey)
+PT_SECTRUST_CLONE_FORWARD_1(CFIndex, , SecTrustGetCertificateCount)
 
 static SecCertificateRef pt_SecTrustGetCertificateAtIndex(SecTrustRef trust, CFIndex ix) {
     SecTrustRef clone = ps_trust_state_copy_evaluated_clone(trust);
-    if (clone != NULL) {
-        SecCertificateRef cert = SecTrustGetCertificateAtIndex(clone, ix);
-        CFRelease(clone);
-        return cert;
-    }
-    return SecTrustGetCertificateAtIndex(trust, ix);
+    SecCertificateRef cert = SecTrustGetCertificateAtIndex(clone != NULL ? clone : trust, ix);
+    if (clone != NULL) { CFRelease(clone); }
+    return cert;
 }
 #pragma clang diagnostic pop
+#undef PT_SECTRUST_CLONE_FORWARD_1
+
+static inline BOOL ps_trust_result_is_trusted(SecTrustResultType r) {
+    return (r == kSecTrustResultUnspecified || r == kSecTrustResultProceed);
+}
+
+static BOOL ps_try_custom_ca_fallback(SecTrustRef trust, SecTrustResultType *outSyntheticResult) {
+    if (trust == NULL) {
+        return NO;
+    }
+    PSNetworkRuleSnapshot *snap = ps_get_network_snapshot();
+    if (!ps_should_apply_custom_ca_for_trust(trust, snap) ||
+        !ps_evaluate_trust_with_custom_anchors(trust, snap, NULL)) {
+        return NO;
+    }
+    if (outSyntheticResult != NULL) {
+        SecTrustResultType syn = kSecTrustResultUnspecified;
+        (void)ps_trust_state_get_synthetic_result(trust, &syn);
+        *outSyntheticResult = syn;
+    }
+    return YES;
+}
 
 static bool pt_SecTrustEvaluateWithError(SecTrustRef trust, CFErrorRef *error) {
     CFErrorRef firstErr = NULL;
@@ -1830,21 +1688,11 @@ static bool pt_SecTrustEvaluateWithError(SecTrustRef trust, CFErrorRef *error) {
         }
         return true;
     }
-
-    PSNetworkRuleSnapshot *snap = ps_get_network_snapshot();
-    if (ps_should_apply_custom_ca_for_trust(trust, snap)) {
-        CFErrorRef customErr = NULL;
-        if (ps_evaluate_trust_with_custom_anchors(trust, snap, &customErr)) {
-            if (customErr != NULL) CFRelease(customErr);
-            if (firstErr != NULL) CFRelease(firstErr);
-            if (error != NULL) *error = NULL;
-            return true;
-        }
-        if (customErr != NULL) {
-            CFRelease(customErr);
-        }
+    if (ps_try_custom_ca_fallback(trust, NULL)) {
+        if (firstErr != NULL) CFRelease(firstErr);
+        if (error != NULL) *error = NULL;
+        return true;
     }
-
     if (error != NULL) {
         *error = firstErr;
     } else if (firstErr != NULL) {
@@ -1865,18 +1713,9 @@ static OSStatus pt_SecTrustEvaluateAsyncWithError(
     return SecTrustEvaluateAsyncWithError(trust, queue, ^(SecTrustRef tRef, bool ok, CFErrorRef err) {
         if (ok && tRef != NULL) {
             ps_trust_state_clear_synthetic_result(tRef);
-        }
-        if (!ok && tRef != NULL) {
-            PSNetworkRuleSnapshot *snap = ps_get_network_snapshot();
-            if (ps_should_apply_custom_ca_for_trust(tRef, snap)) {
-                CFErrorRef customErr = NULL;
-                if (ps_evaluate_trust_with_custom_anchors(tRef, snap, &customErr)) {
-                    if (customErr != NULL) CFRelease(customErr);
-                    origResult(tRef, true, NULL);
-                    return;
-                }
-                if (customErr != NULL) CFRelease(customErr);
-            }
+        } else if (!ok && ps_try_custom_ca_fallback(tRef, NULL)) {
+            origResult(tRef, true, NULL);
+            return;
         }
         origResult(tRef, ok, err);
     });
@@ -1886,23 +1725,18 @@ static OSStatus pt_SecTrustEvaluateAsyncWithError(
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 static OSStatus pt_SecTrustEvaluate(SecTrustRef trust, SecTrustResultType *result) {
     OSStatus status = SecTrustEvaluate(trust, result);
-    if (status == errSecSuccess && result != NULL &&
-        (*result == kSecTrustResultUnspecified || *result == kSecTrustResultProceed)) {
+    if (status == errSecSuccess && result != NULL && ps_trust_result_is_trusted(*result)) {
         if (trust != NULL) {
             ps_trust_state_clear_synthetic_result(trust);
         }
         return status;
     }
-    PSNetworkRuleSnapshot *snap = ps_get_network_snapshot();
-    if (ps_should_apply_custom_ca_for_trust(trust, snap)) {
-        if (ps_evaluate_trust_with_custom_anchors(trust, snap, NULL)) {
-            SecTrustResultType evaluatedResult = kSecTrustResultUnspecified;
-            (void)ps_trust_state_get_synthetic_result(trust, &evaluatedResult);
-            if (result != NULL) {
-                *result = evaluatedResult;
-            }
-            return errSecSuccess;
+    SecTrustResultType evaluatedResult = kSecTrustResultUnspecified;
+    if (ps_try_custom_ca_fallback(trust, &evaluatedResult)) {
+        if (result != NULL) {
+            *result = evaluatedResult;
         }
+        return errSecSuccess;
     }
     return status;
 }
@@ -1917,15 +1751,11 @@ static OSStatus pt_SecTrustEvaluateAsync(
     }
     SecTrustCallback origResult = [result copy];
     return SecTrustEvaluateAsync(trust, queue, ^(SecTrustRef tRef, SecTrustResultType trustResult) {
-        if (tRef != NULL && (trustResult == kSecTrustResultUnspecified || trustResult == kSecTrustResultProceed)) {
+        if (tRef != NULL && ps_trust_result_is_trusted(trustResult)) {
             ps_trust_state_clear_synthetic_result(tRef);
-        }
-        if (tRef != NULL && trustResult != kSecTrustResultUnspecified && trustResult != kSecTrustResultProceed) {
-            PSNetworkRuleSnapshot *snap = ps_get_network_snapshot();
-            if (ps_should_apply_custom_ca_for_trust(tRef, snap) &&
-                ps_evaluate_trust_with_custom_anchors(tRef, snap, NULL)) {
-                SecTrustResultType customResult = kSecTrustResultUnspecified;
-                (void)ps_trust_state_get_synthetic_result(tRef, &customResult);
+        } else if (!ps_trust_result_is_trusted(trustResult)) {
+            SecTrustResultType customResult = kSecTrustResultUnspecified;
+            if (ps_try_custom_ca_fallback(tRef, &customResult)) {
                 origResult(tRef, customResult);
                 return;
             }
@@ -1971,20 +1801,11 @@ static NW_RETURNS_RETAINED nw_protocol_options_t pt_nw_tls_create_options(void) 
 static const char s_ptNWParamsProxyAppliedKey = 0;
 
 static BOOL ps_is_loopback_or_proxy_host(const char *host, PSNetworkRuleSnapshot *snap) {
-    if (host == NULL || host[0] == '\0') {
+    if (ps_is_loopback_host_cstr(host)) {
         return YES;
     }
-    if (strcasecmp(host, "localhost") == 0 ||
-        strcmp(host, "127.0.0.1") == 0 ||
-        strcmp(host, "::1") == 0 ||
-        strcmp(host, "0.0.0.0") == 0) {
-        return YES;
-    }
-    if (snap != nil && snap.proxyHost.length > 0 &&
-        strcasecmp(host, snap.proxyHost.UTF8String) == 0) {
-        return YES;
-    }
-    return NO;
+    return (snap != nil && snap.proxyHost.length > 0 &&
+            strcasecmp(host, snap.proxyHost.UTF8String) == 0);
 }
 
 static BOOL ps_is_loopback_proxy_url(CFURLRef urlRef, PSNetworkRuleSnapshot *snap) {
@@ -2078,8 +1899,7 @@ static NW_RETURNS_RETAINED nw_connection_t pt_nw_connection_create(
     BOOL isSafeMode = [PTSafeMode isActive];
     PSNetworkRuleSnapshot *snap = isSafeMode ? nil : ps_get_network_snapshot();
     BOOL hasProxy = (snap != nil && snap.proxyHost.length > 0 && snap.proxyPort > 0);
-    BOOL hasRules = (snap != nil && snap.enabled &&
-                     (snap.hostRuleCount > 0 || snap.urlRuleCount > 0 || snap.regexRuleCount > 0));
+    BOOL hasRules = ps_has_active_rules(snap);
     BOOL isAppCaller = (!isSafeMode && ps_nw_is_app_caller(caller));
     if (hasProxy || hasRules || isAppCaller) {
         nw_endpoint_type_t endpointType = nw_endpoint_get_type(endpoint);
@@ -2097,15 +1917,9 @@ static NW_RETURNS_RETAINED nw_connection_t pt_nw_connection_create(
                 parsedURL = [NSURL URLWithString:[NSString stringWithUTF8String:urlStr]];
                 if (parsedURL != nil) {
                     host = parsedURL.host.UTF8String;
-                    if (parsedURL.port != nil) {
-                        port = (uint16_t)parsedURL.port.unsignedShortValue;
-                    } else if ([parsedURL.scheme caseInsensitiveCompare:@"https"] == NSOrderedSame ||
-                               [parsedURL.scheme caseInsensitiveCompare:@"wss"] == NSOrderedSame) {
-                        port = 443;
-                    } else if ([parsedURL.scheme caseInsensitiveCompare:@"http"] == NSOrderedSame ||
-                               [parsedURL.scheme caseInsensitiveCompare:@"ws"] == NSOrderedSame) {
-                        port = 80;
-                    }
+                    uint16_t defPort = 0;
+                    (void)ps_scheme_to_proto_and_port(parsedURL.scheme, NULL, &defPort);
+                    port = (parsedURL.port != nil) ? (uint16_t)parsedURL.port.unsignedShortValue : defPort;
                     eligibleTarget = !ps_is_loopback_proxy_url((__bridge CFURLRef)parsedURL, snap);
                 }
             }
@@ -2292,37 +2106,42 @@ static CFArrayRef _Nullable pt_CNCopySupportedInterfaces(void) CF_RETURNS_RETAIN
 
 @end
 
+static void ps_lazy_swizzle_instance_once(_Atomic bool *doneFlag,
+                                          dispatch_once_t *onceToken,
+                                          const char *clsName,
+                                          const char *origName,
+                                          SEL swizzledSel) {
+    if (atomic_load_explicit(doneFlag, memory_order_acquire)) {
+        return;
+    }
+    Class cls = objc_getClass(clsName);
+    if (cls == Nil) {
+        return;
+    }
+    dispatch_once(onceToken, ^{
+        SEL orig = sel_registerName(origName);
+        if (class_getInstanceMethod(cls, orig) != NULL) {
+            ps_swizzle_instance_method(cls, orig, swizzledSel);
+        }
+        atomic_store_explicit(doneFlag, true, memory_order_release);
+    });
+}
+
 __attribute__((visibility("hidden"))) void ps_install_coretelephony_hooks_if_loaded(void) {
     static _Atomic bool s_ct_info_done = false;
     static _Atomic bool s_ct_carrier_done = false;
-    if (!atomic_load_explicit(&s_ct_info_done, memory_order_acquire)) {
-        Class ctCls = objc_getClass("CTTelephonyNetworkInfo");
-        if (ctCls != Nil) {
-            static dispatch_once_t ctOnce;
-            dispatch_once(&ctOnce, ^{
-                SEL provSel = sel_registerName("serviceSubscriberCellularProviders");
-                if (class_getInstanceMethod(ctCls, provSel) != NULL) {
-                    ps_swizzle_instance_method(ctCls,
-                                               provSel,
-                                               @selector(pm_ps_ct_serviceSubscriberCellularProviders));
-                }
-                atomic_store_explicit(&s_ct_info_done, true, memory_order_release);
-            });
-        }
-    }
-    if (!atomic_load_explicit(&s_ct_carrier_done, memory_order_acquire)) {
-        Class carrierCls = objc_getClass("CTCarrier");
-        if (carrierCls != Nil) {
-            static dispatch_once_t carrierOnce;
-            dispatch_once(&carrierOnce, ^{
-                SEL voipSel = sel_registerName("allowsVOIP");
-                if (class_getInstanceMethod(carrierCls, voipSel) != NULL) {
-                    ps_swizzle_instance_method(carrierCls, voipSel, @selector(pm_ps_ct_allowsVOIP));
-                }
-                atomic_store_explicit(&s_ct_carrier_done, true, memory_order_release);
-            });
-        }
-    }
+    static dispatch_once_t s_ctInfoOnce;
+    static dispatch_once_t s_ctCarrierOnce;
+    ps_lazy_swizzle_instance_once(&s_ct_info_done,
+                                  &s_ctInfoOnce,
+                                  "CTTelephonyNetworkInfo",
+                                  "serviceSubscriberCellularProviders",
+                                  @selector(pm_ps_ct_serviceSubscriberCellularProviders));
+    ps_lazy_swizzle_instance_once(&s_ct_carrier_done,
+                                  &s_ctCarrierOnce,
+                                  "CTCarrier",
+                                  "allowsVOIP",
+                                  @selector(pm_ps_ct_allowsVOIP));
 }
 
 static CFDictionaryRef pt_CFNetworkCopySystemProxySettings(void) {

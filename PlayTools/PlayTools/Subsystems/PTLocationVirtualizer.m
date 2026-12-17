@@ -61,10 +61,12 @@ static pt_virtual_loc_config_t s_loc_cfg = {
     .jitterMeters = 2.5,
     .generation = 0ULL
 };
-static time_t s_loc_last_check = 0;
-static time_t s_loc_last_mtime_sec = 0;
-static long s_loc_last_mtime_nsec = 0;
-static BOOL s_loc_last_exists = NO;
+static ps_plist_mtime_state_t s_loc_mtime = {0};
+
+static inline double ps_dict_double(NSDictionary *dict, NSString *key, double fallback) {
+    id v = dict[key];
+    return [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : fallback;
+}
 
 static double ps_clamp_double(double val, double lo, double hi) {
     if (!isfinite(val)) {
@@ -110,7 +112,7 @@ static pt_virtual_loc_config_t ps_get_virtual_location_config(void) {
     time_t now = time(NULL);
     os_unfair_lock_lock(&s_loc_cfg_lock);
     pt_virtual_loc_config_t cached = s_loc_cfg;
-    time_t lastCheck = s_loc_last_check;
+    time_t lastCheck = s_loc_mtime.lastCheck;
     os_unfair_lock_unlock(&s_loc_cfg_lock);
 
     // Reload every second (time_t 1s resolution) so live UI changes apply without relaunch.
@@ -118,33 +120,14 @@ static pt_virtual_loc_config_t ps_get_virtual_location_config(void) {
         return cached;
     }
 
-    NSString *plistPath = ps_app_settings_plist_path();
-    if (plistPath.length == 0) {
-        return cached;
-    }
-
-    struct stat st;
-    pt_enter_internal_scope();
-    BOOL exists = (stat([plistPath fileSystemRepresentation], &st) == 0);
-    pt_leave_internal_scope();
-
-    os_unfair_lock_lock(&s_loc_cfg_lock);
-    BOOL unchanged = (exists == s_loc_last_exists &&
-                      (!exists || (st.st_mtimespec.tv_sec == s_loc_last_mtime_sec &&
-                                   st.st_mtimespec.tv_nsec == s_loc_last_mtime_nsec)));
-    if (unchanged && s_loc_cfg.generation > 0ULL) {
-        s_loc_last_check = now;
+    struct stat st = {0};
+    BOOL exists = NO;
+    NSDictionary *dict = nil;
+    if (!ps_app_settings_plist_poll(&s_loc_cfg_lock, &s_loc_mtime, &s_loc_cfg.generation, now, &st, &exists, &dict)) {
+        os_unfair_lock_lock(&s_loc_cfg_lock);
         cached = s_loc_cfg;
         os_unfair_lock_unlock(&s_loc_cfg_lock);
         return cached;
-    }
-    os_unfair_lock_unlock(&s_loc_cfg_lock);
-
-    NSDictionary *dict = nil;
-    if (exists) {
-        pt_enter_internal_scope();
-        dict = [NSDictionary dictionaryWithContentsOfFile:plistPath];
-        pt_leave_internal_scope();
     }
     pt_virtual_loc_config_t nextCfg = {0};
     nextCfg.speed = -1.0;
@@ -152,40 +135,17 @@ static pt_virtual_loc_config_t ps_get_virtual_location_config(void) {
     if ([dict isKindOfClass:[NSDictionary class]]) {
         id enabledVal = dict[@"virtualLocationEnabled"];
         nextCfg.enabled = [enabledVal respondsToSelector:@selector(boolValue)] ? [enabledVal boolValue] : NO;
-        id latVal = dict[@"virtualLocationLatitude"];
-        nextCfg.latitude = [latVal respondsToSelector:@selector(doubleValue)]
-            ? ps_clamp_double([latVal doubleValue], -90.0, 90.0)
-            : 37.334606;
-        id lonVal = dict[@"virtualLocationLongitude"];
-        nextCfg.longitude = [lonVal respondsToSelector:@selector(doubleValue)]
-            ? ps_clamp_double([lonVal doubleValue], -180.0, 180.0)
-            : -122.009102;
-        id altVal = dict[@"virtualLocationAltitude"];
-        nextCfg.altitude = [altVal respondsToSelector:@selector(doubleValue)] ? [altVal doubleValue] : 15.0;
-        id accVal = dict[@"virtualLocationHorizontalAccuracy"];
-        nextCfg.horizontalAccuracy = [accVal respondsToSelector:@selector(doubleValue)]
-            ? fmax(1.0, [accVal doubleValue])
-            : 6.5;
-        id speedVal = dict[@"virtualLocationSpeed"];
-        nextCfg.speed = [speedVal respondsToSelector:@selector(doubleValue)] ? [speedVal doubleValue] : -1.0;
-        id courseVal = dict[@"virtualLocationCourse"];
-        nextCfg.course = [courseVal respondsToSelector:@selector(doubleValue)] ? [courseVal doubleValue] : -1.0;
-        id jitterVal = dict[@"virtualLocationJitterMeters"];
-        nextCfg.jitterMeters = [jitterVal respondsToSelector:@selector(doubleValue)]
-            ? ps_clamp_double([jitterVal doubleValue], 0.0, 50.0)
-            : 2.5;
+        nextCfg.latitude = ps_clamp_double(ps_dict_double(dict, @"virtualLocationLatitude", 37.334606), -90.0, 90.0);
+        nextCfg.longitude = ps_clamp_double(ps_dict_double(dict, @"virtualLocationLongitude", -122.009102), -180.0, 180.0);
+        nextCfg.altitude = ps_dict_double(dict, @"virtualLocationAltitude", 15.0);
+        nextCfg.horizontalAccuracy = fmax(1.0, ps_dict_double(dict, @"virtualLocationHorizontalAccuracy", 6.5));
+        nextCfg.speed = ps_dict_double(dict, @"virtualLocationSpeed", -1.0);
+        nextCfg.course = ps_dict_double(dict, @"virtualLocationCourse", -1.0);
+        nextCfg.jitterMeters = ps_clamp_double(ps_dict_double(dict, @"virtualLocationJitterMeters", 2.5), 0.0, 50.0);
     }
 
     os_unfair_lock_lock(&s_loc_cfg_lock);
-    s_loc_last_exists = exists;
-    if (exists) {
-        s_loc_last_mtime_sec = st.st_mtimespec.tv_sec;
-        s_loc_last_mtime_nsec = st.st_mtimespec.tv_nsec;
-    } else {
-        s_loc_last_mtime_sec = 0;
-        s_loc_last_mtime_nsec = 0;
-    }
-    s_loc_last_check = now;
+    ps_app_settings_plist_commit_locked(&s_loc_mtime, exists, &st, now);
     uint64_t nextGen = s_loc_cfg.generation + 1ULL;
     nextCfg.generation = nextGen;
     s_loc_cfg = nextCfg;
@@ -522,24 +482,13 @@ static dispatch_source_t s_cl_timer = nil;
 static BOOL s_cl_prev_enabled = NO;
 static uint64_t s_cl_prev_gen = 0ULL;
 
-static double ps_cl_manager_desired_accuracy(id manager) {
+static double ps_cl_manager_double_prop(id manager, const char *selName) {
     if (manager == nil) {
         return -1.0;
     }
-    SEL accSel = sel_registerName("desiredAccuracy");
-    if ([manager respondsToSelector:accSel]) {
-        return ((double (*)(id, SEL))objc_msgSend)(manager, accSel);
-    }
-    return -1.0;
-}
-
-static double ps_cl_manager_distance_filter(id manager) {
-    if (manager == nil) {
-        return -1.0;
-    }
-    SEL dfSel = sel_registerName("distanceFilter");
-    if ([manager respondsToSelector:dfSel]) {
-        return ((double (*)(id, SEL))objc_msgSend)(manager, dfSel);
+    SEL sel = sel_registerName(selName);
+    if ([manager respondsToSelector:sel]) {
+        return ((double (*)(id, SEL))objc_msgSend)(manager, sel);
     }
     return -1.0;
 }
@@ -588,7 +537,7 @@ static void ps_cl_deliver_location_to_manager(id manager,
         return;
     }
     if (enforceDistanceFilter) {
-        double distFilter = ps_cl_manager_distance_filter(manager);
+        double distFilter = ps_cl_manager_double_prop(manager, "distanceFilter");
         if (distFilter > 0.0) {
             NSDictionary *lastInfo = objc_getAssociatedObject(manager, &kPSCLLastDeliveredInfoKey);
             if ([lastInfo isKindOfClass:[NSDictionary class]]) {
@@ -670,6 +619,41 @@ static void ps_cl_deliver_to_updater(id updater, id loc) {
     });
 }
 
+static void ps_cl_sync_updaters_real_running(NSArray *updaters, BOOL wantRunning) {
+    if (updaters.count == 0) {
+        return;
+    }
+    SEL sel = sel_registerName(wantRunning ? "pm_ps_cl_updater_resume" : "pm_ps_cl_updater_pause");
+    for (id upd in updaters) {
+        PSVirtualLocationUpdaterState *st = objc_getAssociatedObject(upd, &kPSCLUpdaterStateKey);
+        if (st == nil) {
+            continue;
+        }
+        BOOL shouldCall = NO;
+        dispatch_queue_t uq = nil;
+        os_unfair_lock_lock(&st->_lock);
+        if (wantRunning) {
+            if (st->_active && !st->_realRunning && [upd respondsToSelector:sel]) {
+                st->_realRunning = YES;
+                shouldCall = YES;
+                uq = st->_queue ?: dispatch_get_main_queue();
+            }
+        } else if (st->_realRunning) {
+            st->_realRunning = NO;
+            if ([upd respondsToSelector:sel]) {
+                shouldCall = YES;
+                uq = st->_queue ?: dispatch_get_main_queue();
+            }
+        }
+        os_unfair_lock_unlock(&st->_lock);
+        if (shouldCall) {
+            dispatch_async(uq, ^{
+                ((void (*)(id, SEL))objc_msgSend)(upd, sel);
+            });
+        }
+    }
+}
+
 static void ps_cl_ensure_timer_running(void) {
     os_unfair_lock_lock(&s_cl_managers_lock);
     if (s_cl_timer == nil) {
@@ -686,7 +670,6 @@ static void ps_cl_ensure_timer_running(void) {
                 NSArray *managers = [s_cl_updating_managers allObjects];
                 NSArray *updaters = [s_cl_active_updaters allObjects];
                 BOOL wasEnabled = s_cl_prev_enabled;
-                uint64_t prevGen = s_cl_prev_gen;
                 s_cl_prev_enabled = cfg.enabled;
                 s_cl_prev_gen = cfg.generation;
                 os_unfair_lock_unlock(&s_cl_managers_lock);
@@ -700,27 +683,8 @@ static void ps_cl_ensure_timer_running(void) {
                     if (!ps_loc_get_or_advance_sample(-1.0, &sample, &baseLoc) || baseLoc == nil) {
                         return;
                     }
-                    if (!wasEnabled && updaters.count > 0) {
-                        SEL pauseOrigSel = sel_registerName("pm_ps_cl_updater_pause");
-                        for (id upd in updaters) {
-                            PSVirtualLocationUpdaterState *st = objc_getAssociatedObject(upd, &kPSCLUpdaterStateKey);
-                            if (st == nil) {
-                                continue;
-                            }
-                            os_unfair_lock_lock(&st->_lock);
-                            BOOL wasReal = st->_realRunning;
-                            dispatch_queue_t uq = nil;
-                            if (wasReal) {
-                                st->_realRunning = NO;
-                                uq = st->_queue ?: dispatch_get_main_queue();
-                            }
-                            os_unfair_lock_unlock(&st->_lock);
-                            if (wasReal && [upd respondsToSelector:pauseOrigSel]) {
-                                dispatch_async(uq, ^{
-                                    ((void (*)(id, SEL))objc_msgSend)(upd, pauseOrigSel);
-                                });
-                            }
-                        }
+                    if (!wasEnabled) {
+                        ps_cl_sync_updaters_real_running(updaters, NO);
                     }
                     for (id upd in updaters) {
                         ps_cl_deliver_to_updater(upd, baseLoc);
@@ -732,7 +696,7 @@ static void ps_cl_ensure_timer_running(void) {
                                 if (!wasEnabled && [mgr respondsToSelector:stopSel]) {
                                     ((void (*)(id, SEL))objc_msgSend)(mgr, stopSel);
                                 }
-                                double desired = ps_cl_manager_desired_accuracy(mgr);
+                                double desired = ps_cl_manager_double_prop(mgr, "desiredAccuracy");
                                 pt_virtual_loc_sample_t mgrSample = sample;
                                 id mgrLoc = baseLoc;
                                 if (desired >= 100.0) {
@@ -744,43 +708,18 @@ static void ps_cl_ensure_timer_running(void) {
                             }
                         });
                     }
-                } else if (wasEnabled || prevGen != cfg.generation) {
-                    if (wasEnabled) {
-                        if (managers.count > 0) {
-                            dispatch_async(dispatch_get_main_queue(), ^{
-                                SEL startSel = sel_registerName("pm_ps_cl_startUpdatingLocation");
-                                for (id mgr in managers) {
-                                    if ([mgr respondsToSelector:startSel]) {
-                                        ((void (*)(id, SEL))objc_msgSend)(mgr, startSel);
-                                    }
-                                }
-                            });
-                        }
-                        if (updaters.count > 0) {
-                            SEL resumeOrigSel = sel_registerName("pm_ps_cl_updater_resume");
-                            for (id upd in updaters) {
-                                PSVirtualLocationUpdaterState *st = objc_getAssociatedObject(upd, &kPSCLUpdaterStateKey);
-                                if (st == nil) {
-                                    continue;
-                                }
-                                os_unfair_lock_lock(&st->_lock);
-                                BOOL shouldResume = (st->_active && !st->_realRunning);
-                                dispatch_queue_t uq = nil;
-                                if (shouldResume && [upd respondsToSelector:resumeOrigSel]) {
-                                    st->_realRunning = YES;
-                                    uq = st->_queue ?: dispatch_get_main_queue();
-                                } else {
-                                    shouldResume = NO;
-                                }
-                                os_unfair_lock_unlock(&st->_lock);
-                                if (shouldResume) {
-                                    dispatch_async(uq, ^{
-                                        ((void (*)(id, SEL))objc_msgSend)(upd, resumeOrigSel);
-                                    });
+                } else if (wasEnabled) {
+                    if (managers.count > 0) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            SEL startSel = sel_registerName("pm_ps_cl_startUpdatingLocation");
+                            for (id mgr in managers) {
+                                if ([mgr respondsToSelector:startSel]) {
+                                    ((void (*)(id, SEL))objc_msgSend)(mgr, startSel);
                                 }
                             }
-                        }
+                        });
                     }
+                    ps_cl_sync_updaters_real_running(updaters, YES);
                 }
             });
             dispatch_resume(timer);
@@ -790,48 +729,23 @@ static void ps_cl_ensure_timer_running(void) {
     os_unfair_lock_unlock(&s_cl_managers_lock);
 }
 
-static void ps_cl_register_updating_manager(id manager) {
-    if (manager == nil) {
+static void ps_cl_track_object(NSHashTable * __strong *slot, id obj, BOOL add) {
+    if (obj == nil) {
         return;
     }
     os_unfair_lock_lock(&s_cl_managers_lock);
-    if (s_cl_updating_managers == nil) {
-        s_cl_updating_managers = [NSHashTable weakObjectsHashTable];
+    if (add) {
+        if (*slot == nil) {
+            *slot = [NSHashTable weakObjectsHashTable];
+        }
+        [*slot addObject:obj];
+    } else {
+        [*slot removeObject:obj];
     }
-    [s_cl_updating_managers addObject:manager];
     os_unfair_lock_unlock(&s_cl_managers_lock);
-    ps_cl_ensure_timer_running();
-}
-
-static void ps_cl_unregister_updating_manager(id manager) {
-    if (manager == nil) {
-        return;
+    if (add) {
+        ps_cl_ensure_timer_running();
     }
-    os_unfair_lock_lock(&s_cl_managers_lock);
-    [s_cl_updating_managers removeObject:manager];
-    os_unfair_lock_unlock(&s_cl_managers_lock);
-}
-
-static void ps_cl_register_updater(id updater) {
-    if (updater == nil) {
-        return;
-    }
-    os_unfair_lock_lock(&s_cl_managers_lock);
-    if (s_cl_active_updaters == nil) {
-        s_cl_active_updaters = [NSHashTable weakObjectsHashTable];
-    }
-    [s_cl_active_updaters addObject:updater];
-    os_unfair_lock_unlock(&s_cl_managers_lock);
-    ps_cl_ensure_timer_running();
-}
-
-static void ps_cl_unregister_updater(id updater) {
-    if (updater == nil) {
-        return;
-    }
-    os_unfair_lock_lock(&s_cl_managers_lock);
-    [s_cl_active_updaters removeObject:updater];
-    os_unfair_lock_unlock(&s_cl_managers_lock);
 }
 
 static void ps_cl_notify_authorization(id manager) {
@@ -939,7 +853,7 @@ __attribute__((visibility("hidden")))
 }
 
 - (id) pm_ps_cl_location {
-    double desired = ps_cl_manager_desired_accuracy(self);
+    double desired = ps_cl_manager_double_prop(self, "desiredAccuracy");
     id vloc = nil;
     if (ps_loc_get_or_advance_sample(desired, NULL, &vloc) && vloc != nil) {
         return vloc;
@@ -965,52 +879,47 @@ __attribute__((visibility("hidden")))
     [self pm_ps_cl_requestAlwaysAuthorization];
 }
 
-- (void) pm_ps_cl_startUpdatingLocation {
-    ps_cl_register_updating_manager(self);
-    double desired = ps_cl_manager_desired_accuracy(self);
+static BOOL ps_cl_deliver_immediate_if_enabled(id manager) {
+    double desired = ps_cl_manager_double_prop(manager, "desiredAccuracy");
     pt_virtual_loc_sample_t sample = {0};
     id vloc = nil;
     if (ps_loc_get_or_advance_sample(desired, &sample, &vloc) && vloc != nil) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            ps_cl_deliver_location_to_manager(self, vloc, sample.latitude, sample.longitude, sample.anchorGen, NO);
+            ps_cl_deliver_location_to_manager(manager, vloc, sample.latitude, sample.longitude, sample.anchorGen, NO);
         });
+        return YES;
+    }
+    return NO;
+}
+
+- (void) pm_ps_cl_startUpdatingLocation {
+    ps_cl_track_object(&s_cl_updating_managers, self, YES);
+    if (ps_cl_deliver_immediate_if_enabled(self)) {
         return;
     }
     [self pm_ps_cl_startUpdatingLocation];
 }
 
 - (void) pm_ps_cl_stopUpdatingLocation {
-    ps_cl_unregister_updating_manager(self);
+    ps_cl_track_object(&s_cl_updating_managers, self, NO);
     [self pm_ps_cl_stopUpdatingLocation];
 }
 
 - (void) pm_ps_cl_startMonitoringSignificantLocationChanges {
-    ps_cl_register_updating_manager(self);
-    double desired = ps_cl_manager_desired_accuracy(self);
-    pt_virtual_loc_sample_t sample = {0};
-    id vloc = nil;
-    if (ps_loc_get_or_advance_sample(desired, &sample, &vloc) && vloc != nil) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            ps_cl_deliver_location_to_manager(self, vloc, sample.latitude, sample.longitude, sample.anchorGen, NO);
-        });
+    ps_cl_track_object(&s_cl_updating_managers, self, YES);
+    if (ps_cl_deliver_immediate_if_enabled(self)) {
         return;
     }
     [self pm_ps_cl_startMonitoringSignificantLocationChanges];
 }
 
 - (void) pm_ps_cl_stopMonitoringSignificantLocationChanges {
-    ps_cl_unregister_updating_manager(self);
+    ps_cl_track_object(&s_cl_updating_managers, self, NO);
     [self pm_ps_cl_stopMonitoringSignificantLocationChanges];
 }
 
 - (void) pm_ps_cl_requestLocation {
-    double desired = ps_cl_manager_desired_accuracy(self);
-    pt_virtual_loc_sample_t sample = {0};
-    id vloc = nil;
-    if (ps_loc_get_or_advance_sample(desired, &sample, &vloc) && vloc != nil) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            ps_cl_deliver_location_to_manager(self, vloc, sample.latitude, sample.longitude, sample.anchorGen, NO);
-        });
+    if (ps_cl_deliver_immediate_if_enabled(self)) {
         return;
     }
     [self pm_ps_cl_requestLocation];
@@ -1056,13 +965,25 @@ __attribute__((visibility("hidden")))
 
 // MARK: - CLLocationUpdater (iOS 17+ CLLocationUpdate)
 
+static void ps_cl_attach_updater_state(id updater,
+                                         const char *msgName,
+                                         dispatch_queue_t queue,
+                                         void (^handler)(id)) {
+    if (updater != nil && objc_getAssociatedObject(updater, &kPSCLUpdaterStateKey) == nil) {
+        PSVirtualLocationUpdaterState *st = [[PSVirtualLocationUpdaterState alloc] init];
+        st->_queue = queue ?: dispatch_get_main_queue();
+        st->_origHandler = [handler copy];
+        st->_isHistorical = (msgName != NULL && strcasestr(msgName, "Historical") != NULL);
+        objc_setAssociatedObject(updater, &kPSCLUpdaterStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
 - (id) pm_ps_cl_updater_initWithRegName:(const char *)msgName
                          messagePayload:(id)payload
                         locationManager:(id)mgr
                                   queue:(dispatch_queue_t)queue
                                 handler:(void (^)(id update))handler
                       connectionManager:(id)connMgr __attribute__((objc_method_family(init))) {
-    BOOL isHist = (msgName != NULL && strcasestr(msgName, "Historical") != NULL);
     void (^wrapped)(id) = ps_cl_wrap_updater_handler(self, handler);
     self = [self pm_ps_cl_updater_initWithRegName:msgName
                                    messagePayload:payload
@@ -1070,13 +991,7 @@ __attribute__((visibility("hidden")))
                                             queue:queue
                                           handler:(wrapped ?: handler)
                                 connectionManager:connMgr];
-    if (self != nil && objc_getAssociatedObject(self, &kPSCLUpdaterStateKey) == nil) {
-        PSVirtualLocationUpdaterState *st = [[PSVirtualLocationUpdaterState alloc] init];
-        st->_queue = queue ?: dispatch_get_main_queue();
-        st->_origHandler = [handler copy];
-        st->_isHistorical = isHist;
-        objc_setAssociatedObject(self, &kPSCLUpdaterStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
+    ps_cl_attach_updater_state(self, msgName, queue, handler);
     return self;
 }
 
@@ -1085,20 +1000,13 @@ __attribute__((visibility("hidden")))
                         locationManager:(id)mgr
                                   queue:(dispatch_queue_t)queue
                                 handler:(void (^)(id update))handler __attribute__((objc_method_family(init))) {
-    BOOL isHist = (msgName != NULL && strcasestr(msgName, "Historical") != NULL);
     void (^wrapped)(id) = ps_cl_wrap_updater_handler(self, handler);
     self = [self pm_ps_cl_updater_initWithRegName:msgName
                                    messagePayload:payload
                                   locationManager:mgr
                                             queue:queue
                                           handler:(wrapped ?: handler)];
-    if (self != nil && objc_getAssociatedObject(self, &kPSCLUpdaterStateKey) == nil) {
-        PSVirtualLocationUpdaterState *st = [[PSVirtualLocationUpdaterState alloc] init];
-        st->_queue = queue ?: dispatch_get_main_queue();
-        st->_origHandler = [handler copy];
-        st->_isHistorical = isHist;
-        objc_setAssociatedObject(self, &kPSCLUpdaterStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
+    ps_cl_attach_updater_state(self, msgName, queue, handler);
     return self;
 }
 
@@ -1126,7 +1034,7 @@ __attribute__((visibility("hidden")))
         st->_historicalDelivered = NO;
         st->_realRunning = !cfg.enabled;
         os_unfair_lock_unlock(&st->_lock);
-        ps_cl_register_updater(self);
+        ps_cl_track_object(&s_cl_active_updaters, self, YES);
     }
     if (cfg.enabled && st != nil) {
         id vloc = nil;
@@ -1147,7 +1055,7 @@ __attribute__((visibility("hidden")))
         st->_active = NO;
         st->_realRunning = NO;
         os_unfair_lock_unlock(&st->_lock);
-        ps_cl_unregister_updater(self);
+        ps_cl_track_object(&s_cl_active_updaters, self, NO);
     }
     if (ps_get_virtual_location_config().enabled && !wasRealRunning) {
         return;
@@ -1166,38 +1074,21 @@ __attribute__((visibility("hidden")))
         st->_origHandler = nil;
         os_unfair_lock_unlock(&st->_lock);
         (void)oldHandler;
-        ps_cl_unregister_updater(self);
+        ps_cl_track_object(&s_cl_active_updaters, self, NO);
     }
     [self pm_ps_cl_updater_invalidate];
 }
 
-- (void) pm_ps_cl_updater_handleMessageLocation:(id)msg {
-    if (ps_get_virtual_location_config().enabled) {
-        return;
-    }
-    [self pm_ps_cl_updater_handleMessageLocation:msg];
+#define PT_CL_SUPPRESS_UPDATER_MSG(METHOD) \
+- (void) METHOD:(id)msg { \
+    if (ps_get_virtual_location_config().enabled) return; \
+    [self METHOD:msg]; \
 }
 
-- (void) pm_ps_cl_updater_handleMessageDiagnostics:(id)msg {
-    if (ps_get_virtual_location_config().enabled) {
-        return;
-    }
-    [self pm_ps_cl_updater_handleMessageDiagnostics:msg];
-}
-
-- (void) pm_ps_cl_updater_handleMessageLocationUnavailable:(id)msg {
-    if (ps_get_virtual_location_config().enabled) {
-        return;
-    }
-    [self pm_ps_cl_updater_handleMessageLocationUnavailable:msg];
-}
-
-- (void) pm_ps_cl_updater_handleMessageHistoricalLocations:(id)msg {
-    if (ps_get_virtual_location_config().enabled) {
-        return;
-    }
-    [self pm_ps_cl_updater_handleMessageHistoricalLocations:msg];
-}
+PT_CL_SUPPRESS_UPDATER_MSG(pm_ps_cl_updater_handleMessageLocation)
+PT_CL_SUPPRESS_UPDATER_MSG(pm_ps_cl_updater_handleMessageDiagnostics)
+PT_CL_SUPPRESS_UPDATER_MSG(pm_ps_cl_updater_handleMessageLocationUnavailable)
+PT_CL_SUPPRESS_UPDATER_MSG(pm_ps_cl_updater_handleMessageHistoricalLocations)
 
 // MARK: - CLUpdate
 
@@ -1221,181 +1112,111 @@ __attribute__((visibility("hidden")))
     return [self pm_ps_cl_update_location];
 }
 
-- (BOOL) pm_ps_cl_update_authorizationDenied {
-    if (ps_get_virtual_location_config().enabled) return NO;
-    return [self pm_ps_cl_update_authorizationDenied];
+#define PT_CL_FALSE_WHEN_ENABLED(METHOD) \
+- (BOOL) METHOD { \
+    if (ps_get_virtual_location_config().enabled) return NO; \
+    return [self METHOD]; \
 }
 
-- (BOOL) pm_ps_cl_update_authorizationDeniedGlobally {
-    if (ps_get_virtual_location_config().enabled) return NO;
-    return [self pm_ps_cl_update_authorizationDeniedGlobally];
-}
-
-- (BOOL) pm_ps_cl_update_authorizationRestricted {
-    if (ps_get_virtual_location_config().enabled) return NO;
-    return [self pm_ps_cl_update_authorizationRestricted];
-}
-
-- (BOOL) pm_ps_cl_update_insufficientlyInUse {
-    if (ps_get_virtual_location_config().enabled) return NO;
-    return [self pm_ps_cl_update_insufficientlyInUse];
-}
-
-- (BOOL) pm_ps_cl_update_locationUnavailable {
-    if (ps_get_virtual_location_config().enabled) return NO;
-    return [self pm_ps_cl_update_locationUnavailable];
-}
-
-- (BOOL) pm_ps_cl_update_accuracyLimited {
-    if (ps_get_virtual_location_config().enabled) return NO;
-    return [self pm_ps_cl_update_accuracyLimited];
-}
-
-- (BOOL) pm_ps_cl_update_serviceSessionRequired {
-    if (ps_get_virtual_location_config().enabled) return NO;
-    return [self pm_ps_cl_update_serviceSessionRequired];
-}
-
-- (BOOL) pm_ps_cl_update_authorizationRequestInProgress {
-    if (ps_get_virtual_location_config().enabled) return NO;
-    return [self pm_ps_cl_update_authorizationRequestInProgress];
-}
+PT_CL_FALSE_WHEN_ENABLED(pm_ps_cl_update_authorizationDenied)
+PT_CL_FALSE_WHEN_ENABLED(pm_ps_cl_update_authorizationDeniedGlobally)
+PT_CL_FALSE_WHEN_ENABLED(pm_ps_cl_update_authorizationRestricted)
+PT_CL_FALSE_WHEN_ENABLED(pm_ps_cl_update_insufficientlyInUse)
+PT_CL_FALSE_WHEN_ENABLED(pm_ps_cl_update_locationUnavailable)
+PT_CL_FALSE_WHEN_ENABLED(pm_ps_cl_update_accuracyLimited)
+PT_CL_FALSE_WHEN_ENABLED(pm_ps_cl_update_serviceSessionRequired)
+PT_CL_FALSE_WHEN_ENABLED(pm_ps_cl_update_authorizationRequestInProgress)
 
 @end
 
+#undef PT_CL_SUPPRESS_UPDATER_MSG
+#undef PT_CL_FALSE_WHEN_ENABLED
+
 static os_unfair_lock s_cl_hooks_lock = OS_UNFAIR_LOCK_INIT;
-static BOOL s_cl_mgr_hooks_done = NO;
-static BOOL s_cl_srcinfo_hooks_done = NO;
-static BOOL s_cl_loc_coder_hooks_done = NO;
-static BOOL s_cl_updater_hooks_done = NO;
-static BOOL s_cl_update_hooks_done = NO;
-static BOOL s_cl_mk_hooks_done = NO;
+static uint8_t s_cl_hooks_done_mask = 0;
+static _Atomic bool s_cl_mk_hooks_done = false;
 static _Atomic bool s_cl_all_hooks_done = false;
 
 __attribute__((visibility("hidden"))) void ps_install_corelocation_hooks_if_loaded(void) {
-    if (atomic_load_explicit(&s_cl_all_hooks_done, memory_order_acquire) && s_cl_mk_hooks_done) {
+    if (atomic_load_explicit(&s_cl_all_hooks_done, memory_order_acquire) &&
+        atomic_load_explicit(&s_cl_mk_hooks_done, memory_order_acquire)) {
         return;
     }
+    static const ps_swizzle_entry_t kMgrEntries[] = {
+        { "locationServicesEnabled", "pm_ps_cl_locationServicesEnabled", YES },
+        { "authorizationStatus", "pm_ps_cl_cls_authorizationStatus", YES },
+        { "authorizationStatus", "pm_ps_cl_authorizationStatus", NO },
+        { "accuracyAuthorization", "pm_ps_cl_accuracyAuthorization", NO },
+        { "location", "pm_ps_cl_location", NO },
+        { "requestWhenInUseAuthorization", "pm_ps_cl_requestWhenInUseAuthorization", NO },
+        { "requestAlwaysAuthorization", "pm_ps_cl_requestAlwaysAuthorization", NO },
+        { "startUpdatingLocation", "pm_ps_cl_startUpdatingLocation", NO },
+        { "stopUpdatingLocation", "pm_ps_cl_stopUpdatingLocation", NO },
+        { "startMonitoringSignificantLocationChanges", "pm_ps_cl_startMonitoringSignificantLocationChanges", NO },
+        { "stopMonitoringSignificantLocationChanges", "pm_ps_cl_stopMonitoringSignificantLocationChanges", NO },
+        { "requestLocation", "pm_ps_cl_requestLocation", NO },
+    };
+    static const ps_swizzle_entry_t kSrcInfoEntries[] = {
+        { "isSimulatedBySoftware", "pm_ps_cl_isSimulatedBySoftware", NO },
+    };
+    static const ps_swizzle_entry_t kLocEntries[] = {
+        { "initWithCoder:", "pm_ps_cl_loc_initWithCoder:", NO },
+    };
+    static const ps_swizzle_entry_t kUpdaterEntries[] = {
+        { "initWithRegistrationMessageName:messagePayload:locationManager:queue:handler:connectionManager:",
+          "pm_ps_cl_updater_initWithRegName:messagePayload:locationManager:queue:handler:connectionManager:", NO },
+        { "initWithRegistrationMessageName:messagePayload:locationManager:queue:handler:",
+          "pm_ps_cl_updater_initWithRegName:messagePayload:locationManager:queue:handler:", NO },
+        { "setHandler:", "pm_ps_cl_updater_setHandler:", NO },
+        { "resume", "pm_ps_cl_updater_resume", NO },
+        { "pause", "pm_ps_cl_updater_pause", NO },
+        { "invalidate", "pm_ps_cl_updater_invalidate", NO },
+        { "handleMessageLocation:", "pm_ps_cl_updater_handleMessageLocation:", NO },
+        { "handleMessageDiagnostics:", "pm_ps_cl_updater_handleMessageDiagnostics:", NO },
+        { "handleMessageLocationUnavailable:", "pm_ps_cl_updater_handleMessageLocationUnavailable:", NO },
+        { "handleMessageHistoricalLocations:", "pm_ps_cl_updater_handleMessageHistoricalLocations:", NO },
+    };
+    static const ps_swizzle_entry_t kUpdateEntries[] = {
+        { "location", "pm_ps_cl_update_location", NO },
+        { "authorizationDenied", "pm_ps_cl_update_authorizationDenied", NO },
+        { "authorizationDeniedGlobally", "pm_ps_cl_update_authorizationDeniedGlobally", NO },
+        { "authorizationRestricted", "pm_ps_cl_update_authorizationRestricted", NO },
+        { "insufficientlyInUse", "pm_ps_cl_update_insufficientlyInUse", NO },
+        { "locationUnavailable", "pm_ps_cl_update_locationUnavailable", NO },
+        { "accuracyLimited", "pm_ps_cl_update_accuracyLimited", NO },
+        { "serviceSessionRequired", "pm_ps_cl_update_serviceSessionRequired", NO },
+        { "authorizationRequestInProgress", "pm_ps_cl_update_authorizationRequestInProgress", NO },
+    };
+    static const ps_swizzle_entry_t kMKEntries[] = {
+        { "location", "pm_ps_mk_userLocation_location", NO },
+    };
+    static const struct {
+        uint8_t bit;
+        const char *clsName;
+        const ps_swizzle_entry_t *entries;
+        size_t count;
+    } kGroups[] = {
+        { 0x01, "CLLocationManager", kMgrEntries, sizeof(kMgrEntries) / sizeof(kMgrEntries[0]) },
+        { 0x02, "CLLocationSourceInformation", kSrcInfoEntries, sizeof(kSrcInfoEntries) / sizeof(kSrcInfoEntries[0]) },
+        { 0x04, "CLLocation", kLocEntries, sizeof(kLocEntries) / sizeof(kLocEntries[0]) },
+        { 0x08, "CLLocationUpdater", kUpdaterEntries, sizeof(kUpdaterEntries) / sizeof(kUpdaterEntries[0]) },
+        { 0x10, "CLUpdate", kUpdateEntries, sizeof(kUpdateEntries) / sizeof(kUpdateEntries[0]) },
+        { 0x20, "MKUserLocation", kMKEntries, sizeof(kMKEntries) / sizeof(kMKEntries[0]) },
+    };
+
     os_unfair_lock_lock(&s_cl_hooks_lock);
-    if (!s_cl_mgr_hooks_done) {
-        Class clMgr = objc_getClass("CLLocationManager");
-        if (clMgr != Nil) {
-            SEL locSvcSel = sel_registerName("locationServicesEnabled");
-            if (class_getClassMethod(clMgr, locSvcSel) != NULL) {
-                ps_swizzle_class_method(clMgr, locSvcSel, @selector(pm_ps_cl_locationServicesEnabled));
-            }
-            SEL clsAuthSel = sel_registerName("authorizationStatus");
-            if (class_getClassMethod(clMgr, clsAuthSel) != NULL) {
-                ps_swizzle_class_method(clMgr, clsAuthSel, @selector(pm_ps_cl_cls_authorizationStatus));
-            }
-            SEL mgrSwizzles[][2] = {
-                { sel_registerName("authorizationStatus"), @selector(pm_ps_cl_authorizationStatus) },
-                { sel_registerName("accuracyAuthorization"), @selector(pm_ps_cl_accuracyAuthorization) },
-                { sel_registerName("location"), @selector(pm_ps_cl_location) },
-                { sel_registerName("requestWhenInUseAuthorization"), @selector(pm_ps_cl_requestWhenInUseAuthorization) },
-                { sel_registerName("requestAlwaysAuthorization"), @selector(pm_ps_cl_requestAlwaysAuthorization) },
-                { sel_registerName("startUpdatingLocation"), @selector(pm_ps_cl_startUpdatingLocation) },
-                { sel_registerName("stopUpdatingLocation"), @selector(pm_ps_cl_stopUpdatingLocation) },
-                { sel_registerName("startMonitoringSignificantLocationChanges"),
-                  @selector(pm_ps_cl_startMonitoringSignificantLocationChanges) },
-                { sel_registerName("stopMonitoringSignificantLocationChanges"),
-                  @selector(pm_ps_cl_stopMonitoringSignificantLocationChanges) },
-                { sel_registerName("requestLocation"), @selector(pm_ps_cl_requestLocation) }
-            };
-            for (size_t i = 0; i < sizeof(mgrSwizzles) / sizeof(mgrSwizzles[0]); i++) {
-                if (class_getInstanceMethod(clMgr, mgrSwizzles[i][0]) != NULL) {
-                    ps_swizzle_instance_method(clMgr, mgrSwizzles[i][0], mgrSwizzles[i][1]);
-                }
-            }
-            s_cl_mgr_hooks_done = YES;
+    for (size_t i = 0; i < sizeof(kGroups) / sizeof(kGroups[0]); i++) {
+        if ((s_cl_hooks_done_mask & kGroups[i].bit) == 0 &&
+            ps_swizzle_class_entries(kGroups[i].clsName, kGroups[i].entries, kGroups[i].count)) {
+            s_cl_hooks_done_mask |= kGroups[i].bit;
         }
     }
-    if (!s_cl_srcinfo_hooks_done) {
-        Class srcInfoCls = objc_getClass("CLLocationSourceInformation");
-        if (srcInfoCls != Nil) {
-            SEL simSel = sel_registerName("isSimulatedBySoftware");
-            if (class_getInstanceMethod(srcInfoCls, simSel) != NULL) {
-                ps_swizzle_instance_method(srcInfoCls, simSel, @selector(pm_ps_cl_isSimulatedBySoftware));
-            }
-            s_cl_srcinfo_hooks_done = YES;
-        }
-    }
-    if (!s_cl_loc_coder_hooks_done) {
-        Class locCls = objc_getClass("CLLocation");
-        if (locCls != Nil) {
-            SEL initCoderSel = sel_registerName("initWithCoder:");
-            if (class_getInstanceMethod(locCls, initCoderSel) != NULL) {
-                ps_swizzle_instance_method(locCls, initCoderSel, @selector(pm_ps_cl_loc_initWithCoder:));
-            }
-            s_cl_loc_coder_hooks_done = YES;
-        }
-    }
-    if (!s_cl_updater_hooks_done) {
-        Class updaterCls = objc_getClass("CLLocationUpdater");
-        if (updaterCls != Nil) {
-            SEL updSwizzles[][2] = {
-                { sel_registerName("initWithRegistrationMessageName:messagePayload:locationManager:queue:handler:connectionManager:"),
-                  @selector(pm_ps_cl_updater_initWithRegName:messagePayload:locationManager:queue:handler:connectionManager:) },
-                { sel_registerName("initWithRegistrationMessageName:messagePayload:locationManager:queue:handler:"),
-                  @selector(pm_ps_cl_updater_initWithRegName:messagePayload:locationManager:queue:handler:) },
-                { sel_registerName("setHandler:"), @selector(pm_ps_cl_updater_setHandler:) },
-                { sel_registerName("resume"), @selector(pm_ps_cl_updater_resume) },
-                { sel_registerName("pause"), @selector(pm_ps_cl_updater_pause) },
-                { sel_registerName("invalidate"), @selector(pm_ps_cl_updater_invalidate) },
-                { sel_registerName("handleMessageLocation:"), @selector(pm_ps_cl_updater_handleMessageLocation:) },
-                { sel_registerName("handleMessageDiagnostics:"), @selector(pm_ps_cl_updater_handleMessageDiagnostics:) },
-                { sel_registerName("handleMessageLocationUnavailable:"),
-                  @selector(pm_ps_cl_updater_handleMessageLocationUnavailable:) },
-                { sel_registerName("handleMessageHistoricalLocations:"),
-                  @selector(pm_ps_cl_updater_handleMessageHistoricalLocations:) }
-            };
-            for (size_t i = 0; i < sizeof(updSwizzles) / sizeof(updSwizzles[0]); i++) {
-                if (class_getInstanceMethod(updaterCls, updSwizzles[i][0]) != NULL) {
-                    ps_swizzle_instance_method(updaterCls, updSwizzles[i][0], updSwizzles[i][1]);
-                }
-            }
-            s_cl_updater_hooks_done = YES;
-        }
-    }
-    if (!s_cl_update_hooks_done) {
-        Class updCls = objc_getClass("CLUpdate");
-        if (updCls != Nil) {
-            SEL clUpdateSwizzles[][2] = {
-                { sel_registerName("location"), @selector(pm_ps_cl_update_location) },
-                { sel_registerName("authorizationDenied"), @selector(pm_ps_cl_update_authorizationDenied) },
-                { sel_registerName("authorizationDeniedGlobally"), @selector(pm_ps_cl_update_authorizationDeniedGlobally) },
-                { sel_registerName("authorizationRestricted"), @selector(pm_ps_cl_update_authorizationRestricted) },
-                { sel_registerName("insufficientlyInUse"), @selector(pm_ps_cl_update_insufficientlyInUse) },
-                { sel_registerName("locationUnavailable"), @selector(pm_ps_cl_update_locationUnavailable) },
-                { sel_registerName("accuracyLimited"), @selector(pm_ps_cl_update_accuracyLimited) },
-                { sel_registerName("serviceSessionRequired"), @selector(pm_ps_cl_update_serviceSessionRequired) },
-                { sel_registerName("authorizationRequestInProgress"),
-                  @selector(pm_ps_cl_update_authorizationRequestInProgress) }
-            };
-            for (size_t i = 0; i < sizeof(clUpdateSwizzles) / sizeof(clUpdateSwizzles[0]); i++) {
-                if (class_getInstanceMethod(updCls, clUpdateSwizzles[i][0]) != NULL) {
-                    ps_swizzle_instance_method(updCls, clUpdateSwizzles[i][0], clUpdateSwizzles[i][1]);
-                }
-            }
-            s_cl_update_hooks_done = YES;
-        }
-    }
-    if (!s_cl_mk_hooks_done) {
-        Class mkUserLocCls = objc_getClass("MKUserLocation");
-        if (mkUserLocCls != Nil) {
-            SEL mkLocSel = sel_registerName("location");
-            if (class_getInstanceMethod(mkUserLocCls, mkLocSel) != NULL) {
-                ps_swizzle_instance_method(mkUserLocCls, mkLocSel, @selector(pm_ps_mk_userLocation_location));
-            }
-            s_cl_mk_hooks_done = YES;
-        }
-    }
-    BOOL coreDone = (s_cl_mgr_hooks_done &&
-                     s_cl_srcinfo_hooks_done &&
-                     s_cl_loc_coder_hooks_done &&
-                     s_cl_updater_hooks_done &&
-                     s_cl_update_hooks_done);
+    BOOL coreDone = ((s_cl_hooks_done_mask & 0x1F) == 0x1F);
+    BOOL mkDone = ((s_cl_hooks_done_mask & 0x20) != 0);
     os_unfair_lock_unlock(&s_cl_hooks_lock);
+    if (mkDone) {
+        atomic_store_explicit(&s_cl_mk_hooks_done, true, memory_order_release);
+    }
     if (coreDone) {
         atomic_store_explicit(&s_cl_all_hooks_done, true, memory_order_release);
     }

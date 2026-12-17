@@ -19,46 +19,9 @@ extern CFTypeRef pt_compat_raw_SecTaskCopyValueForEntitlement(pt_compat_sec_task
 
 @protocol PTCompatCloudSelectors <NSObject>
 @optional
-+ (id)defaultContainer;
-+ (id)containerWithIdentifier:(NSString *)identifier;
-- (NSString *)containerIdentifier;
-- (id)privateCloudDatabase;
-- (id)publicCloudDatabase;
-- (id)sharedCloudDatabase;
-- (id)databaseWithDatabaseScope:(NSInteger)databaseScope;
-- (void)accountStatusWithCompletionHandler:(void (^)(NSInteger accountStatus, NSError *error))completionHandler;
-- (void)accountInfoWithCompletionHandler:(void (^)(id accountInfo, NSError *error))completionHandler;
-- (void)fetchUserRecordIDWithCompletionHandler:(void (^)(id recordID, NSError *error))completionHandler;
-- (void)statusForApplicationPermission:(NSUInteger)applicationPermission
-                     completionHandler:(void (^)(NSInteger applicationPermissionStatus, NSError *error))completionHandler;
-- (void)requestApplicationPermission:(NSUInteger)applicationPermission
-                   completionHandler:(void (^)(NSInteger applicationPermissionStatus, NSError *error))completionHandler;
-- (void)addOperation:(id)operation;
 - (NSArray *)persistentStoreDescriptions;
 - (void)setCloudKitContainerOptions:(id)options;
-- (id)modifyRecordsCompletionBlock;
-- (id)fetchRecordsCompletionBlock;
-- (id)queryCompletionBlock;
-- (id)fetchRecordZonesCompletionBlock;
-- (id)modifyRecordZonesCompletionBlock;
-- (id)modifySubscriptionsCompletionBlock;
-- (id)fetchSubscriptionCompletionBlock;
-- (id)fetchDatabaseChangesCompletionBlock;
-- (id)fetchRecordZoneChangesCompletionBlock;
-- (id)acceptSharesCompletionBlock;
-- (id)fetchShareMetadataCompletionBlock;
-- (id)fetchShareParticipantsCompletionBlock;
-- (id)discoverUserIdentitiesCompletionBlock;
-- (id)discoverAllUserIdentitiesCompletionBlock;
-- (id)fetchWebAuthTokenCompletionBlock;
-- (id)fetchRecordChangesCompletionBlock;
-- (id)shareRequestAccessCompletionBlock;
 - (id)completionBlock;
-- (id)resultHandler;
-- (id)resultsHandler;
-- (id)completionHandler;
-- (id)initialResultsHandler;
-- (id)updateHandler;
 @end
 
 #define PT_COMPAT_ENT_CACHE_CAP 32
@@ -94,6 +57,21 @@ __attribute__((visibility("hidden"))) void pt_compat_mark_hooks_ready(void) {
 
 __attribute__((visibility("hidden"))) BOOL pt_compat_hooks_are_ready(void) {
     return atomic_load_explicit(&s_pt_compat_hooks_ready, memory_order_acquire) ? YES : NO;
+}
+
+typedef const char *(*PTCompatBlockSignatureFn)(const void *);
+
+__attribute__((visibility("hidden")))
+const char *pt_compat_get_block_signature(id blockObj) {
+    if (blockObj == nil) {
+        return NULL;
+    }
+    static PTCompatBlockSignatureFn s_blockSigFn = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_blockSigFn = (PTCompatBlockSignatureFn)dlsym(RTLD_DEFAULT, "_Block_signature");
+    });
+    return (s_blockSigFn != NULL) ? s_blockSigFn((__bridge const void *)blockObj) : NULL;
 }
 
 static BOOL pt_compat_probe_raw_entitlement(CFStringRef key, BOOL requireArrayOrString) {
@@ -185,26 +163,124 @@ __attribute__((visibility("hidden"))) NSError *pt_compat_make_error(const char *
     return [NSError errorWithDomain:domain code:code userInfo:info];
 }
 
-__attribute__((visibility("hidden"))) void pt_compat_swizzle_instance_if_defined(Class cls,
-                                                                                 SEL origSel,
-                                                                                 SEL hookSel) {
-    if (cls == Nil || origSel == NULL || hookSel == NULL) {
-        return;
+@implementation PTCompatProxyBase
+
++ (const char *)pt_compatTargetClassName {
+    return NULL;
+}
+
++ (BOOL)pt_compatReturnsFallbackVoidSignature {
+    return YES;
+}
+
+- (BOOL)isKindOfClass:(Class)aClass {
+    if (aClass == Nil) {
+        return NO;
     }
-    if (class_getInstanceMethod(cls, origSel) != NULL) {
-        ps_swizzle_instance_method(cls, origSel, hookSel);
+    const char *clsName = [[self class] pt_compatTargetClassName];
+    Class targetCls = (clsName != NULL) ? objc_getClass(clsName) : Nil;
+    return [super isKindOfClass:aClass] || (targetCls != Nil && [targetCls isSubclassOfClass:aClass]);
+}
+
+- (BOOL)isMemberOfClass:(Class)aClass {
+    const char *clsName = [[self class] pt_compatTargetClassName];
+    Class targetCls = (clsName != NULL) ? objc_getClass(clsName) : Nil;
+    return [super isMemberOfClass:aClass] || (targetCls != Nil && aClass == targetCls);
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
+    NSMethodSignature *sig = [super methodSignatureForSelector:aSelector];
+    if (sig != nil) {
+        return sig;
+    }
+    const char *clsName = [[self class] pt_compatTargetClassName];
+    Class targetCls = (clsName != NULL) ? objc_getClass(clsName) : Nil;
+    if (targetCls != Nil) {
+        sig = [targetCls instanceMethodSignatureForSelector:aSelector];
+        if (sig != nil) {
+            return sig;
+        }
+    }
+    return [[self class] pt_compatReturnsFallbackVoidSignature]
+        ? [NSMethodSignature signatureWithObjCTypes:"v@:"]
+        : nil;
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation {
+    NSUInteger retLen = anInvocation.methodSignature.methodReturnLength;
+    if (retLen > 0) {
+        void *zeroBuf = calloc(1, retLen);
+        if (zeroBuf != NULL) {
+            [anInvocation setReturnValue:zeroBuf];
+            free(zeroBuf);
+        }
     }
 }
 
-__attribute__((visibility("hidden"))) void pt_compat_swizzle_class_if_defined(Class cls,
-                                                                              SEL origSel,
-                                                                              SEL hookSel) {
-    if (cls == Nil || origSel == NULL || hookSel == NULL) {
+@end
+
+__attribute__((visibility("hidden"))) void pt_compat_async_err(void (^completion)(NSError *error), NSError *error) {
+    if (completion == nil) {
         return;
     }
-    if (class_getClassMethod(cls, origSel) != NULL) {
-        ps_swizzle_class_method(cls, origSel, hookSel);
+    void (^blk)(NSError *) = [completion copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        blk(error);
+    });
+}
+
+__attribute__((visibility("hidden"))) void pt_compat_async_obj(id completion, id value) {
+    if (completion == nil) {
+        return;
     }
+    id blk = [completion copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        ((void (^)(id))blk)(value);
+    });
+}
+
+__attribute__((visibility("hidden"))) void pt_compat_async_obj_err(id completion, id value, NSError *error) {
+    if (completion == nil) {
+        return;
+    }
+    id blk = [completion copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        ((void (^)(id, NSError *))blk)(value, error);
+    });
+}
+
+__attribute__((visibility("hidden"))) void pt_compat_async_bool_err(void (^completion)(BOOL ok, NSError *error),
+                                                                    BOOL ok,
+                                                                    NSError *error) {
+    if (completion == nil) {
+        return;
+    }
+    void (^blk)(BOOL, NSError *) = [completion copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        blk(ok, error);
+    });
+}
+
+__attribute__((visibility("hidden"))) void pt_compat_async_int_err(void (^completion)(NSInteger value, NSError *error),
+                                                                   NSInteger value,
+                                                                   NSError *error) {
+    if (completion == nil) {
+        return;
+    }
+    void (^blk)(NSInteger, NSError *) = [completion copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        blk(value, error);
+    });
+}
+
+__attribute__((visibility("hidden"))) void pt_compat_async_main_bool(void (^completion)(BOOL ok), BOOL ok) {
+    if (completion == nil) {
+        return;
+    }
+    void (^blk)(BOOL) = [completion copy];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        blk(ok);
+    });
 }
 
 #pragma mark - CloudKit Fallback Stubs (CKContainer / CKDatabase)
@@ -224,170 +300,85 @@ static id pt_compat_copy_block_for_selector(id target, SEL sel) {
     return (blk != nil) ? [blk copy] : nil;
 }
 
+static id pt_compat_copy_first_block(id target, const char *primarySel, const char *altSel) {
+    id blk = (primarySel != NULL) ? pt_compat_copy_block_for_selector(target, sel_registerName(primarySel)) : nil;
+    if (blk == nil && altSel != NULL) {
+        blk = pt_compat_copy_block_for_selector(target, sel_registerName(altSel));
+    }
+    return blk;
+}
+
 static void pt_compat_complete_ck_operation(id operation) {
     if (operation == nil) {
         return;
     }
-    id modRecBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("modifyRecordsCompletionBlock"));
-    id fetchRecBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordsCompletionBlock"));
-    id queryBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("queryCompletionBlock"));
-    id fetchZonesBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordZonesCompletionBlock"));
-    id modZonesBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("modifyRecordZonesCompletionBlock"));
-    id modSubsBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("modifySubscriptionsCompletionBlock"));
-    id fetchSubsBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchSubscriptionCompletionBlock"));
-    if (fetchSubsBlk == nil) {
-        fetchSubsBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchSubscriptionsCompletionBlock"));
-    }
-    id dbChangesBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchDatabaseChangesCompletionBlock"));
-    id zoneChangesBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordZoneChangesCompletionBlock"));
-    id acceptSharesBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("acceptSharesCompletionBlock"));
-    id fetchShareMetaBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchShareMetadataCompletionBlock"));
-    id fetchSharePartBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchShareParticipantsCompletionBlock"));
-    id discoverUsersBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("discoverUserIdentitiesCompletionBlock"));
-    id discoverAllBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("discoverAllUserIdentitiesCompletionBlock"));
-    id fetchTokenBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchWebAuthTokenCompletionBlock"));
-    id fetchRecChangesBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordChangesCompletionBlock"));
-    id shareAccessBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("shareRequestAccessCompletionBlock"));
-    id leaveSharesBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("leaveSharesCompletionBlock"));
+    enum { PT_CK_SIG_ERR = 0, PT_CK_SIG_OBJ_ERR = 1, PT_CK_SIG_OBJ_OBJ_ERR = 2, PT_CK_SIG_OBJ_BOOL_ERR = 3 };
+    static const struct {
+        const char *compSel;
+        const char *compAltSel;
+        const char *resSel;
+        const char *resAltSel;
+        uint8_t compSig;
+        uint8_t resSig;
+    } kCKOpCallbacks[] = {
+        { "modifyRecordsCompletionBlock", NULL, "modifyRecordsResultBlock", NULL, PT_CK_SIG_OBJ_OBJ_ERR, PT_CK_SIG_ERR },
+        { "fetchRecordsCompletionBlock", NULL, "fetchRecordsResultBlock", NULL, PT_CK_SIG_OBJ_ERR, PT_CK_SIG_ERR },
+        { "queryCompletionBlock", NULL, "queryResultBlock", NULL, PT_CK_SIG_OBJ_ERR, PT_CK_SIG_OBJ_ERR },
+        { "fetchRecordZonesCompletionBlock", NULL, "fetchRecordZonesResultBlock", NULL, PT_CK_SIG_OBJ_ERR, PT_CK_SIG_ERR },
+        { "modifyRecordZonesCompletionBlock", NULL, "modifyRecordZonesResultBlock", NULL, PT_CK_SIG_OBJ_OBJ_ERR, PT_CK_SIG_ERR },
+        { "modifySubscriptionsCompletionBlock", NULL, "modifySubscriptionsResultBlock", NULL, PT_CK_SIG_OBJ_OBJ_ERR, PT_CK_SIG_ERR },
+        { "fetchSubscriptionCompletionBlock", "fetchSubscriptionsCompletionBlock",
+          "fetchSubscriptionsResultBlock", "fetchSubscriptionResultBlock", PT_CK_SIG_OBJ_ERR, PT_CK_SIG_ERR },
+        { "fetchDatabaseChangesCompletionBlock", NULL, "fetchDatabaseChangesResultBlock", NULL, PT_CK_SIG_OBJ_BOOL_ERR, PT_CK_SIG_OBJ_ERR },
+        { "fetchRecordZoneChangesCompletionBlock", NULL, "fetchRecordZoneChangesResultBlock", NULL, PT_CK_SIG_ERR, PT_CK_SIG_ERR },
+        { "acceptSharesCompletionBlock", NULL, "acceptSharesResultBlock", NULL, PT_CK_SIG_ERR, PT_CK_SIG_ERR },
+        { "fetchShareMetadataCompletionBlock", NULL, "fetchShareMetadataResultBlock", NULL, PT_CK_SIG_ERR, PT_CK_SIG_ERR },
+        { "fetchShareParticipantsCompletionBlock", NULL, "fetchShareParticipantsResultBlock", NULL, PT_CK_SIG_ERR, PT_CK_SIG_ERR },
+        { "discoverUserIdentitiesCompletionBlock", NULL, "discoverUserIdentitiesResultBlock", NULL, PT_CK_SIG_ERR, PT_CK_SIG_ERR },
+        { "discoverAllUserIdentitiesCompletionBlock", NULL, "discoverAllUserIdentitiesResultBlock", NULL, PT_CK_SIG_ERR, PT_CK_SIG_ERR },
+        { "fetchWebAuthTokenCompletionBlock", NULL, "fetchWebAuthTokenResultBlock", NULL, PT_CK_SIG_OBJ_ERR, PT_CK_SIG_OBJ_ERR },
+        { "fetchRecordChangesCompletionBlock", NULL, "fetchRecordChangesResultBlock", NULL, PT_CK_SIG_OBJ_OBJ_ERR, PT_CK_SIG_OBJ_ERR },
+        { "shareRequestAccessCompletionBlock", NULL, "shareRequestAccessResultBlock", NULL, PT_CK_SIG_ERR, PT_CK_SIG_ERR },
+        { "leaveSharesCompletionBlock", NULL, "leaveSharesResultBlock", NULL, PT_CK_SIG_ERR, PT_CK_SIG_ERR },
+    };
 
-    // iOS 15+ *ResultBlock fallbacks for operations or mock objects exposing ResultBlock selectors directly
-    id modRecResBlk = (modRecBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("modifyRecordsResultBlock")) : nil;
-    id fetchRecResBlk = (fetchRecBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordsResultBlock")) : nil;
-    id queryResBlk = (queryBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("queryResultBlock")) : nil;
-    id fetchZonesResBlk = (fetchZonesBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordZonesResultBlock")) : nil;
-    id modZonesResBlk = (modZonesBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("modifyRecordZonesResultBlock")) : nil;
-    id modSubsResBlk = (modSubsBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("modifySubscriptionsResultBlock")) : nil;
-    id fetchSubsResBlk = nil;
-    if (fetchSubsBlk == nil) {
-        fetchSubsResBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchSubscriptionsResultBlock"));
-        if (fetchSubsResBlk == nil) {
-            fetchSubsResBlk = pt_compat_copy_block_for_selector(operation, sel_registerName("fetchSubscriptionResultBlock"));
+    NSMutableArray *blocks = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *sigs = [NSMutableArray array];
+    for (size_t i = 0; i < PS_ARRAY_COUNT(kCKOpCallbacks); i++) {
+        id blk = pt_compat_copy_first_block(operation, kCKOpCallbacks[i].compSel, kCKOpCallbacks[i].compAltSel);
+        uint8_t sig = kCKOpCallbacks[i].compSig;
+        if (blk == nil) {
+            blk = pt_compat_copy_first_block(operation, kCKOpCallbacks[i].resSel, kCKOpCallbacks[i].resAltSel);
+            sig = kCKOpCallbacks[i].resSig;
+        }
+        if (blk != nil) {
+            [blocks addObject:blk];
+            [sigs addObject:@(sig)];
         }
     }
-    id dbChangesResBlk = (dbChangesBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchDatabaseChangesResultBlock")) : nil;
-    id zoneChangesResBlk = (zoneChangesBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordZoneChangesResultBlock")) : nil;
-    id acceptSharesResBlk = (acceptSharesBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("acceptSharesResultBlock")) : nil;
-    id fetchShareMetaResBlk = (fetchShareMetaBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchShareMetadataResultBlock")) : nil;
-    id fetchSharePartResBlk = (fetchSharePartBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchShareParticipantsResultBlock")) : nil;
-    id discoverUsersResBlk = (discoverUsersBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("discoverUserIdentitiesResultBlock")) : nil;
-    id discoverAllResBlk = (discoverAllBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("discoverAllUserIdentitiesResultBlock")) : nil;
-    id fetchTokenResBlk = (fetchTokenBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchWebAuthTokenResultBlock")) : nil;
-    id fetchRecChangesResBlk = (fetchRecChangesBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("fetchRecordChangesResultBlock")) : nil;
-    id shareAccessResBlk = (shareAccessBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("shareRequestAccessResultBlock")) : nil;
-    id leaveSharesResBlk = (leaveSharesBlk == nil)
-        ? pt_compat_copy_block_for_selector(operation, sel_registerName("leaveSharesResultBlock")) : nil;
-
     void (^baseCompletion)(void) = [operation respondsToSelector:@selector(completionBlock)]
         ? [[operation completionBlock] copy]
         : nil;
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
         NSError *err = pt_compat_ck_not_authenticated_error();
-        if (modRecBlk != nil) {
-            ((void (^)(id, id, NSError *))modRecBlk)(nil, nil, err);
-        } else if (modRecResBlk != nil) {
-            ((void (^)(NSError *))modRecResBlk)(err);
-        }
-        if (fetchRecBlk != nil) {
-            ((void (^)(id, NSError *))fetchRecBlk)(nil, err);
-        } else if (fetchRecResBlk != nil) {
-            ((void (^)(NSError *))fetchRecResBlk)(err);
-        }
-        if (queryBlk != nil) {
-            ((void (^)(id, NSError *))queryBlk)(nil, err);
-        } else if (queryResBlk != nil) {
-            ((void (^)(id, NSError *))queryResBlk)(nil, err);
-        }
-        if (fetchZonesBlk != nil) {
-            ((void (^)(id, NSError *))fetchZonesBlk)(nil, err);
-        } else if (fetchZonesResBlk != nil) {
-            ((void (^)(NSError *))fetchZonesResBlk)(err);
-        }
-        if (modZonesBlk != nil) {
-            ((void (^)(id, id, NSError *))modZonesBlk)(nil, nil, err);
-        } else if (modZonesResBlk != nil) {
-            ((void (^)(NSError *))modZonesResBlk)(err);
-        }
-        if (modSubsBlk != nil) {
-            ((void (^)(id, id, NSError *))modSubsBlk)(nil, nil, err);
-        } else if (modSubsResBlk != nil) {
-            ((void (^)(NSError *))modSubsResBlk)(err);
-        }
-        if (fetchSubsBlk != nil) {
-            ((void (^)(id, NSError *))fetchSubsBlk)(nil, err);
-        } else if (fetchSubsResBlk != nil) {
-            ((void (^)(NSError *))fetchSubsResBlk)(err);
-        }
-        if (dbChangesBlk != nil) {
-            ((void (^)(id, BOOL, NSError *))dbChangesBlk)(nil, NO, err);
-        } else if (dbChangesResBlk != nil) {
-            ((void (^)(id, NSError *))dbChangesResBlk)(nil, err);
-        }
-        if (zoneChangesBlk != nil) {
-            ((void (^)(NSError *))zoneChangesBlk)(err);
-        } else if (zoneChangesResBlk != nil) {
-            ((void (^)(NSError *))zoneChangesResBlk)(err);
-        }
-        if (acceptSharesBlk != nil) {
-            ((void (^)(NSError *))acceptSharesBlk)(err);
-        } else if (acceptSharesResBlk != nil) {
-            ((void (^)(NSError *))acceptSharesResBlk)(err);
-        }
-        if (fetchShareMetaBlk != nil) {
-            ((void (^)(NSError *))fetchShareMetaBlk)(err);
-        } else if (fetchShareMetaResBlk != nil) {
-            ((void (^)(NSError *))fetchShareMetaResBlk)(err);
-        }
-        if (fetchSharePartBlk != nil) {
-            ((void (^)(NSError *))fetchSharePartBlk)(err);
-        } else if (fetchSharePartResBlk != nil) {
-            ((void (^)(NSError *))fetchSharePartResBlk)(err);
-        }
-        if (discoverUsersBlk != nil) {
-            ((void (^)(NSError *))discoverUsersBlk)(err);
-        } else if (discoverUsersResBlk != nil) {
-            ((void (^)(NSError *))discoverUsersResBlk)(err);
-        }
-        if (discoverAllBlk != nil) {
-            ((void (^)(NSError *))discoverAllBlk)(err);
-        } else if (discoverAllResBlk != nil) {
-            ((void (^)(NSError *))discoverAllResBlk)(err);
-        }
-        if (fetchTokenBlk != nil) {
-            ((void (^)(NSString *, NSError *))fetchTokenBlk)(nil, err);
-        } else if (fetchTokenResBlk != nil) {
-            ((void (^)(NSString *, NSError *))fetchTokenResBlk)(nil, err);
-        }
-        if (fetchRecChangesBlk != nil) {
-            ((void (^)(id, NSData *, NSError *))fetchRecChangesBlk)(nil, nil, err);
-        } else if (fetchRecChangesResBlk != nil) {
-            ((void (^)(id, NSError *))fetchRecChangesResBlk)(nil, err);
-        }
-        if (shareAccessBlk != nil) {
-            ((void (^)(NSError *))shareAccessBlk)(err);
-        } else if (shareAccessResBlk != nil) {
-            ((void (^)(NSError *))shareAccessResBlk)(err);
-        }
-        if (leaveSharesBlk != nil) {
-            ((void (^)(NSError *))leaveSharesBlk)(err);
-        } else if (leaveSharesResBlk != nil) {
-            ((void (^)(NSError *))leaveSharesResBlk)(err);
+        NSUInteger count = blocks.count;
+        for (NSUInteger i = 0; i < count; i++) {
+            id blk = blocks[i];
+            switch (sigs[i].intValue) {
+                case PT_CK_SIG_OBJ_ERR:
+                    ((void (^)(id, NSError *))blk)(nil, err);
+                    break;
+                case PT_CK_SIG_OBJ_OBJ_ERR:
+                    ((void (^)(id, id, NSError *))blk)(nil, nil, err);
+                    break;
+                case PT_CK_SIG_OBJ_BOOL_ERR:
+                    ((void (^)(id, BOOL, NSError *))blk)(nil, NO, err);
+                    break;
+                default:
+                    ((void (^)(NSError *))blk)(err);
+                    break;
+            }
         }
         if (baseCompletion != nil) {
             baseCompletion();
@@ -396,11 +387,19 @@ static void pt_compat_complete_ck_operation(id operation) {
 }
 
 __attribute__((visibility("hidden")))
-@interface PTCompatCKDatabase : NSObject
+@interface PTCompatCKDatabase : PTCompatProxyBase
 @property (nonatomic, assign) NSInteger databaseScope;
 @end
 
 @implementation PTCompatCKDatabase
+
++ (const char *)pt_compatTargetClassName {
+    return "CKDatabase";
+}
+
++ (BOOL)pt_compatReturnsFallbackVoidSignature {
+    return NO;
+}
 
 - (instancetype)initWithScope:(NSInteger)scope {
     self = [super init];
@@ -410,167 +409,46 @@ __attribute__((visibility("hidden")))
     return self;
 }
 
-- (BOOL)isKindOfClass:(Class)aClass {
-    if (aClass == Nil) {
-        return NO;
-    }
-    Class ckDbCls = objc_getClass("CKDatabase");
-    return [super isKindOfClass:aClass] || (ckDbCls != Nil && [ckDbCls isSubclassOfClass:aClass]);
-}
-
-- (BOOL)isMemberOfClass:(Class)aClass {
-    Class ckDbCls = objc_getClass("CKDatabase");
-    return [super isMemberOfClass:aClass] || (ckDbCls != Nil && aClass == ckDbCls);
-}
-
 - (void)addOperation:(id)operation {
     pt_compat_complete_ck_operation(operation);
 }
 
-- (void)fetchRecordWithID:(id)recordID completionHandler:(void (^)(id record, NSError *error))completionHandler {
-    (void)recordID;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
+#define PT_CK_DB_FAIL_1(sigDecl, argName) \
+    - sigDecl completionHandler:(id)completionHandler { \
+        (void)argName; \
+        pt_compat_async_obj_err(completionHandler, nil, pt_compat_ck_not_authenticated_error()); \
     }
-}
 
-- (void)saveRecord:(id)record completionHandler:(void (^)(id record, NSError *error))completionHandler {
-    (void)record;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
+#define PT_CK_DB_FAIL_0(name) \
+    - (void)name:(id)completionHandler { \
+        pt_compat_async_obj_err(completionHandler, nil, pt_compat_ck_not_authenticated_error()); \
     }
-}
 
-- (void)deleteRecordWithID:(id)recordID completionHandler:(void (^)(id recordID, NSError *error))completionHandler {
-    (void)recordID;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
+PT_CK_DB_FAIL_1((void)fetchRecordWithID:(id)recordID, recordID)
+PT_CK_DB_FAIL_1((void)saveRecord:(id)record, record)
+PT_CK_DB_FAIL_1((void)deleteRecordWithID:(id)recordID, recordID)
+PT_CK_DB_FAIL_0(fetchAllRecordZonesWithCompletionHandler)
+PT_CK_DB_FAIL_1((void)fetchRecordZoneWithID:(id)zoneID, zoneID)
+PT_CK_DB_FAIL_1((void)saveRecordZone:(id)zone, zone)
+PT_CK_DB_FAIL_1((void)deleteRecordZoneWithID:(id)zoneID, zoneID)
+PT_CK_DB_FAIL_1((void)fetchSubscriptionWithID:(NSString *)subscriptionID, subscriptionID)
+PT_CK_DB_FAIL_0(fetchAllSubscriptionsWithCompletionHandler)
+PT_CK_DB_FAIL_1((void)saveSubscription:(id)subscription, subscription)
+PT_CK_DB_FAIL_1((void)deleteSubscriptionWithID:(NSString *)subscriptionID, subscriptionID)
 
 - (void)performQuery:(id)query inZoneWithID:(id)zoneID completionHandler:(void (^)(NSArray *results, NSError *error))completionHandler {
     (void)query;
     (void)zoneID;
-    if (completionHandler != nil) {
-        void (^blk)(NSArray *, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
+    pt_compat_async_obj_err(completionHandler, nil, pt_compat_ck_not_authenticated_error());
 }
 
-- (void)fetchAllRecordZonesWithCompletionHandler:(void (^)(NSArray *zones, NSError *error))completionHandler {
-    if (completionHandler != nil) {
-        void (^blk)(NSArray *, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)fetchRecordZoneWithID:(id)zoneID completionHandler:(void (^)(id zone, NSError *error))completionHandler {
-    (void)zoneID;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)saveRecordZone:(id)zone completionHandler:(void (^)(id zone, NSError *error))completionHandler {
-    (void)zone;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)deleteRecordZoneWithID:(id)zoneID completionHandler:(void (^)(id zoneID, NSError *error))completionHandler {
-    (void)zoneID;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)fetchSubscriptionWithID:(NSString *)subscriptionID completionHandler:(void (^)(id sub, NSError *error))completionHandler {
-    (void)subscriptionID;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)fetchAllSubscriptionsWithCompletionHandler:(void (^)(NSArray *subs, NSError *error))completionHandler {
-    if (completionHandler != nil) {
-        void (^blk)(NSArray *, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)saveSubscription:(id)subscription completionHandler:(void (^)(id sub, NSError *error))completionHandler {
-    (void)subscription;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)deleteSubscriptionWithID:(NSString *)subscriptionID completionHandler:(void (^)(NSString *subID, NSError *error))completionHandler {
-    (void)subscriptionID;
-    if (completionHandler != nil) {
-        void (^blk)(NSString *, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
-    NSMethodSignature *sig = [super methodSignatureForSelector:aSelector];
-    if (sig != nil) {
-        return sig;
-    }
-    Class ckDbCls = objc_getClass("CKDatabase");
-    return (ckDbCls != Nil) ? [ckDbCls instanceMethodSignatureForSelector:aSelector] : nil;
-}
-
-- (void)forwardInvocation:(NSInvocation *)anInvocation {
-    NSMethodSignature *sig = anInvocation.methodSignature;
-    NSUInteger retLen = sig.methodReturnLength;
-    if (retLen > 0) {
-        void *zeroBuf = calloc(1, retLen);
-        if (zeroBuf != NULL) {
-            [anInvocation setReturnValue:zeroBuf];
-            free(zeroBuf);
-        }
-    }
-}
+#undef PT_CK_DB_FAIL_1
+#undef PT_CK_DB_FAIL_0
 
 @end
 
 __attribute__((visibility("hidden")))
-@interface PTCompatCKContainer : NSObject
+@interface PTCompatCKContainer : PTCompatProxyBase
 @property (nonatomic, copy) NSString *containerIdentifier;
 @property (nonatomic, strong) PTCompatCKDatabase *publicCloudDatabase;
 @property (nonatomic, strong) PTCompatCKDatabase *privateCloudDatabase;
@@ -578,6 +456,14 @@ __attribute__((visibility("hidden")))
 @end
 
 @implementation PTCompatCKContainer
+
++ (const char *)pt_compatTargetClassName {
+    return "CKContainer";
+}
+
++ (BOOL)pt_compatReturnsFallbackVoidSignature {
+    return NO;
+}
 
 - (instancetype)initWithContainerIdentifier:(NSString *)identifier {
     self = [super init];
@@ -588,19 +474,6 @@ __attribute__((visibility("hidden")))
         _sharedCloudDatabase = [[PTCompatCKDatabase alloc] initWithScope:3];
     }
     return self;
-}
-
-- (BOOL)isKindOfClass:(Class)aClass {
-    if (aClass == Nil) {
-        return NO;
-    }
-    Class ckContainerCls = objc_getClass("CKContainer");
-    return [super isKindOfClass:aClass] || (ckContainerCls != Nil && [ckContainerCls isSubclassOfClass:aClass]);
-}
-
-- (BOOL)isMemberOfClass:(Class)aClass {
-    Class ckContainerCls = objc_getClass("CKContainer");
-    return [super isMemberOfClass:aClass] || (ckContainerCls != Nil && aClass == ckContainerCls);
 }
 
 - (id)databaseWithDatabaseScope:(NSInteger)databaseScope {
@@ -615,192 +488,51 @@ __attribute__((visibility("hidden")))
 }
 
 - (void)accountStatusWithCompletionHandler:(void (^)(NSInteger accountStatus, NSError *error))completionHandler {
-    if (completionHandler != nil) {
-        void (^blk)(NSInteger, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(3 /* CKAccountStatusNoAccount */, nil);
-        });
-    }
+    pt_compat_async_int_err(completionHandler, 3 /* CKAccountStatusNoAccount */, nil);
 }
 
-- (void)accountInfoWithCompletionHandler:(void (^)(id accountInfo, NSError *error))completionHandler {
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
+#define PT_CK_CONT_FAIL_1(sigDecl, argName) \
+    - sigDecl completionHandler:(id)completionHandler { \
+        (void)argName; \
+        pt_compat_async_obj_err(completionHandler, nil, pt_compat_ck_not_authenticated_error()); \
     }
-}
 
-- (void)fetchUserRecordIDWithCompletionHandler:(void (^)(id recordID, NSError *error))completionHandler {
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
+#define PT_CK_CONT_FAIL_0(name) \
+    - (void)name:(id)completionHandler { \
+        pt_compat_async_obj_err(completionHandler, nil, pt_compat_ck_not_authenticated_error()); \
     }
-}
+
+PT_CK_CONT_FAIL_0(accountInfoWithCompletionHandler)
+PT_CK_CONT_FAIL_0(fetchUserRecordIDWithCompletionHandler)
+PT_CK_CONT_FAIL_0(discoverAllIdentitiesWithCompletionHandler)
+PT_CK_CONT_FAIL_0(fetchAllLongLivedOperationIDsWithCompletionHandler)
+PT_CK_CONT_FAIL_1((void)discoverUserIdentityWithEmailAddress:(NSString *)email, email)
+PT_CK_CONT_FAIL_1((void)discoverUserIdentityWithPhoneNumber:(NSString *)phoneNumber, phoneNumber)
+PT_CK_CONT_FAIL_1((void)discoverUserIdentityWithUserRecordID:(id)userRecordID, userRecordID)
+PT_CK_CONT_FAIL_1((void)fetchLongLivedOperationWithID:(NSString *)operationID, operationID)
+PT_CK_CONT_FAIL_1((void)fetchShareMetadataWithURL:(NSURL *)url, url)
+PT_CK_CONT_FAIL_1((void)acceptShareMetadata:(id)metadata, metadata)
+PT_CK_CONT_FAIL_1((void)fetchShareParticipantWithEmailAddress:(NSString *)emailAddress, emailAddress)
+PT_CK_CONT_FAIL_1((void)fetchShareParticipantWithPhoneNumber:(NSString *)phoneNumber, phoneNumber)
+PT_CK_CONT_FAIL_1((void)fetchShareParticipantWithUserRecordID:(id)userRecordID, userRecordID)
 
 - (void)statusForApplicationPermission:(NSUInteger)applicationPermission
                      completionHandler:(void (^)(NSInteger applicationPermissionStatus, NSError *error))completionHandler {
     (void)applicationPermission;
-    if (completionHandler != nil) {
-        void (^blk)(NSInteger, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(2 /* CKApplicationPermissionStatusDenied */, nil);
-        });
-    }
+    pt_compat_async_int_err(completionHandler, 2 /* CKApplicationPermissionStatusDenied */, nil);
 }
 
 - (void)requestApplicationPermission:(NSUInteger)applicationPermission
                    completionHandler:(void (^)(NSInteger applicationPermissionStatus, NSError *error))completionHandler {
     (void)applicationPermission;
-    if (completionHandler != nil) {
-        void (^blk)(NSInteger, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(2 /* CKApplicationPermissionStatusDenied */, nil);
-        });
-    }
+    pt_compat_async_int_err(completionHandler, 2 /* CKApplicationPermissionStatusDenied */, nil);
 }
 
-- (void)discoverAllIdentitiesWithCompletionHandler:(void (^)(NSArray *identities, NSError *error))completionHandler {
-    if (completionHandler != nil) {
-        void (^blk)(NSArray *, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)discoverUserIdentityWithEmailAddress:(NSString *)email
-                          completionHandler:(void (^)(id userInfo, NSError *error))completionHandler {
-    (void)email;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)discoverUserIdentityWithPhoneNumber:(NSString *)phoneNumber
-                          completionHandler:(void (^)(id userInfo, NSError *error))completionHandler {
-    (void)phoneNumber;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)discoverUserIdentityWithUserRecordID:(id)userRecordID
-                           completionHandler:(void (^)(id userInfo, NSError *error))completionHandler {
-    (void)userRecordID;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)fetchAllLongLivedOperationIDsWithCompletionHandler:(void (^)(NSArray *operationIDs, NSError *error))completionHandler {
-    if (completionHandler != nil) {
-        void (^blk)(NSArray *, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)fetchLongLivedOperationWithID:(NSString *)operationID
-                    completionHandler:(void (^)(id outstandingOperation, NSError *error))completionHandler {
-    (void)operationID;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)fetchShareMetadataWithURL:(NSURL *)url completionHandler:(void (^)(id metadata, NSError *error))completionHandler {
-    (void)url;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)acceptShareMetadata:(id)metadata completionHandler:(void (^)(id acceptedShare, NSError *error))completionHandler {
-    (void)metadata;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)fetchShareParticipantWithEmailAddress:(NSString *)emailAddress
-                            completionHandler:(void (^)(id participant, NSError *error))completionHandler {
-    (void)emailAddress;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)fetchShareParticipantWithPhoneNumber:(NSString *)phoneNumber
-                           completionHandler:(void (^)(id participant, NSError *error))completionHandler {
-    (void)phoneNumber;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
-
-- (void)fetchShareParticipantWithUserRecordID:(id)userRecordID
-                            completionHandler:(void (^)(id participant, NSError *error))completionHandler {
-    (void)userRecordID;
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, pt_compat_ck_not_authenticated_error());
-        });
-    }
-}
+#undef PT_CK_CONT_FAIL_1
+#undef PT_CK_CONT_FAIL_0
 
 - (void)addOperation:(id)operation {
     pt_compat_complete_ck_operation(operation);
-}
-
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
-    NSMethodSignature *sig = [super methodSignatureForSelector:aSelector];
-    if (sig != nil) {
-        return sig;
-    }
-    Class ckContainerCls = objc_getClass("CKContainer");
-    return (ckContainerCls != Nil) ? [ckContainerCls instanceMethodSignatureForSelector:aSelector] : nil;
-}
-
-- (void)forwardInvocation:(NSInvocation *)anInvocation {
-    NSMethodSignature *sig = anInvocation.methodSignature;
-    NSUInteger retLen = sig.methodReturnLength;
-    if (retLen > 0) {
-        void *zeroBuf = calloc(1, retLen);
-        if (zeroBuf != NULL) {
-            [anInvocation setReturnValue:zeroBuf];
-            free(zeroBuf);
-        }
-    }
 }
 
 @end
@@ -825,7 +557,7 @@ static PTCompatCKContainer *pt_compat_cached_ck_container(NSString *identifier) 
 #pragma mark - iCloud Key-Value Store Fallback Stub
 
 __attribute__((visibility("hidden")))
-@interface PTCompatUbiquitousKVS : NSObject
+@interface PTCompatUbiquitousKVS : PTCompatProxyBase
 @end
 
 @implementation PTCompatUbiquitousKVS {
@@ -833,6 +565,10 @@ __attribute__((visibility("hidden")))
     NSMutableDictionary<NSString *, id> *_storage;
     NSMutableDictionary<NSString *, id> *_defaults;
     NSString *_plistPath;
+}
+
++ (const char *)pt_compatTargetClassName {
+    return "NSUbiquitousKeyValueStore";
 }
 
 + (instancetype)sharedInstance {
@@ -879,19 +615,6 @@ __attribute__((visibility("hidden")))
     return self;
 }
 
-- (BOOL)isKindOfClass:(Class)aClass {
-    if (aClass == Nil) {
-        return NO;
-    }
-    Class kvsCls = objc_getClass("NSUbiquitousKeyValueStore");
-    return [super isKindOfClass:aClass] || (kvsCls != Nil && [kvsCls isSubclassOfClass:aClass]);
-}
-
-- (BOOL)isMemberOfClass:(Class)aClass {
-    Class kvsCls = objc_getClass("NSUbiquitousKeyValueStore");
-    return [super isMemberOfClass:aClass] || (kvsCls != Nil && aClass == kvsCls);
-}
-
 - (id)objectForKey:(NSString *)aKey {
     if (![aKey isKindOfClass:[NSString class]]) {
         return nil;
@@ -915,18 +638,12 @@ __attribute__((visibility("hidden")))
     os_unfair_lock_unlock(&_lock);
 }
 
-- (void)removeObjectForKey:(NSString *)aKey {
-    [self setObject:nil forKey:aKey];
-}
+- (void)removeObjectForKey:(NSString *)aKey { [self setObject:nil forKey:aKey]; }
 
 - (NSString *)stringForKey:(NSString *)aKey {
     id obj = [self objectForKey:aKey];
-    if ([obj isKindOfClass:[NSString class]]) {
-        return (NSString *)obj;
-    }
-    if ([obj isKindOfClass:[NSNumber class]]) {
-        return [(NSNumber *)obj stringValue];
-    }
+    if ([obj isKindOfClass:[NSString class]]) return (NSString *)obj;
+    if ([obj isKindOfClass:[NSNumber class]]) return [(NSNumber *)obj stringValue];
     return nil;
 }
 
@@ -960,33 +677,13 @@ __attribute__((visibility("hidden")))
     return ([obj isKindOfClass:[NSNumber class]] || [obj isKindOfClass:[NSString class]]) ? [obj boolValue] : NO;
 }
 
-- (void)setString:(NSString *)value forKey:(NSString *)aKey {
-    [self setObject:value forKey:aKey];
-}
-
-- (void)setArray:(NSArray *)value forKey:(NSString *)aKey {
-    [self setObject:value forKey:aKey];
-}
-
-- (void)setDictionary:(NSDictionary<NSString *, id> *)value forKey:(NSString *)aKey {
-    [self setObject:value forKey:aKey];
-}
-
-- (void)setData:(NSData *)value forKey:(NSString *)aKey {
-    [self setObject:value forKey:aKey];
-}
-
-- (void)setLongLong:(long long)value forKey:(NSString *)aKey {
-    [self setObject:@(value) forKey:aKey];
-}
-
-- (void)setDouble:(double)value forKey:(NSString *)aKey {
-    [self setObject:@(value) forKey:aKey];
-}
-
-- (void)setBool:(BOOL)value forKey:(NSString *)aKey {
-    [self setObject:@(value) forKey:aKey];
-}
+- (void)setString:(NSString *)value forKey:(NSString *)aKey { [self setObject:value forKey:aKey]; }
+- (void)setArray:(NSArray *)value forKey:(NSString *)aKey { [self setObject:value forKey:aKey]; }
+- (void)setDictionary:(NSDictionary<NSString *, id> *)value forKey:(NSString *)aKey { [self setObject:value forKey:aKey]; }
+- (void)setData:(NSData *)value forKey:(NSString *)aKey { [self setObject:value forKey:aKey]; }
+- (void)setLongLong:(long long)value forKey:(NSString *)aKey { [self setObject:@(value) forKey:aKey]; }
+- (void)setDouble:(double)value forKey:(NSString *)aKey { [self setObject:@(value) forKey:aKey]; }
+- (void)setBool:(BOOL)value forKey:(NSString *)aKey { [self setObject:@(value) forKey:aKey]; }
 
 - (NSDictionary<NSString *, id> *)dictionaryRepresentation {
     os_unfair_lock_lock(&_lock);
@@ -1015,13 +712,7 @@ __attribute__((visibility("hidden")))
 
 - (void)synchronizeWithCompletionHandler:(void (^)(NSError *error))completionHandler {
     BOOL ok = [self synchronize];
-    if (completionHandler != nil) {
-        void (^blk)(NSError *) = [completionHandler copy];
-        NSError *err = ok ? nil : [NSError errorWithDomain:NSCocoaErrorDomain code:512 userInfo:nil];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(err);
-        });
-    }
+    pt_compat_async_err(completionHandler, ok ? nil : [NSError errorWithDomain:NSCocoaErrorDomain code:512 userInfo:nil]);
 }
 
 - (void)registerDefaultValues:(NSDictionary<NSString *, id> *)defaultValues {
@@ -1038,72 +729,22 @@ __attribute__((visibility("hidden")))
     os_unfair_lock_unlock(&_lock);
 }
 
-- (NSUInteger)maximumKeyCount {
-    return 1024U;
-}
+- (NSUInteger)maximumKeyCount { return 1024U; }
+- (NSUInteger)maximumKeyLength { return 64U; }
+- (NSUInteger)maximumDataLengthPerKey { return 1024U * 1024U; }
+- (NSUInteger)maximumTotalDataLength { return 1024U * 1024U; }
 
-- (NSUInteger)maximumKeyLength {
-    return 64U;
-}
-
-- (NSUInteger)maximumDataLengthPerKey {
-    return 1024U * 1024U;
-}
-
-- (NSUInteger)maximumTotalDataLength {
-    return 1024U * 1024U;
-}
-
-- (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier {
-    (void)bundleIdentifier;
-    return [self init];
-}
-
+- (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier { (void)bundleIdentifier; return [self init]; }
 - (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier storeIdentifier:(NSString *)storeIdentifier {
-    (void)bundleIdentifier;
-    (void)storeIdentifier;
-    return [self init];
+    (void)bundleIdentifier; (void)storeIdentifier; return [self init];
 }
-
 - (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier
                          storeIdentifier:(NSString *)storeIdentifier
                          additionalStore:(BOOL)additionalStore {
-    (void)bundleIdentifier;
-    (void)storeIdentifier;
-    (void)additionalStore;
-    return [self init];
+    (void)bundleIdentifier; (void)storeIdentifier; (void)additionalStore; return [self init];
 }
-
 - (instancetype)initWithStoreIdentifier:(NSString *)storeIdentifier type:(NSInteger)type {
-    (void)storeIdentifier;
-    (void)type;
-    return [self init];
-}
-
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
-    NSMethodSignature *sig = [super methodSignatureForSelector:aSelector];
-    if (sig != nil) {
-        return sig;
-    }
-    Class kvsCls = objc_getClass("NSUbiquitousKeyValueStore");
-    if (kvsCls != Nil) {
-        sig = [kvsCls instanceMethodSignatureForSelector:aSelector];
-        if (sig != nil) {
-            return sig;
-        }
-    }
-    return [NSMethodSignature signatureWithObjCTypes:"v@:"];
-}
-
-- (void)forwardInvocation:(NSInvocation *)anInvocation {
-    NSUInteger retLen = anInvocation.methodSignature.methodReturnLength;
-    if (retLen > 0) {
-        void *zeroBuf = calloc(1, retLen);
-        if (zeroBuf != NULL) {
-            [anInvocation setReturnValue:zeroBuf];
-            free(zeroBuf);
-        }
-    }
+    (void)storeIdentifier; (void)type; return [self init];
 }
 
 @end
@@ -1220,6 +861,13 @@ __attribute__((visibility("hidden")))
     return [self pm_ptc_fm_startDownloadingUbiquitousItemAtURL:url error:errorOut];
 }
 
+static NSError *pt_compat_hk_unavailable_error(void) {
+    return pt_compat_make_error("HKErrorDomain",
+                                @"com.apple.healthkit",
+                                1 /* HKErrorHealthDataUnavailable */,
+                                @"Health data is unavailable on this device.");
+}
+
 + (BOOL)pm_ptc_hk_isHealthDataAvailable {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
@@ -1241,15 +889,7 @@ __attribute__((visibility("hidden")))
                                          completion:(void (^)(BOOL success, NSError *error))completion {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
-        if (completion != nil) {
-            void (^blk)(BOOL, NSError *) = [completion copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(NO, pt_compat_make_error("HKErrorDomain",
-                                             @"com.apple.healthkit",
-                                             1 /* HKErrorHealthDataUnavailable */,
-                                             @"Health data is unavailable on this device."));
-            });
-        }
+        pt_compat_async_bool_err(completion, NO, pt_compat_hk_unavailable_error());
         return;
     }
     [self pm_ptc_hk_requestAuthorizationToShareTypes:typesToShare readTypes:typesToRead completion:completion];
@@ -1260,16 +900,7 @@ __attribute__((visibility("hidden")))
                                                     completion:(void (^)(NSInteger requestStatus, NSError *error))completion {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
-        if (completion != nil) {
-            void (^blk)(NSInteger, NSError *) = [completion copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(0 /* HKAuthorizationRequestStatusUnknown */,
-                    pt_compat_make_error("HKErrorDomain",
-                                         @"com.apple.healthkit",
-                                         1 /* HKErrorHealthDataUnavailable */,
-                                         @"Health data is unavailable on this device."));
-            });
-        }
+        pt_compat_async_int_err(completion, 0 /* HKAuthorizationRequestStatusUnknown */, pt_compat_hk_unavailable_error());
         return;
     }
     [self pm_ptc_hk_getRequestStatusForAuthorizationToShareTypes:typesToShare readTypes:typesToRead completion:completion];
@@ -1279,42 +910,33 @@ static void pt_compat_deliver_hk_query_unavailable_error(id query) {
     if (query == nil) {
         return;
     }
-    Class sampleCls = objc_getClass("HKSampleQuery");
-    Class statsCls = objc_getClass("HKStatisticsQuery");
-    Class statsCollCls = objc_getClass("HKStatisticsCollectionQuery");
-    Class anchoredCls = objc_getClass("HKAnchoredObjectQuery");
-    Class observerCls = objc_getClass("HKObserverQuery");
-    Class sourceCls = objc_getClass("HKSourceQuery");
-    Class corrCls = objc_getClass("HKCorrelationQuery");
-    Class actCls = objc_getClass("HKActivitySummaryQuery");
-    Class docCls = objc_getClass("HKDocumentQuery");
+    static const struct {
+        const char *clsName;
+        const char *selName;
+        int kind;
+    } kHKQuerySpecs[] = {
+        { "HKSampleQuery", "resultHandler", 1 },
+        { "HKStatisticsQuery", "completionHandler", 1 },
+        { "HKStatisticsCollectionQuery", "initialResultsHandler", 1 },
+        { "HKAnchoredObjectQuery", "completionHandler", 2 },
+        { "HKObserverQuery", "updateHandler", 3 },
+        { "HKSourceQuery", "completionHandler", 1 },
+        { "HKCorrelationQuery", "completionHandler", 1 },
+        { "HKActivitySummaryQuery", "completionHandler", 1 },
+        { "HKDocumentQuery", "resultsHandler", 4 },
+    };
 
     id copiedBlk = nil;
     int kind = 0;
-    if (sampleCls != Nil && [query isKindOfClass:sampleCls]) {
-        copiedBlk = pt_compat_copy_block_for_selector(query, @selector(resultHandler));
-        kind = 1;
-    } else if (statsCls != Nil && [query isKindOfClass:statsCls]) {
-        copiedBlk = pt_compat_copy_block_for_selector(query, @selector(completionHandler));
-        kind = 1;
-    } else if (statsCollCls != Nil && [query isKindOfClass:statsCollCls]) {
-        copiedBlk = pt_compat_copy_block_for_selector(query, @selector(initialResultsHandler));
-        kind = 1;
-    } else if (anchoredCls != Nil && [query isKindOfClass:anchoredCls]) {
-        copiedBlk = pt_compat_copy_block_for_selector(query, @selector(completionHandler));
-        kind = 2;
-    } else if (observerCls != Nil && [query isKindOfClass:observerCls]) {
-        copiedBlk = pt_compat_copy_block_for_selector(query, @selector(updateHandler));
-        kind = 3;
-    } else if ((sourceCls != Nil && [query isKindOfClass:sourceCls]) ||
-               (corrCls != Nil && [query isKindOfClass:corrCls]) ||
-               (actCls != Nil && [query isKindOfClass:actCls])) {
-        copiedBlk = pt_compat_copy_block_for_selector(query, @selector(completionHandler));
-        kind = 1;
-    } else if (docCls != Nil && [query isKindOfClass:docCls]) {
-        copiedBlk = pt_compat_copy_block_for_selector(query, @selector(resultsHandler));
-        kind = 4;
-    } else {
+    for (size_t i = 0; i < PS_ARRAY_COUNT(kHKQuerySpecs); i++) {
+        Class cls = objc_getClass(kHKQuerySpecs[i].clsName);
+        if (cls != Nil && [query isKindOfClass:cls]) {
+            copiedBlk = pt_compat_copy_block_for_selector(query, sel_registerName(kHKQuerySpecs[i].selName));
+            kind = kHKQuerySpecs[i].kind;
+            break;
+        }
+    }
+    if (copiedBlk == nil && kind == 0) {
         copiedBlk = pt_compat_copy_block_for_selector(query, @selector(completionHandler));
         if (copiedBlk != nil) {
             kind = 1;
@@ -1324,16 +946,28 @@ static void pt_compat_deliver_hk_query_unavailable_error(id query) {
         return;
     }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-        NSError *err = pt_compat_make_error("HKErrorDomain",
-                                            @"com.apple.healthkit",
-                                            1 /* HKErrorHealthDataUnavailable */,
-                                            @"Health data is unavailable on this device.");
+        NSError *err = pt_compat_hk_unavailable_error();
         if (kind == 1) {
             ((void (^)(id, id, NSError *))copiedBlk)(query, nil, err);
         } else if (kind == 2) {
             ((void (^)(id, id, id, id, NSError *))copiedBlk)(query, nil, nil, nil, err);
         } else if (kind == 3) {
-            ((void (^)(id, void (^)(void), NSError *))copiedBlk)(query, ^{}, err);
+            NSUInteger argc = 0;
+            const char *sig = pt_compat_get_block_signature(copiedBlk);
+            if (sig != NULL) {
+                @try {
+                    NSMethodSignature *ms = [NSMethodSignature signatureWithObjCTypes:sig];
+                    argc = ms != nil ? ms.numberOfArguments : 0;
+                } @catch (NSException *exception) {
+                    (void)exception;
+                    argc = 0;
+                }
+            }
+            if (argc == 4) {
+                ((void (^)(id, void (^)(void), NSError *))copiedBlk)(query, ^{}, err);
+            } else {
+                ((void (^)(id, NSSet *, void (^)(void), NSError *))copiedBlk)(query, nil, ^{}, err);
+            }
         } else if (kind == 4) {
             ((void (^)(id, id, BOOL, NSError *))copiedBlk)(query, nil, YES, err);
         }
@@ -1360,15 +994,7 @@ static void pt_compat_deliver_hk_query_unavailable_error(id query) {
 - (void)pm_ptc_hk_saveObject:(id)object withCompletion:(void (^)(BOOL success, NSError *error))completion {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
-        if (completion != nil) {
-            void (^blk)(BOOL, NSError *) = [completion copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(NO, pt_compat_make_error("HKErrorDomain",
-                                             @"com.apple.healthkit",
-                                             1 /* HKErrorHealthDataUnavailable */,
-                                             @"Health data is unavailable on this device."));
-            });
-        }
+        pt_compat_async_bool_err(completion, NO, pt_compat_hk_unavailable_error());
         return;
     }
     [self pm_ptc_hk_saveObject:object withCompletion:completion];
@@ -1377,15 +1003,7 @@ static void pt_compat_deliver_hk_query_unavailable_error(id query) {
 - (void)pm_ptc_hk_saveObjects:(NSArray *)objects withCompletion:(void (^)(BOOL success, NSError *error))completion {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
-        if (completion != nil) {
-            void (^blk)(BOOL, NSError *) = [completion copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(NO, pt_compat_make_error("HKErrorDomain",
-                                             @"com.apple.healthkit",
-                                             1 /* HKErrorHealthDataUnavailable */,
-                                             @"Health data is unavailable on this device."));
-            });
-        }
+        pt_compat_async_bool_err(completion, NO, pt_compat_hk_unavailable_error());
         return;
     }
     [self pm_ptc_hk_saveObjects:objects withCompletion:completion];
@@ -1394,15 +1012,7 @@ static void pt_compat_deliver_hk_query_unavailable_error(id query) {
 - (void)pm_ptc_hk_deleteObject:(id)object withCompletion:(void (^)(BOOL success, NSError *error))completion {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
-        if (completion != nil) {
-            void (^blk)(BOOL, NSError *) = [completion copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(NO, pt_compat_make_error("HKErrorDomain",
-                                             @"com.apple.healthkit",
-                                             1 /* HKErrorHealthDataUnavailable */,
-                                             @"Health data is unavailable on this device."));
-            });
-        }
+        pt_compat_async_bool_err(completion, NO, pt_compat_hk_unavailable_error());
         return;
     }
     [self pm_ptc_hk_deleteObject:object withCompletion:completion];
@@ -1480,158 +1090,56 @@ static void pt_compat_deliver_hk_query_unavailable_error(id query) {
 #pragma mark - Installers
 
 __attribute__((visibility("hidden"))) void ps_install_cloudkit_coredata_compat_if_loaded(void) {
-    static _Atomic bool s_ck_done = false;
-    static _Atomic bool s_cd_done = false;
-    static _Atomic bool s_kvs_done = false;
-    static _Atomic bool s_fm_ubiq_done = false;
-    static _Atomic bool s_hk_done = false;
-    static _Atomic bool s_pk_done = false;
-    static _Atomic bool s_bgt_done = false;
-
-    if (!atomic_load_explicit(&s_ck_done, memory_order_acquire)) {
-        Class ckCls = objc_getClass("CKContainer");
-        if (ckCls != Nil) {
-            static dispatch_once_t ckOnce;
-            dispatch_once(&ckOnce, ^{
-                pt_register_hidden_class("PTCompatCKContainer");
-                pt_register_hidden_class("PTCompatCKDatabase");
-                pt_compat_swizzle_class_if_defined(ckCls,
-                                                   sel_registerName("defaultContainer"),
-                                                   @selector(pm_ptc_ck_defaultContainer));
-                pt_compat_swizzle_class_if_defined(ckCls,
-                                                   sel_registerName("containerWithIdentifier:"),
-                                                   @selector(pm_ptc_ck_containerWithIdentifier:));
-                atomic_store_explicit(&s_ck_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_cd_done, memory_order_acquire)) {
-        Class cdCls = objc_getClass("NSPersistentCloudKitContainer");
-        if (cdCls != Nil) {
-            static dispatch_once_t cdOnce;
-            dispatch_once(&cdOnce, ^{
-                pt_compat_swizzle_instance_if_defined(cdCls,
-                                                      sel_registerName("loadPersistentStoresWithCompletionHandler:"),
-                                                      @selector(pm_ptc_nspcc_loadPersistentStoresWithCompletionHandler:));
-                pt_compat_swizzle_instance_if_defined(cdCls,
-                                                      sel_registerName("initializeCloudKitSchemaWithOptions:error:"),
-                                                      @selector(pm_ptc_nspcc_initializeCloudKitSchemaWithOptions:error:));
-                atomic_store_explicit(&s_cd_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_kvs_done, memory_order_acquire)) {
-        Class kvsCls = objc_getClass("NSUbiquitousKeyValueStore");
-        if (kvsCls != Nil) {
-            static dispatch_once_t kvsOnce;
-            dispatch_once(&kvsOnce, ^{
-                pt_register_hidden_class("PTCompatUbiquitousKVS");
-                pt_compat_swizzle_class_if_defined(kvsCls,
-                                                   sel_registerName("defaultStore"),
-                                                   @selector(pm_ptc_kvs_defaultStore));
-                atomic_store_explicit(&s_kvs_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_fm_ubiq_done, memory_order_acquire)) {
-        Class fmCls = objc_getClass("NSFileManager");
-        if (fmCls != Nil) {
-            static dispatch_once_t fmOnce;
-            dispatch_once(&fmOnce, ^{
-                pt_compat_swizzle_instance_if_defined(fmCls,
-                                                      sel_registerName("URLForUbiquityContainerIdentifier:"),
-                                                      @selector(pm_ptc_fm_URLForUbiquityContainerIdentifier:));
-                pt_compat_swizzle_instance_if_defined(fmCls,
-                                                      sel_registerName("ubiquityIdentityToken"),
-                                                      @selector(pm_ptc_fm_ubiquityIdentityToken));
-                pt_compat_swizzle_instance_if_defined(fmCls,
-                                                      sel_registerName("isUbiquitousItemAtURL:"),
-                                                      @selector(pm_ptc_fm_isUbiquitousItemAtURL:));
-                pt_compat_swizzle_instance_if_defined(fmCls,
-                                                      sel_registerName("setUbiquitous:itemAtURL:destinationURL:error:"),
-                                                      @selector(pm_ptc_fm_setUbiquitous:itemAtURL:destinationURL:error:));
-                pt_compat_swizzle_instance_if_defined(fmCls,
-                                                      sel_registerName("startDownloadingUbiquitousItemAtURL:error:"),
-                                                      @selector(pm_ptc_fm_startDownloadingUbiquitousItemAtURL:error:));
-                atomic_store_explicit(&s_fm_ubiq_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_hk_done, memory_order_acquire)) {
-        Class hkCls = objc_getClass("HKHealthStore");
-        if (hkCls != Nil) {
-            static dispatch_once_t hkOnce;
-            dispatch_once(&hkOnce, ^{
-                pt_compat_swizzle_class_if_defined(hkCls,
-                                                   sel_registerName("isHealthDataAvailable"),
-                                                   @selector(pm_ptc_hk_isHealthDataAvailable));
-                pt_compat_swizzle_instance_if_defined(hkCls,
-                                                      sel_registerName("authorizationStatusForType:"),
-                                                      @selector(pm_ptc_hk_authorizationStatusForType:));
-                pt_compat_swizzle_instance_if_defined(hkCls,
-                                                      sel_registerName("requestAuthorizationToShareTypes:readTypes:completion:"),
-                                                      @selector(pm_ptc_hk_requestAuthorizationToShareTypes:readTypes:completion:));
-                pt_compat_swizzle_instance_if_defined(hkCls,
-                                                      sel_registerName("getRequestStatusForAuthorizationToShareTypes:readTypes:completion:"),
-                                                      @selector(pm_ptc_hk_getRequestStatusForAuthorizationToShareTypes:readTypes:completion:));
-                pt_compat_swizzle_instance_if_defined(hkCls,
-                                                      sel_registerName("executeQuery:"),
-                                                      @selector(pm_ptc_hk_executeQuery:));
-                pt_compat_swizzle_instance_if_defined(hkCls,
-                                                      sel_registerName("stopQuery:"),
-                                                      @selector(pm_ptc_hk_stopQuery:));
-                pt_compat_swizzle_instance_if_defined(hkCls,
-                                                      sel_registerName("saveObject:withCompletion:"),
-                                                      @selector(pm_ptc_hk_saveObject:withCompletion:));
-                pt_compat_swizzle_instance_if_defined(hkCls,
-                                                      sel_registerName("saveObjects:withCompletion:"),
-                                                      @selector(pm_ptc_hk_saveObjects:withCompletion:));
-                pt_compat_swizzle_instance_if_defined(hkCls,
-                                                      sel_registerName("deleteObject:withCompletion:"),
-                                                      @selector(pm_ptc_hk_deleteObject:withCompletion:));
-                atomic_store_explicit(&s_hk_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_pk_done, memory_order_acquire)) {
-        Class pkCls = objc_getClass("PKPushRegistry");
-        if (pkCls != Nil) {
-            static dispatch_once_t pkOnce;
-            dispatch_once(&pkOnce, ^{
-                pt_compat_swizzle_instance_if_defined(pkCls,
-                                                      sel_registerName("setDesiredPushTypes:"),
-                                                      @selector(pm_ptc_pk_setDesiredPushTypes:));
-                pt_compat_swizzle_instance_if_defined(pkCls,
-                                                      sel_registerName("desiredPushTypes"),
-                                                      @selector(pm_ptc_pk_desiredPushTypes));
-                pt_compat_swizzle_instance_if_defined(pkCls,
-                                                      sel_registerName("pushTokenForType:"),
-                                                      @selector(pm_ptc_pk_pushTokenForType:));
-                atomic_store_explicit(&s_pk_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_bgt_done, memory_order_acquire)) {
-        Class bgtCls = objc_getClass("BGTaskScheduler");
-        if (bgtCls != Nil) {
-            static dispatch_once_t bgtOnce;
-            dispatch_once(&bgtOnce, ^{
-                pt_compat_swizzle_instance_if_defined(bgtCls,
-                                                      sel_registerName("registerForTaskWithIdentifier:usingQueue:launchHandler:"),
-                                                      @selector(pm_ptc_bgt_registerForTaskWithIdentifier:usingQueue:launchHandler:));
-                pt_compat_swizzle_instance_if_defined(bgtCls,
-                                                      sel_registerName("submitTaskRequest:error:"),
-                                                      @selector(pm_ptc_bgt_submitTaskRequest:error:));
-                atomic_store_explicit(&s_bgt_done, true, memory_order_release);
-            });
-        }
-    }
+    static const ps_dynamic_hook_spec_t kCKSpecs[] = {
+        PS_HOOK_SPEC_CLS("defaultContainer", "pm_ptc_ck_defaultContainer"),
+        PS_HOOK_SPEC_CLS("containerWithIdentifier:", "pm_ptc_ck_containerWithIdentifier:"),
+    };
+    static const char *const kCKHidden[] = { "PTCompatCKContainer", "PTCompatCKDatabase" };
+    static const ps_dynamic_hook_spec_t kCDSpecs[] = {
+        PS_HOOK_SPEC_INST("loadPersistentStoresWithCompletionHandler:", "pm_ptc_nspcc_loadPersistentStoresWithCompletionHandler:"),
+        PS_HOOK_SPEC_INST("initializeCloudKitSchemaWithOptions:error:", "pm_ptc_nspcc_initializeCloudKitSchemaWithOptions:error:"),
+    };
+    static const ps_dynamic_hook_spec_t kKVSSpecs[] = {
+        PS_HOOK_SPEC_CLS("defaultStore", "pm_ptc_kvs_defaultStore"),
+    };
+    static const char *const kKVSHidden[] = { "PTCompatUbiquitousKVS" };
+    static const ps_dynamic_hook_spec_t kFMSpecs[] = {
+        PS_HOOK_SPEC_INST("URLForUbiquityContainerIdentifier:", "pm_ptc_fm_URLForUbiquityContainerIdentifier:"),
+        PS_HOOK_SPEC_INST("ubiquityIdentityToken", "pm_ptc_fm_ubiquityIdentityToken"),
+        PS_HOOK_SPEC_INST("isUbiquitousItemAtURL:", "pm_ptc_fm_isUbiquitousItemAtURL:"),
+        PS_HOOK_SPEC_INST("setUbiquitous:itemAtURL:destinationURL:error:", "pm_ptc_fm_setUbiquitous:itemAtURL:destinationURL:error:"),
+        PS_HOOK_SPEC_INST("startDownloadingUbiquitousItemAtURL:error:", "pm_ptc_fm_startDownloadingUbiquitousItemAtURL:error:"),
+    };
+    static const ps_dynamic_hook_spec_t kHKSpecs[] = {
+        PS_HOOK_SPEC_CLS("isHealthDataAvailable", "pm_ptc_hk_isHealthDataAvailable"),
+        PS_HOOK_SPEC_INST("authorizationStatusForType:", "pm_ptc_hk_authorizationStatusForType:"),
+        PS_HOOK_SPEC_INST("requestAuthorizationToShareTypes:readTypes:completion:", "pm_ptc_hk_requestAuthorizationToShareTypes:readTypes:completion:"),
+        PS_HOOK_SPEC_INST("getRequestStatusForAuthorizationToShareTypes:readTypes:completion:", "pm_ptc_hk_getRequestStatusForAuthorizationToShareTypes:readTypes:completion:"),
+        PS_HOOK_SPEC_INST("executeQuery:", "pm_ptc_hk_executeQuery:"),
+        PS_HOOK_SPEC_INST("stopQuery:", "pm_ptc_hk_stopQuery:"),
+        PS_HOOK_SPEC_INST("saveObject:withCompletion:", "pm_ptc_hk_saveObject:withCompletion:"),
+        PS_HOOK_SPEC_INST("saveObjects:withCompletion:", "pm_ptc_hk_saveObjects:withCompletion:"),
+        PS_HOOK_SPEC_INST("deleteObject:withCompletion:", "pm_ptc_hk_deleteObject:withCompletion:"),
+    };
+    static const ps_dynamic_hook_spec_t kPKSpecs[] = {
+        PS_HOOK_SPEC_INST("setDesiredPushTypes:", "pm_ptc_pk_setDesiredPushTypes:"),
+        PS_HOOK_SPEC_INST("desiredPushTypes", "pm_ptc_pk_desiredPushTypes"),
+        PS_HOOK_SPEC_INST("pushTokenForType:", "pm_ptc_pk_pushTokenForType:"),
+    };
+    static const ps_dynamic_hook_spec_t kBGTSpecs[] = {
+        PS_HOOK_SPEC_INST("registerForTaskWithIdentifier:usingQueue:launchHandler:", "pm_ptc_bgt_registerForTaskWithIdentifier:usingQueue:launchHandler:"),
+        PS_HOOK_SPEC_INST("submitTaskRequest:error:", "pm_ptc_bgt_submitTaskRequest:error:"),
+    };
+    static ps_dynamic_hook_group_t s_groups[] = {
+        PS_HOOK_GROUP_HIDDEN("CKContainer", kCKSpecs, kCKHidden),
+        PS_HOOK_GROUP("NSPersistentCloudKitContainer", kCDSpecs),
+        PS_HOOK_GROUP_HIDDEN("NSUbiquitousKeyValueStore", kKVSSpecs, kKVSHidden),
+        PS_HOOK_GROUP("NSFileManager", kFMSpecs),
+        PS_HOOK_GROUP("HKHealthStore", kHKSpecs),
+        PS_HOOK_GROUP("PKPushRegistry", kPKSpecs),
+        PS_HOOK_GROUP("BGTaskScheduler", kBGTSpecs),
+    };
+    ps_install_dynamic_hook_groups(s_groups, PS_ARRAY_COUNT(s_groups));
 }
 
 __attribute__((visibility("hidden"))) void ps_install_framework_compat_hooks_if_loaded(void) {

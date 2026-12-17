@@ -149,8 +149,6 @@ typedef struct {
 static _Atomic bool s_svc_interceptor_active = false;
 static _Atomic bool s_svc_has_registered_sites = false;
 static _Atomic bool s_svc_safe_mode_passthrough = false;
-static _Atomic uintptr_t s_svc_min_pc = 0;
-static _Atomic uintptr_t s_svc_max_pc = 0;
 
 static pt_svc_manifest_t s_manifest = {0};
 static os_unfair_lock s_svc_sites_lock = OS_UNFAIR_LOCK_INIT;
@@ -205,6 +203,14 @@ static void pt_svc_release_send_right(mach_port_t port) {
     }
 }
 
+static inline void pt_svc_clear_saved_handler(pt_svc_saved_exc_handler_t *s) {
+    if (s != NULL) {
+        pt_svc_release_send_right(s->port);
+        s->port = MACH_PORT_NULL;
+        s->valid = NO;
+    }
+}
+
 static void pt_svc_swap_saved_slot_locked(pt_svc_saved_exc_handler_t *slot,
                                           exception_mask_t mask,
                                           mach_port_t retained_new_port,
@@ -227,35 +233,29 @@ static void pt_svc_swap_saved_slot_locked(pt_svc_saved_exc_handler_t *slot,
     }
 }
 
-static pt_svc_saved_exc_handler_t pt_svc_copy_retained_task_bp(void) {
+static pt_svc_saved_exc_handler_t pt_svc_copy_retained_bp(BOOL is_thread, mach_port_t target) {
     pt_svc_saved_exc_handler_t out = {0};
-    os_unfair_lock_lock(&s_svc_exc_snapshot_lock);
-    if (s_saved_task_bp_handler.valid && MACH_PORT_VALID(s_saved_task_bp_handler.port)) {
-        mach_port_t ref = pt_svc_retain_send_right(s_saved_task_bp_handler.port);
-        if (MACH_PORT_VALID(ref)) {
-            out = s_saved_task_bp_handler;
-            out.port = ref;
-        }
-    }
-    os_unfair_lock_unlock(&s_svc_exc_snapshot_lock);
-    return out;
-}
-
-static pt_svc_saved_exc_handler_t pt_svc_copy_retained_thread_bp(thread_act_t thread) {
-    pt_svc_saved_exc_handler_t out = {0};
-    if (!MACH_PORT_VALID(thread)) {
+    if (is_thread && !MACH_PORT_VALID(target)) {
         return out;
     }
     os_unfair_lock_lock(&s_svc_exc_snapshot_lock);
-    for (size_t i = 0; i < PT_SVC_THREAD_EXC_SLOTS; i++) {
-        const pt_svc_thread_exc_entry_t *e = &s_saved_thread_bp_handlers[i];
-        if (e->in_use && e->thread == thread && e->bp.valid && MACH_PORT_VALID(e->bp.port)) {
-            mach_port_t ref = pt_svc_retain_send_right(e->bp.port);
-            if (MACH_PORT_VALID(ref)) {
-                out = e->bp;
-                out.port = ref;
+    const pt_svc_saved_exc_handler_t *src = NULL;
+    if (!is_thread) {
+        src = &s_saved_task_bp_handler;
+    } else {
+        for (size_t i = 0; i < PT_SVC_THREAD_EXC_SLOTS; i++) {
+            const pt_svc_thread_exc_entry_t *e = &s_saved_thread_bp_handlers[i];
+            if (e->in_use && e->thread == target) {
+                src = &e->bp;
+                break;
             }
-            break;
+        }
+    }
+    if (src != NULL && src->valid && MACH_PORT_VALID(src->port)) {
+        mach_port_t ref = pt_svc_retain_send_right(src->port);
+        if (MACH_PORT_VALID(ref)) {
+            out = *src;
+            out.port = ref;
         }
     }
     os_unfair_lock_unlock(&s_svc_exc_snapshot_lock);
@@ -339,6 +339,50 @@ static void pt_svc_update_thread_bp(thread_act_t thread,
     os_unfair_lock_unlock(&s_svc_exc_snapshot_lock);
 }
 
+static void pt_svc_update_saved_bp(BOOL is_thread,
+                                   mach_port_t target,
+                                   exception_mask_t mask,
+                                   mach_port_t retained_new_port,
+                                   exception_behavior_t behavior,
+                                   thread_state_flavor_t flavor,
+                                   pt_svc_saved_exc_handler_t *out_prev) {
+    if (is_thread) {
+        pt_svc_update_thread_bp(target, mask, retained_new_port, behavior, flavor, out_prev);
+        return;
+    }
+    os_unfair_lock_lock(&s_svc_exc_snapshot_lock);
+    pt_svc_swap_saved_slot_locked(&s_saved_task_bp_handler, mask, retained_new_port, behavior, flavor, out_prev);
+    os_unfair_lock_unlock(&s_svc_exc_snapshot_lock);
+}
+
+static BOOL pt_svc_merge_or_append_exc_port(exception_mask_t m,
+                                            mach_port_t h,
+                                            exception_behavior_t b,
+                                            thread_state_flavor_t f,
+                                            mach_msg_type_number_t max_cap,
+                                            exception_mask_array_t masks,
+                                            exception_handler_array_t handlers,
+                                            exception_behavior_array_t behaviors,
+                                            exception_flavor_array_t flavors,
+                                            mach_msg_type_number_t *inout_write_idx) {
+    mach_msg_type_number_t n = *inout_write_idx;
+    for (mach_msg_type_number_t j = 0; j < n; j++) {
+        if (handlers[j] == h && behaviors[j] == b && flavors[j] == f) {
+            masks[j] |= m;
+            return YES;
+        }
+    }
+    if (n < max_cap) {
+        masks[n] = m;
+        handlers[n] = h;
+        behaviors[n] = b;
+        flavors[n] = f;
+        *inout_write_idx = n + 1;
+        return NO;
+    }
+    return YES;
+}
+
 static void pt_svc_redact_exc_ports_array(mach_port_t svc_port,
                                           BOOL inject_if_missing_bp,
                                           pt_svc_saved_exc_handler_t *retained_saved,
@@ -350,11 +394,7 @@ static void pt_svc_redact_exc_ports_array(mach_port_t svc_port,
                                           exception_flavor_array_t old_flavors) {
     if (masksCnt == NULL || masks == NULL || old_handlers == NULL ||
         old_behaviors == NULL || old_flavors == NULL) {
-        if (retained_saved != NULL) {
-            pt_svc_release_send_right(retained_saved->port);
-            retained_saved->port = MACH_PORT_NULL;
-            retained_saved->valid = NO;
-        }
+        pt_svc_clear_saved_handler(retained_saved);
         return;
     }
 
@@ -398,54 +438,24 @@ static void pt_svc_redact_exc_ports_array(mach_port_t svc_port,
             saw_bp_slot = YES;
         }
 
-        BOOL merged = NO;
-        for (mach_msg_type_number_t j = 0; j < write_idx; j++) {
-            if (old_handlers[j] == h && old_behaviors[j] == b && old_flavors[j] == f) {
-                masks[j] |= m;
-                pt_svc_release_send_right(h);
-                merged = YES;
-                break;
-            }
-        }
-        if (!merged && write_idx < max_cap) {
-            masks[write_idx] = m;
-            old_handlers[write_idx] = h;
-            old_behaviors[write_idx] = b;
-            old_flavors[write_idx] = f;
-            write_idx++;
-        } else if (!merged) {
+        if (pt_svc_merge_or_append_exc_port(m, h, b, f, max_cap,
+                                            masks, old_handlers, old_behaviors, old_flavors, &write_idx)) {
             pt_svc_release_send_right(h);
         }
     }
 
-    if (inject_if_missing_bp && !saw_bp_slot && has_saved) {
-        BOOL merged = NO;
-        for (mach_msg_type_number_t j = 0; j < write_idx; j++) {
-            if (old_handlers[j] == retained_saved->port &&
-                old_behaviors[j] == retained_saved->behavior &&
-                old_flavors[j] == retained_saved->flavor) {
-                masks[j] |= (exception_mask_t)EXC_MASK_BREAKPOINT;
-                merged = YES;
-                break;
-            }
-        }
-        if (!merged && write_idx < max_cap) {
-            masks[write_idx] = (exception_mask_t)EXC_MASK_BREAKPOINT;
-            old_handlers[write_idx] = retained_saved->port;
-            old_behaviors[write_idx] = retained_saved->behavior;
-            old_flavors[write_idx] = retained_saved->flavor;
-            retained_saved->port = MACH_PORT_NULL;
-            retained_saved->valid = NO;
-            write_idx++;
-        }
-    }
-
-    if (retained_saved != NULL) {
-        pt_svc_release_send_right(retained_saved->port);
+    if (inject_if_missing_bp && !saw_bp_slot && has_saved &&
+        !pt_svc_merge_or_append_exc_port((exception_mask_t)EXC_MASK_BREAKPOINT,
+                                         retained_saved->port,
+                                         retained_saved->behavior,
+                                         retained_saved->flavor,
+                                         max_cap,
+                                         masks, old_handlers, old_behaviors, old_flavors, &write_idx)) {
         retained_saved->port = MACH_PORT_NULL;
         retained_saved->valid = NO;
     }
 
+    pt_svc_clear_saved_handler(retained_saved);
     *masksCnt = write_idx;
 }
 
@@ -468,11 +478,7 @@ static void pt_svc_publish_redacted_exc_ports(mach_port_t svc_port,
                                               exception_behavior_array_t old_behaviors,
                                               exception_flavor_array_t old_flavors) {
     if (local == NULL) {
-        if (retained_saved != NULL) {
-            pt_svc_release_send_right(retained_saved->port);
-            retained_saved->port = MACH_PORT_NULL;
-            retained_saved->valid = NO;
-        }
+        pt_svc_clear_saved_handler(retained_saved);
         return;
     }
     pt_svc_redact_exc_ports_array(svc_port,
@@ -700,22 +706,36 @@ static BOOL pt_json_parse_string(pt_json_cur_t *c, char *out, size_t out_cap) {
     return NO;
 }
 
+static inline BOOL pt_json_is_digit(char ch) {
+    return (ch >= '0' && ch <= '9');
+}
+
+static void pt_json_skip_digits(pt_json_cur_t *c) {
+    while (c->pos < c->len && pt_json_is_digit(c->buf[c->pos])) {
+        c->pos++;
+    }
+}
+
+static BOOL pt_json_next_or_close(pt_json_cur_t *c, char close_ch, BOOL *out_done) {
+    if (pt_json_consume(c, ',')) {
+        *out_done = NO;
+        return YES;
+    }
+    if (pt_json_consume(c, close_ch)) {
+        *out_done = YES;
+        return YES;
+    }
+    return NO;
+}
+
 static BOOL pt_json_parse_uint64(pt_json_cur_t *c, uint64_t *out_val) {
     pt_json_skip_ws(c);
-    if (c->pos >= c->len) {
-        return NO;
-    }
-    char first = c->buf[c->pos];
-    if (first < '0' || first > '9') {
+    if (c->pos >= c->len || !pt_json_is_digit(c->buf[c->pos])) {
         return NO;
     }
     uint64_t val = 0;
-    while (c->pos < c->len) {
-        char ch = c->buf[c->pos];
-        if (ch < '0' || ch > '9') {
-            break;
-        }
-        uint64_t digit = (uint64_t)(ch - '0');
+    while (c->pos < c->len && pt_json_is_digit(c->buf[c->pos])) {
+        uint64_t digit = (uint64_t)(c->buf[c->pos] - '0');
         if (val > (UINT64_MAX - digit) / 10ULL) {
             return NO;
         }
@@ -740,38 +760,27 @@ static BOOL pt_json_skip_value(pt_json_cur_t *c, unsigned depth) {
     if (ch == '"') {
         return pt_json_parse_string(c, NULL, 0);
     }
-    if (ch == '{') {
+    if (ch == '{' || ch == '[') {
+        BOOL is_obj = (ch == '{');
+        char close_ch = is_obj ? '}' : ']';
         c->pos++;
-        pt_json_skip_ws(c);
-        if (pt_json_consume(c, '}')) {
+        if (pt_json_consume(c, close_ch)) {
             return YES;
         }
         while (c->pos < c->len) {
-            if (!pt_json_parse_string(c, NULL, 0) || !pt_json_consume(c, ':') ||
-                !pt_json_skip_value(c, depth + 1U)) {
+            if (is_obj && (!pt_json_parse_string(c, NULL, 0) || !pt_json_consume(c, ':'))) {
                 return NO;
             }
-            if (pt_json_consume(c, ',')) {
-                continue;
-            }
-            return pt_json_consume(c, '}');
-        }
-        return NO;
-    }
-    if (ch == '[') {
-        c->pos++;
-        pt_json_skip_ws(c);
-        if (pt_json_consume(c, ']')) {
-            return YES;
-        }
-        while (c->pos < c->len) {
             if (!pt_json_skip_value(c, depth + 1U)) {
                 return NO;
             }
-            if (pt_json_consume(c, ',')) {
-                continue;
+            BOOL done = NO;
+            if (!pt_json_next_or_close(c, close_ch, &done)) {
+                return NO;
             }
-            return pt_json_consume(c, ']');
+            if (done) {
+                return YES;
+            }
         }
         return NO;
     }
@@ -787,30 +796,24 @@ static BOOL pt_json_skip_value(pt_json_cur_t *c, unsigned depth) {
         c->pos += 4U;
         return YES;
     }
-    if (ch == '-' || (ch >= '0' && ch <= '9')) {
+    if (ch == '-' || pt_json_is_digit(ch)) {
         if (ch == '-') {
             c->pos++;
         }
-        if (c->pos >= c->len || c->buf[c->pos] < '0' || c->buf[c->pos] > '9') {
+        if (c->pos >= c->len || !pt_json_is_digit(c->buf[c->pos])) {
             return NO;
         }
-        while (c->pos < c->len && c->buf[c->pos] >= '0' && c->buf[c->pos] <= '9') {
-            c->pos++;
-        }
+        pt_json_skip_digits(c);
         if (c->pos < c->len && c->buf[c->pos] == '.') {
             c->pos++;
-            while (c->pos < c->len && c->buf[c->pos] >= '0' && c->buf[c->pos] <= '9') {
-                c->pos++;
-            }
+            pt_json_skip_digits(c);
         }
         if (c->pos < c->len && (c->buf[c->pos] == 'e' || c->buf[c->pos] == 'E')) {
             c->pos++;
             if (c->pos < c->len && (c->buf[c->pos] == '+' || c->buf[c->pos] == '-')) {
                 c->pos++;
             }
-            while (c->pos < c->len && c->buf[c->pos] >= '0' && c->buf[c->pos] <= '9') {
-                c->pos++;
-            }
+            pt_json_skip_digits(c);
         }
         return YES;
     }
@@ -836,15 +839,16 @@ static BOOL pt_json_parse_site_object(pt_json_cur_t *c, BOOL *out_has_vmoff, uin
                 return NO;
             }
             *out_has_vmoff = YES;
-        } else {
-            if (!pt_json_skip_value(c, 1U)) {
-                return NO;
-            }
+        } else if (!pt_json_skip_value(c, 1U)) {
+            return NO;
         }
-        if (pt_json_consume(c, ',')) {
-            continue;
+        BOOL done = NO;
+        if (!pt_json_next_or_close(c, '}', &done)) {
+            return NO;
         }
-        return pt_json_consume(c, '}');
+        if (done) {
+            return YES;
+        }
     }
     return NO;
 }
@@ -855,137 +859,124 @@ static BOOL pt_json_parse_file_object(pt_json_cur_t *c, pt_svc_manifest_t *manif
     }
     char rel_path[PATH_MAX];
     rel_path[0] = '\0';
-
     pt_svc_manifest_file_t temp_file = {0};
     if (pt_json_consume(c, '}')) {
         return YES;
     }
+    BOOL closed = NO;
     char key[64];
     while (c->pos < c->len) {
         if (!pt_json_parse_string(c, key, sizeof(key)) || !pt_json_consume(c, ':')) {
-            free(temp_file.vm_offsets);
-            return NO;
+            goto fail;
         }
         if (strcmp(key, "relativePath") == 0) {
             if (!pt_json_parse_string(c, rel_path, sizeof(rel_path))) {
-                free(temp_file.vm_offsets);
-                return NO;
+                goto fail;
             }
         } else if (strcmp(key, "sites") == 0) {
             if (!pt_json_consume(c, '[')) {
-                free(temp_file.vm_offsets);
-                return NO;
+                goto fail;
             }
             if (!pt_json_consume(c, ']')) {
+                BOOL sites_closed = NO;
                 while (c->pos < c->len) {
                     BOOL has_vmoff = NO;
                     uint64_t vmoff = 0;
                     if (!pt_json_parse_site_object(c, &has_vmoff, &vmoff)) {
-                        free(temp_file.vm_offsets);
-                        return NO;
+                        goto fail;
                     }
                     if (has_vmoff && !pt_svc_manifest_file_add_offset(&temp_file, manifest, vmoff)) {
-                        free(temp_file.vm_offsets);
-                        return NO;
+                        goto fail;
                     }
-                    if (pt_json_consume(c, ',')) {
-                        continue;
+                    if (!pt_json_next_or_close(c, ']', &sites_closed)) {
+                        goto fail;
                     }
-                    if (!pt_json_consume(c, ']')) {
-                        free(temp_file.vm_offsets);
-                        return NO;
+                    if (sites_closed) {
+                        break;
                     }
-                    break;
+                }
+                if (!sites_closed) {
+                    goto fail;
                 }
             }
-        } else {
-            if (!pt_json_skip_value(c, 1U)) {
-                free(temp_file.vm_offsets);
-                return NO;
-            }
+        } else if (!pt_json_skip_value(c, 1U)) {
+            goto fail;
         }
-        if (pt_json_consume(c, ',')) {
-            continue;
+        if (!pt_json_next_or_close(c, '}', &closed)) {
+            goto fail;
         }
-        if (!pt_json_consume(c, '}')) {
-            free(temp_file.vm_offsets);
-            return NO;
+        if (closed) {
+            break;
         }
-        break;
     }
-
+    if (!closed) {
+        goto fail;
+    }
     if (rel_path[0] != '\0' && temp_file.vm_offset_count > 0) {
         (void)pt_svc_manifest_add_file(manifest, rel_path, temp_file.vm_offsets, temp_file.vm_offset_count);
     }
     free(temp_file.vm_offsets);
     return YES;
+fail:
+    free(temp_file.vm_offsets);
+    return NO;
 }
 
 static BOOL pt_svc_parse_manifest_json(const char *json, size_t len, pt_svc_manifest_t *out_manifest) {
     memset(out_manifest, 0, sizeof(*out_manifest));
     pt_json_cur_t cur = {.buf = json, .len = len, .pos = 0};
-    if (!pt_json_consume(&cur, '{')) {
+    if (!pt_json_consume(&cur, '{') || pt_json_consume(&cur, '}')) {
         return NO;
     }
-    if (pt_json_consume(&cur, '}')) {
-        return NO;
-    }
+    BOOL closed = NO;
     char key[64];
     while (cur.pos < cur.len) {
         if (!pt_json_parse_string(&cur, key, sizeof(key)) || !pt_json_consume(&cur, ':')) {
-            pt_svc_free_manifest(out_manifest);
-            return NO;
+            goto fail;
         }
         if (strcmp(key, "schemaVersion") == 0) {
             uint64_t ver = 0;
             if (!pt_json_parse_uint64(&cur, &ver)) {
-                pt_svc_free_manifest(out_manifest);
-                return NO;
+                goto fail;
             }
             out_manifest->schema_version = (int64_t)ver;
         } else if (strcmp(key, "files") == 0) {
             if (!pt_json_consume(&cur, '[')) {
-                pt_svc_free_manifest(out_manifest);
-                return NO;
+                goto fail;
             }
             if (!pt_json_consume(&cur, ']')) {
+                BOOL files_closed = NO;
                 while (cur.pos < cur.len) {
-                    if (!pt_json_parse_file_object(&cur, out_manifest)) {
-                        pt_svc_free_manifest(out_manifest);
-                        return NO;
+                    if (!pt_json_parse_file_object(&cur, out_manifest) ||
+                        !pt_json_next_or_close(&cur, ']', &files_closed)) {
+                        goto fail;
                     }
-                    if (pt_json_consume(&cur, ',')) {
-                        continue;
+                    if (files_closed) {
+                        break;
                     }
-                    if (!pt_json_consume(&cur, ']')) {
-                        pt_svc_free_manifest(out_manifest);
-                        return NO;
-                    }
-                    break;
+                }
+                if (!files_closed) {
+                    goto fail;
                 }
             }
-        } else {
-            if (!pt_json_skip_value(&cur, 1U)) {
-                pt_svc_free_manifest(out_manifest);
-                return NO;
-            }
+        } else if (!pt_json_skip_value(&cur, 1U)) {
+            goto fail;
         }
-        if (pt_json_consume(&cur, ',')) {
-            continue;
+        if (!pt_json_next_or_close(&cur, '}', &closed)) {
+            goto fail;
         }
-        if (!pt_json_consume(&cur, '}')) {
-            pt_svc_free_manifest(out_manifest);
-            return NO;
+        if (closed) {
+            break;
         }
-        break;
     }
-
-    if (out_manifest->schema_version < 1 || out_manifest->schema_version > 2 ||
+    if (!closed || out_manifest->schema_version < 1 || out_manifest->schema_version > 2 ||
         out_manifest->file_count == 0 || out_manifest->total_sites == 0) {
-        pt_svc_free_manifest(out_manifest);
-        return NO;
+        goto fail;
     }
     return YES;
+fail:
+    pt_svc_free_manifest(out_manifest);
+    return NO;
 }
 
 static BOOL pt_svc_resolve_manifest_path(char *out_path, size_t out_size) {
@@ -1113,17 +1104,22 @@ static uint64_t pt_svc_get_text_segment_vmsize(const struct mach_header *mh) {
     return 0;
 }
 
-static void pt_svc_insert_pc_locked(uintptr_t pc) {
+static inline size_t pt_svc_lower_bound_pc(const uintptr_t *pcs, size_t count, uintptr_t target) {
     size_t lo = 0;
-    size_t hi = s_registered_pc_count;
+    size_t hi = count;
     while (lo < hi) {
         size_t mid = lo + ((hi - lo) / 2U);
-        if (s_registered_pcs[mid] < pc) {
+        if (pcs[mid] < target) {
             lo = mid + 1U;
         } else {
             hi = mid;
         }
     }
+    return lo;
+}
+
+static void pt_svc_insert_pc_locked(uintptr_t pc) {
+    size_t lo = pt_svc_lower_bound_pc(s_registered_pcs, s_registered_pc_count, pc);
     if (lo < s_registered_pc_count && s_registered_pcs[lo] == pc) {
         return;
     }
@@ -1207,7 +1203,7 @@ static void pt_svc_on_dyld_image_added(const struct mach_header *mh, intptr_t vm
     os_unfair_lock_lock(&s_svc_sites_lock);
     for (size_t i = 0; i < mfile->vm_offset_count; i++) {
         uint64_t off = mfile->vm_offsets[i];
-        if (off < sizeof(struct mach_header_64) || off + 4ULL > text_vmsize) {
+        if (off < sizeof(struct mach_header_64) || off > text_vmsize - 4ULL || (off & 3ULL) != 0ULL) {
             continue;
         }
         uintptr_t pc = mh_base + (uintptr_t)off;
@@ -1220,8 +1216,6 @@ static void pt_svc_on_dyld_image_added(const struct mach_header *mh, intptr_t vm
     }
     if (added) {
         if (s_registered_pc_count > 0) {
-            atomic_store_explicit(&s_svc_min_pc, s_registered_pcs[0], memory_order_release);
-            atomic_store_explicit(&s_svc_max_pc, s_registered_pcs[s_registered_pc_count - 1U], memory_order_release);
             size_t snap_bytes = s_registered_pc_count * sizeof(uintptr_t);
             uintptr_t *snap_buf = (uintptr_t *)malloc(snap_bytes);
             if (snap_buf != NULL) {
@@ -1242,6 +1236,9 @@ static void pt_svc_on_dyld_image_added(const struct mach_header *mh, intptr_t vm
 }
 
 static inline const pt_svc_pc_snapshot_t *pt_svc_load_active_snapshot(void) {
+    if (!atomic_load_explicit(&s_svc_has_registered_sites, memory_order_acquire)) {
+        return NULL;
+    }
     const pt_svc_pc_snapshot_t *snap = atomic_load_explicit(&s_svc_active_snapshot, memory_order_acquire);
     if (snap == NULL || snap->pcs == NULL || snap->count == 0) {
         return NULL;
@@ -1251,8 +1248,7 @@ static inline const pt_svc_pc_snapshot_t *pt_svc_load_active_snapshot(void) {
 
 __attribute__((visibility("hidden")))
 BOOL pt_svc_range_overlaps_patched_site(uintptr_t addr, size_t len) {
-    if (!atomic_load_explicit(&s_svc_has_registered_sites, memory_order_acquire) ||
-        addr == 0 || len == 0) {
+    if (addr == 0 || len == 0) {
         return NO;
     }
     const pt_svc_pc_snapshot_t *snap = pt_svc_load_active_snapshot();
@@ -1269,17 +1265,7 @@ BOOL pt_svc_range_overlaps_patched_site(uintptr_t addr, size_t len) {
     if (end <= min_pc || addr >= max_end) {
         return NO;
     }
-    size_t lo = 0;
-    size_t hi = snap->count;
-    uintptr_t first_target = (addr >= 3U) ? (addr - 3U) : 0U;
-    while (lo < hi) {
-        size_t mid = lo + ((hi - lo) / 2U);
-        if (snap->pcs[mid] < first_target) {
-            lo = mid + 1U;
-        } else {
-            hi = mid;
-        }
-    }
+    size_t lo = pt_svc_lower_bound_pc(snap->pcs, snap->count, (addr >= 3U) ? (addr - 3U) : 0U);
     if (lo < snap->count) {
         uintptr_t site_start = snap->pcs[lo];
         uintptr_t site_end = (site_start <= UINTPTR_MAX - 4U) ? (site_start + 4U) : UINTPTR_MAX;
@@ -1291,37 +1277,17 @@ BOOL pt_svc_range_overlaps_patched_site(uintptr_t addr, size_t len) {
 }
 
 static BOOL pt_svc_is_registered_pc(uintptr_t pc) {
-    if (!atomic_load_explicit(&s_svc_has_registered_sites, memory_order_acquire)) {
-        return NO;
-    }
     const pt_svc_pc_snapshot_t *snap = pt_svc_load_active_snapshot();
-    if (snap == NULL) {
+    if (snap == NULL || pc < snap->min_pc || pc > snap->max_pc) {
         return NO;
     }
-    if (pc < snap->min_pc || pc > snap->max_pc) {
-        return NO;
-    }
-    size_t lo = 0;
-    size_t hi = snap->count;
-    while (lo < hi) {
-        size_t mid = lo + ((hi - lo) / 2U);
-        uintptr_t cur = snap->pcs[mid];
-        if (cur == pc) {
-            return YES;
-        }
-        if (cur < pc) {
-            lo = mid + 1U;
-        } else {
-            hi = mid;
-        }
-    }
-    return NO;
+    size_t lo = pt_svc_lower_bound_pc(snap->pcs, snap->count, pc);
+    return (lo < snap->count && snap->pcs[lo] == pc);
 }
 
 __attribute__((visibility("hidden")))
 void pt_svc_restore_patched_bytes_in_buffer(uintptr_t read_start, uint8_t *dst, size_t copied) {
-    if (!atomic_load_explicit(&s_svc_has_registered_sites, memory_order_acquire) ||
-        dst == NULL || copied == 0 || read_start > UINTPTR_MAX - copied) {
+    if (dst == NULL || copied == 0 || read_start > UINTPTR_MAX - copied) {
         return;
     }
     const pt_svc_pc_snapshot_t *snap = pt_svc_load_active_snapshot();
@@ -1335,17 +1301,7 @@ void pt_svc_restore_patched_bytes_in_buffer(uintptr_t read_start, uint8_t *dst, 
         return;
     }
 
-    size_t lo = 0;
-    size_t hi = snap->count;
-    uintptr_t first_target = (read_start >= 3U) ? (read_start - 3U) : 0U;
-    while (lo < hi) {
-        size_t mid = lo + ((hi - lo) / 2U);
-        if (snap->pcs[mid] < first_target) {
-            lo = mid + 1U;
-        } else {
-            hi = mid;
-        }
-    }
+    size_t lo = pt_svc_lower_bound_pc(snap->pcs, snap->count, (read_start >= 3U) ? (read_start - 3U) : 0U);
     for (size_t i = lo; i < snap->count; i++) {
         uintptr_t site_start = snap->pcs[i];
         if (site_start >= read_end) {
@@ -1376,15 +1332,22 @@ __asm__(
     "    br x17\n"
 );
 
+static inline void pt_svc_set_signed_pc(arm_thread_state64_t *state, uintptr_t pc, BOOL stripFirst) {
+#if __has_feature(ptrauth_calls)
+    void *raw_pc = stripFirst
+        ? ptrauth_strip((void *)pc, ptrauth_key_function_pointer)
+        : (void *)pc;
+    void *pc_fptr = ptrauth_sign_unauthenticated(raw_pc, ptrauth_key_function_pointer, 0);
+#else
+    (void)stripFirst;
+    void *pc_fptr = (void *)pc;
+#endif
+    arm_thread_state64_set_pc_fptr(*state, pc_fptr);
+}
+
 static inline void pt_svc_redirect_state_to_trampoline(arm_thread_state64_t *state, uintptr_t return_pc) {
     PT_TS_X(*state)[17] = (uint64_t)return_pc;
-#if __has_feature(ptrauth_calls)
-    void *raw_tramp = ptrauth_strip((void *)&pt_svc_passthrough_trampoline, ptrauth_key_function_pointer);
-    void *tramp_fptr = ptrauth_sign_unauthenticated(raw_tramp, ptrauth_key_function_pointer, 0);
-#else
-    void *tramp_fptr = (void *)&pt_svc_passthrough_trampoline;
-#endif
-    arm_thread_state64_set_pc_fptr(*state, tramp_fptr);
+    pt_svc_set_signed_pc(state, (uintptr_t)&pt_svc_passthrough_trampoline, YES);
 }
 
 static BOOL pt_svc_bsd_syscall_may_block(int sys_num) {
@@ -1441,57 +1404,102 @@ typedef struct {
 #define MACH64_MSG_VECTOR 0x0000000100000000ULL
 #endif
 
+typedef struct {
+    BOOL sending;
+    BOOL receiving;
+    void *send_buf;
+    mach_msg_size_t send_size;
+    void *rcv_buf;
+    size_t rcv_cap;
+    mach_port_t rcv_name;
+    mach_msg_bits_t bits;
+    mach_port_t remote_port;
+    mach_port_t local_port;
+    int parsed_id;
+} pt_svc_mach_msg2_decoded_t;
+
+static void pt_svc_decode_mach_msg2(const uint64_t in_x[8], pt_svc_mach_msg2_decoded_t *out) {
+    memset(out, 0, sizeof(*out));
+    void *data = (void *)(uintptr_t)in_x[0];
+    uint64_t option64 = in_x[1];
+    BOOL is_vector = (option64 & MACH64_MSG_VECTOR) != 0;
+    out->sending = (option64 & MACH_SEND_MSG) != 0;
+    out->receiving = (option64 & MACH_RCV_MSG) != 0;
+    out->send_buf = data;
+    out->send_size = (mach_msg_size_t)(in_x[2] >> 32);
+    out->rcv_buf = data;
+    out->rcv_cap = (size_t)(uint32_t)(in_x[6] & 0xFFFFFFFFULL);
+    out->rcv_name = (mach_port_t)(in_x[5] >> 32);
+    if (is_vector) {
+        uint32_t vec_count = (uint32_t)(in_x[2] >> 32);
+        if (vec_count == 0U) {
+            out->sending = NO;
+            out->receiving = NO;
+            out->send_buf = NULL;
+            out->rcv_buf = NULL;
+            out->rcv_cap = 0;
+            return;
+        }
+        const pt_svc_mach_msg_vector_t *vec = (const pt_svc_mach_msg_vector_t *)data;
+        uint64_t send_addr = vec[0].msgv_data;
+        uint64_t rcv_addr = (vec[0].msgv_rcv_addr != 0) ? vec[0].msgv_rcv_addr : vec[0].msgv_data;
+        out->send_buf = (send_addr != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)send_addr))
+            ? (void *)(uintptr_t)send_addr
+            : NULL;
+        out->send_size = vec[0].msgv_send_size;
+        out->rcv_buf = (rcv_addr != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)rcv_addr))
+            ? (void *)(uintptr_t)rcv_addr
+            : NULL;
+        out->rcv_cap = (size_t)vec[0].msgv_rcv_size;
+        if (out->send_buf == NULL) {
+            out->sending = NO;
+        }
+        if (out->rcv_buf == NULL) {
+            out->receiving = NO;
+        }
+    }
+    const mach_msg_header_t *hdr = (const mach_msg_header_t *)out->send_buf;
+    out->bits = (mach_msg_bits_t)(in_x[2] & 0xFFFFFFFFU);
+    out->remote_port = (mach_port_t)(in_x[3] & 0xFFFFFFFFU);
+    out->local_port = (mach_port_t)(in_x[3] >> 32);
+    out->parsed_id = (int)(in_x[4] >> 32);
+    if (out->sending && hdr != NULL) {
+        if (out->send_size == 0) {
+            out->send_size = hdr->msgh_size;
+        }
+        if (out->parsed_id == 0) {
+            out->parsed_id = hdr->msgh_id;
+        }
+        if (out->local_port == MACH_PORT_NULL) {
+            out->local_port = hdr->msgh_local_port;
+        }
+    }
+}
+
 static BOOL pt_svc_mach_trap_needs_mig_interception(int64_t x16, const uint64_t in_x[8]) {
     if ((x16 != -31 && x16 != -32 && x16 != -47) ||
         in_x[0] == 0 ||
         !pt_is_valid_user_pointer((const void *)(uintptr_t)in_x[0])) {
         return NO;
     }
-    const mach_msg_header_t *hdr = (const mach_msg_header_t *)(uintptr_t)in_x[0];
     if (x16 == -31 || x16 == -32) {
+        const mach_msg_header_t *hdr = (const mach_msg_header_t *)(uintptr_t)in_x[0];
         mach_msg_option_t option = (mach_msg_option_t)in_x[1];
         mach_port_t rcv_name = (mach_port_t)in_x[4];
-        BOOL sending = (option & MACH_SEND_MSG) != 0;
-        BOOL receiving = (option & MACH_RCV_MSG) != 0;
-        if (sending && pt_mig_is_tracked_req_id(hdr->msgh_id)) {
+        if ((option & MACH_SEND_MSG) != 0 && pt_mig_is_tracked_req_id(hdr->msgh_id)) {
             return YES;
         }
-        if (receiving && pt_mig_has_pending_reply_port(rcv_name)) {
+        if ((option & MACH_RCV_MSG) != 0 && pt_mig_has_pending_reply_port(rcv_name)) {
             return YES;
         }
         return NO;
     }
-    uint64_t option64 = in_x[1];
-    bool is_vector = (option64 & MACH64_MSG_VECTOR) != 0;
-    BOOL sending = (option64 & MACH_SEND_MSG) != 0;
-    BOOL receiving = (option64 & MACH_RCV_MSG) != 0;
-    if (is_vector) {
-        uint32_t vec_count = (uint32_t)(in_x[2] >> 32);
-        if (vec_count == 0U) {
-            return NO;
-        }
-        const pt_svc_mach_msg_vector_t *vec = (const pt_svc_mach_msg_vector_t *)(uintptr_t)in_x[0];
-        uint64_t send_addr = vec[0].msgv_data;
-        uint64_t rcv_addr = (vec[0].msgv_rcv_addr != 0) ? vec[0].msgv_rcv_addr : vec[0].msgv_data;
-        if (sending && (send_addr == 0 || !pt_is_valid_user_pointer((const void *)(uintptr_t)send_addr))) {
-            sending = NO;
-        }
-        if (receiving && (rcv_addr == 0 || !pt_is_valid_user_pointer((const void *)(uintptr_t)rcv_addr))) {
-            receiving = NO;
-        }
-        hdr = (send_addr != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)send_addr))
-            ? (const mach_msg_header_t *)(uintptr_t)send_addr
-            : NULL;
-    }
-    int parsed_id = (int)(in_x[4] >> 32);
-    if (parsed_id == 0 && sending && hdr != NULL) {
-        parsed_id = hdr->msgh_id;
-    }
-    mach_port_t rcv_name = (mach_port_t)(in_x[5] >> 32);
-    if (sending && hdr != NULL && pt_mig_is_tracked_req_id(parsed_id)) {
+    pt_svc_mach_msg2_decoded_t d;
+    pt_svc_decode_mach_msg2(in_x, &d);
+    if (d.sending && d.send_buf != NULL && pt_mig_is_tracked_req_id(d.parsed_id)) {
         return YES;
     }
-    if (receiving && pt_mig_has_pending_reply_port(rcv_name)) {
+    if (d.receiving && pt_mig_has_pending_reply_port(d.rcv_name)) {
         return YES;
     }
     return NO;
@@ -1571,12 +1579,13 @@ typedef struct {
 #pragma pack(pop)
 
 static void pt_svc_dealloc_req_ports(mach_port_t thread_port, mach_port_t task_port) {
-    if (MACH_PORT_VALID(thread_port)) {
-        (void)mach_port_deallocate(mach_task_self(), thread_port);
-    }
-    if (MACH_PORT_VALID(task_port)) {
-        (void)mach_port_deallocate(mach_task_self(), task_port);
-    }
+    pt_svc_release_send_right(thread_port);
+    pt_svc_release_send_right(task_port);
+}
+
+static inline void pt_buf_append(uint8_t *dst, size_t *pos, const void *src, size_t len) {
+    memcpy(dst + *pos, src, len);
+    *pos += len;
 }
 
 static kern_return_t pt_svc_forward_mach_exc_64(mach_port_t dest_port,
@@ -1656,40 +1665,29 @@ static kern_return_t pt_svc_forward_mach_exc_64(mach_port_t dest_port,
             .disposition = MACH_MSG_TYPE_COPY_SEND,
             .type = MACH_MSG_PORT_DESCRIPTOR
         };
-        memcpy(io_buf.bytes + pos, &body, sizeof(body));
-        pos += sizeof(body);
-        memcpy(io_buf.bytes + pos, &tdesc, sizeof(tdesc));
-        pos += sizeof(tdesc);
-        memcpy(io_buf.bytes + pos, &kdesc, sizeof(kdesc));
-        pos += sizeof(kdesc);
+        pt_buf_append(io_buf.bytes, &pos, &body, sizeof(body));
+        pt_buf_append(io_buf.bytes, &pos, &tdesc, sizeof(tdesc));
+        pt_buf_append(io_buf.bytes, &pos, &kdesc, sizeof(kdesc));
     }
 
     NDR_record_t ndr = NDR_record;
-    memcpy(io_buf.bytes + pos, &ndr, sizeof(ndr));
-    pos += sizeof(ndr);
-    memcpy(io_buf.bytes + pos, &exception, sizeof(exception));
-    pos += sizeof(exception);
-    memcpy(io_buf.bytes + pos, &codeCnt, sizeof(codeCnt));
-    pos += sizeof(codeCnt);
+    pt_buf_append(io_buf.bytes, &pos, &ndr, sizeof(ndr));
+    pt_buf_append(io_buf.bytes, &pos, &exception, sizeof(exception));
+    pt_buf_append(io_buf.bytes, &pos, &codeCnt, sizeof(codeCnt));
     if (codeCnt > 0U && code != NULL) {
-        size_t cb = (size_t)codeCnt * sizeof(int64_t);
-        memcpy(io_buf.bytes + pos, code, cb);
-        pos += cb;
+        pt_buf_append(io_buf.bytes, &pos, code, (size_t)codeCnt * sizeof(int64_t));
     }
     if (has_state) {
         int flv = (inout_flavor != NULL) ? *inout_flavor : 0;
-        memcpy(io_buf.bytes + pos, &flv, sizeof(flv));
-        pos += sizeof(flv);
-        memcpy(io_buf.bytes + pos, &old_stateCnt, sizeof(old_stateCnt));
-        pos += sizeof(old_stateCnt);
+        pt_buf_append(io_buf.bytes, &pos, &flv, sizeof(flv));
+        pt_buf_append(io_buf.bytes, &pos, &old_stateCnt, sizeof(old_stateCnt));
         if (old_stateCnt > 0U && old_state != NULL) {
             size_t sb = (size_t)old_stateCnt * sizeof(natural_t);
             if (pos + sb > sizeof(io_buf.bytes)) {
                 (void)mach_port_mod_refs(mach_task_self(), reply_port, MACH_PORT_RIGHT_RECEIVE, -1);
                 return MIG_ARRAY_TOO_LARGE;
             }
-            memcpy(io_buf.bytes + pos, old_state, sb);
-            pos += sb;
+            pt_buf_append(io_buf.bytes, &pos, old_state, sb);
         }
     }
 
@@ -1739,6 +1737,14 @@ static kern_return_t pt_svc_forward_mach_exc_64(mach_port_t dest_port,
     return KERN_SUCCESS;
 }
 
+static inline BOOL pt_svc_is_none_flavor(int flavor) {
+#ifdef THREAD_STATE_NONE
+    return (flavor == THREAD_STATE_NONE);
+#else
+    return (flavor == 13);
+#endif
+}
+
 static BOOL pt_svc_forward_to_saved_bp_handler(const pt_svc_saved_exc_handler_t *saved,
                                                mach_port_t thread_port,
                                                mach_port_t task_port,
@@ -1774,12 +1780,7 @@ static BOOL pt_svc_forward_to_saved_bp_handler(const pt_svc_saved_exc_handler_t 
                 memcpy(fwd_old_state, req_old_state_bytes, (size_t)fwd_old_cnt * sizeof(natural_t));
             }
         } else {
-#ifdef THREAD_STATE_NONE
-            BOOL is_none_flavor = (fwd_flavor == THREAD_STATE_NONE);
-#else
-            BOOL is_none_flavor = (fwd_flavor == 13);
-#endif
-            if (!is_none_flavor && MACH_PORT_VALID(thread_port)) {
+            if (!pt_svc_is_none_flavor(fwd_flavor) && MACH_PORT_VALID(thread_port)) {
                 fwd_old_cnt = 1296U;
                 if (pt_orig_thread_get_state(thread_port, fwd_flavor, (thread_state_t)fwd_old_state, &fwd_old_cnt) != KERN_SUCCESS) {
                     return NO;
@@ -1849,12 +1850,7 @@ static BOOL pt_svc_forward_to_saved_bp_handler(const pt_svc_saved_exc_handler_t 
         reply->new_stateCnt = fwd_new_cnt;
         memcpy(reply->new_state, fwd_new_state, (size_t)fwd_new_cnt * sizeof(natural_t));
     } else {
-#ifdef THREAD_STATE_NONE
-        BOOL is_none_out = (fwd_flavor == THREAD_STATE_NONE);
-#else
-        BOOL is_none_out = (fwd_flavor == 13);
-#endif
-        if (base_beh != EXCEPTION_DEFAULT && !is_none_out && fwd_new_cnt > 0U && MACH_PORT_VALID(thread_port)) {
+        if (base_beh != EXCEPTION_DEFAULT && !pt_svc_is_none_flavor(fwd_flavor) && fwd_new_cnt > 0U && MACH_PORT_VALID(thread_port)) {
             (void)thread_set_state(thread_port, fwd_flavor, (thread_state_t)fwd_new_state, fwd_new_cnt);
         }
         mach_msg_type_number_t cur_cnt = ARM_THREAD_STATE64_COUNT;
@@ -1892,6 +1888,45 @@ static inline void pt_svc_load_sp_args(const arm_thread_state64_t *state, uint64
     }
 }
 
+static BOOL pt_svc_parse_exc_req_state(const pt_mach_exc_req_t *req,
+                                       int *out_flavor,
+                                       mach_msg_type_number_t *out_stateCnt,
+                                       const uint8_t **out_state_bytes,
+                                       arm_thread_state64_t *out_state,
+                                       kern_return_t *out_err) {
+    if (req == NULL || req->Head.msgh_id != 2407) {
+        if (out_err != NULL) *out_err = MIG_BAD_ID;
+        return NO;
+    }
+    size_t req_prefix = offsetof(pt_mach_exc_req_t, code);
+    if (req->Head.msgh_size < req_prefix || req->codeCnt > 2U) {
+        if (out_err != NULL) *out_err = MIG_BAD_ARGUMENTS;
+        return NO;
+    }
+    size_t tail_off = req_prefix + (size_t)req->codeCnt * sizeof(int64_t);
+    size_t min_tail = sizeof(int) + sizeof(mach_msg_type_number_t);
+    if (req->Head.msgh_size < tail_off + min_tail) {
+        if (out_err != NULL) *out_err = MIG_BAD_ARGUMENTS;
+        return NO;
+    }
+    const uint8_t *tail = (const uint8_t *)req + tail_off;
+    int flavor = 0;
+    mach_msg_type_number_t old_stateCnt = 0;
+    memcpy(&flavor, tail, sizeof(flavor));
+    memcpy(&old_stateCnt, tail + sizeof(flavor), sizeof(old_stateCnt));
+    if (flavor != ARM_THREAD_STATE64 || old_stateCnt < ARM_THREAD_STATE64_COUNT ||
+        old_stateCnt > 1296U ||
+        req->Head.msgh_size < tail_off + min_tail + (size_t)old_stateCnt * sizeof(natural_t)) {
+        if (out_err != NULL) *out_err = KERN_FAILURE;
+        return NO;
+    }
+    if (out_flavor != NULL) *out_flavor = flavor;
+    if (out_stateCnt != NULL) *out_stateCnt = old_stateCnt;
+    if (out_state_bytes != NULL) *out_state_bytes = tail + min_tail;
+    if (out_state != NULL) memcpy(out_state, tail + min_tail, sizeof(*out_state));
+    return YES;
+}
+
 static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_exc_reply_t *reply) {
     memset(reply, 0, offsetof(pt_mach_exc_reply_t, new_state));
     reply->Head.msgh_bits = MACH_MSGH_BITS(MACH_MSGH_BITS_REMOTE(req->Head.msgh_bits), 0);
@@ -1918,53 +1953,26 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
         }
     }
 
-    if (req->Head.msgh_id != 2407) {
-        pt_svc_dealloc_req_ports(req_thread, req_task);
-        reply->RetCode = MIG_BAD_ID;
-        return YES;
-    }
-
-    size_t req_prefix = offsetof(pt_mach_exc_req_t, code);
-    if (req->Head.msgh_size < req_prefix || req->codeCnt > 2U) {
-        pt_svc_dealloc_req_ports(req_thread, req_task);
-        reply->RetCode = MIG_BAD_ARGUMENTS;
-        return YES;
-    }
-    size_t code_bytes = (size_t)req->codeCnt * sizeof(int64_t);
-    size_t tail_off = req_prefix + code_bytes;
-    size_t min_tail = sizeof(int) + sizeof(mach_msg_type_number_t);
-    if (req->Head.msgh_size < tail_off + min_tail) {
-        pt_svc_dealloc_req_ports(req_thread, req_task);
-        reply->RetCode = MIG_BAD_ARGUMENTS;
-        return YES;
-    }
-
-    const uint8_t *tail = (const uint8_t *)req + tail_off;
     int flavor = 0;
     mach_msg_type_number_t old_stateCnt = 0;
-    memcpy(&flavor, tail, sizeof(flavor));
-    memcpy(&old_stateCnt, tail + sizeof(flavor), sizeof(old_stateCnt));
-
-    if (flavor != ARM_THREAD_STATE64 || old_stateCnt < ARM_THREAD_STATE64_COUNT ||
-        old_stateCnt > 1296U ||
-        req->Head.msgh_size < tail_off + min_tail + (size_t)old_stateCnt * sizeof(natural_t)) {
+    const uint8_t *state_bytes = NULL;
+    arm_thread_state64_t state;
+    kern_return_t parse_err = KERN_FAILURE;
+    if (!pt_svc_parse_exc_req_state(req, &flavor, &old_stateCnt, &state_bytes, &state, &parse_err)) {
         pt_svc_dealloc_req_ports(req_thread, req_task);
-        reply->RetCode = KERN_FAILURE;
+        reply->RetCode = parse_err;
         return YES;
     }
-
-    arm_thread_state64_t state;
-    memcpy(&state, tail + min_tail, sizeof(state));
 
     uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(state);
     if (!pt_svc_is_registered_pc(pc)) {
         // Real debugger breakpoint / __builtin_trap / non-PlayTools brk:
         // forward cleanly to any saved thread or task breakpoint exception port first.
         mach_port_t svc_port = atomic_load_explicit(&s_svc_exc_port, memory_order_acquire);
-        pt_svc_saved_exc_handler_t saved = pt_svc_copy_retained_thread_bp(req_thread);
+        pt_svc_saved_exc_handler_t saved = pt_svc_copy_retained_bp(YES, req_thread);
         if (!saved.valid || !MACH_PORT_VALID(saved.port) || saved.port == svc_port) {
             pt_svc_release_send_right(saved.port);
-            saved = pt_svc_copy_retained_task_bp();
+            saved = pt_svc_copy_retained_bp(NO, MACH_PORT_NULL);
         }
         BOOL forwarded = NO;
         if (saved.valid && MACH_PORT_VALID(saved.port) && saved.port != svc_port) {
@@ -1975,7 +1983,7 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
                                                              req->code,
                                                              req->codeCnt,
                                                              flavor,
-                                                             tail + min_tail,
+                                                             state_bytes,
                                                              old_stateCnt,
                                                              reply);
         }
@@ -2057,7 +2065,6 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
 
             if (in_x[0] != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)in_x[0])) {
                 if (x16 == -31 || x16 == -32) {
-                    // mach_msg_trap / mach_msg_overwrite_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify[, rcv_msg, rcv_limit@[sp]])
                     mach_msg_header_t *hdr = (mach_msg_header_t *)(uintptr_t)in_x[0];
                     mach_msg_option_t option = (mach_msg_option_t)in_x[1];
                     mach_msg_size_t send_size = (mach_msg_size_t)in_x[2];
@@ -2085,69 +2092,23 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
                                                                   &mig_req_flavor,
                                                                   &mig_target_is_self);
                     }
-                } else if (x16 == -47) {
-                    // mach_msg2_trap(data, option64, bits_and_send_sz, remote_and_local, voucher_and_id, desc_and_rcv_name, rcv_size, prio_timeout)
-                    void *data = (void *)(uintptr_t)in_x[0];
-                    uint64_t option64 = in_x[1];
-                    bool is_vector = (option64 & MACH64_MSG_VECTOR) != 0;
-                    mig_sending = (option64 & MACH_SEND_MSG) != 0;
-                    mig_receiving = (option64 & MACH_RCV_MSG) != 0;
-                    void *send_buf = data;
-                    mach_msg_size_t send_size = (mach_msg_size_t)(in_x[2] >> 32);
-                    mig_rcv_buf = data;
-                    mig_rcv_cap = (size_t)(uint32_t)(in_x[6] & 0xFFFFFFFFULL);
-                    mig_rcv_name = (mach_port_t)(in_x[5] >> 32);
-                    if (is_vector) {
-                        uint32_t vec_count = (uint32_t)(in_x[2] >> 32);
-                        if (vec_count == 0U) {
-                            mig_sending = false;
-                            mig_receiving = false;
-                            send_buf = NULL;
-                            mig_rcv_buf = NULL;
-                            mig_rcv_cap = 0;
-                        } else {
-                            const pt_svc_mach_msg_vector_t *vec = (const pt_svc_mach_msg_vector_t *)data;
-                            uint64_t send_addr = vec[0].msgv_data;
-                            uint64_t rcv_addr = (vec[0].msgv_rcv_addr != 0) ? vec[0].msgv_rcv_addr : vec[0].msgv_data;
-                            send_buf = (send_addr != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)send_addr))
-                                ? (void *)(uintptr_t)send_addr
-                                : NULL;
-                            send_size = vec[0].msgv_send_size;
-                            mig_rcv_buf = (rcv_addr != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)rcv_addr))
-                                ? (void *)(uintptr_t)rcv_addr
-                                : NULL;
-                            mig_rcv_cap = (size_t)vec[0].msgv_rcv_size;
-                            if (send_buf == NULL) {
-                                mig_sending = false;
-                            }
-                            if (mig_rcv_buf == NULL) {
-                                mig_receiving = false;
-                            }
-                        }
-                    }
-                    if (mig_sending && send_buf != NULL) {
-                        const mach_msg_header_t *hdr = (const mach_msg_header_t *)send_buf;
-                        mach_msg_bits_t bits = (mach_msg_bits_t)(in_x[2] & 0xFFFFFFFFU);
-                        if (send_size == 0) {
-                            send_size = hdr->msgh_size;
-                        }
-                        mach_port_t remote_port = (mach_port_t)(in_x[3] & 0xFFFFFFFFU);
-                        mach_port_t local_port = (mach_port_t)(in_x[3] >> 32);
-                        int parsed_id = (int)(in_x[4] >> 32);
-                        if (parsed_id == 0) {
-                            parsed_id = hdr->msgh_id;
-                        }
-                        if (local_port == MACH_PORT_NULL) {
-                            local_port = hdr->msgh_local_port;
-                        }
-                        mig_req_id = parsed_id;
-                        mig_reply_port = local_port;
-                        mig_had_req = pt_mig_prepare_trap_request(send_buf,
-                                                                  bits,
-                                                                  send_size,
-                                                                  remote_port,
-                                                                  local_port,
-                                                                  parsed_id,
+                } else {
+                    pt_svc_mach_msg2_decoded_t d;
+                    pt_svc_decode_mach_msg2(in_x, &d);
+                    mig_sending = d.sending;
+                    mig_receiving = d.receiving;
+                    mig_rcv_buf = d.rcv_buf;
+                    mig_rcv_cap = d.rcv_cap;
+                    mig_rcv_name = d.rcv_name;
+                    if (mig_sending && d.send_buf != NULL) {
+                        mig_req_id = d.parsed_id;
+                        mig_reply_port = d.local_port;
+                        mig_had_req = pt_mig_prepare_trap_request(d.send_buf,
+                                                                  d.bits,
+                                                                  d.send_size,
+                                                                  d.remote_port,
+                                                                  d.local_port,
+                                                                  d.parsed_id,
                                                                   mig_receiving,
                                                                   &mig_req_flavor,
                                                                   &mig_target_is_self);
@@ -2186,13 +2147,6 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
                                          mig_reply_port,
                                          (kern_return_t)(int32_t)out_x[0],
                                          (const void *)pc);
-            }
-            if (x16 >= 0) {
-                if (carry) {
-                    PT_TS_CPSR(state) |= PT_ARM64_CPSR_C;
-                } else {
-                    PT_TS_CPSR(state) &= ~PT_ARM64_CPSR_C;
-                }
             }
         }
     } else {
@@ -2250,13 +2204,7 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
     }
 
     if (!redirected_to_trampoline) {
-        uintptr_t next_pc = pc + 4U;
-#if __has_feature(ptrauth_calls)
-        void *next_fptr = ptrauth_sign_unauthenticated((void *)next_pc, ptrauth_key_function_pointer, 0);
-#else
-        void *next_fptr = (void *)next_pc;
-#endif
-        arm_thread_state64_set_pc_fptr(state, next_fptr);
+        pt_svc_set_signed_pc(&state, pc + 4U, NO);
     }
 
     reply->RetCode = KERN_SUCCESS;
@@ -2266,7 +2214,7 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
     size_t reply_state_bytes = (size_t)old_stateCnt * sizeof(natural_t);
     if (reply_state_bytes > sizeof(state)) {
         memcpy((uint8_t *)reply->new_state + sizeof(state),
-               tail + min_tail + sizeof(state),
+               state_bytes + sizeof(state),
                reply_state_bytes - sizeof(state));
     }
     reply->Head.msgh_size = (mach_msg_size_t)(offsetof(pt_mach_exc_reply_t, new_state) +
@@ -2275,31 +2223,10 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
 }
 
 static BOOL pt_svc_req_needs_worker(const pt_mach_exc_req_t *req) {
-    if (req == NULL || req->Head.msgh_id != 2407) {
-        return NO;
-    }
-    size_t req_prefix = offsetof(pt_mach_exc_req_t, code);
-    if (req->Head.msgh_size < req_prefix || req->codeCnt > 2U) {
-        return NO;
-    }
-    size_t code_bytes = (size_t)req->codeCnt * sizeof(int64_t);
-    size_t tail_off = req_prefix + code_bytes;
-    size_t min_tail = sizeof(int) + sizeof(mach_msg_type_number_t);
-    if (req->Head.msgh_size < tail_off + min_tail) {
-        return NO;
-    }
-    const uint8_t *tail = (const uint8_t *)req + tail_off;
-    int flavor = 0;
-    mach_msg_type_number_t old_stateCnt = 0;
-    memcpy(&flavor, tail, sizeof(flavor));
-    memcpy(&old_stateCnt, tail + sizeof(flavor), sizeof(old_stateCnt));
-    if (flavor != ARM_THREAD_STATE64 || old_stateCnt < ARM_THREAD_STATE64_COUNT ||
-        old_stateCnt > 1296U ||
-        req->Head.msgh_size < tail_off + min_tail + (size_t)old_stateCnt * sizeof(natural_t)) {
-        return NO;
-    }
     arm_thread_state64_t state;
-    memcpy(&state, tail + min_tail, sizeof(state));
+    if (!pt_svc_parse_exc_req_state(req, NULL, NULL, NULL, &state, NULL)) {
+        return NO;
+    }
     uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(state);
     if (!pt_svc_is_registered_pc(pc)) {
         return YES;
@@ -2533,33 +2460,151 @@ static BOOL pt_svc_install_exception_handler(void) {
 
 // MARK: - Exception Port Preservation Interposers
 
-static kern_return_t pt_task_set_exception_ports(task_t task,
+static kern_return_t pt_svc_set_exc_ports_impl(BOOL is_thread,
+                                                 mach_port_t target,
                                                  exception_mask_t exception_mask,
                                                  mach_port_t new_port,
                                                  exception_behavior_t behavior,
-                                                 thread_state_flavor_t new_flavor) {
+                                                 thread_state_flavor_t new_flavor,
+                                                 const void *caller) {
     if (atomic_load_explicit(&s_svc_interceptor_active, memory_order_acquire) &&
-        task == mach_task_self() &&
+        (is_thread || target == mach_task_self()) &&
         (exception_mask & EXC_MASK_BREAKPOINT) != 0 &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !pt_is_effective_system_or_playtools_caller(caller)) {
         mach_port_t retained_new = pt_svc_retain_send_right(new_port);
         if (MACH_PORT_VALID(new_port) && !MACH_PORT_VALID(retained_new)) {
             return KERN_INVALID_RIGHT;
         }
         exception_mask_t filtered = exception_mask & ~((exception_mask_t)EXC_MASK_BREAKPOINT);
         if (filtered != 0) {
-            kern_return_t kr = pt_orig_task_set_exception_ports(task, filtered, new_port, behavior, new_flavor);
+            kern_return_t kr = is_thread
+                ? pt_orig_thread_set_exception_ports(target, filtered, new_port, behavior, new_flavor)
+                : pt_orig_task_set_exception_ports(target, filtered, new_port, behavior, new_flavor);
             if (kr != KERN_SUCCESS) {
                 pt_svc_release_send_right(retained_new);
                 return kr;
             }
         }
-        os_unfair_lock_lock(&s_svc_exc_snapshot_lock);
-        pt_svc_swap_saved_slot_locked(&s_saved_task_bp_handler, exception_mask, retained_new, behavior, new_flavor, NULL);
-        os_unfair_lock_unlock(&s_svc_exc_snapshot_lock);
+        pt_svc_update_saved_bp(is_thread, target, exception_mask, retained_new, behavior, new_flavor, NULL);
         return KERN_SUCCESS;
     }
-    return pt_orig_task_set_exception_ports(task, exception_mask, new_port, behavior, new_flavor);
+    return is_thread
+        ? pt_orig_thread_set_exception_ports(target, exception_mask, new_port, behavior, new_flavor)
+        : pt_orig_task_set_exception_ports(target, exception_mask, new_port, behavior, new_flavor);
+}
+
+static kern_return_t pt_svc_swap_exc_ports_impl(BOOL is_thread,
+                                                  mach_port_t target,
+                                                  exception_mask_t exception_mask,
+                                                  mach_port_t new_port,
+                                                  exception_behavior_t behavior,
+                                                  thread_state_flavor_t new_flavor,
+                                                  exception_mask_array_t masks,
+                                                  mach_msg_type_number_t *masksCnt,
+                                                  exception_handler_array_t old_handlers,
+                                                  exception_behavior_array_t old_behaviors,
+                                                  exception_flavor_array_t old_flavors,
+                                                  const void *caller) {
+    if (atomic_load_explicit(&s_svc_interceptor_active, memory_order_acquire) &&
+        (is_thread || target == mach_task_self()) &&
+        (exception_mask & EXC_MASK_BREAKPOINT) != 0 &&
+        !pt_is_effective_system_or_playtools_caller(caller)) {
+        BOOL has_out_arrays = (masks != NULL && masksCnt != NULL &&
+                               old_handlers != NULL && old_behaviors != NULL && old_flavors != NULL);
+        mach_msg_type_number_t caller_capacity = (masksCnt != NULL) ? *masksCnt : 0;
+        mach_port_t retained_new = pt_svc_retain_send_right(new_port);
+        if (MACH_PORT_VALID(new_port) && !MACH_PORT_VALID(retained_new)) {
+            return KERN_INVALID_RIGHT;
+        }
+        pt_svc_local_exc_ports_t local = {0};
+        local.count = EXC_TYPES_COUNT;
+        exception_mask_t filtered = exception_mask & ~((exception_mask_t)EXC_MASK_BREAKPOINT);
+        if (filtered != 0) {
+            exception_mask_array_t om = has_out_arrays ? local.masks : masks;
+            mach_msg_type_number_t *oc = has_out_arrays ? &local.count : masksCnt;
+            exception_handler_array_t oh = has_out_arrays ? local.handlers : old_handlers;
+            exception_behavior_array_t ob = has_out_arrays ? local.behaviors : old_behaviors;
+            exception_flavor_array_t of = has_out_arrays ? local.flavors : old_flavors;
+            kern_return_t kr = is_thread
+                ? pt_orig_thread_swap_exception_ports(target, filtered, new_port, behavior, new_flavor, om, oc, oh, ob, of)
+                : pt_orig_task_swap_exception_ports(target, filtered, new_port, behavior, new_flavor, om, oc, oh, ob, of);
+            if (kr != KERN_SUCCESS) {
+                pt_svc_release_send_right(retained_new);
+                return kr;
+            }
+        } else {
+            local.count = 0;
+        }
+        pt_svc_saved_exc_handler_t prev_bp = {0};
+        pt_svc_update_saved_bp(is_thread, target, exception_mask, retained_new, behavior, new_flavor, &prev_bp);
+        mach_port_t svc_port = atomic_load_explicit(&s_svc_exc_port, memory_order_acquire);
+        if (has_out_arrays) {
+            pt_svc_publish_redacted_exc_ports(svc_port, YES, &prev_bp, &local, caller_capacity,
+                                              masks, masksCnt, old_handlers, old_behaviors, old_flavors);
+        } else {
+            pt_svc_redact_exc_ports_array(svc_port, YES, &prev_bp, caller_capacity,
+                                          masks, masksCnt, old_handlers, old_behaviors, old_flavors);
+        }
+        return KERN_SUCCESS;
+    }
+    return is_thread
+        ? pt_orig_thread_swap_exception_ports(target, exception_mask, new_port, behavior, new_flavor,
+                                              masks, masksCnt, old_handlers, old_behaviors, old_flavors)
+        : pt_orig_task_swap_exception_ports(target, exception_mask, new_port, behavior, new_flavor,
+                                            masks, masksCnt, old_handlers, old_behaviors, old_flavors);
+}
+
+static kern_return_t pt_svc_get_exc_ports_impl(BOOL is_thread,
+                                                 mach_port_t target,
+                                                 exception_mask_t exception_mask,
+                                                 exception_mask_array_t masks,
+                                                 mach_msg_type_number_t *masksCnt,
+                                                 exception_handler_array_t old_handlers,
+                                                 exception_behavior_array_t old_behaviors,
+                                                 exception_flavor_array_t old_flavors,
+                                                 const void *caller) {
+    BOOL should_redact = (atomic_load_explicit(&s_svc_interceptor_active, memory_order_acquire) &&
+                          !pt_is_effective_system_or_playtools_caller(caller));
+    BOOL has_out_arrays = (masks != NULL && masksCnt != NULL &&
+                           old_handlers != NULL && old_behaviors != NULL && old_flavors != NULL);
+    if (!should_redact || !has_out_arrays) {
+        return is_thread
+            ? pt_orig_thread_get_exception_ports(target, exception_mask, masks, masksCnt, old_handlers, old_behaviors, old_flavors)
+            : pt_orig_task_get_exception_ports(target, exception_mask, masks, masksCnt, old_handlers, old_behaviors, old_flavors);
+    }
+    mach_msg_type_number_t caller_capacity = *masksCnt;
+    pt_svc_local_exc_ports_t local = {0};
+    local.count = EXC_TYPES_COUNT;
+    kern_return_t kr = is_thread
+        ? pt_orig_thread_get_exception_ports(target, exception_mask, local.masks, &local.count,
+                                             local.handlers, local.behaviors, local.flavors)
+        : pt_orig_task_get_exception_ports(target, exception_mask, local.masks, &local.count,
+                                           local.handlers, local.behaviors, local.flavors);
+    if (kr == KERN_SUCCESS) {
+        mach_port_t svc_port = atomic_load_explicit(&s_svc_exc_port, memory_order_acquire);
+        pt_svc_saved_exc_handler_t saved = pt_svc_copy_retained_bp(is_thread, target);
+        BOOL inject_missing = ((is_thread || target == mach_task_self()) &&
+                               (exception_mask & (exception_mask_t)EXC_MASK_BREAKPOINT) != 0);
+        pt_svc_publish_redacted_exc_ports(svc_port, inject_missing, &saved, &local, caller_capacity,
+                                          masks, masksCnt, old_handlers, old_behaviors, old_flavors);
+    }
+    return kr;
+}
+
+static kern_return_t pt_task_set_exception_ports(task_t task,
+                                                 exception_mask_t exception_mask,
+                                                 mach_port_t new_port,
+                                                 exception_behavior_t behavior,
+                                                 thread_state_flavor_t new_flavor) {
+    return pt_svc_set_exc_ports_impl(NO, task, exception_mask, new_port, behavior, new_flavor, __builtin_return_address(0));
+}
+
+static kern_return_t pt_thread_set_exception_ports(thread_act_t thread,
+                                                   exception_mask_t exception_mask,
+                                                   mach_port_t new_port,
+                                                   exception_behavior_t behavior,
+                                                   thread_state_flavor_t new_flavor) {
+    return pt_svc_set_exc_ports_impl(YES, thread, exception_mask, new_port, behavior, new_flavor, __builtin_return_address(0));
 }
 
 static kern_return_t pt_task_swap_exception_ports(task_t task,
@@ -2572,104 +2617,8 @@ static kern_return_t pt_task_swap_exception_ports(task_t task,
                                                   exception_handler_array_t old_handlers,
                                                   exception_behavior_array_t old_behaviors,
                                                   exception_flavor_array_t old_flavors) {
-    if (atomic_load_explicit(&s_svc_interceptor_active, memory_order_acquire) &&
-        task == mach_task_self() &&
-        (exception_mask & EXC_MASK_BREAKPOINT) != 0 &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        BOOL has_out_arrays = (masks != NULL && masksCnt != NULL &&
-                               old_handlers != NULL && old_behaviors != NULL && old_flavors != NULL);
-        mach_msg_type_number_t caller_capacity = (masksCnt != NULL) ? *masksCnt : 0;
-        mach_port_t retained_new = pt_svc_retain_send_right(new_port);
-        if (MACH_PORT_VALID(new_port) && !MACH_PORT_VALID(retained_new)) {
-            return KERN_INVALID_RIGHT;
-        }
-        pt_svc_local_exc_ports_t local = {0};
-        local.count = EXC_TYPES_COUNT;
-        exception_mask_t filtered = exception_mask & ~((exception_mask_t)EXC_MASK_BREAKPOINT);
-        if (filtered != 0) {
-            kern_return_t kr = pt_orig_task_swap_exception_ports(
-                task,
-                filtered,
-                new_port,
-                behavior,
-                new_flavor,
-                has_out_arrays ? local.masks : masks,
-                has_out_arrays ? &local.count : masksCnt,
-                has_out_arrays ? local.handlers : old_handlers,
-                has_out_arrays ? local.behaviors : old_behaviors,
-                has_out_arrays ? local.flavors : old_flavors);
-            if (kr != KERN_SUCCESS) {
-                pt_svc_release_send_right(retained_new);
-                return kr;
-            }
-        } else {
-            local.count = 0;
-        }
-        pt_svc_saved_exc_handler_t prev_bp = {0};
-        os_unfair_lock_lock(&s_svc_exc_snapshot_lock);
-        pt_svc_swap_saved_slot_locked(&s_saved_task_bp_handler, exception_mask, retained_new, behavior, new_flavor, &prev_bp);
-        os_unfair_lock_unlock(&s_svc_exc_snapshot_lock);
-        mach_port_t svc_port = atomic_load_explicit(&s_svc_exc_port, memory_order_acquire);
-        if (has_out_arrays) {
-            pt_svc_publish_redacted_exc_ports(svc_port,
-                                              YES,
-                                              &prev_bp,
-                                              &local,
-                                              caller_capacity,
-                                              masks,
-                                              masksCnt,
-                                              old_handlers,
-                                              old_behaviors,
-                                              old_flavors);
-        } else {
-            pt_svc_redact_exc_ports_array(svc_port,
-                                          YES,
-                                          &prev_bp,
-                                          caller_capacity,
-                                          masks,
-                                          masksCnt,
-                                          old_handlers,
-                                          old_behaviors,
-                                          old_flavors);
-        }
-        return KERN_SUCCESS;
-    }
-    return pt_orig_task_swap_exception_ports(task,
-                                             exception_mask,
-                                             new_port,
-                                             behavior,
-                                             new_flavor,
-                                             masks,
-                                             masksCnt,
-                                             old_handlers,
-                                             old_behaviors,
-                                             old_flavors);
-}
-
-static kern_return_t pt_thread_set_exception_ports(thread_act_t thread,
-                                                   exception_mask_t exception_mask,
-                                                   mach_port_t new_port,
-                                                   exception_behavior_t behavior,
-                                                   thread_state_flavor_t new_flavor) {
-    if (atomic_load_explicit(&s_svc_interceptor_active, memory_order_acquire) &&
-        (exception_mask & EXC_MASK_BREAKPOINT) != 0 &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        mach_port_t retained_new = pt_svc_retain_send_right(new_port);
-        if (MACH_PORT_VALID(new_port) && !MACH_PORT_VALID(retained_new)) {
-            return KERN_INVALID_RIGHT;
-        }
-        exception_mask_t filtered = exception_mask & ~((exception_mask_t)EXC_MASK_BREAKPOINT);
-        if (filtered != 0) {
-            kern_return_t kr = pt_orig_thread_set_exception_ports(thread, filtered, new_port, behavior, new_flavor);
-            if (kr != KERN_SUCCESS) {
-                pt_svc_release_send_right(retained_new);
-                return kr;
-            }
-        }
-        pt_svc_update_thread_bp(thread, exception_mask, retained_new, behavior, new_flavor, NULL);
-        return KERN_SUCCESS;
-    }
-    return pt_orig_thread_set_exception_ports(thread, exception_mask, new_port, behavior, new_flavor);
+    return pt_svc_swap_exc_ports_impl(NO, task, exception_mask, new_port, behavior, new_flavor,
+                                      masks, masksCnt, old_handlers, old_behaviors, old_flavors, __builtin_return_address(0));
 }
 
 static kern_return_t pt_thread_swap_exception_ports(thread_act_t thread,
@@ -2682,75 +2631,8 @@ static kern_return_t pt_thread_swap_exception_ports(thread_act_t thread,
                                                     exception_handler_array_t old_handlers,
                                                     exception_behavior_array_t old_behaviors,
                                                     exception_flavor_array_t old_flavors) {
-    if (atomic_load_explicit(&s_svc_interceptor_active, memory_order_acquire) &&
-        (exception_mask & EXC_MASK_BREAKPOINT) != 0 &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        BOOL has_out_arrays = (masks != NULL && masksCnt != NULL &&
-                               old_handlers != NULL && old_behaviors != NULL && old_flavors != NULL);
-        mach_msg_type_number_t caller_capacity = (masksCnt != NULL) ? *masksCnt : 0;
-        mach_port_t retained_new = pt_svc_retain_send_right(new_port);
-        if (MACH_PORT_VALID(new_port) && !MACH_PORT_VALID(retained_new)) {
-            return KERN_INVALID_RIGHT;
-        }
-        pt_svc_local_exc_ports_t local = {0};
-        local.count = EXC_TYPES_COUNT;
-        exception_mask_t filtered = exception_mask & ~((exception_mask_t)EXC_MASK_BREAKPOINT);
-        if (filtered != 0) {
-            kern_return_t kr = pt_orig_thread_swap_exception_ports(
-                thread,
-                filtered,
-                new_port,
-                behavior,
-                new_flavor,
-                has_out_arrays ? local.masks : masks,
-                has_out_arrays ? &local.count : masksCnt,
-                has_out_arrays ? local.handlers : old_handlers,
-                has_out_arrays ? local.behaviors : old_behaviors,
-                has_out_arrays ? local.flavors : old_flavors);
-            if (kr != KERN_SUCCESS) {
-                pt_svc_release_send_right(retained_new);
-                return kr;
-            }
-        } else {
-            local.count = 0;
-        }
-        pt_svc_saved_exc_handler_t prev_bp = {0};
-        pt_svc_update_thread_bp(thread, exception_mask, retained_new, behavior, new_flavor, &prev_bp);
-        mach_port_t svc_port = atomic_load_explicit(&s_svc_exc_port, memory_order_acquire);
-        if (has_out_arrays) {
-            pt_svc_publish_redacted_exc_ports(svc_port,
-                                              YES,
-                                              &prev_bp,
-                                              &local,
-                                              caller_capacity,
-                                              masks,
-                                              masksCnt,
-                                              old_handlers,
-                                              old_behaviors,
-                                              old_flavors);
-        } else {
-            pt_svc_redact_exc_ports_array(svc_port,
-                                          YES,
-                                          &prev_bp,
-                                          caller_capacity,
-                                          masks,
-                                          masksCnt,
-                                          old_handlers,
-                                          old_behaviors,
-                                          old_flavors);
-        }
-        return KERN_SUCCESS;
-    }
-    return pt_orig_thread_swap_exception_ports(thread,
-                                               exception_mask,
-                                               new_port,
-                                               behavior,
-                                               new_flavor,
-                                               masks,
-                                               masksCnt,
-                                               old_handlers,
-                                               old_behaviors,
-                                               old_flavors);
+    return pt_svc_swap_exc_ports_impl(YES, thread, exception_mask, new_port, behavior, new_flavor,
+                                      masks, masksCnt, old_handlers, old_behaviors, old_flavors, __builtin_return_address(0));
 }
 
 static kern_return_t pt_task_get_exception_ports(task_t task,
@@ -2760,46 +2642,8 @@ static kern_return_t pt_task_get_exception_ports(task_t task,
                                                  exception_handler_array_t old_handlers,
                                                  exception_behavior_array_t old_behaviors,
                                                  exception_flavor_array_t old_flavors) {
-    BOOL should_redact = (atomic_load_explicit(&s_svc_interceptor_active, memory_order_acquire) &&
-                          !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
-    BOOL has_out_arrays = (masks != NULL && masksCnt != NULL &&
-                           old_handlers != NULL && old_behaviors != NULL && old_flavors != NULL);
-    if (!should_redact || !has_out_arrays) {
-        return pt_orig_task_get_exception_ports(task,
-                                                exception_mask,
-                                                masks,
-                                                masksCnt,
-                                                old_handlers,
-                                                old_behaviors,
-                                                old_flavors);
-    }
-    mach_msg_type_number_t caller_capacity = *masksCnt;
-    pt_svc_local_exc_ports_t local = {0};
-    local.count = EXC_TYPES_COUNT;
-    kern_return_t kr = pt_orig_task_get_exception_ports(task,
-                                                        exception_mask,
-                                                        local.masks,
-                                                        &local.count,
-                                                        local.handlers,
-                                                        local.behaviors,
-                                                        local.flavors);
-    if (kr == KERN_SUCCESS) {
-        mach_port_t svc_port = atomic_load_explicit(&s_svc_exc_port, memory_order_acquire);
-        pt_svc_saved_exc_handler_t saved = pt_svc_copy_retained_task_bp();
-        BOOL inject_missing = (task == mach_task_self() &&
-                               (exception_mask & (exception_mask_t)EXC_MASK_BREAKPOINT) != 0);
-        pt_svc_publish_redacted_exc_ports(svc_port,
-                                          inject_missing,
-                                          &saved,
-                                          &local,
-                                          caller_capacity,
-                                          masks,
-                                          masksCnt,
-                                          old_handlers,
-                                          old_behaviors,
-                                          old_flavors);
-    }
-    return kr;
+    return pt_svc_get_exc_ports_impl(NO, task, exception_mask, masks, masksCnt,
+                                     old_handlers, old_behaviors, old_flavors, __builtin_return_address(0));
 }
 
 static kern_return_t pt_thread_get_exception_ports(thread_act_t thread,
@@ -2809,45 +2653,8 @@ static kern_return_t pt_thread_get_exception_ports(thread_act_t thread,
                                                    exception_handler_array_t old_handlers,
                                                    exception_behavior_array_t old_behaviors,
                                                    exception_flavor_array_t old_flavors) {
-    BOOL should_redact = (atomic_load_explicit(&s_svc_interceptor_active, memory_order_acquire) &&
-                          !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
-    BOOL has_out_arrays = (masks != NULL && masksCnt != NULL &&
-                           old_handlers != NULL && old_behaviors != NULL && old_flavors != NULL);
-    if (!should_redact || !has_out_arrays) {
-        return pt_orig_thread_get_exception_ports(thread,
-                                                  exception_mask,
-                                                  masks,
-                                                  masksCnt,
-                                                  old_handlers,
-                                                  old_behaviors,
-                                                  old_flavors);
-    }
-    mach_msg_type_number_t caller_capacity = *masksCnt;
-    pt_svc_local_exc_ports_t local = {0};
-    local.count = EXC_TYPES_COUNT;
-    kern_return_t kr = pt_orig_thread_get_exception_ports(thread,
-                                                          exception_mask,
-                                                          local.masks,
-                                                          &local.count,
-                                                          local.handlers,
-                                                          local.behaviors,
-                                                          local.flavors);
-    if (kr == KERN_SUCCESS) {
-        mach_port_t svc_port = atomic_load_explicit(&s_svc_exc_port, memory_order_acquire);
-        pt_svc_saved_exc_handler_t saved = pt_svc_copy_retained_thread_bp(thread);
-        BOOL inject_missing = ((exception_mask & (exception_mask_t)EXC_MASK_BREAKPOINT) != 0);
-        pt_svc_publish_redacted_exc_ports(svc_port,
-                                          inject_missing,
-                                          &saved,
-                                          &local,
-                                          caller_capacity,
-                                          masks,
-                                          masksCnt,
-                                          old_handlers,
-                                          old_behaviors,
-                                          old_flavors);
-    }
-    return kr;
+    return pt_svc_get_exc_ports_impl(YES, thread, exception_mask, masks, masksCnt,
+                                     old_handlers, old_behaviors, old_flavors, __builtin_return_address(0));
 }
 
 __attribute__((visibility("hidden")))
@@ -2862,13 +2669,7 @@ BOOL pt_svc_record_bp_handler_from_mig(BOOL is_thread,
         return NO;
     }
     mach_port_t retained_new = pt_svc_retain_send_right(new_port);
-    if (is_thread) {
-        pt_svc_update_thread_bp(target_port, orig_mask, retained_new, behavior, flavor, NULL);
-    } else {
-        os_unfair_lock_lock(&s_svc_exc_snapshot_lock);
-        pt_svc_swap_saved_slot_locked(&s_saved_task_bp_handler, orig_mask, retained_new, behavior, flavor, NULL);
-        os_unfair_lock_unlock(&s_svc_exc_snapshot_lock);
-    }
+    pt_svc_update_saved_bp(is_thread, target_port, orig_mask, retained_new, behavior, flavor, NULL);
     return YES;
 }
 
@@ -2897,9 +2698,7 @@ static void pt_svc_redact_exc_ports_info_local(BOOL is_thread,
         ? *masksCnt
         : (mach_msg_type_number_t)EXC_TYPES_COUNT;
     bool iip_known = atomic_load_explicit(&s_svc_exc_iip_valid, memory_order_acquire);
-    pt_svc_saved_exc_handler_t saved = is_thread
-        ? pt_svc_copy_retained_thread_bp(target_port)
-        : pt_svc_copy_retained_task_bp();
+    pt_svc_saved_exc_handler_t saved = pt_svc_copy_retained_bp(is_thread, target_port);
     BOOL has_saved = (saved.valid && MACH_PORT_VALID(saved.port));
     BOOL saw_svc_bp = NO;
     BOOL saw_bp_slot = NO;
@@ -3001,6 +2800,43 @@ static void pt_svc_publish_redacted_exc_ports_info(BOOL is_thread,
     *out_masksCnt = copy_count;
 }
 
+static kern_return_t pt_svc_get_exc_ports_info_impl(BOOL is_thread,
+                                                      mach_port_t port,
+                                                      exception_mask_t exception_mask,
+                                                      exception_mask_array_t masks,
+                                                      mach_msg_type_number_t *masksCnt,
+                                                      exception_handler_info_array_t old_handlers_info,
+                                                      exception_behavior_array_t old_behaviors,
+                                                      exception_flavor_array_t old_flavors,
+                                                      const void *caller) {
+    BOOL should_redact = ((is_thread || port == mach_task_self()) &&
+                          atomic_load_explicit(&s_svc_interceptor_active, memory_order_acquire) &&
+                          !pt_is_effective_system_or_playtools_caller(caller));
+    BOOL has_out_arrays = (masks != NULL && masksCnt != NULL &&
+                           old_handlers_info != NULL && old_behaviors != NULL && old_flavors != NULL);
+    if (!should_redact || !has_out_arrays) {
+        return is_thread
+            ? pt_orig_thread_get_exception_ports_info(port, exception_mask, masks, masksCnt,
+                                                      old_handlers_info, old_behaviors, old_flavors)
+            : pt_orig_task_get_exception_ports_info(port, exception_mask, masks, masksCnt,
+                                                    old_handlers_info, old_behaviors, old_flavors);
+    }
+    mach_msg_type_number_t caller_capacity = *masksCnt;
+    pt_svc_local_exc_ports_info_t local = {0};
+    local.count = EXC_TYPES_COUNT;
+    kern_return_t kr = is_thread
+        ? pt_orig_thread_get_exception_ports_info(port, exception_mask, local.masks, &local.count,
+                                                  local.handlers_info, local.behaviors, local.flavors)
+        : pt_orig_task_get_exception_ports_info(port, exception_mask, local.masks, &local.count,
+                                                local.handlers_info, local.behaviors, local.flavors);
+    if (kr == KERN_SUCCESS) {
+        BOOL inject_missing = ((exception_mask & (exception_mask_t)EXC_MASK_BREAKPOINT) != 0);
+        pt_svc_publish_redacted_exc_ports_info(is_thread, port, inject_missing, &local, caller_capacity,
+                                               masks, masksCnt, old_handlers_info, old_behaviors, old_flavors);
+    }
+    return kr;
+}
+
 static kern_return_t pt_task_get_exception_ports_info(mach_port_t port,
                                                       exception_mask_t exception_mask,
                                                       exception_mask_array_t masks,
@@ -3011,34 +2847,8 @@ static kern_return_t pt_task_get_exception_ports_info(mach_port_t port,
     if (&pt_orig_task_get_exception_ports_info == NULL) {
         return KERN_NOT_SUPPORTED;
     }
-    BOOL should_redact = (port == mach_task_self() &&
-                          atomic_load_explicit(&s_svc_interceptor_active, memory_order_acquire) &&
-                          !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
-    BOOL has_out_arrays = (masks != NULL && masksCnt != NULL &&
-                           old_handlers_info != NULL && old_behaviors != NULL && old_flavors != NULL);
-    if (!should_redact || !has_out_arrays) {
-        return pt_orig_task_get_exception_ports_info(
-            port, exception_mask, masks, masksCnt, old_handlers_info, old_behaviors, old_flavors);
-    }
-    mach_msg_type_number_t caller_capacity = *masksCnt;
-    pt_svc_local_exc_ports_info_t local = {0};
-    local.count = EXC_TYPES_COUNT;
-    kern_return_t kr = pt_orig_task_get_exception_ports_info(
-        port, exception_mask, local.masks, &local.count, local.handlers_info, local.behaviors, local.flavors);
-    if (kr == KERN_SUCCESS) {
-        BOOL inject_missing = ((exception_mask & (exception_mask_t)EXC_MASK_BREAKPOINT) != 0);
-        pt_svc_publish_redacted_exc_ports_info(NO,
-                                               port,
-                                               inject_missing,
-                                               &local,
-                                               caller_capacity,
-                                               masks,
-                                               masksCnt,
-                                               old_handlers_info,
-                                               old_behaviors,
-                                               old_flavors);
-    }
-    return kr;
+    return pt_svc_get_exc_ports_info_impl(NO, port, exception_mask, masks, masksCnt,
+                                          old_handlers_info, old_behaviors, old_flavors, __builtin_return_address(0));
 }
 
 static kern_return_t pt_thread_get_exception_ports_info(mach_port_t port,
@@ -3051,33 +2861,8 @@ static kern_return_t pt_thread_get_exception_ports_info(mach_port_t port,
     if (&pt_orig_thread_get_exception_ports_info == NULL) {
         return KERN_NOT_SUPPORTED;
     }
-    BOOL should_redact = (atomic_load_explicit(&s_svc_interceptor_active, memory_order_acquire) &&
-                          !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
-    BOOL has_out_arrays = (masks != NULL && masksCnt != NULL &&
-                           old_handlers_info != NULL && old_behaviors != NULL && old_flavors != NULL);
-    if (!should_redact || !has_out_arrays) {
-        return pt_orig_thread_get_exception_ports_info(
-            port, exception_mask, masks, masksCnt, old_handlers_info, old_behaviors, old_flavors);
-    }
-    mach_msg_type_number_t caller_capacity = *masksCnt;
-    pt_svc_local_exc_ports_info_t local = {0};
-    local.count = EXC_TYPES_COUNT;
-    kern_return_t kr = pt_orig_thread_get_exception_ports_info(
-        port, exception_mask, local.masks, &local.count, local.handlers_info, local.behaviors, local.flavors);
-    if (kr == KERN_SUCCESS) {
-        BOOL inject_missing = ((exception_mask & (exception_mask_t)EXC_MASK_BREAKPOINT) != 0);
-        pt_svc_publish_redacted_exc_ports_info(YES,
-                                               port,
-                                               inject_missing,
-                                               &local,
-                                               caller_capacity,
-                                               masks,
-                                               masksCnt,
-                                               old_handlers_info,
-                                               old_behaviors,
-                                               old_flavors);
-    }
-    return kr;
+    return pt_svc_get_exc_ports_info_impl(YES, port, exception_mask, masks, masksCnt,
+                                          old_handlers_info, old_behaviors, old_flavors, __builtin_return_address(0));
 }
 
 __attribute__((visibility("hidden")))
@@ -3157,7 +2942,7 @@ BOOL pt_svc_get_redaction_info(mach_port_t *out_svc_port,
     if (out_svc_port != NULL) {
         *out_svc_port = svc_port;
     }
-    pt_svc_saved_exc_handler_t saved = pt_svc_copy_retained_task_bp();
+    pt_svc_saved_exc_handler_t saved = pt_svc_copy_retained_bp(NO, MACH_PORT_NULL);
     if (saved.valid && MACH_PORT_VALID(saved.port) && saved.port != svc_port) {
         if (out_saved_port != NULL) {
             *out_saved_port = saved.port;

@@ -930,19 +930,11 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_desktop_font_name_cstr(c
     return false;
 }
 
-static int pt_sf_symbol_bsearch_cmp(const void *key, const void *elem) {
-    const char *k = (const char *)key;
-    const char *e = *(const char *const *)elem;
-    return strcmp(k, e);
-}
-
 __attribute__((visibility("hidden"))) bool pt_is_post13_7_sf_symbol_name_cstr(const char *s) {
     if (s == NULL || s[0] == '\0') {
         return false;
     }
-    const size_t kAllowCount = sizeof(kPTSFSymbols13Allowlist) / sizeof(kPTSFSymbols13Allowlist[0]);
-    if (bsearch(s, kPTSFSymbols13Allowlist, kAllowCount, sizeof(kPTSFSymbols13Allowlist[0]),
-                pt_sf_symbol_bsearch_cmp) != NULL) {
+    if (pt_sf13_allowlist_contains(s)) {
         return false;
     }
     static const char *const kLocaleSuffixes[] = {".rtl", ".ar", ".he", ".hi", ".ja", ".ko", ".th", ".zh"};
@@ -954,8 +946,7 @@ __attribute__((visibility("hidden"))) bool pt_is_post13_7_sf_symbol_name_cstr(co
             size_t slen = strlen(kLocaleSuffixes[i]);
             if (len > slen && strcmp(base + len - slen, kLocaleSuffixes[i]) == 0) {
                 base[len - slen] = '\0';
-                if (bsearch(base, kPTSFSymbols13Allowlist, kAllowCount, sizeof(kPTSFSymbols13Allowlist[0]),
-                            pt_sf_symbol_bsearch_cmp) != NULL) {
+                if (pt_sf13_allowlist_contains(base)) {
                     return false;
                 }
                 break;

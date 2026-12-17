@@ -102,6 +102,29 @@ static void pt_free_env_snapshot(char **snap, size_t count) {
     free(snap);
 }
 
+static inline BOOL pt_is_app_bypass_caller(const void *caller) {
+    return pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller);
+}
+
+static void pt_retire_env_array_pool(char **old_arr,
+                                     char ***immortal_pool,
+                                     size_t immortal_cap,
+                                     size_t *immortal_count,
+                                     char ***retired_pool,
+                                     size_t retired_cap,
+                                     size_t *retired_idx) {
+    if (old_arr == NULL) {
+        return;
+    }
+    if (*immortal_count < immortal_cap) {
+        immortal_pool[(*immortal_count)++] = old_arr;
+    } else {
+        pt_free_env_array(retired_pool[*retired_idx]);
+        retired_pool[*retired_idx] = old_arr;
+        *retired_idx = (*retired_idx + 1U) % retired_cap;
+    }
+}
+
 static char ***pt_refresh_shadow_environ(char ***real_envp) {
     if (real_envp == NULL || *real_envp == NULL) {
         return real_envp;
@@ -146,13 +169,10 @@ static char ***pt_refresh_shadow_environ(char ***real_envp) {
                          (vt == NULL || new_vt != NULL));
         size_t out_idx = 0;
         if (alloc_ok) {
-            BOOL added_home = NO;
-            BOOL added_cffixed_home = NO;
-            BOOL added_tmpdir = NO;
-            BOOL added_tmp = NO;
-            BOOL added_temp = NO;
-            BOOL added_pwd = NO;
-            BOOL added_path = NO;
+            static const char *const kUniqueEnvKeys[] = {
+                "HOME", "CFFIXED_USER_HOME", "TMPDIR", "TMP", "TEMP", "PWD", "PATH"
+            };
+            uint32_t seen_mask = 0;
             for (size_t i = 0; i < real_count; i++) {
                 const char *entry = cur_real[i];
                 if (entry == NULL) {
@@ -187,27 +207,13 @@ static char ***pt_refresh_shadow_environ(char ***real_envp) {
                     key_ptr = heap_key;
                 }
                 BOOL duplicate_special = NO;
-                if (strcmp(key_ptr, "HOME") == 0) {
-                    duplicate_special = added_home;
-                    added_home = YES;
-                } else if (strcmp(key_ptr, "CFFIXED_USER_HOME") == 0) {
-                    duplicate_special = added_cffixed_home;
-                    added_cffixed_home = YES;
-                } else if (strcmp(key_ptr, "TMPDIR") == 0) {
-                    duplicate_special = added_tmpdir;
-                    added_tmpdir = YES;
-                } else if (strcmp(key_ptr, "TMP") == 0) {
-                    duplicate_special = added_tmp;
-                    added_tmp = YES;
-                } else if (strcmp(key_ptr, "TEMP") == 0) {
-                    duplicate_special = added_temp;
-                    added_temp = YES;
-                } else if (strcmp(key_ptr, "PWD") == 0) {
-                    duplicate_special = added_pwd;
-                    added_pwd = YES;
-                } else if (strcmp(key_ptr, "PATH") == 0) {
-                    duplicate_special = added_path;
-                    added_path = YES;
+                for (size_t uk = 0; uk < sizeof(kUniqueEnvKeys) / sizeof(kUniqueEnvKeys[0]); uk++) {
+                    if (strcmp(key_ptr, kUniqueEnvKeys[uk]) == 0) {
+                        uint32_t bit = (1U << uk);
+                        duplicate_special = ((seen_mask & bit) != 0);
+                        seen_mask |= bit;
+                        break;
+                    }
                 }
                 if (duplicate_special) {
                     free(heap_key);
@@ -239,16 +245,13 @@ static char ***pt_refresh_shadow_environ(char ***real_envp) {
         }
         if (alloc_ok) {
             new_env[out_idx] = NULL;
-            char **prev_shadow = __atomic_load_n(&s_shadow_environ, __ATOMIC_RELAXED);
-            if (prev_shadow != NULL) {
-                if (s_immortal_shadow_env_count < PT_IMMORTAL_SHADOW_ENV_SLOTS) {
-                    s_immortal_shadow_envs[s_immortal_shadow_env_count++] = prev_shadow;
-                } else {
-                    pt_free_env_array(s_retired_shadow_envs[s_retired_shadow_env_idx]);
-                    s_retired_shadow_envs[s_retired_shadow_env_idx] = prev_shadow;
-                    s_retired_shadow_env_idx = (s_retired_shadow_env_idx + 1U) % PT_RETIRED_SHADOW_ENV_SLOTS;
-                }
-            }
+            pt_retire_env_array_pool(__atomic_load_n(&s_shadow_environ, __ATOMIC_RELAXED),
+                                     s_immortal_shadow_envs,
+                                     PT_IMMORTAL_SHADOW_ENV_SLOTS,
+                                     &s_immortal_shadow_env_count,
+                                     s_retired_shadow_envs,
+                                     PT_RETIRED_SHADOW_ENV_SLOTS,
+                                     &s_retired_shadow_env_idx);
             __atomic_store_n(&s_shadow_environ, new_env, __ATOMIC_RELEASE);
             pt_free_env_snapshot(s_last_real_snapshot, s_last_real_env_count);
             free(s_last_vh);
@@ -411,15 +414,13 @@ static void pt_refresh_shadow_argv_locked(char **cur_argv, int raw_argc) {
     }
     if (ok) {
         built[out_idx] = NULL;
-        if (cur_shadow != NULL) {
-            if (s_immortal_shadow_argv_count < PT_IMMORTAL_SHADOW_ARGV_SLOTS) {
-                s_immortal_shadow_argvs[s_immortal_shadow_argv_count++] = cur_shadow;
-            } else {
-                pt_free_env_array(s_retired_shadow_argvs[s_retired_shadow_argv_idx]);
-                s_retired_shadow_argvs[s_retired_shadow_argv_idx] = cur_shadow;
-                s_retired_shadow_argv_idx = (s_retired_shadow_argv_idx + 1U) % PT_RETIRED_SHADOW_ARGV_SLOTS;
-            }
-        }
+        pt_retire_env_array_pool(cur_shadow,
+                                 s_immortal_shadow_argvs,
+                                 PT_IMMORTAL_SHADOW_ARGV_SLOTS,
+                                 &s_immortal_shadow_argv_count,
+                                 s_retired_shadow_argvs,
+                                 PT_RETIRED_SHADOW_ARGV_SLOTS,
+                                 &s_retired_shadow_argv_idx);
         pt_free_env_snapshot(s_shadow_raw_argv_snapshot,
                              (s_shadow_raw_argc > 0) ? (size_t)s_shadow_raw_argc : 0U);
         s_shadow_raw_argv_ptr = cur_argv;
@@ -444,22 +445,27 @@ static int pt_resolve_raw_argc(char **cur_argv) {
     return argc;
 }
 
-static char ***pt_NSGetArgv(void) {
-    char ***real_argvp = _NSGetArgv();
-    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire) ||
-        real_argvp == NULL || *real_argvp == NULL ||
-        !pt_is_bypass_enabled() ||
-        pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return real_argvp;
+static BOOL pt_ensure_shadow_argv_ready(char ***real_argvp) {
+    if (real_argvp == NULL || *real_argvp == NULL) {
+        return NO;
     }
     char **cur_argv = *real_argvp;
     int argc = pt_resolve_raw_argc(cur_argv);
     pthread_mutex_lock(&s_shadow_argv_mutex);
     pt_refresh_shadow_argv_locked(cur_argv, argc);
-    char **cur_shadow = __atomic_load_n(&s_shadow_argv, __ATOMIC_ACQUIRE);
-    char ***ret = (cur_shadow != NULL) ? &s_shadow_argv : real_argvp;
+    BOOL ready = (__atomic_load_n(&s_shadow_argv, __ATOMIC_ACQUIRE) != NULL);
     pthread_mutex_unlock(&s_shadow_argv_mutex);
-    return ret;
+    return ready;
+}
+
+static char ***pt_NSGetArgv(void) {
+    char ***real_argvp = _NSGetArgv();
+    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire) ||
+        real_argvp == NULL || *real_argvp == NULL ||
+        !pt_is_app_bypass_caller(__builtin_return_address(0))) {
+        return real_argvp;
+    }
+    return pt_ensure_shadow_argv_ready(real_argvp) ? &s_shadow_argv : real_argvp;
 }
 
 static int *pt_NSGetArgc(void) {
@@ -467,18 +473,10 @@ static int *pt_NSGetArgc(void) {
     char ***real_argvp = _NSGetArgv();
     if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire) ||
         real_argcp == NULL || real_argvp == NULL || *real_argvp == NULL ||
-        !pt_is_bypass_enabled() ||
-        pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !pt_is_app_bypass_caller(__builtin_return_address(0))) {
         return real_argcp;
     }
-    char **cur_argv = *real_argvp;
-    int argc = pt_resolve_raw_argc(cur_argv);
-    pthread_mutex_lock(&s_shadow_argv_mutex);
-    pt_refresh_shadow_argv_locked(cur_argv, argc);
-    char **cur_shadow = __atomic_load_n(&s_shadow_argv, __ATOMIC_ACQUIRE);
-    int *ret = (cur_shadow != NULL) ? &s_shadow_filtered_argc : real_argcp;
-    pthread_mutex_unlock(&s_shadow_argv_mutex);
-    return ret;
+    return pt_ensure_shadow_argv_ready(real_argvp) ? &s_shadow_filtered_argc : real_argcp;
 }
 
 static void pt_init_shadow_progname(void) {
@@ -526,49 +524,45 @@ extern CFURLRef CFCopyHomeDirectoryURL(void);
 extern CFURLRef CFCopyHomeDirectoryURLForUser(CFStringRef uName);
 extern CFStringRef CFCopyUserName(void);
 
+static CFURLRef pt_create_dir_cfurl(const char *path) CF_RETURNS_RETAINED {
+    return (path != NULL)
+        ? CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, (const UInt8 *)path, (CFIndex)strlen(path), true)
+        : NULL;
+}
+
+static inline BOOL pt_is_mobile_or_nil_user(NSString *u) {
+    return (u == nil || [u isEqualToString:@"mobile"]);
+}
+
 static CFURLRef pt_CFCopyHomeDirectoryURL(void) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        const char *vh = pt_get_virtual_home_cstr();
-        if (vh != NULL) {
-            return CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault,
-                                                           (const UInt8 *)vh,
-                                                           (CFIndex)strlen(vh),
-                                                           true);
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
+        CFURLRef vurl = pt_create_dir_cfurl(pt_get_virtual_home_cstr());
+        if (vurl != NULL) {
+            return vurl;
         }
     }
     return CFCopyHomeDirectoryURL();
 }
 
 static CFURLRef pt_CFCopyHomeDirectoryURLForUser(CFStringRef uName) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
         const char *vh = pt_get_virtual_home_cstr();
         if (vh != NULL) {
-            NSString *uStr = (__bridge NSString *)uName;
-            if (uStr == nil || [uStr isEqualToString:@"mobile"]) {
-                return CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault,
-                                                               (const UInt8 *)vh,
-                                                               (CFIndex)strlen(vh),
-                                                               true);
-            }
-            return NULL;
+            return pt_is_mobile_or_nil_user((__bridge NSString *)uName) ? pt_create_dir_cfurl(vh) : NULL;
         }
     }
     return CFCopyHomeDirectoryURLForUser(uName);
 }
 
 static CFStringRef pt_CFCopyUserName(void) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
         return CFSTR("mobile");
     }
     return CFCopyUserName();
 }
 
 static NSString *pt_NSHomeDirectory(void) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
         const char *vh = pt_get_virtual_home_cstr();
         if (vh != NULL) {
             return [NSString stringWithUTF8String:vh];
@@ -578,14 +572,10 @@ static NSString *pt_NSHomeDirectory(void) {
 }
 
 static NSString *pt_NSHomeDirectoryForUser(NSString *userName) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
         const char *vh = pt_get_virtual_home_cstr();
         if (vh != NULL) {
-            if (userName == nil || [userName isEqualToString:@"mobile"]) {
-                return [NSString stringWithUTF8String:vh];
-            }
-            return nil;
+            return pt_is_mobile_or_nil_user(userName) ? [NSString stringWithUTF8String:vh] : nil;
         }
     }
     return NSHomeDirectoryForUser(userName);
@@ -868,74 +858,40 @@ static NSString *pt_compat13_framework_bundle_version(NSString *bid) {
     if (![bid isKindOfClass:[NSString class]] || !pt_is_compat13_7_active()) {
         return nil;
     }
-    if ([bid isEqualToString:@"com.apple.Foundation"] ||
-        [bid isEqualToString:@"com.apple.CoreFoundation"]) {
-        return @"1677.104";
-    }
-    if ([bid isEqualToString:@"com.apple.UIKitCore"] ||
-        [bid isEqualToString:@"com.apple.UIKit"]) {
-        return @"3698.54.4";
-    }
-    if ([bid isEqualToString:@"com.apple.CoreMotion"]) {
-        return @"2394.0.33";
-    }
-    if ([bid isEqualToString:@"com.apple.WebKit"] ||
-        [bid isEqualToString:@"com.apple.JavaScriptCore"]) {
-        return @"609.4.1";
-    }
-    if ([bid isEqualToString:@"com.apple.CFNetwork"]) {
-        return @"1128.0.1";
-    }
-    if ([bid isEqualToString:@"com.apple.Photos"]) {
-        return @"3652.30.210";
-    }
-    if ([bid isEqualToString:@"com.apple.GameController"]) {
-        return @"1.0";
-    }
-    if ([bid isEqualToString:@"com.apple.Metal"]) {
-        return @"212.8";
-    }
-    if ([bid isEqualToString:@"com.apple.Security"]) {
-        return @"59306.140.5";
-    }
-    if ([bid isEqualToString:@"com.apple.CoreGraphics"]) {
-        return @"1355.22";
-    }
-    if ([bid isEqualToString:@"com.apple.QuartzCore"]) {
-        return @"841.4";
-    }
-    if ([bid isEqualToString:@"com.apple.AVFoundation"]) {
-        return @"1800.12";
-    }
-    if ([bid isEqualToString:@"com.apple.audio.CoreAudio"] ||
-        [bid isEqualToString:@"com.apple.CoreAudio"] ||
-        [bid isEqualToString:@"com.apple.audio.toolbox.AudioToolbox"]) {
-        return @"5.0";
-    }
-    if ([bid isEqualToString:@"com.apple.SwiftUI"]) {
-        return @"42.19.2";
-    }
-    if ([bid isEqualToString:@"com.apple.corelocation"] ||
-        [bid isEqualToString:@"com.apple.CoreLocation"]) {
-        return @"2394.0.22";
-    }
-    if ([bid isEqualToString:@"com.apple.CoreBluetooth"]) {
-        return @"1";
-    }
-    if ([bid isEqualToString:@"com.apple.CoreImage"]) {
-        return @"940.9";
-    }
-    if ([bid isEqualToString:@"com.apple.CoreText"]) {
-        return @"643.1.5.1";
-    }
-    if ([bid isEqualToString:@"com.apple.ImageIO.framework"] ||
-        [bid isEqualToString:@"com.apple.ImageIO"]) {
-        return @"1976.11";
-    }
-    if ([bid isEqualToString:@"com.apple.Network"]) {
-        return @"1880.120.4";
-    }
-    return nil;
+    static NSDictionary<NSString *, NSString *> *s_versions = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_versions = @{
+            @"com.apple.Foundation": @"1677.104",
+            @"com.apple.CoreFoundation": @"1677.104",
+            @"com.apple.UIKitCore": @"3698.54.4",
+            @"com.apple.UIKit": @"3698.54.4",
+            @"com.apple.CoreMotion": @"2394.0.33",
+            @"com.apple.WebKit": @"609.4.1",
+            @"com.apple.JavaScriptCore": @"609.4.1",
+            @"com.apple.CFNetwork": @"1128.0.1",
+            @"com.apple.Photos": @"3652.30.210",
+            @"com.apple.GameController": @"1.0",
+            @"com.apple.Metal": @"212.8",
+            @"com.apple.Security": @"59306.140.5",
+            @"com.apple.CoreGraphics": @"1355.22",
+            @"com.apple.QuartzCore": @"841.4",
+            @"com.apple.AVFoundation": @"1800.12",
+            @"com.apple.audio.CoreAudio": @"5.0",
+            @"com.apple.CoreAudio": @"5.0",
+            @"com.apple.audio.toolbox.AudioToolbox": @"5.0",
+            @"com.apple.SwiftUI": @"42.19.2",
+            @"com.apple.corelocation": @"2394.0.22",
+            @"com.apple.CoreLocation": @"2394.0.22",
+            @"com.apple.CoreBluetooth": @"1",
+            @"com.apple.CoreImage": @"940.9",
+            @"com.apple.CoreText": @"643.1.5.1",
+            @"com.apple.ImageIO.framework": @"1976.11",
+            @"com.apple.ImageIO": @"1976.11",
+            @"com.apple.Network": @"1880.120.4",
+        };
+    });
+    return s_versions[bid];
 }
 
 static NSString *pt_sanitized_dtsdk_name(NSString *sdkStr, NSString *bid) {
@@ -948,6 +904,9 @@ static NSString *pt_sanitized_dtsdk_name(NSString *sdkStr, NSString *bid) {
         ? [NSString stringWithFormat:@"iphoneos%s", verCStr]
         : @"iphoneos";
     BOOL isApple = ([bid isKindOfClass:[NSString class]] && [bid hasPrefix:@"com.apple."]);
+    if (isApple && pt_is_compat13_7_active() && (ovVer == NULL || ovVer[0] == '\0')) {
+        return @"iphoneos13.7";
+    }
     if (isApple && (pt_is_compat13_7_active() || (ovVer != NULL && ovVer[0] != '\0'))) {
         return iosSdk;
     }
@@ -966,85 +925,91 @@ static NSString *pt_sanitized_dtsdk_name(NSString *sdkStr, NSString *bid) {
     return cleaned;
 }
 
-__attribute__((visibility("hidden"))) BOOL pt_info_dict_needs_sanitize(NSDictionary *dict) {
+static NSMutableDictionary *pt_sanitize_info_dict_core(NSDictionary *dict, BOOL probeOnly, BOOL *outChanged) {
+    if (outChanged != NULL) {
+        *outChanged = NO;
+    }
     if (![dict isKindOfClass:[NSDictionary class]]) {
-        return NO;
+        return nil;
     }
-    if (dict[@"LSMinimumSystemVersion"] != nil ||
-        dict[@"LSMinimumSystemVersionByArchitecture"] != nil ||
-        dict[@"LSRequiresNativeExecution"] != nil ||
-        dict[@"NSSupportsAutomaticTermination"] != nil ||
-        dict[@"NSSupportsSuddenTermination"] != nil ||
-        dict[@"LSApplicationCategoryType"] != nil ||
-        dict[@"LSEnvironment"] != nil ||
-        dict[@"PCInstallGeneration"] != nil) {
-        return YES;
+    NSMutableDictionary *m = probeOnly ? nil : [dict mutableCopy];
+#define PT_INFO_PROBED_CHANGE() \
+    do { \
+        if (probeOnly) { \
+            if (outChanged != NULL) { *outChanged = YES; } \
+            return nil; \
+        } \
+    } while (0)
+#define PT_INFO_SET_STR_IF_MISMATCH(keyObj, expectedStr) \
+    do { \
+        id _cur = dict[(keyObj)]; \
+        NSString *_exp = (expectedStr); \
+        if (_exp != nil && [_cur isKindOfClass:[NSString class]] && ![(NSString *)_cur isEqualToString:_exp]) { \
+            PT_INFO_PROBED_CHANGE(); \
+            m[(keyObj)] = _exp; \
+        } \
+    } while (0)
+
+    static NSString *const kStrippedKeys[] = {
+        @"LSMinimumSystemVersion",
+        @"LSMinimumSystemVersionByArchitecture",
+        @"LSRequiresNativeExecution",
+        @"NSSupportsAutomaticTermination",
+        @"NSSupportsSuddenTermination",
+        @"LSApplicationCategoryType",
+        @"LSEnvironment",
+        @"PCInstallGeneration",
+    };
+    for (size_t i = 0; i < sizeof(kStrippedKeys) / sizeof(kStrippedKeys[0]); i++) {
+        if (dict[kStrippedKeys[i]] != nil) {
+            PT_INFO_PROBED_CHANGE();
+            [m removeObjectForKey:kStrippedKeys[i]];
+        }
     }
+
     id minOS = dict[@"MinimumOSVersion"];
     if (minOS != nil) {
         id restored = pt_restored_min_os_for_info_dict(dict);
         if (restored != minOS && restored != nil && ![restored isEqual:minOS]) {
-            return YES;
+            PT_INFO_PROBED_CHANGE();
+            m[@"MinimumOSVersion"] = restored;
         }
     }
     id prin = dict[@"NSPrincipalClass"];
     if ([prin isKindOfClass:[NSString class]] && [(NSString *)prin isEqualToString:@"NSApplication"]) {
-        return YES;
+        PT_INFO_PROBED_CHANGE();
+        m[@"NSPrincipalClass"] = @"UIApplication";
     }
     id dtPlatform = dict[@"DTPlatformName"];
     if ([dtPlatform isKindOfClass:[NSString class]]) {
         NSString *dp = (NSString *)dtPlatform;
         if ([dp caseInsensitiveCompare:@"macosx"] == NSOrderedSame ||
             [dp caseInsensitiveCompare:@"maccatalyst"] == NSOrderedSame) {
-            return YES;
+            PT_INFO_PROBED_CHANGE();
+            m[@"DTPlatformName"] = @"iphoneos";
         }
     }
-    id bid = dict[@"CFBundleIdentifier"];
-    NSString *bidStr = [bid isKindOfClass:[NSString class]] ? (NSString *)bid : nil;
+    NSString *bidStr = [dict[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? (NSString *)dict[@"CFBundleIdentifier"] : nil;
     BOOL isApple = (bidStr != nil && [bidStr hasPrefix:@"com.apple."]);
-    const char *ovVer = pt_get_reported_ios_version_override(NULL);
     id dtSdk = dict[@"DTSDKName"];
     if ([dtSdk isKindOfClass:[NSString class]]) {
-        NSString *sdkStr = (NSString *)dtSdk;
-        if ([sdkStr rangeOfString:@"macosx" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-            [sdkStr rangeOfString:@"maccatalyst" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-            [sdkStr hasSuffix:@".internal"]) {
-            return YES;
-        }
-        if (isApple && pt_is_compat13_7_active() && ![sdkStr isEqualToString:@"iphoneos13.7"]) {
-            return YES;
-        }
-        if (isApple && ovVer != NULL && ovVer[0] != '\0') {
-            NSString *expectedSdk = [NSString stringWithFormat:@"iphoneos%s", ovVer];
-            if (![sdkStr isEqualToString:expectedSdk]) {
-                return YES;
-            }
+        NSString *cleanSdk = pt_sanitized_dtsdk_name((NSString *)dtSdk, bidStr);
+        if (cleanSdk != nil && ![cleanSdk isEqualToString:(NSString *)dtSdk]) {
+            PT_INFO_PROBED_CHANGE();
+            m[@"DTSDKName"] = cleanSdk;
         }
     }
     if (isApple && pt_is_compat13_7_active()) {
-        id dtPlatVer = dict[@"DTPlatformVersion"];
-        if ([dtPlatVer isKindOfClass:[NSString class]] && ![(NSString *)dtPlatVer isEqualToString:@"13.7"]) {
-            return YES;
-        }
-        id dtSdkBuild = dict[@"DTSDKBuild"];
-        if ([dtSdkBuild isKindOfClass:[NSString class]] && ![(NSString *)dtSdkBuild isEqualToString:@"17H35"]) {
-            return YES;
-        }
-        id dtPlatBuild = dict[@"DTPlatformBuild"];
-        if ([dtPlatBuild isKindOfClass:[NSString class]] && ![(NSString *)dtPlatBuild isEqualToString:@"17H35"]) {
-            return YES;
-        }
-        id dtXcode = dict[@"DTXcode"];
-        if ([dtXcode isKindOfClass:[NSString class]] && ![(NSString *)dtXcode isEqualToString:@"1170"]) {
-            return YES;
-        }
-        id dtXcodeBuild = dict[@"DTXcodeBuild"];
-        if ([dtXcodeBuild isKindOfClass:[NSString class]] && ![(NSString *)dtXcodeBuild isEqualToString:@"11E801a"]) {
-            return YES;
-        }
-        id buildOs = dict[@"BuildMachineOSBuild"];
-        if ([buildOs isKindOfClass:[NSString class]] && ![(NSString *)buildOs isEqualToString:@"19G2021"]) {
-            return YES;
+        static const struct { __unsafe_unretained NSString *key; __unsafe_unretained NSString *val; } kCompat13Fields[] = {
+            { @"DTPlatformVersion", @"13.7" },
+            { @"DTSDKBuild", @"17H35" },
+            { @"DTPlatformBuild", @"17H35" },
+            { @"DTXcode", @"1170" },
+            { @"DTXcodeBuild", @"11E801a" },
+            { @"BuildMachineOSBuild", @"19G2021" },
+        };
+        for (size_t i = 0; i < sizeof(kCompat13Fields) / sizeof(kCompat13Fields[0]); i++) {
+            PT_INFO_SET_STR_IF_MISMATCH(kCompat13Fields[i].key, kCompat13Fields[i].val);
         }
     } else if (isApple) {
         pt_ensure_host_kernel_info();
@@ -1052,32 +1017,18 @@ __attribute__((visibility("hidden"))) BOOL pt_info_dict_needs_sanitize(NSDiction
         const char *ovVer = pt_get_reported_ios_version_override(&ovBuild);
         const char *effVer = (ovVer != NULL && ovVer[0] != '\0') ? ovVer : s_spoofed_ios_version;
         const char *effBuild = (ovBuild != NULL && ovBuild[0] != '\0') ? ovBuild : s_spoofed_osversion;
-        if (effVer != NULL && effVer[0] != '\0' && [dict[@"DTPlatformVersion"] isKindOfClass:[NSString class]]) {
-            NSString *expVer = [NSString stringWithUTF8String:effVer];
-            if (expVer != nil && ![(NSString *)dict[@"DTPlatformVersion"] isEqualToString:expVer]) {
-                return YES;
-            }
+        if (effVer != NULL && effVer[0] != '\0') {
+            PT_INFO_SET_STR_IF_MISMATCH(@"DTPlatformVersion", [NSString stringWithUTF8String:effVer]);
         }
         if (effBuild != NULL && effBuild[0] != '\0') {
             NSString *expBuild = [NSString stringWithUTF8String:effBuild];
-            if (expBuild != nil) {
-                if ([dict[@"DTSDKBuild"] isKindOfClass:[NSString class]] &&
-                    ![(NSString *)dict[@"DTSDKBuild"] isEqualToString:expBuild]) {
-                    return YES;
-                }
-                if ([dict[@"DTPlatformBuild"] isKindOfClass:[NSString class]] &&
-                    ![(NSString *)dict[@"DTPlatformBuild"] isEqualToString:expBuild]) {
-                    return YES;
-                }
-            }
+            PT_INFO_SET_STR_IF_MISMATCH(@"DTSDKBuild", expBuild);
+            PT_INFO_SET_STR_IF_MISMATCH(@"DTPlatformBuild", expBuild);
         }
     }
     NSString *targetVer = pt_compat13_framework_bundle_version(bidStr);
-    if (targetVer != nil &&
-        [dict[@"CFBundleVersion"] isKindOfClass:[NSString class]] &&
-        ![(NSString *)dict[@"CFBundleVersion"] isEqualToString:targetVer]) {
-        return YES;
-    }
+    PT_INFO_SET_STR_IF_MISMATCH(@"CFBundleVersion", targetVer);
+
     id sup = dict[@"CFBundleSupportedPlatforms"];
     if ([sup isKindOfClass:[NSArray class]]) {
         for (id p in (NSArray *)sup) {
@@ -1085,119 +1036,25 @@ __attribute__((visibility("hidden"))) BOOL pt_info_dict_needs_sanitize(NSDiction
                 ([(NSString *)p isEqualToString:@"MacOSX"] ||
                  [(NSString *)p isEqualToString:@"macOS"] ||
                  [(NSString *)p isEqualToString:@"MacCatalyst"])) {
-                return YES;
-            }
-        }
-    }
-    return NO;
-}
-
-__attribute__((visibility("hidden"))) NSMutableDictionary *pt_build_sanitized_mutable_info_dict(NSDictionary *dict) {
-    if (![dict isKindOfClass:[NSDictionary class]]) {
-        return nil;
-    }
-    NSMutableDictionary *m = [dict mutableCopy];
-    [m removeObjectForKey:@"LSMinimumSystemVersion"];
-    [m removeObjectForKey:@"LSMinimumSystemVersionByArchitecture"];
-    [m removeObjectForKey:@"LSRequiresNativeExecution"];
-    [m removeObjectForKey:@"NSSupportsAutomaticTermination"];
-    [m removeObjectForKey:@"NSSupportsSuddenTermination"];
-    [m removeObjectForKey:@"LSApplicationCategoryType"];
-    [m removeObjectForKey:@"LSEnvironment"];
-    [m removeObjectForKey:@"PCInstallGeneration"];
-
-    id minOS = dict[@"MinimumOSVersion"];
-    if (minOS != nil) {
-        id restored = pt_restored_min_os_for_info_dict(dict);
-        if (restored != minOS && restored != nil && ![restored isEqual:minOS]) {
-            m[@"MinimumOSVersion"] = restored;
-        }
-    }
-    id prin = m[@"NSPrincipalClass"];
-    if ([prin isKindOfClass:[NSString class]] && [(NSString *)prin isEqualToString:@"NSApplication"]) {
-        m[@"NSPrincipalClass"] = @"UIApplication";
-    }
-    id dtPlatform = m[@"DTPlatformName"];
-    if ([dtPlatform isKindOfClass:[NSString class]]) {
-        NSString *dp = (NSString *)dtPlatform;
-        if ([dp caseInsensitiveCompare:@"macosx"] == NSOrderedSame ||
-            [dp caseInsensitiveCompare:@"maccatalyst"] == NSOrderedSame) {
-            m[@"DTPlatformName"] = @"iphoneos";
-        }
-    }
-    NSString *bidStr = [m[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? (NSString *)m[@"CFBundleIdentifier"] : nil;
-    BOOL isApple = (bidStr != nil && [bidStr hasPrefix:@"com.apple."]);
-    id dtSdk = m[@"DTSDKName"];
-    if ([dtSdk isKindOfClass:[NSString class]]) {
-        NSString *cleanSdk = pt_sanitized_dtsdk_name((NSString *)dtSdk, bidStr);
-        if (cleanSdk != nil && ![cleanSdk isEqualToString:(NSString *)dtSdk]) {
-            m[@"DTSDKName"] = cleanSdk;
-        }
-    }
-    if (isApple && pt_is_compat13_7_active()) {
-        if ([m[@"DTPlatformVersion"] isKindOfClass:[NSString class]]) {
-            m[@"DTPlatformVersion"] = @"13.7";
-        }
-        if ([m[@"DTSDKBuild"] isKindOfClass:[NSString class]]) {
-            m[@"DTSDKBuild"] = @"17H35";
-        }
-        if ([m[@"DTPlatformBuild"] isKindOfClass:[NSString class]]) {
-            m[@"DTPlatformBuild"] = @"17H35";
-        }
-        if ([m[@"DTXcode"] isKindOfClass:[NSString class]]) {
-            m[@"DTXcode"] = @"1170";
-        }
-        if ([m[@"DTXcodeBuild"] isKindOfClass:[NSString class]]) {
-            m[@"DTXcodeBuild"] = @"11E801a";
-        }
-        if ([m[@"BuildMachineOSBuild"] isKindOfClass:[NSString class]]) {
-            m[@"BuildMachineOSBuild"] = @"19G2021";
-        }
-    } else if (isApple) {
-        pt_ensure_host_kernel_info();
-        const char *ovBuild = NULL;
-        const char *ovVer = pt_get_reported_ios_version_override(&ovBuild);
-        const char *effVer = (ovVer != NULL && ovVer[0] != '\0') ? ovVer : s_spoofed_ios_version;
-        const char *effBuild = (ovBuild != NULL && ovBuild[0] != '\0') ? ovBuild : s_spoofed_osversion;
-        if (effVer != NULL && effVer[0] != '\0' && [m[@"DTPlatformVersion"] isKindOfClass:[NSString class]]) {
-            NSString *expVer = [NSString stringWithUTF8String:effVer];
-            if (expVer != nil) {
-                m[@"DTPlatformVersion"] = expVer;
-            }
-        }
-        if (effBuild != NULL && effBuild[0] != '\0') {
-            NSString *expBuild = [NSString stringWithUTF8String:effBuild];
-            if (expBuild != nil) {
-                if ([m[@"DTSDKBuild"] isKindOfClass:[NSString class]]) {
-                    m[@"DTSDKBuild"] = expBuild;
-                }
-                if ([m[@"DTPlatformBuild"] isKindOfClass:[NSString class]]) {
-                    m[@"DTPlatformBuild"] = expBuild;
-                }
-            }
-        }
-    }
-    NSString *targetVer = pt_compat13_framework_bundle_version(bidStr);
-    if (targetVer != nil && [m[@"CFBundleVersion"] isKindOfClass:[NSString class]]) {
-        m[@"CFBundleVersion"] = targetVer;
-    }
-    id sup = m[@"CFBundleSupportedPlatforms"];
-    if ([sup isKindOfClass:[NSArray class]]) {
-        BOOL hasMac = NO;
-        for (id p in (NSArray *)sup) {
-            if ([p isKindOfClass:[NSString class]] &&
-                ([(NSString *)p isEqualToString:@"MacOSX"] ||
-                 [(NSString *)p isEqualToString:@"macOS"] ||
-                 [(NSString *)p isEqualToString:@"MacCatalyst"])) {
-                hasMac = YES;
+                PT_INFO_PROBED_CHANGE();
+                m[@"CFBundleSupportedPlatforms"] = [NSMutableArray arrayWithObject:@"iPhoneOS"];
                 break;
             }
         }
-        if (hasMac) {
-            m[@"CFBundleSupportedPlatforms"] = [NSMutableArray arrayWithObject:@"iPhoneOS"];
-        }
     }
+#undef PT_INFO_PROBED_CHANGE
+#undef PT_INFO_SET_STR_IF_MISMATCH
     return m;
+}
+
+__attribute__((visibility("hidden"))) BOOL pt_info_dict_needs_sanitize(NSDictionary *dict) {
+    BOOL changed = NO;
+    (void)pt_sanitize_info_dict_core(dict, YES, &changed);
+    return changed;
+}
+
+__attribute__((visibility("hidden"))) NSMutableDictionary *pt_build_sanitized_mutable_info_dict(NSDictionary *dict) {
+    return pt_sanitize_info_dict_core(dict, NO, NULL);
 }
 
 __attribute__((visibility("hidden")))
@@ -1233,109 +1090,95 @@ BOOL pt_cstr_contains_macos_pref_leak(const char *s) {
             strcasestr(s, "MacOver") != NULL);
 }
 
-static BOOL pt_pref_value_contains_macos_leak(CFPropertyListRef val, int depth) {
-    if (val == NULL || depth > 3) {
-        return NO;
+static id pt_sanitize_pref_obj_if_changed(id val, int depth, BOOL *outChanged) {
+    if (outChanged != NULL) {
+        *outChanged = NO;
     }
-    CFTypeID tid = CFGetTypeID(val);
-    if (tid == CFStringGetTypeID()) {
-        char buf[512];
-        const char *cstr = NULL;
-        if (pt_cfstr_to_cstr((CFStringRef)val, buf, sizeof(buf), &cstr)) {
-            return pt_cstr_contains_macos_pref_leak(cstr);
-        }
-        return NO;
+    if (val == nil || depth > 3) {
+        return val;
     }
-    if (tid == CFArrayGetTypeID()) {
-        CFArrayRef arr = (CFArrayRef)val;
-        CFIndex n = CFArrayGetCount(arr);
-        if (n > 4096) {
-            n = 4096;
+    if ([val isKindOfClass:[NSString class]]) {
+        if (pt_cstr_contains_macos_pref_leak([(NSString *)val UTF8String])) {
+            if (outChanged != NULL) {
+                *outChanged = YES;
+            }
+            return nil;
         }
-        for (CFIndex i = 0; i < n; i++) {
-            if (pt_pref_value_contains_macos_leak(CFArrayGetValueAtIndex(arr, i), depth + 1)) {
-                return YES;
+        return val;
+    }
+    if ([val isKindOfClass:[NSArray class]]) {
+        NSArray *arr = (NSArray *)val;
+        NSUInteger n = arr.count;
+        NSUInteger limit = (n > 4096U) ? 4096U : n;
+        NSMutableArray *out = nil;
+        for (NSUInteger i = 0; i < limit; i++) {
+            BOOL elemChanged = NO;
+            id clean = pt_sanitize_pref_obj_if_changed(arr[i], depth + 1, &elemChanged);
+            if (elemChanged && out == nil) {
+                out = [NSMutableArray arrayWithCapacity:n];
+                for (NSUInteger j = 0; j < i; j++) {
+                    [out addObject:arr[j]];
+                }
+                limit = n;
+            }
+            if (out != nil && clean != nil) {
+                [out addObject:clean];
             }
         }
-        return NO;
+        if (out != nil) {
+            if (outChanged != NULL) {
+                *outChanged = YES;
+            }
+            return [out copy];
+        }
+        return val;
     }
-    if (tid == CFDictionaryGetTypeID()) {
-        NSDictionary *nsDict = (__bridge NSDictionary *)val;
-        for (id k in nsDict) {
+    if ([val isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = (NSDictionary *)val;
+        NSMutableDictionary *out = nil;
+        for (id k in d) {
+            BOOL dropKey = NO;
             if ([k isKindOfClass:[NSString class]]) {
                 const char *kc = [(NSString *)k UTF8String];
                 if (kc != NULL && pt_is_hidden_macos_pref_key(kc)) {
-                    return YES;
+                    dropKey = YES;
                 }
             }
-            id v = nsDict[k];
-            if (v != nil && pt_pref_value_contains_macos_leak((__bridge CFPropertyListRef)v, depth + 1)) {
-                return YES;
+            BOOL valChanged = NO;
+            id cleanVal = !dropKey ? pt_sanitize_pref_obj_if_changed(d[k], depth + 1, &valChanged) : nil;
+            if (dropKey || valChanged) {
+                if (out == nil) {
+                    out = [d mutableCopy];
+                }
+                if (dropKey || cleanVal == nil) {
+                    [out removeObjectForKey:k];
+                } else {
+                    out[k] = cleanVal;
+                }
             }
         }
-        return NO;
+        if (out != nil) {
+            if (outChanged != NULL) {
+                *outChanged = YES;
+            }
+            return [out copy];
+        }
+        return val;
     }
-    return NO;
+    return val;
 }
 
 static CFPropertyListRef pt_sanitize_cfpref_value_retained(CFPropertyListRef CF_CONSUMED val, int depth) CF_RETURNS_RETAINED {
     if (val == NULL) {
         return NULL;
     }
-    if (depth > 3 || !pt_pref_value_contains_macos_leak(val, depth)) {
+    BOOL changed = NO;
+    id clean = pt_sanitize_pref_obj_if_changed((__bridge id)val, depth, &changed);
+    if (!changed) {
         return val;
     }
-    CFTypeID tid = CFGetTypeID(val);
-    if (tid == CFStringGetTypeID()) {
-        CFRelease(val);
-        return NULL;
-    }
-    if (tid == CFArrayGetTypeID()) {
-        CFArrayRef arr = (CFArrayRef)val;
-        CFIndex n = CFArrayGetCount(arr);
-        CFMutableArrayRef out = CFArrayCreateMutable(kCFAllocatorDefault, n, &kCFTypeArrayCallBacks);
-        if (out == NULL) {
-            CFRelease(val);
-            return NULL;
-        }
-        for (CFIndex i = 0; i < n; i++) {
-            CFPropertyListRef elem = CFArrayGetValueAtIndex(arr, i);
-            if (elem == NULL) {
-                continue;
-            }
-            CFPropertyListRef clean = pt_sanitize_cfpref_value_retained((CFPropertyListRef)CFRetain(elem), depth + 1);
-            if (clean != NULL) {
-                CFArrayAppendValue(out, clean);
-                CFRelease(clean);
-            }
-        }
-        CFRelease(val);
-        return out;
-    }
-    if (tid == CFDictionaryGetTypeID()) {
-        NSDictionary *nsDict = (__bridge NSDictionary *)val;
-        NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:nsDict.count];
-        for (id k in nsDict) {
-            if ([k isKindOfClass:[NSString class]]) {
-                const char *kc = [(NSString *)k UTF8String];
-                if (kc != NULL && pt_is_hidden_macos_pref_key(kc)) {
-                    continue;
-                }
-            }
-            id v = nsDict[k];
-            if (v == nil) {
-                continue;
-            }
-            CFPropertyListRef clean = pt_sanitize_cfpref_value_retained((CFPropertyListRef)CFRetain((__bridge CFTypeRef)v), depth + 1);
-            if (clean != NULL) {
-                out[k] = (__bridge_transfer id)clean;
-            }
-        }
-        CFRelease(val);
-        return (__bridge_retained CFPropertyListRef)[out copy];
-    }
     CFRelease(val);
-    return NULL;
+    return (clean != nil) ? (CFPropertyListRef)CFBridgingRetain(clean) : NULL;
 }
 
 typedef struct __SecTask *pt_pref_sec_task_ref_t;
@@ -1558,25 +1401,81 @@ CFStringRef pt_unmap_app_group_pref_domain_cstr(CFStringRef domain) CF_RETURNS_R
     return (unmapped != nil) ? (CFStringRef)CFBridgingRetain(unmapped) : NULL;
 }
 
+typedef BOOL (*pt_cf_item_hide_pred_t)(CFTypeRef item, const void *ctx);
+
+static CFArrayRef pt_filter_cfarray_lazy(CFAllocatorRef allocator,
+                                         CFArrayRef CF_CONSUMED arr,
+                                         pt_cf_item_hide_pred_t shouldHide,
+                                         const void *ctx) CF_RETURNS_RETAINED {
+    if (arr == NULL) {
+        return NULL;
+    }
+    CFIndex n = CFArrayGetCount(arr);
+    CFMutableArrayRef out = NULL;
+    for (CFIndex i = 0; i < n; i++) {
+        CFTypeRef item = CFArrayGetValueAtIndex(arr, i);
+        BOOL hide = shouldHide(item, ctx);
+        if (hide && out == NULL) {
+            out = CFArrayCreateMutable(allocator, n, &kCFTypeArrayCallBacks);
+            if (out != NULL) {
+                for (CFIndex j = 0; j < i; j++) {
+                    CFArrayAppendValue(out, CFArrayGetValueAtIndex(arr, j));
+                }
+            }
+        } else if (out != NULL && !hide) {
+            CFArrayAppendValue(out, item);
+        }
+    }
+    if (out != NULL) {
+        CFRelease(arr);
+        return out;
+    }
+    return arr;
+}
+
+static BOOL pt_is_hidden_cfpref_key(CFStringRef key) {
+    char kbuf[256];
+    const char *kstr = NULL;
+    return (key != NULL &&
+            CFGetTypeID(key) == CFStringGetTypeID() &&
+            pt_cfstr_to_cstr(key, kbuf, sizeof(kbuf), &kstr) &&
+            pt_is_hidden_macos_pref_key(kstr));
+}
+
+static BOOL pt_hide_cfpref_key_pred(CFTypeRef item, const void *ctx) {
+    (void)ctx;
+    return (item != NULL && pt_is_hidden_cfpref_key((CFStringRef)item));
+}
+
+#define PT_CFPREF_WITH_APP_ID_RET(isApp, appID, resType, resVar, callExpr) \
+    CFStringRef _pt_rewritten = (isApp) ? pt_rewrite_declared_app_group_pref_domain(appID) : NULL; \
+    CFStringRef effAppID = (_pt_rewritten != NULL) ? _pt_rewritten : (appID); \
+    resType resVar = (callExpr); \
+    if (_pt_rewritten != NULL) { \
+        CFRelease(_pt_rewritten); \
+    }
+
+#define PT_CFPREF_WITH_APP_ID_VOID(isApp, appID, callExpr) \
+    do { \
+        CFStringRef _pt_rewritten = (isApp) ? pt_rewrite_declared_app_group_pref_domain(appID) : NULL; \
+        CFStringRef effAppID = (_pt_rewritten != NULL) ? _pt_rewritten : (appID); \
+        (callExpr); \
+        if (_pt_rewritten != NULL) { \
+            CFRelease(_pt_rewritten); \
+        } \
+    } while (0)
+
 static CFPropertyListRef pt_CFPreferencesCopyAppValue(CFStringRef key, CFStringRef applicationID) CF_RETURNS_RETAINED {
     if (key == NULL) {
         return NULL;
     }
     BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
     BOOL should_filter = (pt_is_bypass_enabled() && is_app_caller);
-    if (should_filter) {
-        char kbuf[256];
-        const char *kstr = NULL;
-        if (pt_cfstr_to_cstr(key, kbuf, sizeof(kbuf), &kstr) && pt_is_hidden_macos_pref_key(kstr)) {
-            return NULL;
-        }
+    if (should_filter && pt_is_hidden_cfpref_key(key)) {
+        return NULL;
     }
-    CFStringRef rewritten = is_app_caller ? pt_rewrite_declared_app_group_pref_domain(applicationID) : NULL;
-    CFStringRef effAppID = (rewritten != NULL) ? rewritten : applicationID;
-    CFPropertyListRef val = CFPreferencesCopyAppValue(key, effAppID);
-    if (rewritten != NULL) {
-        CFRelease(rewritten);
-    }
+    PT_CFPREF_WITH_APP_ID_RET(is_app_caller, applicationID, CFPropertyListRef, val,
+                              CFPreferencesCopyAppValue(key, effAppID));
     if (val != NULL && should_filter) {
         return pt_sanitize_cfpref_value_retained(val, 0);
     }
@@ -1592,19 +1491,11 @@ static CFPropertyListRef pt_CFPreferencesCopyValue(CFStringRef key,
     }
     BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
     BOOL should_filter = (pt_is_bypass_enabled() && is_app_caller);
-    if (should_filter) {
-        char kbuf[256];
-        const char *kstr = NULL;
-        if (pt_cfstr_to_cstr(key, kbuf, sizeof(kbuf), &kstr) && pt_is_hidden_macos_pref_key(kstr)) {
-            return NULL;
-        }
+    if (should_filter && pt_is_hidden_cfpref_key(key)) {
+        return NULL;
     }
-    CFStringRef rewritten = is_app_caller ? pt_rewrite_declared_app_group_pref_domain(applicationID) : NULL;
-    CFStringRef effAppID = (rewritten != NULL) ? rewritten : applicationID;
-    CFPropertyListRef val = CFPreferencesCopyValue(key, effAppID, userName, hostName);
-    if (rewritten != NULL) {
-        CFRelease(rewritten);
-    }
+    PT_CFPREF_WITH_APP_ID_RET(is_app_caller, applicationID, CFPropertyListRef, val,
+                              CFPreferencesCopyValue(key, effAppID, userName, hostName));
     if (val != NULL && should_filter) {
         return pt_sanitize_cfpref_value_retained(val, 0);
     }
@@ -1615,115 +1506,44 @@ static CFArrayRef pt_CFPreferencesCopyKeyList(CFStringRef applicationID,
                                               CFStringRef userName,
                                               CFStringRef hostName) CF_RETURNS_RETAINED {
     BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
-    CFStringRef rewritten = is_app_caller ? pt_rewrite_declared_app_group_pref_domain(applicationID) : NULL;
-    CFStringRef effAppID = (rewritten != NULL) ? rewritten : applicationID;
-    CFArrayRef keys = CFPreferencesCopyKeyList(effAppID, userName, hostName);
-    if (rewritten != NULL) {
-        CFRelease(rewritten);
-    }
+    PT_CFPREF_WITH_APP_ID_RET(is_app_caller, applicationID, CFArrayRef, keys,
+                              CFPreferencesCopyKeyList(effAppID, userName, hostName));
     if (keys == NULL || !pt_is_bypass_enabled() || !is_app_caller) {
         return keys;
     }
-    CFIndex n = CFArrayGetCount(keys);
-    CFMutableArrayRef out = NULL;
-    for (CFIndex i = 0; i < n; i++) {
-        CFTypeRef item = CFArrayGetValueAtIndex(keys, i);
-        BOOL hide = NO;
-        if (item != NULL && CFGetTypeID(item) == CFStringGetTypeID()) {
-            char kbuf[256];
-            const char *kstr = NULL;
-            if (pt_cfstr_to_cstr((CFStringRef)item, kbuf, sizeof(kbuf), &kstr) &&
-                pt_is_hidden_macos_pref_key(kstr)) {
-                hide = YES;
-            }
-        }
-        if (hide && out == NULL) {
-            out = CFArrayCreateMutable(kCFAllocatorDefault, n, &kCFTypeArrayCallBacks);
-            if (out != NULL) {
-                for (CFIndex j = 0; j < i; j++) {
-                    CFArrayAppendValue(out, CFArrayGetValueAtIndex(keys, j));
-                }
-            }
-        } else if (out != NULL && !hide) {
-            CFArrayAppendValue(out, item);
-        }
-    }
-    if (out != NULL) {
-        CFRelease(keys);
-        return out;
-    }
-    return keys;
+    return pt_filter_cfarray_lazy(kCFAllocatorDefault, keys, pt_hide_cfpref_key_pred, NULL);
 }
 
-static Boolean pt_CFPreferencesGetAppBooleanValue(CFStringRef key,
-                                                 CFStringRef applicationID,
-                                                 Boolean *keyExistsAndHasValidFormat) {
-    if (key == NULL) {
-        if (keyExistsAndHasValidFormat != NULL) {
-            *keyExistsAndHasValidFormat = false;
-        }
-        return false;
-    }
-    BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
-    if (pt_is_bypass_enabled() && is_app_caller) {
-        char kbuf[256];
-        const char *kstr = NULL;
-        if (pt_cfstr_to_cstr(key, kbuf, sizeof(kbuf), &kstr) && pt_is_hidden_macos_pref_key(kstr)) {
-            if (keyExistsAndHasValidFormat != NULL) {
-                *keyExistsAndHasValidFormat = false;
-            }
-            return false;
-        }
-    }
-    CFStringRef rewritten = is_app_caller ? pt_rewrite_declared_app_group_pref_domain(applicationID) : NULL;
-    CFStringRef effAppID = (rewritten != NULL) ? rewritten : applicationID;
-    Boolean res = CFPreferencesGetAppBooleanValue(key, effAppID, keyExistsAndHasValidFormat);
-    if (rewritten != NULL) {
-        CFRelease(rewritten);
-    }
-    return res;
+#define PT_DEF_CFPREF_SCALAR_GETTER(retType, fn, zeroVal) \
+static retType pt_##fn(CFStringRef key, CFStringRef applicationID, Boolean *keyExistsAndHasValidFormat) { \
+    if (key == NULL) { \
+        if (keyExistsAndHasValidFormat != NULL) { \
+            *keyExistsAndHasValidFormat = false; \
+        } \
+        return (zeroVal); \
+    } \
+    BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)); \
+    if (pt_is_bypass_enabled() && is_app_caller && pt_is_hidden_cfpref_key(key)) { \
+        if (keyExistsAndHasValidFormat != NULL) { \
+            *keyExistsAndHasValidFormat = false; \
+        } \
+        return (zeroVal); \
+    } \
+    PT_CFPREF_WITH_APP_ID_RET(is_app_caller, applicationID, retType, res, \
+                              fn(key, effAppID, keyExistsAndHasValidFormat)); \
+    return res; \
 }
 
-static CFIndex pt_CFPreferencesGetAppIntegerValue(CFStringRef key,
-                                                 CFStringRef applicationID,
-                                                 Boolean *keyExistsAndHasValidFormat) {
-    if (key == NULL) {
-        if (keyExistsAndHasValidFormat != NULL) {
-            *keyExistsAndHasValidFormat = false;
-        }
-        return 0;
-    }
-    BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
-    if (pt_is_bypass_enabled() && is_app_caller) {
-        char kbuf[256];
-        const char *kstr = NULL;
-        if (pt_cfstr_to_cstr(key, kbuf, sizeof(kbuf), &kstr) && pt_is_hidden_macos_pref_key(kstr)) {
-            if (keyExistsAndHasValidFormat != NULL) {
-                *keyExistsAndHasValidFormat = false;
-            }
-            return 0;
-        }
-    }
-    CFStringRef rewritten = is_app_caller ? pt_rewrite_declared_app_group_pref_domain(applicationID) : NULL;
-    CFStringRef effAppID = (rewritten != NULL) ? rewritten : applicationID;
-    CFIndex res = CFPreferencesGetAppIntegerValue(key, effAppID, keyExistsAndHasValidFormat);
-    if (rewritten != NULL) {
-        CFRelease(rewritten);
-    }
-    return res;
-}
+PT_DEF_CFPREF_SCALAR_GETTER(Boolean, CFPreferencesGetAppBooleanValue, false)
+PT_DEF_CFPREF_SCALAR_GETTER(CFIndex, CFPreferencesGetAppIntegerValue, 0)
 
 static CFDictionaryRef pt_CFPreferencesCopyMultiple(CFArrayRef keysToFetch,
                                                     CFStringRef applicationID,
                                                     CFStringRef userName,
                                                     CFStringRef hostName) CF_RETURNS_RETAINED {
     BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
-    CFStringRef rewritten = is_app_caller ? pt_rewrite_declared_app_group_pref_domain(applicationID) : NULL;
-    CFStringRef effAppID = (rewritten != NULL) ? rewritten : applicationID;
-    CFDictionaryRef dict = CFPreferencesCopyMultiple(keysToFetch, effAppID, userName, hostName);
-    if (rewritten != NULL) {
-        CFRelease(rewritten);
-    }
+    PT_CFPREF_WITH_APP_ID_RET(is_app_caller, applicationID, CFDictionaryRef, dict,
+                              CFPreferencesCopyMultiple(keysToFetch, effAppID, userName, hostName));
     if (dict == NULL || !pt_is_bypass_enabled() || !is_app_caller) {
         return dict;
     }
@@ -1735,19 +1555,11 @@ static Boolean pt_CFPreferencesAppValueIsForced(CFStringRef key, CFStringRef app
         return false;
     }
     BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
-    if (pt_is_bypass_enabled() && is_app_caller) {
-        char kbuf[256];
-        const char *kstr = NULL;
-        if (pt_cfstr_to_cstr(key, kbuf, sizeof(kbuf), &kstr) && pt_is_hidden_macos_pref_key(kstr)) {
-            return false;
-        }
+    if (pt_is_bypass_enabled() && is_app_caller && pt_is_hidden_cfpref_key(key)) {
+        return false;
     }
-    CFStringRef rewritten = is_app_caller ? pt_rewrite_declared_app_group_pref_domain(applicationID) : NULL;
-    CFStringRef effAppID = (rewritten != NULL) ? rewritten : applicationID;
-    Boolean res = CFPreferencesAppValueIsForced(key, effAppID);
-    if (rewritten != NULL) {
-        CFRelease(rewritten);
-    }
+    PT_CFPREF_WITH_APP_ID_RET(is_app_caller, applicationID, Boolean, res,
+                              CFPreferencesAppValueIsForced(key, effAppID));
     return res;
 }
 
@@ -1760,12 +1572,8 @@ static void pt_CFPreferencesSetValue(CFStringRef key,
         return;
     }
     BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
-    CFStringRef rewritten = is_app_caller ? pt_rewrite_declared_app_group_pref_domain(applicationID) : NULL;
-    CFStringRef effAppID = (rewritten != NULL) ? rewritten : applicationID;
-    CFPreferencesSetValue(key, value, effAppID, userName, hostName);
-    if (rewritten != NULL) {
-        CFRelease(rewritten);
-    }
+    PT_CFPREF_WITH_APP_ID_VOID(is_app_caller, applicationID,
+                               CFPreferencesSetValue(key, value, effAppID, userName, hostName));
 }
 
 static void pt_CFPreferencesSetAppValue(CFStringRef key,
@@ -1775,12 +1583,8 @@ static void pt_CFPreferencesSetAppValue(CFStringRef key,
         return;
     }
     BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
-    CFStringRef rewritten = is_app_caller ? pt_rewrite_declared_app_group_pref_domain(applicationID) : NULL;
-    CFStringRef effAppID = (rewritten != NULL) ? rewritten : applicationID;
-    CFPreferencesSetAppValue(key, value, effAppID);
-    if (rewritten != NULL) {
-        CFRelease(rewritten);
-    }
+    PT_CFPREF_WITH_APP_ID_VOID(is_app_caller, applicationID,
+                               CFPreferencesSetAppValue(key, value, effAppID));
 }
 
 static void pt_CFPreferencesSetMultiple(CFDictionaryRef keysToSet,
@@ -1792,12 +1596,8 @@ static void pt_CFPreferencesSetMultiple(CFDictionaryRef keysToSet,
         return;
     }
     BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
-    CFStringRef rewritten = is_app_caller ? pt_rewrite_declared_app_group_pref_domain(applicationID) : NULL;
-    CFStringRef effAppID = (rewritten != NULL) ? rewritten : applicationID;
-    CFPreferencesSetMultiple(keysToSet, keysToRemove, effAppID, userName, hostName);
-    if (rewritten != NULL) {
-        CFRelease(rewritten);
-    }
+    PT_CFPREF_WITH_APP_ID_VOID(is_app_caller, applicationID,
+                               CFPreferencesSetMultiple(keysToSet, keysToRemove, effAppID, userName, hostName));
 }
 
 static Boolean pt_CFPreferencesAppSynchronize(CFStringRef applicationID) {
@@ -1805,12 +1605,8 @@ static Boolean pt_CFPreferencesAppSynchronize(CFStringRef applicationID) {
         return false;
     }
     BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
-    CFStringRef rewritten = is_app_caller ? pt_rewrite_declared_app_group_pref_domain(applicationID) : NULL;
-    CFStringRef effAppID = (rewritten != NULL) ? rewritten : applicationID;
-    Boolean res = CFPreferencesAppSynchronize(effAppID);
-    if (rewritten != NULL) {
-        CFRelease(rewritten);
-    }
+    PT_CFPREF_WITH_APP_ID_RET(is_app_caller, applicationID, Boolean, res,
+                              CFPreferencesAppSynchronize(effAppID));
     return res;
 }
 
@@ -1821,12 +1617,8 @@ static Boolean pt_CFPreferencesSynchronize(CFStringRef applicationID,
         return false;
     }
     BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
-    CFStringRef rewritten = is_app_caller ? pt_rewrite_declared_app_group_pref_domain(applicationID) : NULL;
-    CFStringRef effAppID = (rewritten != NULL) ? rewritten : applicationID;
-    Boolean res = CFPreferencesSynchronize(effAppID, userName, hostName);
-    if (rewritten != NULL) {
-        CFRelease(rewritten);
-    }
+    PT_CFPREF_WITH_APP_ID_RET(is_app_caller, applicationID, Boolean, res,
+                              CFPreferencesSynchronize(effAppID, userName, hostName));
     return res;
 }
 
@@ -1915,58 +1707,44 @@ typedef struct {
     CFDictionaryRef val;
     int32_t prev;
     int32_t next;
-} pt_bundle_info_lru_node_t;
+} pt_bundle_info_slot_t;
 
 static os_unfair_lock s_bundle_info_cache_lock = OS_UNFAIR_LOCK_INIT;
 static CFMutableDictionaryRef s_bundle_info_cache = NULL;
-static pt_bundle_info_lru_node_t s_bundle_info_nodes[PT_BUNDLE_INFO_CACHE_CAP];
-static uint32_t s_bundle_info_used_count = 0;
+static pt_bundle_info_slot_t s_bundle_info_slots[PT_BUNDLE_INFO_CACHE_CAP] = {0};
+static uint32_t s_bundle_info_count = 0;
 static int32_t s_bundle_info_lru_head = -1;
 static int32_t s_bundle_info_lru_tail = -1;
 static CFDictionaryRef s_bundle_info_retired_vals[PT_BUNDLE_INFO_RETIRED_CAP] = {0};
 static uint32_t s_bundle_info_retired_idx = 0;
 
-static void pt_bundle_info_lru_detach_locked(int32_t idx) {
-    int32_t p = s_bundle_info_nodes[idx].prev;
-    int32_t n = s_bundle_info_nodes[idx].next;
-    if (p >= 0) {
-        s_bundle_info_nodes[p].next = n;
-    } else {
-        s_bundle_info_lru_head = n;
-    }
-    if (n >= 0) {
-        s_bundle_info_nodes[n].prev = p;
-    } else {
-        s_bundle_info_lru_tail = p;
-    }
-    s_bundle_info_nodes[idx].prev = -1;
-    s_bundle_info_nodes[idx].next = -1;
-}
-
-static void pt_bundle_info_lru_push_front_locked(int32_t idx) {
-    s_bundle_info_nodes[idx].prev = -1;
-    s_bundle_info_nodes[idx].next = s_bundle_info_lru_head;
-    if (s_bundle_info_lru_head >= 0) {
-        s_bundle_info_nodes[s_bundle_info_lru_head].prev = idx;
-    } else {
-        s_bundle_info_lru_tail = idx;
-    }
-    s_bundle_info_lru_head = idx;
-}
-
-static void pt_bundle_info_lru_touch_locked(int32_t idx) {
-    if (idx == s_bundle_info_lru_head) {
+static void pt_bundle_info_promote_locked(int32_t idx) {
+    if (idx < 0 || idx == s_bundle_info_lru_head) {
         return;
     }
-    pt_bundle_info_lru_detach_locked(idx);
-    pt_bundle_info_lru_push_front_locked(idx);
+    int32_t p = s_bundle_info_slots[idx].prev;
+    int32_t n = s_bundle_info_slots[idx].next;
+    if (p >= 0) {
+        s_bundle_info_slots[p].next = n;
+    }
+    if (n >= 0) {
+        s_bundle_info_slots[n].prev = p;
+    } else if (idx == s_bundle_info_lru_tail) {
+        s_bundle_info_lru_tail = p;
+    }
+    s_bundle_info_slots[idx].prev = -1;
+    s_bundle_info_slots[idx].next = s_bundle_info_lru_head;
+    if (s_bundle_info_lru_head >= 0) {
+        s_bundle_info_slots[s_bundle_info_lru_head].prev = idx;
+    }
+    s_bundle_info_lru_head = idx;
+    if (s_bundle_info_lru_tail < 0) {
+        s_bundle_info_lru_tail = idx;
+    }
 }
 
 static CFDictionaryRef pt_sanitize_info_dict_cached_get(CFDictionaryRef rawDict, const void *caller) {
-    if (rawDict == NULL) {
-        return NULL;
-    }
-    if (!pt_is_bypass_enabled() || pt_is_effective_system_or_playtools_caller(caller)) {
+    if (rawDict == NULL || !pt_is_app_bypass_caller(caller)) {
         return rawDict;
     }
     NSDictionary *dict = (__bridge NSDictionary *)rawDict;
@@ -1977,18 +1755,16 @@ static CFDictionaryRef pt_sanitize_info_dict_cached_get(CFDictionaryRef rawDict,
     os_unfair_lock_lock(&s_bundle_info_cache_lock);
     if (s_bundle_info_cache == NULL) {
         static const CFDictionaryKeyCallBacks kPtrKeyCallBacks = { 0, NULL, NULL, NULL, NULL, NULL };
-        static const CFDictionaryValueCallBacks kSlotValueCallBacks = { 0, NULL, NULL, NULL, NULL };
+        static const CFDictionaryValueCallBacks kPtrValCallBacks = { 0, NULL, NULL, NULL, NULL };
         s_bundle_info_cache = CFDictionaryCreateMutable(
-            kCFAllocatorDefault, (CFIndex)PT_BUNDLE_INFO_CACHE_CAP, &kPtrKeyCallBacks, &kSlotValueCallBacks);
+            kCFAllocatorDefault, (CFIndex)PT_BUNDLE_INFO_CACHE_CAP, &kPtrKeyCallBacks, &kPtrValCallBacks);
     }
     if (s_bundle_info_cache != NULL) {
-        const void *slot_val = CFDictionaryGetValue(s_bundle_info_cache, rawDict);
-        if (slot_val != NULL) {
-            int32_t slot = (int32_t)((uintptr_t)slot_val - 1U);
-            if (slot >= 0 && (uint32_t)slot < PT_BUNDLE_INFO_CACHE_CAP) {
-                pt_bundle_info_lru_touch_locked(slot);
-                cached = s_bundle_info_nodes[slot].val;
-            }
+        uintptr_t slotPlus1 = (uintptr_t)CFDictionaryGetValue(s_bundle_info_cache, rawDict);
+        if (slotPlus1 != 0U) {
+            int32_t idx = (int32_t)(slotPlus1 - 1U);
+            pt_bundle_info_promote_locked(idx);
+            cached = s_bundle_info_slots[idx].val;
         }
     }
     os_unfair_lock_unlock(&s_bundle_info_cache_lock);
@@ -2006,42 +1782,41 @@ static CFDictionaryRef pt_sanitize_info_dict_cached_get(CFDictionaryRef rawDict,
     CFDictionaryRef kept = NULL;
     os_unfair_lock_lock(&s_bundle_info_cache_lock);
     if (s_bundle_info_cache != NULL) {
-        const void *race_val = CFDictionaryGetValue(s_bundle_info_cache, rawDict);
-        if (race_val != NULL) {
-            int32_t race_slot = (int32_t)((uintptr_t)race_val - 1U);
-            if (race_slot >= 0 && (uint32_t)race_slot < PT_BUNDLE_INFO_CACHE_CAP) {
-                pt_bundle_info_lru_touch_locked(race_slot);
-                kept = s_bundle_info_nodes[race_slot].val;
-            }
+        uintptr_t raceSlotPlus1 = (uintptr_t)CFDictionaryGetValue(s_bundle_info_cache, rawDict);
+        if (raceSlotPlus1 != 0U) {
+            int32_t idx = (int32_t)(raceSlotPlus1 - 1U);
+            pt_bundle_info_promote_locked(idx);
+            kept = s_bundle_info_slots[idx].val;
         } else {
             int32_t slot = -1;
-            if (s_bundle_info_used_count < PT_BUNDLE_INFO_CACHE_CAP) {
-                slot = (int32_t)s_bundle_info_used_count++;
-            } else if (s_bundle_info_lru_tail >= 0) {
+            if (s_bundle_info_count < PT_BUNDLE_INFO_CACHE_CAP) {
+                slot = (int32_t)(s_bundle_info_count++);
+                s_bundle_info_slots[slot].prev = -1;
+                s_bundle_info_slots[slot].next = s_bundle_info_lru_head;
+                if (s_bundle_info_lru_head >= 0) {
+                    s_bundle_info_slots[s_bundle_info_lru_head].prev = slot;
+                }
+                s_bundle_info_lru_head = slot;
+                if (s_bundle_info_lru_tail < 0) {
+                    s_bundle_info_lru_tail = slot;
+                }
+            } else {
                 slot = s_bundle_info_lru_tail;
-                pt_bundle_info_lru_detach_locked(slot);
-                evicted_key = s_bundle_info_nodes[slot].key;
-                CFDictionaryRef evicted_val = s_bundle_info_nodes[slot].val;
+                pt_bundle_info_promote_locked(slot);
+                evicted_key = s_bundle_info_slots[slot].key;
                 if (evicted_key != NULL) {
                     CFDictionaryRemoveValue(s_bundle_info_cache, evicted_key);
+                    retired_to_release = s_bundle_info_retired_vals[s_bundle_info_retired_idx];
+                    s_bundle_info_retired_vals[s_bundle_info_retired_idx] = s_bundle_info_slots[slot].val;
+                    s_bundle_info_retired_idx = (s_bundle_info_retired_idx + 1U) % PT_BUNDLE_INFO_RETIRED_CAP;
                 }
-                retired_to_release = s_bundle_info_retired_vals[s_bundle_info_retired_idx];
-                s_bundle_info_retired_vals[s_bundle_info_retired_idx] = evicted_val;
-                s_bundle_info_retired_idx = (s_bundle_info_retired_idx + 1U) % PT_BUNDLE_INFO_RETIRED_CAP;
             }
-            if (slot >= 0) {
-                CFDictionaryRef retained_key = (CFDictionaryRef)CFRetain(rawDict);
-                CFDictionaryRef retained_val = (CFDictionaryRef)CFBridgingRetain(clean);
-                s_bundle_info_nodes[slot].key = retained_key;
-                s_bundle_info_nodes[slot].val = retained_val;
-                s_bundle_info_nodes[slot].prev = -1;
-                s_bundle_info_nodes[slot].next = -1;
-                pt_bundle_info_lru_push_front_locked(slot);
-                CFDictionarySetValue(s_bundle_info_cache,
-                                     retained_key,
-                                     (const void *)(uintptr_t)((uint32_t)slot + 1U));
-                kept = retained_val;
-            }
+            CFDictionaryRef retained_key = (CFDictionaryRef)CFRetain(rawDict);
+            CFDictionaryRef retained_val = (CFDictionaryRef)CFBridgingRetain(clean);
+            s_bundle_info_slots[slot].key = retained_key;
+            s_bundle_info_slots[slot].val = retained_val;
+            CFDictionarySetValue(s_bundle_info_cache, retained_key, (const void *)(uintptr_t)((uint32_t)slot + 1U));
+            kept = retained_val;
         }
     }
     os_unfair_lock_unlock(&s_bundle_info_cache_lock);
@@ -2057,6 +1832,38 @@ static CFDictionaryRef pt_sanitize_info_dict_cached_get(CFDictionaryRef rawDict,
     // Fallback when cache could not store the entry: retain and autorelease safely under ARC.
     return (CFDictionaryRef)CFAutorelease(CFBridgingRetain(clean));
 }
+
+#define PT_CFBUNDLE_SCOPED_CALL(bundle, retType, varName, callExpr) \
+    BOOL _pt_needs_internal_##varName = pt_cfbundle_needs_internal_scope(bundle); \
+    if (_pt_needs_internal_##varName) { \
+        pt_enter_internal_scope(); \
+    } \
+    retType varName = (callExpr); \
+    if (_pt_needs_internal_##varName) { \
+        pt_leave_internal_scope(); \
+    }
+
+#define PT_CFBUNDLE_IN_DIR_CALL(inURL, caller, retType, varName, blockedRet, callExpr) \
+    BOOL _pt_blocked = NO; \
+    CFURLRef resolvedURL = pt_resolve_cfbundle_input_url((inURL), (caller), &_pt_blocked); \
+    if (_pt_blocked) { \
+        if (resolvedURL != NULL) { \
+            CFRelease(resolvedURL); \
+        } \
+        return (blockedRet); \
+    } \
+    CFURLRef effectiveURL = (resolvedURL != NULL) ? resolvedURL : (inURL); \
+    BOOL _pt_needs_internal = pt_cfurl_is_iossupport_path(effectiveURL); \
+    if (_pt_needs_internal) { \
+        pt_enter_internal_scope(); \
+    } \
+    retType varName = (callExpr); \
+    if (_pt_needs_internal) { \
+        pt_leave_internal_scope(); \
+    } \
+    if (resolvedURL != NULL) { \
+        CFRelease(resolvedURL); \
+    }
 
 static CFBundleRef pt_CFBundleCreate(CFAllocatorRef allocator, CFURLRef bundleURL) {
     const void *caller = __builtin_return_address(0);
@@ -2075,8 +1882,7 @@ static CFBundleRef pt_CFBundleCreate(CFAllocatorRef allocator, CFURLRef bundleUR
         bundle = CFBundleCreate(allocator, bundleURL);
     }
     if (bundle != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(caller) &&
+        pt_is_app_bypass_caller(caller) &&
         pt_bundle_is_hidden(bundle, caller)) {
         CFRelease(bundle);
         return NULL;
@@ -2095,31 +1901,15 @@ static CFURLRef pt_CFBundleCopyBundleURL(CFBundleRef bundle) {
                                              __builtin_return_address(0));
 }
 
-static CFURLRef pt_CFBundleCopyResourcesDirectoryURL(CFBundleRef bundle) {
-    const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFURLRef raw = CFBundleCopyResourcesDirectoryURL(bundle);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
-    return pt_sanitize_cfbundle_returned_url(raw, caller);
+#define PT_DEFINE_CFBUNDLE_URL_GETTER(fn) \
+static CFURLRef pt_##fn(CFBundleRef bundle) { \
+    const void *caller = __builtin_return_address(0); \
+    PT_CFBUNDLE_SCOPED_CALL(bundle, CFURLRef, raw, fn(bundle)); \
+    return pt_sanitize_cfbundle_returned_url(raw, caller); \
 }
 
-static CFURLRef pt_CFBundleCopyExecutableURL(CFBundleRef bundle) {
-    const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFURLRef raw = CFBundleCopyExecutableURL(bundle);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
-    return pt_sanitize_cfbundle_returned_url(raw, caller);
-}
+PT_DEFINE_CFBUNDLE_URL_GETTER(CFBundleCopyResourcesDirectoryURL)
+PT_DEFINE_CFBUNDLE_URL_GETTER(CFBundleCopyExecutableURL)
 
 static CFURLRef pt_copy_virtual_mobileprovision_cfurl_if_applicable(CFBundleRef bundle,
                                                                    CFStringRef resourceName,
@@ -2162,14 +1952,8 @@ static CFURLRef pt_CFBundleCopyResourceURL(CFBundleRef bundle,
                                            CFStringRef resourceType,
                                            CFStringRef subDirName) {
     const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFURLRef out = CFBundleCopyResourceURL(bundle, resourceName, resourceType, subDirName);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
+    PT_CFBUNDLE_SCOPED_CALL(bundle, CFURLRef, out,
+                            CFBundleCopyResourceURL(bundle, resourceName, resourceType, subDirName));
     if (out == NULL) {
         return pt_copy_virtual_mobileprovision_cfurl_if_applicable(
             bundle, resourceName, resourceType, subDirName, caller);
@@ -2181,14 +1965,8 @@ static CFArrayRef pt_CFBundleCopyResourceURLsOfType(CFBundleRef bundle,
                                                    CFStringRef resourceType,
                                                    CFStringRef subDirName) {
     const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFArrayRef raw = CFBundleCopyResourceURLsOfType(bundle, resourceType, subDirName);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
+    PT_CFBUNDLE_SCOPED_CALL(bundle, CFArrayRef, raw,
+                            CFBundleCopyResourceURLsOfType(bundle, resourceType, subDirName));
     return pt_sanitize_cfbundle_returned_url_array(raw, caller);
 }
 
@@ -2197,23 +1975,8 @@ static CFURLRef pt_CFBundleCopyResourceURLInDirectory(CFURLRef bundleURL,
                                                       CFStringRef resourceType,
                                                       CFStringRef subDirName) {
     const void *caller = __builtin_return_address(0);
-    BOOL blocked = NO;
-    CFURLRef resolvedURL = pt_resolve_cfbundle_input_url(bundleURL, caller, &blocked);
-    if (blocked) {
-        return NULL;
-    }
-    CFURLRef effectiveURL = (resolvedURL != NULL) ? resolvedURL : bundleURL;
-    BOOL needsInternal = pt_cfurl_is_iossupport_path(effectiveURL);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFURLRef out = CFBundleCopyResourceURLInDirectory(effectiveURL, resourceName, resourceType, subDirName);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
-    if (resolvedURL != NULL) {
-        CFRelease(resolvedURL);
-    }
+    PT_CFBUNDLE_IN_DIR_CALL(bundleURL, caller, CFURLRef, out, NULL,
+                            CFBundleCopyResourceURLInDirectory(effectiveURL, resourceName, resourceType, subDirName));
     return pt_sanitize_cfbundle_returned_url(out, caller);
 }
 
@@ -2221,23 +1984,8 @@ static CFArrayRef pt_CFBundleCopyResourceURLsOfTypeInDirectory(CFURLRef bundleUR
                                                               CFStringRef resourceType,
                                                               CFStringRef subDirName) {
     const void *caller = __builtin_return_address(0);
-    BOOL blocked = NO;
-    CFURLRef resolvedURL = pt_resolve_cfbundle_input_url(bundleURL, caller, &blocked);
-    if (blocked) {
-        return NULL;
-    }
-    CFURLRef effectiveURL = (resolvedURL != NULL) ? resolvedURL : bundleURL;
-    BOOL needsInternal = pt_cfurl_is_iossupport_path(effectiveURL);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFArrayRef out = CFBundleCopyResourceURLsOfTypeInDirectory(effectiveURL, resourceType, subDirName);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
-    if (resolvedURL != NULL) {
-        CFRelease(resolvedURL);
-    }
+    PT_CFBUNDLE_IN_DIR_CALL(bundleURL, caller, CFArrayRef, out, NULL,
+                            CFBundleCopyResourceURLsOfTypeInDirectory(effectiveURL, resourceType, subDirName));
     return pt_sanitize_cfbundle_returned_url_array(out, caller);
 }
 
@@ -2247,15 +1995,9 @@ static CFURLRef pt_CFBundleCopyResourceURLForLocalization(CFBundleRef bundle,
                                                           CFStringRef subDirName,
                                                           CFStringRef localizationName) {
     const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFURLRef out = CFBundleCopyResourceURLForLocalization(
-        bundle, resourceName, resourceType, subDirName, localizationName);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
+    PT_CFBUNDLE_SCOPED_CALL(bundle, CFURLRef, out,
+                            CFBundleCopyResourceURLForLocalization(
+                                bundle, resourceName, resourceType, subDirName, localizationName));
     if (out == NULL) {
         return pt_copy_virtual_mobileprovision_cfurl_if_applicable(
             bundle, resourceName, resourceType, subDirName, caller);
@@ -2268,94 +2010,23 @@ static CFArrayRef pt_CFBundleCopyResourceURLsOfTypeForLocalization(CFBundleRef b
                                                                   CFStringRef subDirName,
                                                                   CFStringRef localizationName) {
     const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFArrayRef raw = CFBundleCopyResourceURLsOfTypeForLocalization(bundle, resourceType, subDirName, localizationName);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
+    PT_CFBUNDLE_SCOPED_CALL(bundle, CFArrayRef, raw,
+                            CFBundleCopyResourceURLsOfTypeForLocalization(
+                                bundle, resourceType, subDirName, localizationName));
     return pt_sanitize_cfbundle_returned_url_array(raw, caller);
 }
 
 static CFURLRef pt_CFBundleCopyAuxiliaryExecutableURL(CFBundleRef bundle, CFStringRef executableName) {
     const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFURLRef raw = CFBundleCopyAuxiliaryExecutableURL(bundle, executableName);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
+    PT_CFBUNDLE_SCOPED_CALL(bundle, CFURLRef, raw, CFBundleCopyAuxiliaryExecutableURL(bundle, executableName));
     return pt_sanitize_cfbundle_returned_url(raw, caller);
 }
 
-static CFURLRef pt_CFBundleCopyBuiltInPlugInsURL(CFBundleRef bundle) {
-    const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFURLRef raw = CFBundleCopyBuiltInPlugInsURL(bundle);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
-    return pt_sanitize_cfbundle_returned_url(raw, caller);
-}
-
-static CFURLRef pt_CFBundleCopySharedFrameworksURL(CFBundleRef bundle) {
-    const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFURLRef raw = CFBundleCopySharedFrameworksURL(bundle);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
-    return pt_sanitize_cfbundle_returned_url(raw, caller);
-}
-
-static CFURLRef pt_CFBundleCopyPrivateFrameworksURL(CFBundleRef bundle) {
-    const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFURLRef raw = CFBundleCopyPrivateFrameworksURL(bundle);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
-    return pt_sanitize_cfbundle_returned_url(raw, caller);
-}
-
-static CFURLRef pt_CFBundleCopySharedSupportURL(CFBundleRef bundle) {
-    const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFURLRef raw = CFBundleCopySharedSupportURL(bundle);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
-    return pt_sanitize_cfbundle_returned_url(raw, caller);
-}
-
-static CFURLRef pt_CFBundleCopySupportFilesDirectoryURL(CFBundleRef bundle) {
-    const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFURLRef raw = CFBundleCopySupportFilesDirectoryURL(bundle);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
-    return pt_sanitize_cfbundle_returned_url(raw, caller);
-}
+PT_DEFINE_CFBUNDLE_URL_GETTER(CFBundleCopyBuiltInPlugInsURL)
+PT_DEFINE_CFBUNDLE_URL_GETTER(CFBundleCopySharedFrameworksURL)
+PT_DEFINE_CFBUNDLE_URL_GETTER(CFBundleCopyPrivateFrameworksURL)
+PT_DEFINE_CFBUNDLE_URL_GETTER(CFBundleCopySharedSupportURL)
+PT_DEFINE_CFBUNDLE_URL_GETTER(CFBundleCopySupportFilesDirectoryURL)
 
 static BOOL pt_cfurl_is_iossupport_path(CFURLRef url) {
     if (url == NULL) {
@@ -2370,130 +2041,67 @@ static BOOL pt_cfurl_is_iossupport_path(CFURLRef url) {
 
 static CFDictionaryRef pt_CFBundleCopyInfoDictionaryForURL(CFURLRef url) {
     const void *caller = __builtin_return_address(0);
-    BOOL blocked = NO;
-    CFURLRef resolvedURL = pt_resolve_cfbundle_input_url(url, caller, &blocked);
-    if (blocked) {
-        return NULL;
-    }
-    BOOL needsInternal = (resolvedURL != NULL && pt_cfurl_is_iossupport_path(resolvedURL));
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFDictionaryRef dict = CFBundleCopyInfoDictionaryForURL(resolvedURL != NULL ? resolvedURL : url);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
-    if (resolvedURL != NULL) {
-        CFRelease(resolvedURL);
-    }
+    PT_CFBUNDLE_IN_DIR_CALL(url, caller, CFDictionaryRef, dict, NULL,
+                            CFBundleCopyInfoDictionaryForURL(effectiveURL));
     return pt_sanitize_info_dict_copy(dict, caller);
 }
 
 static CFDictionaryRef pt_CFBundleCopyInfoDictionaryInDirectory(CFURLRef bundleURL) {
     const void *caller = __builtin_return_address(0);
-    BOOL blocked = NO;
-    CFURLRef resolvedURL = pt_resolve_cfbundle_input_url(bundleURL, caller, &blocked);
-    if (blocked) {
-        return NULL;
-    }
-    BOOL needsInternal = (resolvedURL != NULL && pt_cfurl_is_iossupport_path(resolvedURL));
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFDictionaryRef dict = CFBundleCopyInfoDictionaryInDirectory(resolvedURL != NULL ? resolvedURL : bundleURL);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
-    if (resolvedURL != NULL) {
-        CFRelease(resolvedURL);
-    }
+    PT_CFBUNDLE_IN_DIR_CALL(bundleURL, caller, CFDictionaryRef, dict, NULL,
+                            CFBundleCopyInfoDictionaryInDirectory(effectiveURL));
     return pt_sanitize_info_dict_copy(dict, caller);
 }
 
 static CFDictionaryRef pt_CFBundleGetInfoDictionary(CFBundleRef bundle) {
     const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = (bundle != NULL && bundle != CFBundleGetMainBundle());
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFDictionaryRef raw = CFBundleGetInfoDictionary(bundle);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
+    PT_CFBUNDLE_SCOPED_CALL(bundle, CFDictionaryRef, raw, CFBundleGetInfoDictionary(bundle));
     return pt_sanitize_info_dict_cached_get(raw, caller);
 }
 
 static CFDictionaryRef pt_CFBundleGetLocalInfoDictionary(CFBundleRef bundle) {
     const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = (bundle != NULL && bundle != CFBundleGetMainBundle());
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFDictionaryRef raw = CFBundleGetLocalInfoDictionary(bundle);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
+    PT_CFBUNDLE_SCOPED_CALL(bundle, CFDictionaryRef, raw, CFBundleGetLocalInfoDictionary(bundle));
     return pt_sanitize_info_dict_cached_get(raw, caller);
+}
+
+static BOOL pt_lookup_sanitized_cfbundle_info_key(CFDictionaryRef rawDict,
+                                                  CFStringRef key,
+                                                  const void *caller,
+                                                  CFTypeRef *outVal) {
+    CFDictionaryRef sanitized = pt_sanitize_info_dict_cached_get(rawDict, caller);
+    if (sanitized != NULL && CFDictionaryContainsKey(sanitized, key)) {
+        *outVal = CFDictionaryGetValue(sanitized, key);
+        return YES;
+    }
+    if (rawDict != NULL && CFDictionaryContainsKey(rawDict, key)) {
+        *outVal = NULL;
+        return YES;
+    }
+    return NO;
 }
 
 static CFTypeRef pt_CFBundleGetValueForInfoDictionaryKey(CFBundleRef bundle, CFStringRef key) {
     const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = (bundle != NULL && bundle != CFBundleGetMainBundle());
-    if (bundle != NULL && key != NULL && pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(caller)) {
-        if (needsInternal) {
-            pt_enter_internal_scope();
+    if (bundle != NULL && key != NULL && pt_is_app_bypass_caller(caller)) {
+        CFTypeRef foundVal = NULL;
+        PT_CFBUNDLE_SCOPED_CALL(bundle, CFDictionaryRef, rawLocal, CFBundleGetLocalInfoDictionary(bundle));
+        if (pt_lookup_sanitized_cfbundle_info_key(rawLocal, key, caller, &foundVal)) {
+            return foundVal;
         }
-        CFDictionaryRef rawLocal = CFBundleGetLocalInfoDictionary(bundle);
-        if (needsInternal) {
-            pt_leave_internal_scope();
-        }
-        CFDictionaryRef localSanitized = pt_sanitize_info_dict_cached_get(rawLocal, caller);
-        if (localSanitized != NULL && CFDictionaryContainsKey(localSanitized, key)) {
-            return CFDictionaryGetValue(localSanitized, key);
-        }
-        if (rawLocal != NULL && CFDictionaryContainsKey(rawLocal, key)) {
-            return NULL;
-        }
-        if (needsInternal) {
-            pt_enter_internal_scope();
-        }
-        CFDictionaryRef rawMain = CFBundleGetInfoDictionary(bundle);
-        if (needsInternal) {
-            pt_leave_internal_scope();
-        }
-        CFDictionaryRef mainSanitized = pt_sanitize_info_dict_cached_get(rawMain, caller);
-        if (mainSanitized != NULL && CFDictionaryContainsKey(mainSanitized, key)) {
-            return CFDictionaryGetValue(mainSanitized, key);
-        }
-        if (rawMain != NULL && CFDictionaryContainsKey(rawMain, key)) {
-            return NULL;
+        PT_CFBUNDLE_SCOPED_CALL(bundle, CFDictionaryRef, rawMain, CFBundleGetInfoDictionary(bundle));
+        if (pt_lookup_sanitized_cfbundle_info_key(rawMain, key, caller, &foundVal)) {
+            return foundVal;
         }
     }
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFTypeRef val = CFBundleGetValueForInfoDictionaryKey(bundle, key);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
+    PT_CFBUNDLE_SCOPED_CALL(bundle, CFTypeRef, val, CFBundleGetValueForInfoDictionaryKey(bundle, key));
     return val;
 }
 
 static CFStringRef pt_CFBundleGetIdentifier(CFBundleRef bundle) {
     const void *caller = __builtin_return_address(0);
-    BOOL needsInternal = (bundle != NULL && bundle != CFBundleGetMainBundle());
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFStringRef bid = CFBundleGetIdentifier(bundle);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
-    if (bid != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(caller) &&
-        pt_is_hidden_bundle_identifier(bid)) {
+    PT_CFBUNDLE_SCOPED_CALL(bundle, CFStringRef, bid, CFBundleGetIdentifier(bundle));
+    if (bid != NULL && pt_is_app_bypass_caller(caller) && pt_is_hidden_bundle_identifier(bid)) {
         return NULL;
     }
     return bid;
@@ -2591,138 +2199,78 @@ static void *pt_cfbundle_filter_symbol_ptr(void *orig_ptr, CFStringRef symName) 
     return (routed != NULL) ? routed : orig_ptr;
 }
 
-static void *pt_CFBundleGetFunctionPointerForName(CFBundleRef bundle, CFStringRef functionName) {
-    const void *caller = __builtin_return_address(0);
-    BOOL app_caller = (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller));
-    if (app_caller) {
-        if (pt_bundle_is_hidden(bundle, caller)) {
-            return NULL;
-        }
-        char sbuf[256];
-        const char *sstr = NULL;
-        if (functionName != NULL && pt_cfstr_to_cstr(functionName, sbuf, sizeof(sbuf), &sstr) &&
-            pt_is_hidden_macos_only_dlsym_symbol(sstr)) {
-            return NULL;
-        }
-    }
-    void *ptr = CFBundleGetFunctionPointerForName(bundle, functionName);
-    if (app_caller && ptr != NULL) {
-        return pt_cfbundle_filter_symbol_ptr(ptr, functionName);
-    }
-    return ptr;
+static BOOL pt_cfbundle_is_hidden_dlsym_cfstr(CFStringRef symName) {
+    char sbuf[256];
+    const char *sstr = NULL;
+    return (symName != NULL &&
+            pt_cfstr_to_cstr(symName, sbuf, sizeof(sbuf), &sstr) &&
+            pt_is_hidden_macos_only_dlsym_symbol(sstr));
 }
 
-static void pt_CFBundleGetFunctionPointersForNames(CFBundleRef bundle, CFArrayRef functionNames, void *ftbl[]) {
-    const void *caller = __builtin_return_address(0);
-    BOOL app_caller = (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller));
-    CFIndex count = (functionNames != NULL) ? CFArrayGetCount(functionNames) : 0;
-    if (app_caller && pt_bundle_is_hidden(bundle, caller)) {
-        if (ftbl != NULL && count > 0) {
-            memset(ftbl, 0, (size_t)count * sizeof(void *));
-        }
-        return;
-    }
-    CFBundleGetFunctionPointersForNames(bundle, functionNames, ftbl);
-    if (app_caller && ftbl != NULL && functionNames != NULL && count > 0) {
-        for (CFIndex i = 0; i < count; i++) {
-            CFTypeRef item = CFArrayGetValueAtIndex(functionNames, i);
-            if (item != NULL && CFGetTypeID(item) == CFStringGetTypeID()) {
-                ftbl[i] = pt_cfbundle_filter_symbol_ptr(ftbl[i], (CFStringRef)item);
-            }
-        }
-    }
+#define PT_DEFINE_CFBUNDLE_SYM_LOOKUP(fn, argName) \
+static void *pt_##fn(CFBundleRef bundle, CFStringRef argName) { \
+    const void *caller = __builtin_return_address(0); \
+    BOOL app_caller = pt_is_app_bypass_caller(caller); \
+    if (app_caller && (pt_bundle_is_hidden(bundle, caller) || pt_cfbundle_is_hidden_dlsym_cfstr(argName))) { \
+        return NULL; \
+    } \
+    void *ptr = fn(bundle, argName); \
+    if (app_caller && ptr != NULL) { \
+        return pt_cfbundle_filter_symbol_ptr(ptr, argName); \
+    } \
+    return ptr; \
 }
 
-static void *pt_CFBundleGetDataPointerForName(CFBundleRef bundle, CFStringRef symbolName) {
-    const void *caller = __builtin_return_address(0);
-    BOOL app_caller = (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller));
-    if (app_caller) {
-        if (pt_bundle_is_hidden(bundle, caller)) {
-            return NULL;
-        }
-        char sbuf[256];
-        const char *sstr = NULL;
-        if (symbolName != NULL && pt_cfstr_to_cstr(symbolName, sbuf, sizeof(sbuf), &sstr) &&
-            pt_is_hidden_macos_only_dlsym_symbol(sstr)) {
-            return NULL;
-        }
-    }
-    void *ptr = CFBundleGetDataPointerForName(bundle, symbolName);
-    if (app_caller && ptr != NULL) {
-        return pt_cfbundle_filter_symbol_ptr(ptr, symbolName);
-    }
-    return ptr;
+#define PT_DEFINE_CFBUNDLE_SYM_LOOKUP_MULTI(fn, namesArg, tblArg) \
+static void pt_##fn(CFBundleRef bundle, CFArrayRef namesArg, void *tblArg[]) { \
+    const void *caller = __builtin_return_address(0); \
+    BOOL app_caller = pt_is_app_bypass_caller(caller); \
+    CFIndex count = ((namesArg) != NULL) ? CFArrayGetCount(namesArg) : 0; \
+    if (app_caller && pt_bundle_is_hidden(bundle, caller)) { \
+        if ((tblArg) != NULL && count > 0) { \
+            memset((tblArg), 0, (size_t)count * sizeof(void *)); \
+        } \
+        return; \
+    } \
+    fn(bundle, namesArg, tblArg); \
+    if (app_caller && (tblArg) != NULL && (namesArg) != NULL && count > 0) { \
+        for (CFIndex i = 0; i < count; i++) { \
+            CFTypeRef item = CFArrayGetValueAtIndex((namesArg), i); \
+            if (item != NULL && CFGetTypeID(item) == CFStringGetTypeID()) { \
+                (tblArg)[i] = pt_cfbundle_filter_symbol_ptr((tblArg)[i], (CFStringRef)item); \
+            } \
+        } \
+    } \
 }
 
-static void pt_CFBundleGetDataPointersForNames(CFBundleRef bundle, CFArrayRef symbolNames, void *stbl[]) {
-    const void *caller = __builtin_return_address(0);
-    BOOL app_caller = (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller));
-    CFIndex count = (symbolNames != NULL) ? CFArrayGetCount(symbolNames) : 0;
-    if (app_caller && pt_bundle_is_hidden(bundle, caller)) {
-        if (stbl != NULL && count > 0) {
-            memset(stbl, 0, (size_t)count * sizeof(void *));
-        }
-        return;
-    }
-    CFBundleGetDataPointersForNames(bundle, symbolNames, stbl);
-    if (app_caller && stbl != NULL && symbolNames != NULL && count > 0) {
-        for (CFIndex i = 0; i < count; i++) {
-            CFTypeRef item = CFArrayGetValueAtIndex(symbolNames, i);
-            if (item != NULL && CFGetTypeID(item) == CFStringGetTypeID()) {
-                stbl[i] = pt_cfbundle_filter_symbol_ptr(stbl[i], (CFStringRef)item);
-            }
+PT_DEFINE_CFBUNDLE_SYM_LOOKUP(CFBundleGetFunctionPointerForName, functionName)
+PT_DEFINE_CFBUNDLE_SYM_LOOKUP_MULTI(CFBundleGetFunctionPointersForNames, functionNames, ftbl)
+PT_DEFINE_CFBUNDLE_SYM_LOOKUP(CFBundleGetDataPointerForName, symbolName)
+PT_DEFINE_CFBUNDLE_SYM_LOOKUP_MULTI(CFBundleGetDataPointersForNames, symbolNames, stbl)
+
+static BOOL pt_hide_x86_arch_pred(CFTypeRef item, const void *ctx) {
+    (void)ctx;
+    if (item != NULL && CFGetTypeID(item) == CFNumberGetTypeID()) {
+        SInt32 arch = 0;
+        if (CFNumberGetValue((CFNumberRef)item, kCFNumberSInt32Type, &arch) &&
+            (arch == 0x01000007 || arch == 0x00000007)) {
+            return YES;
         }
     }
+    return NO;
 }
 
 static CFArrayRef pt_filter_executable_architectures_array(CFArrayRef CF_CONSUMED archs) CF_RETURNS_RETAINED {
-    if (archs == NULL) {
-        return NULL;
-    }
-    CFIndex n = CFArrayGetCount(archs);
-    CFMutableArrayRef out = NULL;
-    for (CFIndex i = 0; i < n; i++) {
-        CFTypeRef item = CFArrayGetValueAtIndex(archs, i);
-        BOOL drop = NO;
-        if (item != NULL && CFGetTypeID(item) == CFNumberGetTypeID()) {
-            SInt32 arch = 0;
-            if (CFNumberGetValue((CFNumberRef)item, kCFNumberSInt32Type, &arch) &&
-                (arch == 0x01000007 || arch == 0x00000007)) {
-                drop = YES;
-            }
-        }
-        if (drop && out == NULL) {
-            out = CFArrayCreateMutable(kCFAllocatorDefault, n, &kCFTypeArrayCallBacks);
-            if (out != NULL) {
-                for (CFIndex j = 0; j < i; j++) {
-                    CFArrayAppendValue(out, CFArrayGetValueAtIndex(archs, j));
-                }
-            }
-        } else if (out != NULL && !drop) {
-            CFArrayAppendValue(out, item);
-        }
-    }
-    if (out != NULL) {
-        CFRelease(archs);
-        return out;
-    }
-    return archs;
+    return pt_filter_cfarray_lazy(kCFAllocatorDefault, archs, pt_hide_x86_arch_pred, NULL);
 }
 
 static CFArrayRef pt_CFBundleCopyExecutableArchitectures(CFBundleRef bundle) CF_RETURNS_RETAINED {
     const void *caller = __builtin_return_address(0);
-    BOOL app_caller = (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller));
+    BOOL app_caller = pt_is_app_bypass_caller(caller);
     if (app_caller && pt_bundle_is_hidden(bundle, caller)) {
         return NULL;
     }
-    BOOL needsInternal = pt_cfbundle_needs_internal_scope(bundle);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFArrayRef archs = CFBundleCopyExecutableArchitectures(bundle);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
+    PT_CFBUNDLE_SCOPED_CALL(bundle, CFArrayRef, archs, CFBundleCopyExecutableArchitectures(bundle));
     if (app_caller && archs != NULL) {
         return pt_filter_executable_architectures_array(archs);
     }
@@ -2731,38 +2279,25 @@ static CFArrayRef pt_CFBundleCopyExecutableArchitectures(CFBundleRef bundle) CF_
 
 static CFArrayRef pt_CFBundleCopyExecutableArchitecturesForURL(CFURLRef url) CF_RETURNS_RETAINED {
     const void *caller = __builtin_return_address(0);
-    BOOL app_caller = (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller));
-    BOOL blocked = NO;
-    CFURLRef resolved = pt_resolve_cfbundle_input_url(url, caller, &blocked);
-    if (blocked) {
-        if (resolved != NULL) {
-            CFRelease(resolved);
-        }
-        return NULL;
-    }
-    CFURLRef effectiveURL = (resolved != NULL) ? resolved : url;
-    BOOL needsInternal = pt_cfurl_is_iossupport_path(effectiveURL);
-    if (needsInternal) {
-        pt_enter_internal_scope();
-    }
-    CFArrayRef archs = CFBundleCopyExecutableArchitecturesForURL(effectiveURL);
-    if (needsInternal) {
-        pt_leave_internal_scope();
-    }
-    if (resolved != NULL) {
-        CFRelease(resolved);
-    }
+    BOOL app_caller = pt_is_app_bypass_caller(caller);
+    PT_CFBUNDLE_IN_DIR_CALL(url, caller, CFArrayRef, archs, NULL,
+                            CFBundleCopyExecutableArchitecturesForURL(effectiveURL));
     if (app_caller && archs != NULL) {
         return pt_filter_executable_architectures_array(archs);
     }
     return archs;
 }
 
+static BOOL pt_hide_cfbundle_item_pred(CFTypeRef item, const void *ctx) {
+    CFBundleRef b = (CFBundleRef)item;
+    return (b != NULL && pt_bundle_is_hidden(b, ctx));
+}
+
 static CFArrayRef pt_CFBundleCreateBundlesFromDirectory(CFAllocatorRef allocator,
                                                        CFURLRef directoryURL,
                                                        CFStringRef bundleType) CF_RETURNS_RETAINED {
     const void *caller = __builtin_return_address(0);
-    BOOL app_caller = (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller));
+    BOOL app_caller = pt_is_app_bypass_caller(caller);
     BOOL blocked = NO;
     CFURLRef resolved = pt_resolve_cfbundle_input_url(directoryURL, caller, &blocked);
     if (blocked) {
@@ -2778,27 +2313,7 @@ static CFArrayRef pt_CFBundleCreateBundlesFromDirectory(CFAllocatorRef allocator
     if (!app_caller || arr == NULL) {
         return arr;
     }
-    CFIndex n = CFArrayGetCount(arr);
-    CFMutableArrayRef out = NULL;
-    for (CFIndex i = 0; i < n; i++) {
-        CFBundleRef b = (CFBundleRef)CFArrayGetValueAtIndex(arr, i);
-        BOOL hide = (b != NULL && pt_bundle_is_hidden(b, caller));
-        if (hide && out == NULL) {
-            out = CFArrayCreateMutable(allocator, n, &kCFTypeArrayCallBacks);
-            if (out != NULL) {
-                for (CFIndex j = 0; j < i; j++) {
-                    CFArrayAppendValue(out, CFArrayGetValueAtIndex(arr, j));
-                }
-            }
-        } else if (out != NULL && !hide) {
-            CFArrayAppendValue(out, b);
-        }
-    }
-    if (out != NULL) {
-        CFRelease(arr);
-        return out;
-    }
-    return arr;
+    return pt_filter_cfarray_lazy(allocator, arr, pt_hide_cfbundle_item_pred, caller);
 }
 
 

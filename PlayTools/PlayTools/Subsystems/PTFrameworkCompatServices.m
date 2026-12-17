@@ -19,6 +19,7 @@
 - (void)application:(UIApplication *)application didFailToRegisterForRemoteNotificationsWithError:(NSError *)error;
 - (void)readerSession:(id)session didInvalidateWithError:(NSError *)error;
 - (void)tagReaderSession:(id)session didInvalidateWithError:(NSError *)error;
+- (void)storeOverlay:(id)overlay didFailToLoadWithError:(NSError *)error;
 - (dispatch_queue_t)delegateQueue;
 @end
 
@@ -114,22 +115,13 @@ static BOOL pt_compat_has_vpn_entitlement(void) {
 }
 
 __attribute__((visibility("hidden")))
-@interface PTCompatUNNotificationSettings : NSObject <NSCopying>
+@interface PTCompatUNNotificationSettings : PTCompatProxyBase <NSCopying>
 @end
 
 @implementation PTCompatUNNotificationSettings
 
-- (BOOL)isKindOfClass:(Class)aClass {
-    if (aClass == Nil) {
-        return NO;
-    }
-    Class settingsCls = objc_getClass("UNNotificationSettings");
-    return [super isKindOfClass:aClass] || (settingsCls != Nil && [settingsCls isSubclassOfClass:aClass]);
-}
-
-- (BOOL)isMemberOfClass:(Class)aClass {
-    Class settingsCls = objc_getClass("UNNotificationSettings");
-    return [super isMemberOfClass:aClass] || (settingsCls != Nil && aClass == settingsCls);
++ (const char *)pt_compatTargetClassName {
+    return "UNNotificationSettings";
 }
 
 - (id)copyWithZone:(NSZone *)zone {
@@ -137,101 +129,40 @@ __attribute__((visibility("hidden")))
     return self;
 }
 
-- (NSInteger)authorizationStatus {
-    return 1; // UNAuthorizationStatusDenied
-}
-
-- (NSInteger)soundSetting {
-    return 1; // UNNotificationSettingDisabled
-}
-
-- (NSInteger)badgeSetting {
-    return 1; // UNNotificationSettingDisabled
-}
-
-- (NSInteger)alertSetting {
-    return 1; // UNNotificationSettingDisabled
-}
-
-- (NSInteger)notificationCenterSetting {
-    return 1; // UNNotificationSettingDisabled
-}
-
-- (NSInteger)lockScreenSetting {
-    return 1; // UNNotificationSettingDisabled
-}
-
-- (NSInteger)carPlaySetting {
-    return 1; // UNNotificationSettingDisabled
-}
-
-- (NSInteger)alertStyle {
-    return 0; // UNAlertStyleNone
-}
-
-- (NSInteger)showPreviewsSetting {
-    return 2; // UNShowPreviewsSettingNever
-}
-
-- (NSInteger)criticalAlertSetting {
-    return 1; // UNNotificationSettingDisabled
-}
+#define PT_UN_SETTING(name, val) - (NSInteger)name { return (val); }
+PT_UN_SETTING(authorizationStatus, 1)      // UNAuthorizationStatusDenied
+PT_UN_SETTING(soundSetting, 1)             // UNNotificationSettingDisabled
+PT_UN_SETTING(badgeSetting, 1)
+PT_UN_SETTING(alertSetting, 1)
+PT_UN_SETTING(notificationCenterSetting, 1)
+PT_UN_SETTING(lockScreenSetting, 1)
+PT_UN_SETTING(carPlaySetting, 1)
+PT_UN_SETTING(alertStyle, 0)               // UNAlertStyleNone
+PT_UN_SETTING(showPreviewsSetting, 2)      // UNShowPreviewsSettingNever
+PT_UN_SETTING(criticalAlertSetting, 1)
+PT_UN_SETTING(announcementSetting, 1)
+PT_UN_SETTING(timeSensitiveSetting, 1)
+PT_UN_SETTING(scheduledDeliverySetting, 1)
+PT_UN_SETTING(directMessagesSetting, 1)
+#undef PT_UN_SETTING
 
 - (BOOL)providesAppNotificationSettings {
     return NO;
 }
 
-- (NSInteger)announcementSetting {
-    return 1; // UNNotificationSettingDisabled
-}
-
-- (NSInteger)timeSensitiveSetting {
-    return 1; // UNNotificationSettingDisabled
-}
-
-- (NSInteger)scheduledDeliverySetting {
-    return 1; // UNNotificationSettingDisabled
-}
-
-- (NSInteger)directMessagesSetting {
-    return 1; // UNNotificationSettingDisabled
-}
-
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
-    NSMethodSignature *sig = [super methodSignatureForSelector:aSelector];
-    if (sig != nil) {
-        return sig;
-    }
-    Class settingsCls = objc_getClass("UNNotificationSettings");
-    if (settingsCls != Nil) {
-        sig = [settingsCls instanceMethodSignatureForSelector:aSelector];
-        if (sig != nil) {
-            return sig;
-        }
-    }
-    return [NSMethodSignature signatureWithObjCTypes:"v@:"];
-}
-
-- (void)forwardInvocation:(NSInvocation *)anInvocation {
-    NSUInteger retLen = anInvocation.methodSignature.methodReturnLength;
-    if (retLen > 0) {
-        void *zeroBuf = calloc(1, retLen);
-        if (zeroBuf != NULL) {
-            [anInvocation setReturnValue:zeroBuf];
-            free(zeroBuf);
-        }
-    }
-}
-
 @end
 
 __attribute__((visibility("hidden")))
-@interface PTCompatUNUserNotificationCenter : NSObject
+@interface PTCompatUNUserNotificationCenter : PTCompatProxyBase
 @property (nonatomic, weak) id delegate;
 @property (nonatomic, assign) BOOL supportsContentExtensions;
 @end
 
 @implementation PTCompatUNUserNotificationCenter
+
++ (const char *)pt_compatTargetClassName {
+    return "UNUserNotificationCenter";
+}
 
 + (instancetype)sharedInstance {
     static PTCompatUNUserNotificationCenter *s_shared = nil;
@@ -244,19 +175,6 @@ __attribute__((visibility("hidden")))
     return s_shared;
 }
 
-- (BOOL)isKindOfClass:(Class)aClass {
-    if (aClass == Nil) {
-        return NO;
-    }
-    Class unCls = objc_getClass("UNUserNotificationCenter");
-    return [super isKindOfClass:aClass] || (unCls != Nil && [unCls isSubclassOfClass:aClass]);
-}
-
-- (BOOL)isMemberOfClass:(Class)aClass {
-    Class unCls = objc_getClass("UNUserNotificationCenter");
-    return [super isMemberOfClass:aClass] || (unCls != Nil && aClass == unCls);
-}
-
 + (NSError *)pt_un_unavailableError {
     return [NSError errorWithDomain:@"UNErrorDomain"
                                code:1 /* UNErrorCodeNotificationsNotAllowed */
@@ -265,97 +183,41 @@ __attribute__((visibility("hidden")))
 
 - (void)requestAuthorizationWithOptions:(NSUInteger)options completionHandler:(void (^)(BOOL granted, NSError *error))completionHandler {
     (void)options;
-    if (completionHandler != nil) {
-        void (^blk)(BOOL, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(NO, [[self class] pt_un_unavailableError]);
-        });
-    }
+    pt_compat_async_bool_err(completionHandler, NO, [[self class] pt_un_unavailableError]);
 }
 
 - (void)getNotificationSettingsWithCompletionHandler:(void (^)(id settings))completionHandler {
-    if (completionHandler != nil) {
-        void (^blk)(id) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk([[PTCompatUNNotificationSettings alloc] init]);
-        });
-    }
+    pt_compat_async_obj(completionHandler, [[PTCompatUNNotificationSettings alloc] init]);
 }
 
-- (void)addNotificationRequest:(id)request withCompletionHandler:(void (^)(NSError *error))completionHandler {
-    (void)request;
-    if (completionHandler != nil) {
-        void (^blk)(NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk([[self class] pt_un_unavailableError]);
-        });
-    }
+- (void)getBadgeNumberWithCompletionHandler:(void (^)(NSNumber *badgeNumber))completionHandler {
+    pt_compat_async_obj(completionHandler, @(0));
 }
 
-- (void)setBadgeCount:(NSInteger)newBadgeCount withCompletionHandler:(void (^)(NSError *error))completionHandler {
-    (void)newBadgeCount;
-    if (completionHandler != nil) {
-        void (^blk)(NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk([[self class] pt_un_unavailableError]);
-        });
+#define PT_UN_FAIL_1(sigDecl, argName) \
+    - sigDecl withCompletionHandler:(void (^)(NSError *error))completionHandler { \
+        (void)argName; \
+        pt_compat_async_err(completionHandler, [[self class] pt_un_unavailableError]); \
     }
-}
 
-- (void)getBadgeNumberWithCompletionHandler:(void (^)(id badgeNumber, NSError *error))completionHandler {
-    if (completionHandler != nil) {
-        void (^blk)(id, NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(nil, [[self class] pt_un_unavailableError]);
-        });
+#define PT_UN_FAIL_COMP(sigDecl, argName) \
+    - sigDecl completionHandler:(void (^)(NSError *error))completionHandler { \
+        (void)argName; \
+        pt_compat_async_err(completionHandler, [[self class] pt_un_unavailableError]); \
     }
-}
 
-- (void)setBadgeNumber:(id)badgeNumber withCompletionHandler:(void (^)(NSError *error))completionHandler {
-    (void)badgeNumber;
-    if (completionHandler != nil) {
-        void (^blk)(NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk([[self class] pt_un_unavailableError]);
-        });
-    }
-}
+PT_UN_FAIL_1((void)addNotificationRequest:(id)request, request)
+PT_UN_FAIL_1((void)setBadgeCount:(NSInteger)newBadgeCount, newBadgeCount)
+PT_UN_FAIL_1((void)setBadgeNumber:(id)badgeNumber, badgeNumber)
+PT_UN_FAIL_1((void)setBadgeString:(id)badgeString, badgeString)
+PT_UN_FAIL_COMP((void)setNotificationRequests:(NSArray *)requests, requests)
+PT_UN_FAIL_1((void)setNotificationTopics:(NSSet *)topics, topics)
 
-- (void)setBadgeString:(id)badgeString withCompletionHandler:(void (^)(NSError *error))completionHandler {
-    (void)badgeString;
-    if (completionHandler != nil) {
-        void (^blk)(NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk([[self class] pt_un_unavailableError]);
-        });
-    }
-}
+#undef PT_UN_FAIL_1
+#undef PT_UN_FAIL_COMP
 
-- (void)getNotificationTopicsWithCompletionHandler:(void (^)(NSSet *topics))completionHandler {
-    if (completionHandler != nil) {
-        void (^blk)(NSSet *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk([NSSet set]);
-        });
-    }
-}
-
-- (void)getNotificationSettingsForTopicsWithCompletionHandler:(void (^)(NSDictionary *settingsByTopic))completionHandler {
-    if (completionHandler != nil) {
-        void (^blk)(NSDictionary *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(@{});
-        });
-    }
-}
-
-- (void)requestRemoveAuthorizationWithCompletionHandler:(void (^)(NSError *error))completionHandler {
-    if (completionHandler != nil) {
-        void (^blk)(NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk([[self class] pt_un_unavailableError]);
-        });
-    }
+- (void)requestRemoveAuthorizationWithCompletionHandler:(void (^)(BOOL granted, NSError *error))completionHandler {
+    pt_compat_async_bool_err(completionHandler, NO, [[self class] pt_un_unavailableError]);
 }
 
 - (void)replaceContentForRequestWithIdentifier:(NSString *)requestIdentifier
@@ -363,106 +225,212 @@ __attribute__((visibility("hidden")))
                              completionHandler:(void (^)(NSError *error))completionHandler {
     (void)requestIdentifier;
     (void)replacementContent;
-    if (completionHandler != nil) {
-        void (^blk)(NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk([[self class] pt_un_unavailableError]);
-        });
-    }
+    pt_compat_async_err(completionHandler, [[self class] pt_un_unavailableError]);
 }
 
-- (void)setNotificationRequests:(NSArray *)requests completionHandler:(void (^)(NSError *error))completionHandler {
-    (void)requests;
-    if (completionHandler != nil) {
-        void (^blk)(NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk([[self class] pt_un_unavailableError]);
-        });
-    }
+- (void)getNotificationTopicsWithCompletionHandler:(void (^)(NSSet *topics))completionHandler {
+    pt_compat_async_obj(completionHandler, [NSSet set]);
 }
 
-- (void)setNotificationTopics:(NSSet *)topics completionHandler:(void (^)(NSError *error))completionHandler {
-    (void)topics;
-    if (completionHandler != nil) {
-        void (^blk)(NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk([[self class] pt_un_unavailableError]);
-        });
-    }
-}
-
-- (void)getPendingNotificationRequestsWithCompletionHandler:(void (^)(NSArray *requests))completionHandler {
-    if (completionHandler != nil) {
-        void (^blk)(NSArray *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(@[]);
-        });
-    }
-}
-
-- (void)getDeliveredNotificationsWithCompletionHandler:(void (^)(NSArray *notifications))completionHandler {
-    if (completionHandler != nil) {
-        void (^blk)(NSArray *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk(@[]);
-        });
-    }
+- (void)getNotificationSettingsForTopicsWithCompletionHandler:(void (^)(NSDictionary *settingsByTopic))completionHandler {
+    pt_compat_async_obj(completionHandler, @{});
 }
 
 - (void)getNotificationCategoriesWithCompletionHandler:(void (^)(NSSet *categories))completionHandler {
-    if (completionHandler != nil) {
-        void (^blk)(NSSet *) = [completionHandler copy];
+    pt_compat_async_obj(completionHandler, [NSSet set]);
+}
+
+- (void)getPendingNotificationRequestsWithCompletionHandler:(void (^)(NSArray *requests))completionHandler {
+    pt_compat_async_obj(completionHandler, @[]);
+}
+
+- (void)getDeliveredNotificationsWithCompletionHandler:(void (^)(NSArray *notifications))completionHandler {
+    pt_compat_async_obj(completionHandler, @[]);
+}
+
+- (void)setNotificationCategories:(NSSet *)categories { (void)categories; }
+- (void)removePendingNotificationRequestsWithIdentifiers:(NSArray<NSString *> *)identifiers { (void)identifiers; }
+- (void)removeAllPendingNotificationRequests {}
+- (void)removeDeliveredNotificationsWithIdentifiers:(NSArray<NSString *> *)identifiers { (void)identifiers; }
+- (void)removeAllDeliveredNotifications {}
+
+@end
+
+@interface PTCompatActivityAssertion : NSObject
++ (instancetype)sharedInstance;
+- (void)invalidate;
+- (NSInteger)state;
+@end
+
+@implementation PTCompatActivityAssertion
+
++ (void)initialize {
+    if (self == [PTCompatActivityAssertion class]) {
+        pt_register_hidden_class("PTCompatActivityAssertion");
+    }
+}
+
++ (instancetype)sharedInstance {
+    static PTCompatActivityAssertion *s_instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_instance = [[PTCompatActivityAssertion alloc] init];
+    });
+    return s_instance;
+}
+
+- (void)invalidate {}
+- (NSInteger)state { return 0; }
+
+@end
+
+static BOOL pt_compat_is_obj_arg_type(const char *typeStr) {
+    return typeStr != NULL && typeStr[0] == '@';
+}
+
+static BOOL pt_compat_is_bool_arg_type(const char *typeStr) {
+    return typeStr != NULL && (typeStr[0] == 'B' || typeStr[0] == 'c');
+}
+
+static BOOL pt_compat_is_int_arg_type(const char *typeStr) {
+    if (typeStr == NULL) {
+        return NO;
+    }
+    char c = typeStr[0];
+    return c == 'q' || c == 'Q' || c == 'i' || c == 'I' || c == 'l' || c == 'L';
+}
+
+static void pt_compat_invoke_reply_block_with_error(id replyBlock, NSError *error) {
+    if (replyBlock == nil) {
+        return;
+    }
+    const char *sig = pt_compat_get_block_signature(replyBlock);
+    if (sig == NULL) {
+        return;
+    }
+    NSMethodSignature *ms = nil;
+    @try {
+        ms = [NSMethodSignature signatureWithObjCTypes:sig];
+    } @catch (NSException *exception) {
+        (void)exception;
+        return;
+    }
+    if (ms == nil) {
+        return;
+    }
+    id blkCopy = [replyBlock copy];
+    NSUInteger argc = ms.numberOfArguments;
+    NSError *err = error ?: pt_compat_make_error("SKErrorDomain", @"SKErrorDomain", 3, @"Payment is not allowed.");
+    if (argc == 1) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk([NSSet set]);
+            ((void (^)(void))blkCopy)();
+        });
+        return;
+    }
+    if (argc == 2) {
+        const char *arg1 = [ms getArgumentTypeAtIndex:1];
+        if (pt_compat_is_obj_arg_type(arg1)) {
+            pt_compat_async_err(blkCopy, err);
+        } else if (pt_compat_is_bool_arg_type(arg1)) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                ((void (^)(BOOL))blkCopy)(NO);
+            });
+        }
+        return;
+    }
+    if (argc == 3) {
+        const char *arg1 = [ms getArgumentTypeAtIndex:1];
+        const char *arg2 = [ms getArgumentTypeAtIndex:2];
+        if (pt_compat_is_obj_arg_type(arg1) && pt_compat_is_obj_arg_type(arg2)) {
+            pt_compat_async_obj_err(blkCopy, nil, err);
+        } else if (pt_compat_is_bool_arg_type(arg1) && pt_compat_is_obj_arg_type(arg2)) {
+            pt_compat_async_bool_err(blkCopy, NO, err);
+        } else if (pt_compat_is_int_arg_type(arg1) && pt_compat_is_obj_arg_type(arg2)) {
+            pt_compat_async_int_err(blkCopy, 0, err);
+        } else if (pt_compat_is_obj_arg_type(arg1) && pt_compat_is_bool_arg_type(arg2)) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                ((void (^)(id, BOOL))blkCopy)(err, NO);
+            });
+        }
+    }
+}
+
+static NSError *pt_compat_gk_error(void) {
+    return pt_compat_make_error("GKErrorDomain",
+                                @"GKErrorDomain",
+                                6 /* GKErrorNotAuthenticated */,
+                                @"Game Center is unavailable without entitlement.");
+}
+
+static void pt_compat_gk_fail_identity(void (^completionHandler)(NSURL *, NSData *, NSData *, uint64_t, NSError *)) {
+    if (completionHandler != nil) {
+        void (^blk)(NSURL *, NSData *, NSData *, uint64_t, NSError *) = [completionHandler copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            blk(nil, nil, nil, 0, pt_compat_gk_error());
         });
     }
 }
 
-- (void)setNotificationCategories:(NSSet *)categories {
-    (void)categories;
-}
-
-- (void)removePendingNotificationRequestsWithIdentifiers:(NSArray<NSString *> *)identifiers {
-    (void)identifiers;
-}
-
-- (void)removeAllPendingNotificationRequests {
-}
-
-- (void)removeDeliveredNotificationsWithIdentifiers:(NSArray<NSString *> *)identifiers {
-    (void)identifiers;
-}
-
-- (void)removeAllDeliveredNotifications {
-}
-
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
-    NSMethodSignature *sig = [super methodSignatureForSelector:aSelector];
-    if (sig != nil) {
-        return sig;
+static BOOL pt_compat_guard_auth_perform(id controller, const char *guardDetail) {
+    if (pt_synthetic_input_is_agent_active()) {
+        pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_APPLE_AUTH, guardDetail);
+        pt_compat_dispatch_auth_not_handled(controller);
+        return YES;
     }
-    Class unCls = objc_getClass("UNUserNotificationCenter");
-    if (unCls != Nil) {
-        sig = [unCls instanceMethodSignatureForSelector:aSelector];
-        if (sig != nil) {
-            return sig;
+    if (pt_compat_should_degrade_auth_controller(controller)) {
+        pt_compat_dispatch_auth_not_handled(controller);
+        return YES;
+    }
+    return NO;
+}
+
+static NSError *pt_compat_nevpn_error(void) {
+    return pt_compat_make_error("NEVPNErrorDomain",
+                                @"NEVPNErrorDomain",
+                                2 /* NEVPNErrorConfigurationDisabled */,
+                                @"NetworkExtension unavailable without entitlement.");
+}
+
+static void pt_compat_dispatch_fo_unavailable(void (^completionHandler)(NSError *)) {
+    pt_compat_async_err(completionHandler,
+                        [NSError errorWithDomain:NSCocoaErrorDomain
+                                            code:3328
+                                        userInfo:@{ NSLocalizedDescriptionKey : @"Family Controls unavailable without entitlement." }]);
+}
+
+static BOOL pt_compat_guard_sk2_request(id replyBlock,
+                                        const char *guardDetail,
+                                        NSString *blockedMsg,
+                                        NSString *unsignedMsg) {
+    if (pt_synthetic_input_is_agent_active()) {
+        pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_STOREKIT, guardDetail);
+        pt_compat_invoke_reply_block_with_error(
+            replyBlock, pt_compat_make_error("SKErrorDomain", @"SKErrorDomain", 2, blockedMsg));
+        return YES;
+    }
+    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
+        pt_compat_invoke_reply_block_with_error(
+            replyBlock, pt_compat_make_error("SKErrorDomain", @"SKErrorDomain", 3, unsignedMsg));
+        return YES;
+    }
+    return NO;
+}
+
+static void pt_compat_dispatch_sk_products_fail(id self) {
+    SEL delegateSel = sel_registerName("delegate");
+    if ([self respondsToSelector:delegateSel]) {
+        id del = ((id (*)(id, SEL))objc_msgSend)(self, delegateSel);
+        if (del != nil && [del respondsToSelector:@selector(request:didFailWithError:)]) {
+            NSError *err = pt_compat_make_error("SKErrorDomain",
+                                                @"SKErrorDomain",
+                                                5,
+                                                @"StoreKit product info is unavailable without Apple team signing.");
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [(id<PTCompatServicesSelectors>)del request:self didFailWithError:err];
+            });
         }
     }
-    return [NSMethodSignature signatureWithObjCTypes:"v@:"];
 }
-
-- (void)forwardInvocation:(NSInvocation *)anInvocation {
-    NSUInteger retLen = anInvocation.methodSignature.methodReturnLength;
-    if (retLen > 0) {
-        void *zeroBuf = calloc(1, retLen);
-        if (zeroBuf != NULL) {
-            [anInvocation setReturnValue:zeroBuf];
-            free(zeroBuf);
-        }
-    }
-}
-
-@end
 
 @interface PSSwizzleHooks (PTFrameworkCompatServices)
 @end
@@ -483,17 +451,10 @@ __attribute__((visibility("hidden")))
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.game-center"))) {
         void (^copied)(UIViewController *, NSError *) = [authenticateHandler copy];
-        objc_setAssociatedObject(self,
-                                 s_compat_gk_auth_handler_key,
-                                 copied,
-                                 OBJC_ASSOCIATION_COPY);
+        objc_setAssociatedObject(self, s_compat_gk_auth_handler_key, copied, OBJC_ASSOCIATION_COPY);
         if (copied != nil) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                NSError *err = pt_compat_make_error("GKErrorDomain",
-                                                    @"GKErrorDomain",
-                                                    6 /* GKErrorNotAuthenticated */,
-                                                    @"Game Center is unavailable without entitlement.");
-                copied(nil, err);
+                copied(nil, pt_compat_gk_error());
             });
         }
         return;
@@ -516,15 +477,7 @@ __attribute__((visibility("hidden")))
                                                                        NSError *error))completionHandler {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.game-center"))) {
-        if (completionHandler != nil) {
-            void (^blk)(NSURL *, NSData *, NSData *, uint64_t, NSError *) = [completionHandler copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(nil, nil, nil, 0, pt_compat_make_error("GKErrorDomain",
-                                                           @"GKErrorDomain",
-                                                           6 /* GKErrorNotAuthenticated */,
-                                                           @"Game Center is unavailable without entitlement."));
-            });
-        }
+        pt_compat_gk_fail_identity(completionHandler);
         return;
     }
     [self pm_ptc_gk_fetchItemsForIdentityVerificationSignature:completionHandler];
@@ -537,15 +490,7 @@ __attribute__((visibility("hidden")))
                                                                                         NSError *error))completionHandler {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.game-center"))) {
-        if (completionHandler != nil) {
-            void (^blk)(NSURL *, NSData *, NSData *, uint64_t, NSError *) = [completionHandler copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(nil, nil, nil, 0, pt_compat_make_error("GKErrorDomain",
-                                                           @"GKErrorDomain",
-                                                           6 /* GKErrorNotAuthenticated */,
-                                                           @"Game Center is unavailable without entitlement."));
-            });
-        }
+        pt_compat_gk_fail_identity(completionHandler);
         return;
     }
     [self pm_ptc_gk_generateIdentityVerificationSignatureWithCompletionHandler:completionHandler];
@@ -558,65 +503,38 @@ __attribute__((visibility("hidden")))
     (void)userID;
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.applesignin"))) {
-        if (completion != nil) {
-            void (^blk)(NSInteger, NSError *) = [completion copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(2 /* ASAuthorizationAppleIDProviderCredentialNotFound */, nil);
-            });
-        }
+        pt_compat_async_int_err(completion, 2 /* ASAuthorizationAppleIDProviderCredentialNotFound */, nil);
         return;
     }
     [self pm_ptc_as_getCredentialStateForUserID:userID completion:completion];
 }
 
 - (void)pm_ptc_as_performRequests {
-    if (pt_synthetic_input_is_agent_active()) {
-        pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_APPLE_AUTH, "ASAuthorizationController.performRequests");
-        pt_compat_dispatch_auth_not_handled(self);
-        return;
-    }
-    if (pt_compat_should_degrade_auth_controller(self)) {
-        pt_compat_dispatch_auth_not_handled(self);
+    if (pt_compat_guard_auth_perform(self, "ASAuthorizationController.performRequests")) {
         return;
     }
     [self pm_ptc_as_performRequests];
 }
 
 - (void)pm_ptc_as_performAutoFillAssistedRequests {
-    if (pt_synthetic_input_is_agent_active()) {
-        pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_APPLE_AUTH,
-                                              "ASAuthorizationController.performAutoFillAssistedRequests");
-        pt_compat_dispatch_auth_not_handled(self);
-        return;
-    }
-    if (pt_compat_should_degrade_auth_controller(self)) {
-        pt_compat_dispatch_auth_not_handled(self);
+    if (pt_compat_guard_auth_perform(self, "ASAuthorizationController.performAutoFillAssistedRequests")) {
         return;
     }
     [self pm_ptc_as_performAutoFillAssistedRequests];
 }
 
 - (void)pm_ptc_as_performRequestsWithOptions:(NSUInteger)options {
-    if (pt_synthetic_input_is_agent_active()) {
-        pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_APPLE_AUTH,
-                                              "ASAuthorizationController.performRequestsWithOptions:");
-        pt_compat_dispatch_auth_not_handled(self);
-        return;
-    }
-    if (pt_compat_should_degrade_auth_controller(self)) {
-        pt_compat_dispatch_auth_not_handled(self);
+    if (pt_compat_guard_auth_perform(self, "ASAuthorizationController.performRequestsWithOptions:")) {
         return;
     }
     [self pm_ptc_as_performRequestsWithOptions:options];
 }
 
-#pragma mark - StoreKit
+#pragma mark - StoreKit & UIAlertController
 
 + (BOOL)pm_ptc_sk_canMakePayments {
-    if (pt_synthetic_input_is_agent_active()) {
-        return NO;
-    }
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
+    if (pt_synthetic_input_is_agent_active() ||
+        (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing())) {
         return NO;
     }
     return [self pm_ptc_sk_canMakePayments];
@@ -667,6 +585,99 @@ __attribute__((visibility("hidden")))
         return;
     }
     [self pm_ptc_sk_receiptRefreshStart];
+}
+
+- (void)pm_ptc_sk2_delegateHandlePaymentSheetRequest:(id)request replyBlock:(id)replyBlock {
+    if (pt_compat_guard_sk2_request(replyBlock,
+                                    "StoreKitPaymentDelegate.handlePaymentSheetRequest",
+                                    @"Payment blocked during Lumine session.",
+                                    @"StoreKit payment is unavailable without Apple team signing.")) {
+        return;
+    }
+    [self pm_ptc_sk2_delegateHandlePaymentSheetRequest:request replyBlock:replyBlock];
+}
+
+- (void)pm_ptc_sk2_delegateHandleEngagementRequest:(id)request replyBlock:(id)replyBlock {
+    if (pt_compat_guard_sk2_request(replyBlock,
+                                    "StoreKitPaymentDelegate.handleEngagementRequest",
+                                    @"Engagement blocked during Lumine session.",
+                                    @"StoreKit engagement is unavailable without Apple team signing.")) {
+        return;
+    }
+    [self pm_ptc_sk2_delegateHandleEngagementRequest:request replyBlock:replyBlock];
+}
+
+- (void)pm_ptc_sk2_sheetControllerHandleRequest:(id)request reply:(id)reply {
+    if (pt_compat_guard_sk2_request(reply,
+                                    "SKUIPaymentSheetController.handlePaymentSheetRequest",
+                                    @"Payment blocked during Lumine session.",
+                                    @"StoreKit payment sheet is unavailable without Apple team signing.")) {
+        return;
+    }
+    [self pm_ptc_sk2_sheetControllerHandleRequest:request reply:reply];
+}
+
++ (void)pm_ptc_sk2_macHelperConnectInWindow:(id)window completionHandler:(id)completionHandler {
+    if (pt_compat_guard_sk2_request(completionHandler,
+                                    "StorePaymentSheetMacHelper.connectInWindow",
+                                    @"Payment blocked during Lumine session.",
+                                    @"StoreKit payment helper is unavailable without Apple team signing.")) {
+        return;
+    }
+    [self pm_ptc_sk2_macHelperConnectInWindow:window completionHandler:completionHandler];
+}
+
+- (void)pm_ptc_sk_productsRequestStart {
+    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
+        pt_compat_dispatch_sk_products_fail(self);
+        return;
+    }
+    [self pm_ptc_sk_productsRequestStart];
+}
+
+- (void)pm_ptc_sk_productsRequestPrivateStart {
+    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
+        pt_compat_dispatch_sk_products_fail(self);
+        return;
+    }
+    [self pm_ptc_sk_productsRequestPrivateStart];
+}
+
++ (void)pm_ptc_sk_requestReview {
+    if (pt_synthetic_input_is_agent_active() ||
+        (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing())) {
+        return;
+    }
+    [self pm_ptc_sk_requestReview];
+}
+
++ (void)pm_ptc_sk_requestReviewInScene:(id)scene {
+    if (pt_synthetic_input_is_agent_active() ||
+        (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing())) {
+        return;
+    }
+    [self pm_ptc_sk_requestReviewInScene:scene];
+}
+
+- (void)pm_ptc_sk_overlayPresentInScene:(id)scene {
+    if (pt_synthetic_input_is_agent_active() ||
+        (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing())) {
+        SEL delegateSel = sel_registerName("delegate");
+        if ([self respondsToSelector:delegateSel]) {
+            id del = ((id (*)(id, SEL))objc_msgSend)(self, delegateSel);
+            if (del != nil && [del respondsToSelector:@selector(storeOverlay:didFailToLoadWithError:)]) {
+                NSError *err = pt_compat_make_error("SKErrorDomain",
+                                                    @"SKErrorDomain",
+                                                    0,
+                                                    @"App Store overlay is unavailable in this environment.");
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [(id<PTCompatServicesSelectors>)del storeOverlay:self didFailToLoadWithError:err];
+                });
+            }
+        }
+        return;
+    }
+    [self pm_ptc_sk_overlayPresentInScene:scene];
 }
 
 #pragma mark - UserNotifications, APNs & Universal Links
@@ -721,78 +732,39 @@ __attribute__((visibility("hidden")))
         [options isKindOfClass:[NSDictionary class]] &&
         [options[@"UIApplicationOpenURLOptionUniversalLinksOnly"] boolValue] &&
         !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.associated-domains"))) {
-        if (completion != nil) {
-            void (^blk)(BOOL) = [completion copy];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                blk(NO);
-            });
-        }
+        pt_compat_async_main_bool(completion, NO);
         return;
     }
     @try {
         [self pm_ptc_app_openURL:url options:options completionHandler:completion];
     } @catch (NSException *exception) {
         (void)exception;
-        if (completion != nil) {
-            void (^blk)(BOOL) = [completion copy];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                blk(NO);
-            });
-        }
+        pt_compat_async_main_bool(completion, NO);
     }
 }
 
 #pragma mark - PassKit (Apple Pay / Wallet)
 
-+ (BOOL)pm_ptc_pkpay_canMakePayments {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.in-app-payments"))) {
-        return NO;
+#define PT_PTC_PK_CAN_MAKE(sigDecl, callExpr) \
+    + sigDecl { \
+        if (pt_compat_is_enabled() && \
+            !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.in-app-payments"))) { \
+            return NO; \
+        } \
+        return callExpr; \
     }
-    return [self pm_ptc_pkpay_canMakePayments];
-}
 
-+ (BOOL)pm_ptc_pkpay_canMakePaymentsUsingNetworks:(NSArray *)supportedNetworks {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.in-app-payments"))) {
-        return NO;
-    }
-    return [self pm_ptc_pkpay_canMakePaymentsUsingNetworks:supportedNetworks];
-}
-
-+ (BOOL)pm_ptc_pkpay_canMakePaymentsUsingNetworks:(NSArray *)supportedNetworks
-                                     capabilities:(NSUInteger)capabilties {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.in-app-payments"))) {
-        return NO;
-    }
-    return [self pm_ptc_pkpay_canMakePaymentsUsingNetworks:supportedNetworks capabilities:capabilties];
-}
-
-+ (BOOL)pm_ptc_pkvc_canMakePayments {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.in-app-payments"))) {
-        return NO;
-    }
-    return [self pm_ptc_pkvc_canMakePayments];
-}
-
-+ (BOOL)pm_ptc_pkvc_canMakePaymentsUsingNetworks:(NSArray *)supportedNetworks {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.in-app-payments"))) {
-        return NO;
-    }
-    return [self pm_ptc_pkvc_canMakePaymentsUsingNetworks:supportedNetworks];
-}
-
-+ (BOOL)pm_ptc_pkvc_canMakePaymentsUsingNetworks:(NSArray *)supportedNetworks
-                                    capabilities:(NSUInteger)capabilties {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.in-app-payments"))) {
-        return NO;
-    }
-    return [self pm_ptc_pkvc_canMakePaymentsUsingNetworks:supportedNetworks capabilities:capabilties];
-}
+PT_PTC_PK_CAN_MAKE((BOOL)pm_ptc_pkpay_canMakePayments, [self pm_ptc_pkpay_canMakePayments])
+PT_PTC_PK_CAN_MAKE((BOOL)pm_ptc_pkpay_canMakePaymentsUsingNetworks:(NSArray *)supportedNetworks,
+                   [self pm_ptc_pkpay_canMakePaymentsUsingNetworks:supportedNetworks])
+PT_PTC_PK_CAN_MAKE((BOOL)pm_ptc_pkpay_canMakePaymentsUsingNetworks:(NSArray *)supportedNetworks capabilities:(NSUInteger)capabilties,
+                   [self pm_ptc_pkpay_canMakePaymentsUsingNetworks:supportedNetworks capabilities:capabilties])
+PT_PTC_PK_CAN_MAKE((BOOL)pm_ptc_pkvc_canMakePayments, [self pm_ptc_pkvc_canMakePayments])
+PT_PTC_PK_CAN_MAKE((BOOL)pm_ptc_pkvc_canMakePaymentsUsingNetworks:(NSArray *)supportedNetworks,
+                   [self pm_ptc_pkvc_canMakePaymentsUsingNetworks:supportedNetworks])
+PT_PTC_PK_CAN_MAKE((BOOL)pm_ptc_pkvc_canMakePaymentsUsingNetworks:(NSArray *)supportedNetworks capabilities:(NSUInteger)capabilties,
+                   [self pm_ptc_pkvc_canMakePaymentsUsingNetworks:supportedNetworks capabilities:capabilties])
+#undef PT_PTC_PK_CAN_MAKE
 
 + (BOOL)pm_ptc_pklib_isPassLibraryAvailable {
     if (pt_compat_is_enabled() &&
@@ -806,12 +778,7 @@ __attribute__((visibility("hidden")))
 - (void)pm_ptc_pkpay_presentWithCompletion:(void (^)(BOOL presented))completion {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.in-app-payments"))) {
-        if (completion != nil) {
-            void (^blk)(BOOL) = [completion copy];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                blk(NO);
-            });
-        }
+        pt_compat_async_main_bool(completion, NO);
         return;
     }
     [self pm_ptc_pkpay_presentWithCompletion:completion];
@@ -820,51 +787,24 @@ __attribute__((visibility("hidden")))
 #pragma mark - NetworkExtension
 
 - (void)pm_ptc_nevpn_loadFromPreferencesWithCompletionHandler:(void (^)(NSError *error))completionHandler {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_has_vpn_entitlement()) {
-        if (completionHandler != nil) {
-            void (^blk)(NSError *) = [completionHandler copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(pt_compat_make_error("NEVPNErrorDomain",
-                                         @"NEVPNErrorDomain",
-                                         2 /* NEVPNErrorConfigurationDisabled */,
-                                         @"NetworkExtension unavailable without entitlement."));
-            });
-        }
+    if (pt_compat_is_enabled() && !pt_compat_has_vpn_entitlement()) {
+        pt_compat_async_err(completionHandler, pt_compat_nevpn_error());
         return;
     }
     [self pm_ptc_nevpn_loadFromPreferencesWithCompletionHandler:completionHandler];
 }
 
 - (void)pm_ptc_nevpn_saveToPreferencesWithCompletionHandler:(void (^)(NSError *error))completionHandler {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_has_vpn_entitlement()) {
-        if (completionHandler != nil) {
-            void (^blk)(NSError *) = [completionHandler copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(pt_compat_make_error("NEVPNErrorDomain",
-                                         @"NEVPNErrorDomain",
-                                         2 /* NEVPNErrorConfigurationDisabled */,
-                                         @"NetworkExtension unavailable without entitlement."));
-            });
-        }
+    if (pt_compat_is_enabled() && !pt_compat_has_vpn_entitlement()) {
+        pt_compat_async_err(completionHandler, pt_compat_nevpn_error());
         return;
     }
     [self pm_ptc_nevpn_saveToPreferencesWithCompletionHandler:completionHandler];
 }
 
 - (void)pm_ptc_nevpn_removeFromPreferencesWithCompletionHandler:(void (^)(NSError *error))completionHandler {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_has_vpn_entitlement()) {
-        if (completionHandler != nil) {
-            void (^blk)(NSError *) = [completionHandler copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(pt_compat_make_error("NEVPNErrorDomain",
-                                         @"NEVPNErrorDomain",
-                                         2 /* NEVPNErrorConfigurationDisabled */,
-                                         @"NetworkExtension unavailable without entitlement."));
-            });
-        }
+    if (pt_compat_is_enabled() && !pt_compat_has_vpn_entitlement()) {
+        pt_compat_async_err(completionHandler, pt_compat_nevpn_error());
         return;
     }
     [self pm_ptc_nevpn_removeFromPreferencesWithCompletionHandler:completionHandler];
@@ -873,15 +813,7 @@ __attribute__((visibility("hidden")))
 - (void)pm_ptc_netun_loadFromPreferencesWithCompletionHandler:(void (^)(NSError *error))completionHandler {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.networking.networkextension"))) {
-        if (completionHandler != nil) {
-            void (^blk)(NSError *) = [completionHandler copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(pt_compat_make_error("NEVPNErrorDomain",
-                                         @"NEVPNErrorDomain",
-                                         2 /* NEVPNErrorConfigurationDisabled */,
-                                         @"NetworkExtension unavailable without entitlement."));
-            });
-        }
+        pt_compat_async_err(completionHandler, pt_compat_nevpn_error());
         return;
     }
     [self pm_ptc_netun_loadFromPreferencesWithCompletionHandler:completionHandler];
@@ -890,15 +822,7 @@ __attribute__((visibility("hidden")))
 + (void)pm_ptc_netun_loadAllFromPreferencesWithCompletionHandler:(void (^)(NSArray *managers, NSError *error))completionHandler {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.networking.networkextension"))) {
-        if (completionHandler != nil) {
-            void (^blk)(NSArray *, NSError *) = [completionHandler copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(nil, pt_compat_make_error("NEVPNErrorDomain",
-                                              @"NEVPNErrorDomain",
-                                              2 /* NEVPNErrorConfigurationDisabled */,
-                                              @"NetworkExtension unavailable without entitlement."));
-            });
-        }
+        pt_compat_async_obj_err(completionHandler, nil, pt_compat_nevpn_error());
         return;
     }
     [self pm_ptc_netun_loadAllFromPreferencesWithCompletionHandler:completionHandler];
@@ -907,15 +831,11 @@ __attribute__((visibility("hidden")))
 - (void)pm_ptc_nehc_applyConfiguration:(id)configuration completionHandler:(void (^)(NSError *error))completionHandler {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.networking.HotspotConfiguration"))) {
-        if (completionHandler != nil) {
-            void (^blk)(NSError *) = [completionHandler copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(pt_compat_make_error("NEHotspotConfigurationErrorDomain",
-                                         @"NEHotspotConfigurationErrorDomain",
-                                         17 /* NEHotspotConfigurationErrorSystemDenied */,
-                                         @"Hotspot configuration unavailable without entitlement."));
-            });
-        }
+        pt_compat_async_err(completionHandler,
+                            pt_compat_make_error("NEHotspotConfigurationErrorDomain",
+                                                 @"NEHotspotConfigurationErrorDomain",
+                                                 17 /* NEHotspotConfigurationErrorSystemDenied */,
+                                                 @"Hotspot configuration unavailable without entitlement."));
         return;
     }
     [self pm_ptc_nehc_applyConfiguration:configuration completionHandler:completionHandler];
@@ -924,12 +844,7 @@ __attribute__((visibility("hidden")))
 - (void)pm_ptc_nehc_getConfiguredSSIDsWithCompletionHandler:(void (^)(NSArray *ssids))completionHandler {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.networking.HotspotConfiguration"))) {
-        if (completionHandler != nil) {
-            void (^blk)(NSArray *) = [completionHandler copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(@[]);
-            });
-        }
+        pt_compat_async_obj(completionHandler, @[]);
         return;
     }
     [self pm_ptc_nehc_getConfiguredSSIDsWithCompletionHandler:completionHandler];
@@ -956,43 +871,29 @@ __attribute__((visibility("hidden")))
 - (void)pm_ptc_hm_addHomeWithName:(NSString *)homeName completionHandler:(void (^)(id home, NSError *error))completion {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.homekit"))) {
-        if (completion != nil) {
-            void (^blk)(id, NSError *) = [completion copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(nil, pt_compat_make_error("HMErrorDomain",
-                                              @"HMErrorDomain",
-                                              17 /* HMErrorCodeInsufficientPrivileges */,
-                                              @"HomeKit unavailable without entitlement."));
-            });
-        }
+        pt_compat_async_obj_err(completion, nil,
+                                pt_compat_make_error("HMErrorDomain",
+                                                     @"HMErrorDomain",
+                                                     17 /* HMErrorCodeInsufficientPrivileges */,
+                                                     @"HomeKit unavailable without entitlement."));
         return;
     }
     [self pm_ptc_hm_addHomeWithName:homeName completionHandler:completion];
 }
 
-+ (BOOL)pm_ptc_nfc_ndefReadingAvailable {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.nfc.readersession.formats"))) {
-        return NO;
+#define PT_PTC_NFC_AVAIL(selName) \
+    + (BOOL)selName { \
+        if (pt_compat_is_enabled() && \
+            !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.nfc.readersession.formats"))) { \
+            return NO; \
+        } \
+        return [self selName]; \
     }
-    return [self pm_ptc_nfc_ndefReadingAvailable];
-}
 
-+ (BOOL)pm_ptc_nfc_tagReadingAvailable {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.nfc.readersession.formats"))) {
-        return NO;
-    }
-    return [self pm_ptc_nfc_tagReadingAvailable];
-}
-
-+ (BOOL)pm_ptc_nfc_readerReadingAvailable {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.nfc.readersession.formats"))) {
-        return NO;
-    }
-    return [self pm_ptc_nfc_readerReadingAvailable];
-}
+PT_PTC_NFC_AVAIL(pm_ptc_nfc_ndefReadingAvailable)
+PT_PTC_NFC_AVAIL(pm_ptc_nfc_tagReadingAvailable)
+PT_PTC_NFC_AVAIL(pm_ptc_nfc_readerReadingAvailable)
+#undef PT_PTC_NFC_AVAIL
 
 - (void)pm_ptc_nfc_beginSession {
     if (pt_compat_is_enabled() &&
@@ -1028,165 +929,76 @@ __attribute__((visibility("hidden")))
                                          update:(id)update
                                      completion:(void (^)(NSError *error))completion {
     if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        if (completion != nil) {
-            void (^blk)(NSError *) = [completion copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(pt_compat_make_error("CXErrorDomainIncomingCall",
-                                         @"com.apple.CallKit.error.incomingcall",
-                                         1 /* CXErrorCodeIncomingCallErrorUnentitled */,
-                                         @"CallKit unavailable without valid signing."));
-            });
-        }
+        pt_compat_async_err(completion,
+                            pt_compat_make_error("CXErrorDomainIncomingCall",
+                                                 @"com.apple.CallKit.error.incomingcall",
+                                                 1 /* CXErrorCodeIncomingCallErrorUnentitled */,
+                                                 @"CallKit unavailable without valid signing."));
         return;
     }
     [self pm_ptc_cx_reportNewIncomingCallWithUUID:UUID update:update completion:completion];
 }
 
-- (void)pm_ptc_cx_requestTransaction:(id)transaction completion:(void (^)(NSError *error))completion {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        if (completion != nil) {
-            void (^blk)(NSError *) = [completion copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(pt_compat_make_error("CXErrorDomainRequestTransaction",
-                                         @"com.apple.CallKit.error.requesttransaction",
-                                         1 /* CXErrorCodeRequestTransactionErrorUnentitled */,
-                                         @"CallKit unavailable without valid signing."));
-            });
-        }
-        return;
+#define PT_PTC_CX_TX(sigDecl, callExpr) \
+    - sigDecl completion:(void (^)(NSError *error))completion { \
+        if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) { \
+            pt_compat_async_err(completion, \
+                                pt_compat_make_error("CXErrorDomainRequestTransaction", \
+                                                     @"com.apple.CallKit.error.requesttransaction", \
+                                                     1, \
+                                                     @"CallKit unavailable without valid signing.")); \
+            return; \
+        } \
+        callExpr; \
     }
-    [self pm_ptc_cx_requestTransaction:transaction completion:completion];
-}
 
-- (void)pm_ptc_cx_requestTransactionWithActions:(NSArray *)actions completion:(void (^)(NSError *error))completion {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        if (completion != nil) {
-            void (^blk)(NSError *) = [completion copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(pt_compat_make_error("CXErrorDomainRequestTransaction",
-                                         @"com.apple.CallKit.error.requesttransaction",
-                                         1 /* CXErrorCodeRequestTransactionErrorUnentitled */,
-                                         @"CallKit unavailable without valid signing."));
-            });
-        }
-        return;
+PT_PTC_CX_TX((void)pm_ptc_cx_requestTransaction:(id)transaction,
+             [self pm_ptc_cx_requestTransaction:transaction completion:completion])
+PT_PTC_CX_TX((void)pm_ptc_cx_requestTransactionWithActions:(NSArray *)actions,
+             [self pm_ptc_cx_requestTransactionWithActions:actions completion:completion])
+PT_PTC_CX_TX((void)pm_ptc_cx_requestTransactionWithAction:(id)action,
+             [self pm_ptc_cx_requestTransactionWithAction:action completion:completion])
+#undef PT_PTC_CX_TX
+
+#pragma mark - WidgetKit (ChronoServices), FamilyControls & ActivityKit
+
+#define PT_PTC_CHS_RELOAD(sigDecl, callExpr) \
+    - sigDecl { \
+        if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) { \
+            @try { \
+                return callExpr; \
+            } @catch (NSException *exception) { \
+                (void)exception; \
+                return nil; \
+            } \
+        } \
+        return callExpr; \
     }
-    [self pm_ptc_cx_requestTransactionWithActions:actions completion:completion];
-}
 
-- (void)pm_ptc_cx_requestTransactionWithAction:(id)action completion:(void (^)(NSError *error))completion {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        if (completion != nil) {
-            void (^blk)(NSError *) = [completion copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                blk(pt_compat_make_error("CXErrorDomainRequestTransaction",
-                                         @"com.apple.CallKit.error.requesttransaction",
-                                         1 /* CXErrorCodeRequestTransactionErrorUnentitled */,
-                                         @"CallKit unavailable without valid signing."));
-            });
-        }
-        return;
+PT_PTC_CHS_RELOAD((NSError *)pm_ptc_chs_reloadTimeline, [self pm_ptc_chs_reloadTimeline])
+PT_PTC_CHS_RELOAD((NSError *)pm_ptc_chs_reloadTimelineWithReason:(NSString *)reason, [self pm_ptc_chs_reloadTimelineWithReason:reason])
+PT_PTC_CHS_RELOAD((NSError *)pm_ptc_chs_reloadTimelineBudgeted, [self pm_ptc_chs_reloadTimelineBudgeted])
+PT_PTC_CHS_RELOAD((NSError *)pm_ptc_chs_reloadTimelineBudgetedWithReason:(NSString *)reason, [self pm_ptc_chs_reloadTimelineBudgetedWithReason:reason])
+#undef PT_PTC_CHS_RELOAD
+
+#define PT_PTC_FO_METHOD(sigDecl, callExpr) \
+    - sigDecl completionHandler:(void (^)(NSError *error))completionHandler { \
+        if (pt_compat_is_enabled() && \
+            !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.family-controls"))) { \
+            pt_compat_dispatch_fo_unavailable(completionHandler); \
+            return; \
+        } \
+        callExpr; \
     }
-    [self pm_ptc_cx_requestTransactionWithAction:action completion:completion];
-}
 
-#pragma mark - WidgetKit (ChronoServices) & FamilyControls
-
-- (NSError *)pm_ptc_chs_reloadTimeline {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        @try {
-            return [self pm_ptc_chs_reloadTimeline];
-        } @catch (NSException *exception) {
-            (void)exception;
-            return nil;
-        }
-    }
-    return [self pm_ptc_chs_reloadTimeline];
-}
-
-- (NSError *)pm_ptc_chs_reloadTimelineWithReason:(NSString *)reason {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        @try {
-            return [self pm_ptc_chs_reloadTimelineWithReason:reason];
-        } @catch (NSException *exception) {
-            (void)exception;
-            return nil;
-        }
-    }
-    return [self pm_ptc_chs_reloadTimelineWithReason:reason];
-}
-
-- (NSError *)pm_ptc_chs_reloadTimelineBudgeted {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        @try {
-            return [self pm_ptc_chs_reloadTimelineBudgeted];
-        } @catch (NSException *exception) {
-            (void)exception;
-            return nil;
-        }
-    }
-    return [self pm_ptc_chs_reloadTimelineBudgeted];
-}
-
-- (NSError *)pm_ptc_chs_reloadTimelineBudgetedWithReason:(NSString *)reason {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        @try {
-            return [self pm_ptc_chs_reloadTimelineBudgetedWithReason:reason];
-        } @catch (NSException *exception) {
-            (void)exception;
-            return nil;
-        }
-    }
-    return [self pm_ptc_chs_reloadTimelineBudgetedWithReason:reason];
-}
-
-static void pt_compat_dispatch_fo_unavailable(void (^completionHandler)(NSError *)) {
-    if (completionHandler != nil) {
-        void (^blk)(NSError *) = [completionHandler copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            blk([NSError errorWithDomain:NSCocoaErrorDomain
-                                    code:3328
-                                userInfo:@{ NSLocalizedDescriptionKey : @"Family Controls unavailable without entitlement." }]);
-        });
-    }
-}
-
-- (void)pm_ptc_fo_requestAuthorizationForRecordIdentifier:(id)recordIdentifier completionHandler:(void (^)(NSError *error))completionHandler {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.family-controls"))) {
-        pt_compat_dispatch_fo_unavailable(completionHandler);
-        return;
-    }
-    [self pm_ptc_fo_requestAuthorizationForRecordIdentifier:recordIdentifier completionHandler:completionHandler];
-}
-
-- (void)pm_ptc_fo_requestDataAccessAuthorizationForRecordIdentifier:(id)recordIdentifier completionHandler:(void (^)(NSError *error))completionHandler {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.family-controls"))) {
-        pt_compat_dispatch_fo_unavailable(completionHandler);
-        return;
-    }
-    [self pm_ptc_fo_requestDataAccessAuthorizationForRecordIdentifier:recordIdentifier completionHandler:completionHandler];
-}
-
-- (void)pm_ptc_fo_requestInternalAuthorizationForMember:(NSInteger)member completionHandler:(void (^)(NSError *error))completionHandler {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.family-controls"))) {
-        pt_compat_dispatch_fo_unavailable(completionHandler);
-        return;
-    }
-    [self pm_ptc_fo_requestInternalAuthorizationForMember:member completionHandler:completionHandler];
-}
-
-- (void)pm_ptc_fo_resetAuthorizationForRecordIdentifier:(id)recordIdentifier completionHandler:(void (^)(NSError *error))completionHandler {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.family-controls"))) {
-        pt_compat_dispatch_fo_unavailable(completionHandler);
-        return;
-    }
-    [self pm_ptc_fo_resetAuthorizationForRecordIdentifier:recordIdentifier completionHandler:completionHandler];
-}
-
+PT_PTC_FO_METHOD((void)pm_ptc_fo_requestAuthorizationForRecordIdentifier:(id)recordIdentifier,
+                 [self pm_ptc_fo_requestAuthorizationForRecordIdentifier:recordIdentifier completionHandler:completionHandler])
+PT_PTC_FO_METHOD((void)pm_ptc_fo_requestDataAccessAuthorizationForRecordIdentifier:(id)recordIdentifier,
+                 [self pm_ptc_fo_requestDataAccessAuthorizationForRecordIdentifier:recordIdentifier completionHandler:completionHandler])
+PT_PTC_FO_METHOD((void)pm_ptc_fo_requestInternalAuthorizationForMember:(NSInteger)member,
+                 [self pm_ptc_fo_requestInternalAuthorizationForMember:member completionHandler:completionHandler])
+PT_PTC_FO_METHOD((void)pm_ptc_fo_resetAuthorizationForRecordIdentifier:(id)recordIdentifier,
+                 [self pm_ptc_fo_resetAuthorizationForRecordIdentifier:recordIdentifier completionHandler:completionHandler])
 - (void)pm_ptc_fo_resetDataAccessAuthorizationsWithCompletionHandler:(void (^)(NSError *error))completionHandler {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.family-controls"))) {
@@ -1195,16 +1007,8 @@ static void pt_compat_dispatch_fo_unavailable(void (^completionHandler)(NSError 
     }
     [self pm_ptc_fo_resetDataAccessAuthorizationsWithCompletionHandler:completionHandler];
 }
-
-- (void)pm_ptc_fo_revokeAuthorizationForRecordIdentifier:(id)recordIdentifier completionHandler:(void (^)(NSError *error))completionHandler {
-    if (pt_compat_is_enabled() &&
-        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.family-controls"))) {
-        pt_compat_dispatch_fo_unavailable(completionHandler);
-        return;
-    }
-    [self pm_ptc_fo_revokeAuthorizationForRecordIdentifier:recordIdentifier completionHandler:completionHandler];
-}
-
+PT_PTC_FO_METHOD((void)pm_ptc_fo_revokeAuthorizationForRecordIdentifier:(id)recordIdentifier,
+                 [self pm_ptc_fo_revokeAuthorizationForRecordIdentifier:recordIdentifier completionHandler:completionHandler])
 - (void)pm_ptc_fo_revokeInternalAuthorizationWithCompletionHandler:(void (^)(NSError *error))completionHandler {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.family-controls"))) {
@@ -1213,14 +1017,85 @@ static void pt_compat_dispatch_fo_unavailable(void (^completionHandler)(NSError 
     }
     [self pm_ptc_fo_revokeInternalAuthorizationWithCompletionHandler:completionHandler];
 }
+#undef PT_PTC_FO_METHOD
+
+#define PT_PTC_AC_BOOL(sigDecl, callExpr) \
+    - (BOOL)sigDecl { \
+        if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) return NO; \
+        return callExpr; \
+    }
+
+#define PT_PTC_AC_VOID(sigDecl, callExpr) \
+    - (void)sigDecl { \
+        if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) return; \
+        callExpr; \
+    }
+
+#define PT_PTC_AC_ASSERT(selName) \
+    - (id)selName:(id)handler { \
+        if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) return [PTCompatActivityAssertion sharedInstance]; \
+        return [self selName:handler]; \
+    }
+
+#define PT_PTC_AC_SET_ERR(sigDecl, errMsg, callExpr) \
+    - (BOOL)sigDecl error:(NSError **)error { \
+        if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) { \
+            if (error != NULL) { \
+                *error = pt_compat_make_error(NULL, @"com.apple.ActivityKit", 1, errMsg); \
+            } \
+            return NO; \
+        } \
+        return callExpr; \
+    }
+
+PT_PTC_AC_BOOL(pm_ptc_ac_authAreActivitiesEnabledForBundleId:(NSString *)bundleId,
+               [self pm_ptc_ac_authAreActivitiesEnabledForBundleId:bundleId])
+PT_PTC_AC_BOOL(pm_ptc_ac_authAreFrequentPushesEnabledForBundleId:(NSString *)bundleId,
+               [self pm_ptc_ac_authAreFrequentPushesEnabledForBundleId:bundleId])
+PT_PTC_AC_VOID(pm_ptc_ac_authSetActivitiesEnabled:(BOOL)enabled forBundleId:(NSString *)bundleId,
+               [self pm_ptc_ac_authSetActivitiesEnabled:enabled forBundleId:bundleId])
+PT_PTC_AC_VOID(pm_ptc_ac_authSetActivitiesEnabled:(BOOL)enabled forBundleId:(NSString *)bundleId source:(NSInteger)source,
+               [self pm_ptc_ac_authSetActivitiesEnabled:enabled forBundleId:bundleId source:source])
+PT_PTC_AC_BOOL(pm_ptc_ac_swiftAuthAreActivitiesEnabledForBundleId:(NSString *)bundleId,
+               [self pm_ptc_ac_swiftAuthAreActivitiesEnabledForBundleId:bundleId])
+PT_PTC_AC_BOOL(pm_ptc_ac_swiftAuthAreFrequentPushesEnabledFor:(NSString *)bundleId,
+               [self pm_ptc_ac_swiftAuthAreFrequentPushesEnabledFor:bundleId])
+PT_PTC_AC_SET_ERR(pm_ptc_ac_swiftAuthSetActivitiesWithEnabled:(BOOL)enabled forBundleId:(NSString *)bundleId,
+                  @"Live Activities are unavailable without Apple team signing.",
+                  [self pm_ptc_ac_swiftAuthSetActivitiesWithEnabled:enabled forBundleId:bundleId error:error])
+PT_PTC_AC_SET_ERR(pm_ptc_ac_swiftAuthSetActivitiesWithEnabled:(BOOL)enabled for:(NSString *)bundleId source:(NSInteger)source,
+                  @"Live Activities are unavailable without Apple team signing.",
+                  [self pm_ptc_ac_swiftAuthSetActivitiesWithEnabled:enabled for:bundleId source:source error:error])
+PT_PTC_AC_SET_ERR(pm_ptc_ac_swiftAuthSetFrequentPushesWithEnabled:(BOOL)enabled for:(NSString *)bundleId,
+                  @"Live Activity frequent pushes are unavailable without Apple team signing.",
+                  [self pm_ptc_ac_swiftAuthSetFrequentPushesWithEnabled:enabled for:bundleId error:error])
+PT_PTC_AC_BOOL(pm_ptc_ac_centerAreActivitiesEnabled, [self pm_ptc_ac_centerAreActivitiesEnabled])
+PT_PTC_AC_BOOL(pm_ptc_ac_centerIsActivityActive:(NSString *)identifier, [self pm_ptc_ac_centerIsActivityActive:identifier])
+PT_PTC_AC_VOID(pm_ptc_ac_centerEndActivity:(NSString *)identifier, [self pm_ptc_ac_centerEndActivity:identifier])
+PT_PTC_AC_VOID(pm_ptc_ac_centerDisableActivitiesWithBundleIdentifier:(NSString *)bundleId,
+               [self pm_ptc_ac_centerDisableActivitiesWithBundleIdentifier:bundleId])
+PT_PTC_AC_ASSERT(pm_ptc_ac_centerObserveDescriptorsWithHandler)
+PT_PTC_AC_ASSERT(pm_ptc_ac_centerObserveContentUpdatesWithHandler)
+PT_PTC_AC_ASSERT(pm_ptc_ac_centerObserveBudgetWithHandler)
+PT_PTC_AC_BOOL(pm_ptc_ac_swiftCenterAreActivitiesEnabled, [self pm_ptc_ac_swiftCenterAreActivitiesEnabled])
+PT_PTC_AC_BOOL(pm_ptc_ac_swiftCenterIsActivityActiveWithIdentifier:(NSString *)identifier,
+               [self pm_ptc_ac_swiftCenterIsActivityActiveWithIdentifier:identifier])
+PT_PTC_AC_VOID(pm_ptc_ac_swiftCenterEndActivity:(NSString *)identifier, [self pm_ptc_ac_swiftCenterEndActivity:identifier])
+PT_PTC_AC_VOID(pm_ptc_ac_swiftCenterDisableActivitiesWithBundleIdentifier:(NSString *)bundleId,
+               [self pm_ptc_ac_swiftCenterDisableActivitiesWithBundleIdentifier:bundleId])
+PT_PTC_AC_ASSERT(pm_ptc_ac_swiftCenterObserveDescriptorsWithHandler)
+PT_PTC_AC_ASSERT(pm_ptc_ac_swiftCenterObserveContentUpdatesWithHandler)
+PT_PTC_AC_ASSERT(pm_ptc_ac_swiftCenterObserveBudgetWithHandler)
+
+#undef PT_PTC_AC_BOOL
+#undef PT_PTC_AC_VOID
+#undef PT_PTC_AC_ASSERT
+#undef PT_PTC_AC_SET_ERR
 
 #pragma mark - AdSupport & AppTrackingTransparency
 
 - (BOOL)pm_ptc_as_isAdvertisingTrackingEnabled {
-    if (pt_compat_is_enabled()) {
-        return NO;
-    }
-    return [self pm_ptc_as_isAdvertisingTrackingEnabled];
+    return pt_compat_is_enabled() ? NO : [self pm_ptc_as_isAdvertisingTrackingEnabled];
 }
 
 - (NSUUID *)pm_ptc_as_advertisingIdentifier {
@@ -1250,529 +1125,7 @@ static void pt_compat_dispatch_fo_unavailable(void (^completionHandler)(NSError 
 }
 
 + (NSUInteger)pm_ptc_att_trackingAuthorizationStatus {
-    if (pt_compat_is_enabled()) {
-        return 2; // ATTrackingManagerAuthorizationStatusDenied
-    }
-    return [self pm_ptc_att_trackingAuthorizationStatus];
-}
-
-@end
-
-@interface PTCompatActivityAssertion : NSObject
-+ (instancetype)sharedInstance;
-- (void)invalidate;
-- (NSInteger)state;
-@end
-
-@implementation PTCompatActivityAssertion
-
-+ (void)initialize {
-    if (self == [PTCompatActivityAssertion class]) {
-        pt_register_hidden_class("PTCompatActivityAssertion");
-    }
-}
-
-+ (instancetype)sharedInstance {
-    static PTCompatActivityAssertion *s_instance = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        s_instance = [[PTCompatActivityAssertion alloc] init];
-    });
-    return s_instance;
-}
-
-- (void)invalidate {
-}
-
-- (NSInteger)state {
-    return 0;
-}
-
-@end
-
-typedef const char *(*PTCompatBlockSignatureFn)(const void *);
-
-static const char *pt_compat_get_block_signature(id blockObj) {
-    if (blockObj == nil) {
-        return NULL;
-    }
-    static PTCompatBlockSignatureFn s_blockSigFn = NULL;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        s_blockSigFn = (PTCompatBlockSignatureFn)dlsym(RTLD_DEFAULT, "_Block_signature");
-    });
-    if (s_blockSigFn == NULL) {
-        return NULL;
-    }
-    return s_blockSigFn((__bridge const void *)blockObj);
-}
-
-static BOOL pt_compat_is_obj_arg_type(const char *typeStr) {
-    return typeStr != NULL && typeStr[0] == '@';
-}
-
-static BOOL pt_compat_is_bool_arg_type(const char *typeStr) {
-    return typeStr != NULL && (typeStr[0] == 'B' || typeStr[0] == 'c');
-}
-
-static BOOL pt_compat_is_int_arg_type(const char *typeStr) {
-    if (typeStr == NULL) {
-        return NO;
-    }
-    char c = typeStr[0];
-    return c == 'q' || c == 'Q' || c == 'i' || c == 'I' || c == 'l' || c == 'L';
-}
-
-static void pt_compat_invoke_reply_block_with_error(id replyBlock, NSError *error) {
-    if (replyBlock == nil) {
-        return;
-    }
-    const char *sig = pt_compat_get_block_signature(replyBlock);
-    if (sig == NULL) {
-        return;
-    }
-    NSMethodSignature *ms = nil;
-    @try {
-        ms = [NSMethodSignature signatureWithObjCTypes:sig];
-    } @catch (NSException *exception) {
-        (void)exception;
-        return;
-    }
-    if (ms == nil) {
-        return;
-    }
-    id blkCopy = [replyBlock copy];
-    NSUInteger argc = ms.numberOfArguments;
-    NSError *err = error ?: pt_compat_make_error("SKErrorDomain", @"SKErrorDomain", 3, @"Payment is not allowed.");
-    if (argc == 1) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            ((void (^)(void))blkCopy)();
-        });
-        return;
-    }
-    if (argc == 2) {
-        const char *arg1 = [ms getArgumentTypeAtIndex:1];
-        if (pt_compat_is_obj_arg_type(arg1)) {
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                ((void (^)(NSError *))blkCopy)(err);
-            });
-        } else if (pt_compat_is_bool_arg_type(arg1)) {
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                ((void (^)(BOOL))blkCopy)(NO);
-            });
-        }
-        return;
-    }
-    if (argc == 3) {
-        const char *arg1 = [ms getArgumentTypeAtIndex:1];
-        const char *arg2 = [ms getArgumentTypeAtIndex:2];
-        if (pt_compat_is_obj_arg_type(arg1) && pt_compat_is_obj_arg_type(arg2)) {
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                ((void (^)(id, NSError *))blkCopy)(nil, err);
-            });
-        } else if (pt_compat_is_bool_arg_type(arg1) && pt_compat_is_obj_arg_type(arg2)) {
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                ((void (^)(BOOL, NSError *))blkCopy)(NO, err);
-            });
-        } else if (pt_compat_is_int_arg_type(arg1) && pt_compat_is_obj_arg_type(arg2)) {
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                ((void (^)(NSInteger, NSError *))blkCopy)(0, err);
-            });
-        } else if (pt_compat_is_obj_arg_type(arg1) && pt_compat_is_bool_arg_type(arg2)) {
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                ((void (^)(id, BOOL))blkCopy)(err, NO);
-            });
-        }
-    }
-}
-
-@protocol PTCompatModernServicesSelectors <NSObject>
-@optional
-- (void)request:(id)request didFailWithError:(NSError *)error;
-- (void)storeOverlay:(id)overlay didFailToLoadWithError:(NSError *)error;
-@end
-
-@interface PSSwizzleHooks (PlayToolsModernServicesCompat)
-- (void)pm_ptc_sk2_delegateHandlePaymentSheetRequest:(id)request replyBlock:(id)replyBlock;
-- (void)pm_ptc_sk2_delegateHandleEngagementRequest:(id)request replyBlock:(id)replyBlock;
-- (void)pm_ptc_sk2_sheetControllerHandleRequest:(id)request reply:(id)reply;
-+ (void)pm_ptc_sk2_macHelperConnectInWindow:(id)window completionHandler:(id)completionHandler;
-- (void)pm_ptc_sk_productsRequestStart;
-- (void)pm_ptc_sk_productsRequestPrivateStart;
-+ (void)pm_ptc_sk_requestReview;
-+ (void)pm_ptc_sk_requestReviewInScene:(id)scene;
-- (void)pm_ptc_sk_overlayPresentInScene:(id)scene;
-- (BOOL)pm_ptc_ac_authAreActivitiesEnabledForBundleId:(NSString *)bundleId;
-- (BOOL)pm_ptc_ac_authAreFrequentPushesEnabledForBundleId:(NSString *)bundleId;
-- (void)pm_ptc_ac_authSetActivitiesEnabled:(BOOL)enabled forBundleId:(NSString *)bundleId;
-- (void)pm_ptc_ac_authSetActivitiesEnabled:(BOOL)enabled
-                               forBundleId:(NSString *)bundleId
-                                    source:(NSInteger)source;
-- (BOOL)pm_ptc_ac_swiftAuthAreActivitiesEnabledForBundleId:(NSString *)bundleId;
-- (BOOL)pm_ptc_ac_swiftAuthAreFrequentPushesEnabledFor:(NSString *)bundleId;
-- (BOOL)pm_ptc_ac_swiftAuthSetActivitiesWithEnabled:(BOOL)enabled
-                                        forBundleId:(NSString *)bundleId
-                                              error:(NSError **)error;
-- (BOOL)pm_ptc_ac_swiftAuthSetActivitiesWithEnabled:(BOOL)enabled
-                                                for:(NSString *)bundleId
-                                             source:(NSInteger)source
-                                              error:(NSError **)error;
-- (BOOL)pm_ptc_ac_swiftAuthSetFrequentPushesWithEnabled:(BOOL)enabled
-                                                    for:(NSString *)bundleId
-                                                  error:(NSError **)error;
-- (BOOL)pm_ptc_ac_centerAreActivitiesEnabled;
-- (BOOL)pm_ptc_ac_centerIsActivityActive:(NSString *)identifier;
-- (void)pm_ptc_ac_centerEndActivity:(NSString *)identifier;
-- (void)pm_ptc_ac_centerDisableActivitiesWithBundleIdentifier:(NSString *)bundleId;
-- (id)pm_ptc_ac_centerObserveDescriptorsWithHandler:(id)handler;
-- (id)pm_ptc_ac_centerObserveContentUpdatesWithHandler:(id)handler;
-- (id)pm_ptc_ac_centerObserveBudgetWithHandler:(id)handler;
-- (BOOL)pm_ptc_ac_swiftCenterAreActivitiesEnabled;
-- (BOOL)pm_ptc_ac_swiftCenterIsActivityActiveWithIdentifier:(NSString *)identifier;
-- (void)pm_ptc_ac_swiftCenterEndActivity:(NSString *)identifier;
-- (void)pm_ptc_ac_swiftCenterDisableActivitiesWithBundleIdentifier:(NSString *)bundleId;
-- (id)pm_ptc_ac_swiftCenterObserveDescriptorsWithHandler:(id)handler;
-- (id)pm_ptc_ac_swiftCenterObserveContentUpdatesWithHandler:(id)handler;
-- (id)pm_ptc_ac_swiftCenterObserveBudgetWithHandler:(id)handler;
-@end
-
-@implementation PSSwizzleHooks (PlayToolsModernServicesCompat)
-
-- (void)pm_ptc_sk2_delegateHandlePaymentSheetRequest:(id)request replyBlock:(id)replyBlock {
-    if (pt_synthetic_input_is_agent_active()) {
-        pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_STOREKIT,
-                                              "StoreKitPaymentDelegate.handlePaymentSheetRequest");
-        pt_compat_invoke_reply_block_with_error(
-            replyBlock,
-            pt_compat_make_error("SKErrorDomain", @"SKErrorDomain", 2, @"Payment blocked during Lumine session."));
-        return;
-    }
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        pt_compat_invoke_reply_block_with_error(
-            replyBlock,
-            pt_compat_make_error("SKErrorDomain", @"SKErrorDomain", 3, @"StoreKit payment is unavailable without Apple team signing."));
-        return;
-    }
-    [self pm_ptc_sk2_delegateHandlePaymentSheetRequest:request replyBlock:replyBlock];
-}
-
-- (void)pm_ptc_sk2_delegateHandleEngagementRequest:(id)request replyBlock:(id)replyBlock {
-    if (pt_synthetic_input_is_agent_active()) {
-        pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_STOREKIT,
-                                              "StoreKitPaymentDelegate.handleEngagementRequest");
-        pt_compat_invoke_reply_block_with_error(
-            replyBlock,
-            pt_compat_make_error("SKErrorDomain", @"SKErrorDomain", 2, @"Engagement blocked during Lumine session."));
-        return;
-    }
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        pt_compat_invoke_reply_block_with_error(
-            replyBlock,
-            pt_compat_make_error("SKErrorDomain", @"SKErrorDomain", 3, @"StoreKit engagement is unavailable without Apple team signing."));
-        return;
-    }
-    [self pm_ptc_sk2_delegateHandleEngagementRequest:request replyBlock:replyBlock];
-}
-
-- (void)pm_ptc_sk2_sheetControllerHandleRequest:(id)request reply:(id)reply {
-    if (pt_synthetic_input_is_agent_active()) {
-        pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_STOREKIT,
-                                              "SKUIPaymentSheetController.handlePaymentSheetRequest");
-        pt_compat_invoke_reply_block_with_error(
-            reply,
-            pt_compat_make_error("SKErrorDomain", @"SKErrorDomain", 2, @"Payment blocked during Lumine session."));
-        return;
-    }
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        pt_compat_invoke_reply_block_with_error(
-            reply,
-            pt_compat_make_error("SKErrorDomain", @"SKErrorDomain", 3, @"StoreKit payment sheet is unavailable without Apple team signing."));
-        return;
-    }
-    [self pm_ptc_sk2_sheetControllerHandleRequest:request reply:reply];
-}
-
-+ (void)pm_ptc_sk2_macHelperConnectInWindow:(id)window completionHandler:(id)completionHandler {
-    if (pt_synthetic_input_is_agent_active()) {
-        pt_synthetic_input_trip_payment_guard(PT_SYNTH_GUARD_STOREKIT,
-                                              "StorePaymentSheetMacHelper.connectInWindow");
-        pt_compat_invoke_reply_block_with_error(
-            completionHandler,
-            pt_compat_make_error("SKErrorDomain", @"SKErrorDomain", 2, @"Payment blocked during Lumine session."));
-        return;
-    }
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        pt_compat_invoke_reply_block_with_error(
-            completionHandler,
-            pt_compat_make_error("SKErrorDomain", @"SKErrorDomain", 3, @"StoreKit payment helper is unavailable without Apple team signing."));
-        return;
-    }
-    [self pm_ptc_sk2_macHelperConnectInWindow:window completionHandler:completionHandler];
-}
-
-- (void)pm_ptc_sk_productsRequestStart {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        SEL delegateSel = sel_registerName("delegate");
-        if ([self respondsToSelector:delegateSel]) {
-            id del = ((id (*)(id, SEL))objc_msgSend)(self, delegateSel);
-            if (del != nil && [del respondsToSelector:@selector(request:didFailWithError:)]) {
-                NSError *err = pt_compat_make_error("SKErrorDomain",
-                                                    @"SKErrorDomain",
-                                                    5,
-                                                    @"StoreKit product info is unavailable without Apple team signing.");
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [(id<PTCompatModernServicesSelectors>)del request:self didFailWithError:err];
-                });
-            }
-        }
-        return;
-    }
-    [self pm_ptc_sk_productsRequestStart];
-}
-
-- (void)pm_ptc_sk_productsRequestPrivateStart {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        SEL delegateSel = sel_registerName("delegate");
-        if ([self respondsToSelector:delegateSel]) {
-            id del = ((id (*)(id, SEL))objc_msgSend)(self, delegateSel);
-            if (del != nil && [del respondsToSelector:@selector(request:didFailWithError:)]) {
-                NSError *err = pt_compat_make_error("SKErrorDomain",
-                                                    @"SKErrorDomain",
-                                                    5,
-                                                    @"StoreKit product info is unavailable without Apple team signing.");
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [(id<PTCompatModernServicesSelectors>)del request:self didFailWithError:err];
-                });
-            }
-        }
-        return;
-    }
-    [self pm_ptc_sk_productsRequestPrivateStart];
-}
-
-+ (void)pm_ptc_sk_requestReview {
-    if (pt_synthetic_input_is_agent_active() ||
-        (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing())) {
-        return;
-    }
-    [self pm_ptc_sk_requestReview];
-}
-
-+ (void)pm_ptc_sk_requestReviewInScene:(id)scene {
-    if (pt_synthetic_input_is_agent_active() ||
-        (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing())) {
-        return;
-    }
-    [self pm_ptc_sk_requestReviewInScene:scene];
-}
-
-- (void)pm_ptc_sk_overlayPresentInScene:(id)scene {
-    if (pt_synthetic_input_is_agent_active() ||
-        (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing())) {
-        SEL delegateSel = sel_registerName("delegate");
-        if ([self respondsToSelector:delegateSel]) {
-            id del = ((id (*)(id, SEL))objc_msgSend)(self, delegateSel);
-            if (del != nil && [del respondsToSelector:@selector(storeOverlay:didFailToLoadWithError:)]) {
-                NSError *err = pt_compat_make_error("SKErrorDomain",
-                                                    @"SKErrorDomain",
-                                                    0,
-                                                    @"App Store overlay is unavailable in this environment.");
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [(id<PTCompatModernServicesSelectors>)del storeOverlay:self didFailToLoadWithError:err];
-                });
-            }
-        }
-        return;
-    }
-    [self pm_ptc_sk_overlayPresentInScene:scene];
-}
-
-- (BOOL)pm_ptc_ac_authAreActivitiesEnabledForBundleId:(NSString *)bundleId {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return NO;
-    }
-    return [self pm_ptc_ac_authAreActivitiesEnabledForBundleId:bundleId];
-}
-
-- (BOOL)pm_ptc_ac_authAreFrequentPushesEnabledForBundleId:(NSString *)bundleId {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return NO;
-    }
-    return [self pm_ptc_ac_authAreFrequentPushesEnabledForBundleId:bundleId];
-}
-
-- (void)pm_ptc_ac_authSetActivitiesEnabled:(BOOL)enabled forBundleId:(NSString *)bundleId {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return;
-    }
-    [self pm_ptc_ac_authSetActivitiesEnabled:enabled forBundleId:bundleId];
-}
-
-- (void)pm_ptc_ac_authSetActivitiesEnabled:(BOOL)enabled
-                               forBundleId:(NSString *)bundleId
-                                    source:(NSInteger)source {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return;
-    }
-    [self pm_ptc_ac_authSetActivitiesEnabled:enabled forBundleId:bundleId source:source];
-}
-
-- (BOOL)pm_ptc_ac_swiftAuthAreActivitiesEnabledForBundleId:(NSString *)bundleId {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return NO;
-    }
-    return [self pm_ptc_ac_swiftAuthAreActivitiesEnabledForBundleId:bundleId];
-}
-
-- (BOOL)pm_ptc_ac_swiftAuthAreFrequentPushesEnabledFor:(NSString *)bundleId {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return NO;
-    }
-    return [self pm_ptc_ac_swiftAuthAreFrequentPushesEnabledFor:bundleId];
-}
-
-- (BOOL)pm_ptc_ac_swiftAuthSetActivitiesWithEnabled:(BOOL)enabled
-                                        forBundleId:(NSString *)bundleId
-                                              error:(NSError **)error {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        if (error != NULL) {
-            *error = pt_compat_make_error(NULL,
-                                          @"com.apple.ActivityKit",
-                                          1,
-                                          @"Live Activities are unavailable without Apple team signing.");
-        }
-        return NO;
-    }
-    return [self pm_ptc_ac_swiftAuthSetActivitiesWithEnabled:enabled forBundleId:bundleId error:error];
-}
-
-- (BOOL)pm_ptc_ac_swiftAuthSetActivitiesWithEnabled:(BOOL)enabled
-                                                for:(NSString *)bundleId
-                                             source:(NSInteger)source
-                                              error:(NSError **)error {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        if (error != NULL) {
-            *error = pt_compat_make_error(NULL,
-                                          @"com.apple.ActivityKit",
-                                          1,
-                                          @"Live Activities are unavailable without Apple team signing.");
-        }
-        return NO;
-    }
-    return [self pm_ptc_ac_swiftAuthSetActivitiesWithEnabled:enabled for:bundleId source:source error:error];
-}
-
-- (BOOL)pm_ptc_ac_swiftAuthSetFrequentPushesWithEnabled:(BOOL)enabled
-                                                    for:(NSString *)bundleId
-                                                  error:(NSError **)error {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        if (error != NULL) {
-            *error = pt_compat_make_error(NULL,
-                                          @"com.apple.ActivityKit",
-                                          1,
-                                          @"Live Activity frequent pushes are unavailable without Apple team signing.");
-        }
-        return NO;
-    }
-    return [self pm_ptc_ac_swiftAuthSetFrequentPushesWithEnabled:enabled for:bundleId error:error];
-}
-
-- (BOOL)pm_ptc_ac_centerAreActivitiesEnabled {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return NO;
-    }
-    return [self pm_ptc_ac_centerAreActivitiesEnabled];
-}
-
-- (BOOL)pm_ptc_ac_centerIsActivityActive:(NSString *)identifier {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return NO;
-    }
-    return [self pm_ptc_ac_centerIsActivityActive:identifier];
-}
-
-- (void)pm_ptc_ac_centerEndActivity:(NSString *)identifier {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return;
-    }
-    [self pm_ptc_ac_centerEndActivity:identifier];
-}
-
-- (void)pm_ptc_ac_centerDisableActivitiesWithBundleIdentifier:(NSString *)bundleId {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return;
-    }
-    [self pm_ptc_ac_centerDisableActivitiesWithBundleIdentifier:bundleId];
-}
-
-- (id)pm_ptc_ac_centerObserveDescriptorsWithHandler:(id)handler {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return [PTCompatActivityAssertion sharedInstance];
-    }
-    return [self pm_ptc_ac_centerObserveDescriptorsWithHandler:handler];
-}
-
-- (id)pm_ptc_ac_centerObserveContentUpdatesWithHandler:(id)handler {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return [PTCompatActivityAssertion sharedInstance];
-    }
-    return [self pm_ptc_ac_centerObserveContentUpdatesWithHandler:handler];
-}
-
-- (id)pm_ptc_ac_centerObserveBudgetWithHandler:(id)handler {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return [PTCompatActivityAssertion sharedInstance];
-    }
-    return [self pm_ptc_ac_centerObserveBudgetWithHandler:handler];
-}
-
-- (BOOL)pm_ptc_ac_swiftCenterAreActivitiesEnabled {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return NO;
-    }
-    return [self pm_ptc_ac_swiftCenterAreActivitiesEnabled];
-}
-
-- (BOOL)pm_ptc_ac_swiftCenterIsActivityActiveWithIdentifier:(NSString *)identifier {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return NO;
-    }
-    return [self pm_ptc_ac_swiftCenterIsActivityActiveWithIdentifier:identifier];
-}
-
-- (void)pm_ptc_ac_swiftCenterEndActivity:(NSString *)identifier {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return;
-    }
-    [self pm_ptc_ac_swiftCenterEndActivity:identifier];
-}
-
-- (void)pm_ptc_ac_swiftCenterDisableActivitiesWithBundleIdentifier:(NSString *)bundleId {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return;
-    }
-    [self pm_ptc_ac_swiftCenterDisableActivitiesWithBundleIdentifier:bundleId];
-}
-
-- (id)pm_ptc_ac_swiftCenterObserveDescriptorsWithHandler:(id)handler {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return [PTCompatActivityAssertion sharedInstance];
-    }
-    return [self pm_ptc_ac_swiftCenterObserveDescriptorsWithHandler:handler];
-}
-
-- (id)pm_ptc_ac_swiftCenterObserveContentUpdatesWithHandler:(id)handler {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return [PTCompatActivityAssertion sharedInstance];
-    }
-    return [self pm_ptc_ac_swiftCenterObserveContentUpdatesWithHandler:handler];
-}
-
-- (id)pm_ptc_ac_swiftCenterObserveBudgetWithHandler:(id)handler {
-    if (pt_compat_is_enabled() && !pt_compat_has_apple_team_signing()) {
-        return [PTCompatActivityAssertion sharedInstance];
-    }
-    return [self pm_ptc_ac_swiftCenterObserveBudgetWithHandler:handler];
+    return pt_compat_is_enabled() ? 2 : [self pm_ptc_att_trackingAuthorizationStatus];
 }
 
 @end
@@ -1785,631 +1138,199 @@ __attribute__((visibility("hidden"))) void ps_install_services_compat_if_loaded(
         pt_register_hidden_class("PTCompatActivityAssertion");
     });
 
-    static _Atomic bool s_gk_done = false;
-    static _Atomic bool s_as_provider_done = false;
-    static _Atomic bool s_as_ctrl_done = false;
-    static _Atomic bool s_sk_queue_done = false;
-    static _Atomic bool s_uivc_done = false;
-    static _Atomic bool s_sk_receipt_done = false;
-    static _Atomic bool s_un_done = false;
-    static _Atomic bool s_uiapp_done = false;
-    static _Atomic bool s_pk_ctrl_done = false;
-    static _Atomic bool s_pk_vc_done = false;
-    static _Atomic bool s_pk_lib_done = false;
-    static _Atomic bool s_ne_vpn_done = false;
-    static _Atomic bool s_ne_tun_done = false;
-    static _Atomic bool s_ne_hot_done = false;
-    static _Atomic bool s_hm_done = false;
-    static _Atomic bool s_nfc_done = false;
-    static _Atomic bool s_cx_prov_done = false;
-    static _Atomic bool s_cx_ctrl_done = false;
-    static _Atomic bool s_chs_done = false;
-    static _Atomic bool s_fo_done = false;
-    static _Atomic bool s_idfa_done = false;
-    static _Atomic bool s_att_done = false;
-
-    if (!atomic_load_explicit(&s_gk_done, memory_order_acquire)) {
-        Class gkCls = objc_getClass("GKLocalPlayer");
-        if (gkCls != Nil) {
-            static dispatch_once_t gkOnce;
-            dispatch_once(&gkOnce, ^{
-                pt_compat_swizzle_instance_if_defined(gkCls,
-                                                      sel_registerName("isAuthenticated"),
-                                                      @selector(pm_ptc_gk_isAuthenticated));
-                pt_compat_swizzle_instance_if_defined(gkCls,
-                                                      sel_registerName("setAuthenticateHandler:"),
-                                                      @selector(pm_ptc_gk_setAuthenticateHandler:));
-                pt_compat_swizzle_instance_if_defined(gkCls,
-                                                      sel_registerName("authenticateHandler"),
-                                                      @selector(pm_ptc_gk_authenticateHandler));
-                pt_compat_swizzle_instance_if_defined(gkCls,
-                                                      sel_registerName("fetchItemsForIdentityVerificationSignature:"),
-                                                      @selector(pm_ptc_gk_fetchItemsForIdentityVerificationSignature:));
-                pt_compat_swizzle_instance_if_defined(gkCls,
-                                                      sel_registerName("generateIdentityVerificationSignatureWithCompletionHandler:"),
-                                                      @selector(pm_ptc_gk_generateIdentityVerificationSignatureWithCompletionHandler:));
-                atomic_store_explicit(&s_gk_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_as_provider_done, memory_order_acquire)) {
-        Class provCls = objc_getClass("ASAuthorizationAppleIDProvider");
-        if (provCls != Nil) {
-            static dispatch_once_t provOnce;
-            dispatch_once(&provOnce, ^{
-                pt_compat_swizzle_instance_if_defined(provCls,
-                                                      sel_registerName("getCredentialStateForUserID:completion:"),
-                                                      @selector(pm_ptc_as_getCredentialStateForUserID:completion:));
-                atomic_store_explicit(&s_as_provider_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_as_ctrl_done, memory_order_acquire)) {
-        Class ctrlCls = objc_getClass("ASAuthorizationController");
-        if (ctrlCls != Nil) {
-            static dispatch_once_t ctrlOnce;
-            dispatch_once(&ctrlOnce, ^{
-                pt_compat_swizzle_instance_if_defined(ctrlCls,
-                                                      sel_registerName("performRequests"),
-                                                      @selector(pm_ptc_as_performRequests));
-                pt_compat_swizzle_instance_if_defined(ctrlCls,
-                                                      sel_registerName("performAutoFillAssistedRequests"),
-                                                      @selector(pm_ptc_as_performAutoFillAssistedRequests));
-                pt_compat_swizzle_instance_if_defined(ctrlCls,
-                                                      sel_registerName("performRequestsWithOptions:"),
-                                                      @selector(pm_ptc_as_performRequestsWithOptions:));
-                atomic_store_explicit(&s_as_ctrl_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_sk_queue_done, memory_order_acquire)) {
-        Class skCls = objc_getClass("SKPaymentQueue");
-        if (skCls != Nil) {
-            static dispatch_once_t skOnce;
-            dispatch_once(&skOnce, ^{
-                pt_compat_swizzle_class_if_defined(skCls,
-                                                   sel_registerName("canMakePayments"),
-                                                   @selector(pm_ptc_sk_canMakePayments));
-                pt_compat_swizzle_instance_if_defined(skCls,
-                                                      sel_registerName("addPayment:"),
-                                                      @selector(pm_ptc_sk_addPayment:));
-                atomic_store_explicit(&s_sk_queue_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_uivc_done, memory_order_acquire)) {
-        Class uivcCls = objc_getClass("UIViewController");
-        if (uivcCls != Nil) {
-            static dispatch_once_t uivcOnce;
-            dispatch_once(&uivcOnce, ^{
-                pt_compat_swizzle_instance_if_defined(uivcCls,
-                                                      sel_registerName("presentViewController:animated:completion:"),
-                                                      @selector(pm_ptc_uivc_presentViewController:animated:completion:));
-                atomic_store_explicit(&s_uivc_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_sk_receipt_done, memory_order_acquire)) {
-        Class recCls = objc_getClass("SKReceiptRefreshRequest");
-        if (recCls != Nil) {
-            static dispatch_once_t recOnce;
-            dispatch_once(&recOnce, ^{
-                pt_compat_swizzle_instance_if_defined(recCls,
-                                                      sel_registerName("start"),
-                                                      @selector(pm_ptc_sk_receiptRefreshStart));
-                atomic_store_explicit(&s_sk_receipt_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_un_done, memory_order_acquire)) {
-        Class unCls = objc_getClass("UNUserNotificationCenter");
-        if (unCls != Nil) {
-            static dispatch_once_t unOnce;
-            dispatch_once(&unOnce, ^{
-                pt_register_hidden_class("PTCompatUNUserNotificationCenter");
-                pt_register_hidden_class("PTCompatUNNotificationSettings");
-                pt_compat_swizzle_class_if_defined(unCls,
-                                                   sel_registerName("currentNotificationCenter"),
-                                                   @selector(pm_ptc_un_currentNotificationCenter));
-                atomic_store_explicit(&s_un_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_uiapp_done, memory_order_acquire)) {
-        Class appCls = objc_getClass("UIApplication");
-        if (appCls != Nil) {
-            static dispatch_once_t appOnce;
-            dispatch_once(&appOnce, ^{
-                pt_compat_swizzle_instance_if_defined(appCls,
-                                                      sel_registerName("registerForRemoteNotifications"),
-                                                      @selector(pm_ptc_app_registerForRemoteNotifications));
-                pt_compat_swizzle_instance_if_defined(appCls,
-                                                      sel_registerName("openURL:options:completionHandler:"),
-                                                      @selector(pm_ptc_app_openURL:options:completionHandler:));
-                atomic_store_explicit(&s_uiapp_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_pk_ctrl_done, memory_order_acquire)) {
-        Class pkPayCls = objc_getClass("PKPaymentAuthorizationController");
-        if (pkPayCls != Nil) {
-            static dispatch_once_t pkPayOnce;
-            dispatch_once(&pkPayOnce, ^{
-                pt_compat_swizzle_class_if_defined(pkPayCls,
-                                                   sel_registerName("canMakePayments"),
-                                                   @selector(pm_ptc_pkpay_canMakePayments));
-                pt_compat_swizzle_class_if_defined(pkPayCls,
-                                                   sel_registerName("canMakePaymentsUsingNetworks:"),
-                                                   @selector(pm_ptc_pkpay_canMakePaymentsUsingNetworks:));
-                pt_compat_swizzle_class_if_defined(pkPayCls,
-                                                   sel_registerName("canMakePaymentsUsingNetworks:capabilities:"),
-                                                   @selector(pm_ptc_pkpay_canMakePaymentsUsingNetworks:capabilities:));
-                pt_compat_swizzle_instance_if_defined(pkPayCls,
-                                                      sel_registerName("presentWithCompletion:"),
-                                                      @selector(pm_ptc_pkpay_presentWithCompletion:));
-                atomic_store_explicit(&s_pk_ctrl_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_pk_vc_done, memory_order_acquire)) {
-        Class pkVCCls = objc_getClass("PKPaymentAuthorizationViewController");
-        if (pkVCCls != Nil) {
-            static dispatch_once_t pkVCOnce;
-            dispatch_once(&pkVCOnce, ^{
-                pt_compat_swizzle_class_if_defined(pkVCCls,
-                                                   sel_registerName("canMakePayments"),
-                                                   @selector(pm_ptc_pkvc_canMakePayments));
-                pt_compat_swizzle_class_if_defined(pkVCCls,
-                                                   sel_registerName("canMakePaymentsUsingNetworks:"),
-                                                   @selector(pm_ptc_pkvc_canMakePaymentsUsingNetworks:));
-                pt_compat_swizzle_class_if_defined(pkVCCls,
-                                                   sel_registerName("canMakePaymentsUsingNetworks:capabilities:"),
-                                                   @selector(pm_ptc_pkvc_canMakePaymentsUsingNetworks:capabilities:));
-                atomic_store_explicit(&s_pk_vc_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_pk_lib_done, memory_order_acquire)) {
-        Class pkLibCls = objc_getClass("PKPassLibrary");
-        if (pkLibCls != Nil) {
-            static dispatch_once_t pkLibOnce;
-            dispatch_once(&pkLibOnce, ^{
-                pt_compat_swizzle_class_if_defined(pkLibCls,
-                                                   sel_registerName("isPassLibraryAvailable"),
-                                                   @selector(pm_ptc_pklib_isPassLibraryAvailable));
-                atomic_store_explicit(&s_pk_lib_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_ne_vpn_done, memory_order_acquire)) {
-        Class neCls = objc_getClass("NEVPNManager");
-        if (neCls != Nil) {
-            static dispatch_once_t neOnce;
-            dispatch_once(&neOnce, ^{
-                pt_compat_swizzle_instance_if_defined(neCls,
-                                                      sel_registerName("loadFromPreferencesWithCompletionHandler:"),
-                                                      @selector(pm_ptc_nevpn_loadFromPreferencesWithCompletionHandler:));
-                pt_compat_swizzle_instance_if_defined(neCls,
-                                                      sel_registerName("saveToPreferencesWithCompletionHandler:"),
-                                                      @selector(pm_ptc_nevpn_saveToPreferencesWithCompletionHandler:));
-                pt_compat_swizzle_instance_if_defined(neCls,
-                                                      sel_registerName("removeFromPreferencesWithCompletionHandler:"),
-                                                      @selector(pm_ptc_nevpn_removeFromPreferencesWithCompletionHandler:));
-                atomic_store_explicit(&s_ne_vpn_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_ne_tun_done, memory_order_acquire)) {
-        Class tunCls = objc_getClass("NETunnelProviderManager");
-        if (tunCls != Nil) {
-            static dispatch_once_t tunOnce;
-            dispatch_once(&tunOnce, ^{
-                pt_compat_swizzle_class_if_defined(tunCls,
-                                                   sel_registerName("loadAllFromPreferencesWithCompletionHandler:"),
-                                                   @selector(pm_ptc_netun_loadAllFromPreferencesWithCompletionHandler:));
-                SEL loadSel = sel_registerName("loadFromPreferencesWithCompletionHandler:");
-                if (ps_class_defines_instance_method(tunCls, loadSel)) {
-                    pt_compat_swizzle_instance_if_defined(tunCls,
-                                                          loadSel,
-                                                          @selector(pm_ptc_netun_loadFromPreferencesWithCompletionHandler:));
-                }
-                atomic_store_explicit(&s_ne_tun_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_ne_hot_done, memory_order_acquire)) {
-        Class hotCls = objc_getClass("NEHotspotConfigurationManager");
-        if (hotCls != Nil) {
-            static dispatch_once_t hotOnce;
-            dispatch_once(&hotOnce, ^{
-                pt_compat_swizzle_instance_if_defined(hotCls,
-                                                      sel_registerName("applyConfiguration:completionHandler:"),
-                                                      @selector(pm_ptc_nehc_applyConfiguration:completionHandler:));
-                pt_compat_swizzle_instance_if_defined(hotCls,
-                                                      sel_registerName("getConfiguredSSIDsWithCompletionHandler:"),
-                                                      @selector(pm_ptc_nehc_getConfiguredSSIDsWithCompletionHandler:));
-                atomic_store_explicit(&s_ne_hot_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_hm_done, memory_order_acquire)) {
-        Class hmCls = objc_getClass("HMHomeManager");
-        if (hmCls != Nil) {
-            static dispatch_once_t hmOnce;
-            dispatch_once(&hmOnce, ^{
-                pt_compat_swizzle_instance_if_defined(hmCls,
-                                                      sel_registerName("homes"),
-                                                      @selector(pm_ptc_hm_homes));
-                pt_compat_swizzle_instance_if_defined(hmCls,
-                                                      sel_registerName("primaryHome"),
-                                                      @selector(pm_ptc_hm_primaryHome));
-                pt_compat_swizzle_instance_if_defined(hmCls,
-                                                      sel_registerName("addHomeWithName:completionHandler:"),
-                                                      @selector(pm_ptc_hm_addHomeWithName:completionHandler:));
-                atomic_store_explicit(&s_hm_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_nfc_done, memory_order_acquire)) {
-        Class nfcNdef = objc_getClass("NFCNDEFReaderSession");
-        Class nfcTag = objc_getClass("NFCTagReaderSession");
-        Class nfcBase = objc_getClass("NFCReaderSession");
-        if (nfcNdef != Nil || nfcTag != Nil || nfcBase != Nil) {
-            static dispatch_once_t nfcOnce;
-            dispatch_once(&nfcOnce, ^{
-                SEL availSel = sel_registerName("readingAvailable");
-                if (nfcNdef != Nil) {
-                    pt_compat_swizzle_class_if_defined(nfcNdef, availSel, @selector(pm_ptc_nfc_ndefReadingAvailable));
-                }
-                if (nfcTag != Nil) {
-                    pt_compat_swizzle_class_if_defined(nfcTag, availSel, @selector(pm_ptc_nfc_tagReadingAvailable));
-                }
-                if (nfcBase != Nil) {
-                    pt_compat_swizzle_class_if_defined(nfcBase, availSel, @selector(pm_ptc_nfc_readerReadingAvailable));
-                    pt_compat_swizzle_instance_if_defined(nfcBase,
-                                                          sel_registerName("beginSession"),
-                                                          @selector(pm_ptc_nfc_beginSession));
-                }
-                atomic_store_explicit(&s_nfc_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_cx_prov_done, memory_order_acquire)) {
-        Class cxProv = objc_getClass("CXProvider");
-        if (cxProv != Nil) {
-            static dispatch_once_t cxProvOnce;
-            dispatch_once(&cxProvOnce, ^{
-                pt_compat_swizzle_instance_if_defined(cxProv,
-                                                      sel_registerName("reportNewIncomingCallWithUUID:update:completion:"),
-                                                      @selector(pm_ptc_cx_reportNewIncomingCallWithUUID:update:completion:));
-                atomic_store_explicit(&s_cx_prov_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_cx_ctrl_done, memory_order_acquire)) {
-        Class cxCtrl = objc_getClass("CXCallController");
-        if (cxCtrl != Nil) {
-            static dispatch_once_t cxCtrlOnce;
-            dispatch_once(&cxCtrlOnce, ^{
-                pt_compat_swizzle_instance_if_defined(cxCtrl,
-                                                      sel_registerName("requestTransaction:completion:"),
-                                                      @selector(pm_ptc_cx_requestTransaction:completion:));
-                pt_compat_swizzle_instance_if_defined(cxCtrl,
-                                                      sel_registerName("requestTransactionWithActions:completion:"),
-                                                      @selector(pm_ptc_cx_requestTransactionWithActions:completion:));
-                pt_compat_swizzle_instance_if_defined(cxCtrl,
-                                                      sel_registerName("requestTransactionWithAction:completion:"),
-                                                      @selector(pm_ptc_cx_requestTransactionWithAction:completion:));
-                atomic_store_explicit(&s_cx_ctrl_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_chs_done, memory_order_acquire)) {
-        Class chsCls = objc_getClass("CHSTimelineController");
-        if (chsCls != Nil) {
-            static dispatch_once_t chsOnce;
-            dispatch_once(&chsOnce, ^{
-                pt_compat_swizzle_instance_if_defined(chsCls,
-                                                      sel_registerName("reloadTimeline"),
-                                                      @selector(pm_ptc_chs_reloadTimeline));
-                pt_compat_swizzle_instance_if_defined(chsCls,
-                                                      sel_registerName("reloadTimelineWithReason:"),
-                                                      @selector(pm_ptc_chs_reloadTimelineWithReason:));
-                pt_compat_swizzle_instance_if_defined(chsCls,
-                                                      sel_registerName("reloadTimelineBudgeted"),
-                                                      @selector(pm_ptc_chs_reloadTimelineBudgeted));
-                pt_compat_swizzle_instance_if_defined(chsCls,
-                                                      sel_registerName("reloadTimelineBudgetedWithReason:"),
-                                                      @selector(pm_ptc_chs_reloadTimelineBudgetedWithReason:));
-                atomic_store_explicit(&s_chs_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_fo_done, memory_order_acquire)) {
-        Class foCls = objc_getClass("FOAuthorizationCenter");
-        if (foCls != Nil) {
-            static dispatch_once_t foOnce;
-            dispatch_once(&foOnce, ^{
-                pt_compat_swizzle_instance_if_defined(foCls,
-                                                      sel_registerName("requestAuthorizationForRecordIdentifier:completionHandler:"),
-                                                      @selector(pm_ptc_fo_requestAuthorizationForRecordIdentifier:completionHandler:));
-                pt_compat_swizzle_instance_if_defined(foCls,
-                                                      sel_registerName("requestDataAccessAuthorizationForRecordIdentifier:completionHandler:"),
-                                                      @selector(pm_ptc_fo_requestDataAccessAuthorizationForRecordIdentifier:completionHandler:));
-                pt_compat_swizzle_instance_if_defined(foCls,
-                                                      sel_registerName("requestInternalAuthorizationForMember:completionHandler:"),
-                                                      @selector(pm_ptc_fo_requestInternalAuthorizationForMember:completionHandler:));
-                pt_compat_swizzle_instance_if_defined(foCls,
-                                                      sel_registerName("resetAuthorizationForRecordIdentifier:completionHandler:"),
-                                                      @selector(pm_ptc_fo_resetAuthorizationForRecordIdentifier:completionHandler:));
-                pt_compat_swizzle_instance_if_defined(foCls,
-                                                      sel_registerName("resetDataAccessAuthorizationsWithCompletionHandler:"),
-                                                      @selector(pm_ptc_fo_resetDataAccessAuthorizationsWithCompletionHandler:));
-                pt_compat_swizzle_instance_if_defined(foCls,
-                                                      sel_registerName("revokeAuthorizationForRecordIdentifier:completionHandler:"),
-                                                      @selector(pm_ptc_fo_revokeAuthorizationForRecordIdentifier:completionHandler:));
-                pt_compat_swizzle_instance_if_defined(foCls,
-                                                      sel_registerName("revokeInternalAuthorizationWithCompletionHandler:"),
-                                                      @selector(pm_ptc_fo_revokeInternalAuthorizationWithCompletionHandler:));
-                atomic_store_explicit(&s_fo_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_idfa_done, memory_order_acquire)) {
-        Class idfaCls = objc_getClass("ASIdentifierManager");
-        if (idfaCls != Nil) {
-            static dispatch_once_t idfaOnce;
-            dispatch_once(&idfaOnce, ^{
-                pt_compat_swizzle_instance_if_defined(idfaCls,
-                                                      sel_registerName("isAdvertisingTrackingEnabled"),
-                                                      @selector(pm_ptc_as_isAdvertisingTrackingEnabled));
-                pt_compat_swizzle_instance_if_defined(idfaCls,
-                                                      sel_registerName("advertisingIdentifier"),
-                                                      @selector(pm_ptc_as_advertisingIdentifier));
-                atomic_store_explicit(&s_idfa_done, true, memory_order_release);
-            });
-        }
-    }
-
-    if (!atomic_load_explicit(&s_att_done, memory_order_acquire)) {
-        Class attCls = objc_getClass("ATTrackingManager");
-        if (attCls != Nil) {
-            static dispatch_once_t attOnce;
-            dispatch_once(&attOnce, ^{
-                pt_compat_swizzle_class_if_defined(attCls,
-                                                   sel_registerName("requestTrackingAuthorizationWithCompletionHandler:"),
-                                                   @selector(pm_ptc_att_requestTrackingAuthorizationWithCompletionHandler:));
-                pt_compat_swizzle_class_if_defined(attCls,
-                                                   sel_registerName("trackingAuthorizationStatus"),
-                                                   @selector(pm_ptc_att_trackingAuthorizationStatus));
-                atomic_store_explicit(&s_att_done, true, memory_order_release);
-            });
-        }
-    }
-
-    static _Atomic bool s_sk2_del_done = false;
-    if (!atomic_load_explicit(&s_sk2_del_done, memory_order_acquire)) {
-        Class sk2DelCls = objc_getClass("StoreKit.StoreKitPaymentDelegate");
-        if (sk2DelCls != Nil) {
-            static dispatch_once_t sk2DelOnce;
-            dispatch_once(&sk2DelOnce, ^{
-                pt_compat_swizzle_instance_if_defined(sk2DelCls,
-                                                      sel_registerName("handlePaymentSheetRequest:replyBlock:"),
-                                                      @selector(pm_ptc_sk2_delegateHandlePaymentSheetRequest:replyBlock:));
-                pt_compat_swizzle_instance_if_defined(sk2DelCls,
-                                                      sel_registerName("handleEngagementRequest:replyBlock:"),
-                                                      @selector(pm_ptc_sk2_delegateHandleEngagementRequest:replyBlock:));
-                atomic_store_explicit(&s_sk2_del_done, true, memory_order_release);
-            });
-        }
-    }
-
-    static _Atomic bool s_sk2_sheet_done = false;
-    if (!atomic_load_explicit(&s_sk2_sheet_done, memory_order_acquire)) {
-        Class sk2SheetCls = objc_getClass("SKUIPaymentSheetController");
-        if (sk2SheetCls != Nil) {
-            static dispatch_once_t sk2SheetOnce;
-            dispatch_once(&sk2SheetOnce, ^{
-                pt_compat_swizzle_instance_if_defined(sk2SheetCls,
-                                                      sel_registerName("handlePaymentSheetRequest:reply:"),
-                                                      @selector(pm_ptc_sk2_sheetControllerHandleRequest:reply:));
-                atomic_store_explicit(&s_sk2_sheet_done, true, memory_order_release);
-            });
-        }
-    }
-
-    static _Atomic bool s_sk2_helper_done = false;
-    if (!atomic_load_explicit(&s_sk2_helper_done, memory_order_acquire)) {
-        Class sk2HelperCls = objc_getClass("StorePaymentSheetMacHelper");
-        if (sk2HelperCls != Nil) {
-            static dispatch_once_t sk2HelperOnce;
-            dispatch_once(&sk2HelperOnce, ^{
-                pt_compat_swizzle_class_if_defined(sk2HelperCls,
-                                                   sel_registerName("connectInWindow:completionHandler:"),
-                                                   @selector(pm_ptc_sk2_macHelperConnectInWindow:completionHandler:));
-                atomic_store_explicit(&s_sk2_helper_done, true, memory_order_release);
-            });
-        }
-    }
-
-    static _Atomic bool s_sk_prod_done = false;
-    if (!atomic_load_explicit(&s_sk_prod_done, memory_order_acquire)) {
-        Class skProdCls = objc_getClass("SKProductsRequest");
-        if (skProdCls != Nil) {
-            static dispatch_once_t skProdOnce;
-            dispatch_once(&skProdOnce, ^{
-                pt_compat_swizzle_instance_if_defined(skProdCls,
-                                                      sel_registerName("start"),
-                                                      @selector(pm_ptc_sk_productsRequestStart));
-                pt_compat_swizzle_instance_if_defined(skProdCls,
-                                                      sel_registerName("_start"),
-                                                      @selector(pm_ptc_sk_productsRequestPrivateStart));
-                atomic_store_explicit(&s_sk_prod_done, true, memory_order_release);
-            });
-        }
-    }
-
-    static _Atomic bool s_sk_review_done = false;
-    if (!atomic_load_explicit(&s_sk_review_done, memory_order_acquire)) {
-        Class skReviewCls = objc_getClass("SKStoreReviewController");
-        if (skReviewCls != Nil) {
-            static dispatch_once_t skReviewOnce;
-            dispatch_once(&skReviewOnce, ^{
-                pt_compat_swizzle_class_if_defined(skReviewCls,
-                                                   sel_registerName("requestReview"),
-                                                   @selector(pm_ptc_sk_requestReview));
-                pt_compat_swizzle_class_if_defined(skReviewCls,
-                                                   sel_registerName("requestReviewInScene:"),
-                                                   @selector(pm_ptc_sk_requestReviewInScene:));
-                atomic_store_explicit(&s_sk_review_done, true, memory_order_release);
-            });
-        }
-    }
-
-    static _Atomic bool s_sk_overlay_done = false;
-    if (!atomic_load_explicit(&s_sk_overlay_done, memory_order_acquire)) {
-        Class skOverlayCls = objc_getClass("SKOverlay");
-        if (skOverlayCls != Nil) {
-            static dispatch_once_t skOverlayOnce;
-            dispatch_once(&skOverlayOnce, ^{
-                pt_compat_swizzle_instance_if_defined(skOverlayCls,
-                                                      sel_registerName("presentInScene:"),
-                                                      @selector(pm_ptc_sk_overlayPresentInScene:));
-                atomic_store_explicit(&s_sk_overlay_done, true, memory_order_release);
-            });
-        }
-    }
-
-    static _Atomic bool s_ac_auth_done = false;
-    if (!atomic_load_explicit(&s_ac_auth_done, memory_order_acquire)) {
-        Class acAuthCls = objc_getClass("ACActivityAuthorization");
-        if (acAuthCls != Nil) {
-            static dispatch_once_t acAuthOnce;
-            dispatch_once(&acAuthOnce, ^{
-                pt_compat_swizzle_instance_if_defined(acAuthCls,
-                                                      sel_registerName("areActivitiesEnabledForBundleId:"),
-                                                      @selector(pm_ptc_ac_authAreActivitiesEnabledForBundleId:));
-                pt_compat_swizzle_instance_if_defined(acAuthCls,
-                                                      sel_registerName("areFrequentPushesEnabledForBundleId:"),
-                                                      @selector(pm_ptc_ac_authAreFrequentPushesEnabledForBundleId:));
-                pt_compat_swizzle_instance_if_defined(acAuthCls,
-                                                      sel_registerName("setActivitiesEnabled:forBundleId:"),
-                                                      @selector(pm_ptc_ac_authSetActivitiesEnabled:forBundleId:));
-                pt_compat_swizzle_instance_if_defined(acAuthCls,
-                                                      sel_registerName("setActivitiesEnabled:forBundleId:source:"),
-                                                      @selector(pm_ptc_ac_authSetActivitiesEnabled:forBundleId:source:));
-                atomic_store_explicit(&s_ac_auth_done, true, memory_order_release);
-            });
-        }
-    }
-
-    static _Atomic bool s_ac_swift_auth_done = false;
-    if (!atomic_load_explicit(&s_ac_swift_auth_done, memory_order_acquire)) {
-        Class acSwiftAuthCls = objc_getClass("_TtC11ActivityKit21ActivityAuthorization");
-        if (acSwiftAuthCls != Nil) {
-            static dispatch_once_t acSwiftAuthOnce;
-            dispatch_once(&acSwiftAuthOnce, ^{
-                pt_compat_swizzle_instance_if_defined(acSwiftAuthCls,
-                                                      sel_registerName("areActivitiesEnabledForBundleId:"),
-                                                      @selector(pm_ptc_ac_swiftAuthAreActivitiesEnabledForBundleId:));
-                pt_compat_swizzle_instance_if_defined(acSwiftAuthCls,
-                                                      sel_registerName("areFrequentPushesEnabledFor:"),
-                                                      @selector(pm_ptc_ac_swiftAuthAreFrequentPushesEnabledFor:));
-                pt_compat_swizzle_instance_if_defined(acSwiftAuthCls,
-                                                      sel_registerName("setActivitiesWithEnabled:forBundleId:error:"),
-                                                      @selector(pm_ptc_ac_swiftAuthSetActivitiesWithEnabled:forBundleId:error:));
-                pt_compat_swizzle_instance_if_defined(acSwiftAuthCls,
-                                                      sel_registerName("setActivitiesWithEnabled:for:source:error:"),
-                                                      @selector(pm_ptc_ac_swiftAuthSetActivitiesWithEnabled:for:source:error:));
-                pt_compat_swizzle_instance_if_defined(acSwiftAuthCls,
-                                                      sel_registerName("setFrequentPushesWithEnabled:for:error:"),
-                                                      @selector(pm_ptc_ac_swiftAuthSetFrequentPushesWithEnabled:for:error:));
-                atomic_store_explicit(&s_ac_swift_auth_done, true, memory_order_release);
-            });
-        }
-    }
-
-    static _Atomic bool s_ac_center_done = false;
-    if (!atomic_load_explicit(&s_ac_center_done, memory_order_acquire)) {
-        Class acCenterCls = objc_getClass("ACActivityCenter");
-        if (acCenterCls != Nil) {
-            static dispatch_once_t acCenterOnce;
-            dispatch_once(&acCenterOnce, ^{
-                pt_compat_swizzle_instance_if_defined(acCenterCls,
-                                                      sel_registerName("areActivitiesEnabled"),
-                                                      @selector(pm_ptc_ac_centerAreActivitiesEnabled));
-                pt_compat_swizzle_instance_if_defined(acCenterCls,
-                                                      sel_registerName("isActivityActive:"),
-                                                      @selector(pm_ptc_ac_centerIsActivityActive:));
-                pt_compat_swizzle_instance_if_defined(acCenterCls,
-                                                      sel_registerName("endActivity:"),
-                                                      @selector(pm_ptc_ac_centerEndActivity:));
-                pt_compat_swizzle_instance_if_defined(acCenterCls,
-                                                      sel_registerName("disableActivitiesWithBundleIdentifier:"),
-                                                      @selector(pm_ptc_ac_centerDisableActivitiesWithBundleIdentifier:));
-                pt_compat_swizzle_instance_if_defined(acCenterCls,
-                                                      sel_registerName("observeDescriptorsWithHandler:"),
-                                                      @selector(pm_ptc_ac_centerObserveDescriptorsWithHandler:));
-                pt_compat_swizzle_instance_if_defined(acCenterCls,
-                                                      sel_registerName("observeContentUpdatesWithHandler:"),
-                                                      @selector(pm_ptc_ac_centerObserveContentUpdatesWithHandler:));
-                pt_compat_swizzle_instance_if_defined(acCenterCls,
-                                                      sel_registerName("observeActivitiesExceedingReducedPushBudgetWithHandler:"),
-                                                      @selector(pm_ptc_ac_centerObserveBudgetWithHandler:));
-                atomic_store_explicit(&s_ac_center_done, true, memory_order_release);
-            });
-        }
-    }
-
-    static _Atomic bool s_ac_swift_center_done = false;
-    if (!atomic_load_explicit(&s_ac_swift_center_done, memory_order_acquire)) {
-        Class acSwiftCenterCls = objc_getClass("_TtC11ActivityKit24ActivityCenterObjcBridge");
-        if (acSwiftCenterCls != Nil) {
-            static dispatch_once_t acSwiftCenterOnce;
-            dispatch_once(&acSwiftCenterOnce, ^{
-                pt_compat_swizzle_instance_if_defined(acSwiftCenterCls,
-                                                      sel_registerName("areActivitiesEnabled"),
-                                                      @selector(pm_ptc_ac_swiftCenterAreActivitiesEnabled));
-                pt_compat_swizzle_instance_if_defined(acSwiftCenterCls,
-                                                      sel_registerName("isActivityActiveWithIdentifier:"),
-                                                      @selector(pm_ptc_ac_swiftCenterIsActivityActiveWithIdentifier:));
-                pt_compat_swizzle_instance_if_defined(acSwiftCenterCls,
-                                                      sel_registerName("endActivity:"),
-                                                      @selector(pm_ptc_ac_swiftCenterEndActivity:));
-                pt_compat_swizzle_instance_if_defined(acSwiftCenterCls,
-                                                      sel_registerName("disableActivitiesWithBundleIdentifier:"),
-                                                      @selector(pm_ptc_ac_swiftCenterDisableActivitiesWithBundleIdentifier:));
-                pt_compat_swizzle_instance_if_defined(acSwiftCenterCls,
-                                                      sel_registerName("observeDescriptorsWithHandler:"),
-                                                      @selector(pm_ptc_ac_swiftCenterObserveDescriptorsWithHandler:));
-                pt_compat_swizzle_instance_if_defined(acSwiftCenterCls,
-                                                      sel_registerName("observeActivityContentUpdatesWithHandler:"),
-                                                      @selector(pm_ptc_ac_swiftCenterObserveContentUpdatesWithHandler:));
-                pt_compat_swizzle_instance_if_defined(acSwiftCenterCls,
-                                                      sel_registerName("observeActivitiesExceedingReducedPushBudgetWithHandler:"),
-                                                      @selector(pm_ptc_ac_swiftCenterObserveBudgetWithHandler:));
-                atomic_store_explicit(&s_ac_swift_center_done, true, memory_order_release);
-            });
-        }
-    }
+    static const ps_dynamic_hook_spec_t kGKSpecs[] = {
+        PS_HOOK_SPEC_INST("isAuthenticated", "pm_ptc_gk_isAuthenticated"),
+        PS_HOOK_SPEC_INST("setAuthenticateHandler:", "pm_ptc_gk_setAuthenticateHandler:"),
+        PS_HOOK_SPEC_INST("authenticateHandler", "pm_ptc_gk_authenticateHandler"),
+        PS_HOOK_SPEC_INST("fetchItemsForIdentityVerificationSignature:", "pm_ptc_gk_fetchItemsForIdentityVerificationSignature:"),
+        PS_HOOK_SPEC_INST("generateIdentityVerificationSignatureWithCompletionHandler:", "pm_ptc_gk_generateIdentityVerificationSignatureWithCompletionHandler:"),
+    };
+    static const ps_dynamic_hook_spec_t kASProvSpecs[] = {
+        PS_HOOK_SPEC_INST("getCredentialStateForUserID:completion:", "pm_ptc_as_getCredentialStateForUserID:completion:"),
+    };
+    static const ps_dynamic_hook_spec_t kASCtrlSpecs[] = {
+        PS_HOOK_SPEC_INST("performRequests", "pm_ptc_as_performRequests"),
+        PS_HOOK_SPEC_INST("performAutoFillAssistedRequests", "pm_ptc_as_performAutoFillAssistedRequests"),
+        PS_HOOK_SPEC_INST("performRequestsWithOptions:", "pm_ptc_as_performRequestsWithOptions:"),
+    };
+    static const ps_dynamic_hook_spec_t kSKQueueSpecs[] = {
+        PS_HOOK_SPEC_CLS("canMakePayments", "pm_ptc_sk_canMakePayments"),
+        PS_HOOK_SPEC_INST("addPayment:", "pm_ptc_sk_addPayment:"),
+    };
+    static const ps_dynamic_hook_spec_t kUIVCSpecs[] = {
+        PS_HOOK_SPEC_INST("presentViewController:animated:completion:", "pm_ptc_uivc_presentViewController:animated:completion:"),
+    };
+    static const ps_dynamic_hook_spec_t kSKReceiptSpecs[] = {
+        PS_HOOK_SPEC_INST("start", "pm_ptc_sk_receiptRefreshStart"),
+    };
+    static const ps_dynamic_hook_spec_t kUNSpecs[] = {
+        PS_HOOK_SPEC_CLS("currentNotificationCenter", "pm_ptc_un_currentNotificationCenter"),
+    };
+    static const char *const kUNHidden[] = { "PTCompatUNUserNotificationCenter", "PTCompatUNNotificationSettings" };
+    static const ps_dynamic_hook_spec_t kUIAppSpecs[] = {
+        PS_HOOK_SPEC_INST("registerForRemoteNotifications", "pm_ptc_app_registerForRemoteNotifications"),
+        PS_HOOK_SPEC_INST("openURL:options:completionHandler:", "pm_ptc_app_openURL:options:completionHandler:"),
+    };
+    static const ps_dynamic_hook_spec_t kPKPaySpecs[] = {
+        PS_HOOK_SPEC_CLS("canMakePayments", "pm_ptc_pkpay_canMakePayments"),
+        PS_HOOK_SPEC_CLS("canMakePaymentsUsingNetworks:", "pm_ptc_pkpay_canMakePaymentsUsingNetworks:"),
+        PS_HOOK_SPEC_CLS("canMakePaymentsUsingNetworks:capabilities:", "pm_ptc_pkpay_canMakePaymentsUsingNetworks:capabilities:"),
+        PS_HOOK_SPEC_INST("presentWithCompletion:", "pm_ptc_pkpay_presentWithCompletion:"),
+    };
+    static const ps_dynamic_hook_spec_t kPKVCSpecs[] = {
+        PS_HOOK_SPEC_CLS("canMakePayments", "pm_ptc_pkvc_canMakePayments"),
+        PS_HOOK_SPEC_CLS("canMakePaymentsUsingNetworks:", "pm_ptc_pkvc_canMakePaymentsUsingNetworks:"),
+        PS_HOOK_SPEC_CLS("canMakePaymentsUsingNetworks:capabilities:", "pm_ptc_pkvc_canMakePaymentsUsingNetworks:capabilities:"),
+    };
+    static const ps_dynamic_hook_spec_t kPKLibSpecs[] = {
+        PS_HOOK_SPEC_CLS("isPassLibraryAvailable", "pm_ptc_pklib_isPassLibraryAvailable"),
+    };
+    static const ps_dynamic_hook_spec_t kNEVPNSpecs[] = {
+        PS_HOOK_SPEC_INST("loadFromPreferencesWithCompletionHandler:", "pm_ptc_nevpn_loadFromPreferencesWithCompletionHandler:"),
+        PS_HOOK_SPEC_INST("saveToPreferencesWithCompletionHandler:", "pm_ptc_nevpn_saveToPreferencesWithCompletionHandler:"),
+        PS_HOOK_SPEC_INST("removeFromPreferencesWithCompletionHandler:", "pm_ptc_nevpn_removeFromPreferencesWithCompletionHandler:"),
+    };
+    static const ps_dynamic_hook_spec_t kNETunSpecs[] = {
+        PS_HOOK_SPEC_CLS("loadAllFromPreferencesWithCompletionHandler:", "pm_ptc_netun_loadAllFromPreferencesWithCompletionHandler:"),
+        PS_HOOK_SPEC_OWN_INST("loadFromPreferencesWithCompletionHandler:", "pm_ptc_netun_loadFromPreferencesWithCompletionHandler:"),
+    };
+    static const ps_dynamic_hook_spec_t kNEHotSpecs[] = {
+        PS_HOOK_SPEC_INST("applyConfiguration:completionHandler:", "pm_ptc_nehc_applyConfiguration:completionHandler:"),
+        PS_HOOK_SPEC_INST("getConfiguredSSIDsWithCompletionHandler:", "pm_ptc_nehc_getConfiguredSSIDsWithCompletionHandler:"),
+    };
+    static const ps_dynamic_hook_spec_t kHMSpecs[] = {
+        PS_HOOK_SPEC_INST("homes", "pm_ptc_hm_homes"),
+        PS_HOOK_SPEC_INST("primaryHome", "pm_ptc_hm_primaryHome"),
+        PS_HOOK_SPEC_INST("addHomeWithName:completionHandler:", "pm_ptc_hm_addHomeWithName:completionHandler:"),
+    };
+    static const ps_dynamic_hook_spec_t kNFCNdefSpecs[] = {
+        PS_HOOK_SPEC_CLS("readingAvailable", "pm_ptc_nfc_ndefReadingAvailable"),
+    };
+    static const ps_dynamic_hook_spec_t kNFCTagSpecs[] = {
+        PS_HOOK_SPEC_CLS("readingAvailable", "pm_ptc_nfc_tagReadingAvailable"),
+    };
+    static const ps_dynamic_hook_spec_t kNFCBaseSpecs[] = {
+        PS_HOOK_SPEC_CLS("readingAvailable", "pm_ptc_nfc_readerReadingAvailable"),
+        PS_HOOK_SPEC_INST("beginSession", "pm_ptc_nfc_beginSession"),
+    };
+    static const ps_dynamic_hook_spec_t kCXProvSpecs[] = {
+        PS_HOOK_SPEC_INST("reportNewIncomingCallWithUUID:update:completion:", "pm_ptc_cx_reportNewIncomingCallWithUUID:update:completion:"),
+    };
+    static const ps_dynamic_hook_spec_t kCXCtrlSpecs[] = {
+        PS_HOOK_SPEC_INST("requestTransaction:completion:", "pm_ptc_cx_requestTransaction:completion:"),
+        PS_HOOK_SPEC_INST("requestTransactionWithActions:completion:", "pm_ptc_cx_requestTransactionWithActions:completion:"),
+        PS_HOOK_SPEC_INST("requestTransactionWithAction:completion:", "pm_ptc_cx_requestTransactionWithAction:completion:"),
+    };
+    static const ps_dynamic_hook_spec_t kCHSSpecs[] = {
+        PS_HOOK_SPEC_INST("reloadTimeline", "pm_ptc_chs_reloadTimeline"),
+        PS_HOOK_SPEC_INST("reloadTimelineWithReason:", "pm_ptc_chs_reloadTimelineWithReason:"),
+        PS_HOOK_SPEC_INST("reloadTimelineBudgeted", "pm_ptc_chs_reloadTimelineBudgeted"),
+        PS_HOOK_SPEC_INST("reloadTimelineBudgetedWithReason:", "pm_ptc_chs_reloadTimelineBudgetedWithReason:"),
+    };
+    static const ps_dynamic_hook_spec_t kFOSpecs[] = {
+        PS_HOOK_SPEC_INST("requestAuthorizationForRecordIdentifier:completionHandler:", "pm_ptc_fo_requestAuthorizationForRecordIdentifier:completionHandler:"),
+        PS_HOOK_SPEC_INST("requestDataAccessAuthorizationForRecordIdentifier:completionHandler:", "pm_ptc_fo_requestDataAccessAuthorizationForRecordIdentifier:completionHandler:"),
+        PS_HOOK_SPEC_INST("requestInternalAuthorizationForMember:completionHandler:", "pm_ptc_fo_requestInternalAuthorizationForMember:completionHandler:"),
+        PS_HOOK_SPEC_INST("resetAuthorizationForRecordIdentifier:completionHandler:", "pm_ptc_fo_resetAuthorizationForRecordIdentifier:completionHandler:"),
+        PS_HOOK_SPEC_INST("resetDataAccessAuthorizationsWithCompletionHandler:", "pm_ptc_fo_resetDataAccessAuthorizationsWithCompletionHandler:"),
+        PS_HOOK_SPEC_INST("revokeAuthorizationForRecordIdentifier:completionHandler:", "pm_ptc_fo_revokeAuthorizationForRecordIdentifier:completionHandler:"),
+        PS_HOOK_SPEC_INST("revokeInternalAuthorizationWithCompletionHandler:", "pm_ptc_fo_revokeInternalAuthorizationWithCompletionHandler:"),
+    };
+    static const ps_dynamic_hook_spec_t kIDFASpecs[] = {
+        PS_HOOK_SPEC_INST("isAdvertisingTrackingEnabled", "pm_ptc_as_isAdvertisingTrackingEnabled"),
+        PS_HOOK_SPEC_INST("advertisingIdentifier", "pm_ptc_as_advertisingIdentifier"),
+    };
+    static const ps_dynamic_hook_spec_t kATTSpecs[] = {
+        PS_HOOK_SPEC_CLS("requestTrackingAuthorizationWithCompletionHandler:", "pm_ptc_att_requestTrackingAuthorizationWithCompletionHandler:"),
+        PS_HOOK_SPEC_CLS("trackingAuthorizationStatus", "pm_ptc_att_trackingAuthorizationStatus"),
+    };
+    static const ps_dynamic_hook_spec_t kSK2DelSpecs[] = {
+        PS_HOOK_SPEC_INST("handlePaymentSheetRequest:replyBlock:", "pm_ptc_sk2_delegateHandlePaymentSheetRequest:replyBlock:"),
+        PS_HOOK_SPEC_INST("handleEngagementRequest:replyBlock:", "pm_ptc_sk2_delegateHandleEngagementRequest:replyBlock:"),
+    };
+    static const ps_dynamic_hook_spec_t kSK2SheetSpecs[] = {
+        PS_HOOK_SPEC_INST("handlePaymentSheetRequest:reply:", "pm_ptc_sk2_sheetControllerHandleRequest:reply:"),
+    };
+    static const ps_dynamic_hook_spec_t kSK2HelperSpecs[] = {
+        PS_HOOK_SPEC_CLS("connectInWindow:completionHandler:", "pm_ptc_sk2_macHelperConnectInWindow:completionHandler:"),
+    };
+    static const ps_dynamic_hook_spec_t kSKProdSpecs[] = {
+        PS_HOOK_SPEC_INST("start", "pm_ptc_sk_productsRequestStart"),
+        PS_HOOK_SPEC_INST("_start", "pm_ptc_sk_productsRequestPrivateStart"),
+    };
+    static const ps_dynamic_hook_spec_t kSKReviewSpecs[] = {
+        PS_HOOK_SPEC_CLS("requestReview", "pm_ptc_sk_requestReview"),
+        PS_HOOK_SPEC_CLS("requestReviewInScene:", "pm_ptc_sk_requestReviewInScene:"),
+    };
+    static const ps_dynamic_hook_spec_t kSKOverlaySpecs[] = {
+        PS_HOOK_SPEC_INST("presentInScene:", "pm_ptc_sk_overlayPresentInScene:"),
+    };
+    static const ps_dynamic_hook_spec_t kACAuthSpecs[] = {
+        PS_HOOK_SPEC_INST("areActivitiesEnabledForBundleId:", "pm_ptc_ac_authAreActivitiesEnabledForBundleId:"),
+        PS_HOOK_SPEC_INST("areFrequentPushesEnabledForBundleId:", "pm_ptc_ac_authAreFrequentPushesEnabledForBundleId:"),
+        PS_HOOK_SPEC_INST("setActivitiesEnabled:forBundleId:", "pm_ptc_ac_authSetActivitiesEnabled:forBundleId:"),
+        PS_HOOK_SPEC_INST("setActivitiesEnabled:forBundleId:source:", "pm_ptc_ac_authSetActivitiesEnabled:forBundleId:source:"),
+    };
+    static const ps_dynamic_hook_spec_t kACSwiftAuthSpecs[] = {
+        PS_HOOK_SPEC_INST("areActivitiesEnabledForBundleId:", "pm_ptc_ac_swiftAuthAreActivitiesEnabledForBundleId:"),
+        PS_HOOK_SPEC_INST("areFrequentPushesEnabledFor:", "pm_ptc_ac_swiftAuthAreFrequentPushesEnabledFor:"),
+        PS_HOOK_SPEC_INST("setActivitiesWithEnabled:forBundleId:error:", "pm_ptc_ac_swiftAuthSetActivitiesWithEnabled:forBundleId:error:"),
+        PS_HOOK_SPEC_INST("setActivitiesWithEnabled:for:source:error:", "pm_ptc_ac_swiftAuthSetActivitiesWithEnabled:for:source:error:"),
+        PS_HOOK_SPEC_INST("setFrequentPushesWithEnabled:for:error:", "pm_ptc_ac_swiftAuthSetFrequentPushesWithEnabled:for:error:"),
+    };
+    static const ps_dynamic_hook_spec_t kACCenterSpecs[] = {
+        PS_HOOK_SPEC_INST("areActivitiesEnabled", "pm_ptc_ac_centerAreActivitiesEnabled"),
+        PS_HOOK_SPEC_INST("isActivityActive:", "pm_ptc_ac_centerIsActivityActive:"),
+        PS_HOOK_SPEC_INST("endActivity:", "pm_ptc_ac_centerEndActivity:"),
+        PS_HOOK_SPEC_INST("disableActivitiesWithBundleIdentifier:", "pm_ptc_ac_centerDisableActivitiesWithBundleIdentifier:"),
+        PS_HOOK_SPEC_INST("observeDescriptorsWithHandler:", "pm_ptc_ac_centerObserveDescriptorsWithHandler:"),
+        PS_HOOK_SPEC_INST("observeContentUpdatesWithHandler:", "pm_ptc_ac_centerObserveContentUpdatesWithHandler:"),
+        PS_HOOK_SPEC_INST("observeActivitiesExceedingReducedPushBudgetWithHandler:", "pm_ptc_ac_centerObserveBudgetWithHandler:"),
+    };
+    static const ps_dynamic_hook_spec_t kACSwiftCenterSpecs[] = {
+        PS_HOOK_SPEC_INST("areActivitiesEnabled", "pm_ptc_ac_swiftCenterAreActivitiesEnabled"),
+        PS_HOOK_SPEC_INST("isActivityActiveWithIdentifier:", "pm_ptc_ac_swiftCenterIsActivityActiveWithIdentifier:"),
+        PS_HOOK_SPEC_INST("endActivity:", "pm_ptc_ac_swiftCenterEndActivity:"),
+        PS_HOOK_SPEC_INST("disableActivitiesWithBundleIdentifier:", "pm_ptc_ac_swiftCenterDisableActivitiesWithBundleIdentifier:"),
+        PS_HOOK_SPEC_INST("observeDescriptorsWithHandler:", "pm_ptc_ac_swiftCenterObserveDescriptorsWithHandler:"),
+        PS_HOOK_SPEC_INST("observeActivityContentUpdatesWithHandler:", "pm_ptc_ac_swiftCenterObserveContentUpdatesWithHandler:"),
+        PS_HOOK_SPEC_INST("observeActivitiesExceedingReducedPushBudgetWithHandler:", "pm_ptc_ac_swiftCenterObserveBudgetWithHandler:"),
+    };
+    static ps_dynamic_hook_group_t s_groups[] = {
+        PS_HOOK_GROUP("GKLocalPlayer", kGKSpecs),
+        PS_HOOK_GROUP("ASAuthorizationAppleIDProvider", kASProvSpecs),
+        PS_HOOK_GROUP("ASAuthorizationController", kASCtrlSpecs),
+        PS_HOOK_GROUP("SKPaymentQueue", kSKQueueSpecs),
+        PS_HOOK_GROUP("UIViewController", kUIVCSpecs),
+        PS_HOOK_GROUP("SKReceiptRefreshRequest", kSKReceiptSpecs),
+        PS_HOOK_GROUP_HIDDEN("UNUserNotificationCenter", kUNSpecs, kUNHidden),
+        PS_HOOK_GROUP("UIApplication", kUIAppSpecs),
+        PS_HOOK_GROUP("PKPaymentAuthorizationController", kPKPaySpecs),
+        PS_HOOK_GROUP("PKPaymentAuthorizationViewController", kPKVCSpecs),
+        PS_HOOK_GROUP("PKPassLibrary", kPKLibSpecs),
+        PS_HOOK_GROUP("NEVPNManager", kNEVPNSpecs),
+        PS_HOOK_GROUP("NETunnelProviderManager", kNETunSpecs),
+        PS_HOOK_GROUP("NEHotspotConfigurationManager", kNEHotSpecs),
+        PS_HOOK_GROUP("HMHomeManager", kHMSpecs),
+        PS_HOOK_GROUP("NFCNDEFReaderSession", kNFCNdefSpecs),
+        PS_HOOK_GROUP("NFCTagReaderSession", kNFCTagSpecs),
+        PS_HOOK_GROUP("NFCReaderSession", kNFCBaseSpecs),
+        PS_HOOK_GROUP("CXProvider", kCXProvSpecs),
+        PS_HOOK_GROUP("CXCallController", kCXCtrlSpecs),
+        PS_HOOK_GROUP("CHSTimelineController", kCHSSpecs),
+        PS_HOOK_GROUP("FOAuthorizationCenter", kFOSpecs),
+        PS_HOOK_GROUP("ASIdentifierManager", kIDFASpecs),
+        PS_HOOK_GROUP("ATTrackingManager", kATTSpecs),
+        PS_HOOK_GROUP("StoreKit.StoreKitPaymentDelegate", kSK2DelSpecs),
+        PS_HOOK_GROUP("SKUIPaymentSheetController", kSK2SheetSpecs),
+        PS_HOOK_GROUP("StorePaymentSheetMacHelper", kSK2HelperSpecs),
+        PS_HOOK_GROUP("SKProductsRequest", kSKProdSpecs),
+        PS_HOOK_GROUP("SKStoreReviewController", kSKReviewSpecs),
+        PS_HOOK_GROUP("SKOverlay", kSKOverlaySpecs),
+        PS_HOOK_GROUP("ACActivityAuthorization", kACAuthSpecs),
+        PS_HOOK_GROUP("_TtC11ActivityKit21ActivityAuthorization", kACSwiftAuthSpecs),
+        PS_HOOK_GROUP("ACActivityCenter", kACCenterSpecs),
+        PS_HOOK_GROUP("_TtC11ActivityKit24ActivityCenterObjcBridge", kACSwiftCenterSpecs),
+    };
+    ps_install_dynamic_hook_groups(s_groups, PS_ARRAY_COUNT(s_groups));
 }

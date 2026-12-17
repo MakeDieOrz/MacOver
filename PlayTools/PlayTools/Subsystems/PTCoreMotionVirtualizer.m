@@ -9,16 +9,49 @@
 #import <CoreMotion/CoreMotion.h>
 #include <math.h>
 
+typedef NS_ENUM(NSUInteger, ps_cm_channel_t) {
+    PS_CM_CH_ACCEL = 0,
+    PS_CM_CH_GYRO = 1,
+    PS_CM_CH_MAG = 2,
+    PS_CM_CH_DM = 3,
+    PS_CM_CH_COUNT = 4
+};
+
+__attribute__((visibility("hidden")))
+@interface PSVirtualMotionChannel : NSObject {
+@public
+    BOOL _active;
+    uint64_t _gen;
+    double _lastMonoSec;
+    id _lastSample;
+    dispatch_source_t _timer;
+}
+- (void)cancelTimer;
+- (void)stopAndReset;
+@end
+
+@implementation PSVirtualMotionChannel
+- (void)cancelTimer {
+    if (_timer != nil) {
+        dispatch_source_cancel(_timer);
+        _timer = nil;
+    }
+}
+- (void)stopAndReset {
+    _active = NO;
+    _gen++;
+    _lastMonoSec = 0.0;
+    _lastSample = nil;
+    [self cancelTimer];
+}
+- (void)dealloc {
+    [self cancelTimer];
+}
+@end
+
 __attribute__((visibility("hidden")))
 @interface PSVirtualMotionState : NSObject
-@property (nonatomic, assign) BOOL accelActive;
-@property (nonatomic, assign) BOOL gyroActive;
-@property (nonatomic, assign) BOOL magActive;
-@property (nonatomic, assign) BOOL dmActive;
-@property (nonatomic, assign) uint64_t accelGen;
-@property (nonatomic, assign) uint64_t gyroGen;
-@property (nonatomic, assign) uint64_t magGen;
-@property (nonatomic, assign) uint64_t dmGen;
+@property (nonatomic, strong) NSArray<PSVirtualMotionChannel *> *channels;
 @property (nonatomic, assign) BOOL hasExplicitMagUpdateInterval;
 @property (nonatomic, assign) NSTimeInterval explicitMagUpdateInterval;
 @property (nonatomic, assign) CMAttitudeReferenceFrame dmReferenceFrame;
@@ -28,18 +61,7 @@ __attribute__((visibility("hidden")))
 @property (nonatomic, assign) uint64_t rngState;
 @property (nonatomic, assign) CMRotationRate simOmega;
 @property (nonatomic, assign) CMAcceleration simUserAccel;
-@property (nonatomic, strong) id lastAccelSample;
-@property (nonatomic, assign) double lastAccelMonoSec;
-@property (nonatomic, strong) id lastGyroSample;
-@property (nonatomic, assign) double lastGyroMonoSec;
-@property (nonatomic, strong) id lastMagSample;
-@property (nonatomic, assign) double lastMagMonoSec;
-@property (nonatomic, strong) id lastDMSample;
-@property (nonatomic, assign) double lastDMMonoSec;
-@property (nonatomic, strong) dispatch_source_t accelTimer;
-@property (nonatomic, strong) dispatch_source_t gyroTimer;
-@property (nonatomic, strong) dispatch_source_t magTimer;
-@property (nonatomic, strong) dispatch_source_t dmTimer;
+- (PSVirtualMotionChannel *)channel:(ps_cm_channel_t)ch;
 @end
 
 @implementation PSVirtualMotionState
@@ -49,14 +71,17 @@ __attribute__((visibility("hidden")))
         uint64_t seed = 0;
         arc4random_buf(&seed, sizeof(seed));
         _rngState = (seed != 0) ? seed : 0xA0761D6478BD642FULL;
+        _channels = @[
+            [[PSVirtualMotionChannel alloc] init],
+            [[PSVirtualMotionChannel alloc] init],
+            [[PSVirtualMotionChannel alloc] init],
+            [[PSVirtualMotionChannel alloc] init],
+        ];
     }
     return self;
 }
-- (void)dealloc {
-    if (_accelTimer) { dispatch_source_cancel(_accelTimer); _accelTimer = nil; }
-    if (_gyroTimer) { dispatch_source_cancel(_gyroTimer); _gyroTimer = nil; }
-    if (_magTimer) { dispatch_source_cancel(_magTimer); _magTimer = nil; }
-    if (_dmTimer) { dispatch_source_cancel(_dmTimer); _dmTimer = nil; }
+- (PSVirtualMotionChannel *)channel:(ps_cm_channel_t)ch {
+    return (ch < PS_CM_CH_COUNT) ? _channels[ch] : _channels[0];
 }
 @end
 
@@ -107,41 +132,46 @@ static BOOL s_ps_cm_has_real_cont_ts_offset = NO;
 static double s_ps_cm_real_cont_ts_offset = 0.0;
 static double s_ps_cm_last_virtual_ts = 0.0;
 
+typedef enum {
+    PT_CM_SLOT_TIMESTAMP = 0,
+    PT_CM_SLOT_CONT_TS,
+    PT_CM_SLOT_COPY,
+    PT_CM_SLOT_ENCODE,
+    PT_CM_SLOT_DESC,
+    PT_CM_SLOT_ISEQUAL,
+    PT_CM_SLOT_ACCEL,
+    PT_CM_SLOT_ROT,
+    PT_CM_SLOT_MAG,
+    PT_CM_SLOT_ATT_ROLL,
+    PT_CM_SLOT_ATT_PITCH,
+    PT_CM_SLOT_ATT_YAW,
+    PT_CM_SLOT_ATT_QUAT,
+    PT_CM_SLOT_ATT_MAT,
+    PT_CM_SLOT_ATT_MUL,
+    PT_CM_SLOT_DM_ATTITUDE,
+    PT_CM_SLOT_DM_GRAVITY,
+    PT_CM_SLOT_DM_USER_ACCEL,
+    PT_CM_SLOT_DM_MAG,
+    PT_CM_SLOT_DM_HEADING,
+    PT_CM_SLOT_DM_HEADING_ACC,
+    PT_CM_SLOT_DM_SENSOR_LOC,
+    PT_CM_SLOT_DM_IS_INIT,
+    PT_CM_SLOT_ALT_REL,
+    PT_CM_SLOT_ALT_PRESS,
+    PT_CM_SLOT_PED_START_DATE,
+    PT_CM_SLOT_PED_END_DATE,
+    PT_CM_SLOT_PED_STEPS,
+    PT_CM_SLOT_PED_DIST,
+    PT_CM_SLOT_PED_FLOORS_ASC,
+    PT_CM_SLOT_PED_FLOORS_DESC,
+    PT_CM_SLOT_PED_CUR_PACE,
+    PT_CM_SLOT_PED_CUR_CADENCE,
+    PT_CM_SLOT_PED_AVG_PACE,
+    PT_CM_IMP_SLOT_COUNT
+} pt_cm_imp_slot_t;
+
 static os_unfair_lock s_cm_swizzle_lock = OS_UNFAIR_LOCK_INIT;
-static CFMutableDictionaryRef s_cm_orig_timestamp_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_cont_ts_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_copy_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_encode_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_desc_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_isEqual_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_accel_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_rot_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_mag_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_att_roll_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_att_pitch_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_att_yaw_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_att_quat_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_att_mat_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_att_mul_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_dm_attitude_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_dm_gravity_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_dm_userAccel_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_dm_mag_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_dm_heading_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_dm_headingAcc_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_dm_sensorLoc_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_dm_isInit_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_alt_rel_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_alt_press_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_ped_startDate_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_ped_endDate_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_ped_steps_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_ped_dist_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_ped_floorsAsc_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_ped_floorsDesc_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_ped_curPace_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_ped_curCadence_imps = NULL;
-static CFMutableDictionaryRef s_cm_orig_ped_avgPace_imps = NULL;
+static CFMutableDictionaryRef s_cm_orig_imps[PT_CM_IMP_SLOT_COUNT] = { NULL };
 
 __attribute__((visibility("hidden")))
 @interface PSVirtualAttitudePayload : NSObject {
@@ -215,25 +245,26 @@ __attribute__((visibility("hidden")))
 @implementation PSVirtualPedometerPayload
 @end
 
-static PSVirtualPedometerState *ps_pedometer_state(id ped, BOOL createIfMissing) {
-    if (ped == nil) {
+static id ps_cm_assoc_state(id obj, const void *key, Class stateCls, BOOL createIfMissing) {
+    if (obj == nil) {
         return nil;
     }
-    @synchronized (ped) {
-        PSVirtualPedometerState *st = objc_getAssociatedObject(ped, &kPSPedometerStateAssocKey);
+    @synchronized (obj) {
+        id st = objc_getAssociatedObject(obj, key);
         if (st == nil && createIfMissing) {
-            st = [[PSVirtualPedometerState alloc] init];
-            objc_setAssociatedObject(ped, &kPSPedometerStateAssocKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            st = [[stateCls alloc] init];
+            objc_setAssociatedObject(obj, key, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         return st;
     }
 }
 
+static inline PSVirtualPedometerState *ps_pedometer_state(id ped, BOOL createIfMissing) {
+    return ps_cm_assoc_state(ped, &kPSPedometerStateAssocKey, [PSVirtualPedometerState class], createIfMissing);
+}
+
 static PSVirtualPedometerPayload *ps_pedometer_payload(id data) {
-    if (data == nil) {
-        return nil;
-    }
-    return objc_getAssociatedObject(data, &kPSPedometerPayloadKey);
+    return (data != nil) ? objc_getAssociatedObject(data, &kPSPedometerPayloadKey) : nil;
 }
 
 static BOOL ps_cm_ref_frame_has_north(CMAttitudeReferenceFrame frame) {
@@ -247,32 +278,12 @@ static BOOL ps_cm_ref_frame_has_calibrated_mag(CMAttitudeReferenceFrame frame) {
                      CMAttitudeReferenceFrameXTrueNorthZVertical)) != 0;
 }
 
-static PSVirtualMotionState *ps_motion_state(id mgr, BOOL createIfMissing) {
-    if (mgr == nil) {
-        return nil;
-    }
-    @synchronized (mgr) {
-        PSVirtualMotionState *st = objc_getAssociatedObject(mgr, &kPSMotionStateAssocKey);
-        if (st == nil && createIfMissing) {
-            st = [[PSVirtualMotionState alloc] init];
-            objc_setAssociatedObject(mgr, &kPSMotionStateAssocKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        return st;
-    }
+static inline PSVirtualMotionState *ps_motion_state(id mgr, BOOL createIfMissing) {
+    return ps_cm_assoc_state(mgr, &kPSMotionStateAssocKey, [PSVirtualMotionState class], createIfMissing);
 }
 
-static PSVirtualAltimeterState *ps_altimeter_state(id alt, BOOL createIfMissing) {
-    if (alt == nil) {
-        return nil;
-    }
-    @synchronized (alt) {
-        PSVirtualAltimeterState *st = objc_getAssociatedObject(alt, &kPSAltimeterStateAssocKey);
-        if (st == nil && createIfMissing) {
-            st = [[PSVirtualAltimeterState alloc] init];
-            objc_setAssociatedObject(alt, &kPSAltimeterStateAssocKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        return st;
-    }
+static inline PSVirtualAltimeterState *ps_altimeter_state(id alt, BOOL createIfMissing) {
+    return ps_cm_assoc_state(alt, &kPSAltimeterStateAssocKey, [PSVirtualAltimeterState class], createIfMissing);
 }
 
 typedef struct {
@@ -455,6 +466,17 @@ static void ps_cm_observe_real_sample(id sample) {
     }
 }
 
+static CMRotationMatrix ps_cm_rotmat_from_quat(CMQuaternion q) {
+    double xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+    double xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+    double xw = q.x * q.w, yw = q.y * q.w, zw = q.z * q.w;
+    return (CMRotationMatrix){
+        .m11 = 1.0 - 2.0 * (yy + zz), .m12 = 2.0 * (xy - zw), .m13 = 2.0 * (xz + yw),
+        .m21 = 2.0 * (xy + zw),       .m22 = 1.0 - 2.0 * (xx + zz), .m23 = 2.0 * (yz - xw),
+        .m31 = 2.0 * (xz - yw),       .m32 = 2.0 * (yz + xw),       .m33 = 1.0 - 2.0 * (xx + yy)
+    };
+}
+
 static void ps_attitude_update_from_quaternion_locked(PSVirtualAttitudePayload *att, CMQuaternion q) {
     double normSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
     if (!isfinite(normSq) || normSq <= 1e-18) {
@@ -468,27 +490,7 @@ static void ps_attitude_update_from_quaternion_locked(PSVirtualAttitudePayload *
     q.w *= invNorm;
     att->_quaternion = q;
 
-    double xx = q.x * q.x;
-    double yy = q.y * q.y;
-    double zz = q.z * q.z;
-    double xy = q.x * q.y;
-    double xz = q.x * q.z;
-    double yz = q.y * q.z;
-    double xw = q.x * q.w;
-    double yw = q.y * q.w;
-    double zw = q.z * q.w;
-
-    CMRotationMatrix m = {
-        .m11 = 1.0 - 2.0 * (yy + zz),
-        .m12 = 2.0 * (xy - zw),
-        .m13 = 2.0 * (xz + yw),
-        .m21 = 2.0 * (xy + zw),
-        .m22 = 1.0 - 2.0 * (xx + zz),
-        .m23 = 2.0 * (yz - xw),
-        .m31 = 2.0 * (xz - yw),
-        .m32 = 2.0 * (yz + xw),
-        .m33 = 1.0 - 2.0 * (xx + yy)
-    };
+    CMRotationMatrix m = ps_cm_rotmat_from_quat(q);
     att->_rotationMatrix = m;
     double clampedSinPitch = fmax(-1.0, fmin(1.0, m.m32));
     att->_pitch = asin(clampedSinPitch);
@@ -646,12 +648,10 @@ static PSVirtualMotionSamplePayload *ps_make_initialized_motion_payload_for_stat
     }
 
     // Derive body-frame gravity, magnetic field, and Euler yaw from the coupled quaternion
-    double xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
-    double xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
-    double xw = q.x * q.w, yw = q.y * q.w, zw = q.z * q.w;
-    double m11 = 1.0 - 2.0 * (yy + zz), m12 = 2.0 * (xy - zw), m13 = 2.0 * (xz + yw);
-    double m21 = 2.0 * (xy + zw), m22 = 1.0 - 2.0 * (xx + zz), m23 = 2.0 * (yz - xw);
-    double m31 = 2.0 * (xz - yw), m32 = 2.0 * (yz + xw), m33 = 1.0 - 2.0 * (xx + yy);
+    CMRotationMatrix rot = ps_cm_rotmat_from_quat(q);
+    double m11 = rot.m11, m12 = rot.m12, m13 = rot.m13;
+    double m21 = rot.m21, m22 = rot.m22, m23 = rot.m23;
+    double m31 = rot.m31, m32 = rot.m32, m33 = rot.m33;
 
     payload->_gravity = (CMAcceleration){ .x = -m31, .y = -m32, .z = -m33 };
     payload->_userAcceleration = userAcc;
@@ -904,6 +904,255 @@ static BOOL ps_cm_vec3_close(double ax, double ay, double az,
     return (fabs(ax - bx) < tol && fabs(ay - by) < tol && fabs(az - bz) < tol);
 }
 
+static double ps_cm_sample_timestamp_value(id sample) {
+    PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(sample, NO);
+    if (payload == nil) {
+        return 0.0;
+    }
+    os_unfair_lock_lock(&payload->_lock);
+    if (!payload->_hasTimestamp) {
+        payload->_timestamp = ps_cm_next_virtual_timestamp();
+        payload->_hasTimestamp = YES;
+    }
+    double ts = payload->_timestamp;
+    os_unfair_lock_unlock(&payload->_lock);
+    return ts;
+}
+
+static BOOL ps_cm_equal_timestamps(id a, id b) {
+    return fabs(ps_cm_effective_sample_timestamp(a) - ps_cm_effective_sample_timestamp(b)) < 1e-9;
+}
+
+#define PS_CM_CALL_ORIG_0(slot, retType, selExpr, fallbackVal) \
+    { \
+        BOOL pushed = NO; \
+        IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_imps[(slot)], self, &pushed); \
+        if (origIMP != NULL) { \
+            @try { \
+                return ((retType (*)(id, SEL))origIMP)(self, (selExpr)); \
+            } @finally { \
+                ps_pop_orig_imp_frame(pushed); \
+            } \
+        } \
+        return (fallbackVal); \
+    }
+
+static NSTimeInterval ps_cm_read_timestamp(id self,
+                                           pt_cm_imp_slot_t slot,
+                                           SEL origSel,
+                                           BOOL isContinuous,
+                                           const void *caller) {
+    if (ps_motion_sample_payload(self, NO) != nil) {
+        return ps_cm_sample_timestamp_value(self);
+    }
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_imps[slot], self, &pushed);
+    NSTimeInterval orig = 0.0;
+    if (origIMP != NULL) {
+        @try {
+            orig = ((NSTimeInterval (*)(id, SEL))origIMP)(self, origSel);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller)) {
+        return ps_cm_aligned_real_timestamp(self, orig, isContinuous);
+    }
+    return orig;
+}
+
+static double ps_cm_read_dm_heading(id self,
+                                    pt_cm_imp_slot_t slot,
+                                    SEL origSel,
+                                    BOOL isAccuracy,
+                                    const void *caller) {
+    PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(self, NO);
+    if (payload != nil) {
+        return isAccuracy ? payload->_headingAccuracy : payload->_heading;
+    }
+    NSNumber *refNum = objc_getAssociatedObject(self, &kPSMotionSampleRefFrameKey);
+    if (refNum != nil &&
+        !ps_cm_ref_frame_has_north((CMAttitudeReferenceFrame)refNum.unsignedIntegerValue) &&
+        pt_is_bypass_enabled() &&
+        !ps_is_effective_system_or_playtools_caller(caller)) {
+        return -1.0;
+    }
+    PS_CM_CALL_ORIG_0(slot, double, origSel, -1.0);
+}
+
+static BOOL ps_cm_channel_is_active(id self, BOOL orig, ps_cm_channel_t ch, const void *caller) {
+    if (!orig && pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller)) {
+        PSVirtualMotionState *st = ps_motion_state(self, NO);
+        if (st != nil) {
+            @synchronized (st) {
+                return [st channel:ch]->_active;
+            }
+        }
+    }
+    return orig;
+}
+
+static id ps_cm_pull_channel_sample(id self,
+                                    id orig,
+                                    ps_cm_channel_t ch,
+                                    const char *className,
+                                    BOOL isDM,
+                                    BOOL recordShieldHit,
+                                    const void *caller) {
+    ps_cm_observe_real_sample(orig);
+    if (!pt_is_bypass_enabled() || ps_is_effective_system_or_playtools_caller(caller)) {
+        return orig;
+    }
+    if (orig != nil) {
+        if (isDM) {
+            PSVirtualMotionState *st = ps_motion_state(self, NO);
+            CMAttitudeReferenceFrame frame = (st != nil && st.dmReferenceFrame != 0)
+                ? st.dmReferenceFrame
+                : CMAttitudeReferenceFrameXArbitraryZVertical;
+            objc_setAssociatedObject(orig, &kPSMotionSampleRefFrameKey, @(frame), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return orig;
+    }
+    PSVirtualMotionState *st = ps_motion_state(self, NO);
+    if (st == nil) {
+        return nil;
+    }
+    NSTimeInterval iv = 0.01;
+    if (ch == PS_CM_CH_ACCEL) {
+        iv = ((CMMotionManager *)self).accelerometerUpdateInterval;
+    } else if (ch == PS_CM_CH_GYRO) {
+        iv = ((CMMotionManager *)self).gyroUpdateInterval;
+    } else if (ch == PS_CM_CH_DM) {
+        iv = ((CMMotionManager *)self).deviceMotionUpdateInterval;
+    }
+    @synchronized (st) {
+        if (ch == PS_CM_CH_MAG && st.hasExplicitMagUpdateInterval) {
+            iv = st.explicitMagUpdateInterval;
+        }
+        PSVirtualMotionChannel *c = [st channel:ch];
+        if (!c->_active) {
+            return nil;
+        }
+        double eff = (isfinite(iv) && iv >= 0.01) ? iv : 0.01;
+        double now = [[NSProcessInfo processInfo] systemUptime];
+        if (c->_lastSample != nil && now >= c->_lastMonoSec && (now - c->_lastMonoSec) < eff) {
+            return c->_lastSample;
+        }
+        id fresh = ps_make_virtual_sample_instance_with_state(objc_getClass(className), st);
+        if (fresh != nil) {
+            if (recordShieldHit) {
+                pt_shield_hit(PT_SHIELD_COREMOTION_SYNTH);
+            }
+            c->_lastSample = fresh;
+            c->_lastMonoSec = now;
+        }
+        return fresh;
+    }
+}
+
+static void ps_cm_start_channel_pull(id self,
+                                     ps_cm_channel_t ch,
+                                     BOOL nativeAvail,
+                                     BOOL isDM,
+                                     CMAttitudeReferenceFrame dmFrame,
+                                     const void *caller) {
+    if (!pt_is_bypass_enabled() || ps_is_effective_system_or_playtools_caller(caller)) {
+        return;
+    }
+    if (!isDM && nativeAvail) {
+        return;
+    }
+    PSVirtualMotionState *st = ps_motion_state(self, YES);
+    @synchronized (st) {
+        if (isDM) {
+            st.dmReferenceFrame = (dmFrame != 0) ? dmFrame : CMAttitudeReferenceFrameXArbitraryZVertical;
+            st.hasSimQuat = NO;
+            st.simLastTs = 0.0;
+        }
+        if (!nativeAvail) {
+            PSVirtualMotionChannel *c = [st channel:ch];
+            c->_active = YES;
+            c->_lastSample = nil;
+            c->_lastMonoSec = 0.0;
+        }
+    }
+}
+
+static BOOL ps_cm_start_channel_push(id self,
+                                     ps_cm_channel_t ch,
+                                     BOOL nativeAvail,
+                                     BOOL isDM,
+                                     CMAttitudeReferenceFrame dmFrame,
+                                     NSTimeInterval iv,
+                                     const char *className,
+                                     NSOperationQueue *queue,
+                                     id handler,
+                                     const void *caller) {
+    if (!pt_is_bypass_enabled() || ps_is_effective_system_or_playtools_caller(caller)) {
+        return NO;
+    }
+    if (!isDM && nativeAvail) {
+        return NO;
+    }
+    PSVirtualMotionState *st = ps_motion_state(self, YES);
+    @synchronized (st) {
+        if (isDM) {
+            st.dmReferenceFrame = (dmFrame != 0) ? dmFrame : CMAttitudeReferenceFrameXArbitraryZVertical;
+            st.hasSimQuat = NO;
+            st.simLastTs = 0.0;
+        }
+        if (!nativeAvail) {
+            PSVirtualMotionChannel *c = [st channel:ch];
+            c->_active = YES;
+            c->_lastSample = nil;
+            c->_lastMonoSec = 0.0;
+            uint64_t gen = ++c->_gen;
+            [c cancelTimer];
+            if (handler != nil) {
+                id userHandler = [handler copy];
+                NSTimeInterval effIv = (ch == PS_CM_CH_MAG)
+                    ? (st.hasExplicitMagUpdateInterval ? st.explicitMagUpdateInterval : 0.01)
+                    : iv;
+                dispatch_source_t timer = ps_create_suspended_motion_timer(self, effIv, queue, ^(id mgr) {
+                    PSVirtualMotionState *curSt = ps_motion_state(mgr, NO);
+                    id sample = nil;
+                    if (curSt != nil) {
+                        @synchronized (curSt) {
+                            PSVirtualMotionChannel *curC = [curSt channel:ch];
+                            if (curC->_active && curC->_gen == gen) {
+                                sample = ps_make_virtual_sample_instance_with_state(objc_getClass(className), curSt);
+                            }
+                        }
+                    }
+                    if (sample != nil) {
+                        ((void (^)(id, NSError *))userHandler)(sample, nil);
+                    }
+                });
+                if (timer != nil) {
+                    c->_timer = timer;
+                    dispatch_resume(timer);
+                }
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static void ps_cm_stop_channel(id self, ps_cm_channel_t ch, BOOL isDM) {
+    PSVirtualMotionState *st = ps_motion_state(self, NO);
+    if (st != nil) {
+        @synchronized (st) {
+            [[st channel:ch] stopAndReset];
+            if (isDM) {
+                st.dmReferenceFrame = 0;
+                st.hasSimQuat = NO;
+                st.simLastTs = 0.0;
+            }
+        }
+    }
+}
+
 @implementation PSSwizzleHooks (PlayShadowCoreMotion)
 
 - (id) pm_ps_cm_copyWithZone:(NSZone *)zone NS_RETURNS_RETAINED {
@@ -955,7 +1204,7 @@ static BOOL ps_cm_vec3_close(double ax, double ay, double az,
         return self;
     }
     BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_copy_imps, self, &pushed);
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_imps[PT_CM_SLOT_COPY], self, &pushed);
     if (origIMP != NULL) {
         id cloned = nil;
         @try {
@@ -991,12 +1240,7 @@ static BOOL ps_cm_vec3_close(double ax, double ay, double az,
     }
     PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(self, NO);
     if (payload != nil) {
-        os_unfair_lock_lock(&payload->_lock);
-        NSTimeInterval ts = payload->_hasTimestamp ? payload->_timestamp : ps_cm_next_virtual_timestamp();
-        payload->_timestamp = ts;
-        payload->_hasTimestamp = YES;
-        os_unfair_lock_unlock(&payload->_lock);
-
+        NSTimeInterval ts = ps_cm_sample_timestamp_value(self);
         [coder encodeDouble:ts forKey:@"kCMLogItemCodingKeyTimestamp"];
         [coder encodeDouble:ts forKey:@"kCMLogItemCodingKeyContinuousTimestamp"];
 
@@ -1046,7 +1290,7 @@ static BOOL ps_cm_vec3_close(double ax, double ay, double az,
         return;
     }
     BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_encode_imps, self, &pushed);
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_imps[PT_CM_SLOT_ENCODE], self, &pushed);
     if (origIMP != NULL) {
         @try {
             ((void (*)(id, SEL, NSCoder *))origIMP)(self, @selector(encodeWithCoder:), coder);
@@ -1068,12 +1312,7 @@ static BOOL ps_cm_vec3_close(double ax, double ay, double az,
     }
     PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(self, NO);
     if (payload != nil) {
-        os_unfair_lock_lock(&payload->_lock);
-        NSTimeInterval ts = payload->_hasTimestamp ? payload->_timestamp : ps_cm_next_virtual_timestamp();
-        payload->_timestamp = ts;
-        payload->_hasTimestamp = YES;
-        os_unfair_lock_unlock(&payload->_lock);
-
+        NSTimeInterval ts = ps_cm_sample_timestamp_value(self);
         Class selfCls = object_getClass(self);
         if (selfCls == objc_getClass("CMAccelerometerData")) {
             return [NSString stringWithFormat:@"x %f y %f z %f @ %f",
@@ -1099,141 +1338,71 @@ static BOOL ps_cm_vec3_close(double ax, double ay, double az,
                 payload->_rotationRate.x, payload->_rotationRate.y, payload->_rotationRate.z,
                 ts];
     }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_desc_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((NSString *(*)(id, SEL))origIMP)(self, @selector(description));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return [NSString stringWithFormat:@"<%@ %p>", NSStringFromClass(object_getClass(self)), self];
+    PS_CM_CALL_ORIG_0(PT_CM_SLOT_DESC, NSString *, @selector(description),
+                      ([NSString stringWithFormat:@"<%@ %p>", NSStringFromClass(object_getClass(self)), self]));
 }
 
 - (BOOL) pm_ps_cm_isEqual:(id)other {
-    if (other == self) {
-        return YES;
-    }
-    if (other == nil) {
-        return NO;
-    }
-    PSVirtualAttitudePayload *selfAttPayload = ps_attitude_payload(self, NO);
-    PSVirtualAttitudePayload *otherAttPayload = ps_attitude_payload(other, NO);
-    if (selfAttPayload != nil || otherAttPayload != nil) {
+    if (other == self) return YES;
+    if (other == nil) return NO;
+    if (ps_attitude_payload(self, NO) != nil || ps_attitude_payload(other, NO) != nil) {
         Class attCls = objc_getClass("CMAttitude");
-        if (attCls == Nil || ![self isKindOfClass:attCls] || ![other isKindOfClass:attCls]) {
-            return NO;
-        }
+        if (attCls == Nil || ![self isKindOfClass:attCls] || ![other isKindOfClass:attCls]) return NO;
         CMQuaternion q1 = ((CMAttitude *)self).quaternion;
         CMQuaternion q2 = ((CMAttitude *)other).quaternion;
-        return (fabs(q1.x - q2.x) < 1e-6 &&
-                fabs(q1.y - q2.y) < 1e-6 &&
-                fabs(q1.z - q2.z) < 1e-6 &&
-                fabs(q1.w - q2.w) < 1e-6);
+        return (fabs(q1.x - q2.x) < 1e-6 && fabs(q1.y - q2.y) < 1e-6 &&
+                fabs(q1.z - q2.z) < 1e-6 && fabs(q1.w - q2.w) < 1e-6);
     }
-    PSVirtualMotionSamplePayload *selfPayload = ps_motion_sample_payload(self, NO);
-    PSVirtualMotionSamplePayload *otherPayload = ps_motion_sample_payload(other, NO);
-    if (selfPayload != nil || otherPayload != nil) {
+    if (ps_motion_sample_payload(self, NO) != nil || ps_motion_sample_payload(other, NO) != nil) {
         Class dmCls = objc_getClass("CMDeviceMotion");
         if (dmCls != Nil && [self isKindOfClass:dmCls]) {
-            if (![other isKindOfClass:dmCls]) {
-                return NO;
-            }
+            if (![other isKindOfClass:dmCls] || !ps_cm_equal_timestamps(self, other)) return NO;
             CMDeviceMotion *dm1 = (CMDeviceMotion *)self;
             CMDeviceMotion *dm2 = (CMDeviceMotion *)other;
-            NSTimeInterval ts1 = ps_cm_effective_sample_timestamp(dm1);
-            NSTimeInterval ts2 = ps_cm_effective_sample_timestamp(dm2);
-            if (fabs(ts1 - ts2) >= 1e-9 || fabs(dm1.heading - dm2.heading) >= 1e-4) {
+            if (fabs(dm1.heading - dm2.heading) >= 1e-4) return NO;
+            CMAcceleration g1 = dm1.gravity, g2 = dm2.gravity;
+            CMAcceleration ua1 = dm1.userAcceleration, ua2 = dm2.userAcceleration;
+            CMRotationRate rr1 = dm1.rotationRate, rr2 = dm2.rotationRate;
+            CMCalibratedMagneticField mf1 = dm1.magneticField, mf2 = dm2.magneticField;
+            if (!ps_cm_vec3_close(g1.x, g1.y, g1.z, g2.x, g2.y, g2.z, 1e-4) ||
+                !ps_cm_vec3_close(ua1.x, ua1.y, ua1.z, ua2.x, ua2.y, ua2.z, 1e-4) ||
+                !ps_cm_vec3_close(rr1.x, rr1.y, rr1.z, rr2.x, rr2.y, rr2.z, 1e-4) ||
+                mf1.accuracy != mf2.accuracy ||
+                !ps_cm_vec3_close(mf1.field.x, mf1.field.y, mf1.field.z, mf2.field.x, mf2.field.y, mf2.field.z, 1e-4)) {
                 return NO;
             }
-            CMAcceleration g1 = dm1.gravity;
-            CMAcceleration g2 = dm2.gravity;
-            if (!ps_cm_vec3_close(g1.x, g1.y, g1.z, g2.x, g2.y, g2.z, 1e-4)) {
-                return NO;
-            }
-            CMAcceleration ua1 = dm1.userAcceleration;
-            CMAcceleration ua2 = dm2.userAcceleration;
-            if (!ps_cm_vec3_close(ua1.x, ua1.y, ua1.z, ua2.x, ua2.y, ua2.z, 1e-4)) {
-                return NO;
-            }
-            CMRotationRate rr1 = dm1.rotationRate;
-            CMRotationRate rr2 = dm2.rotationRate;
-            if (!ps_cm_vec3_close(rr1.x, rr1.y, rr1.z, rr2.x, rr2.y, rr2.z, 1e-4)) {
-                return NO;
-            }
-            CMCalibratedMagneticField mf1 = dm1.magneticField;
-            CMCalibratedMagneticField mf2 = dm2.magneticField;
-            if (mf1.accuracy != mf2.accuracy ||
-                !ps_cm_vec3_close(mf1.field.x, mf1.field.y, mf1.field.z,
-                                  mf2.field.x, mf2.field.y, mf2.field.z, 1e-4)) {
-                return NO;
-            }
-            CMAttitude *att1 = dm1.attitude;
-            CMAttitude *att2 = dm2.attitude;
+            CMAttitude *att1 = dm1.attitude, *att2 = dm2.attitude;
             return ((att1 == att2) || (att1 != nil && att2 != nil && [att1 isEqual:att2]));
         }
         Class accelCls = objc_getClass("CMAccelerometerData");
         if (accelCls != Nil && [self isKindOfClass:accelCls]) {
-            if (![other isKindOfClass:accelCls]) {
-                return NO;
-            }
-            NSTimeInterval ts1 = ps_cm_effective_sample_timestamp(self);
-            NSTimeInterval ts2 = ps_cm_effective_sample_timestamp(other);
-            if (fabs(ts1 - ts2) >= 1e-9) {
-                return NO;
-            }
-            CMAcceleration a1 = ((CMAccelerometerData *)self).acceleration;
-            CMAcceleration a2 = ((CMAccelerometerData *)other).acceleration;
+            if (![other isKindOfClass:accelCls] || !ps_cm_equal_timestamps(self, other)) return NO;
+            CMAcceleration a1 = ((CMAccelerometerData *)self).acceleration, a2 = ((CMAccelerometerData *)other).acceleration;
             return ps_cm_vec3_close(a1.x, a1.y, a1.z, a2.x, a2.y, a2.z, 1e-4);
         }
         Class gyroCls = objc_getClass("CMGyroData");
         if (gyroCls != Nil && [self isKindOfClass:gyroCls]) {
-            if (![other isKindOfClass:gyroCls]) {
-                return NO;
-            }
-            NSTimeInterval ts1 = ps_cm_effective_sample_timestamp(self);
-            NSTimeInterval ts2 = ps_cm_effective_sample_timestamp(other);
-            if (fabs(ts1 - ts2) >= 1e-9) {
-                return NO;
-            }
-            CMRotationRate r1 = ((CMGyroData *)self).rotationRate;
-            CMRotationRate r2 = ((CMGyroData *)other).rotationRate;
+            if (![other isKindOfClass:gyroCls] || !ps_cm_equal_timestamps(self, other)) return NO;
+            CMRotationRate r1 = ((CMGyroData *)self).rotationRate, r2 = ((CMGyroData *)other).rotationRate;
             return ps_cm_vec3_close(r1.x, r1.y, r1.z, r2.x, r2.y, r2.z, 1e-4);
         }
         Class magCls = objc_getClass("CMMagnetometerData");
         if (magCls != Nil && [self isKindOfClass:magCls]) {
-            if (![other isKindOfClass:magCls]) {
-                return NO;
-            }
-            NSTimeInterval ts1 = ps_cm_effective_sample_timestamp(self);
-            NSTimeInterval ts2 = ps_cm_effective_sample_timestamp(other);
-            if (fabs(ts1 - ts2) >= 1e-9) {
-                return NO;
-            }
-            CMMagneticField m1 = ((CMMagnetometerData *)self).magneticField;
-            CMMagneticField m2 = ((CMMagnetometerData *)other).magneticField;
+            if (![other isKindOfClass:magCls] || !ps_cm_equal_timestamps(self, other)) return NO;
+            CMMagneticField m1 = ((CMMagnetometerData *)self).magneticField, m2 = ((CMMagnetometerData *)other).magneticField;
             return ps_cm_vec3_close(m1.x, m1.y, m1.z, m2.x, m2.y, m2.z, 1e-4);
         }
         Class altCls = objc_getClass("CMAltitudeData");
         if (altCls != Nil && [self isKindOfClass:altCls]) {
-            if (![other isKindOfClass:altCls]) {
-                return NO;
-            }
-            NSTimeInterval ts1 = ps_cm_effective_sample_timestamp(self);
-            NSTimeInterval ts2 = ps_cm_effective_sample_timestamp(other);
-            if (fabs(ts1 - ts2) >= 1e-9) {
-                return NO;
-            }
-            CMAltitudeData *ad1 = (CMAltitudeData *)self;
-            CMAltitudeData *ad2 = (CMAltitudeData *)other;
+            if (![other isKindOfClass:altCls] || !ps_cm_equal_timestamps(self, other)) return NO;
+            CMAltitudeData *ad1 = (CMAltitudeData *)self, *ad2 = (CMAltitudeData *)other;
             return (fabs(ad1.relativeAltitude.doubleValue - ad2.relativeAltitude.doubleValue) < 1e-4 &&
                     fabs(ad1.pressure.doubleValue - ad2.pressure.doubleValue) < 1e-4);
         }
         return NO;
     }
     BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_isEqual_imps, self, &pushed);
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_imps[PT_CM_SLOT_ISEQUAL], self, &pushed);
     if (origIMP != NULL) {
         @try {
             return ((BOOL (*)(id, SEL, id))origIMP)(self, @selector(isEqual:), other);
@@ -1245,217 +1414,79 @@ static BOOL ps_cm_vec3_close(double ax, double ay, double az,
 }
 
 - (NSTimeInterval) pm_ps_cm_sample_timestamp {
-    PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(self, NO);
-    if (payload != nil) {
-        os_unfair_lock_lock(&payload->_lock);
-        if (!payload->_hasTimestamp) {
-            payload->_timestamp = ps_cm_next_virtual_timestamp();
-            payload->_hasTimestamp = YES;
-        }
-        NSTimeInterval ts = payload->_timestamp;
-        os_unfair_lock_unlock(&payload->_lock);
-        return ts;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_timestamp_imps, self, &pushed);
-    NSTimeInterval orig = 0.0;
-    if (origIMP != NULL) {
-        @try {
-            orig = ((NSTimeInterval (*)(id, SEL))origIMP)(self, @selector(timestamp));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return ps_cm_aligned_real_timestamp(self, orig, NO);
-    }
-    return orig;
+    return ps_cm_read_timestamp(self, PT_CM_SLOT_TIMESTAMP, @selector(timestamp), NO, __builtin_return_address(0));
 }
 
 - (NSTimeInterval) pm_ps_cm_sample_continuousTimestamp {
-    PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(self, NO);
-    if (payload != nil) {
-        os_unfair_lock_lock(&payload->_lock);
-        if (!payload->_hasTimestamp) {
-            payload->_timestamp = ps_cm_next_virtual_timestamp();
-            payload->_hasTimestamp = YES;
-        }
-        NSTimeInterval ts = payload->_timestamp;
-        os_unfair_lock_unlock(&payload->_lock);
-        return ts;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_cont_ts_imps, self, &pushed);
-    NSTimeInterval orig = 0.0;
-    if (origIMP != NULL) {
-        @try {
-            orig = ((NSTimeInterval (*)(id, SEL))origIMP)(self, NSSelectorFromString(@"continuousTimestamp"));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return ps_cm_aligned_real_timestamp(self, orig, YES);
-    }
-    return orig;
+    return ps_cm_read_timestamp(self, PT_CM_SLOT_CONT_TS, NSSelectorFromString(@"continuousTimestamp"), YES, __builtin_return_address(0));
 }
 
-- (CMAcceleration) pm_ps_cm_sample_acceleration {
-    PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(self, NO);
-    if (payload != nil) {
-        return payload->_acceleration;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_accel_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((CMAcceleration (*)(id, SEL))origIMP)(self, @selector(acceleration));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return (CMAcceleration){ .x = 0.0, .y = 0.0, .z = 0.0 };
+#define PS_CM_SAMPLE_FIELD_GETTER(name, retType, slot, origSelExpr, payloadExpr, fallbackVal) \
+- (retType) name { \
+    PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(self, NO); \
+    if (payload != nil) { return (payloadExpr); } \
+    PS_CM_CALL_ORIG_0((slot), retType, (origSelExpr), (fallbackVal)) \
 }
 
-- (CMRotationRate) pm_ps_cm_sample_rotationRate {
-    PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(self, NO);
-    if (payload != nil) {
-        return payload->_rotationRate;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_rot_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((CMRotationRate (*)(id, SEL))origIMP)(self, @selector(rotationRate));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return (CMRotationRate){ .x = 0.0, .y = 0.0, .z = 0.0 };
+#define PS_CM_ATT_LOCKED_GETTER(name, retType, slot, origSelExpr, fieldName, fallbackVal) \
+- (retType) name { \
+    PSVirtualAttitudePayload *att = ps_attitude_payload(self, NO); \
+    if (att != nil) { \
+        os_unfair_lock_lock(&att->_lock); \
+        retType val = att->fieldName; \
+        os_unfair_lock_unlock(&att->_lock); \
+        return val; \
+    } \
+    PS_CM_CALL_ORIG_0((slot), retType, (origSelExpr), (fallbackVal)) \
 }
 
-- (CMMagneticField) pm_ps_cm_sample_magneticField {
-    PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(self, NO);
-    if (payload != nil) {
-        return payload->_magneticField;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_mag_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((CMMagneticField (*)(id, SEL))origIMP)(self, @selector(magneticField));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return (CMMagneticField){ .x = 0.0, .y = 0.0, .z = 0.0 };
+#define PS_CM_PED_GETTER(name, retType, slot, origSelExpr, fieldName, fallbackVal) \
+- (retType) name { \
+    PSVirtualPedometerPayload *p = ps_pedometer_payload(self); \
+    if (p != nil) { return p->fieldName; } \
+    PS_CM_CALL_ORIG_0((slot), retType, (origSelExpr), (fallbackVal)) \
 }
 
-- (double) pm_ps_cm_attitude_roll {
-    PSVirtualAttitudePayload *att = ps_attitude_payload(self, NO);
-    if (att != nil) {
-        os_unfair_lock_lock(&att->_lock);
-        double val = att->_roll;
-        os_unfair_lock_unlock(&att->_lock);
-        return val;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_att_roll_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((double (*)(id, SEL))origIMP)(self, @selector(roll));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return 0.0;
-}
+PS_CM_SAMPLE_FIELD_GETTER(pm_ps_cm_sample_acceleration, CMAcceleration, PT_CM_SLOT_ACCEL, @selector(acceleration),
+                          payload->_acceleration, ((CMAcceleration){ 0.0, 0.0, 0.0 }))
+PS_CM_SAMPLE_FIELD_GETTER(pm_ps_cm_sample_rotationRate, CMRotationRate, PT_CM_SLOT_ROT, @selector(rotationRate),
+                          payload->_rotationRate, ((CMRotationRate){ 0.0, 0.0, 0.0 }))
+PS_CM_SAMPLE_FIELD_GETTER(pm_ps_cm_sample_magneticField, CMMagneticField, PT_CM_SLOT_MAG, @selector(magneticField),
+                          payload->_magneticField, ((CMMagneticField){ 0.0, 0.0, 0.0 }))
+PS_CM_SAMPLE_FIELD_GETTER(pm_ps_cm_dm_gravity, CMAcceleration, PT_CM_SLOT_DM_GRAVITY, @selector(gravity),
+                          payload->_gravity, ((CMAcceleration){ 0.0, 0.0, -1.0 }))
+PS_CM_SAMPLE_FIELD_GETTER(pm_ps_cm_dm_userAcceleration, CMAcceleration, PT_CM_SLOT_DM_USER_ACCEL, @selector(userAcceleration),
+                          payload->_userAcceleration, ((CMAcceleration){ 0.0, 0.0, 0.0 }))
+PS_CM_SAMPLE_FIELD_GETTER(pm_ps_cm_dm_sensorLocation, CMDeviceMotionSensorLocation, PT_CM_SLOT_DM_SENSOR_LOC, @selector(sensorLocation),
+                          CMDeviceMotionSensorLocationDefault, CMDeviceMotionSensorLocationDefault)
+PS_CM_SAMPLE_FIELD_GETTER(pm_ps_cm_dm_isInitialized, BOOL, PT_CM_SLOT_DM_IS_INIT, NSSelectorFromString(@"isInitialized"),
+                          YES, NO)
+PS_CM_SAMPLE_FIELD_GETTER(pm_ps_cm_alt_relativeAltitude, NSNumber *, PT_CM_SLOT_ALT_REL, @selector(relativeAltitude),
+                          payload->_relativeAltitude ?: @(0.0), @(0.0))
+PS_CM_SAMPLE_FIELD_GETTER(pm_ps_cm_alt_pressure, NSNumber *, PT_CM_SLOT_ALT_PRESS, @selector(pressure),
+                          payload->_pressure ?: @(101.325), @(101.325))
 
-- (double) pm_ps_cm_attitude_pitch {
-    PSVirtualAttitudePayload *att = ps_attitude_payload(self, NO);
-    if (att != nil) {
-        os_unfair_lock_lock(&att->_lock);
-        double val = att->_pitch;
-        os_unfair_lock_unlock(&att->_lock);
-        return val;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_att_pitch_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((double (*)(id, SEL))origIMP)(self, @selector(pitch));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return 0.0;
-}
+PS_CM_ATT_LOCKED_GETTER(pm_ps_cm_attitude_roll, double, PT_CM_SLOT_ATT_ROLL, @selector(roll), _roll, 0.0)
+PS_CM_ATT_LOCKED_GETTER(pm_ps_cm_attitude_pitch, double, PT_CM_SLOT_ATT_PITCH, @selector(pitch), _pitch, 0.0)
+PS_CM_ATT_LOCKED_GETTER(pm_ps_cm_attitude_yaw, double, PT_CM_SLOT_ATT_YAW, @selector(yaw), _yaw, 0.0)
+PS_CM_ATT_LOCKED_GETTER(pm_ps_cm_attitude_quaternion, CMQuaternion, PT_CM_SLOT_ATT_QUAT, @selector(quaternion),
+                        _quaternion, ((CMQuaternion){ 0.0, 0.0, 0.0, 1.0 }))
+PS_CM_ATT_LOCKED_GETTER(pm_ps_cm_attitude_rotationMatrix, CMRotationMatrix, PT_CM_SLOT_ATT_MAT, @selector(rotationMatrix),
+                        _rotationMatrix, ((CMRotationMatrix){ 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 }))
 
-- (double) pm_ps_cm_attitude_yaw {
-    PSVirtualAttitudePayload *att = ps_attitude_payload(self, NO);
-    if (att != nil) {
-        os_unfair_lock_lock(&att->_lock);
-        double val = att->_yaw;
-        os_unfair_lock_unlock(&att->_lock);
-        return val;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_att_yaw_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((double (*)(id, SEL))origIMP)(self, @selector(yaw));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return 0.0;
-}
+PS_CM_PED_GETTER(pm_ps_cm_ped_data_startDate, NSDate *, PT_CM_SLOT_PED_START_DATE, @selector(startDate), _startDate, nil)
+PS_CM_PED_GETTER(pm_ps_cm_ped_data_endDate, NSDate *, PT_CM_SLOT_PED_END_DATE, @selector(endDate), _endDate, nil)
+PS_CM_PED_GETTER(pm_ps_cm_ped_data_numberOfSteps, NSNumber *, PT_CM_SLOT_PED_STEPS, @selector(numberOfSteps), _numberOfSteps, @(0))
+PS_CM_PED_GETTER(pm_ps_cm_ped_data_distance, NSNumber *, PT_CM_SLOT_PED_DIST, @selector(distance), _distance, @(0.0))
+PS_CM_PED_GETTER(pm_ps_cm_ped_data_floorsAscended, NSNumber *, PT_CM_SLOT_PED_FLOORS_ASC, @selector(floorsAscended), _floorsAscended, @(0))
+PS_CM_PED_GETTER(pm_ps_cm_ped_data_floorsDescended, NSNumber *, PT_CM_SLOT_PED_FLOORS_DESC, @selector(floorsDescended), _floorsDescended, @(0))
+PS_CM_PED_GETTER(pm_ps_cm_ped_data_currentPace, NSNumber *, PT_CM_SLOT_PED_CUR_PACE, @selector(currentPace), _currentPace, nil)
+PS_CM_PED_GETTER(pm_ps_cm_ped_data_currentCadence, NSNumber *, PT_CM_SLOT_PED_CUR_CADENCE, @selector(currentCadence), _currentCadence, nil)
+PS_CM_PED_GETTER(pm_ps_cm_ped_data_averageActivePace, NSNumber *, PT_CM_SLOT_PED_AVG_PACE, @selector(averageActivePace), _averageActivePace, nil)
 
-- (CMQuaternion) pm_ps_cm_attitude_quaternion {
-    PSVirtualAttitudePayload *att = ps_attitude_payload(self, NO);
-    if (att != nil) {
-        os_unfair_lock_lock(&att->_lock);
-        CMQuaternion q = att->_quaternion;
-        os_unfair_lock_unlock(&att->_lock);
-        return q;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_att_quat_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((CMQuaternion (*)(id, SEL))origIMP)(self, @selector(quaternion));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return (CMQuaternion){ .x = 0.0, .y = 0.0, .z = 0.0, .w = 1.0 };
-}
-
-- (CMRotationMatrix) pm_ps_cm_attitude_rotationMatrix {
-    PSVirtualAttitudePayload *att = ps_attitude_payload(self, NO);
-    if (att != nil) {
-        os_unfair_lock_lock(&att->_lock);
-        CMRotationMatrix m = att->_rotationMatrix;
-        os_unfair_lock_unlock(&att->_lock);
-        return m;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_att_mat_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((CMRotationMatrix (*)(id, SEL))origIMP)(self, @selector(rotationMatrix));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return (CMRotationMatrix){
-        .m11 = 1.0, .m12 = 0.0, .m13 = 0.0,
-        .m21 = 0.0, .m22 = 1.0, .m23 = 0.0,
-        .m31 = 0.0, .m32 = 0.0, .m33 = 1.0
-    };
-}
+#undef PS_CM_SAMPLE_FIELD_GETTER
+#undef PS_CM_ATT_LOCKED_GETTER
+#undef PS_CM_PED_GETTER
 
 - (void) pm_ps_cm_attitude_multiplyByInverseOfAttitude:(CMAttitude *)attitude {
     PSVirtualAttitudePayload *att = ps_attitude_payload(self, NO);
@@ -1469,12 +1500,7 @@ static BOOL ps_cm_vec3_close(double ax, double ay, double az,
             return;
         }
         double invN2 = 1.0 / n2;
-        CMQuaternion q2Inv = {
-            .x = -q2.x * invN2,
-            .y = -q2.y * invN2,
-            .z = -q2.z * invN2,
-            .w = q2.w * invN2
-        };
+        CMQuaternion q2Inv = { .x = -q2.x * invN2, .y = -q2.y * invN2, .z = -q2.z * invN2, .w = q2.w * invN2 };
         os_unfair_lock_lock(&att->_lock);
         CMQuaternion q1 = att->_quaternion;
         CMQuaternion res = {
@@ -1505,7 +1531,7 @@ static BOOL ps_cm_vec3_close(double ax, double ay, double az,
         return;
     }
     BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_att_mul_imps, self, &pushed);
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_imps[PT_CM_SLOT_ATT_MUL], self, &pushed);
     if (origIMP != NULL) {
         @try {
             ((void (*)(id, SEL, CMAttitude *))origIMP)(self, @selector(multiplyByInverseOfAttitude:), effectiveArg);
@@ -1528,50 +1554,7 @@ static BOOL ps_cm_vec3_close(double ax, double ay, double az,
         os_unfair_lock_unlock(&payload->_lock);
         return att;
     }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_dm_attitude_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((CMAttitude *(*)(id, SEL))origIMP)(self, @selector(attitude));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return nil;
-}
-
-- (CMAcceleration) pm_ps_cm_dm_gravity {
-    PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(self, NO);
-    if (payload != nil) {
-        return payload->_gravity;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_dm_gravity_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((CMAcceleration (*)(id, SEL))origIMP)(self, @selector(gravity));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return (CMAcceleration){ .x = 0.0, .y = 0.0, .z = -1.0 };
-}
-
-- (CMAcceleration) pm_ps_cm_dm_userAcceleration {
-    PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(self, NO);
-    if (payload != nil) {
-        return payload->_userAcceleration;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_dm_userAccel_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((CMAcceleration (*)(id, SEL))origIMP)(self, @selector(userAcceleration));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return (CMAcceleration){ .x = 0.0, .y = 0.0, .z = 0.0 };
+    PS_CM_CALL_ORIG_0(PT_CM_SLOT_DM_ATTITUDE, CMAttitude *, @selector(attitude), nil);
 }
 
 - (CMCalibratedMagneticField) pm_ps_cm_dm_magneticField {
@@ -1584,7 +1567,7 @@ static BOOL ps_cm_vec3_close(double ax, double ay, double az,
         .accuracy = CMMagneticFieldCalibrationAccuracyUncalibrated
     };
     BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_dm_mag_imps, self, &pushed);
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_imps[PT_CM_SLOT_DM_MAG], self, &pushed);
     if (origIMP != NULL) {
         @try {
             orig = ((CMCalibratedMagneticField (*)(id, SEL))origIMP)(self, @selector(magneticField));
@@ -1595,13 +1578,11 @@ static BOOL ps_cm_vec3_close(double ax, double ay, double az,
     NSNumber *refNum = objc_getAssociatedObject(self, &kPSMotionSampleRefFrameKey);
     CMAttitudeReferenceFrame refFrame = (refNum != nil) ? (CMAttitudeReferenceFrame)refNum.unsignedIntegerValue : 0;
     BOOL hasCalibratedMag = ps_cm_ref_frame_has_calibrated_mag(refFrame);
+    const void *caller = __builtin_return_address(0);
     if (hasCalibratedMag &&
         orig.accuracy == CMMagneticFieldCalibrationAccuracyUncalibrated &&
-        orig.field.x == 0.0 &&
-        orig.field.y == 0.0 &&
-        orig.field.z == 0.0 &&
-        pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        orig.field.x == 0.0 && orig.field.y == 0.0 && orig.field.z == 0.0 &&
+        pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller)) {
         @synchronized (self) {
             NSValue *cached = objc_getAssociatedObject(self, &kPSRealDMMagneticFieldKey);
             if (cached != nil && strcmp(cached.objCType, @encode(CMCalibratedMagneticField)) == 0) {
@@ -1625,7 +1606,7 @@ static BOOL ps_cm_vec3_close(double ax, double ay, double az,
         }
     }
     if (refNum != nil && !hasCalibratedMag && pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !ps_is_effective_system_or_playtools_caller(caller)) {
         return (CMCalibratedMagneticField){
             .field = { .x = 0.0, .y = 0.0, .z = 0.0 },
             .accuracy = CMMagneticFieldCalibrationAccuracyUncalibrated
@@ -1635,108 +1616,38 @@ static BOOL ps_cm_vec3_close(double ax, double ay, double az,
 }
 
 - (double) pm_ps_cm_dm_heading {
-    PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(self, NO);
-    if (payload != nil) {
-        return payload->_heading;
-    }
-    NSNumber *refNum = objc_getAssociatedObject(self, &kPSMotionSampleRefFrameKey);
-    if (refNum != nil &&
-        !ps_cm_ref_frame_has_north((CMAttitudeReferenceFrame)refNum.unsignedIntegerValue) &&
-        pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return -1.0;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_dm_heading_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((double (*)(id, SEL))origIMP)(self, @selector(heading));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return -1.0;
+    return ps_cm_read_dm_heading(self, PT_CM_SLOT_DM_HEADING, @selector(heading), NO, __builtin_return_address(0));
 }
 
 - (double) pm_ps_cm_dm_headingAccuracy {
-    PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(self, NO);
-    if (payload != nil) {
-        return payload->_headingAccuracy;
-    }
-    NSNumber *refNum = objc_getAssociatedObject(self, &kPSMotionSampleRefFrameKey);
-    if (refNum != nil &&
-        !ps_cm_ref_frame_has_north((CMAttitudeReferenceFrame)refNum.unsignedIntegerValue) &&
-        pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return -1.0;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_dm_headingAcc_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((double (*)(id, SEL))origIMP)(self, NSSelectorFromString(@"headingAccuracy"));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return -1.0;
+    return ps_cm_read_dm_heading(self, PT_CM_SLOT_DM_HEADING_ACC, NSSelectorFromString(@"headingAccuracy"), YES, __builtin_return_address(0));
 }
 
-+ (BOOL) pm_ps_cm_ped_isStepCountingAvailable {
-    if (pt_is_bypass_enabled() && ps_is_iphone_device_model() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return YES;
-    }
-    return [self pm_ps_cm_ped_isStepCountingAvailable];
+#define PS_CM_AVAIL_HOOK(sign, retType, methodName, condExpr, spoofVal) \
+sign (retType) methodName { \
+    if ((condExpr) && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) { \
+        return (spoofVal); \
+    } \
+    return [self methodName]; \
 }
 
-+ (BOOL) pm_ps_cm_ped_isDistanceAvailable {
-    if (pt_is_bypass_enabled() && ps_is_iphone_device_model() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return YES;
-    }
-    return [self pm_ps_cm_ped_isDistanceAvailable];
-}
+PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_ped_isStepCountingAvailable, pt_is_bypass_enabled() && ps_is_iphone_device_model(), YES)
+PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_ped_isDistanceAvailable, pt_is_bypass_enabled() && ps_is_iphone_device_model(), YES)
+PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_ped_isFloorCountingAvailable, pt_is_bypass_enabled() && ps_is_iphone_device_model(), YES)
+PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_ped_isPaceAvailable, pt_is_bypass_enabled() && ps_is_iphone_device_model(), YES)
+PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_ped_isCadenceAvailable, pt_is_bypass_enabled() && ps_is_iphone_device_model(), YES)
+PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_ped_isPedometerEventTrackingAvailable, pt_is_bypass_enabled(), NO)
+PS_CM_AVAIL_HOOK(+, CMAuthorizationStatus, pm_ps_cm_ped_authorizationStatus, pt_is_bypass_enabled(), CMAuthorizationStatusAuthorized)
+PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_activity_isActivityAvailable, pt_is_bypass_enabled(), NO)
+PS_CM_AVAIL_HOOK(-, BOOL, pm_ps_cm_isAccelerometerAvailable, pt_is_bypass_enabled(), YES)
+PS_CM_AVAIL_HOOK(-, BOOL, pm_ps_cm_isGyroAvailable, pt_is_bypass_enabled(), YES)
+PS_CM_AVAIL_HOOK(-, BOOL, pm_ps_cm_isMagnetometerAvailable, pt_is_bypass_enabled(), YES)
+PS_CM_AVAIL_HOOK(-, BOOL, pm_ps_cm_isDeviceMotionAvailable, pt_is_bypass_enabled(), YES)
+PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_isRelativeAltitudeAvailable, pt_is_bypass_enabled(), YES)
+PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_isAbsoluteAltitudeAvailable, pt_is_bypass_enabled(), NO)
 
-+ (BOOL) pm_ps_cm_ped_isFloorCountingAvailable {
-    if (pt_is_bypass_enabled() && ps_is_iphone_device_model() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return YES;
-    }
-    return [self pm_ps_cm_ped_isFloorCountingAvailable];
-}
-
-+ (BOOL) pm_ps_cm_ped_isPaceAvailable {
-    if (pt_is_bypass_enabled() && ps_is_iphone_device_model() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return YES;
-    }
-    return [self pm_ps_cm_ped_isPaceAvailable];
-}
-
-+ (BOOL) pm_ps_cm_ped_isCadenceAvailable {
-    if (pt_is_bypass_enabled() && ps_is_iphone_device_model() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return YES;
-    }
-    return [self pm_ps_cm_ped_isCadenceAvailable];
-}
-
-+ (BOOL) pm_ps_cm_ped_isPedometerEventTrackingAvailable {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return NO;
-    }
-    return [self pm_ps_cm_ped_isPedometerEventTrackingAvailable];
-}
-
-+ (CMAuthorizationStatus) pm_ps_cm_ped_authorizationStatus {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return CMAuthorizationStatusAuthorized;
-    }
-    return [self pm_ps_cm_ped_authorizationStatus];
-}
+#undef PS_CM_AVAIL_HOOK
+#undef PS_CM_CALL_ORIG_0
 
 static id ps_make_virtual_pedometer_data(NSDate *startDate, NSDate *endDate, NSInteger steps) {
     Class dataCls = objc_getClass("CMPedometerData");
@@ -1758,114 +1669,6 @@ static id ps_make_virtual_pedometer_data(NSDate *startDate, NSDate *endDate, NSI
         objc_setAssociatedObject(instance, &kPSPedometerPayloadKey, p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     return instance;
-}
-
-- (NSDate *) pm_ps_cm_ped_data_startDate {
-    PSVirtualPedometerPayload *p = ps_pedometer_payload(self);
-    if (p != nil) { return p->_startDate; }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_ped_startDate_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try { return ((NSDate *(*)(id, SEL))origIMP)(self, @selector(startDate)); }
-        @finally { ps_pop_orig_imp_frame(pushed); }
-    }
-    return nil;
-}
-
-- (NSDate *) pm_ps_cm_ped_data_endDate {
-    PSVirtualPedometerPayload *p = ps_pedometer_payload(self);
-    if (p != nil) { return p->_endDate; }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_ped_endDate_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try { return ((NSDate *(*)(id, SEL))origIMP)(self, @selector(endDate)); }
-        @finally { ps_pop_orig_imp_frame(pushed); }
-    }
-    return nil;
-}
-
-- (NSNumber *) pm_ps_cm_ped_data_numberOfSteps {
-    PSVirtualPedometerPayload *p = ps_pedometer_payload(self);
-    if (p != nil) { return p->_numberOfSteps; }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_ped_steps_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try { return ((NSNumber *(*)(id, SEL))origIMP)(self, @selector(numberOfSteps)); }
-        @finally { ps_pop_orig_imp_frame(pushed); }
-    }
-    return @(0);
-}
-
-- (NSNumber *) pm_ps_cm_ped_data_distance {
-    PSVirtualPedometerPayload *p = ps_pedometer_payload(self);
-    if (p != nil) { return p->_distance; }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_ped_dist_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try { return ((NSNumber *(*)(id, SEL))origIMP)(self, @selector(distance)); }
-        @finally { ps_pop_orig_imp_frame(pushed); }
-    }
-    return @(0.0);
-}
-
-- (NSNumber *) pm_ps_cm_ped_data_floorsAscended {
-    PSVirtualPedometerPayload *p = ps_pedometer_payload(self);
-    if (p != nil) { return p->_floorsAscended; }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_ped_floorsAsc_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try { return ((NSNumber *(*)(id, SEL))origIMP)(self, @selector(floorsAscended)); }
-        @finally { ps_pop_orig_imp_frame(pushed); }
-    }
-    return @(0);
-}
-
-- (NSNumber *) pm_ps_cm_ped_data_floorsDescended {
-    PSVirtualPedometerPayload *p = ps_pedometer_payload(self);
-    if (p != nil) { return p->_floorsDescended; }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_ped_floorsDesc_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try { return ((NSNumber *(*)(id, SEL))origIMP)(self, @selector(floorsDescended)); }
-        @finally { ps_pop_orig_imp_frame(pushed); }
-    }
-    return @(0);
-}
-
-- (NSNumber *) pm_ps_cm_ped_data_currentPace {
-    PSVirtualPedometerPayload *p = ps_pedometer_payload(self);
-    if (p != nil) { return p->_currentPace; }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_ped_curPace_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try { return ((NSNumber *(*)(id, SEL))origIMP)(self, @selector(currentPace)); }
-        @finally { ps_pop_orig_imp_frame(pushed); }
-    }
-    return nil;
-}
-
-- (NSNumber *) pm_ps_cm_ped_data_currentCadence {
-    PSVirtualPedometerPayload *p = ps_pedometer_payload(self);
-    if (p != nil) { return p->_currentCadence; }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_ped_curCadence_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try { return ((NSNumber *(*)(id, SEL))origIMP)(self, @selector(currentCadence)); }
-        @finally { ps_pop_orig_imp_frame(pushed); }
-    }
-    return nil;
-}
-
-- (NSNumber *) pm_ps_cm_ped_data_averageActivePace {
-    PSVirtualPedometerPayload *p = ps_pedometer_payload(self);
-    if (p != nil) { return p->_averageActivePace; }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_ped_avgPace_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try { return ((NSNumber *(*)(id, SEL))origIMP)(self, @selector(averageActivePace)); }
-        @finally { ps_pop_orig_imp_frame(pushed); }
-    }
-    return nil;
 }
 
 - (void) pm_ps_cm_ped_queryPedometerDataFromDate:(NSDate *)start
@@ -1911,12 +1714,11 @@ static id ps_make_virtual_pedometer_data(NSDate *startDate, NSDate *endDate, NSI
                                 emit = (cur.active && cur.generation == gen);
                             }
                         }
-                        if (!emit) {
-                            return;
-                        }
-                        CMPedometerData *sample = ps_make_virtual_pedometer_data(effStart, [NSDate date], 0);
-                        if (sample != nil) {
-                            userHandler(sample, nil);
+                        if (emit) {
+                            CMPedometerData *sample = ps_make_virtual_pedometer_data(effStart, [NSDate date], 0);
+                            if (sample != nil) {
+                                userHandler(sample, nil);
+                            }
                         }
                     });
                     if (timer != nil) {
@@ -1950,122 +1752,6 @@ static id ps_make_virtual_pedometer_data(NSDate *startDate, NSDate *endDate, NSI
     [self pm_ps_cm_ped_stopPedometerUpdates];
 }
 
-+ (BOOL) pm_ps_cm_activity_isActivityAvailable {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return NO;
-    }
-    return [self pm_ps_cm_activity_isActivityAvailable];
-}
-
-- (CMDeviceMotionSensorLocation) pm_ps_cm_dm_sensorLocation {
-    if (ps_motion_sample_payload(self, NO) != nil) {
-        return CMDeviceMotionSensorLocationDefault;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_dm_sensorLoc_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((CMDeviceMotionSensorLocation (*)(id, SEL))origIMP)(self, @selector(sensorLocation));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return CMDeviceMotionSensorLocationDefault;
-}
-
-- (BOOL) pm_ps_cm_dm_isInitialized {
-    if (ps_motion_sample_payload(self, NO) != nil) {
-        return YES;
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_dm_isInit_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((BOOL (*)(id, SEL))origIMP)(self, NSSelectorFromString(@"isInitialized"));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return NO;
-}
-
-- (NSNumber *) pm_ps_cm_alt_relativeAltitude {
-    PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(self, NO);
-    if (payload != nil) {
-        return payload->_relativeAltitude ?: @(0.0);
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_alt_rel_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((NSNumber *(*)(id, SEL))origIMP)(self, @selector(relativeAltitude));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return @(0.0);
-}
-
-- (NSNumber *) pm_ps_cm_alt_pressure {
-    PSVirtualMotionSamplePayload *payload = ps_motion_sample_payload(self, NO);
-    if (payload != nil) {
-        return payload->_pressure ?: @(101.325);
-    }
-    BOOL pushed = NO;
-    IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_alt_press_imps, self, &pushed);
-    if (origIMP != NULL) {
-        @try {
-            return ((NSNumber *(*)(id, SEL))origIMP)(self, @selector(pressure));
-        } @finally {
-            ps_pop_orig_imp_frame(pushed);
-        }
-    }
-    return @(101.325);
-}
-
-- (BOOL) pm_ps_cm_isAccelerometerAvailable {
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return YES;
-    }
-    return [self pm_ps_cm_isAccelerometerAvailable];
-}
-
-- (BOOL) pm_ps_cm_isGyroAvailable {
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return YES;
-    }
-    return [self pm_ps_cm_isGyroAvailable];
-}
-
-- (BOOL) pm_ps_cm_isMagnetometerAvailable {
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return YES;
-    }
-    return [self pm_ps_cm_isMagnetometerAvailable];
-}
-
-- (BOOL) pm_ps_cm_isDeviceMotionAvailable {
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return YES;
-    }
-    return [self pm_ps_cm_isDeviceMotionAvailable];
-}
-
-+ (BOOL) pm_ps_cm_isRelativeAltitudeAvailable {
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return YES;
-    }
-    return [self pm_ps_cm_isRelativeAltitudeAvailable];
-}
-
-+ (BOOL) pm_ps_cm_isAbsoluteAltitudeAvailable {
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return NO;
-    }
-    return [self pm_ps_cm_isAbsoluteAltitudeAvailable];
-}
-
 static CMAttitudeReferenceFrame ps_cm_default_reference_frames_mask(void) {
     return (CMAttitudeReferenceFrame)(CMAttitudeReferenceFrameXArbitraryZVertical |
                                       CMAttitudeReferenceFrameXArbitraryCorrectedZVertical |
@@ -2095,7 +1781,8 @@ static CMAttitudeReferenceFrame ps_cm_fallback_attitudeReferenceFrame(id self, S
         PSVirtualMotionState *st = ps_motion_state(self, NO);
         if (st != nil) {
             @synchronized (st) {
-                if (st.dmActive && st.dmReferenceFrame != 0) {
+                PSVirtualMotionChannel *dm = [st channel:PS_CM_CH_DM];
+                if (dm->_active && st.dmReferenceFrame != 0) {
                     return st.dmReferenceFrame;
                 }
             }
@@ -2110,7 +1797,8 @@ static CMAttitudeReferenceFrame ps_cm_fallback_attitudeReferenceFrame(id self, S
         PSVirtualMotionState *st = ps_motion_state(self, NO);
         if (st != nil) {
             @synchronized (st) {
-                if (st.dmActive && st.dmReferenceFrame != 0) {
+                PSVirtualMotionChannel *dm = [st channel:PS_CM_CH_DM];
+                if (dm->_active && st.dmReferenceFrame != 0) {
                     return st.dmReferenceFrame;
                 }
             }
@@ -2140,9 +1828,10 @@ static CMAttitudeReferenceFrame ps_cm_fallback_attitudeReferenceFrame(id self, S
                 BOOL changed = (!st.hasExplicitMagUpdateInterval || fabs(prev - effective) > 1e-9);
                 st.hasExplicitMagUpdateInterval = YES;
                 st.explicitMagUpdateInterval = effective;
-                if (changed && st.magActive && st.magTimer != nil) {
+                PSVirtualMotionChannel *magCh = [st channel:PS_CM_CH_MAG];
+                if (changed && magCh->_active && magCh->_timer != nil) {
                     uint64_t ns = (uint64_t)(effective * (double)NSEC_PER_SEC);
-                    dispatch_source_set_timer(st.magTimer,
+                    dispatch_source_set_timer(magCh->_timer,
                                               dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns),
                                               ns,
                                               ns / 5ULL);
@@ -2153,241 +1842,48 @@ static CMAttitudeReferenceFrame ps_cm_fallback_attitudeReferenceFrame(id self, S
     [self pm_ps_cm_setMagnetometerUpdateInterval:interval];
 }
 
-- (BOOL) pm_ps_cm_isAccelerometerActive {
-    BOOL orig = [self pm_ps_cm_isAccelerometerActive];
-    if (!orig && pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        PSVirtualMotionState *st = ps_motion_state(self, NO);
-        if (st != nil) {
-            @synchronized (st) {
-                return st.accelActive;
-            }
-        }
-    }
-    return orig;
+#define PS_CM_IS_ACTIVE_HOOK(methodName, ch) \
+- (BOOL) methodName { \
+    const void *caller = __builtin_return_address(0); \
+    return ps_cm_channel_is_active(self, [self methodName], (ch), caller); \
 }
 
-- (BOOL) pm_ps_cm_isGyroActive {
-    BOOL orig = [self pm_ps_cm_isGyroActive];
-    if (!orig && pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        PSVirtualMotionState *st = ps_motion_state(self, NO);
-        if (st != nil) {
-            @synchronized (st) {
-                return st.gyroActive;
-            }
-        }
-    }
-    return orig;
-}
-
-- (BOOL) pm_ps_cm_isMagnetometerActive {
-    BOOL orig = [self pm_ps_cm_isMagnetometerActive];
-    if (!orig && pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        PSVirtualMotionState *st = ps_motion_state(self, NO);
-        if (st != nil) {
-            @synchronized (st) {
-                return st.magActive;
-            }
-        }
-    }
-    return orig;
-}
-
-- (BOOL) pm_ps_cm_isDeviceMotionActive {
-    BOOL orig = [self pm_ps_cm_isDeviceMotionActive];
-    if (!orig && pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        PSVirtualMotionState *st = ps_motion_state(self, NO);
-        if (st != nil) {
-            @synchronized (st) {
-                return st.dmActive;
-            }
-        }
-    }
-    return orig;
-}
-
-static inline id ps_cm_cached_pull_sample(BOOL active,
-                                          id currentSample,
-                                          double currentMono,
-                                          NSTimeInterval rawInterval,
-                                          const char *className,
-                                          PSVirtualMotionState *state,
-                                          void (^saveBlock)(id sample, double mono)) {
-    if (!active) {
-        return nil;
-    }
-    double eff = (isfinite(rawInterval) && rawInterval >= 0.01) ? rawInterval : 0.01;
-    double now = [[NSProcessInfo processInfo] systemUptime];
-    if (currentSample != nil && now >= currentMono && (now - currentMono) < eff) {
-        return currentSample;
-    }
-    id fresh = ps_make_virtual_sample_instance_with_state(objc_getClass(className), state);
-    if (fresh != nil) {
-        pt_shield_hit(PT_SHIELD_COREMOTION_SYNTH);
-        if (saveBlock != nil) {
-            saveBlock(fresh, now);
-        }
-    }
-    return fresh;
-}
+PS_CM_IS_ACTIVE_HOOK(pm_ps_cm_isAccelerometerActive, PS_CM_CH_ACCEL)
+PS_CM_IS_ACTIVE_HOOK(pm_ps_cm_isGyroActive, PS_CM_CH_GYRO)
+PS_CM_IS_ACTIVE_HOOK(pm_ps_cm_isMagnetometerActive, PS_CM_CH_MAG)
+PS_CM_IS_ACTIVE_HOOK(pm_ps_cm_isDeviceMotionActive, PS_CM_CH_DM)
+#undef PS_CM_IS_ACTIVE_HOOK
 
 - (CMAccelerometerData *) pm_ps_cm_accelerometerData {
-    CMAccelerometerData *orig = [self pm_ps_cm_accelerometerData];
-    ps_cm_observe_real_sample(orig);
-    if (orig == nil && pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        PSVirtualMotionState *st = ps_motion_state(self, NO);
-        if (st != nil) {
-            NSTimeInterval iv = ((CMMotionManager *)self).accelerometerUpdateInterval;
-            @synchronized (st) {
-                return ps_cm_cached_pull_sample(st.accelActive,
-                                                st.lastAccelSample,
-                                                st.lastAccelMonoSec,
-                                                iv,
-                                                "CMAccelerometerData",
-                                                st,
-                                                ^(id sample, double mono) {
-                                                    st.lastAccelSample = sample;
-                                                    st.lastAccelMonoSec = mono;
-                                                });
-            }
-        }
-    }
-    return orig;
+    const void *caller = __builtin_return_address(0);
+    return ps_cm_pull_channel_sample(self, [self pm_ps_cm_accelerometerData], PS_CM_CH_ACCEL, "CMAccelerometerData", NO, YES, caller);
 }
 
 - (CMGyroData *) pm_ps_cm_gyroData {
-    CMGyroData *orig = [self pm_ps_cm_gyroData];
-    ps_cm_observe_real_sample(orig);
-    if (orig == nil && pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        PSVirtualMotionState *st = ps_motion_state(self, NO);
-        if (st != nil) {
-            NSTimeInterval iv = ((CMMotionManager *)self).gyroUpdateInterval;
-            @synchronized (st) {
-                return ps_cm_cached_pull_sample(st.gyroActive,
-                                                st.lastGyroSample,
-                                                st.lastGyroMonoSec,
-                                                iv,
-                                                "CMGyroData",
-                                                st,
-                                                ^(id sample, double mono) {
-                                                    st.lastGyroSample = sample;
-                                                    st.lastGyroMonoSec = mono;
-                                                });
-            }
-        }
-    }
-    return orig;
+    const void *caller = __builtin_return_address(0);
+    return ps_cm_pull_channel_sample(self, [self pm_ps_cm_gyroData], PS_CM_CH_GYRO, "CMGyroData", NO, YES, caller);
 }
 
 - (CMMagnetometerData *) pm_ps_cm_magnetometerData {
-    CMMagnetometerData *orig = [self pm_ps_cm_magnetometerData];
-    ps_cm_observe_real_sample(orig);
-    if (orig == nil && pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        PSVirtualMotionState *st = ps_motion_state(self, NO);
-        if (st != nil) {
-            NSTimeInterval iv = ps_effective_mag_update_interval(self);
-            @synchronized (st) {
-                return ps_cm_cached_pull_sample(st.magActive,
-                                                st.lastMagSample,
-                                                st.lastMagMonoSec,
-                                                iv,
-                                                "CMMagnetometerData",
-                                                st,
-                                                ^(id sample, double mono) {
-                                                    st.lastMagSample = sample;
-                                                    st.lastMagMonoSec = mono;
-                                                });
-            }
-        }
-    }
-    return orig;
+    const void *caller = __builtin_return_address(0);
+    return ps_cm_pull_channel_sample(self, [self pm_ps_cm_magnetometerData], PS_CM_CH_MAG, "CMMagnetometerData", NO, YES, caller);
 }
 
 - (CMDeviceMotion *) pm_ps_cm_deviceMotion {
-    CMDeviceMotion *orig = [self pm_ps_cm_deviceMotion];
-    ps_cm_observe_real_sample(orig);
     const void *caller = __builtin_return_address(0);
-    if (orig != nil && pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller)) {
-        PSVirtualMotionState *st = ps_motion_state(self, NO);
-        CMAttitudeReferenceFrame frame = (st != nil && st.dmReferenceFrame != 0)
-            ? st.dmReferenceFrame
-            : CMAttitudeReferenceFrameXArbitraryZVertical;
-        objc_setAssociatedObject(orig, &kPSMotionSampleRefFrameKey, @(frame), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return orig;
-    }
-    if (orig == nil && pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller)) {
-        PSVirtualMotionState *st = ps_motion_state(self, NO);
-        if (st != nil) {
-            NSTimeInterval iv = ((CMMotionManager *)self).deviceMotionUpdateInterval;
-            @synchronized (st) {
-                if (!st.dmActive) {
-                    return nil;
-                }
-                double eff = (isfinite(iv) && iv >= 0.01) ? iv : 0.01;
-                double now = [[NSProcessInfo processInfo] systemUptime];
-                if (st.lastDMSample != nil && now >= st.lastDMMonoSec && (now - st.lastDMMonoSec) < eff) {
-                    return st.lastDMSample;
-                }
-                CMDeviceMotion *fresh = ps_make_virtual_sample_instance_with_state(objc_getClass("CMDeviceMotion"), st);
-                if (fresh != nil) {
-                    st.lastDMSample = fresh;
-                    st.lastDMMonoSec = now;
-                }
-                return fresh;
-            }
-        }
-    }
-    return orig;
+    return ps_cm_pull_channel_sample(self, [self pm_ps_cm_deviceMotion], PS_CM_CH_DM, "CMDeviceMotion", YES, NO, caller);
 }
 
 - (void) pm_ps_cm_startAccelerometerUpdates {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        ![self pm_ps_cm_isAccelerometerAvailable]) {
-        PSVirtualMotionState *st = ps_motion_state(self, YES);
-        @synchronized (st) {
-            st.accelActive = YES;
-            st.lastAccelSample = nil;
-            st.lastAccelMonoSec = 0.0;
-        }
-    }
+    ps_cm_start_channel_pull(self, PS_CM_CH_ACCEL, [self pm_ps_cm_isAccelerometerAvailable], NO, 0, __builtin_return_address(0));
     [self pm_ps_cm_startAccelerometerUpdates];
 }
 
 - (void) pm_ps_cm_startAccelerometerUpdatesToQueue:(NSOperationQueue *)queue withHandler:(CMAccelerometerHandler)handler {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        ![self pm_ps_cm_isAccelerometerAvailable]) {
-        PSVirtualMotionState *st = ps_motion_state(self, YES);
-        @synchronized (st) {
-            st.accelActive = YES;
-            st.lastAccelSample = nil;
-            st.lastAccelMonoSec = 0.0;
-            uint64_t gen = ++st.accelGen;
-            if (st.accelTimer) { dispatch_source_cancel(st.accelTimer); st.accelTimer = nil; }
-            if (handler != nil) {
-                CMAccelerometerHandler userHandler = [handler copy];
-                NSTimeInterval iv = ((CMMotionManager *)self).accelerometerUpdateInterval;
-                dispatch_source_t timer = ps_create_suspended_motion_timer(self, iv, queue, ^(id mgr) {
-                    PSVirtualMotionState *curSt = ps_motion_state(mgr, NO);
-                    CMAccelerometerData *sample = nil;
-                    if (curSt != nil) {
-                        @synchronized (curSt) {
-                            if (curSt.accelActive && curSt.accelGen == gen) {
-                                sample = ps_make_virtual_sample_instance_with_state(objc_getClass("CMAccelerometerData"), curSt);
-                            }
-                        }
-                    }
-                    if (sample != nil) {
-                        userHandler(sample, nil);
-                    }
-                });
-                if (timer != nil) {
-                    st.accelTimer = timer;
-                    dispatch_resume(timer);
-                }
-                return;
-            }
-        }
+    if (ps_cm_start_channel_push(self, PS_CM_CH_ACCEL, [self pm_ps_cm_isAccelerometerAvailable], NO, 0,
+                                 ((CMMotionManager *)self).accelerometerUpdateInterval,
+                                 "CMAccelerometerData", queue, handler, __builtin_return_address(0))) {
+        return;
     }
     if (handler != nil && pt_is_bypass_enabled()) {
         CMAccelerometerHandler userHandler = [handler copy];
@@ -2401,68 +1897,20 @@ static inline id ps_cm_cached_pull_sample(BOOL active,
 }
 
 - (void) pm_ps_cm_stopAccelerometerUpdates {
-    PSVirtualMotionState *st = ps_motion_state(self, NO);
-    if (st != nil) {
-        @synchronized (st) {
-            st.accelActive = NO;
-            st.accelGen++;
-            st.lastAccelSample = nil;
-            st.lastAccelMonoSec = 0.0;
-            if (st.accelTimer) { dispatch_source_cancel(st.accelTimer); st.accelTimer = nil; }
-        }
-    }
+    ps_cm_stop_channel(self, PS_CM_CH_ACCEL, NO);
     [self pm_ps_cm_stopAccelerometerUpdates];
 }
 
 - (void) pm_ps_cm_startGyroUpdates {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        ![self pm_ps_cm_isGyroAvailable]) {
-        PSVirtualMotionState *st = ps_motion_state(self, YES);
-        @synchronized (st) {
-            st.gyroActive = YES;
-            st.lastGyroSample = nil;
-            st.lastGyroMonoSec = 0.0;
-        }
-    }
+    ps_cm_start_channel_pull(self, PS_CM_CH_GYRO, [self pm_ps_cm_isGyroAvailable], NO, 0, __builtin_return_address(0));
     [self pm_ps_cm_startGyroUpdates];
 }
 
 - (void) pm_ps_cm_startGyroUpdatesToQueue:(NSOperationQueue *)queue withHandler:(CMGyroHandler)handler {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        ![self pm_ps_cm_isGyroAvailable]) {
-        PSVirtualMotionState *st = ps_motion_state(self, YES);
-        @synchronized (st) {
-            st.gyroActive = YES;
-            st.lastGyroSample = nil;
-            st.lastGyroMonoSec = 0.0;
-            uint64_t gen = ++st.gyroGen;
-            if (st.gyroTimer) { dispatch_source_cancel(st.gyroTimer); st.gyroTimer = nil; }
-            if (handler != nil) {
-                CMGyroHandler userHandler = [handler copy];
-                NSTimeInterval iv = ((CMMotionManager *)self).gyroUpdateInterval;
-                dispatch_source_t timer = ps_create_suspended_motion_timer(self, iv, queue, ^(id mgr) {
-                    PSVirtualMotionState *curSt = ps_motion_state(mgr, NO);
-                    CMGyroData *sample = nil;
-                    if (curSt != nil) {
-                        @synchronized (curSt) {
-                            if (curSt.gyroActive && curSt.gyroGen == gen) {
-                                sample = ps_make_virtual_sample_instance_with_state(objc_getClass("CMGyroData"), curSt);
-                            }
-                        }
-                    }
-                    if (sample != nil) {
-                        userHandler(sample, nil);
-                    }
-                });
-                if (timer != nil) {
-                    st.gyroTimer = timer;
-                    dispatch_resume(timer);
-                }
-                return;
-            }
-        }
+    if (ps_cm_start_channel_push(self, PS_CM_CH_GYRO, [self pm_ps_cm_isGyroAvailable], NO, 0,
+                                 ((CMMotionManager *)self).gyroUpdateInterval,
+                                 "CMGyroData", queue, handler, __builtin_return_address(0))) {
+        return;
     }
     if (handler != nil && pt_is_bypass_enabled()) {
         CMGyroHandler userHandler = [handler copy];
@@ -2476,68 +1924,19 @@ static inline id ps_cm_cached_pull_sample(BOOL active,
 }
 
 - (void) pm_ps_cm_stopGyroUpdates {
-    PSVirtualMotionState *st = ps_motion_state(self, NO);
-    if (st != nil) {
-        @synchronized (st) {
-            st.gyroActive = NO;
-            st.gyroGen++;
-            st.lastGyroSample = nil;
-            st.lastGyroMonoSec = 0.0;
-            if (st.gyroTimer) { dispatch_source_cancel(st.gyroTimer); st.gyroTimer = nil; }
-        }
-    }
+    ps_cm_stop_channel(self, PS_CM_CH_GYRO, NO);
     [self pm_ps_cm_stopGyroUpdates];
 }
 
 - (void) pm_ps_cm_startMagnetometerUpdates {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        ![self pm_ps_cm_isMagnetometerAvailable]) {
-        PSVirtualMotionState *st = ps_motion_state(self, YES);
-        @synchronized (st) {
-            st.magActive = YES;
-            st.lastMagSample = nil;
-            st.lastMagMonoSec = 0.0;
-        }
-    }
+    ps_cm_start_channel_pull(self, PS_CM_CH_MAG, [self pm_ps_cm_isMagnetometerAvailable], NO, 0, __builtin_return_address(0));
     [self pm_ps_cm_startMagnetometerUpdates];
 }
 
 - (void) pm_ps_cm_startMagnetometerUpdatesToQueue:(NSOperationQueue *)queue withHandler:(CMMagnetometerHandler)handler {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        ![self pm_ps_cm_isMagnetometerAvailable]) {
-        PSVirtualMotionState *st = ps_motion_state(self, YES);
-        @synchronized (st) {
-            st.magActive = YES;
-            st.lastMagSample = nil;
-            st.lastMagMonoSec = 0.0;
-            uint64_t gen = ++st.magGen;
-            if (st.magTimer) { dispatch_source_cancel(st.magTimer); st.magTimer = nil; }
-            if (handler != nil) {
-                CMMagnetometerHandler userHandler = [handler copy];
-                NSTimeInterval iv = st.hasExplicitMagUpdateInterval ? st.explicitMagUpdateInterval : 0.01;
-                dispatch_source_t timer = ps_create_suspended_motion_timer(self, iv, queue, ^(id mgr) {
-                    PSVirtualMotionState *curSt = ps_motion_state(mgr, NO);
-                    CMMagnetometerData *sample = nil;
-                    if (curSt != nil) {
-                        @synchronized (curSt) {
-                            if (curSt.magActive && curSt.magGen == gen) {
-                                sample = ps_make_virtual_sample_instance_with_state(objc_getClass("CMMagnetometerData"), curSt);
-                            }
-                        }
-                    }
-                    if (sample != nil) {
-                        userHandler(sample, nil);
-                    }
-                });
-                if (timer != nil) {
-                    st.magTimer = timer;
-                    dispatch_resume(timer);
-                }
-                return;
-            }
-        }
+    if (ps_cm_start_channel_push(self, PS_CM_CH_MAG, [self pm_ps_cm_isMagnetometerAvailable], NO, 0,
+                                 0.01, "CMMagnetometerData", queue, handler, __builtin_return_address(0))) {
+        return;
     }
     if (handler != nil && pt_is_bypass_enabled()) {
         CMMagnetometerHandler userHandler = [handler copy];
@@ -2551,98 +1950,28 @@ static inline id ps_cm_cached_pull_sample(BOOL active,
 }
 
 - (void) pm_ps_cm_stopMagnetometerUpdates {
-    PSVirtualMotionState *st = ps_motion_state(self, NO);
-    if (st != nil) {
-        @synchronized (st) {
-            st.magActive = NO;
-            st.magGen++;
-            st.lastMagSample = nil;
-            st.lastMagMonoSec = 0.0;
-            if (st.magTimer) { dispatch_source_cancel(st.magTimer); st.magTimer = nil; }
-        }
-    }
+    ps_cm_stop_channel(self, PS_CM_CH_MAG, NO);
     [self pm_ps_cm_stopMagnetometerUpdates];
 }
 
 - (void) pm_ps_cm_startDeviceMotionUpdates {
-    const void *caller = __builtin_return_address(0);
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller)) {
-        PSVirtualMotionState *st = ps_motion_state(self, YES);
-        BOOL nativeAvail = [self pm_ps_cm_isDeviceMotionAvailable];
-        @synchronized (st) {
-            st.dmReferenceFrame = CMAttitudeReferenceFrameXArbitraryZVertical;
-            st.hasSimQuat = NO;
-            st.simLastTs = 0.0;
-            if (!nativeAvail) {
-                st.dmActive = YES;
-                st.lastDMSample = nil;
-                st.lastDMMonoSec = 0.0;
-            }
-        }
-    }
+    ps_cm_start_channel_pull(self, PS_CM_CH_DM, [self pm_ps_cm_isDeviceMotionAvailable], YES,
+                             CMAttitudeReferenceFrameXArbitraryZVertical, __builtin_return_address(0));
     [self pm_ps_cm_startDeviceMotionUpdates];
 }
 
 - (void) pm_ps_cm_startDeviceMotionUpdatesUsingReferenceFrame:(CMAttitudeReferenceFrame)frame {
-    const void *caller = __builtin_return_address(0);
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller)) {
-        PSVirtualMotionState *st = ps_motion_state(self, YES);
-        BOOL nativeAvail = [self pm_ps_cm_isDeviceMotionAvailable];
-        @synchronized (st) {
-            st.dmReferenceFrame = (frame != 0) ? frame : CMAttitudeReferenceFrameXArbitraryZVertical;
-            st.hasSimQuat = NO;
-            st.simLastTs = 0.0;
-            if (!nativeAvail) {
-                st.dmActive = YES;
-                st.lastDMSample = nil;
-                st.lastDMMonoSec = 0.0;
-            }
-        }
-    }
+    ps_cm_start_channel_pull(self, PS_CM_CH_DM, [self pm_ps_cm_isDeviceMotionAvailable], YES,
+                             frame, __builtin_return_address(0));
     [self pm_ps_cm_startDeviceMotionUpdatesUsingReferenceFrame:frame];
 }
 
 - (void) pm_ps_cm_startDeviceMotionUpdatesToQueue:(NSOperationQueue *)queue withHandler:(CMDeviceMotionHandler)handler {
-    const void *caller = __builtin_return_address(0);
     CMAttitudeReferenceFrame effectiveFrame = CMAttitudeReferenceFrameXArbitraryZVertical;
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller)) {
-        PSVirtualMotionState *st = ps_motion_state(self, YES);
-        BOOL nativeAvail = [self pm_ps_cm_isDeviceMotionAvailable];
-        @synchronized (st) {
-            st.dmReferenceFrame = effectiveFrame;
-            st.hasSimQuat = NO;
-            st.simLastTs = 0.0;
-            if (!nativeAvail) {
-                st.dmActive = YES;
-                st.lastDMSample = nil;
-                st.lastDMMonoSec = 0.0;
-                uint64_t gen = ++st.dmGen;
-                if (st.dmTimer) { dispatch_source_cancel(st.dmTimer); st.dmTimer = nil; }
-                if (handler != nil) {
-                    CMDeviceMotionHandler userHandler = [handler copy];
-                    NSTimeInterval iv = ((CMMotionManager *)self).deviceMotionUpdateInterval;
-                    dispatch_source_t timer = ps_create_suspended_motion_timer(self, iv, queue, ^(id mgr) {
-                        PSVirtualMotionState *curSt = ps_motion_state(mgr, NO);
-                        CMDeviceMotion *sample = nil;
-                        if (curSt != nil) {
-                            @synchronized (curSt) {
-                                if (curSt.dmActive && curSt.dmGen == gen) {
-                                    sample = ps_make_virtual_sample_instance_with_state(objc_getClass("CMDeviceMotion"), curSt);
-                                }
-                            }
-                        }
-                        if (sample != nil) {
-                            userHandler(sample, nil);
-                        }
-                    });
-                    if (timer != nil) {
-                        st.dmTimer = timer;
-                        dispatch_resume(timer);
-                    }
-                    return;
-                }
-            }
-        }
+    if (ps_cm_start_channel_push(self, PS_CM_CH_DM, [self pm_ps_cm_isDeviceMotionAvailable], YES, effectiveFrame,
+                                 ((CMMotionManager *)self).deviceMotionUpdateInterval,
+                                 "CMDeviceMotion", queue, handler, __builtin_return_address(0))) {
+        return;
     }
     if (handler != nil && pt_is_bypass_enabled()) {
         CMDeviceMotionHandler userHandler = [handler copy];
@@ -2661,46 +1990,11 @@ static inline id ps_cm_cached_pull_sample(BOOL active,
 - (void) pm_ps_cm_startDeviceMotionUpdatesUsingReferenceFrame:(CMAttitudeReferenceFrame)frame
                                                       toQueue:(NSOperationQueue *)queue
                                                   withHandler:(CMDeviceMotionHandler)handler {
-    const void *caller = __builtin_return_address(0);
     CMAttitudeReferenceFrame effectiveFrame = (frame != 0) ? frame : CMAttitudeReferenceFrameXArbitraryZVertical;
-    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller)) {
-        PSVirtualMotionState *st = ps_motion_state(self, YES);
-        BOOL nativeAvail = [self pm_ps_cm_isDeviceMotionAvailable];
-        @synchronized (st) {
-            st.dmReferenceFrame = effectiveFrame;
-            st.hasSimQuat = NO;
-            st.simLastTs = 0.0;
-            if (!nativeAvail) {
-                st.dmActive = YES;
-                st.lastDMSample = nil;
-                st.lastDMMonoSec = 0.0;
-                uint64_t gen = ++st.dmGen;
-                if (st.dmTimer) { dispatch_source_cancel(st.dmTimer); st.dmTimer = nil; }
-                if (handler != nil) {
-                    CMDeviceMotionHandler userHandler = [handler copy];
-                    NSTimeInterval iv = ((CMMotionManager *)self).deviceMotionUpdateInterval;
-                    dispatch_source_t timer = ps_create_suspended_motion_timer(self, iv, queue, ^(id mgr) {
-                        PSVirtualMotionState *curSt = ps_motion_state(mgr, NO);
-                        CMDeviceMotion *sample = nil;
-                        if (curSt != nil) {
-                            @synchronized (curSt) {
-                                if (curSt.dmActive && curSt.dmGen == gen) {
-                                    sample = ps_make_virtual_sample_instance_with_state(objc_getClass("CMDeviceMotion"), curSt);
-                                }
-                            }
-                        }
-                        if (sample != nil) {
-                            userHandler(sample, nil);
-                        }
-                    });
-                    if (timer != nil) {
-                        st.dmTimer = timer;
-                        dispatch_resume(timer);
-                    }
-                    return;
-                }
-            }
-        }
+    if (ps_cm_start_channel_push(self, PS_CM_CH_DM, [self pm_ps_cm_isDeviceMotionAvailable], YES, effectiveFrame,
+                                 ((CMMotionManager *)self).deviceMotionUpdateInterval,
+                                 "CMDeviceMotion", queue, handler, __builtin_return_address(0))) {
+        return;
     }
     if (handler != nil && pt_is_bypass_enabled()) {
         CMDeviceMotionHandler userHandler = [handler copy];
@@ -2717,19 +2011,7 @@ static inline id ps_cm_cached_pull_sample(BOOL active,
 }
 
 - (void) pm_ps_cm_stopDeviceMotionUpdates {
-    PSVirtualMotionState *st = ps_motion_state(self, NO);
-    if (st != nil) {
-        @synchronized (st) {
-            st.dmActive = NO;
-            st.dmGen++;
-            st.dmReferenceFrame = 0;
-            st.hasSimQuat = NO;
-            st.simLastTs = 0.0;
-            st.lastDMSample = nil;
-            st.lastDMMonoSec = 0.0;
-            if (st.dmTimer) { dispatch_source_cancel(st.dmTimer); st.dmTimer = nil; }
-        }
-    }
+    ps_cm_stop_channel(self, PS_CM_CH_DM, YES);
     [self pm_ps_cm_stopDeviceMotionUpdates];
 }
 
@@ -2767,12 +2049,11 @@ static inline id ps_cm_cached_pull_sample(BOOL active,
                                 }
                             }
                         }
-                        if (!shouldEmit) {
-                            return;
-                        }
-                        CMAltitudeData *sample = ps_make_virtual_altitude_sample(isFirst);
-                        if (sample != nil) {
-                            userHandler(sample, nil);
+                        if (shouldEmit) {
+                            CMAltitudeData *sample = ps_make_virtual_altitude_sample(isFirst);
+                            if (sample != nil) {
+                                userHandler(sample, nil);
+                            }
                         }
                     });
                     if (timer != nil) {
@@ -2815,9 +2096,6 @@ static inline id ps_cm_cached_pull_sample(BOOL active,
 __attribute__((visibility("hidden"))) void ps_install_coremotion_hooks_if_loaded(void) {
     static _Atomic bool s_cm_data_done = false;
     static _Atomic bool s_cm_mgr_done = false;
-    static _Atomic bool s_cm_alt_done = false;
-    static _Atomic bool s_cm_ped_done = false;
-    static _Atomic bool s_cm_act_done = false;
     if (!atomic_load_explicit(&s_cm_data_done, memory_order_acquire)) {
         Class logCls = objc_getClass("CMLogItem");
         Class accelCls = objc_getClass("CMAccelerometerData");
@@ -2831,88 +2109,93 @@ __attribute__((visibility("hidden"))) void ps_install_coremotion_hooks_if_loaded
             static dispatch_once_t cmDataOnce;
             dispatch_once(&cmDataOnce, ^{
                 SEL contTsSel = NSSelectorFromString(@"continuousTimestamp");
-            Class logHierarchy[] = { logCls, accelCls, gyroCls, magCls, dmCls, altDataCls };
-            for (size_t i = 0; i < sizeof(logHierarchy) / sizeof(logHierarchy[0]); i++) {
-                Class c = logHierarchy[i];
-                if (c == Nil) {
-                    continue;
-                }
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_timestamp_imps, c, @selector(timestamp), @selector(pm_ps_cm_sample_timestamp));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_cont_ts_imps, c, contTsSel, @selector(pm_ps_cm_sample_continuousTimestamp));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_copy_imps, c, @selector(copyWithZone:), @selector(pm_ps_cm_copyWithZone:));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_encode_imps, c, @selector(encodeWithCoder:), @selector(pm_ps_cm_encodeWithCoder:));
-                if (c != logCls) {
-                    ps_swizzle_cm_sel_if_defined(&s_cm_orig_desc_imps, c, @selector(description), @selector(pm_ps_cm_sample_description));
-                    if (ps_class_defines_instance_method(c, @selector(isEqual:))) {
-                        ps_swizzle_class_sel_storing_imp(&s_cm_swizzle_lock, &s_cm_orig_isEqual_imps, c,
-                                                         @selector(isEqual:), @selector(pm_ps_cm_isEqual:));
-                    } else {
-                        Method origM = class_getInstanceMethod(c, @selector(isEqual:));
-                        Method hookM = class_getInstanceMethod([PSSwizzleHooks class], @selector(pm_ps_cm_isEqual:));
-                        if (origM != NULL && hookM != NULL) {
-                            IMP origIMP = method_getImplementation(origM);
-                            IMP hookIMP = method_getImplementation(hookM);
-                            if (origIMP != NULL && hookIMP != NULL && origIMP != hookIMP) {
-                                os_unfair_lock_lock(&s_cm_swizzle_lock);
-                                if (s_cm_orig_isEqual_imps == NULL) {
-                                    s_cm_orig_isEqual_imps = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, NULL, NULL);
+                Class logHierarchy[] = { logCls, accelCls, gyroCls, magCls, dmCls, altDataCls };
+                for (size_t i = 0; i < PS_ARRAY_COUNT(logHierarchy); i++) {
+                    Class c = logHierarchy[i];
+                    if (c == Nil) {
+                        continue;
+                    }
+                    ps_swizzle_cm_sel_if_defined(&s_cm_orig_imps[PT_CM_SLOT_TIMESTAMP], c, @selector(timestamp), @selector(pm_ps_cm_sample_timestamp));
+                    ps_swizzle_cm_sel_if_defined(&s_cm_orig_imps[PT_CM_SLOT_CONT_TS], c, contTsSel, @selector(pm_ps_cm_sample_continuousTimestamp));
+                    ps_swizzle_cm_sel_if_defined(&s_cm_orig_imps[PT_CM_SLOT_COPY], c, @selector(copyWithZone:), @selector(pm_ps_cm_copyWithZone:));
+                    ps_swizzle_cm_sel_if_defined(&s_cm_orig_imps[PT_CM_SLOT_ENCODE], c, @selector(encodeWithCoder:), @selector(pm_ps_cm_encodeWithCoder:));
+                    if (c != logCls) {
+                        ps_swizzle_cm_sel_if_defined(&s_cm_orig_imps[PT_CM_SLOT_DESC], c, @selector(description), @selector(pm_ps_cm_sample_description));
+                        if (ps_class_defines_instance_method(c, @selector(isEqual:))) {
+                            ps_swizzle_class_sel_storing_imp(&s_cm_swizzle_lock, &s_cm_orig_imps[PT_CM_SLOT_ISEQUAL], c,
+                                                             @selector(isEqual:), @selector(pm_ps_cm_isEqual:));
+                        } else {
+                            Method origM = class_getInstanceMethod(c, @selector(isEqual:));
+                            Method hookM = class_getInstanceMethod([PSSwizzleHooks class], @selector(pm_ps_cm_isEqual:));
+                            if (origM != NULL && hookM != NULL) {
+                                IMP origIMP = method_getImplementation(origM);
+                                IMP hookIMP = method_getImplementation(hookM);
+                                if (origIMP != NULL && hookIMP != NULL && origIMP != hookIMP) {
+                                    os_unfair_lock_lock(&s_cm_swizzle_lock);
+                                    if (s_cm_orig_imps[PT_CM_SLOT_ISEQUAL] == NULL) {
+                                        s_cm_orig_imps[PT_CM_SLOT_ISEQUAL] = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, NULL, NULL);
+                                    }
+                                    if (s_cm_orig_imps[PT_CM_SLOT_ISEQUAL] != NULL &&
+                                        !CFDictionaryContainsKey(s_cm_orig_imps[PT_CM_SLOT_ISEQUAL], (__bridge const void *)c)) {
+                                        CFDictionarySetValue(s_cm_orig_imps[PT_CM_SLOT_ISEQUAL], (__bridge const void *)c, (const void *)origIMP);
+                                        class_addMethod(c, @selector(isEqual:), hookIMP, method_getTypeEncoding(origM));
+                                    }
+                                    os_unfair_lock_unlock(&s_cm_swizzle_lock);
+                                    pt_register_swizzled_imp((const void *)hookIMP, (const void *)origIMP);
                                 }
-                                if (s_cm_orig_isEqual_imps != NULL &&
-                                    !CFDictionaryContainsKey(s_cm_orig_isEqual_imps, (__bridge const void *)c)) {
-                                    CFDictionarySetValue(s_cm_orig_isEqual_imps, (__bridge const void *)c, (const void *)origIMP);
-                                    class_addMethod(c, @selector(isEqual:), hookIMP, method_getTypeEncoding(origM));
-                                }
-                                os_unfair_lock_unlock(&s_cm_swizzle_lock);
-                                pt_register_swizzled_imp((const void *)hookIMP, (const void *)origIMP);
                             }
                         }
                     }
                 }
-            }
-            ps_swizzle_cm_sel_if_defined(&s_cm_orig_accel_imps, accelCls, @selector(acceleration), @selector(pm_ps_cm_sample_acceleration));
-            ps_swizzle_cm_sel_if_defined(&s_cm_orig_rot_imps, gyroCls, @selector(rotationRate), @selector(pm_ps_cm_sample_rotationRate));
-            ps_swizzle_cm_sel_if_defined(&s_cm_orig_mag_imps, magCls, @selector(magneticField), @selector(pm_ps_cm_sample_magneticField));
-
-            if (attCls != Nil) {
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_copy_imps, attCls, @selector(copyWithZone:), @selector(pm_ps_cm_copyWithZone:));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_encode_imps, attCls, @selector(encodeWithCoder:), @selector(pm_ps_cm_encodeWithCoder:));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_desc_imps, attCls, @selector(description), @selector(pm_ps_cm_sample_description));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_isEqual_imps, attCls, @selector(isEqual:), @selector(pm_ps_cm_isEqual:));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_att_roll_imps, attCls, @selector(roll), @selector(pm_ps_cm_attitude_roll));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_att_pitch_imps, attCls, @selector(pitch), @selector(pm_ps_cm_attitude_pitch));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_att_yaw_imps, attCls, @selector(yaw), @selector(pm_ps_cm_attitude_yaw));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_att_quat_imps, attCls, @selector(quaternion), @selector(pm_ps_cm_attitude_quaternion));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_att_mat_imps, attCls, @selector(rotationMatrix), @selector(pm_ps_cm_attitude_rotationMatrix));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_att_mul_imps, attCls, @selector(multiplyByInverseOfAttitude:), @selector(pm_ps_cm_attitude_multiplyByInverseOfAttitude:));
-            }
-            if (dmCls != Nil) {
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_isEqual_imps, dmCls, @selector(isEqual:), @selector(pm_ps_cm_isEqual:));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_dm_attitude_imps, dmCls, @selector(attitude), @selector(pm_ps_cm_dm_attitude));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_dm_gravity_imps, dmCls, @selector(gravity), @selector(pm_ps_cm_dm_gravity));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_dm_userAccel_imps, dmCls, @selector(userAcceleration), @selector(pm_ps_cm_dm_userAcceleration));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_rot_imps, dmCls, @selector(rotationRate), @selector(pm_ps_cm_sample_rotationRate));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_dm_mag_imps, dmCls, @selector(magneticField), @selector(pm_ps_cm_dm_magneticField));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_dm_heading_imps, dmCls, @selector(heading), @selector(pm_ps_cm_dm_heading));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_dm_headingAcc_imps, dmCls, NSSelectorFromString(@"headingAccuracy"), @selector(pm_ps_cm_dm_headingAccuracy));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_dm_sensorLoc_imps, dmCls, @selector(sensorLocation), @selector(pm_ps_cm_dm_sensorLocation));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_dm_isInit_imps, dmCls, NSSelectorFromString(@"isInitialized"), @selector(pm_ps_cm_dm_isInitialized));
-            }
-            if (altDataCls != Nil) {
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_alt_rel_imps, altDataCls, @selector(relativeAltitude), @selector(pm_ps_cm_alt_relativeAltitude));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_alt_press_imps, altDataCls, @selector(pressure), @selector(pm_ps_cm_alt_pressure));
-            }
-            Class pedDataCls = objc_getClass("CMPedometerData");
-            if (pedDataCls != Nil) {
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_ped_startDate_imps, pedDataCls, @selector(startDate), @selector(pm_ps_cm_ped_data_startDate));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_ped_endDate_imps, pedDataCls, @selector(endDate), @selector(pm_ps_cm_ped_data_endDate));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_ped_steps_imps, pedDataCls, @selector(numberOfSteps), @selector(pm_ps_cm_ped_data_numberOfSteps));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_ped_dist_imps, pedDataCls, @selector(distance), @selector(pm_ps_cm_ped_data_distance));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_ped_floorsAsc_imps, pedDataCls, @selector(floorsAscended), @selector(pm_ps_cm_ped_data_floorsAscended));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_ped_floorsDesc_imps, pedDataCls, @selector(floorsDescended), @selector(pm_ps_cm_ped_data_floorsDescended));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_ped_curPace_imps, pedDataCls, @selector(currentPace), @selector(pm_ps_cm_ped_data_currentPace));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_ped_curCadence_imps, pedDataCls, @selector(currentCadence), @selector(pm_ps_cm_ped_data_currentCadence));
-                ps_swizzle_cm_sel_if_defined(&s_cm_orig_ped_avgPace_imps, pedDataCls, @selector(averageActivePace), @selector(pm_ps_cm_ped_data_averageActivePace));
-            }
+                static const struct {
+                    const char *clsName;
+                    pt_cm_imp_slot_t slot;
+                    const char *origSel;
+                    const char *hookSel;
+                } kDataSpecs[] = {
+                    { "CMAccelerometerData", PT_CM_SLOT_ACCEL, "acceleration", "pm_ps_cm_sample_acceleration" },
+                    { "CMGyroData", PT_CM_SLOT_ROT, "rotationRate", "pm_ps_cm_sample_rotationRate" },
+                    { "CMMagnetometerData", PT_CM_SLOT_MAG, "magneticField", "pm_ps_cm_sample_magneticField" },
+                    { "CMAttitude", PT_CM_SLOT_COPY, "copyWithZone:", "pm_ps_cm_copyWithZone:" },
+                    { "CMAttitude", PT_CM_SLOT_ENCODE, "encodeWithCoder:", "pm_ps_cm_encodeWithCoder:" },
+                    { "CMAttitude", PT_CM_SLOT_DESC, "description", "pm_ps_cm_sample_description" },
+                    { "CMAttitude", PT_CM_SLOT_ISEQUAL, "isEqual:", "pm_ps_cm_isEqual:" },
+                    { "CMAttitude", PT_CM_SLOT_ATT_ROLL, "roll", "pm_ps_cm_attitude_roll" },
+                    { "CMAttitude", PT_CM_SLOT_ATT_PITCH, "pitch", "pm_ps_cm_attitude_pitch" },
+                    { "CMAttitude", PT_CM_SLOT_ATT_YAW, "yaw", "pm_ps_cm_attitude_yaw" },
+                    { "CMAttitude", PT_CM_SLOT_ATT_QUAT, "quaternion", "pm_ps_cm_attitude_quaternion" },
+                    { "CMAttitude", PT_CM_SLOT_ATT_MAT, "rotationMatrix", "pm_ps_cm_attitude_rotationMatrix" },
+                    { "CMAttitude", PT_CM_SLOT_ATT_MUL, "multiplyByInverseOfAttitude:", "pm_ps_cm_attitude_multiplyByInverseOfAttitude:" },
+                    { "CMDeviceMotion", PT_CM_SLOT_ISEQUAL, "isEqual:", "pm_ps_cm_isEqual:" },
+                    { "CMDeviceMotion", PT_CM_SLOT_DM_ATTITUDE, "attitude", "pm_ps_cm_dm_attitude" },
+                    { "CMDeviceMotion", PT_CM_SLOT_DM_GRAVITY, "gravity", "pm_ps_cm_dm_gravity" },
+                    { "CMDeviceMotion", PT_CM_SLOT_DM_USER_ACCEL, "userAcceleration", "pm_ps_cm_dm_userAcceleration" },
+                    { "CMDeviceMotion", PT_CM_SLOT_ROT, "rotationRate", "pm_ps_cm_sample_rotationRate" },
+                    { "CMDeviceMotion", PT_CM_SLOT_DM_MAG, "magneticField", "pm_ps_cm_dm_magneticField" },
+                    { "CMDeviceMotion", PT_CM_SLOT_DM_HEADING, "heading", "pm_ps_cm_dm_heading" },
+                    { "CMDeviceMotion", PT_CM_SLOT_DM_HEADING_ACC, "headingAccuracy", "pm_ps_cm_dm_headingAccuracy" },
+                    { "CMDeviceMotion", PT_CM_SLOT_DM_SENSOR_LOC, "sensorLocation", "pm_ps_cm_dm_sensorLocation" },
+                    { "CMDeviceMotion", PT_CM_SLOT_DM_IS_INIT, "isInitialized", "pm_ps_cm_dm_isInitialized" },
+                    { "CMAltitudeData", PT_CM_SLOT_ALT_REL, "relativeAltitude", "pm_ps_cm_alt_relativeAltitude" },
+                    { "CMAltitudeData", PT_CM_SLOT_ALT_PRESS, "pressure", "pm_ps_cm_alt_pressure" },
+                    { "CMPedometerData", PT_CM_SLOT_PED_START_DATE, "startDate", "pm_ps_cm_ped_data_startDate" },
+                    { "CMPedometerData", PT_CM_SLOT_PED_END_DATE, "endDate", "pm_ps_cm_ped_data_endDate" },
+                    { "CMPedometerData", PT_CM_SLOT_PED_STEPS, "numberOfSteps", "pm_ps_cm_ped_data_numberOfSteps" },
+                    { "CMPedometerData", PT_CM_SLOT_PED_DIST, "distance", "pm_ps_cm_ped_data_distance" },
+                    { "CMPedometerData", PT_CM_SLOT_PED_FLOORS_ASC, "floorsAscended", "pm_ps_cm_ped_data_floorsAscended" },
+                    { "CMPedometerData", PT_CM_SLOT_PED_FLOORS_DESC, "floorsDescended", "pm_ps_cm_ped_data_floorsDescended" },
+                    { "CMPedometerData", PT_CM_SLOT_PED_CUR_PACE, "currentPace", "pm_ps_cm_ped_data_currentPace" },
+                    { "CMPedometerData", PT_CM_SLOT_PED_CUR_CADENCE, "currentCadence", "pm_ps_cm_ped_data_currentCadence" },
+                    { "CMPedometerData", PT_CM_SLOT_PED_AVG_PACE, "averageActivePace", "pm_ps_cm_ped_data_averageActivePace" },
+                };
+                for (size_t i = 0; i < PS_ARRAY_COUNT(kDataSpecs); i++) {
+                    Class cls = objc_getClass(kDataSpecs[i].clsName);
+                    if (cls != Nil) {
+                        ps_swizzle_cm_sel_if_defined(&s_cm_orig_imps[kDataSpecs[i].slot], cls,
+                                                     sel_registerName(kDataSpecs[i].origSel),
+                                                     sel_registerName(kDataSpecs[i].hookSel));
+                    }
+                }
                 atomic_store_explicit(&s_cm_data_done, true, memory_order_release);
             });
         }
@@ -2922,146 +2205,90 @@ __attribute__((visibility("hidden"))) void ps_install_coremotion_hooks_if_loaded
         if (cmCls != Nil) {
             static dispatch_once_t cmOnce;
             dispatch_once(&cmOnce, ^{
-            char frameTypes[32];
-            snprintf(frameTypes, sizeof(frameTypes), "%s@:", @encode(CMAttitudeReferenceFrame));
-            SEL availFramesSel = sel_registerName("availableAttitudeReferenceFrames");
-            Method refMethod = class_getInstanceMethod(cmCls, @selector(isDeviceMotionAvailable));
-            IMP refOrigImp = (refMethod != NULL) ? method_getImplementation(refMethod) : NULL;
-            if (class_getClassMethod(cmCls, availFramesSel) != NULL) {
-                ps_swizzle_class_method(cmCls, availFramesSel, @selector(pm_ps_cm_availableAttitudeReferenceFrames));
-            } else {
-                Class metaCls = object_getClass(cmCls);
-                if (metaCls != Nil) {
-                    if (class_addMethod(metaCls,
-                                        availFramesSel,
-                                        (IMP)ps_cm_fallback_availableAttitudeReferenceFrames,
-                                        frameTypes) && refOrigImp != NULL) {
-                        pt_register_swizzled_imp((const void *)ps_cm_fallback_availableAttitudeReferenceFrames,
-                                                 (const void *)refOrigImp);
+                char frameTypes[32];
+                snprintf(frameTypes, sizeof(frameTypes), "%s@:", @encode(CMAttitudeReferenceFrame));
+                SEL availFramesSel = sel_registerName("availableAttitudeReferenceFrames");
+                Method refMethod = class_getInstanceMethod(cmCls, @selector(isDeviceMotionAvailable));
+                IMP refOrigImp = (refMethod != NULL) ? method_getImplementation(refMethod) : NULL;
+                if (class_getClassMethod(cmCls, availFramesSel) != NULL) {
+                    ps_swizzle_class_method(cmCls, availFramesSel, @selector(pm_ps_cm_availableAttitudeReferenceFrames));
+                } else {
+                    Class metaCls = object_getClass(cmCls);
+                    if (metaCls != Nil &&
+                        class_addMethod(metaCls, availFramesSel, (IMP)ps_cm_fallback_availableAttitudeReferenceFrames, frameTypes) &&
+                        refOrigImp != NULL) {
+                        pt_register_swizzled_imp((const void *)ps_cm_fallback_availableAttitudeReferenceFrames, (const void *)refOrigImp);
                     }
                 }
-            }
-            SEL attFrameSel = sel_registerName("attitudeReferenceFrame");
-            if (class_getInstanceMethod(cmCls, attFrameSel) != NULL) {
-                ps_swizzle_instance_method(cmCls, attFrameSel, @selector(pm_ps_cm_attitudeReferenceFrame));
-            } else {
-                if (class_addMethod(cmCls,
-                                    attFrameSel,
-                                    (IMP)ps_cm_fallback_attitudeReferenceFrame,
-                                    frameTypes) && refOrigImp != NULL) {
-                    pt_register_swizzled_imp((const void *)ps_cm_fallback_attitudeReferenceFrame,
-                                             (const void *)refOrigImp);
+                SEL attFrameSel = sel_registerName("attitudeReferenceFrame");
+                if (class_getInstanceMethod(cmCls, attFrameSel) != NULL) {
+                    ps_swizzle_instance_method(cmCls, attFrameSel, @selector(pm_ps_cm_attitudeReferenceFrame));
+                } else if (class_addMethod(cmCls, attFrameSel, (IMP)ps_cm_fallback_attitudeReferenceFrame, frameTypes) &&
+                           refOrigImp != NULL) {
+                    pt_register_swizzled_imp((const void *)ps_cm_fallback_attitudeReferenceFrame, (const void *)refOrigImp);
                 }
-            }
-            ps_swizzle_instance_method(cmCls, @selector(isAccelerometerAvailable), @selector(pm_ps_cm_isAccelerometerAvailable));
-            ps_swizzle_instance_method(cmCls, @selector(isGyroAvailable), @selector(pm_ps_cm_isGyroAvailable));
-            ps_swizzle_instance_method(cmCls, @selector(isMagnetometerAvailable), @selector(pm_ps_cm_isMagnetometerAvailable));
-            ps_swizzle_instance_method(cmCls, @selector(isDeviceMotionAvailable), @selector(pm_ps_cm_isDeviceMotionAvailable));
-            ps_swizzle_instance_method(cmCls, @selector(isAccelerometerActive), @selector(pm_ps_cm_isAccelerometerActive));
-            ps_swizzle_instance_method(cmCls, @selector(isGyroActive), @selector(pm_ps_cm_isGyroActive));
-            ps_swizzle_instance_method(cmCls, @selector(isMagnetometerActive), @selector(pm_ps_cm_isMagnetometerActive));
-            ps_swizzle_instance_method(cmCls, @selector(isDeviceMotionActive), @selector(pm_ps_cm_isDeviceMotionActive));
-            ps_swizzle_instance_method(cmCls, @selector(magnetometerUpdateInterval), @selector(pm_ps_cm_magnetometerUpdateInterval));
-            ps_swizzle_instance_method(cmCls, @selector(setMagnetometerUpdateInterval:), @selector(pm_ps_cm_setMagnetometerUpdateInterval:));
-            ps_swizzle_instance_method(cmCls, @selector(accelerometerData), @selector(pm_ps_cm_accelerometerData));
-            ps_swizzle_instance_method(cmCls, @selector(gyroData), @selector(pm_ps_cm_gyroData));
-            ps_swizzle_instance_method(cmCls, @selector(magnetometerData), @selector(pm_ps_cm_magnetometerData));
-            ps_swizzle_instance_method(cmCls, @selector(deviceMotion), @selector(pm_ps_cm_deviceMotion));
-            ps_swizzle_instance_method(cmCls, @selector(startAccelerometerUpdates), @selector(pm_ps_cm_startAccelerometerUpdates));
-            ps_swizzle_instance_method(cmCls, @selector(startAccelerometerUpdatesToQueue:withHandler:), @selector(pm_ps_cm_startAccelerometerUpdatesToQueue:withHandler:));
-            ps_swizzle_instance_method(cmCls, @selector(stopAccelerometerUpdates), @selector(pm_ps_cm_stopAccelerometerUpdates));
-            ps_swizzle_instance_method(cmCls, @selector(startGyroUpdates), @selector(pm_ps_cm_startGyroUpdates));
-            ps_swizzle_instance_method(cmCls, @selector(startGyroUpdatesToQueue:withHandler:), @selector(pm_ps_cm_startGyroUpdatesToQueue:withHandler:));
-            ps_swizzle_instance_method(cmCls, @selector(stopGyroUpdates), @selector(pm_ps_cm_stopGyroUpdates));
-            ps_swizzle_instance_method(cmCls, @selector(startMagnetometerUpdates), @selector(pm_ps_cm_startMagnetometerUpdates));
-            ps_swizzle_instance_method(cmCls, @selector(startMagnetometerUpdatesToQueue:withHandler:), @selector(pm_ps_cm_startMagnetometerUpdatesToQueue:withHandler:));
-            ps_swizzle_instance_method(cmCls, @selector(stopMagnetometerUpdates), @selector(pm_ps_cm_stopMagnetometerUpdates));
-            ps_swizzle_instance_method(cmCls, @selector(startDeviceMotionUpdates), @selector(pm_ps_cm_startDeviceMotionUpdates));
-            ps_swizzle_instance_method(cmCls, @selector(startDeviceMotionUpdatesUsingReferenceFrame:), @selector(pm_ps_cm_startDeviceMotionUpdatesUsingReferenceFrame:));
-            ps_swizzle_instance_method(cmCls, @selector(startDeviceMotionUpdatesToQueue:withHandler:), @selector(pm_ps_cm_startDeviceMotionUpdatesToQueue:withHandler:));
-            ps_swizzle_instance_method(cmCls, @selector(startDeviceMotionUpdatesUsingReferenceFrame:toQueue:withHandler:), @selector(pm_ps_cm_startDeviceMotionUpdatesUsingReferenceFrame:toQueue:withHandler:));
-            ps_swizzle_instance_method(cmCls, @selector(stopDeviceMotionUpdates), @selector(pm_ps_cm_stopDeviceMotionUpdates));
-            atomic_store_explicit(&s_cm_mgr_done, true, memory_order_release);
-        });
-        }
-    }
-    if (!atomic_load_explicit(&s_cm_alt_done, memory_order_acquire)) {
-        Class altCls = objc_getClass("CMAltimeter");
-        if (altCls != Nil) {
-            static dispatch_once_t altOnce;
-            dispatch_once(&altOnce, ^{
-                ps_swizzle_class_method(altCls, @selector(isRelativeAltitudeAvailable), @selector(pm_ps_cm_isRelativeAltitudeAvailable));
-                SEL absAltSel = sel_registerName("isAbsoluteAltitudeAvailable");
-                if (class_getClassMethod(altCls, absAltSel) != NULL) {
-                    ps_swizzle_class_method(altCls, absAltSel, @selector(pm_ps_cm_isAbsoluteAltitudeAvailable));
-                }
-                if (class_getInstanceMethod(altCls, @selector(startRelativeAltitudeUpdatesToQueue:withHandler:)) != NULL) {
-                    ps_swizzle_instance_method(altCls,
-                                               @selector(startRelativeAltitudeUpdatesToQueue:withHandler:),
-                                               @selector(pm_ps_cm_startRelativeAltitudeUpdatesToQueue:withHandler:));
-                }
-                if (class_getInstanceMethod(altCls, @selector(stopRelativeAltitudeUpdates)) != NULL) {
-                    ps_swizzle_instance_method(altCls,
-                                               @selector(stopRelativeAltitudeUpdates),
-                                               @selector(pm_ps_cm_stopRelativeAltitudeUpdates));
-                }
-                atomic_store_explicit(&s_cm_alt_done, true, memory_order_release);
-            });
-        }
-    }
-    if (!atomic_load_explicit(&s_cm_ped_done, memory_order_acquire)) {
-        Class pedCls = objc_getClass("CMPedometer");
-        if (pedCls != Nil) {
-            static dispatch_once_t pedOnce;
-            dispatch_once(&pedOnce, ^{
-                const struct {
-                    const char *origName;
-                    SEL hookSel;
-                } kPedSwizzles[] = {
-                    { "isStepCountingAvailable", @selector(pm_ps_cm_ped_isStepCountingAvailable) },
-                    { "isDistanceAvailable", @selector(pm_ps_cm_ped_isDistanceAvailable) },
-                    { "isFloorCountingAvailable", @selector(pm_ps_cm_ped_isFloorCountingAvailable) },
-                    { "isPaceAvailable", @selector(pm_ps_cm_ped_isPaceAvailable) },
-                    { "isCadenceAvailable", @selector(pm_ps_cm_ped_isCadenceAvailable) },
-                    { "isPedometerEventTrackingAvailable", @selector(pm_ps_cm_ped_isPedometerEventTrackingAvailable) },
-                    { "authorizationStatus", @selector(pm_ps_cm_ped_authorizationStatus) }
+                static const struct { const char *orig; const char *hook; } kMgrInstHooks[] = {
+                    { "isAccelerometerAvailable", "pm_ps_cm_isAccelerometerAvailable" },
+                    { "isGyroAvailable", "pm_ps_cm_isGyroAvailable" },
+                    { "isMagnetometerAvailable", "pm_ps_cm_isMagnetometerAvailable" },
+                    { "isDeviceMotionAvailable", "pm_ps_cm_isDeviceMotionAvailable" },
+                    { "isAccelerometerActive", "pm_ps_cm_isAccelerometerActive" },
+                    { "isGyroActive", "pm_ps_cm_isGyroActive" },
+                    { "isMagnetometerActive", "pm_ps_cm_isMagnetometerActive" },
+                    { "isDeviceMotionActive", "pm_ps_cm_isDeviceMotionActive" },
+                    { "magnetometerUpdateInterval", "pm_ps_cm_magnetometerUpdateInterval" },
+                    { "setMagnetometerUpdateInterval:", "pm_ps_cm_setMagnetometerUpdateInterval:" },
+                    { "accelerometerData", "pm_ps_cm_accelerometerData" },
+                    { "gyroData", "pm_ps_cm_gyroData" },
+                    { "magnetometerData", "pm_ps_cm_magnetometerData" },
+                    { "deviceMotion", "pm_ps_cm_deviceMotion" },
+                    { "startAccelerometerUpdates", "pm_ps_cm_startAccelerometerUpdates" },
+                    { "startAccelerometerUpdatesToQueue:withHandler:", "pm_ps_cm_startAccelerometerUpdatesToQueue:withHandler:" },
+                    { "stopAccelerometerUpdates", "pm_ps_cm_stopAccelerometerUpdates" },
+                    { "startGyroUpdates", "pm_ps_cm_startGyroUpdates" },
+                    { "startGyroUpdatesToQueue:withHandler:", "pm_ps_cm_startGyroUpdatesToQueue:withHandler:" },
+                    { "stopGyroUpdates", "pm_ps_cm_stopGyroUpdates" },
+                    { "startMagnetometerUpdates", "pm_ps_cm_startMagnetometerUpdates" },
+                    { "startMagnetometerUpdatesToQueue:withHandler:", "pm_ps_cm_startMagnetometerUpdatesToQueue:withHandler:" },
+                    { "stopMagnetometerUpdates", "pm_ps_cm_stopMagnetometerUpdates" },
+                    { "startDeviceMotionUpdates", "pm_ps_cm_startDeviceMotionUpdates" },
+                    { "startDeviceMotionUpdatesUsingReferenceFrame:", "pm_ps_cm_startDeviceMotionUpdatesUsingReferenceFrame:" },
+                    { "startDeviceMotionUpdatesToQueue:withHandler:", "pm_ps_cm_startDeviceMotionUpdatesToQueue:withHandler:" },
+                    { "startDeviceMotionUpdatesUsingReferenceFrame:toQueue:withHandler:", "pm_ps_cm_startDeviceMotionUpdatesUsingReferenceFrame:toQueue:withHandler:" },
+                    { "stopDeviceMotionUpdates", "pm_ps_cm_stopDeviceMotionUpdates" },
                 };
-                for (size_t i = 0; i < sizeof(kPedSwizzles) / sizeof(kPedSwizzles[0]); i++) {
-                    SEL s = sel_registerName(kPedSwizzles[i].origName);
-                    if (class_getClassMethod(pedCls, s) != NULL) {
-                        ps_swizzle_class_method(pedCls, s, kPedSwizzles[i].hookSel);
-                    }
+                for (size_t i = 0; i < PS_ARRAY_COUNT(kMgrInstHooks); i++) {
+                    ps_swizzle_instance_method(cmCls, sel_registerName(kMgrInstHooks[i].orig), sel_registerName(kMgrInstHooks[i].hook));
                 }
-                if (class_getInstanceMethod(pedCls, @selector(queryPedometerDataFromDate:toDate:withHandler:)) != NULL) {
-                    ps_swizzle_instance_method(pedCls,
-                                               @selector(queryPedometerDataFromDate:toDate:withHandler:),
-                                               @selector(pm_ps_cm_ped_queryPedometerDataFromDate:toDate:withHandler:));
-                }
-                if (class_getInstanceMethod(pedCls, @selector(startPedometerUpdatesFromDate:withHandler:)) != NULL) {
-                    ps_swizzle_instance_method(pedCls,
-                                               @selector(startPedometerUpdatesFromDate:withHandler:),
-                                               @selector(pm_ps_cm_ped_startPedometerUpdatesFromDate:withHandler:));
-                }
-                if (class_getInstanceMethod(pedCls, @selector(stopPedometerUpdates)) != NULL) {
-                    ps_swizzle_instance_method(pedCls,
-                                               @selector(stopPedometerUpdates),
-                                               @selector(pm_ps_cm_ped_stopPedometerUpdates));
-                }
-                atomic_store_explicit(&s_cm_ped_done, true, memory_order_release);
+                atomic_store_explicit(&s_cm_mgr_done, true, memory_order_release);
             });
         }
     }
-    if (!atomic_load_explicit(&s_cm_act_done, memory_order_acquire)) {
-        Class actCls = objc_getClass("CMMotionActivityManager");
-        if (actCls != Nil) {
-            static dispatch_once_t actOnce;
-            dispatch_once(&actOnce, ^{
-                SEL isActSel = sel_registerName("isActivityAvailable");
-                if (class_getClassMethod(actCls, isActSel) != NULL) {
-                    ps_swizzle_class_method(actCls, isActSel, @selector(pm_ps_cm_activity_isActivityAvailable));
-                }
-                atomic_store_explicit(&s_cm_act_done, true, memory_order_release);
-            });
-        }
-    }
+    static const ps_dynamic_hook_spec_t kAltSpecs[] = {
+        PS_HOOK_SPEC_CLS("isRelativeAltitudeAvailable", "pm_ps_cm_isRelativeAltitudeAvailable"),
+        PS_HOOK_SPEC_CLS("isAbsoluteAltitudeAvailable", "pm_ps_cm_isAbsoluteAltitudeAvailable"),
+        PS_HOOK_SPEC_INST("startRelativeAltitudeUpdatesToQueue:withHandler:", "pm_ps_cm_startRelativeAltitudeUpdatesToQueue:withHandler:"),
+        PS_HOOK_SPEC_INST("stopRelativeAltitudeUpdates", "pm_ps_cm_stopRelativeAltitudeUpdates"),
+    };
+    static const ps_dynamic_hook_spec_t kPedSpecs[] = {
+        PS_HOOK_SPEC_CLS("isStepCountingAvailable", "pm_ps_cm_ped_isStepCountingAvailable"),
+        PS_HOOK_SPEC_CLS("isDistanceAvailable", "pm_ps_cm_ped_isDistanceAvailable"),
+        PS_HOOK_SPEC_CLS("isFloorCountingAvailable", "pm_ps_cm_ped_isFloorCountingAvailable"),
+        PS_HOOK_SPEC_CLS("isPaceAvailable", "pm_ps_cm_ped_isPaceAvailable"),
+        PS_HOOK_SPEC_CLS("isCadenceAvailable", "pm_ps_cm_ped_isCadenceAvailable"),
+        PS_HOOK_SPEC_CLS("isPedometerEventTrackingAvailable", "pm_ps_cm_ped_isPedometerEventTrackingAvailable"),
+        PS_HOOK_SPEC_CLS("authorizationStatus", "pm_ps_cm_ped_authorizationStatus"),
+        PS_HOOK_SPEC_INST("queryPedometerDataFromDate:toDate:withHandler:", "pm_ps_cm_ped_queryPedometerDataFromDate:toDate:withHandler:"),
+        PS_HOOK_SPEC_INST("startPedometerUpdatesFromDate:withHandler:", "pm_ps_cm_ped_startPedometerUpdatesFromDate:withHandler:"),
+        PS_HOOK_SPEC_INST("stopPedometerUpdates", "pm_ps_cm_ped_stopPedometerUpdates"),
+    };
+    static const ps_dynamic_hook_spec_t kActSpecs[] = {
+        PS_HOOK_SPEC_CLS("isActivityAvailable", "pm_ps_cm_activity_isActivityAvailable"),
+    };
+    static ps_dynamic_hook_group_t s_extraGroups[] = {
+        PS_HOOK_GROUP("CMAltimeter", kAltSpecs),
+        PS_HOOK_GROUP("CMPedometer", kPedSpecs),
+        PS_HOOK_GROUP("CMMotionActivityManager", kActSpecs),
+    };
+    ps_install_dynamic_hook_groups(s_extraGroups, PS_ARRAY_COUNT(s_extraGroups));
 }

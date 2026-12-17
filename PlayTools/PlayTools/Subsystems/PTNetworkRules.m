@@ -28,7 +28,6 @@ static PSNetworkRuleSnapshot *s_net_rule_snapshot = nil;
 static _Atomic time_t s_net_last_check = 0;
 static _Atomic int s_net_fast_state = PS_NET_FAST_UNINIT;
 __attribute__((visibility("hidden"))) _Atomic bool s_net_mock200_cached = true;
-static _Atomic bool s_tls_custom_ca_active = false;
 static _Atomic uint16_t s_hidden_proxy_port = 0;
 static _Atomic bool s_hidden_proxy_is_loopback = false;
 static _Atomic bool s_hidden_proxy_has_ipv4 = false;
@@ -110,6 +109,10 @@ static pt_net_rule_set_t *pt_compile_ruleset_from_nsarray(NSArray *rawList) {
     return compiled;
 }
 
+static inline BOOL ps_ipv4_be_is_loopback(uint32_t addr_be) {
+    return (ntohl(addr_be) & 0xFF000000U) == 0x7F000000U;
+}
+
 static void ps_update_hidden_proxy_cache(PSNetworkRuleSnapshot *snap) {
     if (snap == nil || !snap.hideProxyFromApp || snap.proxyPort <= 0 || snap.proxyPort > 65535 ||
         snap.proxyHost.length == 0) {
@@ -137,14 +140,10 @@ static void ps_update_hidden_proxy_cache(PSNetworkRuleSnapshot *snap) {
             if (inet_pton(AF_INET, host, &a4) == 1) {
                 hasV4 = true;
                 v4be = a4.s_addr;
-                if ((ntohl(v4be) & 0xFF000000U) == 0x7F000000U) {
-                    isLoopback = true;
-                }
+                isLoopback = ps_ipv4_be_is_loopback(v4be);
             } else if (inet_pton(AF_INET6, host, &v6) == 1) {
                 hasV6 = true;
-                if (IN6_IS_ADDR_LOOPBACK(&v6)) {
-                    isLoopback = true;
-                }
+                isLoopback = IN6_IS_ADDR_LOOPBACK(&v6);
             }
         }
     }
@@ -167,7 +166,7 @@ BOOL ps_is_hidden_proxy_ipv4_peer(uint32_t addr_be, uint16_t port_host) {
         return NO;
     }
     if (atomic_load_explicit(&s_hidden_proxy_is_loopback, memory_order_relaxed) &&
-        (ntohl(addr_be) & 0xFF000000U) == 0x7F000000U) {
+        ps_ipv4_be_is_loopback(addr_be)) {
         return YES;
     }
     if (atomic_load_explicit(&s_hidden_proxy_has_ipv4, memory_order_relaxed) &&
@@ -186,22 +185,13 @@ BOOL ps_is_hidden_proxy_ipv6_peer(const struct in6_addr *addr6, uint16_t port_ho
     if (proxy_port == 0 || port_host != proxy_port) {
         return NO;
     }
-    if (atomic_load_explicit(&s_hidden_proxy_is_loopback, memory_order_relaxed)) {
-        if (IN6_IS_ADDR_LOOPBACK(addr6)) {
-            return YES;
-        }
-        if (IN6_IS_ADDR_V4MAPPED(addr6)) {
-            uint32_t v4be = 0;
-            memcpy(&v4be, &addr6->s6_addr[12], sizeof(v4be));
-            if ((ntohl(v4be) & 0xFF000000U) == 0x7F000000U) {
-                return YES;
-            }
-        }
+    if (atomic_load_explicit(&s_hidden_proxy_is_loopback, memory_order_relaxed) && IN6_IS_ADDR_LOOPBACK(addr6)) {
+        return YES;
     }
-    if (atomic_load_explicit(&s_hidden_proxy_has_ipv4, memory_order_relaxed) && IN6_IS_ADDR_V4MAPPED(addr6)) {
+    if (IN6_IS_ADDR_V4MAPPED(addr6)) {
         uint32_t v4be = 0;
         memcpy(&v4be, &addr6->s6_addr[12], sizeof(v4be));
-        if (v4be == atomic_load_explicit(&s_hidden_proxy_ipv4_be, memory_order_relaxed)) {
+        if (ps_is_hidden_proxy_ipv4_peer(v4be, port_host)) {
             return YES;
         }
     }
@@ -299,6 +289,25 @@ __attribute__((visibility("hidden"))) BOOL ps_is_network_blocking_possibly_activ
     return YES;
 }
 
+static BOOL ps_dict_bool(NSDictionary *dict, NSString *key, BOOL defVal) {
+    id val = dict[key];
+    return (val != nil) ? [val boolValue] : defVal;
+}
+
+static NSString *ps_dict_str(NSDictionary *dict, NSString *key, NSString *defVal) {
+    id val = dict[key];
+    return [val isKindOfClass:[NSString class]] ? (NSString *)val : defVal;
+}
+
+static void ps_set_http_proxy_dict(NSMutableDictionary *proxyDict, NSString *host, NSInteger port) {
+    proxyDict[@"HTTPEnable"] = @YES;
+    proxyDict[@"HTTPProxy"] = host;
+    proxyDict[@"HTTPPort"] = @(port);
+    proxyDict[@"HTTPSEnable"] = @YES;
+    proxyDict[@"HTTPSProxy"] = host;
+    proxyDict[@"HTTPSPort"] = @(port);
+}
+
 __attribute__((visibility("hidden"))) PSNetworkRuleSnapshot *ps_get_network_snapshot(void) {
     if ([PTSafeMode isActive]) {
         return nil;
@@ -342,13 +351,7 @@ __attribute__((visibility("hidden"))) PSNetworkRuleSnapshot *ps_get_network_snap
             if (!plistExists) {
                 if (current == nil) {
                     PSNetworkRuleSnapshot *empty = [[PSNetworkRuleSnapshot alloc] init];
-                    empty.enabled = NO;
                     empty.mock200 = YES;
-                    empty.ruleSet = NULL;
-                    empty.hostRuleCount = 0;
-                    empty.urlRuleCount = 0;
-                    empty.regexRuleCount = 0;
-                    empty.hasHostlessAllowRule = NO;
                     empty.mitmAllHosts = YES;
                     empty.hideProxyFromApp = YES;
                     empty.rawMitmHostPatterns = @[];
@@ -357,7 +360,6 @@ __attribute__((visibility("hidden"))) PSNetworkRuleSnapshot *ps_get_network_snap
                     os_unfair_lock_lock(&s_net_rule_lock);
                     s_net_rule_snapshot = empty;
                     atomic_store_explicit(&s_net_mock200_cached, true, memory_order_relaxed);
-                    atomic_store_explicit(&s_tls_custom_ca_active, false, memory_order_release);
                     atomic_store_explicit(&s_net_fast_state, PS_NET_FAST_DISABLED, memory_order_release);
                     pt_telemetry_update_flags(0U, PT_TELEMETRY_FLAG_NET_RULES);
                     atomic_store_explicit(&s_net_last_check, now, memory_order_relaxed);
@@ -391,30 +393,22 @@ __attribute__((visibility("hidden"))) PSNetworkRuleSnapshot *ps_get_network_snap
             pt_leave_internal_scope();
             PSNetworkRuleSnapshot *next = [[PSNetworkRuleSnapshot alloc] init];
             next.enabled = [dict[@"enableNetworkRules"] boolValue];
-            NSNumber *mockNum = dict[@"networkBlockMock200"];
-            next.mock200 = (mockNum != nil) ? [mockNum boolValue] : YES;
+            next.mock200 = ps_dict_bool(dict, @"networkBlockMock200", YES);
 
-            NSString *proxyMode = [dict[@"networkProxyMode"] isKindOfClass:[NSString class]]
-                ? (NSString *)dict[@"networkProxyMode"]
-                : @"direct";
-            NSString *extProto = [dict[@"externalProxyProtocol"] isKindOfClass:[NSString class]]
-                ? (NSString *)dict[@"externalProxyProtocol"]
-                : @"http";
-            NSString *extHost = [dict[@"externalProxyHost"] isKindOfClass:[NSString class]]
-                ? [(NSString *)dict[@"externalProxyHost"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
-                : @"";
+            NSString *proxyMode = ps_dict_str(dict, @"networkProxyMode", @"direct");
+            NSString *extProto = ps_dict_str(dict, @"externalProxyProtocol", @"http");
+            NSString *extHost = [ps_dict_str(dict, @"externalProxyHost", @"")
+                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             NSInteger extPort = [dict[@"externalProxyPort"] integerValue];
             NSInteger mitmCfgPort = [dict[@"mitmPort"] integerValue];
             NSInteger mitmRunPort = [dict[@"mitmRuntimePort"] integerValue];
             BOOL isBuiltInMITM = [proxyMode isEqualToString:@"builtInMITM"];
 
-            next.enableCustomCertificates = [dict[@"enableCustomCertificates"] boolValue] || isBuiltInMITM;
+            BOOL enableCustomCerts = [dict[@"enableCustomCertificates"] boolValue] || isBuiltInMITM;
             next.isBuiltInMITM = isBuiltInMITM;
-            NSNumber *mitmAllNum = dict[@"mitmAllHosts"];
-            next.mitmAllHosts = (mitmAllNum != nil) ? [mitmAllNum boolValue] : YES;
+            next.mitmAllHosts = ps_dict_bool(dict, @"mitmAllHosts", YES);
             next.mitmAllowPinningBypass = [dict[@"mitmAllowPinningBypass"] boolValue];
-            NSNumber *hideProxyNum = dict[@"hideProxyFromApp"];
-            next.hideProxyFromApp = (hideProxyNum != nil) ? [hideProxyNum boolValue] : YES;
+            next.hideProxyFromApp = ps_dict_bool(dict, @"hideProxyFromApp", YES);
 
             NSMutableArray<NSString *> *rawMitmList = [NSMutableArray array];
             NSArray *rawMitmHosts = dict[@"mitmHostPatterns"];
@@ -433,13 +427,7 @@ __attribute__((visibility("hidden"))) PSNetworkRuleSnapshot *ps_get_network_snap
                 if (activePort > 0 && activePort <= 65535) {
                     next.proxyHost = @"127.0.0.1";
                     next.proxyPort = activePort;
-                    next.proxyIsSOCKS5 = NO;
-                    proxyDict[@"HTTPEnable"] = @YES;
-                    proxyDict[@"HTTPProxy"] = @"127.0.0.1";
-                    proxyDict[@"HTTPPort"] = @(activePort);
-                    proxyDict[@"HTTPSEnable"] = @YES;
-                    proxyDict[@"HTTPSProxy"] = @"127.0.0.1";
-                    proxyDict[@"HTTPSPort"] = @(activePort);
+                    ps_set_http_proxy_dict(proxyDict, @"127.0.0.1", activePort);
                 }
             } else if ([proxyMode isEqualToString:@"external"] && extHost.length > 0 && extPort > 0 && extPort <= 65535) {
                 next.proxyHost = extHost;
@@ -450,19 +438,13 @@ __attribute__((visibility("hidden"))) PSNetworkRuleSnapshot *ps_get_network_snap
                     proxyDict[@"SOCKSProxy"] = extHost;
                     proxyDict[@"SOCKSPort"] = @(extPort);
                 } else {
-                    next.proxyIsSOCKS5 = NO;
-                    proxyDict[@"HTTPEnable"] = @YES;
-                    proxyDict[@"HTTPProxy"] = extHost;
-                    proxyDict[@"HTTPPort"] = @(extPort);
-                    proxyDict[@"HTTPSEnable"] = @YES;
-                    proxyDict[@"HTTPSProxy"] = extHost;
-                    proxyDict[@"HTTPSPort"] = @(extPort);
+                    ps_set_http_proxy_dict(proxyDict, extHost, extPort);
                 }
             }
             next.activeProxyDictionary = [proxyDict copy];
 
             NSMutableArray *parsedCerts = [NSMutableArray array];
-            if (next.enableCustomCertificates && certsExists) {
+            if (enableCustomCerts && certsExists) {
                 pt_enter_internal_scope();
                 NSDictionary *certsDict = [NSDictionary dictionaryWithContentsOfFile:certsPath];
                 pt_leave_internal_scope();
@@ -485,25 +467,16 @@ __attribute__((visibility("hidden"))) PSNetworkRuleSnapshot *ps_get_network_snap
             next.hostRuleCount = (NSUInteger)pt_net_rule_set_host_block_count(compiled);
             next.urlRuleCount = (NSUInteger)pt_net_rule_set_url_block_count(compiled);
             next.regexRuleCount = (NSUInteger)pt_net_rule_set_regex_block_count(compiled);
-            next.hasHostlessAllowRule = pt_net_rule_set_has_hostless_allow(compiled) ? YES : NO;
 
             os_unfair_lock_lock(&s_net_rule_lock);
             s_net_last_mtime = st.st_mtimespec.tv_sec;
             s_net_last_mtimensec = st.st_mtimespec.tv_nsec;
             s_certs_last_exists = certsExists;
-            if (certsExists) {
-                s_certs_last_mtime = certsSt.st_mtimespec.tv_sec;
-                s_certs_last_mtimensec = certsSt.st_mtimespec.tv_nsec;
-            } else {
-                s_certs_last_mtime = 0;
-                s_certs_last_mtimensec = 0;
-            }
+            s_certs_last_mtime = certsExists ? certsSt.st_mtimespec.tv_sec : 0;
+            s_certs_last_mtimensec = certsExists ? certsSt.st_mtimespec.tv_nsec : 0;
             s_net_rule_snapshot = next;
             ps_update_hidden_proxy_cache(next);
             atomic_store_explicit(&s_net_mock200_cached, next.mock200 ? true : false, memory_order_relaxed);
-            atomic_store_explicit(&s_tls_custom_ca_active,
-                                  next.customCertificates.count > 0 ? true : false,
-                                  memory_order_release);
             atomic_store_explicit(&s_net_fast_state,
                                   next.enabled ? PS_NET_FAST_ENABLED : PS_NET_FAST_DISABLED,
                                   memory_order_release);
@@ -646,14 +619,18 @@ __attribute__((visibility("hidden"))) void ps_trust_state_reset(SecTrustRef trus
     os_unfair_lock_unlock(&s_trust_state_lock);
 }
 
+static void ps_trust_state_clear_fields(PSTrustCustomState *state) {
+    state.hasSyntheticResult = NO;
+    state.syntheticResult = kSecTrustResultInvalid;
+    state.evaluatedClone = nil;
+}
+
 __attribute__((visibility("hidden"))) void ps_trust_state_set_anchors_only(SecTrustRef trust, BOOL anchorsOnly) {
     if (trust == NULL) return;
     os_unfair_lock_lock(&s_trust_state_lock);
     PSTrustCustomState *state = ps_trust_state_get_locked(trust, YES);
     state.anchorsOnly = anchorsOnly;
-    state.hasSyntheticResult = NO;
-    state.syntheticResult = kSecTrustResultInvalid;
-    state.evaluatedClone = nil;
+    ps_trust_state_clear_fields(state);
     os_unfair_lock_unlock(&s_trust_state_lock);
 }
 
@@ -662,9 +639,7 @@ __attribute__((visibility("hidden"))) void ps_trust_state_clear_synthetic_result
     os_unfair_lock_lock(&s_trust_state_lock);
     PSTrustCustomState *state = ps_trust_state_get_locked(trust, NO);
     if (state != nil) {
-        state.hasSyntheticResult = NO;
-        state.syntheticResult = kSecTrustResultInvalid;
-        state.evaluatedClone = nil;
+        ps_trust_state_clear_fields(state);
     }
     os_unfair_lock_unlock(&s_trust_state_lock);
 }
@@ -794,6 +769,12 @@ __attribute__((visibility("hidden"))) BOOL ps_evaluate_trust_with_custom_anchors
     return NO;
 }
 
+static inline BOOL ps_net_action_is_block(int action) {
+    return (action == PT_NET_ACTION_BLOCK_DEFAULT ||
+            action == PT_NET_ACTION_BLOCK_MOCK200 ||
+            action == PT_NET_ACTION_BLOCK_FAIL);
+}
+
 __attribute__((visibility("hidden")))
 int ps_should_block_host_cstr(const char *hostname) {
     if (hostname == NULL || hostname[0] == '\0' || !ps_is_network_blocking_possibly_active()) return 0;
@@ -804,11 +785,7 @@ int ps_should_block_host_cstr(const char *hostname) {
         if (!pt_net_rule_set_eval_host_tunnel(snap.ruleSet, hostname, &res)) {
             return 0;
         }
-        return (res.action == PT_NET_ACTION_BLOCK_DEFAULT ||
-                res.action == PT_NET_ACTION_BLOCK_MOCK200 ||
-                res.action == PT_NET_ACTION_BLOCK_FAIL)
-            ? 1
-            : 0;
+        return ps_net_action_is_block(res.action) ? 1 : 0;
     }
 }
 
@@ -830,27 +807,23 @@ __attribute__((visibility("hidden"))) BOOL ps_should_block_url_with_rule(NSURL *
         const char *urlCStr = [absStr UTF8String] ?: "";
 
         pt_net_eval_result_t res;
-        if (!pt_net_rule_set_eval_url(snap.ruleSet, hostCStr, urlCStr, &res)) {
+        if (!pt_net_rule_set_eval_url(snap.ruleSet, hostCStr, urlCStr, &res) ||
+            !ps_net_action_is_block(res.action)) {
             return NO;
         }
-        if (res.action == PT_NET_ACTION_BLOCK_MOCK200 ||
-            res.action == PT_NET_ACTION_BLOCK_FAIL ||
-            res.action == PT_NET_ACTION_BLOCK_DEFAULT) {
-            if (outRule != NULL && outRuleCap > 0 && res.matched_rule != NULL) {
-                strlcpy(outRule, res.matched_rule, outRuleCap);
-            }
-            if (outMock200 != NULL) {
-                if (res.action == PT_NET_ACTION_BLOCK_MOCK200) {
-                    *outMock200 = YES;
-                } else if (res.action == PT_NET_ACTION_BLOCK_FAIL) {
-                    *outMock200 = NO;
-                } else {
-                    *outMock200 = snap.mock200;
-                }
-            }
-            return YES;
+        if (outRule != NULL && outRuleCap > 0 && res.matched_rule != NULL) {
+            strlcpy(outRule, res.matched_rule, outRuleCap);
         }
-        return NO;
+        if (outMock200 != NULL) {
+            if (res.action == PT_NET_ACTION_BLOCK_MOCK200) {
+                *outMock200 = YES;
+            } else if (res.action == PT_NET_ACTION_BLOCK_FAIL) {
+                *outMock200 = NO;
+            } else {
+                *outMock200 = snap.mock200;
+            }
+        }
+        return YES;
     }
 }
 

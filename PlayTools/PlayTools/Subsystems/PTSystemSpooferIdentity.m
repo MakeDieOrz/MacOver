@@ -15,10 +15,21 @@
 #include <time.h>
 #include <utmpx.h>
 
+static inline BOOL pt_is_app_bypass_caller(const void *caller) {
+    return pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller);
+}
+
+static inline BOOL pt_is_spoofed_uid(uid_t uid) {
+    return uid == getuid() || uid == 501;
+}
+
+static inline BOOL pt_is_hidden_gid(gid_t gid) {
+    return gid == 20 || pt_is_desktop_supplemental_gid(gid);
+}
+
 static int pt_gethostname(char *name, size_t namelen) {
     if (name != NULL && namelen > 0 &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        pt_is_app_bypass_caller(__builtin_return_address(0))) {
         const char *model = DEVICE_MODEL;
         const char *host = (model != NULL && strncmp(model, "iPad", 4) == 0) ? "iPad" : "iPhone";
         strncpy(name, host, namelen - 1);
@@ -94,9 +105,8 @@ __attribute__((visibility("hidden"))) gid_t pt_map_spoofed_gid(gid_t raw_gid) {
 static struct passwd *pt_getpwuid(uid_t uid) {
     struct passwd *real_pw = getpwuid(uid);
     if (real_pw != NULL &&
-        (uid == getuid() || uid == 501) &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        pt_is_spoofed_uid(uid) &&
+        pt_is_app_bypass_caller(__builtin_return_address(0))) {
         gid_t mapped_gid = pt_map_spoofed_gid(real_pw->pw_gid);
         struct passwd *pw_buf = pt_get_mobile_tls_passwd(real_pw->pw_uid, mapped_gid);
         if (pw_buf != NULL) {
@@ -112,9 +122,8 @@ static struct passwd *pt_getpwuid(uid_t uid) {
 static int pt_getpwuid_r(uid_t uid, struct passwd *pwd, char *buffer, size_t bufsize, struct passwd **result) {
     int rc = getpwuid_r(uid, pwd, buffer, bufsize, result);
     if (rc == 0 && pwd != NULL && result != NULL && *result != NULL &&
-        (uid == getuid() || uid == 501) &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        pt_is_spoofed_uid(uid) &&
+        pt_is_app_bypass_caller(__builtin_return_address(0))) {
         gid_t mapped_gid = pt_map_spoofed_gid(pwd->pw_gid);
         pt_fill_mobile_passwd_struct(pwd->pw_uid, mapped_gid, pwd, buffer, bufsize);
     }
@@ -122,9 +131,7 @@ static int pt_getpwuid_r(uid_t uid, struct passwd *pwd, char *buffer, size_t buf
 }
 
 static struct passwd *pt_getpwnam(const char *login) {
-    if (login != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (login != NULL && pt_is_app_bypass_caller(__builtin_return_address(0))) {
         if (strcmp(login, "mobile") == 0) {
             gid_t mapped_gid = pt_map_spoofed_gid(getgid());
             struct passwd *pw_buf = pt_get_mobile_tls_passwd(getuid(), mapped_gid);
@@ -139,9 +146,7 @@ static struct passwd *pt_getpwnam(const char *login) {
 }
 
 static int pt_getpwnam_r(const char *login, struct passwd *pwd, char *buffer, size_t bufsize, struct passwd **result) {
-    if (login != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (login != NULL && pt_is_app_bypass_caller(__builtin_return_address(0))) {
         if (strcmp(login, "mobile") == 0) {
             if (pwd == NULL || result == NULL) {
                 return EINVAL;
@@ -162,16 +167,14 @@ static int pt_getpwnam_r(const char *login, struct passwd *pwd, char *buffer, si
 }
 
 static char *pt_getlogin(void) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
         return (char *)"mobile";
     }
     return getlogin();
 }
 
 static int pt_getlogin_r(char *buf, size_t bufsize) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
         if (buf == NULL || bufsize < 7) {
             return ERANGE;
         }
@@ -182,25 +185,22 @@ static int pt_getlogin_r(char *buf, size_t bufsize) {
 }
 
 static NSString *pt_NSUserName(void) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
         return @"mobile";
     }
     return NSUserName();
 }
 
 static NSString *pt_NSFullUserName(void) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
         return @"Mobile User";
     }
     return NSFullUserName();
 }
 
 static char *pt_user_from_uid(uid_t uid, int nouser) {
-    if ((uid == getuid() || uid == 501) &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (pt_is_spoofed_uid(uid) &&
+        pt_is_app_bypass_caller(__builtin_return_address(0))) {
         return (char *)"mobile";
     }
     return user_from_uid(uid, nouser);
@@ -208,11 +208,7 @@ static char *pt_user_from_uid(uid_t uid, int nouser) {
 
 __attribute__((visibility("hidden"))) gid_t pt_getgid_with_caller(const void *caller) {
     gid_t gid = getgid();
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(caller)) {
-        return pt_map_spoofed_gid(gid);
-    }
-    return gid;
+    return pt_is_app_bypass_caller(caller) ? pt_map_spoofed_gid(gid) : gid;
 }
 
 static gid_t pt_getgid(void) {
@@ -221,11 +217,7 @@ static gid_t pt_getgid(void) {
 
 __attribute__((visibility("hidden"))) gid_t pt_getegid_with_caller(const void *caller) {
     gid_t egid = getegid();
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(caller)) {
-        return pt_map_spoofed_gid(egid);
-    }
-    return egid;
+    return pt_is_app_bypass_caller(caller) ? pt_map_spoofed_gid(egid) : egid;
 }
 
 static gid_t pt_getegid(void) {
@@ -382,12 +374,11 @@ static int pt_fill_mobile_group_r(struct group *grp, char *buf, size_t bufsize, 
 }
 
 static struct group *pt_getgrgid(gid_t gid) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
         if (gid == 501) {
             return pt_tls_mobile_group();
         }
-        if (gid == 20 || pt_is_desktop_supplemental_gid(gid)) {
+        if (pt_is_hidden_gid(gid)) {
             return NULL;
         }
     }
@@ -395,12 +386,11 @@ static struct group *pt_getgrgid(gid_t gid) {
 }
 
 static int pt_getgrgid_r(gid_t gid, struct group *grp, char *buf, size_t bufsize, struct group **result) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
         if (gid == 501) {
             return pt_fill_mobile_group_r(grp, buf, bufsize, result);
         }
-        if (gid == 20 || pt_is_desktop_supplemental_gid(gid)) {
+        if (pt_is_hidden_gid(gid)) {
             if (result != NULL) {
                 *result = NULL;
             }
@@ -411,9 +401,7 @@ static int pt_getgrgid_r(gid_t gid, struct group *grp, char *buf, size_t bufsize
 }
 
 static struct group *pt_getgrnam(const char *name) {
-    if (name != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (name != NULL && pt_is_app_bypass_caller(__builtin_return_address(0))) {
         if (strcmp(name, "mobile") == 0) {
             return pt_tls_mobile_group();
         }
@@ -425,9 +413,7 @@ static struct group *pt_getgrnam(const char *name) {
 }
 
 static int pt_getgrnam_r(const char *name, struct group *grp, char *buf, size_t bufsize, struct group **result) {
-    if (name != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (name != NULL && pt_is_app_bypass_caller(__builtin_return_address(0))) {
         if (strcmp(name, "mobile") == 0) {
             return pt_fill_mobile_group_r(grp, buf, bufsize, result);
         }
@@ -497,12 +483,11 @@ static int32_t pt_getgrouplist_2(const char *name, gid_t basegid, gid_t **groups
 }
 
 static char *pt_group_from_gid(gid_t gid, int nogroup) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
         if (gid == 501) {
             return (char *)"mobile";
         }
-        if (gid == 20 || pt_is_desktop_supplemental_gid(gid)) {
+        if (pt_is_hidden_gid(gid)) {
             if (nogroup != 0) {
                 return NULL;
             }
@@ -594,10 +579,8 @@ static struct passwd *pt_getpwuuid(uuid_t uu) {
         return NULL;
     }
     struct passwd *pw = pt_orig_getpwuuid(uu);
-    if (pw != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        if (pw->pw_uid == getuid() || pw->pw_uid == 501) {
+    if (pw != NULL && pt_is_app_bypass_caller(__builtin_return_address(0))) {
+        if (pt_is_spoofed_uid(pw->pw_uid)) {
             return pt_get_mobile_tls_passwd(pw->pw_uid, pt_map_spoofed_gid(pw->pw_gid));
         }
         if (pt_matches_host_username(pw->pw_name)) {
@@ -613,9 +596,8 @@ static int pt_getpwuuid_r(uuid_t uu, struct passwd *pwd, char *buffer, size_t bu
     }
     int rc = pt_orig_getpwuuid_r(uu, pwd, buffer, bufsize, result);
     if (rc == 0 && pwd != NULL && result != NULL && *result != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        if (pwd->pw_uid == getuid() || pwd->pw_uid == 501) {
+        pt_is_app_bypass_caller(__builtin_return_address(0))) {
+        if (pt_is_spoofed_uid(pwd->pw_uid)) {
             pt_fill_mobile_passwd_struct(pwd->pw_uid, pt_map_spoofed_gid(pwd->pw_gid), pwd, buffer, bufsize);
         } else if (pt_matches_host_username(pwd->pw_name)) {
             *result = NULL;
@@ -629,14 +611,11 @@ static struct group *pt_getgruuid(uuid_t uu) {
         return NULL;
     }
     struct group *gr = pt_orig_getgruuid(uu);
-    if (gr != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (gr != NULL && pt_is_app_bypass_caller(__builtin_return_address(0))) {
         if (gr->gr_gid == 501) {
             return pt_tls_mobile_group();
         }
-        if (gr->gr_gid == 20 ||
-            pt_is_desktop_supplemental_gid(gr->gr_gid) ||
+        if (pt_is_hidden_gid(gr->gr_gid) ||
             pt_is_hidden_macos_group_name(gr->gr_name)) {
             return NULL;
         }
@@ -650,13 +629,11 @@ static int pt_getgruuid_r(uuid_t uu, struct group *grp, char *buffer, size_t buf
     }
     int rc = pt_orig_getgruuid_r(uu, grp, buffer, bufsize, result);
     if (rc == 0 && grp != NULL && result != NULL && *result != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        pt_is_app_bypass_caller(__builtin_return_address(0))) {
         if (grp->gr_gid == 501) {
             return pt_fill_mobile_group_r(grp, buffer, bufsize, result);
         }
-        if (grp->gr_gid == 20 ||
-            pt_is_desktop_supplemental_gid(grp->gr_gid) ||
+        if (pt_is_hidden_gid(grp->gr_gid) ||
             pt_is_hidden_macos_group_name(grp->gr_name)) {
             *result = NULL;
         }
@@ -672,84 +649,122 @@ extern int pt_orig_gethostuuid(uuid_t, const struct timespec *) __asm__("_gethos
 extern int pt_orig_getauid(void *) __asm__("_getauid") __attribute__((weak_import));
 extern int pt_orig_getaudit_addr(void *, int) __asm__("_getaudit_addr") __attribute__((weak_import));
 
-static struct utmpx *pt_getutxent(void) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return NULL;
-    }
-    return (&pt_orig_getutxent != NULL) ? pt_orig_getutxent() : NULL;
+#define PT_DEF_UTX_HOOK(name, params, args) \
+static struct utmpx *pt_##name params { \
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) { \
+        return NULL; \
+    } \
+    return (&pt_orig_##name != NULL) ? pt_orig_##name args : NULL; \
 }
 
-static struct utmpx *pt_getutxid(const struct utmpx *ut) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return NULL;
-    }
-    return (&pt_orig_getutxid != NULL) ? pt_orig_getutxid(ut) : NULL;
+PT_DEF_UTX_HOOK(getutxent, (void), ())
+PT_DEF_UTX_HOOK(getutxid, (const struct utmpx *ut), (ut))
+PT_DEF_UTX_HOOK(getutxline, (const struct utmpx *ut), (ut))
+
+#define PT_DEF_EPERM_WEAK_HOOK(name, params_with_caller, params, orig_args, fwd_args) \
+__attribute__((visibility("hidden"))) int pt_##name##_with_caller params_with_caller { \
+    if (pt_is_app_bypass_caller(caller)) { \
+        errno = EPERM; \
+        return -1; \
+    } \
+    if (&pt_orig_##name != NULL) { \
+        return pt_orig_##name orig_args; \
+    } \
+    errno = ENOSYS; \
+    return -1; \
+} \
+static int pt_##name params { \
+    return pt_##name##_with_caller fwd_args; \
 }
 
-static struct utmpx *pt_getutxline(const struct utmpx *ut) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return NULL;
-    }
-    return (&pt_orig_getutxline != NULL) ? pt_orig_getutxline(ut) : NULL;
-}
-
-__attribute__((visibility("hidden")))
-int pt_gethostuuid_with_caller(uuid_t id, const struct timespec *wait, const void *caller) {
-    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
-        errno = EPERM;
-        return -1;
-    }
-    if (&pt_orig_gethostuuid != NULL) {
-        return pt_orig_gethostuuid(id, wait);
-    }
-    errno = ENOSYS;
-    return -1;
-}
-
-static int pt_gethostuuid(uuid_t id, const struct timespec *wait) {
-    return pt_gethostuuid_with_caller(id, wait, __builtin_return_address(0));
-}
-
-__attribute__((visibility("hidden")))
-int pt_getauid_with_caller(void *auid, const void *caller) {
-    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
-        errno = EPERM;
-        return -1;
-    }
-    if (&pt_orig_getauid != NULL) {
-        return pt_orig_getauid(auid);
-    }
-    errno = ENOSYS;
-    return -1;
-}
-
-static int pt_getauid(void *auid) {
-    return pt_getauid_with_caller(auid, __builtin_return_address(0));
-}
-
-__attribute__((visibility("hidden")))
-int pt_getaudit_addr_with_caller(void *auinfo, int length, const void *caller) {
-    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
-        errno = EPERM;
-        return -1;
-    }
-    if (&pt_orig_getaudit_addr != NULL) {
-        return pt_orig_getaudit_addr(auinfo, length);
-    }
-    errno = ENOSYS;
-    return -1;
-}
-
-static int pt_getaudit_addr(void *auinfo, int length) {
-    return pt_getaudit_addr_with_caller(auinfo, length, __builtin_return_address(0));
-}
+PT_DEF_EPERM_WEAK_HOOK(gethostuuid,
+                       (uuid_t id, const struct timespec *wait, const void *caller),
+                       (uuid_t id, const struct timespec *wait),
+                       (id, wait),
+                       (id, wait, __builtin_return_address(0)))
+PT_DEF_EPERM_WEAK_HOOK(getauid,
+                       (void *auid, const void *caller),
+                       (void *auid),
+                       (auid),
+                       (auid, __builtin_return_address(0)))
+PT_DEF_EPERM_WEAK_HOOK(getaudit_addr,
+                       (void *auinfo, int length, const void *caller),
+                       (void *auinfo, int length),
+                       (auinfo, length),
+                       (auinfo, length, __builtin_return_address(0)))
 
 #ifndef PT_KEVENT_FLAG_IMMEDIATE
 #define PT_KEVENT_FLAG_IMMEDIATE 0x000001U
 #endif
+
+#define PT_KEVENT_FILTER_BODY(ev_t, ident_t, CALL_IMMEDIATE, CALL_ORIG) \
+    do { \
+        if (changelist != NULL && nchanges > 0 && pt_is_app_bypass_caller(caller)) { \
+            ident_t self_pid = (ident_t)getpid(); \
+            int blocked = 0; \
+            for (int i = 0; i < nchanges; i++) { \
+                if (changelist[i].filter == EVFILT_PROC && changelist[i].ident != self_pid) { \
+                    blocked++; \
+                } \
+            } \
+            if (blocked > 0) { \
+                if (eventlist == NULL || nevents <= 0) { \
+                    errno = ESRCH; \
+                    return -1; \
+                } \
+                int reported = 0; \
+                ev_t stack_kept[32]; \
+                ev_t *kept = stack_kept; \
+                int kept_cnt = 0; \
+                int need_kept = nchanges - blocked; \
+                if (need_kept > (int)(sizeof(stack_kept) / sizeof(stack_kept[0]))) { \
+                    kept = (ev_t *)malloc((size_t)need_kept * sizeof(ev_t)); \
+                    if (kept == NULL) { \
+                        errno = ENOMEM; \
+                        return -1; \
+                    } \
+                } \
+                for (int i = 0; i < nchanges; i++) { \
+                    if (changelist[i].filter == EVFILT_PROC && changelist[i].ident != self_pid) { \
+                        if (reported < nevents) { \
+                            eventlist[reported] = changelist[i]; \
+                            eventlist[reported].flags = EV_ERROR; \
+                            eventlist[reported].data = ESRCH; \
+                            reported++; \
+                        } \
+                    } else { \
+                        kept[kept_cnt++] = changelist[i]; \
+                    } \
+                } \
+                int extra = 0; \
+                BOOL bad_fd = NO; \
+                if (kept_cnt > 0) { \
+                    int saved_errno = errno; \
+                    ev_t *ev_tail = (reported < nevents) ? (eventlist + reported) : NULL; \
+                    int ev_cap = (reported < nevents) ? (nevents - reported) : 0; \
+                    int r = CALL_IMMEDIATE(kept, kept_cnt, ev_tail, ev_cap); \
+                    if (r < 0) { \
+                        if (errno == EBADF) { \
+                            bad_fd = YES; \
+                        } else { \
+                            errno = saved_errno; \
+                        } \
+                    } else if (r > 0 && ev_tail != NULL) { \
+                        extra = r; \
+                    } \
+                } \
+                if (kept != stack_kept) { \
+                    free(kept); \
+                } \
+                if (bad_fd) { \
+                    errno = EBADF; \
+                    return -1; \
+                } \
+                return reported + extra; \
+            } \
+        } \
+        return (CALL_ORIG); \
+    } while (0)
 
 __attribute__((visibility("hidden"))) int pt_kevent_with_caller(int kq,
                                  const struct kevent *changelist,
@@ -758,84 +773,10 @@ __attribute__((visibility("hidden"))) int pt_kevent_with_caller(int kq,
                                  int nevents,
                                  const struct timespec *timeout,
                                  const void *caller) {
-    if (changelist != NULL && nchanges > 0 &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(caller)) {
-        uintptr_t self_pid = (uintptr_t)getpid();
-        int blocked = 0;
-        for (int i = 0; i < nchanges; i++) {
-            if (changelist[i].filter == EVFILT_PROC && changelist[i].ident != self_pid) {
-                blocked++;
-            }
-        }
-        if (blocked > 0) {
-            if (eventlist == NULL || nevents <= 0) {
-                errno = ESRCH;
-                return -1;
-            }
-            int reported = 0;
-            struct kevent stack_kept[32];
-            struct kevent *kept = stack_kept;
-            int kept_cnt = 0;
-            int need_kept = nchanges - blocked;
-            if (need_kept > (int)(sizeof(stack_kept) / sizeof(stack_kept[0]))) {
-                kept = (struct kevent *)malloc((size_t)need_kept * sizeof(struct kevent));
-                if (kept == NULL) {
-                    errno = ENOMEM;
-                    return -1;
-                }
-            }
-            for (int i = 0; i < nchanges; i++) {
-                if (changelist[i].filter == EVFILT_PROC && changelist[i].ident != self_pid) {
-                    if (reported < nevents) {
-                        eventlist[reported] = changelist[i];
-                        eventlist[reported].flags = EV_ERROR;
-                        eventlist[reported].data = ESRCH;
-                        reported++;
-                    }
-                } else {
-                    kept[kept_cnt++] = changelist[i];
-                }
-            }
-            int extra = 0;
-            if (kept_cnt > 0 && reported < nevents) {
-                int saved_errno = errno;
-                struct timespec zero_ts = {0, 0};
-                int r = kevent(kq, kept, kept_cnt, eventlist + reported, nevents - reported, &zero_ts);
-                if (r < 0) {
-                    if (errno == EBADF) {
-                        if (kept != stack_kept) {
-                            free(kept);
-                        }
-                        errno = EBADF;
-                        return -1;
-                    }
-                    errno = saved_errno;
-                } else if (r > 0) {
-                    extra = r;
-                }
-            } else if (kept_cnt > 0) {
-                int saved_errno = errno;
-                struct timespec zero_ts = {0, 0};
-                int r = kevent(kq, kept, kept_cnt, NULL, 0, &zero_ts);
-                if (r < 0) {
-                    if (errno == EBADF) {
-                        if (kept != stack_kept) {
-                            free(kept);
-                        }
-                        errno = EBADF;
-                        return -1;
-                    }
-                    errno = saved_errno;
-                }
-            }
-            if (kept != stack_kept) {
-                free(kept);
-            }
-            return reported + extra;
-        }
-    }
-    return kevent(kq, changelist, nchanges, eventlist, nevents, timeout);
+#define PT_KEV_IMM(kbuf, kcnt, ev, nev) kevent(kq, kbuf, kcnt, ev, nev, &((const struct timespec){0}))
+    PT_KEVENT_FILTER_BODY(struct kevent, uintptr_t, PT_KEV_IMM,
+                          kevent(kq, changelist, nchanges, eventlist, nevents, timeout));
+#undef PT_KEV_IMM
 }
 
 static int pt_kevent(int kq,
@@ -855,84 +796,10 @@ __attribute__((visibility("hidden"))) int pt_kevent64_with_caller(int kq,
                                    unsigned int flags,
                                    const struct timespec *timeout,
                                    const void *caller) {
-    if (changelist != NULL && nchanges > 0 &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(caller)) {
-        uint64_t self_pid = (uint64_t)getpid();
-        int blocked = 0;
-        for (int i = 0; i < nchanges; i++) {
-            if (changelist[i].filter == EVFILT_PROC && changelist[i].ident != self_pid) {
-                blocked++;
-            }
-        }
-        if (blocked > 0) {
-            if (eventlist == NULL || nevents <= 0) {
-                errno = ESRCH;
-                return -1;
-            }
-            int reported = 0;
-            struct kevent64_s stack_kept[32];
-            struct kevent64_s *kept = stack_kept;
-            int kept_cnt = 0;
-            int need_kept = nchanges - blocked;
-            if (need_kept > (int)(sizeof(stack_kept) / sizeof(stack_kept[0]))) {
-                kept = (struct kevent64_s *)malloc((size_t)need_kept * sizeof(struct kevent64_s));
-                if (kept == NULL) {
-                    errno = ENOMEM;
-                    return -1;
-                }
-            }
-            for (int i = 0; i < nchanges; i++) {
-                if (changelist[i].filter == EVFILT_PROC && changelist[i].ident != self_pid) {
-                    if (reported < nevents) {
-                        eventlist[reported] = changelist[i];
-                        eventlist[reported].flags = EV_ERROR;
-                        eventlist[reported].data = ESRCH;
-                        reported++;
-                    }
-                } else {
-                    kept[kept_cnt++] = changelist[i];
-                }
-            }
-            int extra = 0;
-            if (kept_cnt > 0 && reported < nevents) {
-                int saved_errno = errno;
-                struct timespec zero_ts = {0, 0};
-                int r = kevent64(kq, kept, kept_cnt, eventlist + reported, nevents - reported, flags, &zero_ts);
-                if (r < 0) {
-                    if (errno == EBADF) {
-                        if (kept != stack_kept) {
-                            free(kept);
-                        }
-                        errno = EBADF;
-                        return -1;
-                    }
-                    errno = saved_errno;
-                } else if (r > 0) {
-                    extra = r;
-                }
-            } else if (kept_cnt > 0) {
-                int saved_errno = errno;
-                struct timespec zero_ts = {0, 0};
-                int r = kevent64(kq, kept, kept_cnt, NULL, 0, flags, &zero_ts);
-                if (r < 0) {
-                    if (errno == EBADF) {
-                        if (kept != stack_kept) {
-                            free(kept);
-                        }
-                        errno = EBADF;
-                        return -1;
-                    }
-                    errno = saved_errno;
-                }
-            }
-            if (kept != stack_kept) {
-                free(kept);
-            }
-            return reported + extra;
-        }
-    }
-    return kevent64(kq, changelist, nchanges, eventlist, nevents, flags, timeout);
+#define PT_KEV64_IMM(kbuf, kcnt, ev, nev) kevent64(kq, kbuf, kcnt, ev, nev, flags, &((const struct timespec){0}))
+    PT_KEVENT_FILTER_BODY(struct kevent64_s, uint64_t, PT_KEV64_IMM,
+                          kevent64(kq, changelist, nchanges, eventlist, nevents, flags, timeout));
+#undef PT_KEV64_IMM
 }
 
 static int pt_kevent64(int kq,
@@ -968,84 +835,10 @@ __attribute__((visibility("hidden"))) int pt_kevent_qos_with_caller(int kq,
         return -1;
     }
     int (*const s_orig)(int, const pt_kevent_qos_s *, int, pt_kevent_qos_s *, int, void *, size_t *, unsigned int) = pt_orig_kevent_qos;
-    if (changelist != NULL && nchanges > 0 &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(caller)) {
-        uint64_t self_pid = (uint64_t)getpid();
-        int blocked = 0;
-        for (int i = 0; i < nchanges; i++) {
-            if (changelist[i].filter == EVFILT_PROC && changelist[i].ident != self_pid) {
-                blocked++;
-            }
-        }
-        if (blocked > 0) {
-            if (eventlist == NULL || nevents <= 0) {
-                errno = ESRCH;
-                return -1;
-            }
-            int reported = 0;
-            pt_kevent_qos_s stack_kept[32];
-            pt_kevent_qos_s *kept = stack_kept;
-            int kept_cnt = 0;
-            int need_kept = nchanges - blocked;
-            if (need_kept > (int)(sizeof(stack_kept) / sizeof(stack_kept[0]))) {
-                kept = (pt_kevent_qos_s *)malloc((size_t)need_kept * sizeof(pt_kevent_qos_s));
-                if (kept == NULL) {
-                    errno = ENOMEM;
-                    return -1;
-                }
-            }
-            for (int i = 0; i < nchanges; i++) {
-                if (changelist[i].filter == EVFILT_PROC && changelist[i].ident != self_pid) {
-                    if (reported < nevents) {
-                        eventlist[reported] = changelist[i];
-                        eventlist[reported].flags = EV_ERROR;
-                        eventlist[reported].data = ESRCH;
-                        reported++;
-                    }
-                } else {
-                    kept[kept_cnt++] = changelist[i];
-                }
-            }
-            int extra = 0;
-            if (kept_cnt > 0 && reported < nevents) {
-                int saved_errno = errno;
-                int r = s_orig(kq, kept, kept_cnt, eventlist + reported, nevents - reported,
-                               data_out, data_available, flags | PT_KEVENT_FLAG_IMMEDIATE);
-                if (r < 0) {
-                    if (errno == EBADF) {
-                        if (kept != stack_kept) {
-                            free(kept);
-                        }
-                        errno = EBADF;
-                        return -1;
-                    }
-                    errno = saved_errno;
-                } else if (r > 0) {
-                    extra = r;
-                }
-            } else if (kept_cnt > 0) {
-                int saved_errno = errno;
-                int r = s_orig(kq, kept, kept_cnt, NULL, 0, data_out, data_available,
-                               flags | PT_KEVENT_FLAG_IMMEDIATE);
-                if (r < 0) {
-                    if (errno == EBADF) {
-                        if (kept != stack_kept) {
-                            free(kept);
-                        }
-                        errno = EBADF;
-                        return -1;
-                    }
-                    errno = saved_errno;
-                }
-            }
-            if (kept != stack_kept) {
-                free(kept);
-            }
-            return reported + extra;
-        }
-    }
-    return s_orig(kq, changelist, nchanges, eventlist, nevents, data_out, data_available, flags);
+#define PT_KEVQOS_IMM(kbuf, kcnt, ev, nev) s_orig(kq, kbuf, kcnt, ev, nev, data_out, data_available, flags | PT_KEVENT_FLAG_IMMEDIATE)
+    PT_KEVENT_FILTER_BODY(pt_kevent_qos_s, uint64_t, PT_KEVQOS_IMM,
+                          s_orig(kq, changelist, nchanges, eventlist, nevents, data_out, data_available, flags));
+#undef PT_KEVQOS_IMM
 }
 
 static int pt_kevent_qos(int kq,
@@ -1083,84 +876,10 @@ __attribute__((visibility("hidden"))) int pt_kevent_id_with_caller(uint64_t id,
         return -1;
     }
     int (*const s_orig)(uint64_t, const pt_kevent_qos_s *, int, pt_kevent_qos_s *, int, void *, size_t *, unsigned int) = pt_orig_kevent_id;
-    if (changelist != NULL && nchanges > 0 &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(caller)) {
-        uint64_t self_pid = (uint64_t)getpid();
-        int blocked = 0;
-        for (int i = 0; i < nchanges; i++) {
-            if (changelist[i].filter == EVFILT_PROC && changelist[i].ident != self_pid) {
-                blocked++;
-            }
-        }
-        if (blocked > 0) {
-            if (eventlist == NULL || nevents <= 0) {
-                errno = ESRCH;
-                return -1;
-            }
-            int reported = 0;
-            pt_kevent_qos_s stack_kept[32];
-            pt_kevent_qos_s *kept = stack_kept;
-            int kept_cnt = 0;
-            int need_kept = nchanges - blocked;
-            if (need_kept > (int)(sizeof(stack_kept) / sizeof(stack_kept[0]))) {
-                kept = (pt_kevent_qos_s *)malloc((size_t)need_kept * sizeof(pt_kevent_qos_s));
-                if (kept == NULL) {
-                    errno = ENOMEM;
-                    return -1;
-                }
-            }
-            for (int i = 0; i < nchanges; i++) {
-                if (changelist[i].filter == EVFILT_PROC && changelist[i].ident != self_pid) {
-                    if (reported < nevents) {
-                        eventlist[reported] = changelist[i];
-                        eventlist[reported].flags = EV_ERROR;
-                        eventlist[reported].data = ESRCH;
-                        reported++;
-                    }
-                } else {
-                    kept[kept_cnt++] = changelist[i];
-                }
-            }
-            int extra = 0;
-            if (kept_cnt > 0 && reported < nevents) {
-                int saved_errno = errno;
-                int r = s_orig(id, kept, kept_cnt, eventlist + reported, nevents - reported,
-                               data_out, data_available, flags | PT_KEVENT_FLAG_IMMEDIATE);
-                if (r < 0) {
-                    if (errno == EBADF) {
-                        if (kept != stack_kept) {
-                            free(kept);
-                        }
-                        errno = EBADF;
-                        return -1;
-                    }
-                    errno = saved_errno;
-                } else if (r > 0) {
-                    extra = r;
-                }
-            } else if (kept_cnt > 0) {
-                int saved_errno = errno;
-                int r = s_orig(id, kept, kept_cnt, NULL, 0, data_out, data_available,
-                               flags | PT_KEVENT_FLAG_IMMEDIATE);
-                if (r < 0) {
-                    if (errno == EBADF) {
-                        if (kept != stack_kept) {
-                            free(kept);
-                        }
-                        errno = EBADF;
-                        return -1;
-                    }
-                    errno = saved_errno;
-                }
-            }
-            if (kept != stack_kept) {
-                free(kept);
-            }
-            return reported + extra;
-        }
-    }
-    return s_orig(id, changelist, nchanges, eventlist, nevents, data_out, data_available, flags);
+#define PT_KEVID_IMM(kbuf, kcnt, ev, nev) s_orig(id, kbuf, kcnt, ev, nev, data_out, data_available, flags | PT_KEVENT_FLAG_IMMEDIATE)
+    PT_KEVENT_FILTER_BODY(pt_kevent_qos_s, uint64_t, PT_KEVID_IMM,
+                          s_orig(id, changelist, nchanges, eventlist, nevents, data_out, data_available, flags));
+#undef PT_KEVID_IMM
 }
 
 static int pt_kevent_id(uint64_t id,
@@ -1276,62 +995,39 @@ static const char *pt_thermal_inert_notify_name(char *buf, size_t bufsz) {
     return buf;
 }
 
+#define PT_NOTIFY_REGISTER_BODY(orig_call) \
+    do { \
+        BOOL spoof = pt_should_spoof_thermal_notify_name(name, __builtin_return_address(0)); \
+        char inert_name[64]; \
+        const char *reg_name = spoof ? pt_thermal_inert_notify_name(inert_name, sizeof(inert_name)) : name; \
+        uint32_t st = (orig_call); \
+        if (spoof && st == NOTIFY_STATUS_OK && out_token != NULL) { \
+            pt_record_thermal_notify_token(*out_token); \
+        } \
+        return st; \
+    } while (0)
+
 static uint32_t pt_notify_register_check(const char *name, int *out_token) {
-    BOOL spoof = pt_should_spoof_thermal_notify_name(name, __builtin_return_address(0));
-    char inert_name[64];
-    const char *reg_name = spoof ? pt_thermal_inert_notify_name(inert_name, sizeof(inert_name)) : name;
-    uint32_t st = notify_register_check(reg_name, out_token);
-    if (spoof && st == NOTIFY_STATUS_OK && out_token != NULL) {
-        pt_record_thermal_notify_token(*out_token);
-    }
-    return st;
+    PT_NOTIFY_REGISTER_BODY(notify_register_check(reg_name, out_token));
 }
 
 static uint32_t pt_notify_register_dispatch(const char *name,
                                             int *out_token,
                                             dispatch_queue_t queue,
                                             notify_handler_t handler) {
-    BOOL spoof = pt_should_spoof_thermal_notify_name(name, __builtin_return_address(0));
-    char inert_name[64];
-    const char *reg_name = spoof ? pt_thermal_inert_notify_name(inert_name, sizeof(inert_name)) : name;
-    uint32_t st = notify_register_dispatch(reg_name, out_token, queue, handler);
-    if (spoof && st == NOTIFY_STATUS_OK && out_token != NULL) {
-        pt_record_thermal_notify_token(*out_token);
-    }
-    return st;
+    PT_NOTIFY_REGISTER_BODY(notify_register_dispatch(reg_name, out_token, queue, handler));
 }
 
 static uint32_t pt_notify_register_signal(const char *name, int sig, int *out_token) {
-    BOOL spoof = pt_should_spoof_thermal_notify_name(name, __builtin_return_address(0));
-    char inert_name[64];
-    const char *reg_name = spoof ? pt_thermal_inert_notify_name(inert_name, sizeof(inert_name)) : name;
-    uint32_t st = notify_register_signal(reg_name, sig, out_token);
-    if (spoof && st == NOTIFY_STATUS_OK && out_token != NULL) {
-        pt_record_thermal_notify_token(*out_token);
-    }
-    return st;
+    PT_NOTIFY_REGISTER_BODY(notify_register_signal(reg_name, sig, out_token));
 }
 
 static uint32_t pt_notify_register_mach_port(const char *name, mach_port_t *notify_port, int flags, int *out_token) {
-    BOOL spoof = pt_should_spoof_thermal_notify_name(name, __builtin_return_address(0));
-    char inert_name[64];
-    const char *reg_name = spoof ? pt_thermal_inert_notify_name(inert_name, sizeof(inert_name)) : name;
-    uint32_t st = notify_register_mach_port(reg_name, notify_port, flags, out_token);
-    if (spoof && st == NOTIFY_STATUS_OK && out_token != NULL) {
-        pt_record_thermal_notify_token(*out_token);
-    }
-    return st;
+    PT_NOTIFY_REGISTER_BODY(notify_register_mach_port(reg_name, notify_port, flags, out_token));
 }
 
 static uint32_t pt_notify_register_file_descriptor(const char *name, int *notify_fd, int flags, int *out_token) {
-    BOOL spoof = pt_should_spoof_thermal_notify_name(name, __builtin_return_address(0));
-    char inert_name[64];
-    const char *reg_name = spoof ? pt_thermal_inert_notify_name(inert_name, sizeof(inert_name)) : name;
-    uint32_t st = notify_register_file_descriptor(reg_name, notify_fd, flags, out_token);
-    if (spoof && st == NOTIFY_STATUS_OK && out_token != NULL) {
-        pt_record_thermal_notify_token(*out_token);
-    }
-    return st;
+    PT_NOTIFY_REGISTER_BODY(notify_register_file_descriptor(reg_name, notify_fd, flags, out_token));
 }
 
 static uint32_t pt_notify_cancel(int token) {
@@ -1709,37 +1405,44 @@ extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name,
 extern kern_return_t bootstrap_check_in(mach_port_t bp, const char *service_name, mach_port_t *sp);
 extern kern_return_t bootstrap_status(mach_port_t bp, const char *service_name, int *service_active);
 
+static inline BOOL pt_should_block_bootstrap_service(const char *service_name, const void *caller) {
+    return service_name != NULL &&
+           pt_is_app_bypass_caller(caller) &&
+           pt_is_hidden_macos_mach_service(service_name);
+}
+
+#define PT_BOOTSTRAP_PORT_BODY(sp_ptr, orig_call) \
+    do { \
+        if (pt_should_block_bootstrap_service(service_name, __builtin_return_address(0))) { \
+            if ((sp_ptr) != NULL) { \
+                *(sp_ptr) = MACH_PORT_NULL; \
+            } \
+            return PT_BOOTSTRAP_UNKNOWN_SERVICE; \
+        } \
+        return (orig_call); \
+    } while (0)
+
+#define PT_BOOTSTRAP_WEAK_PORT_BODY(orig_fn, sp_ptr, orig_call) \
+    do { \
+        if (!pt_should_block_bootstrap_service(service_name, __builtin_return_address(0)) && &(orig_fn) != NULL) { \
+            return (orig_call); \
+        } \
+        if ((sp_ptr) != NULL) { \
+            *(sp_ptr) = MACH_PORT_NULL; \
+        } \
+        return PT_BOOTSTRAP_UNKNOWN_SERVICE; \
+    } while (0)
+
 static kern_return_t pt_bootstrap_look_up(mach_port_t bp, const char *service_name, mach_port_t *sp) {
-    if (service_name != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_is_hidden_macos_mach_service(service_name)) {
-        if (sp != NULL) {
-            *sp = MACH_PORT_NULL;
-        }
-        return PT_BOOTSTRAP_UNKNOWN_SERVICE;
-    }
-    return bootstrap_look_up(bp, service_name, sp);
+    PT_BOOTSTRAP_PORT_BODY(sp, bootstrap_look_up(bp, service_name, sp));
 }
 
 static kern_return_t pt_bootstrap_check_in(mach_port_t bp, const char *service_name, mach_port_t *sp) {
-    if (service_name != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_is_hidden_macos_mach_service(service_name)) {
-        if (sp != NULL) {
-            *sp = MACH_PORT_NULL;
-        }
-        return PT_BOOTSTRAP_UNKNOWN_SERVICE;
-    }
-    return bootstrap_check_in(bp, service_name, sp);
+    PT_BOOTSTRAP_PORT_BODY(sp, bootstrap_check_in(bp, service_name, sp));
 }
 
 static kern_return_t pt_bootstrap_status(mach_port_t bp, const char *service_name, int *service_active) {
-    if (service_name != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_is_hidden_macos_mach_service(service_name)) {
+    if (pt_should_block_bootstrap_service(service_name, __builtin_return_address(0))) {
         if (service_active != NULL) {
             *service_active = 0;
         }
@@ -1760,22 +1463,8 @@ static kern_return_t pt_bootstrap_look_up2(mach_port_t bp,
                                            mach_port_t *sp,
                                            pid_t target_pid,
                                            uint64_t flags) {
-    if (service_name != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_is_hidden_macos_mach_service(service_name)) {
-        if (sp != NULL) {
-            *sp = MACH_PORT_NULL;
-        }
-        return PT_BOOTSTRAP_UNKNOWN_SERVICE;
-    }
-    if (&pt_orig_bootstrap_look_up2 != NULL) {
-        return pt_orig_bootstrap_look_up2(bp, service_name, sp, target_pid, flags);
-    }
-    if (sp != NULL) {
-        *sp = MACH_PORT_NULL;
-    }
-    return PT_BOOTSTRAP_UNKNOWN_SERVICE;
+    PT_BOOTSTRAP_WEAK_PORT_BODY(pt_orig_bootstrap_look_up2, sp,
+                                pt_orig_bootstrap_look_up2(bp, service_name, sp, target_pid, flags));
 }
 
 static kern_return_t pt_bootstrap_look_up3(mach_port_t bp,
@@ -1784,69 +1473,42 @@ static kern_return_t pt_bootstrap_look_up3(mach_port_t bp,
                                            pid_t target_pid,
                                            const uuid_t instance_id,
                                            uint64_t flags) {
-    if (service_name != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_is_hidden_macos_mach_service(service_name)) {
-        if (sp != NULL) {
-            *sp = MACH_PORT_NULL;
-        }
-        return PT_BOOTSTRAP_UNKNOWN_SERVICE;
-    }
-    if (&pt_orig_bootstrap_look_up3 != NULL) {
-        return pt_orig_bootstrap_look_up3(bp, service_name, sp, target_pid, instance_id, flags);
-    }
-    if (sp != NULL) {
-        *sp = MACH_PORT_NULL;
-    }
-    return PT_BOOTSTRAP_UNKNOWN_SERVICE;
+    PT_BOOTSTRAP_WEAK_PORT_BODY(pt_orig_bootstrap_look_up3, sp,
+                                pt_orig_bootstrap_look_up3(bp, service_name, sp, target_pid, instance_id, flags));
 }
 
-static pid_t pt_responsibility_get_pid_responsible_for_pid(pid_t pid) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        pid_t self_pid = getpid();
-        if (pid == 0 || pid == self_pid) {
-            return self_pid;
-        }
-        errno = ESRCH;
-        return -1;
-    }
-    if (&pt_orig_responsibility_get_pid_responsible_for_pid != NULL) {
-        return pt_orig_responsibility_get_pid_responsible_for_pid(pid);
-    }
-    errno = ENOSYS;
-    return -1;
+#define PT_DEF_RESP_SELF_PID_HOOK(ret_t, name) \
+static ret_t pt_##name(pid_t pid) { \
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) { \
+        pid_t self_pid = getpid(); \
+        if (pid == 0 || pid == self_pid) { \
+            return (ret_t)self_pid; \
+        } \
+        errno = ESRCH; \
+        return -1; \
+    } \
+    if (&pt_orig_##name != NULL) { \
+        return pt_orig_##name(pid); \
+    } \
+    errno = ENOSYS; \
+    return -1; \
 }
+
+PT_DEF_RESP_SELF_PID_HOOK(pid_t, responsibility_get_pid_responsible_for_pid)
 
 static kern_return_t pt_bootstrap_look_up_per_user(mach_port_t bp,
                                                    const char *service_name,
                                                    uid_t target_user,
                                                    mach_port_t *sp) {
-    if (service_name != NULL &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_is_hidden_macos_mach_service(service_name)) {
-        if (sp != NULL) {
-            *sp = MACH_PORT_NULL;
-        }
-        return PT_BOOTSTRAP_UNKNOWN_SERVICE;
-    }
-    if (&pt_orig_bootstrap_look_up_per_user != NULL) {
-        return pt_orig_bootstrap_look_up_per_user(bp, service_name, target_user, sp);
-    }
-    if (sp != NULL) {
-        *sp = MACH_PORT_NULL;
-    }
-    return PT_BOOTSTRAP_UNKNOWN_SERVICE;
+    PT_BOOTSTRAP_WEAK_PORT_BODY(pt_orig_bootstrap_look_up_per_user, sp,
+                                pt_orig_bootstrap_look_up_per_user(bp, service_name, target_user, sp));
 }
 
 static int pt_responsibility_get_responsible_for_pid(pid_t pid,
                                                     pid_t *out_pid,
                                                     char *out_path,
                                                     size_t *out_path_size) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
         if (out_path_size != NULL) {
             if (!pt_is_valid_user_pointer(out_path_size) || *out_path_size == 0) {
                 errno = EINVAL;
@@ -1876,22 +1538,7 @@ static int pt_responsibility_get_responsible_for_pid(pid_t pid,
     return -1;
 }
 
-static int64_t pt_responsibility_get_uniqueid_responsible_for_pid(pid_t pid) {
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        pid_t self_pid = getpid();
-        if (pid == 0 || pid == self_pid) {
-            return (int64_t)self_pid;
-        }
-        errno = ESRCH;
-        return -1;
-    }
-    if (&pt_orig_responsibility_get_uniqueid_responsible_for_pid != NULL) {
-        return pt_orig_responsibility_get_uniqueid_responsible_for_pid(pid);
-    }
-    errno = ENOSYS;
-    return -1;
-}
+PT_DEF_RESP_SELF_PID_HOOK(int64_t, responsibility_get_uniqueid_responsible_for_pid)
 
 static void *pt_responsibility_get_attribution_for_audittoken(const audit_token_t *token,
                                                               const void *a1,
@@ -1943,37 +1590,26 @@ extern int8_t pt_orig_u_isalpha(int32_t) __asm__("_u_isalpha") __attribute__((we
 extern int8_t pt_orig_u_isprint(int32_t) __asm__("_u_isprint") __attribute__((weak_import));
 extern double pt_orig_u_getNumericValue(int32_t) __asm__("_u_getNumericValue") __attribute__((weak_import));
 
-static void pt_u_getVersion(uint8_t versionArray[4]) {
-    if (versionArray != NULL &&
-        pt_is_compat13_7_active() &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        versionArray[0] = 64U;
-        versionArray[1] = 2U;
-        versionArray[2] = 0U;
-        versionArray[3] = 0U;
-        return;
-    }
-    if (&pt_orig_u_getVersion != NULL) {
-        pt_orig_u_getVersion(versionArray);
-    }
+static inline BOOL pt_is_compat13_7_app_caller(const void *caller) {
+    return pt_is_compat13_7_active() && pt_is_app_bypass_caller(caller);
 }
 
-static void pt_u_getUnicodeVersion(uint8_t versionArray[4]) {
-    if (versionArray != NULL &&
-        pt_is_compat13_7_active() &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        versionArray[0] = 12U;
-        versionArray[1] = 1U;
-        versionArray[2] = 0U;
-        versionArray[3] = 0U;
-        return;
-    }
-    if (&pt_orig_u_getUnicodeVersion != NULL) {
-        pt_orig_u_getUnicodeVersion(versionArray);
-    }
+#define PT_DEF_ICU_VER_HOOK(name, b0, b1) \
+static void pt_##name(uint8_t versionArray[4]) { \
+    if (versionArray != NULL && pt_is_compat13_7_app_caller(__builtin_return_address(0))) { \
+        versionArray[0] = (b0); \
+        versionArray[1] = (b1); \
+        versionArray[2] = 0U; \
+        versionArray[3] = 0U; \
+        return; \
+    } \
+    if (&pt_orig_##name != NULL) { \
+        pt_orig_##name(versionArray); \
+    } \
 }
+
+PT_DEF_ICU_VER_HOOK(u_getVersion, 64U, 2U)
+PT_DEF_ICU_VER_HOOK(u_getUnicodeVersion, 12U, 1U)
 
 static BOOL pt_icu_codepoint_post_unicode_12_1(int32_t c) {
     if (&pt_orig_u_charAge == NULL) {
@@ -1991,59 +1627,28 @@ static void pt_u_charAge(int32_t c, uint8_t versionArray[4]) {
         memset(versionArray, 0, 4U);
     }
     if (versionArray != NULL &&
-        pt_is_compat13_7_active() &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        if (pt_is_icu_age_post_13_7_c(versionArray[0], versionArray[1])) {
-            memset(versionArray, 0, 4U);
-        }
+        pt_is_compat13_7_app_caller(__builtin_return_address(0)) &&
+        pt_is_icu_age_post_13_7_c(versionArray[0], versionArray[1])) {
+        memset(versionArray, 0, 4U);
     }
 }
 
-static int8_t pt_u_charType(int32_t c) {
-    if (pt_is_compat13_7_active() &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_icu_codepoint_post_unicode_12_1(c)) {
-        return 0; // U_UNASSIGNED
-    }
-    return (&pt_orig_u_charType != NULL) ? pt_orig_u_charType(c) : 0;
+#define PT_DEF_ICU_CP_HOOK(ret_t, name, params, args, cp_arg, hidden_val) \
+static ret_t pt_##name params { \
+    if (pt_is_compat13_7_app_caller(__builtin_return_address(0)) && \
+        pt_icu_codepoint_post_unicode_12_1(cp_arg)) { \
+        return (hidden_val); \
+    } \
+    return (&pt_orig_##name != NULL) ? pt_orig_##name args : (hidden_val); \
 }
 
-static int8_t pt_u_isdefined(int32_t c) {
-    if (pt_is_compat13_7_active() &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_icu_codepoint_post_unicode_12_1(c)) {
-        return 0;
-    }
-    return (&pt_orig_u_isdefined != NULL) ? pt_orig_u_isdefined(c) : 0;
-}
-
-static int8_t pt_u_hasBinaryProperty(int32_t c, int32_t which) {
-    if (pt_is_compat13_7_active() &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_icu_codepoint_post_unicode_12_1(c)) {
-        return 0;
-    }
-    return (&pt_orig_u_hasBinaryProperty != NULL) ? pt_orig_u_hasBinaryProperty(c, which) : 0;
-}
-
-static int32_t pt_u_getIntPropertyValue(int32_t c, int32_t which) {
-    if (pt_is_compat13_7_active() &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_icu_codepoint_post_unicode_12_1(c)) {
-        return 0;
-    }
-    return (&pt_orig_u_getIntPropertyValue != NULL) ? pt_orig_u_getIntPropertyValue(c, which) : 0;
-}
+PT_DEF_ICU_CP_HOOK(int8_t, u_charType, (int32_t c), (c), c, 0)
+PT_DEF_ICU_CP_HOOK(int8_t, u_isdefined, (int32_t c), (c), c, 0)
+PT_DEF_ICU_CP_HOOK(int8_t, u_hasBinaryProperty, (int32_t c, int32_t which), (c, which), c, 0)
+PT_DEF_ICU_CP_HOOK(int32_t, u_getIntPropertyValue, (int32_t c, int32_t which), (c, which), c, 0)
 
 static int32_t pt_u_charName(int32_t code, int32_t nameChoice, char *buffer, int32_t bufferLength, int32_t *pErrorCode) {
-    if (pt_is_compat13_7_active() &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
+    if (pt_is_compat13_7_app_caller(__builtin_return_address(0)) &&
         pt_icu_codepoint_post_unicode_12_1(code)) {
         if (buffer != NULL && bufferLength > 0) {
             buffer[0] = '\0';
@@ -2056,35 +1661,9 @@ static int32_t pt_u_charName(int32_t code, int32_t nameChoice, char *buffer, int
     return (&pt_orig_u_charName != NULL) ? pt_orig_u_charName(code, nameChoice, buffer, bufferLength, pErrorCode) : 0;
 }
 
-static int8_t pt_u_isalpha(int32_t c) {
-    if (pt_is_compat13_7_active() &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_icu_codepoint_post_unicode_12_1(c)) {
-        return 0;
-    }
-    return (&pt_orig_u_isalpha != NULL) ? pt_orig_u_isalpha(c) : 0;
-}
-
-static int8_t pt_u_isprint(int32_t c) {
-    if (pt_is_compat13_7_active() &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_icu_codepoint_post_unicode_12_1(c)) {
-        return 0;
-    }
-    return (&pt_orig_u_isprint != NULL) ? pt_orig_u_isprint(c) : 0;
-}
-
-static double pt_u_getNumericValue(int32_t c) {
-    if (pt_is_compat13_7_active() &&
-        pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
-        pt_icu_codepoint_post_unicode_12_1(c)) {
-        return -123456789.0; // U_NO_NUMERIC_VALUE
-    }
-    return (&pt_orig_u_getNumericValue != NULL) ? pt_orig_u_getNumericValue(c) : -123456789.0;
-}
+PT_DEF_ICU_CP_HOOK(int8_t, u_isalpha, (int32_t c), (c), c, 0)
+PT_DEF_ICU_CP_HOOK(int8_t, u_isprint, (int32_t c), (c), c, 0)
+PT_DEF_ICU_CP_HOOK(double, u_getNumericValue, (int32_t c), (c), c, -123456789.0)
 
 #define PT_DEFINE_OS_VARIANT_1ARG(name) \
 extern bool pt_orig_##name(const char *subsystem) __asm__("_" #name) __attribute__((weak_import)); \
@@ -2113,29 +1692,16 @@ static bool pt_os_variant_check(const char *subsystem, const char *variant) {
 }
 
 extern char *pt_orig_os_variant_copy_description(const char *subsystem) __asm__("_os_variant_copy_description") __attribute__((weak_import));
-extern bool pt_orig_os_variant_allows_security_research(const char *subsystem) __asm__("_os_variant_allows_security_research") __attribute__((weak_import));
-extern bool pt_orig_os_variant_uses_ephemeral_storage(const char *subsystem) __asm__("_os_variant_uses_ephemeral_storage") __attribute__((weak_import));
 
 static char *pt_os_variant_copy_description(const char *subsystem) {
-    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
         return strdup("");
     }
     return (&pt_orig_os_variant_copy_description != NULL) ? pt_orig_os_variant_copy_description(subsystem) : NULL;
 }
 
-static bool pt_os_variant_allows_security_research(const char *subsystem) {
-    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return false;
-    }
-    return (&pt_orig_os_variant_allows_security_research != NULL) ? pt_orig_os_variant_allows_security_research(subsystem) : false;
-}
-
-static bool pt_os_variant_uses_ephemeral_storage(const char *subsystem) {
-    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return false;
-    }
-    return (&pt_orig_os_variant_uses_ephemeral_storage != NULL) ? pt_orig_os_variant_uses_ephemeral_storage(subsystem) : false;
-}
+PT_DEFINE_OS_VARIANT_1ARG(os_variant_allows_security_research)
+PT_DEFINE_OS_VARIANT_1ARG(os_variant_uses_ephemeral_storage)
 
 static bool pt_os_variant_is_basesystem(const char *subsystem) {
     if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {

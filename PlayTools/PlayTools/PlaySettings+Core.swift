@@ -31,6 +31,7 @@ public final class PTUnfairLock: Sendable {
 
     private let stateLock = PTUnfairLock()
     private let persistenceLock = PTUnfairLock()
+    private let configured: AppSettingsData
     private var _settingsData: AppSettingsData
 
     var settingsData: AppSettingsData {
@@ -58,75 +59,11 @@ public final class PTUnfairLock: Sendable {
     }
 
     @objc public static func resolveHostUserRoot() -> String {
-        let rawEnv = getenv("CFFIXED_USER_HOME") ?? getenv("HOME")
-        if let rawEnv, let envStr = String(validatingCString: rawEnv), envStr.hasPrefix("/") {
-            var path = envStr
-            if path.hasPrefix("/System/Volumes/Data/") {
-                path.removeFirst("/System/Volumes/Data".count)
-            }
-            if let range = path.range(of: "/Library/Containers/"), range.lowerBound > path.startIndex {
-                return String(path[..<range.lowerBound])
-            }
-            if path.hasPrefix("/Users/") {
-                let afterUsers = path.index(path.startIndex, offsetBy: "/Users/".count)
-                if let slash = path[afterUsers...].firstIndex(of: "/") {
-                    return String(path[..<slash])
-                }
-                if afterUsers < path.endIndex {
-                    return path
-                }
-            }
-        }
-        if let pw = getpwuid(getuid()), let dirPtr = pw.pointee.pw_dir {
-            let dir = String(cString: dirPtr)
-            if dir.hasPrefix("/") {
-                return dir
-            }
-        }
-        return "/Users/\(NSUserName())"
+        PTHostSettingsLocator.resolveHostUserRoot(fallbackToUsersUsername: true)
     }
 
     static func resolveSettingsURL(bundleIdentifier: String) -> URL {
-        if let overridePtr = getenv("PLAYTOOLS_SETTINGS_PLIST"),
-           let overridePath = String(validatingCString: overridePtr),
-           overridePath.hasPrefix("/") {
-            return URL(fileURLWithPath: overridePath)
-        }
-        let userRoot = resolveHostUserRoot()
-        let settingsDir = URL(fileURLWithPath: userRoot)
-            .appendingPathComponent("Library")
-            .appendingPathComponent("Containers")
-            .appendingPathComponent("app.makedie.MacOver")
-            .appendingPathComponent("App Settings")
-        if !bundleIdentifier.isEmpty {
-            let primary = settingsDir.appendingPathComponent("\(bundleIdentifier).plist")
-            if FileManager.default.fileExists(atPath: primary.path) {
-                return primary
-            }
-            if let cfHomePtr = getenv("CFFIXED_USER_HOME"),
-               let cfHome = String(validatingCString: cfHomePtr),
-               let marker = cfHome.range(of: "/Library/Containers/") {
-                let tail = cfHome[marker.upperBound...]
-                let cid = tail.prefix(while: { $0 != "/" })
-                if !cid.isEmpty {
-                    let alt = settingsDir.appendingPathComponent("\(cid).plist")
-                    if FileManager.default.fileExists(atPath: alt.path) {
-                        return alt
-                    }
-                }
-            }
-            return primary
-        }
-        if let cfHomePtr = getenv("CFFIXED_USER_HOME"),
-           let cfHome = String(validatingCString: cfHomePtr),
-           let marker = cfHome.range(of: "/Library/Containers/") {
-            let tail = cfHome[marker.upperBound...]
-            let cid = tail.prefix(while: { $0 != "/" })
-            if !cid.isEmpty {
-                return settingsDir.appendingPathComponent("\(cid).plist")
-            }
-        }
-        return settingsDir.appendingPathComponent("\(bundleIdentifier).plist")
+        PTHostSettingsLocator.resolveSettingsURL(bundleIdentifier: bundleIdentifier, fallbackToUsersUsername: true)
     }
 
     static func resolveKeymappingStateURL(bundleIdentifier: String) -> URL {
@@ -206,52 +143,38 @@ public final class PTUnfairLock: Sendable {
             decoded.keymappingDisabledAt = savedAt.floatValue
         }
 
-        self._settingsData = decoded
-        self.discordActivity = decoded.discordActivity
-        self.keymapping = decoded.keymapping
-        self.configuredNotch = decoded.notch
-        self.sensitivity = decoded.sensitivity / 100
-        self.configuredBypass = decoded.bypass
-        self._windowSizeHeight = CGFloat(decoded.windowHeight)
-        self._windowSizeWidth = CGFloat(decoded.windowWidth)
-        self.configuredInverseScreenValues = decoded.inverseScreenValues
-        self.configuredResolution = decoded.resolution
         let normalizedIOSVersion = PTWindowGeometryMath.StrictDeviceDisplaySpec.normalizedReportedIOSVersion(
             decoded.reportedIOSVersion
         )
         let trimmedModel = decoded.iosDeviceModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let baseDeviceModel = trimmedModel.isEmpty ? "iPad13,8" : trimmedModel
-        self.configuredDeviceModel = baseDeviceModel
+        var snapshot = decoded
+        snapshot.iosDeviceModel = baseDeviceModel
+        snapshot.frameRateTarget = FrameRateTarget(rawSetting: decoded.frameRateTarget).rawValue
+        snapshot.reportedIOSVersion = normalizedIOSVersion
+        self.configured = snapshot
+        self._settingsData = decoded
+        self.discordActivity = decoded.discordActivity
+        self.keymapping = decoded.keymapping
+        self.sensitivity = decoded.sensitivity / 100
+        self._windowSizeHeight = CGFloat(decoded.windowHeight)
+        self._windowSizeWidth = CGFloat(decoded.windowWidth)
         self.coercedDeviceModel = PTWindowGeometryMath.StrictDeviceDisplaySpec.effectiveModel(
             for: baseDeviceModel,
             normalizedReportedIOSVersion: normalizedIOSVersion
         )
         self.playChain = decoded.playChain
-        self.configuredPlayChainDebugging = decoded.playChainDebugging
-        self.configuredMetalHUD = decoded.metalHUD
-        self.configuredWindowFixMethod = decoded.windowFixMethod
-        self.configuredCustomScaler = decoded.customScaler
-        self.configuredFrameRateTarget = Self.normalizedFrameRateTarget(decoded.frameRateTarget)
-        self.configuredReportedIOSVersion = normalizedIOSVersion
-        self.configuredRootWorkDir = decoded.rootWorkDir
         self.noKMOnInput = decoded.noKMOnInput
         self.enableScrollWheel = decoded.enableScrollWheel
         self.rightClickLongPress = decoded.rightClickLongPress
         self.hideTitleBar = decoded.hideTitleBar
         self.floatingWindow = decoded.floatingWindow
         self.quitOnWindowClose = decoded.quitOnWindowClose
-        self.configuredDisplayRotation = decoded.displayRotation
         self.checkMicPermissionSync = decoded.checkMicPermissionSync
         self.limitMotionUpdateFrequency = decoded.limitMotionUpdateFrequency
         self.disableBuiltinMouse = decoded.disableBuiltinMouse
         self.blockSleepSpamming = decoded.blockSleepSpamming
         self.ignoreUnityKeyboardInitializationError = decoded.ignoreUnityKeyboardInitializationError
-        self.configuredInterceptInlineSyscalls = decoded.interceptInlineSyscalls
-        self.configuredStrictEmulationMode = decoded.strictEmulationMode
-        self.configuredStrictViewportOrientation = decoded.strictViewportOrientation.rawValue
-        self.configuredStrictViewportScaleMode = decoded.strictViewportScaleMode.rawValue
-        self.configuredEnableRuntimeTelemetry = decoded.enableRuntimeTelemetry
-        self.configuredAllowStealthTelemetryInStrictMode = decoded.allowStealthTelemetryInStrictMode
         self.controllerLeftDeadzone = AppSettingsData.clampDeadzone(decoded.controllerLeftDeadzone)
         self.controllerRightDeadzone = AppSettingsData.clampDeadzone(decoded.controllerRightDeadzone)
         self.controllerTriggerThreshold = AppSettingsData.clampTriggerThreshold(
@@ -281,9 +204,8 @@ public final class PTUnfairLock: Sendable {
 
     @objc public let keymapping: Bool
 
-    private let configuredNotch: Bool
     @objc public var notch: Bool {
-        isStrictEmulationActive ? false : configuredNotch
+        isStrictEmulationActive ? false : configured.notch
     }
 
     @objc public let sensitivity: Float
@@ -296,9 +218,8 @@ public final class PTUnfairLock: Sendable {
     @objc public let controllerInvertCameraY: Bool
     @objc public let controllerFrameAlignedInput: Bool
 
-    private let configuredBypass: Bool
     @objc public var bypass: Bool {
-        isStrictEmulationActive ? true : configuredBypass
+        isStrictEmulationActive ? true : configured.bypass
     }
 
     private var _windowSizeHeight: CGFloat
@@ -323,45 +244,36 @@ public final class PTUnfairLock: Sendable {
         set { stateLock.withLock { _windowSizeWidth = newValue } }
     }
 
-    private let configuredInverseScreenValues: Bool
     @objc public var inverseScreenValues: Bool {
-        (PTSafeMode.isActive || configuredStrictEmulationMode) ? false : configuredInverseScreenValues
+        (PTSafeMode.isActive || configured.strictEmulationMode) ? false : configured.inverseScreenValues
     }
 
-    private let configuredInterceptInlineSyscalls: Bool
     @objc public var interceptInlineSyscalls: Bool {
         if PTSafeMode.isActive {
             return false
         }
-        return configuredStrictEmulationMode ? true : configuredInterceptInlineSyscalls
+        return configured.strictEmulationMode ? true : configured.interceptInlineSyscalls
     }
 
-    private let configuredResolution: Int
     @objc public var adaptiveDisplay: Bool {
-        isStrictEmulationActive ? true : (configuredResolution != 0)
+        isStrictEmulationActive ? true : (configured.resolution != 0)
     }
 
     @objc public var resizableWindow: Bool {
-        isStrictEmulationActive ? false : (configuredResolution == 6)
+        isStrictEmulationActive ? false : (configured.resolution == 6)
     }
-
-    private let configuredStrictEmulationMode: Bool
-    private let configuredStrictViewportOrientation: String
-    private let configuredStrictViewportScaleMode: String
-    private let configuredEnableRuntimeTelemetry: Bool
-    private let configuredAllowStealthTelemetryInStrictMode: Bool
 
     @objc public var effectiveRuntimeTelemetry: Bool {
         if PTSafeMode.isActive {
             return false
         }
-        return configuredStrictEmulationMode
-            ? configuredAllowStealthTelemetryInStrictMode
-            : configuredEnableRuntimeTelemetry
+        return configured.strictEmulationMode
+            ? configured.allowStealthTelemetryInStrictMode
+            : configured.enableRuntimeTelemetry
     }
 
     private var isStrictEmulationActive: Bool {
-        !PTSafeMode.isActive && configuredStrictEmulationMode
+        !PTSafeMode.isActive && configured.strictEmulationMode
     }
 
     private var strictDisplaySpec: PTWindowGeometryMath.StrictDeviceDisplaySpec {
@@ -369,7 +281,7 @@ public final class PTUnfairLock: Sendable {
     }
 
     private var strictLogicalSize: CGSize {
-        strictDisplaySpec.logicalSize(orientation: configuredStrictViewportOrientation)
+        strictDisplaySpec.logicalSize(orientation: configured.strictViewportOrientation.rawValue)
     }
 
     @objc public var strictEmulationMode: Bool {
@@ -377,34 +289,33 @@ public final class PTUnfairLock: Sendable {
     }
 
     @objc public var rawConfiguredStrictEmulationMode: Bool {
-        configuredStrictEmulationMode
+        configured.strictEmulationMode
     }
 
     @objc public var strictViewportOrientation: NSString {
-        configuredStrictViewportOrientation as NSString
+        configured.strictViewportOrientation.rawValue as NSString
     }
 
     @objc public var strictViewportScaleMode: NSString {
-        configuredStrictViewportScaleMode as NSString
+        configured.strictViewportScaleMode.rawValue as NSString
     }
 
     @objc public var isStrictPortraitOrientation: Bool {
-        configuredStrictViewportOrientation == "portrait"
+        configured.strictViewportOrientation == .portrait
     }
 
-    private let configuredDeviceModel: String
     private let coercedDeviceModel: String
 
     @objc public var rawConfiguredDeviceModel: NSString {
-        configuredDeviceModel as NSString
+        configured.iosDeviceModel as NSString
     }
 
     @objc public var deviceModel: NSString {
-        (PTSafeMode.isActive ? configuredDeviceModel : coercedDeviceModel) as NSString
+        (PTSafeMode.isActive ? configured.iosDeviceModel : coercedDeviceModel) as NSString
     }
 
     @objc public var oemID: NSString {
-        let model = PTSafeMode.isActive ? configuredDeviceModel : coercedDeviceModel
+        let model = PTSafeMode.isActive ? configured.iosDeviceModel : coercedDeviceModel
         return StrictDeviceDisplaySpec.oemID(for: model) as NSString
     }
 
@@ -452,72 +363,43 @@ public final class PTUnfairLock: Sendable {
 
     @objc public let playChain: Bool
 
-    private let configuredPlayChainDebugging: Bool
     @objc public var playChainDebugging: Bool {
-        isStrictEmulationActive ? false : configuredPlayChainDebugging
+        isStrictEmulationActive ? false : configured.playChainDebugging
     }
 
-    private let configuredMetalHUD: Bool
     @objc public var metalHUD: Bool {
-        isStrictEmulationActive ? false : configuredMetalHUD
+        isStrictEmulationActive ? false : configured.metalHUD
     }
 
-    private let configuredWindowFixMethod: Int
     @objc public var windowFixMethod: Int {
-        (PTSafeMode.isActive || configuredStrictEmulationMode) ? 0 : configuredWindowFixMethod
+        (PTSafeMode.isActive || configured.strictEmulationMode) ? 0 : configured.windowFixMethod
     }
 
-    private let configuredCustomScaler: Double
     @objc public var customScaler: Double {
         if PTSafeMode.isActive {
             return 1.0
         }
-        if configuredStrictEmulationMode {
+        if configured.strictEmulationMode {
             return strictDisplaySpec.nativeScale
         }
-        return configuredCustomScaler
+        return configured.customScaler
     }
 
-    private let configuredFrameRateTarget: String
     @objc public var frameRateTarget: NSString {
-        (PTSafeMode.isActive ? "adaptive" : configuredFrameRateTarget) as NSString
+        (PTSafeMode.isActive ? "adaptive" : configured.frameRateTarget) as NSString
     }
 
     @objc public var targetFrameRateHz: Int {
         guard !PTSafeMode.isActive else { return 0 }
-        switch configuredFrameRateTarget {
-        case "fixed120":
-            return 120
-        case "fixed60":
-            return 60
-        case "fixed30":
-            return 30
-        default:
-            return 0
-        }
+        return FrameRateTarget(rawSetting: configured.frameRateTarget).targetHz ?? 0
     }
 
-    private let configuredReportedIOSVersion: String
     @objc public var reportedIOSVersion: NSString {
-        (PTSafeMode.isActive ? "automatic" : configuredReportedIOSVersion) as NSString
+        (PTSafeMode.isActive ? "automatic" : configured.reportedIOSVersion) as NSString
     }
 
-    private static func normalizedFrameRateTarget(_ raw: String?) -> String {
-        switch (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "fixed120", "120", "120hz":
-            return "fixed120"
-        case "fixed60", "60", "60hz":
-            return "fixed60"
-        case "fixed30", "30", "30hz":
-            return "fixed30"
-        default:
-            return "adaptive"
-        }
-    }
-
-    private let configuredRootWorkDir: Bool
     @objc public var rootWorkDir: Bool {
-        isStrictEmulationActive ? true : configuredRootWorkDir
+        isStrictEmulationActive ? true : configured.rootWorkDir
     }
 
     @objc public let noKMOnInput: Bool
@@ -540,15 +422,14 @@ public final class PTUnfairLock: Sendable {
         return quitOnWindowClose
     }
 
-    private let configuredDisplayRotation: Int
     @objc public var hasUserConfiguredDisplayRotation: Bool {
-        configuredDisplayRotation != 0
+        configured.displayRotation != 0
     }
     @objc public var displayRotation: Int {
         if isStrictEmulationActive {
-            return configuredStrictViewportOrientation == "portrait" ? 1 : 0
+            return configured.strictViewportOrientation == .portrait ? 1 : 0
         }
-        return configuredDisplayRotation
+        return configured.displayRotation
     }
 
     @objc public let checkMicPermissionSync: Bool

@@ -41,9 +41,6 @@ static inline BOOL pt_va_can_pop_uintptr(va_list ap, uintptr_t stack_bot, uintpt
     return YES;
 }
 
-#define PT_VA_POP_UINTPTR(ap, bot, top) \
-    (pt_va_can_pop_uintptr((ap), (bot), (top)) ? va_arg((ap), uintptr_t) : (uintptr_t)0)
-
 static inline BOOL pt_fcntl_cmd_has_no_arg(int cmd) {
     switch (cmd) {
         case F_GETFD:
@@ -223,166 +220,84 @@ __attribute__((visibility("hidden"))) void pt_copy_stat64_to_legacy_user64_stat(
 
 __attribute__((visibility("hidden")))
 bool pt_syscall_is_intercepted(int number) {
-    switch (number) {
-        case 2:   // SYS_fork
-        case 4:   // SYS_write
-        case 5:   // SYS_open
-        case 6:   // SYS_close
-        case 9:   // SYS_link
-        case 10:  // SYS_unlink
-        case 12:  // SYS_chdir
-        case 13:  // SYS_fchdir
-        case 15:  // SYS_chmod
-        case 16:  // SYS_chown
-        case 18:  // SYS_getfsstat
-        case 26:  // SYS_ptrace
-        case 27:  // SYS_recvmsg
-        case 28:  // SYS_sendmsg
-        case 29:  // SYS_recvfrom
-        case 30:  // SYS_accept
-        case 31:  // SYS_getpeername
-        case 32:  // SYS_getsockname
-        case 33:  // SYS_access
-        case 34:  // SYS_chflags
-        case 37:  // SYS_kill
-        case 39:  // SYS_getppid
-        case 41:  // SYS_dup
-        case 43:  // SYS_getegid
-        case 47:  // SYS_getgid
-        case 49:  // SYS_getlogin
-        case 54:  // SYS_ioctl
-        case 57:  // SYS_symlink
-        case 58:  // SYS_readlink
-        case 59:  // SYS_execve
-        case 66:  // SYS_vfork
-        case 79:  // SYS_getgroups
-        case 90:  // SYS_dup2
-        case 92:  // SYS_fcntl
-        case 98:  // SYS_connect
-        case 104: // SYS_bind
-        case 121: // SYS_writev
-        case 128: // SYS_rename
-        case 133: // SYS_sendto
-        case 136: // SYS_mkdir
-        case 137: // SYS_rmdir
-        case 138: // SYS_utimes
-        case 142: // SYS_gethostuuid
-        case 149: // SYS_dup3
-        case 151: // SYS_getpgid
-        case 154: // SYS_pwrite
-        case 157: // SYS_statfs
-        case 158: // SYS_fstatfs
-        case 169: // SYS_csops
-        case 170: // SYS_csops_audittoken
-        case 188: // SYS_stat
-        case 189: // SYS_fstat
-        case 190: // SYS_lstat
-        case 191: // SYS_pathconf
-        case 192: // SYS_fpathconf
-        case 194: // SYS_getrlimit
-        case 196: // SYS_getdirentries
-        case 200: // SYS_truncate
-        case 202: // SYS___sysctl
-        case 214: // SYS_fstat_extended
-        case 216: // SYS_open_dprotected_np
-        case 217: // SYS_fsgetpath_ext
-        case 218: // SYS_openat_dprotected_np
-        case 220: // SYS_getattrlist
-        case 221: // SYS_setattrlist
-        case 222: // SYS_getdirentriesattr
-        case 223: // SYS_exchangedata
-        case 225: // SYS_searchfs
-        case 228: // SYS_fgetattrlist
-        case 229: // SYS_fsetattrlist
-        case 234: // SYS_getxattr
-        case 235: // SYS_fgetxattr
-        case 236: // SYS_setxattr
-        case 237: // SYS_fsetxattr
-        case 238: // SYS_removexattr
-        case 239: // SYS_fremovexattr
-        case 240: // SYS_listxattr
-        case 241: // SYS_flistxattr
-        case 244: // SYS_posix_spawn
-        case 274: // SYS_sysctlbyname
-        case 277: // SYS_open_extended
-        case 279: // SYS_stat_extended
-        case 280: // SYS_lstat_extended
-        case 281: // SYS_access_extended
-        case 282: // SYS_chmod_extended
-        case 284: // SYS_chflags_extended
-        case 292: // SYS_lchmod
-        case 310: // SYS_getsid
-        case 336: // SYS_proc_info
-        case 338: // SYS_stat64
-        case 339: // SYS_fstat64
-        case 340: // SYS_lstat64
-        case 341: // SYS_stat64_extended
-        case 342: // SYS_lstat64_extended
-        case 343: // SYS_fstat64_extended
-        case 344: // SYS_getdirentries64
-        case 345: // SYS_statfs64
-        case 346: // SYS_fstatfs64
-        case 347: // SYS_getfsstat64
-        case 348: // SYS___pthread_chdir
-        case 349: // SYS___pthread_fchdir
-        case 353: // SYS_getauid
-        case 357: // SYS_getaudit_addr
-        case 363: // SYS_kevent
-        case 364: // SYS_lchown
-        case 369: // SYS_kevent64
-        case 374: // SYS_kevent_qos
-        case 375: // SYS_kevent_id
-        case 380: // SYS___mac_execve
-        case 381: // SYS_lchflags
-        case 397: // SYS_write_nocancel
-        case 398: // SYS_open_nocancel
-        case 399: // SYS_close_nocancel
-        case 401: // SYS_recvmsg_nocancel
-        case 402: // SYS_sendmsg_nocancel
-        case 403: // SYS_recvfrom_nocancel
-        case 404: // SYS_accept_nocancel
-        case 406: // SYS_fcntl_nocancel
-        case 409: // SYS_connect_nocancel
-        case 412: // SYS_writev_nocancel
-        case 413: // SYS_sendto_nocancel
-        case 415: // SYS_pwrite_nocancel
-        case 425: // SYS___mac_get_mount
-        case 426: // SYS___mac_getfsstat
-        case 427: // SYS_fsgetpath
-        case 441: // SYS_guarded_open_np
-        case 442: // SYS_guarded_close_np
-        case 447: // SYS_connectx
-        case 461: // SYS_getattrlistbulk
-        case 462: // SYS_clonefileat
-        case 463: // SYS_openat
-        case 464: // SYS_openat_nocancel
-        case 465: // SYS_renameat
-        case 466: // SYS_faccessat
-        case 467: // SYS_fchmodat
-        case 468: // SYS_fchownat
-        case 469: // SYS_fstatat
-        case 470: // SYS_fstatat64
-        case 471: // SYS_linkat
-        case 472: // SYS_unlinkat
-        case 473: // SYS_readlinkat
-        case 474: // SYS_symlinkat
-        case 475: // SYS_mkdirat
-        case 476: // SYS_getattrlistat
-        case 479: // SYS_openbyid_np
-        case 483: // SYS_csrctl
-        case 484: // SYS_guarded_open_dprotected_np
-        case 488: // SYS_renameatx_np
-        case 517: // SYS_fclonefileat
-        case 524: // SYS_utimensat
-        case 534: // SYS_memorystatus_available_memory
-        case 538: // SYS_task_inspect_for_pid
-        case 539: // SYS_task_read_for_pid
-        case 545: // SYS_shared_region_map_and_slide_2_np
-        case 551: // SYS_freadlink
-            return true;
-        default:
-            return false;
+    static const uint16_t kInterceptedSyscalls[] = {
+          2,   4,   5,   6,   9,  10,  12,  13,  15,  16,  18,  26,  27,  28,  29,  30,
+         31,  32,  33,  34,  37,  39,  41,  43,  47,  49,  54,  57,  58,  59,  66,  79,
+         90,  92,  98, 104, 121, 128, 133, 136, 137, 138, 142, 149, 151, 154, 157, 158,
+        169, 170, 188, 189, 190, 191, 192, 194, 196, 200, 202, 214, 216, 217, 218, 220,
+        221, 222, 223, 225, 228, 229, 234, 235, 236, 237, 238, 239, 240, 241, 244, 274,
+        277, 279, 280, 281, 282, 284, 292, 310, 336, 338, 339, 340, 341, 342, 343, 344,
+        345, 346, 347, 348, 349, 353, 357, 363, 364, 369, 374, 375, 380, 381, 397, 398,
+        399, 401, 402, 403, 404, 406, 409, 412, 413, 415, 425, 426, 427, 441, 442, 447,
+        461, 462, 463, 464, 465, 466, 467, 468, 469, 470, 471, 472, 473, 474, 475, 476,
+        479, 483, 484, 488, 517, 524, 534, 538, 539, 545, 551,
+    };
+    _Static_assert(sizeof(kInterceptedSyscalls) / sizeof(kInterceptedSyscalls[0]) == 155,
+                   "intercepted syscall table count mismatch");
+    if (number < 0 || number > 551) {
+        return false;
     }
+    uint16_t key = (uint16_t)number;
+    size_t lo = 0U;
+    size_t hi = sizeof(kInterceptedSyscalls) / sizeof(kInterceptedSyscalls[0]);
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1U);
+        uint16_t v = kInterceptedSyscalls[mid];
+        if (v == key) return true;
+        if (v < key) lo = mid + 1U;
+        else hi = mid;
+    }
+    return false;
+}
+
+static intptr_t pt_dispatch_legacy_stat_syscall(int number,
+                                                int fd,
+                                                BOOL is_at,
+                                                const char *path,
+                                                void *ub,
+                                                int flag,
+                                                const void *caller) {
+    char vbuf[PATH_MAX];
+    const char *resolved = NULL;
+    BOOL virtual_anc = NO;
+    if (pt_fs_prepare_legacy_stat_path_with_caller(fd, is_at, path, caller,
+                                                   vbuf, sizeof(vbuf),
+                                                   &resolved, &virtual_anc) != 0) {
+        return -1;
+    }
+    if (virtual_anc) {
+        if (ub == NULL || !pt_is_valid_user_pointer(ub)) {
+            errno = EFAULT;
+            return -1;
+        }
+        struct stat st64;
+        memset(&st64, 0, sizeof(st64));
+        int sr = is_at
+            ? pt_fs_fstatat_with_caller(fd, path, &st64, flag, caller)
+            : pt_fs_stat_with_caller(path, &st64, number == 188, caller);
+        if (sr == 0) {
+            pt_copy_stat64_to_legacy_user64_stat(&st64, ub);
+        }
+        return (intptr_t)sr;
+    }
+    intptr_t r = is_at
+        ? pt_orig_syscall(number, (uintptr_t)fd, (uintptr_t)resolved, (uintptr_t)ub, (uintptr_t)flag, 0, 0, 0, 0)
+        : pt_orig_syscall(number, (uintptr_t)resolved, (uintptr_t)ub, 0, 0, 0, 0, 0, 0);
+    if (r == 0) {
+        pt_sanitize_legacy_user64_stat_in_place(ub, caller);
+    }
+    return r;
+}
+
+static intptr_t pt_exec_modify_syscall(int number, const uintptr_t a[PT_XNU_SYSCALL_MAX_ARGS], BOOL inval) {
+    if (inval) {
+        pt_fs_invalidate_path_caches();
+    }
+    intptr_t rc = pt_orig_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+    if (inval) {
+        pt_fs_invalidate_path_caches();
+    }
+    return rc;
 }
 
 __attribute__((visibility("hidden")))
@@ -407,15 +322,9 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
     }
 
     switch (number) {
-        case 202: { // SYS___sysctl
-            int *name = (int *)args[0];
-            u_int namelen = (u_int)args[1];
-            void *oldp = (void *)args[2];
-            size_t *oldlenp = (size_t *)args[3];
-            void *newp = (void *)args[4];
-            size_t newlen = (size_t)args[5];
-            return (intptr_t)pt_sysctl_with_caller(name, namelen, oldp, oldlenp, newp, newlen, caller);
-        }
+        case 202: // SYS___sysctl
+            return (intptr_t)pt_sysctl_with_caller((int *)args[0], (u_int)args[1], (void *)args[2],
+                                                   (size_t *)args[3], (void *)args[4], (size_t)args[5], caller);
         case 274: { // SYS_sysctlbyname (XNU 6-arg ABI: name, namelen, oldp, oldlenp, newp, newlen)
             const char *name = (const char *)args[0];
             size_t namelen = (size_t)args[1];
@@ -432,21 +341,14 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             }
             return (intptr_t)pt_orig_kernel_sysctlbyname(name, namelen, oldp, oldlenp, newp, newlen);
         }
-        case 169: { // SYS_csops
-            pid_t pid = (pid_t)args[0];
-            unsigned int ops = (unsigned int)args[1];
-            void *useraddr = (void *)args[2];
-            size_t usersize = (size_t)args[3];
-            return (intptr_t)pt_csops_with_caller(pid, ops, useraddr, usersize, caller);
-        }
+        case 169: // SYS_csops
+            return (intptr_t)pt_csops_with_caller((pid_t)args[0], (unsigned int)args[1], (void *)args[2],
+                                                  (size_t)args[3], caller);
         case 170: { // SYS_csops_audittoken
             pid_t pid = (pid_t)args[0];
-            unsigned int ops = (unsigned int)args[1];
-            void *useraddr = (void *)args[2];
-            size_t usersize = (size_t)args[3];
-            audit_token_t *token = (audit_token_t *)(uintptr_t)args[4];
             if (pid == 0 || pid == getpid()) {
-                return (intptr_t)pt_csops_audittoken_with_caller(pid, ops, useraddr, usersize, token, caller);
+                return (intptr_t)pt_csops_audittoken_with_caller(pid, (unsigned int)args[1], (void *)args[2],
+                                                                 (size_t)args[3], (audit_token_t *)(uintptr_t)args[4], caller);
             }
             if (out_handled != NULL) {
                 *out_handled = NO;
@@ -503,29 +405,18 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             }
             return pt_orig_syscall(18, args[0], args[1], args[2], 0, 0, 0, 0, 0);
         }
-        case 347: { // SYS_getfsstat64
-            return (intptr_t)pt_fs_getfsstat_with_caller(
-                (struct statfs *)(uintptr_t)args[0],
-                (int)args[1],
-                (int)args[2],
-                caller);
-        }
-        case 426: { // SYS___mac_getfsstat
+        case 347: // SYS_getfsstat64
+            return (intptr_t)pt_fs_getfsstat_with_caller((struct statfs *)(uintptr_t)args[0], (int)args[1], (int)args[2], caller);
+        case 426: // SYS___mac_getfsstat
             if (args[2] != 0 && pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
                 errno = EPERM;
                 return -1;
             }
-            return (intptr_t)pt_fs_getfsstat_with_caller(
-                (struct statfs *)(uintptr_t)args[0],
-                (int)args[1],
-                (int)args[4],
-                caller);
-        }
+            return (intptr_t)pt_fs_getfsstat_with_caller((struct statfs *)(uintptr_t)args[0], (int)args[1], (int)args[4], caller);
         case 425: { // SYS___mac_get_mount
             char vbuf[PATH_MAX];
             const char *path = (const char *)(uintptr_t)args[0];
-            pt_fs_path_disposition_t disp = pt_prepare_fs_path_ro(path, caller, vbuf, sizeof(vbuf), &path);
-            if (disp == PT_FS_PATH_HIDDEN) {
+            if (pt_prepare_fs_path_ro(path, caller, vbuf, sizeof(vbuf), &path) == PT_FS_PATH_HIDDEN) {
                 errno = ENOENT;
                 return -1;
             }
@@ -559,27 +450,16 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             }
             return fd_ret;
         }
-        case 54: { // SYS_ioctl
-            return (intptr_t)pt_network_ioctl_with_caller(
-                (int)args[0],
-                (unsigned long)args[1],
-                args[2],
-                caller);
-        }
-        case 142: { // SYS_gethostuuid
-            return (intptr_t)pt_gethostuuid_with_caller(
-                (unsigned char *)(uintptr_t)args[0],
-                (const struct timespec *)(uintptr_t)args[1],
-                caller);
-        }
+        case 54: // SYS_ioctl
+            return (intptr_t)pt_network_ioctl_with_caller((int)args[0], (unsigned long)args[1], args[2], caller);
+        case 142: // SYS_gethostuuid
+            return (intptr_t)pt_gethostuuid_with_caller((unsigned char *)(uintptr_t)args[0],
+                                                        (const struct timespec *)(uintptr_t)args[1], caller);
         case 157: { // SYS_statfs (legacy 336B user64_statfs ABI)
             char vbuf[PATH_MAX];
             const char *resolved = NULL;
-            if (pt_fs_prepare_statfs_path_with_caller((const char *)(uintptr_t)args[0],
-                                                      caller,
-                                                      vbuf,
-                                                      sizeof(vbuf),
-                                                      &resolved) != 0) {
+            if (pt_fs_prepare_statfs_path_with_caller((const char *)(uintptr_t)args[0], caller,
+                                                      vbuf, sizeof(vbuf), &resolved) != 0) {
                 return -1;
             }
             intptr_t r = pt_orig_syscall(157, (uintptr_t)resolved, args[1], 0, 0, 0, 0, 0, 0);
@@ -588,12 +468,9 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             }
             return r;
         }
-        case 345: { // SYS_statfs64
-            return (intptr_t)pt_fs_statfs_with_caller(
-                (const char *)(uintptr_t)args[0],
-                (struct statfs *)(uintptr_t)args[1],
-                caller);
-        }
+        case 345: // SYS_statfs64
+            return (intptr_t)pt_fs_statfs_with_caller((const char *)(uintptr_t)args[0],
+                                                      (struct statfs *)(uintptr_t)args[1], caller);
         case 158: { // SYS_fstatfs (legacy 336B user64_statfs ABI)
             if (pt_fd_is_sensitive((int)args[0], caller)) {
                 errno = EBADF;
@@ -605,152 +482,69 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             }
             return r;
         }
-        case 346: { // SYS_fstatfs64
-            return (intptr_t)pt_fs_fstatfs_with_caller(
-                (int)args[0],
-                (struct statfs *)(uintptr_t)args[1],
-                caller);
-        }
-        case 234: { // SYS_getxattr
-            return (intptr_t)pt_fs_getxattr_with_caller(
-                (const char *)(uintptr_t)args[0],
-                (const char *)(uintptr_t)args[1],
-                (void *)(uintptr_t)args[2],
-                (size_t)args[3],
-                (uint32_t)args[4],
-                (int)args[5],
-                caller);
-        }
-        case 235: { // SYS_fgetxattr
-            return (intptr_t)pt_fs_fgetxattr_with_caller(
-                (int)args[0],
-                (const char *)(uintptr_t)args[1],
-                (void *)(uintptr_t)args[2],
-                (size_t)args[3],
-                (uint32_t)args[4],
-                (int)args[5],
-                caller);
-        }
-        case 240: { // SYS_listxattr
-            return (intptr_t)pt_fs_listxattr_with_caller(
-                (const char *)(uintptr_t)args[0],
-                (char *)(uintptr_t)args[1],
-                (size_t)args[2],
-                (int)args[3],
-                caller);
-        }
-        case 241: { // SYS_flistxattr
-            return (intptr_t)pt_fs_flistxattr_with_caller(
-                (int)args[0],
-                (char *)(uintptr_t)args[1],
-                (size_t)args[2],
-                (int)args[3],
-                caller);
-        }
-        case 344: { // SYS_getdirentries64
-            return (intptr_t)pt_fs_getdirentries64_syscall_with_caller(
-                (int)args[0],
-                (void *)(uintptr_t)args[1],
-                (size_t)args[2],
-                (off_t *)(uintptr_t)args[3],
-                caller);
-        }
-        case 461: { // SYS_getattrlistbulk
-            return (intptr_t)pt_fs_getattrlistbulk_with_caller(
-                (int)args[0],
-                (void *)(uintptr_t)args[1],
-                (void *)(uintptr_t)args[2],
-                (size_t)args[3],
-                (uint64_t)args[4],
-                caller);
-        }
-        case 4:    // SYS_write
-        case 397: { // SYS_write_nocancel
-            return (intptr_t)pt_fs_write_with_caller(
-                (int)args[0],
-                (const void *)(uintptr_t)args[1],
-                (size_t)args[2],
-                0,
-                NO,
-                (number == 397),
-                caller);
-        }
-        case 154:  // SYS_pwrite
-        case 415: { // SYS_pwrite_nocancel
-            return (intptr_t)pt_fs_write_with_caller(
-                (int)args[0],
-                (const void *)(uintptr_t)args[1],
-                (size_t)args[2],
-                (off_t)args[3],
-                YES,
-                (number == 415),
-                caller);
-        }
-        case 121:  // SYS_writev
-        case 412: { // SYS_writev_nocancel
-            return (intptr_t)pt_fs_writev_with_caller(
-                (int)args[0],
-                (const struct iovec *)(uintptr_t)args[1],
-                (int)args[2],
-                (number == 412),
-                caller);
-        }
-        case 5: // SYS_open
+        case 346: // SYS_fstatfs64
+            return (intptr_t)pt_fs_fstatfs_with_caller((int)args[0], (struct statfs *)(uintptr_t)args[1], caller);
+        case 234: // SYS_getxattr
+            return (intptr_t)pt_fs_getxattr_with_caller((const char *)(uintptr_t)args[0], (const char *)(uintptr_t)args[1],
+                                                        (void *)(uintptr_t)args[2], (size_t)args[3],
+                                                        (uint32_t)args[4], (int)args[5], caller);
+        case 235: // SYS_fgetxattr
+            return (intptr_t)pt_fs_fgetxattr_with_caller((int)args[0], (const char *)(uintptr_t)args[1],
+                                                         (void *)(uintptr_t)args[2], (size_t)args[3],
+                                                         (uint32_t)args[4], (int)args[5], caller);
+        case 240: // SYS_listxattr
+            return (intptr_t)pt_fs_listxattr_with_caller((const char *)(uintptr_t)args[0], (char *)(uintptr_t)args[1],
+                                                         (size_t)args[2], (int)args[3], caller);
+        case 241: // SYS_flistxattr
+            return (intptr_t)pt_fs_flistxattr_with_caller((int)args[0], (char *)(uintptr_t)args[1],
+                                                          (size_t)args[2], (int)args[3], caller);
+        case 344: // SYS_getdirentries64
+            return (intptr_t)pt_fs_getdirentries64_syscall_with_caller((int)args[0], (void *)(uintptr_t)args[1],
+                                                                      (size_t)args[2], (off_t *)(uintptr_t)args[3], caller);
+        case 461: // SYS_getattrlistbulk
+            return (intptr_t)pt_fs_getattrlistbulk_with_caller((int)args[0], (void *)(uintptr_t)args[1],
+                                                               (void *)(uintptr_t)args[2], (size_t)args[3],
+                                                               (uint64_t)args[4], caller);
+        case 4:   // SYS_write
+        case 397: // SYS_write_nocancel
+            return (intptr_t)pt_fs_write_with_caller((int)args[0], (const void *)(uintptr_t)args[1],
+                                                     (size_t)args[2], 0, NO, (number == 397), caller);
+        case 154: // SYS_pwrite
+        case 415: // SYS_pwrite_nocancel
+            return (intptr_t)pt_fs_write_with_caller((int)args[0], (const void *)(uintptr_t)args[1],
+                                                     (size_t)args[2], (off_t)args[3], YES, (number == 415), caller);
+        case 121: // SYS_writev
+        case 412: // SYS_writev_nocancel
+            return (intptr_t)pt_fs_writev_with_caller((int)args[0], (const struct iovec *)(uintptr_t)args[1],
+                                                      (int)args[2], (number == 412), caller);
+        case 5:   // SYS_open
         case 398: { // SYS_open_nocancel
-            const char *path = (const char *)args[0];
             int oflag = (int)args[1];
-            mode_t mode = (oflag & O_CREAT) ? (mode_t)args[2] : 0;
-            return (intptr_t)pt_fs_open_with_caller(path, oflag, mode, caller);
+            return (intptr_t)pt_fs_open_with_caller((const char *)args[0], oflag,
+                                                    (oflag & O_CREAT) ? (mode_t)args[2] : 0, caller);
         }
         case 463: // SYS_openat
         case 464: { // SYS_openat_nocancel
-            int fd = (int)args[0];
-            const char *path = (const char *)args[1];
             int oflag = (int)args[2];
-            mode_t mode = (oflag & O_CREAT) ? (mode_t)args[3] : 0;
-            return (intptr_t)pt_fs_openat_with_caller(fd, path, oflag, mode, caller);
+            return (intptr_t)pt_fs_openat_with_caller((int)args[0], (const char *)args[1], oflag,
+                                                      (oflag & O_CREAT) ? (mode_t)args[3] : 0, caller);
         }
         case 188: // SYS_stat (legacy 120B user64_stat ABI)
-        case 190: { // SYS_lstat (legacy 120B user64_stat ABI)
-            const char *path = (const char *)(uintptr_t)args[0];
-            void *ub = (void *)(uintptr_t)args[1];
-            char vbuf[PATH_MAX];
-            const char *resolved = NULL;
-            BOOL virtual_anc = NO;
-            if (pt_fs_prepare_legacy_stat_path_with_caller(AT_FDCWD, NO, path, caller,
-                                                           vbuf, sizeof(vbuf),
-                                                           &resolved, &virtual_anc) != 0) {
-                return -1;
-            }
-            if (virtual_anc) {
-                if (ub == NULL || !pt_is_valid_user_pointer(ub)) {
-                    errno = EFAULT;
-                    return -1;
-                }
-                struct stat st64;
-                memset(&st64, 0, sizeof(st64));
-                int sr = pt_fs_stat_with_caller(path, &st64, number == 188, caller);
-                if (sr == 0) {
-                    pt_copy_stat64_to_legacy_user64_stat(&st64, ub);
-                }
-                return (intptr_t)sr;
-            }
-            intptr_t r = pt_orig_syscall(number, (uintptr_t)resolved, (uintptr_t)ub, 0, 0, 0, 0, 0, 0);
-            if (r == 0) {
-                pt_sanitize_legacy_user64_stat_in_place(ub, caller);
-            }
-            return r;
-        }
-        case 338: { // SYS_stat64
-            const char *path = (const char *)args[0];
-            struct stat *ub = (struct stat *)args[1];
-            return (intptr_t)pt_fs_stat_with_caller(path, ub, YES, caller);
-        }
+        case 190: // SYS_lstat (legacy 120B user64_stat ABI)
+            return pt_dispatch_legacy_stat_syscall(number, AT_FDCWD, NO, (const char *)(uintptr_t)args[0],
+                                                   (void *)(uintptr_t)args[1], 0, caller);
+        case 469: // SYS_fstatat (legacy 120B user64_stat ABI)
+            return pt_dispatch_legacy_stat_syscall(469, (int)args[0], YES, (const char *)(uintptr_t)args[1],
+                                                   (void *)(uintptr_t)args[2], (int)args[3], caller);
+        case 338: // SYS_stat64
+        case 340: // SYS_lstat64
+            return (intptr_t)pt_fs_stat_with_caller((const char *)args[0], (struct stat *)args[1],
+                                                    (number == 338), caller);
         case 189: { // SYS_fstat (legacy 120B user64_stat ABI)
             int fd = (int)args[0];
             void *ub = (void *)(uintptr_t)args[1];
-            BOOL is_sys = pt_is_effective_system_or_playtools_caller(caller);
-            if (!is_sys && (pt_is_hidden_fd(fd) || pt_fd_is_sensitive(fd, caller))) {
+            if (!pt_is_effective_system_or_playtools_caller(caller) &&
+                (pt_is_hidden_fd(fd) || pt_fd_is_sensitive(fd, caller))) {
                 errno = EBADF;
                 return -1;
             }
@@ -760,129 +554,63 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             }
             return r;
         }
-        case 339: { // SYS_fstat64
-            int fd = (int)args[0];
-            struct stat *ub = (struct stat *)args[1];
-            return (intptr_t)pt_fs_fstat_with_caller(fd, ub, caller);
-        }
-        case 340: { // SYS_lstat64
-            const char *path = (const char *)args[0];
-            struct stat *ub = (struct stat *)args[1];
-            return (intptr_t)pt_fs_stat_with_caller(path, ub, NO, caller);
-        }
-        case 191: { // SYS_pathconf
-            return (intptr_t)pt_fs_pathconf_with_caller(
-                (const char *)(uintptr_t)args[0], (int)args[1], caller);
-        }
-        case 192: { // SYS_fpathconf
+        case 339: // SYS_fstat64
+            return (intptr_t)pt_fs_fstat_with_caller((int)args[0], (struct stat *)args[1], caller);
+        case 191: // SYS_pathconf
+            return (intptr_t)pt_fs_pathconf_with_caller((const char *)(uintptr_t)args[0], (int)args[1], caller);
+        case 192: // SYS_fpathconf
             return (intptr_t)pt_fs_fpathconf_with_caller((int)args[0], (int)args[1], caller);
-        }
         case 216: { // SYS_open_dprotected_np
-            const char *path = (const char *)args[0];
             int flags = (int)args[1];
-            int dpclass = (int)args[2];
-            int dpflags = (int)args[3];
-            mode_t mode = (flags & O_CREAT) ? (mode_t)args[4] : 0;
-            return (intptr_t)pt_fs_open_dprotected_np_with_caller(path, flags, dpclass, dpflags, mode, caller);
+            return (intptr_t)pt_fs_open_dprotected_np_with_caller((const char *)args[0], flags, (int)args[2], (int)args[3],
+                                                                    (flags & O_CREAT) ? (mode_t)args[4] : 0, caller);
         }
-        case 217: { // SYS_fsgetpath_ext
-            return (intptr_t)pt_fs_fsgetpath_ext_with_caller(
-                (char *)(uintptr_t)args[0],
-                (size_t)args[1],
-                (fsid_t *)(uintptr_t)args[2],
-                (uint64_t)args[3],
-                (uint64_t)args[4],
-                caller);
-        }
-        case 225: { // SYS_searchfs
-            return (intptr_t)pt_fs_searchfs_with_caller(
-                (const char *)(uintptr_t)args[0],
-                (void *)(uintptr_t)args[1],
-                (unsigned long *)(uintptr_t)args[2],
-                (unsigned int)args[3],
-                (unsigned int)args[4],
-                (void *)(uintptr_t)args[5],
-                caller);
-        }
-        case 353: { // SYS_getauid
+        case 217: // SYS_fsgetpath_ext
+            return (intptr_t)pt_fs_fsgetpath_ext_with_caller((char *)(uintptr_t)args[0], (size_t)args[1],
+                                                             (fsid_t *)(uintptr_t)args[2], (uint64_t)args[3],
+                                                             (uint64_t)args[4], caller);
+        case 225: // SYS_searchfs
+            return (intptr_t)pt_fs_searchfs_with_caller((const char *)(uintptr_t)args[0], (void *)(uintptr_t)args[1],
+                                                         (unsigned long *)(uintptr_t)args[2], (unsigned int)args[3],
+                                                         (unsigned int)args[4], (void *)(uintptr_t)args[5], caller);
+        case 353: // SYS_getauid
             return (intptr_t)pt_getauid_with_caller((void *)(uintptr_t)args[0], caller);
-        }
-        case 357: { // SYS_getaudit_addr
+        case 357: // SYS_getaudit_addr
             return (intptr_t)pt_getaudit_addr_with_caller((void *)(uintptr_t)args[0], (int)args[1], caller);
-        }
-        case 462: { // SYS_clonefileat
-            return (intptr_t)pt_fs_clonefileat_with_caller(
-                (int)args[0],
-                (const char *)(uintptr_t)args[1],
-                (int)args[2],
-                (const char *)(uintptr_t)args[3],
-                (uint32_t)args[4],
-                caller);
-        }
+        case 462: // SYS_clonefileat
+            return (intptr_t)pt_fs_clonefileat_with_caller((int)args[0], (const char *)(uintptr_t)args[1],
+                                                            (int)args[2], (const char *)(uintptr_t)args[3],
+                                                            (uint32_t)args[4], caller);
         case 218: { // SYS_openat_dprotected_np
-            int fd = (int)args[0];
-            const char *path = (const char *)args[1];
             int flags = (int)args[2];
-            int dpclass = (int)args[3];
-            int dpflags = (int)args[4];
-            mode_t mode = (flags & O_CREAT) ? (mode_t)args[5] : 0;
-            return (intptr_t)pt_fs_openat_dprotected_np_with_caller(fd, path, flags, dpclass, dpflags, mode, caller);
+            return (intptr_t)pt_fs_openat_dprotected_np_with_caller((int)args[0], (const char *)args[1], flags,
+                                                                      (int)args[3], (int)args[4],
+                                                                      (flags & O_CREAT) ? (mode_t)args[5] : 0, caller);
         }
-        case 363: { // SYS_kevent
-            return (intptr_t)pt_kevent_with_caller(
-                (int)args[0],
-                (const struct kevent *)(uintptr_t)args[1],
-                (int)args[2],
-                (struct kevent *)(uintptr_t)args[3],
-                (int)args[4],
-                (const struct timespec *)(uintptr_t)args[5],
-                caller);
-        }
-        case 369: { // SYS_kevent64
-            return (intptr_t)pt_kevent64_with_caller(
-                (int)args[0],
-                (const struct kevent64_s *)(uintptr_t)args[1],
-                (int)args[2],
-                (struct kevent64_s *)(uintptr_t)args[3],
-                (int)args[4],
-                (unsigned int)args[5],
-                (const struct timespec *)(uintptr_t)args[6],
-                caller);
-        }
-        case 374: { // SYS_kevent_qos
-            return (intptr_t)pt_kevent_qos_with_caller(
-                (int)args[0],
-                (const pt_kevent_qos_s *)(uintptr_t)args[1],
-                (int)args[2],
-                (pt_kevent_qos_s *)(uintptr_t)args[3],
-                (int)args[4],
-                (void *)(uintptr_t)args[5],
-                (size_t *)(uintptr_t)args[6],
-                (unsigned int)args[7],
-                caller);
-        }
-        case 375: { // SYS_kevent_id
-            return (intptr_t)pt_kevent_id_with_caller(
-                (uint64_t)args[0],
-                (const pt_kevent_qos_s *)(uintptr_t)args[1],
-                (int)args[2],
-                (pt_kevent_qos_s *)(uintptr_t)args[3],
-                (int)args[4],
-                (void *)(uintptr_t)args[5],
-                (size_t *)(uintptr_t)args[6],
-                (unsigned int)args[7],
-                caller);
-        }
+        case 363: // SYS_kevent
+            return (intptr_t)pt_kevent_with_caller((int)args[0], (const struct kevent *)(uintptr_t)args[1], (int)args[2],
+                                                   (struct kevent *)(uintptr_t)args[3], (int)args[4],
+                                                   (const struct timespec *)(uintptr_t)args[5], caller);
+        case 369: // SYS_kevent64
+            return (intptr_t)pt_kevent64_with_caller((int)args[0], (const struct kevent64_s *)(uintptr_t)args[1], (int)args[2],
+                                                     (struct kevent64_s *)(uintptr_t)args[3], (int)args[4],
+                                                     (unsigned int)args[5], (const struct timespec *)(uintptr_t)args[6], caller);
+        case 374: // SYS_kevent_qos
+            return (intptr_t)pt_kevent_qos_with_caller((int)args[0], (const pt_kevent_qos_s *)(uintptr_t)args[1], (int)args[2],
+                                                       (pt_kevent_qos_s *)(uintptr_t)args[3], (int)args[4],
+                                                       (void *)(uintptr_t)args[5], (size_t *)(uintptr_t)args[6],
+                                                       (unsigned int)args[7], caller);
+        case 375: // SYS_kevent_id
+            return (intptr_t)pt_kevent_id_with_caller((uint64_t)args[0], (const pt_kevent_qos_s *)(uintptr_t)args[1], (int)args[2],
+                                                      (pt_kevent_qos_s *)(uintptr_t)args[3], (int)args[4],
+                                                      (void *)(uintptr_t)args[5], (size_t *)(uintptr_t)args[6],
+                                                      (unsigned int)args[7], caller);
         case 348: { // SYS___pthread_chdir
             char vbuf[PATH_MAX];
             const char *path = (const char *)(uintptr_t)args[0];
             pt_fs_path_disposition_t disp = pt_prepare_fs_path_ro(path, caller, vbuf, sizeof(vbuf), &path);
-            if (disp == PT_FS_PATH_HIDDEN) {
-                errno = ENOENT;
-                return -1;
-            }
-            if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
-                errno = EPERM;
+            if (disp == PT_FS_PATH_HIDDEN || disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
+                errno = (disp == PT_FS_PATH_HIDDEN) ? ENOENT : EPERM;
                 return -1;
             }
             intptr_t rc = pt_orig_syscall(348, (uintptr_t)path, 0, 0, 0, 0, 0, 0, 0);
@@ -904,26 +632,16 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             }
             return rc;
         }
-        case 517: { // SYS_fclonefileat
-            return (intptr_t)pt_fs_fclonefileat_with_caller(
-                (int)args[0],
-                (int)args[1],
-                (const char *)(uintptr_t)args[2],
-                (uint32_t)args[3],
-                caller);
-        }
-        case 194: { // SYS_getrlimit
-            return (intptr_t)pt_getrlimit_with_caller(
-                (int)args[0],
-                (struct rlimit *)(uintptr_t)args[1],
-                caller);
-        }
-        case 534: { // SYS_memorystatus_available_memory
+        case 517: // SYS_fclonefileat
+            return (intptr_t)pt_fs_fclonefileat_with_caller((int)args[0], (int)args[1], (const char *)(uintptr_t)args[2],
+                                                             (uint32_t)args[3], caller);
+        case 194: // SYS_getrlimit
+            return (intptr_t)pt_getrlimit_with_caller((int)args[0], (struct rlimit *)(uintptr_t)args[1], caller);
+        case 534: // SYS_memorystatus_available_memory
             if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
                 return (intptr_t)pt_compute_spoofed_available_memory();
             }
             break;
-        }
         case 6:    // SYS_close
         case 399:  // SYS_close_nocancel
         case 442: { // SYS_guarded_close_np
@@ -938,242 +656,122 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             }
             return r;
         }
+        case 41:   // SYS_dup
+        case 90:   // SYS_dup2
         case 149: { // SYS_dup3
             int oldfd = (int)args[0];
-            int newfd = (int)args[1];
+            int newfd = (number != 41) ? (int)args[1] : -1;
             BOOL is_sys = pt_is_effective_system_or_playtools_caller(caller);
-            if (!is_sys && (pt_is_hidden_fd(oldfd) || pt_is_hidden_fd(newfd))) {
+            if (!is_sys &&
+                (pt_is_hidden_fd(oldfd) || (number != 41 && pt_is_hidden_fd(newfd)) ||
+                 (pt_is_bypass_enabled() && pt_fd_is_sensitive(oldfd, caller)))) {
                 errno = EBADF;
                 return -1;
             }
-            if (pt_is_bypass_enabled() &&
-                !is_sys &&
-                pt_fd_is_sensitive(oldfd, caller)) {
-                errno = EBADF;
-                return -1;
-            }
-            intptr_t r = pt_orig_syscall(149, args[0], args[1], args[2], 0, 0, 0, 0, 0);
+            intptr_t r = pt_orig_syscall(number, args[0], args[1], (number == 149) ? args[2] : 0, 0, 0, 0, 0, 0);
             if (r >= 0) {
-                if (newfd >= 0 && newfd != oldfd) {
+                if (number != 41 && newfd >= 0 && newfd != oldfd) {
                     pt_network_notify_fd_close(newfd);
                 }
                 pt_network_notify_fd_dup(oldfd, (int)r);
             }
             return r;
         }
-        case 104: { // SYS_bind
-            return (intptr_t)pt_network_bind_with_caller(
-                (int)args[0],
-                (const struct sockaddr *)(uintptr_t)args[1],
-                (socklen_t)args[2],
-                104,
-                caller);
-        }
-        case 98:   // SYS_connect
-        case 409: { // SYS_connect_nocancel
-            return (intptr_t)pt_network_connect_with_caller(
-                (int)args[0],
-                (const struct sockaddr *)(uintptr_t)args[1],
-                (socklen_t)args[2],
-                number,
-                caller);
-        }
-        case 447: { // SYS_connectx
-            return (intptr_t)pt_network_connectx_with_caller(
-                (int)args[0],
-                (const sa_endpoints_t *)(uintptr_t)args[1],
-                (sae_associd_t)args[2],
-                (unsigned int)args[3],
-                (const struct iovec *)(uintptr_t)args[4],
-                (unsigned int)args[5],
-                (size_t *)(uintptr_t)args[6],
-                (sae_connid_t *)(uintptr_t)args[7],
-                447,
-                caller);
-        }
-        case 30:   // SYS_accept
-        case 404: { // SYS_accept_nocancel
-            return (intptr_t)pt_network_accept_with_caller(
-                (int)args[0],
-                (struct sockaddr *)(uintptr_t)args[1],
-                (socklen_t *)(uintptr_t)args[2],
-                number,
-                caller);
-        }
-        case 133:  // SYS_sendto
-        case 413: { // SYS_sendto_nocancel
-            return (intptr_t)pt_network_sendto_with_caller(
-                (int)args[0],
-                (const void *)(uintptr_t)args[1],
-                (size_t)args[2],
-                (int)args[3],
-                (const struct sockaddr *)(uintptr_t)args[4],
-                (socklen_t)args[5],
-                number,
-                caller);
-        }
-        case 28:   // SYS_sendmsg
-        case 402: { // SYS_sendmsg_nocancel
-            return (intptr_t)pt_network_sendmsg_with_caller(
-                (int)args[0],
-                (const struct msghdr *)(uintptr_t)args[1],
-                (int)args[2],
-                number,
-                caller);
-        }
-        case 29:   // SYS_recvfrom
-        case 403: { // SYS_recvfrom_nocancel
-            return (intptr_t)pt_network_recvfrom_with_caller(
-                (int)args[0],
-                (void *)(uintptr_t)args[1],
-                (size_t)args[2],
-                (int)args[3],
-                (struct sockaddr *)(uintptr_t)args[4],
-                (socklen_t *)(uintptr_t)args[5],
-                number,
-                caller);
-        }
-        case 27:   // SYS_recvmsg
-        case 401: { // SYS_recvmsg_nocancel
-            return (intptr_t)pt_network_recvmsg_with_caller(
-                (int)args[0],
-                (struct msghdr *)(uintptr_t)args[1],
-                (int)args[2],
-                number,
-                caller);
-        }
-        case 32: { // SYS_getsockname
-            return (intptr_t)pt_network_getsockname_with_caller(
-                (int)args[0],
-                (struct sockaddr *)(uintptr_t)args[1],
-                (socklen_t *)(uintptr_t)args[2],
-                32,
-                caller);
-        }
-        case 31: { // SYS_getpeername
-            return (intptr_t)pt_network_getpeername_with_caller(
-                (int)args[0],
-                (struct sockaddr *)(uintptr_t)args[1],
-                (socklen_t *)(uintptr_t)args[2],
-                31,
-                caller);
-        }
-        case 483: { // SYS_csrctl
+        case 104: // SYS_bind
+            return (intptr_t)pt_network_bind_with_caller((int)args[0], (const struct sockaddr *)(uintptr_t)args[1],
+                                                          (socklen_t)args[2], 104, caller);
+        case 98:  // SYS_connect
+        case 409: // SYS_connect_nocancel
+            return (intptr_t)pt_network_connect_with_caller((int)args[0], (const struct sockaddr *)(uintptr_t)args[1],
+                                                             (socklen_t)args[2], number, caller);
+        case 447: // SYS_connectx
+            return (intptr_t)pt_network_connectx_with_caller((int)args[0], (const sa_endpoints_t *)(uintptr_t)args[1],
+                                                              (sae_associd_t)args[2], (unsigned int)args[3],
+                                                              (const struct iovec *)(uintptr_t)args[4], (unsigned int)args[5],
+                                                              (size_t *)(uintptr_t)args[6], (sae_connid_t *)(uintptr_t)args[7],
+                                                              447, caller);
+        case 30:  // SYS_accept
+        case 404: // SYS_accept_nocancel
+            return (intptr_t)pt_network_accept_with_caller((int)args[0], (struct sockaddr *)(uintptr_t)args[1],
+                                                            (socklen_t *)(uintptr_t)args[2], number, caller);
+        case 133: // SYS_sendto
+        case 413: // SYS_sendto_nocancel
+            return (intptr_t)pt_network_sendto_with_caller((int)args[0], (const void *)(uintptr_t)args[1], (size_t)args[2],
+                                                            (int)args[3], (const struct sockaddr *)(uintptr_t)args[4],
+                                                            (socklen_t)args[5], number, caller);
+        case 28:  // SYS_sendmsg
+        case 402: // SYS_sendmsg_nocancel
+            return (intptr_t)pt_network_sendmsg_with_caller((int)args[0], (const struct msghdr *)(uintptr_t)args[1],
+                                                             (int)args[2], number, caller);
+        case 29:  // SYS_recvfrom
+        case 403: // SYS_recvfrom_nocancel
+            return (intptr_t)pt_network_recvfrom_with_caller((int)args[0], (void *)(uintptr_t)args[1], (size_t)args[2],
+                                                              (int)args[3], (struct sockaddr *)(uintptr_t)args[4],
+                                                              (socklen_t *)(uintptr_t)args[5], number, caller);
+        case 27:  // SYS_recvmsg
+        case 401: // SYS_recvmsg_nocancel
+            return (intptr_t)pt_network_recvmsg_with_caller((int)args[0], (struct msghdr *)(uintptr_t)args[1],
+                                                             (int)args[2], number, caller);
+        case 32: // SYS_getsockname
+            return (intptr_t)pt_network_getsockname_with_caller((int)args[0], (struct sockaddr *)(uintptr_t)args[1],
+                                                                 (socklen_t *)(uintptr_t)args[2], 32, caller);
+        case 31: // SYS_getpeername
+            return (intptr_t)pt_network_getpeername_with_caller((int)args[0], (struct sockaddr *)(uintptr_t)args[1],
+                                                                 (socklen_t *)(uintptr_t)args[2], 31, caller);
+        case 483: // SYS_csrctl
             if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
                 errno = ENOSYS;
                 return -1;
             }
             break;
-        }
-        case 469: { // SYS_fstatat (legacy 120B user64_stat ABI)
-            int fd = (int)args[0];
-            const char *path = (const char *)(uintptr_t)args[1];
-            void *ub = (void *)(uintptr_t)args[2];
-            int flag = (int)args[3];
-            char vbuf[PATH_MAX];
-            const char *resolved = NULL;
-            BOOL virtual_anc = NO;
-            if (pt_fs_prepare_legacy_stat_path_with_caller(fd, YES, path, caller,
-                                                           vbuf, sizeof(vbuf),
-                                                           &resolved, &virtual_anc) != 0) {
-                return -1;
-            }
-            if (virtual_anc) {
-                if (ub == NULL || !pt_is_valid_user_pointer(ub)) {
-                    errno = EFAULT;
-                    return -1;
-                }
-                struct stat st64;
-                memset(&st64, 0, sizeof(st64));
-                int sr = pt_fs_fstatat_with_caller(fd, path, &st64, flag, caller);
-                if (sr == 0) {
-                    pt_copy_stat64_to_legacy_user64_stat(&st64, ub);
-                }
-                return (intptr_t)sr;
-            }
-            intptr_t r = pt_orig_syscall(469, (uintptr_t)fd, (uintptr_t)resolved, (uintptr_t)ub, (uintptr_t)flag, 0, 0, 0, 0);
-            if (r == 0) {
-                pt_sanitize_legacy_user64_stat_in_place(ub, caller);
-            }
-            return r;
-        }
-        case 470: { // SYS_fstatat64
-            int fd = (int)args[0];
-            const char *path = (const char *)args[1];
-            struct stat *ub = (struct stat *)args[2];
-            int flag = (int)args[3];
-            return (intptr_t)pt_fs_fstatat_with_caller(fd, path, ub, flag, caller);
-        }
-        case 33: { // SYS_access
-            const char *path = (const char *)args[0];
-            int mode = (int)args[1];
-            return (intptr_t)pt_fs_access_with_caller(path, mode, caller);
-        }
-        case 466: { // SYS_faccessat
-            int fd = (int)args[0];
-            const char *path = (const char *)args[1];
-            int mode = (int)args[2];
-            int flag = (int)args[3];
-            return (intptr_t)pt_fs_faccessat_with_caller(fd, path, mode, flag, caller);
-        }
-        case 58: { // SYS_readlink
-            const char *path = (const char *)args[0];
-            char *buf = (char *)args[1];
-            size_t count = (size_t)args[2];
-            return (intptr_t)pt_fs_readlink_with_caller(path, buf, count, caller);
-        }
-        case 473: { // SYS_readlinkat
-            int fd = (int)args[0];
-            const char *path = (const char *)args[1];
-            char *buf = (char *)args[2];
-            size_t count = (size_t)args[3];
-            return (intptr_t)pt_fs_readlinkat_with_caller(fd, path, buf, count, caller);
-        }
-        case 92: // SYS_fcntl
+        case 470: // SYS_fstatat64
+            return (intptr_t)pt_fs_fstatat_with_caller((int)args[0], (const char *)args[1], (struct stat *)args[2],
+                                                       (int)args[3], caller);
+        case 33: // SYS_access
+            return (intptr_t)pt_fs_access_with_caller((const char *)args[0], (int)args[1], caller);
+        case 466: // SYS_faccessat
+            return (intptr_t)pt_fs_faccessat_with_caller((int)args[0], (const char *)args[1], (int)args[2],
+                                                         (int)args[3], caller);
+        case 58: // SYS_readlink
+            return (intptr_t)pt_fs_readlink_with_caller((const char *)args[0], (char *)args[1], (size_t)args[2], caller);
+        case 473: // SYS_readlinkat
+            return (intptr_t)pt_fs_readlinkat_with_caller((int)args[0], (const char *)args[1], (char *)args[2],
+                                                           (size_t)args[3], caller);
+        case 92:  // SYS_fcntl
         case 406: { // SYS_fcntl_nocancel
-            int fd = (int)args[0];
             int cmd = (int)args[1];
-            uintptr_t arg = pt_fcntl_cmd_has_no_arg(cmd) ? 0 : args[2];
-            return (intptr_t)pt_fs_fcntl_with_caller(fd, cmd, arg, caller);
+            return (intptr_t)pt_fs_fcntl_with_caller((int)args[0], cmd,
+                                                     pt_fcntl_cmd_has_no_arg(cmd) ? 0 : args[2], caller);
         }
-        case 26: { // SYS_ptrace
-            int req = (int)args[0];
-            pid_t pid = (pid_t)args[1];
-            caddr_t addr = (caddr_t)args[2];
-            int data = (int)args[3];
-            return (intptr_t)pt_ptrace_with_caller(req, pid, addr, data, caller);
-        }
-        case 2: // SYS_fork
-        case 66: // SYS_vfork
-        case 59: // SYS_execve
+        case 26: // SYS_ptrace
+            return (intptr_t)pt_ptrace_with_caller((int)args[0], (pid_t)args[1], (caddr_t)args[2], (int)args[3], caller);
+        case 2:   // SYS_fork
+        case 66:  // SYS_vfork
+        case 59:  // SYS_execve
         case 244: // SYS_posix_spawn
-        case 380: { // SYS___mac_execve
+        case 380: // SYS___mac_execve
             if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
                 errno = EPERM;
                 return -1;
             }
             break;
-        }
-        case 37: { // SYS_kill
+        case 37: // SYS_kill
             if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
                 pid_t pid = (pid_t)(int)args[0];
-                pid_t self_pid = getpid();
                 if (pid == -1) {
                     errno = EPERM;
                     return -1;
                 }
-                if ((pid > 0 && pid != self_pid) ||
-                    (pid < -1 && (pid_t)(-pid) != getpgrp())) {
+                if ((pid > 0 && pid != getpid()) || (pid < -1 && (pid_t)(-pid) != getpgrp())) {
                     errno = ESRCH;
                     return -1;
                 }
             }
             break;
-        }
-        case 151:  // SYS_getpgid
-        case 310:  // SYS_getsid
-        case 538:  // SYS_task_inspect_for_pid
-        case 539: { // SYS_task_read_for_pid
+        case 151: // SYS_getpgid
+        case 310: // SYS_getsid
+        case 538: // SYS_task_inspect_for_pid
+        case 539: // SYS_task_read_for_pid
             if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
                 pid_t pid = (pid_t)(int)args[0];
                 if (pid != 0 && pid != getpid()) {
@@ -1182,90 +780,43 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
                 }
             }
             break;
-        }
-        case 39: { // SYS_getppid
+        case 39: // SYS_getppid
             if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
                 return 1;
             }
             break;
-        }
-        case 41:   // SYS_dup
-        case 90: { // SYS_dup2
-            int oldfd = (int)args[0];
-            int newfd = (number == 90) ? (int)args[1] : -1;
-            BOOL is_sys = pt_is_effective_system_or_playtools_caller(caller);
-            if (!is_sys && (pt_is_hidden_fd(oldfd) || (number == 90 && pt_is_hidden_fd(newfd)))) {
-                errno = EBADF;
-                return -1;
-            }
-            if (pt_is_bypass_enabled() &&
-                !is_sys &&
-                pt_fd_is_sensitive(oldfd, caller)) {
-                errno = EBADF;
-                return -1;
-            }
-            intptr_t r = pt_orig_syscall(number, args[0], args[1], 0, 0, 0, 0, 0, 0);
-            if (r >= 0) {
-                if (number == 90 && newfd >= 0 && newfd != oldfd) {
-                    pt_network_notify_fd_close(newfd);
-                }
-                pt_network_notify_fd_dup(oldfd, (int)r);
-            }
-            return r;
-        }
-        case 43: { // SYS_getegid
+        case 43: // SYS_getegid
             if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
                 return (intptr_t)pt_getegid_with_caller(caller);
             }
             break;
-        }
-        case 47: { // SYS_getgid
+        case 47: // SYS_getgid
             if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
                 return (intptr_t)pt_getgid_with_caller(caller);
             }
             break;
-        }
-        case 79: { // SYS_getgroups
+        case 79: // SYS_getgroups
             if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
                 return (intptr_t)pt_getgroups_with_caller((int)args[0], (gid_t *)(uintptr_t)args[1], caller);
             }
             break;
-        }
-        case 220: { // SYS_getattrlist
-            return (intptr_t)pt_fs_getattrlist_with_caller(
-                (const char *)(uintptr_t)args[0],
-                (void *)(uintptr_t)args[1],
-                (void *)(uintptr_t)args[2],
-                (size_t)args[3],
-                (unsigned int)args[4],
-                caller);
-        }
-        case 228: { // SYS_fgetattrlist
-            return (intptr_t)pt_fs_fgetattrlist_with_caller(
-                (int)args[0],
-                (void *)(uintptr_t)args[1],
-                (void *)(uintptr_t)args[2],
-                (size_t)args[3],
-                (unsigned int)args[4],
-                caller);
-        }
-        case 476: { // SYS_getattrlistat
-            return (intptr_t)pt_fs_getattrlistat_with_caller(
-                (int)args[0],
-                (const char *)(uintptr_t)args[1],
-                (void *)(uintptr_t)args[2],
-                (void *)(uintptr_t)args[3],
-                (size_t)args[4],
-                (unsigned long)args[5],
-                caller);
-        }
-        case 12: { // SYS_chdir
+        case 220: // SYS_getattrlist
+            return (intptr_t)pt_fs_getattrlist_with_caller((const char *)(uintptr_t)args[0], (void *)(uintptr_t)args[1],
+                                                            (void *)(uintptr_t)args[2], (size_t)args[3],
+                                                            (unsigned int)args[4], caller);
+        case 228: // SYS_fgetattrlist
+            return (intptr_t)pt_fs_fgetattrlist_with_caller((int)args[0], (void *)(uintptr_t)args[1],
+                                                             (void *)(uintptr_t)args[2], (size_t)args[3],
+                                                             (unsigned int)args[4], caller);
+        case 476: // SYS_getattrlistat
+            return (intptr_t)pt_fs_getattrlistat_with_caller((int)args[0], (const char *)(uintptr_t)args[1],
+                                                              (void *)(uintptr_t)args[2], (void *)(uintptr_t)args[3],
+                                                              (size_t)args[4], (unsigned long)args[5], caller);
+        case 12: // SYS_chdir
             return (intptr_t)pt_fs_chdir_with_caller((const char *)(uintptr_t)args[0], caller);
-        }
-        case 13: { // SYS_fchdir
+        case 13: // SYS_fchdir
             return (intptr_t)pt_fs_fchdir_with_caller((int)args[0], caller);
-        }
-        case 49: { // SYS_getlogin
+        case 49: // SYS_getlogin
             if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
                 char *namebuf = (char *)(uintptr_t)args[0];
                 size_t namelen = (size_t)args[1];
@@ -1277,307 +828,150 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
                 return 0;
             }
             break;
-        }
-        case 196: { // SYS_getdirentries
-            return (intptr_t)pt_fs_getdirentries_syscall_with_caller(
-                (int)args[0],
-                (void *)(uintptr_t)args[1],
-                (size_t)args[2],
-                (long *)(uintptr_t)args[3],
-                caller);
-        }
-        case 222: { // SYS_getdirentriesattr
+        case 196: // SYS_getdirentries
+            return (intptr_t)pt_fs_getdirentries_syscall_with_caller((int)args[0], (void *)(uintptr_t)args[1],
+                                                                     (size_t)args[2], (long *)(uintptr_t)args[3], caller);
+        case 222: // SYS_getdirentriesattr
             if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
                 errno = ENOTSUP;
                 return -1;
             }
             break;
-        }
-        case 277: { // SYS_open_extended
-            return (intptr_t)pt_fs_open_extended_with_caller(
-                (const char *)(uintptr_t)args[0],
-                (int)args[1],
-                (uid_t)args[2],
-                (gid_t)args[3],
-                (int)args[4],
-                (void *)(uintptr_t)args[5],
-                caller);
-        }
+        case 277: // SYS_open_extended
+            return (intptr_t)pt_fs_open_extended_with_caller((const char *)(uintptr_t)args[0], (int)args[1], (uid_t)args[2],
+                                                              (gid_t)args[3], (int)args[4], (void *)(uintptr_t)args[5], caller);
         case 279: // SYS_stat_extended
-        case 280: { // SYS_lstat_extended
-            return (intptr_t)pt_fs_stat_extended_with_caller(
-                (const char *)(uintptr_t)args[0],
-                (void *)(uintptr_t)args[1],
-                (void *)(uintptr_t)args[2],
-                (size_t *)(uintptr_t)args[3],
-                NO,
-                number == 279,
-                caller);
-        }
-        case 281: { // SYS_fstat_extended
-            return (intptr_t)pt_fs_fstat_extended_with_caller(
-                (int)args[0],
-                (void *)(uintptr_t)args[1],
-                (void *)(uintptr_t)args[2],
-                (size_t *)(uintptr_t)args[3],
-                NO,
-                caller);
-        }
-        case 284: { // SYS_access_extended
-            return (intptr_t)pt_fs_access_extended_with_caller(
-                (void *)(uintptr_t)args[0],
-                (size_t)args[1],
-                (void *)(uintptr_t)args[2],
-                (uid_t)args[3],
-                caller);
-        }
+        case 280: // SYS_lstat_extended
         case 341: // SYS_stat64_extended
-        case 342: { // SYS_lstat64_extended
-            return (intptr_t)pt_fs_stat_extended_with_caller(
-                (const char *)(uintptr_t)args[0],
-                (void *)(uintptr_t)args[1],
-                (void *)(uintptr_t)args[2],
-                (size_t *)(uintptr_t)args[3],
-                YES,
-                number == 341,
-                caller);
-        }
-        case 343: { // SYS_fstat64_extended
-            return (intptr_t)pt_fs_fstat_extended_with_caller(
-                (int)args[0],
-                (void *)(uintptr_t)args[1],
-                (void *)(uintptr_t)args[2],
-                (size_t *)(uintptr_t)args[3],
-                YES,
-                caller);
-        }
-        case 441: { // SYS_guarded_open_np
-            return (intptr_t)pt_fs_guarded_open_np_with_caller(
-                (const char *)(uintptr_t)args[0],
-                (const void *)(uintptr_t)args[1],
-                (unsigned int)args[2],
-                (int)args[3],
-                (mode_t)args[4],
-                caller);
-        }
-        case 484: { // SYS_guarded_open_dprotected_np
-            return (intptr_t)pt_fs_guarded_open_dprotected_np_with_caller(
-                (const char *)(uintptr_t)args[0],
-                (const void *)(uintptr_t)args[1],
-                (unsigned int)args[2],
-                (int)args[3],
-                (int)args[4],
-                (int)args[5],
-                (mode_t)args[6],
-                caller);
-        }
-        case 336: { // SYS_proc_info
-            int32_t callnum = (int32_t)args[0];
-            int32_t pid = (int32_t)args[1];
-            uint32_t flavor = (uint32_t)args[2];
-            uint64_t arg = (uint64_t)args[3];
-            void *buffer = (void *)args[4];
-            int32_t buffersize = (int32_t)args[5];
-            BOOL is_bypass_app = (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller));
-            if (callnum == 1) { // PROC_INFO_CALL_LISTPIDS
-                return (intptr_t)pt_fs_proc_listpids_syscall_with_caller((uint32_t)pid, (uint32_t)flavor, buffer, buffersize, caller);
-            } else if (callnum == 2) { // PROC_INFO_CALL_PIDINFO
-                return (intptr_t)pt_fs_proc_pidinfo_syscall_with_caller(pid, (int)flavor, arg, buffer, buffersize, caller);
-            } else if (callnum == 3) { // PROC_INFO_CALL_PIDFDINFO
-                return (intptr_t)pt_fs_proc_pidfdinfo_syscall_with_caller(pid, (int)arg, (int)flavor, buffer, buffersize, caller);
-            } else if (callnum == 6) { // PROC_INFO_CALL_PIDFILEPORTINFO
-                return (intptr_t)pt_fs_proc_pidfileportinfo_syscall_with_caller(pid, (uint32_t)arg, (int)flavor, buffer, buffersize, caller);
-            } else if (is_bypass_app) {
-                if (callnum == 4 || callnum == 11) { // KERNMSGBUF / LISTCOALITIONS
-                    errno = EPERM;
-                    return -1;
-                }
-                if (callnum == 10) { // PIDORIGINATORINFO
-                    errno = ESRCH;
-                    return -1;
-                }
-                if (pid != 0 && pid != getpid()) {
-                    errno = ESRCH;
-                    return -1;
-                }
-            }
-            break;
-        }
+        case 342: // SYS_lstat64_extended
+            return (intptr_t)pt_fs_stat_extended_with_caller((const char *)(uintptr_t)args[0], (void *)(uintptr_t)args[1],
+                                                              (void *)(uintptr_t)args[2], (size_t *)(uintptr_t)args[3],
+                                                              (number >= 341), (number == 279 || number == 341), caller);
+        case 281: // SYS_fstat_extended
+        case 343: // SYS_fstat64_extended
+            return (intptr_t)pt_fs_fstat_extended_with_caller((int)args[0], (void *)(uintptr_t)args[1],
+                                                               (void *)(uintptr_t)args[2], (size_t *)(uintptr_t)args[3],
+                                                               (number == 343), caller);
+        case 284: // SYS_access_extended
+            return (intptr_t)pt_fs_access_extended_with_caller((void *)(uintptr_t)args[0], (size_t)args[1],
+                                                                (void *)(uintptr_t)args[2], (uid_t)args[3], caller);
+        case 441: // SYS_guarded_open_np
+            return (intptr_t)pt_fs_guarded_open_np_with_caller((const char *)(uintptr_t)args[0], (const void *)(uintptr_t)args[1],
+                                                                (unsigned int)args[2], (int)args[3], (mode_t)args[4], caller);
+        case 484: // SYS_guarded_open_dprotected_np
+            return (intptr_t)pt_fs_guarded_open_dprotected_np_with_caller((const char *)(uintptr_t)args[0], (const void *)(uintptr_t)args[1],
+                                                                           (unsigned int)args[2], (int)args[3], (int)args[4],
+                                                                           (int)args[5], (mode_t)args[6], caller);
+        case 336: // SYS_proc_info
         case 545: { // SYS_proc_info_extended_id
             int32_t callnum = (int32_t)args[0];
             int32_t pid = (int32_t)args[1];
             uint32_t flavor = (uint32_t)args[2];
-            uint64_t arg = (uint64_t)args[5];
-            void *buffer = (void *)(uintptr_t)args[6];
-            int32_t buffersize = (int32_t)args[7];
-            BOOL is_bypass_app = (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller));
-            if (callnum == 1) { // PROC_INFO_CALL_LISTPIDS
+            int base = (number == 545) ? 2 : 0;
+            uint64_t arg = (uint64_t)args[3 + base];
+            void *buffer = (void *)(uintptr_t)args[4 + base];
+            int32_t buffersize = (int32_t)args[5 + base];
+            if (callnum == 1) {
                 return (intptr_t)pt_fs_proc_listpids_syscall_with_caller((uint32_t)pid, flavor, buffer, buffersize, caller);
-            } else if (callnum == 2) { // PROC_INFO_CALL_PIDINFO
+            }
+            if (callnum == 2) {
                 return (intptr_t)pt_fs_proc_pidinfo_syscall_with_caller(pid, (int)flavor, arg, buffer, buffersize, caller);
-            } else if (callnum == 3) { // PROC_INFO_CALL_PIDFDINFO
+            }
+            if (callnum == 3) {
                 return (intptr_t)pt_fs_proc_pidfdinfo_syscall_with_caller(pid, (int)arg, (int)flavor, buffer, buffersize, caller);
-            } else if (callnum == 6) { // PROC_INFO_CALL_PIDFILEPORTINFO
+            }
+            if (callnum == 6) {
                 return (intptr_t)pt_fs_proc_pidfileportinfo_syscall_with_caller(pid, (uint32_t)arg, (int)flavor, buffer, buffersize, caller);
-            } else if (is_bypass_app) {
+            }
+            if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
                 if (callnum == 4 || callnum == 11) {
                     errno = EPERM;
                     return -1;
                 }
-                if (callnum == 10) {
-                    errno = ESRCH;
-                    return -1;
-                }
-                if (pid != 0 && pid != getpid()) {
+                if (callnum == 10 || (pid != 0 && pid != getpid())) {
                     errno = ESRCH;
                     return -1;
                 }
             }
             break;
         }
-        case 10:   // SYS_unlink
-        case 15:   // SYS_chmod
-        case 16:   // SYS_chown
-        case 34:   // SYS_chflags
-        case 137:  // SYS_rmdir
-        case 138:  // SYS_utimes
-        case 200:  // SYS_truncate
-        case 221:  // SYS_setattrlist
-        case 236:  // SYS_setxattr
-        case 238:  // SYS_removexattr
-        case 282:  // SYS_chmod_extended
-        case 364:  // SYS_lchown
-        case 136:  // SYS_mkdir
-        case 292: { // SYS_mkdir_extended
+        case 10: case 15: case 16: case 34: case 137: case 138: case 200:
+        case 221: case 236: case 238: case 282: case 364: case 136: case 292: {
             char vbuf[PATH_MAX];
             const char *path = (const char *)(uintptr_t)args[0];
             int anc_err = (number == 136 || number == 292) ? EEXIST : EACCES;
             if (!pt_prepare_fs_path_for_modify(AT_FDCWD, path, caller, vbuf, sizeof(vbuf), &path, anc_err)) {
                 return -1;
             }
-            BOOL inval = (number == 137);
-            if (inval) {
-                pt_fs_invalidate_path_caches();
-            }
-            intptr_t rc = pt_orig_syscall(number, (uintptr_t)path, args[1], args[2], args[3], args[4], args[5], args[6], args[7]);
-            if (inval) {
-                pt_fs_invalidate_path_caches();
-            }
-            return rc;
+            uintptr_t margs[PT_XNU_SYSCALL_MAX_ARGS];
+            memcpy(margs, args, sizeof(margs));
+            margs[0] = (uintptr_t)path;
+            return pt_exec_modify_syscall(number, margs, (number == 137));
         }
-        case 214:  // SYS_fchflagsat
-        case 467:  // SYS_fchmodat
-        case 468:  // SYS_fchownat
-        case 472:  // SYS_unlinkat
-        case 475:  // SYS_mkdirat
-        case 524: { // SYS_setattrlistat
+        case 214: case 467: case 468: case 472: case 475: case 524: {
             char vbuf[PATH_MAX];
-            int dirfd = (int)args[0];
             const char *path = (const char *)(uintptr_t)args[1];
             int anc_err = (number == 475) ? EEXIST : EACCES;
-            if (!pt_prepare_fs_path_for_modify(dirfd, path, caller, vbuf, sizeof(vbuf), &path, anc_err)) {
+            if (!pt_prepare_fs_path_for_modify((int)args[0], path, caller, vbuf, sizeof(vbuf), &path, anc_err)) {
                 return -1;
             }
-            BOOL inval = (number == 472 && (((int)args[2] & AT_REMOVEDIR) != 0));
-            if (inval) {
-                pt_fs_invalidate_path_caches();
-            }
-            intptr_t rc = pt_orig_syscall(number, args[0], (uintptr_t)path, args[2], args[3], args[4], args[5], args[6], args[7]);
-            if (inval) {
-                pt_fs_invalidate_path_caches();
-            }
-            return rc;
+            uintptr_t margs[PT_XNU_SYSCALL_MAX_ARGS];
+            memcpy(margs, args, sizeof(margs));
+            margs[1] = (uintptr_t)path;
+            return pt_exec_modify_syscall(number, margs, (number == 472 && (((int)args[2] & AT_REMOVEDIR) != 0)));
         }
-        case 57: { // SYS_symlink
-            return (intptr_t)pt_fs_symlink_with_caller(
-                (const char *)(uintptr_t)args[0],
-                (const char *)(uintptr_t)args[1],
-                caller);
-        }
-        case 9:    // SYS_link
-        case 128:  // SYS_rename
+        case 57: // SYS_symlink
+            return (intptr_t)pt_fs_symlink_with_caller((const char *)(uintptr_t)args[0],
+                                                      (const char *)(uintptr_t)args[1], caller);
+        case 9:   // SYS_link
+        case 128: // SYS_rename
         case 223: { // SYS_exchangedata
-            char vbuf1[PATH_MAX];
-            char vbuf2[PATH_MAX];
+            char vbuf1[PATH_MAX], vbuf2[PATH_MAX];
             const char *p1 = (const char *)(uintptr_t)args[0];
             const char *p2 = (const char *)(uintptr_t)args[1];
             if (!pt_prepare_fs_path_for_modify(AT_FDCWD, p1, caller, vbuf1, sizeof(vbuf1), &p1, EACCES) ||
                 !pt_prepare_fs_path_for_modify(AT_FDCWD, p2, caller, vbuf2, sizeof(vbuf2), &p2, EACCES)) {
                 return -1;
             }
-            BOOL inval = (number == 128 || number == 223);
-            if (inval) {
-                pt_fs_invalidate_path_caches();
-            }
-            intptr_t rc = pt_orig_syscall(number, (uintptr_t)p1, (uintptr_t)p2, args[2], args[3], args[4], args[5], args[6], args[7]);
-            if (inval) {
-                pt_fs_invalidate_path_caches();
-            }
-            return rc;
+            uintptr_t margs[PT_XNU_SYSCALL_MAX_ARGS];
+            memcpy(margs, args, sizeof(margs));
+            margs[0] = (uintptr_t)p1;
+            margs[1] = (uintptr_t)p2;
+            return pt_exec_modify_syscall(number, margs, (number == 128 || number == 223));
         }
-        case 474: { // SYS_symlinkat(path1, fd, path2)
-            return (intptr_t)pt_fs_symlinkat_with_caller(
-                (const char *)(uintptr_t)args[0],
-                (int)args[1],
-                (const char *)(uintptr_t)args[2],
-                caller);
-        }
-        case 465:  // SYS_renameat(fromfd, from, tofd, to)
-        case 471:  // SYS_linkat(fd1, name1, fd2, name2, flag)
-        case 488: { // SYS_renameatx_np(fromfd, from, tofd, to, flags)
-            char vbuf1[PATH_MAX];
-            char vbuf2[PATH_MAX];
-            int fd1 = (int)args[0];
+        case 474: // SYS_symlinkat(path1, fd, path2)
+            return (intptr_t)pt_fs_symlinkat_with_caller((const char *)(uintptr_t)args[0], (int)args[1],
+                                                        (const char *)(uintptr_t)args[2], caller);
+        case 465: // SYS_renameat
+        case 471: // SYS_linkat
+        case 488: { // SYS_renameatx_np
+            char vbuf1[PATH_MAX], vbuf2[PATH_MAX];
             const char *p1 = (const char *)(uintptr_t)args[1];
-            int fd2 = (int)args[2];
             const char *p2 = (const char *)(uintptr_t)args[3];
-            if (!pt_prepare_fs_path_for_modify(fd1, p1, caller, vbuf1, sizeof(vbuf1), &p1, EACCES) ||
-                !pt_prepare_fs_path_for_modify(fd2, p2, caller, vbuf2, sizeof(vbuf2), &p2, EACCES)) {
+            if (!pt_prepare_fs_path_for_modify((int)args[0], p1, caller, vbuf1, sizeof(vbuf1), &p1, EACCES) ||
+                !pt_prepare_fs_path_for_modify((int)args[2], p2, caller, vbuf2, sizeof(vbuf2), &p2, EACCES)) {
                 return -1;
             }
-            BOOL inval = (number == 465 || number == 488);
-            if (inval) {
-                pt_fs_invalidate_path_caches();
-            }
-            intptr_t rc = pt_orig_syscall(number, args[0], (uintptr_t)p1, args[2], (uintptr_t)p2, args[4], 0, 0, 0);
-            if (inval) {
-                pt_fs_invalidate_path_caches();
-            }
-            return rc;
+            uintptr_t margs[PT_XNU_SYSCALL_MAX_ARGS] = {args[0], (uintptr_t)p1, args[2], (uintptr_t)p2, args[4], 0, 0, 0};
+            return pt_exec_modify_syscall(number, margs, (number == 465 || number == 488));
         }
-        case 229:  // SYS_fsetattrlist
-        case 237:  // SYS_fsetxattr
-        case 239: { // SYS_fremovexattr
+        case 229: // SYS_fsetattrlist
+        case 237: // SYS_fsetxattr
+        case 239: // SYS_fremovexattr
             if (!pt_is_effective_system_or_playtools_caller(caller) &&
                 (pt_is_hidden_fd((int)args[0]) || pt_fd_is_sensitive((int)args[0], caller))) {
                 errno = EBADF;
                 return -1;
             }
             break;
-        }
-        case 551: { // SYS_freadlink
-            return (intptr_t)pt_fs_freadlink_with_caller(
-                (int)args[0],
-                (char *)(uintptr_t)args[1],
-                (size_t)args[2],
-                caller);
-        }
-        case 381: { // SYS___mac_syscall
-            return (intptr_t)pt_mac_syscall_with_caller(
-                (const char *)(uintptr_t)args[0],
-                (int)args[1],
-                (void *)(uintptr_t)args[2],
-                caller,
-                out_handled);
-        }
-        case 427: { // SYS_fsgetpath
-            return (intptr_t)pt_fs_fsgetpath_with_caller(
-                (char *)(uintptr_t)args[0],
-                (size_t)args[1],
-                (fsid_t *)(uintptr_t)args[2],
-                (uint64_t)args[3],
-                caller);
-        }
+        case 551: // SYS_freadlink
+            return (intptr_t)pt_fs_freadlink_with_caller((int)args[0], (char *)(uintptr_t)args[1], (size_t)args[2], caller);
+        case 381: // SYS___mac_syscall
+            return (intptr_t)pt_mac_syscall_with_caller((const char *)(uintptr_t)args[0], (int)args[1],
+                                                          (void *)(uintptr_t)args[2], caller, out_handled);
+        case 427: // SYS_fsgetpath
+            return (intptr_t)pt_fs_fsgetpath_with_caller((char *)(uintptr_t)args[0], (size_t)args[1],
+                                                          (fsid_t *)(uintptr_t)args[2], (uint64_t)args[3], caller);
         default:
             break;
     }
@@ -1635,15 +1029,6 @@ static intptr_t pt_syscall(int number, ...) {
 #define PT_MIG_REQ_RING_SIZE 16U
 #endif
 
-typedef kern_return_t (*PTMachMsg2InternalFn)(void *data,
-                                              uint64_t option64,
-                                              uint64_t msgh_bits_and_send_size,
-                                              uint64_t msgh_remote_and_local_port,
-                                              uint64_t msgh_voucher_and_id,
-                                              uint64_t desc_count_and_rcv_name,
-                                              uint64_t rcv_size,
-                                              uint64_t priority_and_timeout);
-
 typedef struct {
     int req_id;
     mach_port_t target_port;
@@ -1687,75 +1072,48 @@ static void pt_mig_vm_meta_copy(PTMIGVMMeta *dst, const PTMIGVMMeta *src) {
 }
 
 static BOOL pt_is_tracked_mig_req_id(int req_id) {
-    return (req_id == 200 ||
-            req_id == 201 ||
-            req_id == 216 ||
-            req_id == 204 ||
-            req_id == 219 ||
-            req_id == 3402 ||
-            req_id == 3405 ||
-            req_id == 3413 ||
-            req_id == 3414 ||
-            req_id == 3415 ||
-            req_id == 3460 ||
-            req_id == 3603 ||
-            req_id == 3612 ||
-            req_id == 3613 ||
-            req_id == 3614 ||
-            req_id == 3615 ||
-            req_id == 3630 ||
-            req_id == 3805 ||
-            req_id == 3806 ||
-            req_id == 3808 ||
-            req_id == 3809 ||
-            req_id == 3822 ||
-            req_id == 3824 ||
-            req_id == 4804 ||
-            req_id == 4805 ||
-            req_id == 4807 ||
-            req_id == 4808 ||
-            req_id == 4815 ||
-            req_id == 4816);
+    switch (req_id) {
+        case 200: case 201: case 204: case 216: case 219:
+        case 3402: case 3405: case 3413: case 3414: case 3415: case 3460:
+        case 3603: case 3612: case 3613: case 3614: case 3615: case 3630:
+        case 3805: case 3806: case 3808: case 3809: case 3822: case 3824:
+        case 4804: case 4805: case 4807: case 4808: case 4815: case 4816:
+            return YES;
+        default:
+            return NO;
+    }
 }
 
 static void pt_mig_ring_push(mach_port_t reply_port, int req_id, int32_t req_flavor, bool target_is_self) {
-    if (reply_port == MACH_PORT_NULL || !target_is_self) {
-        return;
-    }
-    if (!pt_is_tracked_mig_req_id(req_id)) {
+    if (reply_port == MACH_PORT_NULL || !target_is_self || !pt_is_tracked_mig_req_id(req_id)) {
         return;
     }
     bool has_tls = (s_tls_mig_vm_meta.req_id == req_id);
     os_unfair_lock_lock(&s_mig_req_ring_lock);
+    PTMIGPendingRequest *entry = NULL;
     for (uint32_t i = 0; i < PT_MIG_REQ_RING_SIZE; i++) {
         if (s_mig_req_ring[i].valid && s_mig_req_ring[i].reply_port == reply_port) {
-            s_mig_req_ring[i].req_id = req_id;
-            s_mig_req_ring[i].req_flavor = req_flavor;
-            s_mig_req_ring[i].target_is_self = target_is_self;
-            if (has_tls) {
-                pt_mig_vm_meta_copy(&s_mig_req_ring[i].vm_meta, &s_tls_mig_vm_meta);
-            } else {
-                memset(&s_mig_req_ring[i].vm_meta, 0, sizeof(PTMIGVMMeta));
-            }
-            os_unfair_lock_unlock(&s_mig_req_ring_lock);
-            return;
+            entry = &s_mig_req_ring[i];
+            break;
         }
     }
-    uint32_t slot = s_mig_req_ring_next % PT_MIG_REQ_RING_SIZE;
-    s_mig_req_ring_next = (s_mig_req_ring_next + 1U) % PT_MIG_REQ_RING_SIZE;
-    bool was_valid = s_mig_req_ring[slot].valid;
-    s_mig_req_ring[slot].reply_port = reply_port;
-    s_mig_req_ring[slot].req_id = req_id;
-    s_mig_req_ring[slot].req_flavor = req_flavor;
-    s_mig_req_ring[slot].target_is_self = target_is_self;
-    if (has_tls) {
-        pt_mig_vm_meta_copy(&s_mig_req_ring[slot].vm_meta, &s_tls_mig_vm_meta);
-    } else {
-        memset(&s_mig_req_ring[slot].vm_meta, 0, sizeof(PTMIGVMMeta));
+    if (entry == NULL) {
+        uint32_t slot = s_mig_req_ring_next % PT_MIG_REQ_RING_SIZE;
+        s_mig_req_ring_next = (s_mig_req_ring_next + 1U) % PT_MIG_REQ_RING_SIZE;
+        entry = &s_mig_req_ring[slot];
+        if (!entry->valid) {
+            atomic_fetch_add_explicit(&s_mig_req_ring_active_count, 1U, memory_order_release);
+        }
+        entry->reply_port = reply_port;
+        entry->valid = true;
     }
-    s_mig_req_ring[slot].valid = true;
-    if (!was_valid) {
-        atomic_fetch_add_explicit(&s_mig_req_ring_active_count, 1U, memory_order_release);
+    entry->req_id = req_id;
+    entry->req_flavor = req_flavor;
+    entry->target_is_self = target_is_self;
+    if (has_tls) {
+        pt_mig_vm_meta_copy(&entry->vm_meta, &s_tls_mig_vm_meta);
+    } else {
+        memset(&entry->vm_meta, 0, sizeof(PTMIGVMMeta));
     }
     os_unfair_lock_unlock(&s_mig_req_ring_lock);
 }
@@ -1857,171 +1215,103 @@ static bool pt_extract_mig_request_meta(void *req_buf,
         return false;
     }
     bool is_complex = ((bits & MACH_MSGH_BITS_COMPLEX) != 0);
+    int32_t flavor_out = 0;
+    bool target_self = false;
+    bool result = true;
     if (req_id == 3413 || req_id == 3415 || req_id == 3613 || req_id == 3615) {
-        // task/thread_set/swap_exception_ports carries new_port descriptor (complex).
-        if (send_size < sizeof(mach_msg_header_t)) {
-            return false;
-        }
+        if (send_size < sizeof(mach_msg_header_t)) return false;
         BOOL is_thread = (req_id == 3613 || req_id == 3615);
-        bool target_self = is_thread ? (remote_port != MACH_PORT_NULL) : (remote_port == mach_task_self());
+        target_self = is_thread ? (remote_port != MACH_PORT_NULL) : (remote_port == mach_task_self());
         if (target_self && is_complex && send_size >= 60U) {
             uint8_t *bytes = (uint8_t *)req_buf;
             mach_msg_port_descriptor_t port_desc;
             exception_mask_t orig_mask = 0;
             exception_behavior_t behavior = 0;
-            thread_state_flavor_t flavor = 0;
+            thread_state_flavor_t exc_flavor = 0;
             memcpy(&port_desc, bytes + 28U, sizeof(port_desc));
             memcpy(&orig_mask, bytes + 48U, sizeof(orig_mask));
             memcpy(&behavior, bytes + 52U, sizeof(behavior));
-            memcpy(&flavor, bytes + 56U, sizeof(flavor));
+            memcpy(&exc_flavor, bytes + 56U, sizeof(exc_flavor));
             if ((orig_mask & EXC_MASK_BREAKPOINT) != 0 &&
                 port_desc.type == MACH_MSG_PORT_DESCRIPTOR &&
-                pt_svc_record_bp_handler_from_mig(is_thread, remote_port, orig_mask, port_desc.name, behavior, flavor)) {
+                pt_svc_record_bp_handler_from_mig(is_thread, remote_port, orig_mask, port_desc.name, behavior, exc_flavor)) {
                 exception_mask_t filtered = orig_mask & ~((exception_mask_t)EXC_MASK_BREAKPOINT);
                 memcpy(bytes + 48U, &filtered, sizeof(filtered));
-                if (out_orig_exc_mask != NULL) {
-                    *out_orig_exc_mask = orig_mask;
-                }
-                if (out_patched_exc_mask != NULL) {
-                    *out_patched_exc_mask = true;
-                }
+                if (out_orig_exc_mask != NULL) *out_orig_exc_mask = orig_mask;
+                if (out_patched_exc_mask != NULL) *out_patched_exc_mask = true;
             }
         }
-        if (out_flavor != NULL) {
-            *out_flavor = 0;
-        }
-        if (out_target_is_self != NULL) {
-            *out_target_is_self = target_self;
-        }
-        return (req_id == 3415 || req_id == 3615);
+        result = (req_id == 3415 || req_id == 3615);
+        goto finish;
     }
     if (is_complex) {
         return false;
     }
+    const size_t body_off = sizeof(mach_msg_header_t) + sizeof(NDR_record_t);
     if (req_id == 201 || req_id == 3402 || req_id == 3614 || req_id == 3460 || req_id == 3630) {
-        if (send_size < sizeof(mach_msg_header_t)) {
-            return false;
-        }
+        if (send_size < sizeof(mach_msg_header_t)) return false;
         s_tls_mig_vm_meta.req_id = req_id;
         s_tls_mig_vm_meta.target_port = remote_port;
-        if (out_flavor != NULL) {
-            *out_flavor = 0;
-        }
-        if (out_target_is_self != NULL) {
-            *out_target_is_self = (req_id == 201 || req_id == 3614 || req_id == 3630) ? true : (remote_port == mach_task_self());
-        }
-        return true;
+        target_self = (req_id == 201 || req_id == 3614 || req_id == 3630) ? true : (remote_port == mach_task_self());
+        goto finish;
     }
-    const size_t body_off = sizeof(mach_msg_header_t) + sizeof(NDR_record_t);
     if (req_id == 4804 || req_id == 3805) {
-        if (send_size < body_off + sizeof(uint64_t) * 2U) {
-            return false;
-        }
-        uint64_t addr = 0;
-        uint64_t sz = 0;
-        memcpy(&addr, (const uint8_t *)req_buf + body_off, sizeof(addr));
-        memcpy(&sz, (const uint8_t *)req_buf + body_off + sizeof(uint64_t), sizeof(sz));
+        if (send_size < body_off + sizeof(uint64_t) * 2U) return false;
+        memcpy(&s_tls_mig_vm_meta.addr, (const uint8_t *)req_buf + body_off, sizeof(uint64_t));
+        memcpy(&s_tls_mig_vm_meta.size, (const uint8_t *)req_buf + body_off + sizeof(uint64_t), sizeof(uint64_t));
         s_tls_mig_vm_meta.req_id = req_id;
-        s_tls_mig_vm_meta.addr = addr;
-        s_tls_mig_vm_meta.size = sz;
         s_tls_mig_vm_meta.dst = 0;
-        s_tls_mig_vm_meta.list_count = 0U;
-        if (out_flavor != NULL) {
-            *out_flavor = 0;
-        }
-        if (out_target_is_self != NULL) {
-            *out_target_is_self = (remote_port == mach_task_self());
-        }
-        return true;
+        target_self = (remote_port == mach_task_self());
+        goto finish;
     }
     if (req_id == 4805 || req_id == 3806) {
         const size_t list_bytes = (size_t)VM_MAP_ENTRY_MAX * 16U;
-        if (send_size < body_off + list_bytes + sizeof(natural_t)) {
-            return false;
-        }
+        if (send_size < body_off + list_bytes + sizeof(natural_t)) return false;
         const uint8_t *bytes = (const uint8_t *)req_buf;
         natural_t cnt = 0;
         memcpy(&cnt, bytes + body_off + list_bytes, sizeof(cnt));
-        if (cnt > VM_MAP_ENTRY_MAX) {
-            cnt = VM_MAP_ENTRY_MAX;
-        }
+        if (cnt > VM_MAP_ENTRY_MAX) cnt = VM_MAP_ENTRY_MAX;
         s_tls_mig_vm_meta.req_id = req_id;
         s_tls_mig_vm_meta.list_count = (uint32_t)cnt;
         for (natural_t i = 0; i < cnt; i++) {
-            uint64_t a = 0;
-            memcpy(&a, bytes + body_off + (size_t)i * 16U, sizeof(a));
-            s_tls_mig_vm_meta.list_addrs[i] = a;
+            memcpy(&s_tls_mig_vm_meta.list_addrs[i], bytes + body_off + (size_t)i * 16U, sizeof(uint64_t));
         }
-        if (out_flavor != NULL) {
-            *out_flavor = 0;
-        }
-        if (out_target_is_self != NULL) {
-            *out_target_is_self = (remote_port == mach_task_self());
-        }
-        return true;
+        target_self = (remote_port == mach_task_self());
+        goto finish;
     }
     if (req_id == 4816 || req_id == 3824 || req_id == 4815 || req_id == 3822) {
-        // Header(24) + NDR(8) + address(8) + flavor/nesting_depth(4) + infoCnt(4) = 48 bytes
-        if (send_size < body_off + sizeof(uint64_t) + sizeof(uint32_t) * 2U) {
-            return false;
-        }
+        if (send_size < body_off + sizeof(uint64_t) + sizeof(uint32_t) * 2U) return false;
         const uint8_t *bytes = (const uint8_t *)req_buf;
-        uint32_t depth_or_flavor = 0;
-        uint32_t info_cnt = 0;
+        uint32_t depth_or_flavor = 0, info_cnt = 0;
         memcpy(&depth_or_flavor, bytes + body_off + sizeof(uint64_t), sizeof(depth_or_flavor));
         memcpy(&info_cnt, bytes + body_off + sizeof(uint64_t) + sizeof(uint32_t), sizeof(info_cnt));
         s_tls_mig_vm_meta.req_id = req_id;
         s_tls_mig_vm_meta.target_port = remote_port;
         s_tls_mig_vm_meta.region_depth_or_flavor = depth_or_flavor;
         s_tls_mig_vm_meta.region_info_cnt = info_cnt;
-        s_tls_mig_vm_meta.list_count = 0U;
-        if (out_flavor != NULL) {
-            *out_flavor = (int32_t)depth_or_flavor;
-        }
-        if (out_target_is_self != NULL) {
-            *out_target_is_self = (remote_port == mach_task_self());
-        }
-        return true;
+        flavor_out = (int32_t)depth_or_flavor;
+        target_self = (remote_port == mach_task_self());
+        goto finish;
     }
     if (req_id == 4807 || req_id == 3808 || req_id == 4808 || req_id == 3809) {
-        if (send_size < body_off + sizeof(uint64_t) * 3U) {
-            return false;
-        }
-        uint64_t addr = 0;
-        uint64_t sz = 0;
-        uint64_t dst = 0;
-        memcpy(&addr, (const uint8_t *)req_buf + body_off, sizeof(addr));
-        memcpy(&sz, (const uint8_t *)req_buf + body_off + sizeof(uint64_t), sizeof(sz));
-        memcpy(&dst, (const uint8_t *)req_buf + body_off + sizeof(uint64_t) * 2U, sizeof(dst));
+        if (send_size < body_off + sizeof(uint64_t) * 3U) return false;
+        memcpy(&s_tls_mig_vm_meta.addr, (const uint8_t *)req_buf + body_off, sizeof(uint64_t));
+        memcpy(&s_tls_mig_vm_meta.size, (const uint8_t *)req_buf + body_off + sizeof(uint64_t), sizeof(uint64_t));
+        memcpy(&s_tls_mig_vm_meta.dst, (const uint8_t *)req_buf + body_off + sizeof(uint64_t) * 2U, sizeof(uint64_t));
         s_tls_mig_vm_meta.req_id = req_id;
-        s_tls_mig_vm_meta.addr = addr;
-        s_tls_mig_vm_meta.size = sz;
-        s_tls_mig_vm_meta.dst = dst;
-        s_tls_mig_vm_meta.list_count = 0U;
-        if (out_flavor != NULL) {
-            *out_flavor = 0;
-        }
-        if (out_target_is_self != NULL) {
-            *out_target_is_self = (remote_port == mach_task_self());
-        }
-        return true;
+        target_self = (remote_port == mach_task_self());
+        goto finish;
     }
-    const size_t min_req_size = body_off + sizeof(int32_t);
-    if (send_size < min_req_size) {
-        return false;
-    }
-    int32_t flavor = 0;
-    memcpy(&flavor, (const uint8_t *)req_buf + body_off, sizeof(flavor));
-    if (out_flavor != NULL) {
-        *out_flavor = flavor;
-    }
-    if (out_target_is_self != NULL) {
-        *out_target_is_self = (req_id == 200 || req_id == 216 || req_id == 204 || req_id == 219 ||
-                               req_id == 3603 || req_id == 3612)
-            ? true
-            : (remote_port == mach_task_self());
-    }
-    return true;
+    if (send_size < body_off + sizeof(int32_t)) return false;
+    memcpy(&flavor_out, (const uint8_t *)req_buf + body_off, sizeof(flavor_out));
+    target_self = (req_id == 200 || req_id == 216 || req_id == 204 || req_id == 219 ||
+                   req_id == 3603 || req_id == 3612)
+        ? true : (remote_port == mach_task_self());
+
+finish:
+    if (out_flavor != NULL) *out_flavor = flavor_out;
+    if (out_target_is_self != NULL) *out_target_is_self = target_self;
+    return result;
 }
 
 static void pt_sanitize_mig_host_kernel_version_reply(void *rcv_buf, size_t usable_bytes, size_t rcv_cap) {
@@ -2104,42 +1394,13 @@ static void pt_sanitize_mig_host_processor_info_reply(void *rcv_buf, size_t usab
         (size_t)desc.size != (size_t)info_cnt * sizeof(integer_t)) {
         return;
     }
-    natural_t spoof_cores = (natural_t)pt_get_active_device_profile()->cores;
-    if (spoof_cores == 0U || proc_cnt == spoof_cores) {
+    if (!pt_resize_processor_info_array(&proc_cnt, &desc.address, &info_cnt, NO)) {
         return;
     }
-    mach_msg_type_number_t per_core = info_cnt / proc_cnt;
-    mach_msg_type_number_t new_info_cnt = per_core * spoof_cores;
-    size_t used_bytes = (size_t)new_info_cnt * sizeof(integer_t);
-    if (proc_cnt < spoof_cores) {
-        vm_address_t new_addr = 0;
-        if (per_core == 0U ||
-            vm_allocate(mach_task_self(), &new_addr, (vm_size_t)used_bytes, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
-            return;
-        }
-        const integer_t *src = (const integer_t *)desc.address;
-        integer_t *dst = (integer_t *)new_addr;
-        memcpy(dst, src, (size_t)desc.size);
-        for (natural_t i = proc_cnt; i < spoof_cores; i++) {
-            natural_t src_idx = i % proc_cnt;
-            memcpy(dst + (size_t)i * per_core,
-                   src + (size_t)src_idx * per_core,
-                   (size_t)per_core * sizeof(integer_t));
-        }
-        vm_deallocate(mach_task_self(), (vm_address_t)desc.address, (vm_size_t)desc.size);
-        desc.address = (void *)new_addr;
-    }
-    if (vm_page_size > 0) {
-        size_t page_sz = (size_t)vm_page_size;
-        size_t alloc_bytes = ((used_bytes + page_sz - 1U) / page_sz) * page_sz;
-        if (alloc_bytes > used_bytes) {
-            memset((uint8_t *)desc.address + used_bytes, 0, alloc_bytes - used_bytes);
-        }
-    }
-    desc.size = (mach_msg_size_t)used_bytes;
+    desc.size = (mach_msg_size_t)((size_t)info_cnt * sizeof(integer_t));
     memcpy(bytes + desc_off, &desc, sizeof(desc));
-    memcpy(bytes + proc_cnt_off, &spoof_cores, sizeof(spoof_cores));
-    memcpy(bytes + info_cnt_off, &new_info_cnt, sizeof(new_info_cnt));
+    memcpy(bytes + proc_cnt_off, &proc_cnt, sizeof(proc_cnt));
+    memcpy(bytes + info_cnt_off, &info_cnt, sizeof(info_cnt));
 }
 
 static void pt_sanitize_mig_task_threads_reply(void *rcv_buf, size_t usable_bytes) {
@@ -2225,22 +1486,12 @@ static void pt_sanitize_mig_exception_ports_reply(void *rcv_buf, size_t usable_b
     BOOL consumed_saved_port = NO;
     const size_t body_off = sizeof(mach_msg_header_t);
     const size_t descs_off = body_off + sizeof(mach_msg_body_t);
-    if (usable_bytes < descs_off) {
-        if (MACH_PORT_VALID(saved_port)) {
-            mach_port_deallocate(mach_task_self(), saved_port);
-        }
-        return;
-    }
+    if (usable_bytes < descs_off) goto cleanup;
     uint8_t *bytes = (uint8_t *)rcv_buf;
     mach_msg_body_t body;
     memcpy(&body, bytes + body_off, sizeof(body));
     uint32_t desc_cnt = body.msgh_descriptor_count;
-    if (desc_cnt == 0U || desc_cnt > 32U) {
-        if (MACH_PORT_VALID(saved_port)) {
-            mach_port_deallocate(mach_task_self(), saved_port);
-        }
-        return;
-    }
+    if (desc_cnt == 0U || desc_cnt > 32U) goto cleanup;
 
     // Detect OOL ports descriptor vs inline port descriptors.
     if (desc_cnt == 1U && usable_bytes >= descs_off + sizeof(mach_msg_ool_ports_descriptor_t)) {
@@ -2261,10 +1512,7 @@ static void pt_sanitize_mig_exception_ports_reply(void *rcv_buf, size_t usable_b
                     }
                 }
             }
-            if (!consumed_saved_port && MACH_PORT_VALID(saved_port)) {
-                mach_port_deallocate(mach_task_self(), saved_port);
-            }
-            return;
+            goto cleanup;
         }
     }
 
@@ -2272,37 +1520,18 @@ static void pt_sanitize_mig_exception_ports_reply(void *rcv_buf, size_t usable_b
     size_t ndr_off = descs_off + descs_bytes;
     size_t cnt_off = ndr_off + sizeof(NDR_record_t);
     size_t arrays_off = cnt_off + sizeof(mach_msg_type_number_t);
-    if (usable_bytes < arrays_off) {
-        if (MACH_PORT_VALID(saved_port)) {
-            mach_port_deallocate(mach_task_self(), saved_port);
-        }
-        return;
-    }
+    if (usable_bytes < arrays_off) goto cleanup;
     mach_msg_type_number_t masks_cnt = 0;
     memcpy(&masks_cnt, bytes + cnt_off, sizeof(masks_cnt));
-    if (masks_cnt > desc_cnt || desc_cnt > 32U || masks_cnt > 32U) {
-        if (MACH_PORT_VALID(saved_port)) {
-            mach_port_deallocate(mach_task_self(), saved_port);
-        }
-        return;
-    }
+    if (masks_cnt > desc_cnt || desc_cnt > 32U || masks_cnt > 32U) goto cleanup;
     size_t arr_bytes = (size_t)masks_cnt * sizeof(uint32_t);
     size_t needed_end = arrays_off + 3U * arr_bytes;
-    if (usable_bytes < needed_end) {
-        if (MACH_PORT_VALID(saved_port)) {
-            mach_port_deallocate(mach_task_self(), saved_port);
-        }
-        return;
-    }
+    if (usable_bytes < needed_end) goto cleanup;
 
-    mach_msg_port_descriptor_t descs[32];
-    exception_mask_t masks[32];
-    exception_behavior_t behaviors[32];
-    thread_state_flavor_t flavors[32];
-    memset(descs, 0, sizeof(descs));
-    memset(masks, 0, sizeof(masks));
-    memset(behaviors, 0, sizeof(behaviors));
-    memset(flavors, 0, sizeof(flavors));
+    mach_msg_port_descriptor_t descs[32] = {0};
+    exception_mask_t masks[32] = {0};
+    exception_behavior_t behaviors[32] = {0};
+    thread_state_flavor_t flavors[32] = {0};
     memcpy(descs, bytes + descs_off, descs_bytes);
     if (masks_cnt > 0U) {
         memcpy(masks, bytes + arrays_off, arr_bytes);
@@ -2311,12 +1540,7 @@ static void pt_sanitize_mig_exception_ports_reply(void *rcv_buf, size_t usable_b
     }
 
     for (uint32_t i = 0; i < desc_cnt; i++) {
-        if (descs[i].type != MACH_MSG_PORT_DESCRIPTOR) {
-            if (MACH_PORT_VALID(saved_port)) {
-                mach_port_deallocate(mach_task_self(), saved_port);
-            }
-            return;
-        }
+        if (descs[i].type != MACH_MSG_PORT_DESCRIPTOR) goto cleanup;
     }
 
     BOOL modified = NO;
@@ -2361,35 +1585,34 @@ static void pt_sanitize_mig_exception_ports_reply(void *rcv_buf, size_t usable_b
             descs[i].name = MACH_PORT_NULL;
         }
     }
+    if (modified) {
+        for (uint32_t j = out_cnt; j < desc_cnt; j++) {
+            descs[j].name = MACH_PORT_NULL;
+            descs[j].pad1 = 0;
+            descs[j].pad2 = 0;
+            descs[j].disposition = MACH_MSG_TYPE_PORT_SEND;
+            descs[j].type = MACH_MSG_PORT_DESCRIPTOR;
+        }
+        memcpy(bytes + descs_off, descs, descs_bytes);
+        mach_msg_type_number_t new_masks_cnt = out_cnt;
+        memcpy(bytes + cnt_off, &new_masks_cnt, sizeof(new_masks_cnt));
+        size_t new_arr_bytes = (size_t)out_cnt * sizeof(uint32_t);
+        if (out_cnt > 0U) {
+            memcpy(bytes + arrays_off, masks, new_arr_bytes);
+            memcpy(bytes + arrays_off + new_arr_bytes, behaviors, new_arr_bytes);
+            memcpy(bytes + arrays_off + 2U * new_arr_bytes, flavors, new_arr_bytes);
+        }
+        size_t new_total = arrays_off + 3U * new_arr_bytes;
+        if (new_total < needed_end) {
+            memset(bytes + new_total, 0, needed_end - new_total);
+        }
+        ((mach_msg_header_t *)rcv_buf)->msgh_size = (mach_msg_size_t)new_total;
+    }
+
+cleanup:
     if (!consumed_saved_port && MACH_PORT_VALID(saved_port)) {
         mach_port_deallocate(mach_task_self(), saved_port);
     }
-    if (!modified) {
-        return;
-    }
-
-    for (uint32_t j = out_cnt; j < desc_cnt; j++) {
-        descs[j].name = MACH_PORT_NULL;
-        descs[j].pad1 = 0;
-        descs[j].pad2 = 0;
-        descs[j].disposition = MACH_MSG_TYPE_PORT_SEND;
-        descs[j].type = MACH_MSG_PORT_DESCRIPTOR;
-    }
-    memcpy(bytes + descs_off, descs, descs_bytes);
-    mach_msg_type_number_t new_masks_cnt = out_cnt;
-    memcpy(bytes + cnt_off, &new_masks_cnt, sizeof(new_masks_cnt));
-    size_t new_arr_bytes = (size_t)out_cnt * sizeof(uint32_t);
-    if (out_cnt > 0U) {
-        memcpy(bytes + arrays_off, masks, new_arr_bytes);
-        memcpy(bytes + arrays_off + new_arr_bytes, behaviors, new_arr_bytes);
-        memcpy(bytes + arrays_off + 2U * new_arr_bytes, flavors, new_arr_bytes);
-    }
-    size_t new_total = arrays_off + 3U * new_arr_bytes;
-    if (new_total < needed_end) {
-        memset(bytes + new_total, 0, needed_end - new_total);
-    }
-    mach_msg_header_t *hdr_mut = (mach_msg_header_t *)rcv_buf;
-    hdr_mut->msgh_size = (mach_msg_size_t)new_total;
 }
 
 static void pt_sanitize_mig_vm_read_reply(void *rcv_buf, size_t usable_bytes, uint64_t vm_addr) {
@@ -2483,53 +1706,54 @@ extern __attribute__((visibility("hidden"))) BOOL pt_sanitize_vm_region_info(uin
                                                                              mach_msg_type_number_t infoCnt,
                                                                              BOOL is_recurse);
 
-static void pt_sanitize_mig_vm_region_complex_reply(void *rcv_buf,
-                                                    size_t usable_bytes,
-                                                    size_t rcv_cap,
-                                                    bool is_mach_vm,
-                                                    const PTMIGVMMeta *vm_meta,
-                                                    const void *caller) {
-    // Head(24) + body(4) + object_name(12@28) + NDR(8@40) + address(8@48) + size(8@56) + infoCnt(4@64) + int info[](@68)
-    const size_t obj_off = 28U;
-    const size_t addr_off = 48U;
-    const size_t size_off = 56U;
-    const size_t cnt_off = 64U;
-    const size_t info_off = 68U;
+static void pt_sanitize_mig_vm_region_reply(void *rcv_buf,
+                                            size_t usable_bytes,
+                                            size_t rcv_cap,
+                                            bool is_mach_vm,
+                                            bool is_recurse,
+                                            const PTMIGVMMeta *vm_meta,
+                                            const void *caller) {
+    const size_t addr_off = is_recurse ? 36U : 48U;
+    const size_t size_off = is_recurse ? 44U : 56U;
+    const size_t cnt_off = is_recurse ? 56U : 64U;
+    const size_t info_off = is_recurse ? 60U : 68U;
+    const size_t max_cnt = is_recurse ? 21U : 10U;
     if (usable_bytes < info_off || rcv_cap < info_off) {
         return;
     }
     uint8_t *bytes = (uint8_t *)rcv_buf;
-    uint64_t cur_addr = 0;
-    uint64_t cur_size = 0;
+    uint64_t cur_addr = 0, cur_size = 0;
     mach_msg_type_number_t cur_cnt = 0;
     memcpy(&cur_addr, bytes + addr_off, sizeof(cur_addr));
     memcpy(&cur_size, bytes + size_off, sizeof(cur_size));
     memcpy(&cur_cnt, bytes + cnt_off, sizeof(cur_cnt));
-    if (cur_cnt > 10U || info_off + (size_t)cur_cnt * sizeof(int) > usable_bytes) {
+    if ((size_t)cur_cnt > max_cnt || info_off + (size_t)cur_cnt * sizeof(int) > usable_bytes) {
         return;
     }
-    int info_buf[10];
-    memset(info_buf, 0, sizeof(info_buf));
+    int info_buf[21] = {0};
     if (cur_cnt > 0U) {
         memcpy(info_buf, bytes + info_off, (size_t)cur_cnt * sizeof(int));
     }
-    vm_region_flavor_t flavor = (vm_region_flavor_t)vm_meta->region_depth_or_flavor;
-    if (!pt_vm_region_should_hide_range((uintptr_t)cur_addr, (uintptr_t)cur_size, flavor, info_buf, cur_cnt, NO, caller)) {
+    vm_region_flavor_t flavor = is_recurse ? 0 : (vm_region_flavor_t)vm_meta->region_depth_or_flavor;
+    if (!pt_vm_region_should_hide_range((uintptr_t)cur_addr, (uintptr_t)cur_size, flavor, info_buf, cur_cnt, is_recurse, caller)) {
         if (cur_cnt > 0U &&
-            pt_sanitize_vm_region_info((uintptr_t)cur_addr, (uintptr_t)cur_size, flavor, (vm_region_info_t)info_buf, cur_cnt, NO)) {
+            pt_sanitize_vm_region_info((uintptr_t)cur_addr, (uintptr_t)cur_size, flavor, (vm_region_info_t)info_buf, cur_cnt, is_recurse)) {
             memcpy(bytes + info_off, info_buf, (size_t)cur_cnt * sizeof(int));
         }
         return;
     }
     mach_msg_port_descriptor_t obj_desc;
-    memcpy(&obj_desc, bytes + obj_off, sizeof(obj_desc));
-    if (MACH_PORT_VALID(obj_desc.name)) {
-        mach_port_deallocate(mach_task_self(), obj_desc.name);
-        obj_desc.name = MACH_PORT_NULL;
+    if (!is_recurse) {
+        memcpy(&obj_desc, bytes + 28U, sizeof(obj_desc));
+        if (MACH_PORT_VALID(obj_desc.name)) {
+            mach_port_deallocate(mach_task_self(), obj_desc.name);
+            obj_desc.name = MACH_PORT_NULL;
+        }
     }
     mach_port_t new_obj = MACH_PORT_NULL;
     kern_return_t kr = KERN_INVALID_ADDRESS;
-    mach_msg_type_number_t out_cnt = (vm_meta->region_info_cnt > 0U && vm_meta->region_info_cnt <= 10U)
+    natural_t out_depth = (natural_t)vm_meta->region_depth_or_flavor;
+    mach_msg_type_number_t out_cnt = (vm_meta->region_info_cnt > 0U && (size_t)vm_meta->region_info_cnt <= max_cnt)
         ? vm_meta->region_info_cnt : cur_cnt;
     size_t cap_ints = (rcv_cap - info_off) / sizeof(int);
     if ((size_t)out_cnt > cap_ints) {
@@ -2542,13 +1766,17 @@ static void pt_sanitize_mig_vm_region_complex_reply(void *rcv_buf,
         if (is_mach_vm) {
             mach_vm_address_t a = (mach_vm_address_t)next_addr;
             mach_vm_size_t s = 0;
-            kr = pt_mach_vm_region_with_caller(mach_task_self(), &a, &s, flavor, (vm_region_info_t)info_buf, &out_cnt, &new_obj, caller);
+            kr = is_recurse
+                ? pt_mach_vm_region_recurse_with_caller(mach_task_self(), &a, &s, &out_depth, (vm_region_recurse_info_t)info_buf, &out_cnt, caller)
+                : pt_mach_vm_region_with_caller(mach_task_self(), &a, &s, flavor, (vm_region_info_t)info_buf, &out_cnt, &new_obj, caller);
             next_addr = (uint64_t)a;
             next_size = (uint64_t)s;
         } else {
             vm_address_t a = (vm_address_t)next_addr;
             vm_size_t s = 0;
-            kr = pt_vm_region_64_with_caller(mach_task_self(), &a, &s, flavor, (vm_region_info_t)info_buf, &out_cnt, &new_obj, caller);
+            kr = is_recurse
+                ? pt_vm_region_recurse_64_with_caller(mach_task_self(), &a, &s, &out_depth, (vm_region_recurse_info_t)info_buf, &out_cnt, caller)
+                : pt_vm_region_64_with_caller(mach_task_self(), &a, &s, flavor, (vm_region_info_t)info_buf, &out_cnt, &new_obj, caller);
             next_addr = (uint64_t)a;
             next_size = (uint64_t)s;
         }
@@ -2556,9 +1784,13 @@ static void pt_sanitize_mig_vm_region_complex_reply(void *rcv_buf,
         cur_size = next_size;
     }
     mach_msg_header_t *hdr_mut = (mach_msg_header_t *)rcv_buf;
-    if (kr == KERN_SUCCESS && out_cnt <= 10U && info_off + (size_t)out_cnt * sizeof(int) <= rcv_cap) {
-        obj_desc.name = new_obj;
-        memcpy(bytes + obj_off, &obj_desc, sizeof(obj_desc));
+    if (kr == KERN_SUCCESS && (size_t)out_cnt <= max_cnt && info_off + (size_t)out_cnt * sizeof(int) <= rcv_cap) {
+        if (!is_recurse) {
+            obj_desc.name = new_obj;
+            memcpy(bytes + 28U, &obj_desc, sizeof(obj_desc));
+        } else {
+            memcpy(bytes + 52U, &out_depth, sizeof(out_depth));
+        }
         memcpy(bytes + addr_off, &cur_addr, sizeof(cur_addr));
         memcpy(bytes + size_off, &cur_size, sizeof(cur_size));
         memcpy(bytes + cnt_off, &out_cnt, sizeof(out_cnt));
@@ -2574,105 +1806,23 @@ static void pt_sanitize_mig_vm_region_complex_reply(void *rcv_buf,
         if (MACH_PORT_VALID(new_obj)) {
             mach_port_deallocate(mach_task_self(), new_obj);
         }
-        if (kr == KERN_SUCCESS) {
-            kr = KERN_INVALID_ADDRESS;
+        if (kr == KERN_SUCCESS) kr = KERN_INVALID_ADDRESS;
+        if (!is_recurse) {
+            hdr_mut->msgh_bits &= ~((mach_msg_bits_t)MACH_MSGH_BITS_COMPLEX);
+            memcpy(bytes + sizeof(mach_msg_header_t), &NDR_record, sizeof(NDR_record));
         }
-        hdr_mut->msgh_bits &= ~((mach_msg_bits_t)MACH_MSGH_BITS_COMPLEX);
-        hdr_mut->msgh_size = (mach_msg_size_t)sizeof(mig_reply_error_t);
-        memcpy(bytes + sizeof(mach_msg_header_t), &NDR_record, sizeof(NDR_record));
         memcpy(bytes + sizeof(mach_msg_header_t) + sizeof(NDR_record), &kr, sizeof(kr));
+        hdr_mut->msgh_size = (mach_msg_size_t)sizeof(mig_reply_error_t);
     }
 }
 
-static void pt_sanitize_mig_vm_region_recurse_reply(void *rcv_buf,
-                                                    size_t usable_bytes,
-                                                    size_t rcv_cap,
-                                                    bool is_mach_vm,
-                                                    const PTMIGVMMeta *vm_meta,
-                                                    const void *caller) {
-    // Head(24) + NDR(8@24) + RetCode(4@32) + address(8@36) + size(8@44) + nesting_depth(4@52) + infoCnt(4@56) + int info[](@60)
-    const size_t addr_off = 36U;
-    const size_t size_off = 44U;
-    const size_t depth_off = 52U;
-    const size_t cnt_off = 56U;
-    const size_t info_off = 60U;
-    if (usable_bytes < info_off || rcv_cap < info_off) {
-        return;
-    }
-    uint8_t *bytes = (uint8_t *)rcv_buf;
-    uint64_t cur_addr = 0;
-    uint64_t cur_size = 0;
-    natural_t cur_depth = 0;
-    mach_msg_type_number_t cur_cnt = 0;
-    memcpy(&cur_addr, bytes + addr_off, sizeof(cur_addr));
-    memcpy(&cur_size, bytes + size_off, sizeof(cur_size));
-    memcpy(&cur_depth, bytes + depth_off, sizeof(cur_depth));
-    memcpy(&cur_cnt, bytes + cnt_off, sizeof(cur_cnt));
-    if (cur_cnt > 21U || info_off + (size_t)cur_cnt * sizeof(int) > usable_bytes) {
-        return;
-    }
-    int info_buf[21];
-    memset(info_buf, 0, sizeof(info_buf));
-    if (cur_cnt > 0U) {
-        memcpy(info_buf, bytes + info_off, (size_t)cur_cnt * sizeof(int));
-    }
-    if (!pt_vm_region_should_hide_range((uintptr_t)cur_addr, (uintptr_t)cur_size, 0, info_buf, cur_cnt, YES, caller)) {
-        if (cur_cnt > 0U &&
-            pt_sanitize_vm_region_info((uintptr_t)cur_addr, (uintptr_t)cur_size, 0, (vm_region_info_t)info_buf, cur_cnt, YES)) {
-            memcpy(bytes + info_off, info_buf, (size_t)cur_cnt * sizeof(int));
-        }
-        return;
-    }
-    kern_return_t kr = KERN_INVALID_ADDRESS;
-    natural_t out_depth = (natural_t)vm_meta->region_depth_or_flavor;
-    mach_msg_type_number_t out_cnt = (vm_meta->region_info_cnt > 0U && vm_meta->region_info_cnt <= 21U)
-        ? vm_meta->region_info_cnt : cur_cnt;
-    size_t cap_ints = (rcv_cap - info_off) / sizeof(int);
-    if ((size_t)out_cnt > cap_ints) {
-        out_cnt = (mach_msg_type_number_t)cap_ints;
-    }
-    if (cur_size > 0ULL && cur_addr + cur_size > cur_addr) {
-        uint64_t next_addr = cur_addr + cur_size;
-        uint64_t next_size = 0;
-        memset(info_buf, 0, sizeof(info_buf));
-        if (is_mach_vm) {
-            mach_vm_address_t a = (mach_vm_address_t)next_addr;
-            mach_vm_size_t s = 0;
-            kr = pt_mach_vm_region_recurse_with_caller(mach_task_self(), &a, &s, &out_depth, (vm_region_recurse_info_t)info_buf, &out_cnt, caller);
-            next_addr = (uint64_t)a;
-            next_size = (uint64_t)s;
-        } else {
-            vm_address_t a = (vm_address_t)next_addr;
-            vm_size_t s = 0;
-            kr = pt_vm_region_recurse_64_with_caller(mach_task_self(), &a, &s, &out_depth, (vm_region_recurse_info_t)info_buf, &out_cnt, caller);
-            next_addr = (uint64_t)a;
-            next_size = (uint64_t)s;
-        }
-        cur_addr = next_addr;
-        cur_size = next_size;
-    }
-    mach_msg_header_t *hdr_mut = (mach_msg_header_t *)rcv_buf;
-    if (kr == KERN_SUCCESS && out_cnt <= 21U && info_off + (size_t)out_cnt * sizeof(int) <= rcv_cap) {
-        memcpy(bytes + addr_off, &cur_addr, sizeof(cur_addr));
-        memcpy(bytes + size_off, &cur_size, sizeof(cur_size));
-        memcpy(bytes + depth_off, &out_depth, sizeof(out_depth));
-        memcpy(bytes + cnt_off, &out_cnt, sizeof(out_cnt));
-        if (out_cnt > 0U) {
-            memcpy(bytes + info_off, info_buf, (size_t)out_cnt * sizeof(int));
-        }
-        size_t new_total = info_off + (size_t)out_cnt * sizeof(int);
-        if (new_total < usable_bytes) {
-            memset(bytes + new_total, 0, usable_bytes - new_total);
-        }
-        hdr_mut->msgh_size = (mach_msg_size_t)new_total;
-    } else {
-        if (kr == KERN_SUCCESS) {
-            kr = KERN_INVALID_ADDRESS;
-        }
-        memcpy(bytes + sizeof(mach_msg_header_t) + sizeof(NDR_record), &kr, sizeof(kr));
-        hdr_mut->msgh_size = (mach_msg_size_t)sizeof(mig_reply_error_t);
-    }
-}
+#define PT_SANITIZE_MIG_PAYLOAD(T, fn_call) do { \
+    T _loc; memset(&_loc, 0, sizeof(_loc)); \
+    size_t _cb = (payload_bytes < sizeof(_loc)) ? payload_bytes : sizeof(_loc); \
+    memcpy(&_loc, payload, _cb); \
+    fn_call; \
+    memcpy(payload, &_loc, _cb); \
+} while (0)
 
 static void pt_sanitize_mig_reply_if_needed(void *rcv_buf,
                                             size_t rcv_cap,
@@ -2740,7 +1890,7 @@ static void pt_sanitize_mig_reply_if_needed(void *rcv_buf,
             pt_sanitize_mig_vm_read_reply(rcv_buf, usable_bytes, vm_meta.addr);
         } else if ((reply_id == 4916 && req_id == 4816) ||
                    (reply_id == 3924 && req_id == 3824)) {
-            pt_sanitize_mig_vm_region_complex_reply(rcv_buf, usable_bytes, rcv_cap, reply_id == 4916, &vm_meta, caller);
+            pt_sanitize_mig_vm_region_reply(rcv_buf, usable_bytes, rcv_cap, reply_id == 4916, false, &vm_meta, caller);
         }
         return;
     }
@@ -2790,7 +1940,7 @@ static void pt_sanitize_mig_reply_if_needed(void *rcv_buf,
     }
     if ((reply_id == 4915 && req_id == 4815) || (reply_id == 3922 && req_id == 3822)) {
         if (target_is_self) {
-            pt_sanitize_mig_vm_region_recurse_reply(rcv_buf, usable_bytes, rcv_cap, reply_id == 4915, &vm_meta, caller);
+            pt_sanitize_mig_vm_region_reply(rcv_buf, usable_bytes, rcv_cap, reply_id == 4915, true, &vm_meta, caller);
         }
         return;
     }
@@ -2834,62 +1984,24 @@ static void pt_sanitize_mig_reply_if_needed(void *rcv_buf,
     uint8_t *payload = (uint8_t *)rcv_buf + payload_offset;
 
     if (reply_id == 300 && req_id == 200 && req_flavor == HOST_BASIC_INFO) {
-        host_basic_info_data_t info_local;
-        memset(&info_local, 0, sizeof(info_local));
-        size_t copy_bytes = (payload_bytes < sizeof(info_local)) ? payload_bytes : sizeof(info_local);
-        memcpy(&info_local, payload, copy_bytes);
-        pt_sanitize_host_basic_info_buf(&info_local, copy_bytes);
-        memcpy(payload, &info_local, copy_bytes);
+        PT_SANITIZE_MIG_PAYLOAD(host_basic_info_data_t, pt_sanitize_host_basic_info_buf(&_loc, _cb));
     } else if (reply_id == 300 && req_id == 200 && req_flavor == HOST_PREFERRED_USER_ARCH) {
-        host_preferred_user_arch_data_t arch_local;
-        memset(&arch_local, 0, sizeof(arch_local));
-        size_t copy_bytes = (payload_bytes < sizeof(arch_local)) ? payload_bytes : sizeof(arch_local);
-        memcpy(&arch_local, payload, copy_bytes);
-        pt_sanitize_host_preferred_user_arch_buf(&arch_local, copy_bytes);
-        memcpy(payload, &arch_local, copy_bytes);
+        PT_SANITIZE_MIG_PAYLOAD(host_preferred_user_arch_data_t, pt_sanitize_host_preferred_user_arch_buf(&_loc, _cb));
     } else if (reply_id == 316 && req_id == 216 && req_flavor == HOST_VM_INFO) {
-        vm_statistics_data_t vm_local;
-        memset(&vm_local, 0, sizeof(vm_local));
-        size_t copy_bytes = (payload_bytes < sizeof(vm_local)) ? payload_bytes : sizeof(vm_local);
-        memcpy(&vm_local, payload, copy_bytes);
-        pt_sanitize_host_vm_info_buf(&vm_local, copy_bytes);
-        memcpy(payload, &vm_local, copy_bytes);
+        PT_SANITIZE_MIG_PAYLOAD(vm_statistics_data_t, pt_sanitize_host_vm_info_buf(&_loc, _cb));
     } else if (reply_id == 319 && req_id == 219 &&
                (req_flavor == HOST_VM_INFO64 || req_flavor == HOST_VM_INFO)) {
-        vm_statistics64_data_t vm64_local;
-        memset(&vm64_local, 0, sizeof(vm64_local));
-        size_t copy_bytes = (payload_bytes < sizeof(vm64_local)) ? payload_bytes : sizeof(vm64_local);
-        memcpy(&vm64_local, payload, copy_bytes);
-        pt_sanitize_host_vm_info64_buf(&vm64_local, copy_bytes, req_flavor == HOST_VM_INFO64);
-        memcpy(payload, &vm64_local, copy_bytes);
+        PT_SANITIZE_MIG_PAYLOAD(vm_statistics64_data_t, pt_sanitize_host_vm_info64_buf(&_loc, _cb, req_flavor == HOST_VM_INFO64));
     } else if (reply_id == 3505 && target_is_self && req_id == 3405) {
         if (req_flavor == TASK_VM_INFO || req_flavor == TASK_VM_INFO_PURGEABLE) {
             pt_shield_hit(PT_SHIELD_MIG_TASK_VM_JETSAM);
-            task_vm_info_data_t vm_local;
-            memset(&vm_local, 0, sizeof(vm_local));
-            size_t copy_bytes = (payload_bytes < sizeof(vm_local)) ? payload_bytes : sizeof(vm_local);
-            memcpy(&vm_local, payload, copy_bytes);
-            pt_sanitize_task_vm_info_buf(&vm_local, copy_bytes);
-            memcpy(payload, &vm_local, copy_bytes);
+            PT_SANITIZE_MIG_PAYLOAD(task_vm_info_data_t, pt_sanitize_task_vm_info_buf(&_loc, _cb));
         } else if (req_flavor == TASK_AUDIT_TOKEN) {
-            audit_token_t tok_local;
-            memset(&tok_local, 0, sizeof(tok_local));
-            size_t copy_bytes = (payload_bytes < sizeof(tok_local)) ? payload_bytes : sizeof(tok_local);
-            memcpy(&tok_local, payload, copy_bytes);
-            pt_sanitize_task_audit_token_buf(&tok_local, copy_bytes);
-            memcpy(payload, &tok_local, copy_bytes);
+            PT_SANITIZE_MIG_PAYLOAD(audit_token_t, pt_sanitize_task_audit_token_buf(&_loc, _cb));
         } else if (req_flavor == TASK_SECURITY_TOKEN) {
-            security_token_t sec_local;
-            memset(&sec_local, 0, sizeof(sec_local));
-            size_t copy_bytes = (payload_bytes < sizeof(sec_local)) ? payload_bytes : sizeof(sec_local);
-            memcpy(&sec_local, payload, copy_bytes);
-            pt_sanitize_task_security_token_buf(&sec_local, copy_bytes);
-            memcpy(payload, &sec_local, copy_bytes);
+            PT_SANITIZE_MIG_PAYLOAD(security_token_t, pt_sanitize_task_security_token_buf(&_loc, _cb));
         } else if (req_flavor == TASK_DYLD_INFO && payload_bytes >= sizeof(task_dyld_info_data_t)) {
-            task_dyld_info_data_t dyld_local;
-            memcpy(&dyld_local, payload, sizeof(dyld_local));
-            pt_sanitize_task_dyld_info_buf(&dyld_local, sizeof(dyld_local));
-            memcpy(payload, &dyld_local, sizeof(dyld_local));
+            PT_SANITIZE_MIG_PAYLOAD(task_dyld_info_data_t, pt_sanitize_task_dyld_info_buf(&_loc, sizeof(_loc)));
         }
     } else if (reply_id == 3712 && target_is_self && req_id == 3612 &&
                req_flavor == THREAD_EXTENDED_INFO) {
@@ -2913,6 +2025,8 @@ static void pt_sanitize_mig_reply_if_needed(void *rcv_buf,
         pt_svc_sanitize_arm_debug_state_buf((thread_state_flavor_t)req_flavor, payload, payload_bytes);
     }
 }
+
+#undef PT_SANITIZE_MIG_PAYLOAD
 
 __attribute__((visibility("hidden")))
 bool pt_mig_prepare_trap_request(void *req_buf,
@@ -2968,45 +2082,10 @@ void pt_mig_finish_trap_reply(void *rcv_buf,
     }
 }
 
-extern kern_return_t pt_orig_mach_msg2_internal(void *data,
-                                                uint64_t option64,
-                                                uint64_t msgh_bits_and_send_size,
-                                                uint64_t msgh_remote_and_local_port,
-                                                uint64_t msgh_voucher_and_id,
-                                                uint64_t desc_count_and_rcv_name,
-                                                uint64_t rcv_size,
-                                                uint64_t priority_and_timeout)
-    __asm("_mach_msg2_internal") __attribute__((weak_import));
-
-extern mach_msg_return_t pt_orig_mach_msg_trap(mach_msg_header_t *msg,
-                                               mach_msg_option_t option,
-                                               mach_msg_size_t send_size,
-                                               mach_msg_size_t rcv_size,
-                                               mach_port_name_t rcv_name,
-                                               mach_msg_timeout_t timeout,
-                                               mach_port_name_t notify)
-    __asm("_mach_msg_trap") __attribute__((weak_import));
-
-extern mach_msg_return_t pt_orig_mach_msg_overwrite_trap(mach_msg_header_t *msg,
-                                                         mach_msg_option_t option,
-                                                         mach_msg_size_t send_size,
-                                                         mach_msg_size_t rcv_size,
-                                                         mach_port_name_t rcv_name,
-                                                         mach_msg_timeout_t timeout,
-                                                         mach_port_name_t notify,
-                                                         mach_msg_header_t *rcv_msg,
-                                                         mach_msg_size_t rcv_limit)
-    __asm("_mach_msg_overwrite_trap") __attribute__((weak_import));
-
-extern kern_return_t pt_orig_mach_msg2_trap(void *data,
-                                            uint64_t option64,
-                                            uint64_t msgh_bits_and_send_size,
-                                            uint64_t msgh_remote_and_local_port,
-                                            uint64_t msgh_voucher_and_id,
-                                            uint64_t desc_count_and_rcv_name,
-                                            uint64_t rcv_size,
-                                            uint64_t priority_and_timeout)
-    __asm("_mach_msg2_trap") __attribute__((weak_import));
+extern kern_return_t pt_orig_mach_msg2_internal(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __asm("_mach_msg2_internal") __attribute__((weak_import));
+extern mach_msg_return_t pt_orig_mach_msg_trap(mach_msg_header_t *, mach_msg_option_t, mach_msg_size_t, mach_msg_size_t, mach_port_name_t, mach_msg_timeout_t, mach_port_name_t) __asm("_mach_msg_trap") __attribute__((weak_import));
+extern mach_msg_return_t pt_orig_mach_msg_overwrite_trap(mach_msg_header_t *, mach_msg_option_t, mach_msg_size_t, mach_msg_size_t, mach_port_name_t, mach_msg_timeout_t, mach_port_name_t, mach_msg_header_t *, mach_msg_size_t) __asm("_mach_msg_overwrite_trap") __attribute__((weak_import));
+extern kern_return_t pt_orig_mach_msg2_trap(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __asm("_mach_msg2_trap") __attribute__((weak_import));
 
 static void pt_mig_prepare_complex_reply_for_reenqueue(mach_msg_header_t *hdr) {
     if (hdr == NULL || (hdr->msgh_bits & MACH_MSGH_BITS_COMPLEX) == 0 ||
@@ -3115,27 +2194,56 @@ static BOOL pt_try_mach_msg_split_kobject_rpc(mach_msg_header_t *msg,
     return YES;
 }
 
-static mach_msg_return_t pt_mach_msg_overwrite_impl(mach_msg_header_t *msg,
-                                                    mach_msg_option_t option,
-                                                    mach_msg_size_t send_size,
-                                                    mach_msg_size_t rcv_size,
-                                                    mach_port_name_t rcv_name,
-                                                    mach_msg_timeout_t timeout,
-                                                    mach_port_name_t notify,
-                                                    mach_msg_header_t *rcv_msg,
-                                                    mach_msg_size_t rcv_limit,
-                                                    bool use_trap,
-                                                    const void *caller) {
+typedef enum {
+    PT_MACH_MSG_REGULAR = 0,
+    PT_MACH_MSG_TRAP = 1,
+    PT_MACH_MSG_OVERWRITE = 2,
+    PT_MACH_MSG_OVERWRITE_TRAP = 3
+} PTMachMsgKind;
+
+static inline mach_msg_return_t pt_call_orig_mach_msg(PTMachMsgKind kind,
+                                                      mach_msg_header_t *msg,
+                                                      mach_msg_option_t option,
+                                                      mach_msg_size_t send_size,
+                                                      mach_msg_size_t rcv_size,
+                                                      mach_port_name_t rcv_name,
+                                                      mach_msg_timeout_t timeout,
+                                                      mach_port_name_t notify,
+                                                      mach_msg_header_t *rcv_msg,
+                                                      mach_msg_size_t rcv_limit) {
+    switch (kind) {
+        case PT_MACH_MSG_REGULAR:
+            return mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify);
+        case PT_MACH_MSG_TRAP:
+            return (&pt_orig_mach_msg_trap != NULL)
+                ? pt_orig_mach_msg_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
+                : KERN_NOT_SUPPORTED;
+        case PT_MACH_MSG_OVERWRITE:
+            return mach_msg_overwrite(msg, option, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg, rcv_limit);
+        case PT_MACH_MSG_OVERWRITE_TRAP:
+            return (&pt_orig_mach_msg_overwrite_trap != NULL)
+                ? pt_orig_mach_msg_overwrite_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg, rcv_limit)
+                : KERN_NOT_SUPPORTED;
+    }
+}
+
+static mach_msg_return_t pt_mach_msg_common_impl(mach_msg_header_t *msg,
+                                                 mach_msg_option_t option,
+                                                 mach_msg_size_t send_size,
+                                                 mach_msg_size_t rcv_size,
+                                                 mach_port_name_t rcv_name,
+                                                 mach_msg_timeout_t timeout,
+                                                 mach_port_name_t notify,
+                                                 mach_msg_header_t *rcv_msg,
+                                                 mach_msg_size_t rcv_limit,
+                                                 PTMachMsgKind kind,
+                                                 const void *caller) {
     BOOL force_dyld = pt_dyld_is_force_task_dyld_sanitize();
     if (s_tls_in_pt_mach_msg > 0 ||
         pt_other_threads_may_be_suspended() ||
         !pt_is_bypass_enabled() ||
         (!force_dyld && pt_is_effective_system_or_playtools_caller(caller))) {
-        return use_trap
-            ? ((&pt_orig_mach_msg_overwrite_trap != NULL)
-                ? pt_orig_mach_msg_overwrite_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg, rcv_limit)
-                : KERN_NOT_SUPPORTED)
-            : mach_msg_overwrite(msg, option, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg, rcv_limit);
+        return pt_call_orig_mach_msg(kind, msg, option, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg, rcv_limit);
     }
     bool sending = (option & MACH_SEND_MSG) != 0 && msg != NULL;
     bool receiving = (option & MACH_RCV_MSG) != 0;
@@ -3145,11 +2253,7 @@ static mach_msg_return_t pt_mach_msg_overwrite_impl(mach_msg_header_t *msg,
         receiving = false;
     }
     if (!sending && !receiving) {
-        return use_trap
-            ? ((&pt_orig_mach_msg_overwrite_trap != NULL)
-                ? pt_orig_mach_msg_overwrite_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg, rcv_limit)
-                : KERN_NOT_SUPPORTED)
-            : mach_msg_overwrite(msg, option, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg, rcv_limit);
+        return pt_call_orig_mach_msg(kind, msg, option, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg, rcv_limit);
     }
 
     bool had_req = false;
@@ -3159,6 +2263,7 @@ static mach_msg_return_t pt_mach_msg_overwrite_impl(mach_msg_header_t *msg,
     mach_port_t reply_port = MACH_PORT_NULL;
     exception_mask_t orig_exc_mask = 0;
     bool patched_exc_mask = false;
+    bool is_trap = (kind == PT_MACH_MSG_TRAP || kind == PT_MACH_MSG_OVERWRITE_TRAP);
     if (sending) {
         mach_msg_size_t effective_send_size = (send_size > 0) ? send_size : msg->msgh_size;
         had_req = pt_extract_mig_request_meta(msg,
@@ -3174,7 +2279,7 @@ static mach_msg_return_t pt_mach_msg_overwrite_impl(mach_msg_header_t *msg,
             req_id = msg->msgh_id;
             reply_port = msg->msgh_local_port;
             if (!receiving) {
-                if (!use_trap) {
+                if (!is_trap) {
                     mach_msg_return_t split_kr = MACH_MSG_SUCCESS;
                     if (pt_try_mach_msg_split_kobject_rpc(msg,
                                                           option,
@@ -3198,11 +2303,8 @@ static mach_msg_return_t pt_mach_msg_overwrite_impl(mach_msg_header_t *msg,
     }
 
     s_tls_in_pt_mach_msg++;
-    mach_msg_return_t kr = use_trap
-        ? ((&pt_orig_mach_msg_overwrite_trap != NULL)
-            ? pt_orig_mach_msg_overwrite_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg, rcv_limit)
-            : KERN_NOT_SUPPORTED)
-        : mach_msg_overwrite(msg, option, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg, rcv_limit);
+    mach_msg_return_t kr = pt_call_orig_mach_msg(kind, msg, option, send_size, rcv_size, rcv_name,
+                                                 timeout, notify, rcv_msg, rcv_limit);
     s_tls_in_pt_mach_msg--;
     if (patched_exc_mask && (!receiving || actual_rcv != msg || kr != MACH_MSG_SUCCESS)) {
         memcpy((uint8_t *)msg + 48U, &orig_exc_mask, sizeof(orig_exc_mask));
@@ -3232,8 +2334,8 @@ static mach_msg_return_t pt_mach_msg_overwrite(mach_msg_header_t *msg,
                                                mach_port_name_t notify,
                                                mach_msg_header_t *rcv_msg,
                                                mach_msg_size_t rcv_limit) {
-    return pt_mach_msg_overwrite_impl(msg, option, send_size, rcv_size, rcv_name, timeout, notify,
-                                      rcv_msg, rcv_limit, false, __builtin_return_address(0));
+    return pt_mach_msg_common_impl(msg, option, send_size, rcv_size, rcv_name, timeout, notify,
+                                   rcv_msg, rcv_limit, PT_MACH_MSG_OVERWRITE, __builtin_return_address(0));
 }
 
 static mach_msg_return_t pt_mach_msg_overwrite_trap(mach_msg_header_t *msg,
@@ -3245,109 +2347,8 @@ static mach_msg_return_t pt_mach_msg_overwrite_trap(mach_msg_header_t *msg,
                                                     mach_port_name_t notify,
                                                     mach_msg_header_t *rcv_msg,
                                                     mach_msg_size_t rcv_limit) {
-    return pt_mach_msg_overwrite_impl(msg, option, send_size, rcv_size, rcv_name, timeout, notify,
-                                      rcv_msg, rcv_limit, true, __builtin_return_address(0));
-}
-
-static mach_msg_return_t pt_mach_msg_impl(mach_msg_header_t *msg,
-                                          mach_msg_option_t option,
-                                          mach_msg_size_t send_size,
-                                          mach_msg_size_t rcv_size,
-                                          mach_port_name_t rcv_name,
-                                          mach_msg_timeout_t timeout,
-                                          mach_port_name_t notify,
-                                          bool use_trap,
-                                          const void *caller) {
-    BOOL force_dyld = pt_dyld_is_force_task_dyld_sanitize();
-    if (s_tls_in_pt_mach_msg > 0 ||
-        pt_other_threads_may_be_suspended() ||
-        !pt_is_bypass_enabled() ||
-        (!force_dyld && pt_is_effective_system_or_playtools_caller(caller))) {
-        return use_trap
-            ? ((&pt_orig_mach_msg_trap != NULL)
-                ? pt_orig_mach_msg_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
-                : KERN_NOT_SUPPORTED)
-            : mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify);
-    }
-    bool sending = (option & MACH_SEND_MSG) != 0 && msg != NULL;
-    bool receiving = (option & MACH_RCV_MSG) != 0 && msg != NULL;
-    if (!sending && !receiving) {
-        return use_trap
-            ? ((&pt_orig_mach_msg_trap != NULL)
-                ? pt_orig_mach_msg_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
-                : KERN_NOT_SUPPORTED)
-            : mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify);
-    }
-
-    bool had_req = false;
-    int req_id = 0;
-    int32_t req_flavor = 0;
-    bool target_is_self = false;
-    mach_port_t reply_port = MACH_PORT_NULL;
-    exception_mask_t orig_exc_mask = 0;
-    bool patched_exc_mask = false;
-    if (sending) {
-        mach_msg_size_t effective_send_size = (send_size > 0) ? send_size : msg->msgh_size;
-        had_req = pt_extract_mig_request_meta(msg,
-                                              msg->msgh_bits,
-                                              effective_send_size,
-                                              msg->msgh_remote_port,
-                                              msg->msgh_id,
-                                              &req_flavor,
-                                              &target_is_self,
-                                              &orig_exc_mask,
-                                              &patched_exc_mask);
-        if (had_req) {
-            req_id = msg->msgh_id;
-            reply_port = msg->msgh_local_port;
-            if (!receiving) {
-                if (!use_trap) {
-                    mach_msg_return_t split_kr = MACH_MSG_SUCCESS;
-                    if (pt_try_mach_msg_split_kobject_rpc(msg,
-                                                          option,
-                                                          effective_send_size,
-                                                          timeout,
-                                                          req_id,
-                                                          req_flavor,
-                                                          target_is_self,
-                                                          reply_port,
-                                                          caller,
-                                                          &split_kr)) {
-                        if (patched_exc_mask) {
-                            memcpy((uint8_t *)msg + 48U, &orig_exc_mask, sizeof(orig_exc_mask));
-                        }
-                        return split_kr;
-                    }
-                }
-                pt_mig_ring_push(reply_port, req_id, req_flavor, target_is_self);
-            }
-        }
-    }
-
-    s_tls_in_pt_mach_msg++;
-    mach_msg_return_t kr = use_trap
-        ? ((&pt_orig_mach_msg_trap != NULL)
-            ? pt_orig_mach_msg_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
-            : KERN_NOT_SUPPORTED)
-        : mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify);
-    s_tls_in_pt_mach_msg--;
-    if (patched_exc_mask && (!receiving || kr != MACH_MSG_SUCCESS)) {
-        memcpy((uint8_t *)msg + 48U, &orig_exc_mask, sizeof(orig_exc_mask));
-    }
-    if (sending && !receiving && had_req && kr != MACH_MSG_SUCCESS) {
-        pt_mig_ring_erase(reply_port, req_id, req_flavor);
-    }
-    if (kr == MACH_MSG_SUCCESS && receiving) {
-        pt_sanitize_mig_reply_if_needed(msg,
-                                        (size_t)rcv_size,
-                                        rcv_name,
-                                        had_req,
-                                        req_id,
-                                        req_flavor,
-                                        target_is_self,
-                                        caller);
-    }
-    return kr;
+    return pt_mach_msg_common_impl(msg, option, send_size, rcv_size, rcv_name, timeout, notify,
+                                   rcv_msg, rcv_limit, PT_MACH_MSG_OVERWRITE_TRAP, __builtin_return_address(0));
 }
 
 static mach_msg_return_t pt_mach_msg(mach_msg_header_t *msg,
@@ -3357,8 +2358,8 @@ static mach_msg_return_t pt_mach_msg(mach_msg_header_t *msg,
                                      mach_port_name_t rcv_name,
                                      mach_msg_timeout_t timeout,
                                      mach_port_name_t notify) {
-    return pt_mach_msg_impl(msg, option, send_size, rcv_size, rcv_name, timeout, notify,
-                            false, __builtin_return_address(0));
+    return pt_mach_msg_common_impl(msg, option, send_size, rcv_size, rcv_name, timeout, notify,
+                                   NULL, 0, PT_MACH_MSG_REGULAR, __builtin_return_address(0));
 }
 
 static mach_msg_return_t pt_mach_msg_trap(mach_msg_header_t *msg,
@@ -3368,8 +2369,8 @@ static mach_msg_return_t pt_mach_msg_trap(mach_msg_header_t *msg,
                                           mach_port_name_t rcv_name,
                                           mach_msg_timeout_t timeout,
                                           mach_port_name_t notify) {
-    return pt_mach_msg_impl(msg, option, send_size, rcv_size, rcv_name, timeout, notify,
-                            true, __builtin_return_address(0));
+    return pt_mach_msg_common_impl(msg, option, send_size, rcv_size, rcv_name, timeout, notify,
+                                   NULL, 0, PT_MACH_MSG_TRAP, __builtin_return_address(0));
 }
 
 typedef struct {
@@ -3383,16 +2384,24 @@ typedef struct {
 #define MACH64_MSG_VECTOR 0x0000000100000000ULL
 #endif
 
-static kern_return_t pt_mach_msg2_impl(void *data,
-                                       uint64_t option64,
-                                       uint64_t msgh_bits_and_send_size,
-                                       uint64_t msgh_remote_and_local_port,
-                                       uint64_t msgh_voucher_and_id,
-                                       uint64_t desc_count_and_rcv_name,
-                                       uint64_t rcv_size,
-                                       uint64_t priority_and_timeout,
-                                       bool use_trap,
-                                       const void *caller) {
+static inline kern_return_t pt_call_orig_mach_msg2(bool use_trap, void *data, uint64_t option64,
+                                                  uint64_t msgh_bits_and_send_size,
+                                                  uint64_t msgh_remote_and_local_port,
+                                                  uint64_t msgh_voucher_and_id,
+                                                  uint64_t desc_count_and_rcv_name,
+                                                  uint64_t rcv_size,
+                                                  uint64_t priority_and_timeout) {
+    return use_trap
+        ? pt_orig_mach_msg2_trap(data, option64, msgh_bits_and_send_size, msgh_remote_and_local_port,
+                                 msgh_voucher_and_id, desc_count_and_rcv_name, rcv_size, priority_and_timeout)
+        : pt_orig_mach_msg2_internal(data, option64, msgh_bits_and_send_size, msgh_remote_and_local_port,
+                                     msgh_voucher_and_id, desc_count_and_rcv_name, rcv_size, priority_and_timeout);
+}
+
+static kern_return_t pt_mach_msg2_impl(void *data, uint64_t option64, uint64_t msgh_bits_and_send_size,
+                                       uint64_t msgh_remote_and_local_port, uint64_t msgh_voucher_and_id,
+                                       uint64_t desc_count_and_rcv_name, uint64_t rcv_size,
+                                       uint64_t priority_and_timeout, bool use_trap, const void *caller) {
     if (use_trap ? (&pt_orig_mach_msg2_trap == NULL) : (&pt_orig_mach_msg2_internal == NULL)) {
         return KERN_NOT_SUPPORTED;
     }
@@ -3401,11 +2410,8 @@ static kern_return_t pt_mach_msg2_impl(void *data,
         pt_other_threads_may_be_suspended() ||
         !pt_is_bypass_enabled() ||
         (!force_dyld && pt_is_effective_system_or_playtools_caller(caller))) {
-        return use_trap
-            ? pt_orig_mach_msg2_trap(data, option64, msgh_bits_and_send_size, msgh_remote_and_local_port,
-                                     msgh_voucher_and_id, desc_count_and_rcv_name, rcv_size, priority_and_timeout)
-            : pt_orig_mach_msg2_internal(data, option64, msgh_bits_and_send_size, msgh_remote_and_local_port,
-                                         msgh_voucher_and_id, desc_count_and_rcv_name, rcv_size, priority_and_timeout);
+        return pt_call_orig_mach_msg2(use_trap, data, option64, msgh_bits_and_send_size, msgh_remote_and_local_port,
+                                      msgh_voucher_and_id, desc_count_and_rcv_name, rcv_size, priority_and_timeout);
     }
 
     bool is_vector = (option64 & MACH64_MSG_VECTOR) != 0;
@@ -3426,27 +2432,18 @@ static kern_return_t pt_mach_msg2_impl(void *data,
             uint64_t send_addr = vec[0].msgv_data;
             uint64_t rcv_addr = (vec[0].msgv_rcv_addr != 0) ? vec[0].msgv_rcv_addr : vec[0].msgv_data;
             send_buf = (send_addr != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)send_addr))
-                ? (void *)(uintptr_t)send_addr
-                : NULL;
+                ? (void *)(uintptr_t)send_addr : NULL;
             send_size = vec[0].msgv_send_size;
             rcv_buf = (rcv_addr != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)rcv_addr))
-                ? (void *)(uintptr_t)rcv_addr
-                : NULL;
+                ? (void *)(uintptr_t)rcv_addr : NULL;
             rcv_cap = (size_t)vec[0].msgv_rcv_size;
-            if (send_buf == NULL) {
-                sending = false;
-            }
-            if (rcv_buf == NULL) {
-                receiving = false;
-            }
+            if (send_buf == NULL) sending = false;
+            if (rcv_buf == NULL) receiving = false;
         }
     }
     if (!sending && !receiving) {
-        return use_trap
-            ? pt_orig_mach_msg2_trap(data, option64, msgh_bits_and_send_size, msgh_remote_and_local_port,
-                                     msgh_voucher_and_id, desc_count_and_rcv_name, rcv_size, priority_and_timeout)
-            : pt_orig_mach_msg2_internal(data, option64, msgh_bits_and_send_size, msgh_remote_and_local_port,
-                                         msgh_voucher_and_id, desc_count_and_rcv_name, rcv_size, priority_and_timeout);
+        return pt_call_orig_mach_msg2(use_trap, data, option64, msgh_bits_and_send_size, msgh_remote_and_local_port,
+                                      msgh_voucher_and_id, desc_count_and_rcv_name, rcv_size, priority_and_timeout);
     }
 
     bool had_req = false;
@@ -3459,35 +2456,24 @@ static kern_return_t pt_mach_msg2_impl(void *data,
     if (sending) {
         const mach_msg_header_t *hdr = (const mach_msg_header_t *)send_buf;
         mach_msg_bits_t bits = (mach_msg_bits_t)(msgh_bits_and_send_size & 0xFFFFFFFFU);
-        if (send_size == 0) {
-            send_size = hdr->msgh_size;
-        }
+        if (send_size == 0) send_size = hdr->msgh_size;
         mach_port_t remote_port = (mach_port_t)(msgh_remote_and_local_port & 0xFFFFFFFFU);
         mach_port_t local_port = (mach_port_t)(msgh_remote_and_local_port >> 32);
         int parsed_id = (int)(msgh_voucher_and_id >> 32);
-        if (parsed_id == 0) {
-            parsed_id = hdr->msgh_id;
-        }
-        if (local_port == MACH_PORT_NULL) {
-            local_port = hdr->msgh_local_port;
-        }
+        if (parsed_id == 0) parsed_id = hdr->msgh_id;
+        if (local_port == MACH_PORT_NULL) local_port = hdr->msgh_local_port;
         had_req = pt_extract_mig_request_meta(send_buf, bits, send_size, remote_port, parsed_id, &req_flavor,
                                               &target_is_self, &orig_exc_mask, &patched_exc_mask);
         if (had_req) {
             req_id = parsed_id;
             reply_port = local_port;
-            if (!receiving) {
-                pt_mig_ring_push(reply_port, req_id, req_flavor, target_is_self);
-            }
+            if (!receiving) pt_mig_ring_push(reply_port, req_id, req_flavor, target_is_self);
         }
     }
 
     s_tls_in_pt_mach_msg++;
-    kern_return_t kr = use_trap
-        ? pt_orig_mach_msg2_trap(data, option64, msgh_bits_and_send_size, msgh_remote_and_local_port,
-                                 msgh_voucher_and_id, desc_count_and_rcv_name, rcv_size, priority_and_timeout)
-        : pt_orig_mach_msg2_internal(data, option64, msgh_bits_and_send_size, msgh_remote_and_local_port,
-                                     msgh_voucher_and_id, desc_count_and_rcv_name, rcv_size, priority_and_timeout);
+    kern_return_t kr = pt_call_orig_mach_msg2(use_trap, data, option64, msgh_bits_and_send_size, msgh_remote_and_local_port,
+                                              msgh_voucher_and_id, desc_count_and_rcv_name, rcv_size, priority_and_timeout);
     s_tls_in_pt_mach_msg--;
     if (patched_exc_mask && (!receiving || kr != KERN_SUCCESS)) {
         memcpy((uint8_t *)send_buf + 48U, &orig_exc_mask, sizeof(orig_exc_mask));

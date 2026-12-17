@@ -4,6 +4,7 @@
 //
 
 import CoreGraphics
+import Darwin
 import Foundation
 import Synchronization
 
@@ -412,38 +413,7 @@ public enum PTWindowGeometryMath {
         }
 
         public static func supportedIOSMajorRange(for rawModel: String) -> ClosedRange<Int>? {
-            let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
-            switch trimmed {
-            case "iPad6,7":
-                return 9...16
-            case "iPad8,6":
-                return 12...18
-            case "iPad13,8":
-                return 14...99
-            case "iPad14,5":
-                return 16...99
-            case "iPad16,6":
-                return 17...99
-            case "iPad17,3":
-                return 26...99
-            case "iPhone12,5":
-                return 13...99
-            case "iPhone14,3":
-                return 15...99
-            case "iPhone15,3":
-                return 16...99
-            case "iPhone16,2":
-                return 17...99
-            case "iPhone17,2":
-                return 18...99
-            case "iPhone18,2":
-                return 26...99
-            default:
-                if trimmed.hasPrefix("iPhone18,") || trimmed.hasPrefix("iPad17,") {
-                    return 26...99
-                }
-                return nil
-            }
+            ReportedIOSVersionMode.supportedIOSMajorRange(for: rawModel).map { $0.min...$0.max }
         }
 
         public static func normalizedReportedIOSVersion(_ raw: String?) -> String {
@@ -478,45 +448,11 @@ public enum PTWindowGeometryMath {
             if targetMajor <= 0 {
                 return base
             }
-
-            let isIPhone = base.hasPrefix("iPhone")
-            guard let bounds = supportedIOSMajorRange(for: base) else {
-                if targetMajor <= 13 {
-                    return isIPhone ? "iPhone12,5" : "iPad8,6"
-                }
-                return base
-            }
-            if bounds.contains(targetMajor) {
-                return base
-            }
-
-            if targetMajor < bounds.lowerBound {
-                if isIPhone {
-                    if targetMajor >= 26 { return "iPhone18,2" }
-                    if targetMajor >= 18 { return "iPhone17,2" }
-                    if targetMajor >= 17 { return "iPhone16,2" }
-                    if targetMajor >= 16 { return "iPhone15,3" }
-                    if targetMajor >= 15 { return "iPhone14,3" }
-                    return "iPhone12,5"
-                }
-                if targetMajor >= 26 { return "iPad17,3" }
-                if targetMajor >= 17 { return "iPad16,6" }
-                if targetMajor >= 16 { return "iPad14,5" }
-                if targetMajor >= 14 { return "iPad13,8" }
-                if targetMajor >= 12 { return "iPad8,6" }
-                if targetMajor >= 9 { return "iPad6,7" }
-                return "iPad8,6"
-            }
-
-            // targetMajor > bounds.upperBound (EOL hardware)
-            if isIPhone {
-                if targetMajor >= 18 { return "iPhone17,2" }
-                if targetMajor >= 17 { return "iPhone16,2" }
-                if targetMajor >= 16 { return "iPhone15,3" }
-                if targetMajor >= 15 { return "iPhone14,3" }
-                return "iPhone12,5"
-            }
-            return targetMajor >= 14 ? "iPad13,8" : "iPad8,6"
+            return ReportedIOSVersionMode.effectiveDeviceModel(
+                base,
+                for: ReportedIOSVersionMode(rawSetting: normalizedReportedIOSVersion),
+                hostIOSMajor: targetMajor
+            )
         }
 
         public static func resolve(forModel rawModel: String) -> StrictDeviceDisplaySpec {
@@ -1274,5 +1210,83 @@ public enum PTControllerStickShaper {
             return value >= releaseThreshold
         }
         return value >= clampedThreshold
+    }
+}
+
+public enum PTHostSettingsLocator {
+    public static func resolveHostUserRoot(fallbackToUsersUsername: Bool = true) -> String {
+        let rawEnv = getenv("CFFIXED_USER_HOME") ?? getenv("HOME")
+        if let rawEnv, let envStr = String(validatingCString: rawEnv), envStr.hasPrefix("/") {
+            var path = envStr
+            if path.hasPrefix("/System/Volumes/Data/") {
+                path.removeFirst("/System/Volumes/Data".count)
+            }
+            if let range = path.range(of: "/Library/Containers/"), range.lowerBound > path.startIndex {
+                return String(path[..<range.lowerBound])
+            }
+            if path.hasPrefix("/Users/") {
+                let afterUsers = path.index(path.startIndex, offsetBy: "/Users/".count)
+                if let slash = path[afterUsers...].firstIndex(of: "/") {
+                    return String(path[..<slash])
+                }
+                if afterUsers < path.endIndex {
+                    return path
+                }
+            }
+        }
+        if let pw = getpwuid(getuid()), let dirPtr = pw.pointee.pw_dir {
+            let dir = String(cString: dirPtr)
+            if dir.hasPrefix("/") {
+                return dir
+            }
+        }
+        #if targetEnvironment(macCatalyst)
+        return fallbackToUsersUsername ? "/Users/\(NSUserName())" : NSHomeDirectory()
+        #else
+        return fallbackToUsersUsername
+            ? "/Users/\(NSUserName())"
+            : FileManager.default.homeDirectoryForCurrentUser.path
+        #endif
+    }
+
+    public static func resolveSettingsURL(
+        bundleIdentifier: String,
+        fallbackToUsersUsername: Bool = true
+    ) -> URL {
+        if let overridePtr = getenv("PLAYTOOLS_SETTINGS_PLIST"),
+           let overridePath = String(validatingCString: overridePtr),
+           overridePath.hasPrefix("/") {
+            return URL(fileURLWithPath: overridePath)
+        }
+        let settingsDir = URL(fileURLWithPath: resolveHostUserRoot(fallbackToUsersUsername: fallbackToUsersUsername))
+            .appendingPathComponent("Library/Containers/app.makedie.MacOver")
+            .appendingPathComponent("App Settings")
+        if !bundleIdentifier.isEmpty {
+            let primary = settingsDir.appendingPathComponent("\(bundleIdentifier).plist")
+            if FileManager.default.fileExists(atPath: primary.path) {
+                return primary
+            }
+            if let cfContainerID = containerIDFromCffixedHome() {
+                let alt = settingsDir.appendingPathComponent("\(cfContainerID).plist")
+                if FileManager.default.fileExists(atPath: alt.path) {
+                    return alt
+                }
+            }
+            return primary
+        }
+        if let cfContainerID = containerIDFromCffixedHome() {
+            return settingsDir.appendingPathComponent("\(cfContainerID).plist")
+        }
+        return settingsDir.appendingPathComponent("\(bundleIdentifier).plist")
+    }
+
+    private static func containerIDFromCffixedHome() -> String? {
+        guard let cfHomePtr = getenv("CFFIXED_USER_HOME"),
+              let cfHome = String(validatingCString: cfHomePtr),
+              let marker = cfHome.range(of: "/Library/Containers/") else {
+            return nil
+        }
+        let cid = cfHome[marker.upperBound...].prefix(while: { $0 != "/" })
+        return cid.isEmpty ? nil : String(cid)
     }
 }

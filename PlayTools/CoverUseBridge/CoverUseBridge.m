@@ -33,8 +33,7 @@ static dispatch_queue_t s_cub_io_queue = nil;
 static NSHashTable<UIWindow *> *s_cub_observed_windows = nil;
 static NSMapTable<NSString *, id> *s_cub_node_cache = nil;
 static NSMutableArray<UIWindow *> *s_cub_cached_windows = nil;
-static id s_cub_win_visible_obs = nil;
-static id s_cub_win_key_obs = nil;
+static NSMutableArray *s_cub_win_observers = nil;
 static _Atomic double s_cub_last_width = 0.0;
 static _Atomic double s_cub_last_height = 0.0;
 
@@ -48,29 +47,17 @@ static void cub_secure_zero_bytes(void *ptr, size_t len) {
     }
 }
 
-static void cub_register_hidden_socket(int fd, uint16_t port) {
-    typedef void (*RegisterFDFn)(int);
-    typedef void (*RegisterPortFn)(uint16_t);
-    RegisterFDFn regFD = (RegisterFDFn)dlsym(RTLD_DEFAULT, "pt_register_hidden_fd");
-    if (regFD != NULL) {
-        regFD(fd);
+static void cub_set_hidden_socket(int fd, uint16_t port, BOOL reg) {
+    typedef void (*SockFDFn)(int);
+    typedef void (*SockPortFn)(uint16_t);
+    SockFDFn fdFn = (SockFDFn)dlsym(RTLD_DEFAULT, reg ? "pt_register_hidden_fd" : "pt_unregister_hidden_fd");
+    if (fdFn != NULL) {
+        fdFn(fd);
     }
-    RegisterPortFn regPort = (RegisterPortFn)dlsym(RTLD_DEFAULT, "pt_register_hidden_loopback_port");
-    if (regPort != NULL) {
-        regPort(port);
-    }
-}
-
-static void cub_unregister_hidden_socket(int fd, uint16_t port) {
-    typedef void (*UnregisterFDFn)(int);
-    typedef void (*UnregisterPortFn)(uint16_t);
-    UnregisterFDFn unregFD = (UnregisterFDFn)dlsym(RTLD_DEFAULT, "pt_unregister_hidden_fd");
-    if (unregFD != NULL) {
-        unregFD(fd);
-    }
-    UnregisterPortFn unregPort = (UnregisterPortFn)dlsym(RTLD_DEFAULT, "pt_unregister_hidden_loopback_port");
-    if (unregPort != NULL) {
-        unregPort(port);
+    SockPortFn portFn = (SockPortFn)dlsym(RTLD_DEFAULT, reg ? "pt_register_hidden_loopback_port"
+                                                            : "pt_unregister_hidden_loopback_port");
+    if (portFn != NULL) {
+        portFn(port);
     }
 }
 
@@ -78,7 +65,7 @@ static void cub_close_bridge_fd(int fd, uint16_t port, uint64_t guard, BOOL guar
     if (fd < 0) {
         return;
     }
-    cub_unregister_hidden_socket(fd, port);
+    cub_set_hidden_socket(fd, port, NO);
     if (guarded) {
         if (&guarded_close_np != NULL && guarded_close_np(fd, &guard) == 0) {
             return;
@@ -126,6 +113,26 @@ static NSDictionary *cub_timeout_error_response(void) {
         @"code" : @"MAIN_THREAD_TIMEOUT",
         @"error" : @"MAIN_THREAD_TIMEOUT: Timed out waiting for guest main queue"
     };
+}
+
+static NSDictionary *cub_ok_response(id result) {
+    return @{@"ok" : @(YES), @"result" : result ?: @{}};
+}
+
+static NSDictionary *cub_err_response(NSString *msg) {
+    return @{@"ok" : @(NO), @"error" : msg ?: @"Unknown error"};
+}
+
+static NSDictionary *cub_ok_viewport_result(NSString *key, id value, double vpW, double vpH) {
+    return cub_ok_response(@{key : value, @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)});
+}
+
+static NSInteger cub_clamp_int(NSInteger v, NSInteger lo, NSInteger hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+static double cub_clamp_double(double v, double lo, double hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
 static BOOL cub_run_on_main_with_timeout(double timeoutSecs, dispatch_block_t block) {
@@ -375,10 +382,13 @@ static BOOL cub_is_auxiliary_window(UIWindow *win) {
     if (clsName == nil) {
         return NO;
     }
-    if ([clsName containsString:@"UITextEffectsWindow"] || [clsName containsString:@"UIRemoteKeyboardWindow"] ||
-        [clsName containsString:@"InputWindow"] || [clsName containsString:@"_UIInteractiveHighlightEnvironment"] ||
-        [clsName containsString:@"_UIRemoteViewController"]) {
-        return YES;
+    for (NSString *sub in @[
+             @"UITextEffectsWindow", @"UIRemoteKeyboardWindow", @"InputWindow", @"_UIInteractiveHighlightEnvironment",
+             @"_UIRemoteViewController"
+         ]) {
+        if ([clsName containsString:sub]) {
+            return YES;
+        }
     }
     return NO;
 }
@@ -422,28 +432,26 @@ static void cub_current_logical_size_safe(double *outW, double *outH) {
     *outH = 800.0;
 }
 
+static BOOL cub_try_viewport_size(CGSize sz, double *outW, double *outH) {
+    if (isfinite((double)sz.width) && isfinite((double)sz.height) && sz.width > 1.0 && sz.height > 1.0) {
+        cub_record_viewport_size(sz);
+        *outW = (double)sz.width;
+        *outH = (double)sz.height;
+        return YES;
+    }
+    return NO;
+}
+
 static void cub_viewport_from_window_on_main(UIWindow *window, double *outW, double *outH) {
-    if (window != nil) {
-        CGSize bsz = window.bounds.size;
-        if (isfinite((double)bsz.width) && isfinite((double)bsz.height) && bsz.width > 1.0 && bsz.height > 1.0) {
-            cub_record_viewport_size(bsz);
-            *outW = (double)bsz.width;
-            *outH = (double)bsz.height;
-            return;
-        }
+    if (window != nil && cub_try_viewport_size(window.bounds.size, outW, outH)) {
+        return;
     }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     UIScreen *mainScreen = [UIScreen mainScreen];
 #pragma clang diagnostic pop
-    if (mainScreen != nil) {
-        CGSize ssz = mainScreen.bounds.size;
-        if (isfinite((double)ssz.width) && isfinite((double)ssz.height) && ssz.width > 1.0 && ssz.height > 1.0) {
-            cub_record_viewport_size(ssz);
-            *outW = (double)ssz.width;
-            *outH = (double)ssz.height;
-            return;
-        }
+    if (mainScreen != nil && cub_try_viewport_size(mainScreen.bounds.size, outW, outH)) {
+        return;
     }
     cub_current_logical_size_safe(outW, outH);
 }
@@ -554,6 +562,21 @@ static NSDictionary *cub_read_json(int fd, BOOL *outEOF) {
     return (NSDictionary *)decoded;
 }
 
+static void cub_append_visible_windows(id<NSFastEnumeration> source, NSMutableSet<NSValue *> *seen,
+                                       NSMutableArray<UIWindow *> *windows) {
+    if (source == nil) {
+        return;
+    }
+    for (UIWindow *win in source) {
+        NSValue *ptr = [NSValue valueWithPointer:(__bridge const void *)win];
+        double alpha = cub_finite_double((double)win.alpha, 0.0);
+        if (![seen containsObject:ptr] && !win.hidden && alpha >= 0.01 && !cub_is_auxiliary_window(win)) {
+            [seen addObject:ptr];
+            [windows addObject:win];
+        }
+    }
+}
+
 static NSArray<UIWindow *> *cub_collect_windows_on_main(void) {
     NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
     NSMutableSet<NSValue *> *seen = [NSMutableSet set];
@@ -561,39 +584,15 @@ static NSArray<UIWindow *> *cub_collect_windows_on_main(void) {
     if (app != nil) {
         for (UIScene *scene in app.connectedScenes) {
             if ([scene isKindOfClass:[UIWindowScene class]]) {
-                UIWindowScene *winScene = (UIWindowScene *)scene;
-                for (UIWindow *win in winScene.windows) {
-                    NSValue *ptr = [NSValue valueWithPointer:(__bridge const void *)win];
-                    double alpha = cub_finite_double((double)win.alpha, 0.0);
-                    if (![seen containsObject:ptr] && !win.hidden && alpha >= 0.01 && !cub_is_auxiliary_window(win)) {
-                        [seen addObject:ptr];
-                        [windows addObject:win];
-                    }
-                }
+                cub_append_visible_windows(((UIWindowScene *)scene).windows, seen, windows);
             }
         }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        for (UIWindow *win in app.windows) {
-            NSValue *ptr = [NSValue valueWithPointer:(__bridge const void *)win];
-            double alpha = cub_finite_double((double)win.alpha, 0.0);
-            if (![seen containsObject:ptr] && !win.hidden && alpha >= 0.01 && !cub_is_auxiliary_window(win)) {
-                [seen addObject:ptr];
-                [windows addObject:win];
-            }
-        }
+        cub_append_visible_windows(app.windows, seen, windows);
 #pragma clang diagnostic pop
     }
-    if (s_cub_observed_windows != nil) {
-        for (UIWindow *win in s_cub_observed_windows) {
-            NSValue *ptr = [NSValue valueWithPointer:(__bridge const void *)win];
-            double alpha = cub_finite_double((double)win.alpha, 0.0);
-            if (![seen containsObject:ptr] && !win.hidden && alpha >= 0.01 && !cub_is_auxiliary_window(win)) {
-                [seen addObject:ptr];
-                [windows addObject:win];
-            }
-        }
-    }
+    cub_append_visible_windows(s_cub_observed_windows, seen, windows);
     if (s_cub_cached_windows == nil) {
         s_cub_cached_windows = [NSMutableArray array];
     }
@@ -686,30 +685,32 @@ static NSString *cub_role_for_element(id element, BOOL *outIsList, BOOL *outIsCa
     }
 
     if ([element respondsToSelector:@selector(accessibilityTraits)]) {
+        const struct {
+            UIAccessibilityTraits trait;
+            const char *role;
+        } kTraits[] = {
+            {UIAccessibilityTraitButton, "btn"},        {UIAccessibilityTraitLink, "link"},
+            {UIAccessibilityTraitStaticText, "text"},   {UIAccessibilityTraitImage, "img"},
+            {UIAccessibilityTraitAdjustable, "slider"},
+        };
         UIAccessibilityTraits traits = [element accessibilityTraits];
-        if ((traits & UIAccessibilityTraitButton) != 0) {
-            return @"btn";
-        }
-        if ((traits & UIAccessibilityTraitLink) != 0) {
-            return @"link";
-        }
-        if ((traits & UIAccessibilityTraitStaticText) != 0) {
-            return @"text";
-        }
-        if ((traits & UIAccessibilityTraitImage) != 0) {
-            return @"img";
-        }
-        if ((traits & UIAccessibilityTraitAdjustable) != 0) {
-            return @"slider";
+        for (size_t i = 0; i < sizeof(kTraits) / sizeof(kTraits[0]); i++) {
+            if ((traits & kTraits[i].trait) != 0) {
+                return [NSString stringWithUTF8String:kTraits[i].role];
+            }
         }
     }
     return NSStringFromClass([element class]) ?: @"UIView";
 }
 
 static BOOL cub_is_interactive_element(id element, NSString *role) {
-    if ([role isEqualToString:@"btn"] || [role isEqualToString:@"input"] || [role isEqualToString:@"search"] ||
-        [role isEqualToString:@"switch"] || [role isEqualToString:@"slider"] || [role isEqualToString:@"link"] ||
-        [role isEqualToString:@"row"]) {
+    static NSSet<NSString *> *s_interactiveRoles = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_interactiveRoles =
+            [NSSet setWithObjects:@"btn", @"input", @"search", @"switch", @"slider", @"link", @"row", nil];
+    });
+    if (role != nil && [s_interactiveRoles containsObject:role]) {
         return YES;
     }
     if ([element isKindOfClass:[UIControl class]]) {
@@ -742,6 +743,49 @@ static NSDictionary *cub_rect_dict(CGRect r) {
         @"width" : @(invalid ? 0.0 : (double)r.size.width),
         @"height" : @(invalid ? 0.0 : (double)r.size.height)
     };
+}
+
+typedef struct {
+    BOOL enabled;
+    BOOL selected;
+    BOOL focused;
+    BOOL interactive;
+    BOOL isList;
+    BOOL isCanvas;
+    double alpha;
+    CGRect frame;
+} cub_node_attrs_t;
+
+static NSMutableDictionary *cub_make_node_dict(NSString *nodeID, NSString *role, NSString *label, NSString *value,
+                                               NSString *hint, NSString *identifier, cub_node_attrs_t attrs,
+                                               NSArray<NSString *> *actions, NSArray<NSDictionary *> *children) {
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    dict[@"id"] = nodeID;
+    dict[@"role"] = role ?: @"UIView";
+    if (label.length > 0) {
+        dict[@"label"] = label;
+    }
+    if (value.length > 0) {
+        dict[@"value"] = value;
+    }
+    if (hint.length > 0) {
+        dict[@"hint"] = hint;
+    }
+    if (identifier.length > 0) {
+        dict[@"identifier"] = identifier;
+    }
+    dict[@"enabled"] = @(attrs.enabled);
+    dict[@"selected"] = @(attrs.selected);
+    dict[@"focused"] = @(attrs.focused);
+    dict[@"hidden"] = @(NO);
+    dict[@"alpha"] = @(cub_finite_double(attrs.alpha, 1.0));
+    dict[@"frame"] = cub_rect_dict(attrs.frame);
+    dict[@"actions"] = actions ?: @[];
+    dict[@"isInteractive"] = @(attrs.interactive);
+    dict[@"isListContainer"] = @(attrs.isList);
+    dict[@"isCanvas"] = @(attrs.isCanvas);
+    dict[@"children"] = children ?: @[];
+    return dict;
 }
 
 static NSDictionary *cub_snapshot_node(id element, UIWindow *window, NSUInteger depth, NSUInteger *counter,
@@ -910,33 +954,10 @@ static NSDictionary *cub_snapshot_node(id element, UIWindow *window, NSUInteger 
         }
     }
 
-    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
-    dict[@"id"] = nodeID;
-    dict[@"role"] = role ?: @"UIView";
-    if (label.length > 0) {
-        dict[@"label"] = label;
-    }
-    if (valueStr.length > 0) {
-        dict[@"value"] = valueStr;
-    }
-    if (hint.length > 0) {
-        dict[@"hint"] = hint;
-    }
-    if (identifier.length > 0) {
-        dict[@"identifier"] = identifier;
-    }
-    dict[@"enabled"] = @(enabled);
-    dict[@"selected"] = @(selected);
-    dict[@"focused"] = @(focused);
-    dict[@"hidden"] = @(NO);
-    dict[@"alpha"] = @(cub_finite_double(alpha, 1.0));
-    dict[@"frame"] = cub_rect_dict(frameInWin);
-    dict[@"actions"] = actions;
-    dict[@"isInteractive"] = @(interactive);
-    dict[@"isListContainer"] = @(isList);
-    dict[@"isCanvas"] = @(isCanvas);
-    dict[@"children"] = childDicts;
-    return dict;
+    return cub_make_node_dict(
+        nodeID, role, label, valueStr, hint, identifier,
+        (cub_node_attrs_t){enabled, selected, focused, interactive, isList, isCanvas, alpha, frameInWin}, actions,
+        childDicts);
 }
 
 static NSDictionary *cub_handle_get_ui_tree(NSString *bundleID) {
@@ -960,22 +981,13 @@ static NSDictionary *cub_handle_get_ui_tree(NSString *bundleID) {
             rootNode = cub_snapshot_node(primary, primary, 0U, &counter, &hasInteractive, &sawCanvas, visited);
         }
         if (rootNode == nil) {
-            rootNode = @{
-                @"id" : @"br-root",
-                @"role" : @"win",
-                @"label" : bundleID ?: @"",
-                @"enabled" : @(YES),
-                @"selected" : @(NO),
-                @"focused" : @(NO),
-                @"hidden" : @(NO),
-                @"alpha" : @(1.0),
-                @"frame" : cub_rect_dict(CGRectMake(0.0, 0.0, (CGFloat)winW, (CGFloat)winH)),
-                @"actions" : @[],
-                @"isInteractive" : @(NO),
-                @"isListContainer" : @(NO),
-                @"isCanvas" : @(sawCanvas),
-                @"children" : @[]
-            };
+            NSMutableDictionary *fallbackRoot =
+                cub_make_node_dict(@"br-root", @"win", nil, nil, nil, nil,
+                                   (cub_node_attrs_t){YES, NO, NO, NO, NO, sawCanvas, 1.0,
+                                                      CGRectMake(0.0, 0.0, (CGFloat)winW, (CGFloat)winH)},
+                                   @[], @[]);
+            fallbackRoot[@"label"] = bundleID ?: @"";
+            rootNode = fallbackRoot;
         }
         BOOL canvasOnly = (sawCanvas && !hasInteractive);
         snapshot = @{
@@ -993,17 +1005,27 @@ static NSDictionary *cub_handle_get_ui_tree(NSString *bundleID) {
     if (!completed || snapshot == nil) {
         return cub_timeout_error_response();
     }
-    return @{@"ok" : @(YES), @"result" : snapshot};
+    return cub_ok_response(snapshot);
 }
 
 static NSInteger cub_dispatch_fake_touch_with_origin(Class fakeTouchCls, SEL sel, NSInteger touchID, CGPoint point,
                                                      UITouchPhase phase, UIWindow *window, CGPoint windowOrigin,
                                                      UIView *hitView);
 
+static void cub_async_send_touch_up_inside(UIControl *ctrl) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            if (ctrl.isEnabled) {
+                [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
+            }
+        }
+    });
+}
+
 static NSDictionary *cub_handle_activate_node(NSDictionary *params) {
     NSString *nodeID = params[@"nodeID"];
     if (![nodeID isKindOfClass:[NSString class]] || nodeID.length == 0) {
-        return @{@"ok" : @(NO), @"error" : @"Missing nodeID"};
+        return cub_err_response(@"Missing nodeID");
     }
     __block id targetObj = nil;
     __block BOOL dispatchAsyncControl = NO;
@@ -1039,22 +1061,12 @@ static NSDictionary *cub_handle_activate_node(NSDictionary *params) {
         return cub_timeout_error_response();
     }
     if (targetObj == nil) {
-        return @{@"ok" : @(NO), @"error" : @"Node unavailable or not activatable"};
+        return cub_err_response(@"Node unavailable or not activatable");
     }
 
     if (dispatchAsyncControl) {
-        UIControl *ctrl = (UIControl *)targetObj;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            @autoreleasepool {
-                if (ctrl.isEnabled) {
-                    [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
-                }
-            }
-        });
-        return @{
-            @"ok" : @(YES),
-            @"result" : @{@"activated" : @(YES), @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}
-        };
+        cub_async_send_touch_up_inside((UIControl *)targetObj);
+        return cub_ok_viewport_result(@"activated", @(YES), vpW, vpH);
     }
 
     if (canTryAccessibility) {
@@ -1065,13 +1077,7 @@ static NSDictionary *cub_handle_activate_node(NSDictionary *params) {
             if (!activated && [objRef isKindOfClass:[UIControl class]]) {
                 UIControl *ctrl = (UIControl *)objRef;
                 if (ctrl.isEnabled) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        @autoreleasepool {
-                            if (ctrl.isEnabled) {
-                                [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
-                            }
-                        }
-                    });
+                    cub_async_send_touch_up_inside(ctrl);
                     activated = YES;
                 }
             }
@@ -1080,10 +1086,7 @@ static NSDictionary *cub_handle_activate_node(NSDictionary *params) {
             return cub_timeout_error_response();
         }
         if (activated) {
-            return @{
-                @"ok" : @(YES),
-                @"result" : @{@"activated" : @(YES), @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}
-            };
+            return cub_ok_viewport_result(@"activated", @(YES), vpW, vpH);
         }
     }
 
@@ -1118,16 +1121,13 @@ static NSDictionary *cub_handle_activate_node(NSDictionary *params) {
                     usleep(35000);
                     (void)cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, tid, tapPoint, UITouchPhaseEnded,
                                                               tapWindow, tapOrigin, nil);
-                    return @{
-                        @"ok" : @(YES),
-                        @"result" : @{@"activated" : @(YES), @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}
-                    };
+                    return cub_ok_viewport_result(@"activated", @(YES), vpW, vpH);
                 }
             }
         }
     }
 
-    return @{@"ok" : @(NO), @"error" : @"Node unavailable or not activatable"};
+    return cub_err_response(@"Node unavailable or not activatable");
 }
 
 static NSDictionary *cub_handle_set_text(NSDictionary *params) {
@@ -1135,7 +1135,7 @@ static NSDictionary *cub_handle_set_text(NSDictionary *params) {
     NSString *text = [params[@"text"] isKindOfClass:[NSString class]] ? params[@"text"] : @"";
     BOOL clearFirst = cub_bool_from_obj(params[@"clear"], YES);
     if (![nodeID isKindOfClass:[NSString class]] || nodeID.length == 0) {
-        return @{@"ok" : @(NO), @"error" : @"Missing nodeID"};
+        return cub_err_response(@"Missing nodeID");
     }
     __block BOOL updated = NO;
     __block double vpW = 1280.0;
@@ -1185,9 +1185,9 @@ static NSDictionary *cub_handle_set_text(NSDictionary *params) {
         return cub_timeout_error_response();
     }
     if (!updated) {
-        return @{@"ok" : @(NO), @"error" : @"Target node is not text-editable"};
+        return cub_err_response(@"Target node is not text-editable");
     }
-    return @{@"ok" : @(YES), @"result" : @{@"updated" : @(YES), @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}};
+    return cub_ok_viewport_result(@"updated", @(YES), vpW, vpH);
 }
 
 static NSInteger cub_dispatch_fake_touch_with_origin(Class fakeTouchCls, SEL sel, NSInteger touchID, CGPoint point,
@@ -1202,18 +1202,13 @@ static NSDictionary *cub_handle_touch(NSDictionary *params) {
     Class fakeTouchCls = NSClassFromString(@"PTFakeMetaTouch");
     SEL touchSel = sel_registerName("fakeTouchId:AtPoint:withTouchPhase:inWindow:onView:");
     if (fakeTouchCls == Nil || ![fakeTouchCls respondsToSelector:touchSel]) {
-        return @{@"ok" : @(NO), @"error" : @"PTFakeMetaTouch runtime class unavailable"};
+        return cub_err_response(@"PTFakeMetaTouch runtime class unavailable");
     }
 
     NSString *gesture = [params[@"gesture"] isKindOfClass:[NSString class]] ? params[@"gesture"] : @"tap";
     double x = cub_double_from_obj(params[@"x"], 0.0, NULL);
     double y = cub_double_from_obj(params[@"y"], 0.0, NULL);
-    NSInteger durationMs = cub_integer_from_obj(params[@"durationMs"], 220);
-    if (durationMs < 20) {
-        durationMs = 20;
-    } else if (durationMs > 5000) {
-        durationMs = 5000;
-    }
+    NSInteger durationMs = cub_clamp_int(cub_integer_from_obj(params[@"durationMs"], 220), 20, 5000);
 
     __block UIWindow *window = nil;
     __block CGPoint winOrigin = CGPointZero;
@@ -1229,7 +1224,7 @@ static NSDictionary *cub_handle_touch(NSDictionary *params) {
         return cub_timeout_error_response();
     }
     if (window == nil) {
-        return @{@"ok" : @(NO), @"error" : @"No active UIWindow in target process"};
+        return cub_err_response(@"No active UIWindow in target process");
     }
 
     if ([gesture isEqualToString:@"tap"] || [gesture isEqualToString:@"long_press"]) {
@@ -1238,14 +1233,12 @@ static NSDictionary *cub_handle_touch(NSDictionary *params) {
         NSInteger tid = cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, -1, pt, UITouchPhaseBegan, window,
                                                             winOrigin, nil);
         if (tid < 0) {
-            return @{@"ok" : @(NO), @"error" : @"Failed to initiate touch"};
+            return cub_err_response(@"Failed to initiate touch");
         }
         usleep((useconds_t)(holdMs * 1000L));
         (void)cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, tid, pt, UITouchPhaseEnded, window, winOrigin,
                                                   nil);
-        return
-            @{@"ok" : @(YES),
-              @"result" : @{@"gesture" : gesture, @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}};
+        return cub_ok_viewport_result(@"gesture", gesture, vpW, vpH);
     }
 
     if ([gesture isEqualToString:@"swipe"] || [gesture isEqualToString:@"drag"]) {
@@ -1256,7 +1249,7 @@ static NSDictionary *cub_handle_touch(NSDictionary *params) {
         NSInteger tid = cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, -1, startPt, UITouchPhaseBegan,
                                                             window, winOrigin, nil);
         if (tid < 0) {
-            return @{@"ok" : @(NO), @"error" : @"Failed to start swipe/drag touch"};
+            return cub_err_response(@"Failed to start swipe/drag touch");
         }
         for (NSInteger step = 1; step < steps; step++) {
             usleep(16667);
@@ -1269,16 +1262,11 @@ static NSDictionary *cub_handle_touch(NSDictionary *params) {
         CGPoint endPt = CGPointMake((CGFloat)toX, (CGFloat)toY);
         (void)cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, tid, endPt, UITouchPhaseEnded, window,
                                                   winOrigin, nil);
-        return
-            @{@"ok" : @(YES),
-              @"result" : @{@"gesture" : gesture, @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}};
+        return cub_ok_viewport_result(@"gesture", gesture, vpW, vpH);
     }
 
     if ([gesture isEqualToString:@"pinch"]) {
-        double scale = cub_double_from_obj(params[@"scale"], 1.5, NULL);
-        if (scale <= 0.05) {
-            scale = 0.05;
-        }
+        double scale = MAX(0.05, cub_double_from_obj(params[@"scale"], 1.5, NULL));
         double startHalf = 80.0;
         double endHalf = startHalf * scale;
         NSInteger steps = MAX(6, (durationMs + 15) / 16);
@@ -1297,7 +1285,7 @@ static NSDictionary *cub_handle_touch(NSDictionary *params) {
                 (void)cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, tid2, p2Start, UITouchPhaseCancelled,
                                                           window, winOrigin, nil);
             }
-            return @{@"ok" : @(NO), @"error" : @"Failed to initiate two-finger pinch touch"};
+            return cub_err_response(@"Failed to initiate two-finger pinch touch");
         }
         for (NSInteger step = 1; step < steps; step++) {
             usleep(16667);
@@ -1317,37 +1305,24 @@ static NSDictionary *cub_handle_touch(NSDictionary *params) {
                                                   winOrigin, nil);
         (void)cub_dispatch_fake_touch_with_origin(fakeTouchCls, touchSel, tid2, p2End, UITouchPhaseEnded, window,
                                                   winOrigin, nil);
-        return @{
-            @"ok" : @(YES),
-            @"result" : @{@"gesture" : @"pinch", @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}
-        };
+        return cub_ok_viewport_result(@"gesture", @"pinch", vpW, vpH);
     }
 
-    return @{@"ok" : @(NO), @"error" : @"Unsupported touch gesture"};
+    return cub_err_response(@"Unsupported touch gesture");
 }
 
 static NSDictionary *cub_handle_screenshot(NSDictionary *params) {
-    NSInteger maxDim = cub_integer_from_obj(params[@"maxDim"], 768);
-    if (maxDim < 128) {
-        maxDim = 128;
-    } else if (maxDim > 2048) {
-        maxDim = 2048;
-    }
+    NSInteger maxDim = cub_clamp_int(cub_integer_from_obj(params[@"maxDim"], 768), 128, 2048);
     NSString *format =
         [params[@"format"] isKindOfClass:[NSString class]] ? [params[@"format"] lowercaseString] : @"jpeg";
-    double quality = cub_double_from_obj(params[@"quality"], 0.65, NULL);
-    if (quality < 0.2) {
-        quality = 0.2;
-    } else if (quality > 1.0) {
-        quality = 1.0;
-    }
+    double quality = cub_clamp_double(cub_double_from_obj(params[@"quality"], 0.65, NULL), 0.2, 1.0);
 
     BOOL hasClip = NO;
     CGRect parsedClip = CGRectZero;
     id clipRaw = params[@"clipRect"];
     if (clipRaw != nil && clipRaw != [NSNull null]) {
         if (![clipRaw isKindOfClass:[NSDictionary class]]) {
-            return @{@"ok" : @(NO), @"error" : @"Invalid clipRect"};
+            return cub_err_response(@"Invalid clipRect");
         }
         NSDictionary *clipDict = (NSDictionary *)clipRaw;
         BOOL xOK = NO;
@@ -1359,7 +1334,7 @@ static NSDictionary *cub_handle_screenshot(NSDictionary *params) {
         double cw = cub_double_from_obj(clipDict[@"w"], 0.0, &wOK);
         double ch = cub_double_from_obj(clipDict[@"h"], 0.0, &hOK);
         if (!xOK || !yOK || !wOK || !hOK || cw <= 0.0 || ch <= 0.0) {
-            return @{@"ok" : @(NO), @"error" : @"Invalid clipRect coordinates"};
+            return cub_err_response(@"Invalid clipRect coordinates");
         }
         hasClip = YES;
         parsedClip = CGRectMake((CGFloat)cx, (CGFloat)cy, (CGFloat)cw, (CGFloat)ch);
@@ -1455,19 +1430,16 @@ static NSDictionary *cub_handle_screenshot(NSDictionary *params) {
         return cub_timeout_error_response();
     }
     if (errMsg != nil) {
-        return @{@"ok" : @(NO), @"error" : errMsg};
+        return cub_err_response(errMsg);
     }
-    return @{
-        @"ok" : @(YES),
-        @"result" : @{
-            @"data" : b64 ?: @"",
-            @"mimeType" : mime ?: @"image/jpeg",
-            @"width" : @(outW),
-            @"height" : @(outH),
-            @"logicalWidth" : @(vpW),
-            @"logicalHeight" : @(vpH)
-        }
-    };
+    return cub_ok_response(@{
+        @"data" : b64 ?: @"",
+        @"mimeType" : mime ?: @"image/jpeg",
+        @"width" : @(outW),
+        @"height" : @(outH),
+        @"logicalWidth" : @(vpW),
+        @"logicalHeight" : @(vpH)
+    });
 }
 
 static void cub_collect_visible_webviews(UIView *root, Class wkWebCls, UIWindow *window,
@@ -1501,7 +1473,7 @@ static NSDictionary *cub_handle_get_web_dom(void) {
     Class wkWebCls = NSClassFromString(@"WKWebView");
     SEL evalSel = sel_registerName("evaluateJavaScript:completionHandler:");
     if (wkWebCls == Nil || ![wkWebCls instancesRespondToSelector:evalSel]) {
-        return @{@"ok" : @(YES), @"result" : @{@"nodes" : @[]}};
+        return cub_ok_response(@{@"nodes" : @[]});
     }
 
     __block NSMutableArray<NSDictionary *> *webViews = [NSMutableArray array];
@@ -1515,7 +1487,7 @@ static NSDictionary *cub_handle_get_web_dom(void) {
         }
     });
     if (!collected || webViews.count == 0) {
-        return @{@"ok" : @(YES), @"result" : @{@"nodes" : @[], @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}};
+        return cub_ok_viewport_result(@"nodes", @[], vpW, vpH);
     }
 
     NSString *js =
@@ -1632,31 +1604,16 @@ static NSDictionary *cub_handle_get_web_dom(void) {
             NSString *label = [d[@"label"] isKindOfClass:[NSString class]] ? d[@"label"] : @"";
             NSString *value = [d[@"value"] isKindOfClass:[NSString class]] ? d[@"value"] : @"";
             BOOL interactive = cub_bool_from_obj(d[@"interactive"], NO);
-            NSMutableDictionary *node = [NSMutableDictionary dictionary];
-            node[@"id"] = [NSString stringWithFormat:@"web-%lu", (unsigned long)counter];
-            node[@"role"] = role;
-            if (label.length > 0) {
-                node[@"label"] = label;
-            }
-            if (value.length > 0) {
-                node[@"value"] = value;
-            }
-            node[@"enabled"] = @(YES);
-            node[@"selected"] = @(NO);
-            node[@"focused"] = @(NO);
-            node[@"hidden"] = @(NO);
-            node[@"alpha"] = @(1.0);
-            node[@"frame"] = cub_rect_dict(CGRectMake((CGFloat)x, (CGFloat)y, (CGFloat)w, (CGFloat)h));
-            node[@"actions"] = interactive ? @[ @"tap" ] : @[];
-            node[@"isInteractive"] = @(interactive);
-            node[@"isListContainer"] = @(NO);
-            node[@"isCanvas"] = @(NO);
-            node[@"children"] = @[];
-            [allNodes addObject:node];
+            NSString *nodeID = [NSString stringWithFormat:@"web-%lu", (unsigned long)counter];
+            [allNodes addObject:cub_make_node_dict(
+                                    nodeID, role, label, value, nil, nil,
+                                    (cub_node_attrs_t){YES, NO, NO, interactive, NO, NO, 1.0,
+                                                       CGRectMake((CGFloat)x, (CGFloat)y, (CGFloat)w, (CGFloat)h)},
+                                    interactive ? @[ @"tap" ] : @[], @[])];
         }
     }
 
-    return @{@"ok" : @(YES), @"result" : @{@"nodes" : allNodes, @"logicalWidth" : @(vpW), @"logicalHeight" : @(vpH)}};
+    return cub_ok_viewport_result(@"nodes", allNodes, vpW, vpH);
 }
 
 static void cub_run_connection_loop(uint16_t port, NSString *token, NSString *bundleID) {
@@ -1670,7 +1627,7 @@ static void cub_run_connection_loop(uint16_t port, NSString *token, NSString *bu
     if (&change_fdguard_np != NULL) {
         guarded = (change_fdguard_np(fd, NULL, 0, &guard, CUB_FD_GUARD_FLAGS, NULL) == 0);
     }
-    cub_register_hidden_socket(fd, port);
+    cub_set_hidden_socket(fd, port, YES);
 
     int yes = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
@@ -1683,63 +1640,62 @@ static void cub_run_connection_loop(uint16_t port, NSString *token, NSString *bu
     addr.sin_port = htons(port);
     addr.sin_addr.s_addr = inet_addr("127.0.0.1");
 
-    if (connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        cub_close_bridge_fd(fd, port, guard, guarded);
-        return;
-    }
-
-    double logicalW = 1280.0;
-    double logicalH = 800.0;
-    cub_current_logical_size_safe(&logicalW, &logicalH);
-
-    NSDictionary *hello = @{
-        @"type" : @"hello",
-        @"token" : token,
-        @"bundleID" : bundleID,
-        @"pid" : @(getpid()),
-        @"logicalWidth" : @(logicalW),
-        @"logicalHeight" : @(logicalH)
-    };
-    if (!cub_send_json(fd, hello)) {
-        cub_close_bridge_fd(fd, port, guard, guarded);
-        return;
-    }
-
-    BOOL eof = NO;
-    NSDictionary *ack = cub_read_json(fd, &eof);
-    if (ack == nil || !cub_bool_from_obj(ack[@"ok"], NO)) {
-        cub_close_bridge_fd(fd, port, guard, guarded);
-        return;
-    }
-
-    while (true) {
-        BOOL loopEOF = NO;
-        NSDictionary *req = cub_read_json(fd, &loopEOF);
-        if (req == nil) {
+    do {
+        if (connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
             break;
         }
-        NSString *method = [req[@"method"] isKindOfClass:[NSString class]] ? req[@"method"] : @"";
-        NSDictionary *params = [req[@"params"] isKindOfClass:[NSDictionary class]] ? req[@"params"] : @{};
-        NSDictionary *resp = nil;
-        if ([method isEqualToString:@"get_ui_tree"]) {
-            resp = cub_handle_get_ui_tree(bundleID);
-        } else if ([method isEqualToString:@"activate_node"]) {
-            resp = cub_handle_activate_node(params);
-        } else if ([method isEqualToString:@"set_text"]) {
-            resp = cub_handle_set_text(params);
-        } else if ([method isEqualToString:@"touch"]) {
-            resp = cub_handle_touch(params);
-        } else if ([method isEqualToString:@"screenshot"]) {
-            resp = cub_handle_screenshot(params);
-        } else if ([method isEqualToString:@"get_web_dom"]) {
-            resp = cub_handle_get_web_dom();
-        } else {
-            resp = @{@"ok" : @(NO), @"error" : @"Unknown bridge method"};
-        }
-        if (!cub_send_json(fd, resp)) {
+
+        double logicalW = 1280.0;
+        double logicalH = 800.0;
+        cub_current_logical_size_safe(&logicalW, &logicalH);
+
+        NSDictionary *hello = @{
+            @"type" : @"hello",
+            @"token" : token,
+            @"bundleID" : bundleID,
+            @"pid" : @(getpid()),
+            @"logicalWidth" : @(logicalW),
+            @"logicalHeight" : @(logicalH)
+        };
+        if (!cub_send_json(fd, hello)) {
             break;
         }
-    }
+
+        BOOL eof = NO;
+        NSDictionary *ack = cub_read_json(fd, &eof);
+        if (ack == nil || !cub_bool_from_obj(ack[@"ok"], NO)) {
+            break;
+        }
+
+        while (true) {
+            BOOL loopEOF = NO;
+            NSDictionary *req = cub_read_json(fd, &loopEOF);
+            if (req == nil) {
+                break;
+            }
+            NSString *method = [req[@"method"] isKindOfClass:[NSString class]] ? req[@"method"] : @"";
+            NSDictionary *params = [req[@"params"] isKindOfClass:[NSDictionary class]] ? req[@"params"] : @{};
+            NSDictionary *resp = nil;
+            if ([method isEqualToString:@"get_ui_tree"]) {
+                resp = cub_handle_get_ui_tree(bundleID);
+            } else if ([method isEqualToString:@"activate_node"]) {
+                resp = cub_handle_activate_node(params);
+            } else if ([method isEqualToString:@"set_text"]) {
+                resp = cub_handle_set_text(params);
+            } else if ([method isEqualToString:@"touch"]) {
+                resp = cub_handle_touch(params);
+            } else if ([method isEqualToString:@"screenshot"]) {
+                resp = cub_handle_screenshot(params);
+            } else if ([method isEqualToString:@"get_web_dom"]) {
+                resp = cub_handle_get_web_dom();
+            } else {
+                resp = cub_err_response(@"Unknown bridge method");
+            }
+            if (!cub_send_json(fd, resp)) {
+                break;
+            }
+        }
+    } while (0);
 
     cub_close_bridge_fd(fd, port, guard, guarded);
 }
@@ -1758,90 +1714,75 @@ static void cub_record_observed_window(NSNotification *note) {
 
 __attribute__((constructor)) static void cub_bootstrap(void) {
     uint16_t port = 0;
+    char portBuf[16] = {0};
     char tokenBuf[128] = {0};
     char bundleBuf[256] = {0};
+    NSString *token = nil;
+    NSString *bundleID = nil;
 
-    typedef bool (*ConsumeBootstrapFn)(uint16_t *, char *, size_t, char *, size_t);
-    ConsumeBootstrapFn consumeFn = (ConsumeBootstrapFn)dlsym(RTLD_DEFAULT, "pt_consume_automation_bootstrap");
-    BOOL hasBootstrap = NO;
-    if (consumeFn != NULL) {
-        hasBootstrap = consumeFn(&port, tokenBuf, sizeof(tokenBuf), bundleBuf, sizeof(bundleBuf)) ? YES : NO;
-    }
+    do {
+        typedef bool (*ConsumeBootstrapFn)(uint16_t *, char *, size_t, char *, size_t);
+        ConsumeBootstrapFn consumeFn = (ConsumeBootstrapFn)dlsym(RTLD_DEFAULT, "pt_consume_automation_bootstrap");
+        BOOL hasBootstrap =
+            (consumeFn != NULL && consumeFn(&port, tokenBuf, sizeof(tokenBuf), bundleBuf, sizeof(bundleBuf)));
 
-    if (!hasBootstrap) {
-        const char *portRaw = getenv("MACOVER_AUTOMATION_PORT");
-        const char *tokenRaw = getenv("MACOVER_AUTOMATION_TOKEN");
-        const char *bundleRaw = getenv("MACOVER_AUTOMATION_BUNDLE_ID");
-        const char *safeRaw = getenv("PLAYTOOLS_SAFE_MODE");
+        if (!hasBootstrap) {
+            const char *portRaw = getenv("MACOVER_AUTOMATION_PORT");
+            const char *tokenRaw = getenv("MACOVER_AUTOMATION_TOKEN");
+            const char *bundleRaw = getenv("MACOVER_AUTOMATION_BUNDLE_ID");
+            if (portRaw != NULL) {
+                strlcpy(portBuf, portRaw, sizeof(portBuf));
+            }
+            if (tokenRaw != NULL) {
+                strlcpy(tokenBuf, tokenRaw, sizeof(tokenBuf));
+            }
+            if (bundleRaw != NULL) {
+                strlcpy(bundleBuf, bundleRaw, sizeof(bundleBuf));
+            }
+            unsetenv("MACOVER_AUTOMATION_PORT");
+            unsetenv("MACOVER_AUTOMATION_TOKEN");
+            unsetenv("MACOVER_AUTOMATION_BUNDLE_ID");
 
-        char portBuf[16] = {0};
-        if (portRaw != NULL) {
-            strlcpy(portBuf, portRaw, sizeof(portBuf));
+            const char *safeRaw = getenv("PLAYTOOLS_SAFE_MODE");
+            if ((safeRaw != NULL && strcmp(safeRaw, "1") == 0) || portBuf[0] == '\0' || tokenBuf[0] == '\0' ||
+                bundleBuf[0] == '\0') {
+                break;
+            }
+            char *endPtr = NULL;
+            long parsedPort = strtol(portBuf, &endPtr, 10);
+            if (endPtr == portBuf || *endPtr != '\0' || parsedPort <= 0 || parsedPort > 65535) {
+                break;
+            }
+            port = (uint16_t)parsedPort;
         }
-        if (tokenRaw != NULL) {
-            strlcpy(tokenBuf, tokenRaw, sizeof(tokenBuf));
-        }
-        if (bundleRaw != NULL) {
-            strlcpy(bundleBuf, bundleRaw, sizeof(bundleBuf));
+
+        const char *safeEnv = getenv("PLAYTOOLS_SAFE_MODE");
+        if ((safeEnv != NULL && strcmp(safeEnv, "1") == 0) || port == 0 || tokenBuf[0] == '\0' ||
+            bundleBuf[0] == '\0') {
+            break;
         }
 
-        unsetenv("MACOVER_AUTOMATION_PORT");
-        unsetenv("MACOVER_AUTOMATION_TOKEN");
-        unsetenv("MACOVER_AUTOMATION_BUNDLE_ID");
+        token = [NSString stringWithUTF8String:tokenBuf];
+        bundleID = [NSString stringWithUTF8String:bundleBuf];
+    } while (0);
 
-        if (safeRaw != NULL && strcmp(safeRaw, "1") == 0) {
-            cub_secure_zero_bytes(portBuf, sizeof(portBuf));
-            cub_secure_zero_bytes(tokenBuf, sizeof(tokenBuf));
-            cub_secure_zero_bytes(bundleBuf, sizeof(bundleBuf));
-            return;
-        }
-        if (portBuf[0] == '\0' || tokenBuf[0] == '\0' || bundleBuf[0] == '\0') {
-            cub_secure_zero_bytes(portBuf, sizeof(portBuf));
-            cub_secure_zero_bytes(tokenBuf, sizeof(tokenBuf));
-            cub_secure_zero_bytes(bundleBuf, sizeof(bundleBuf));
-            return;
-        }
-        char *endPtr = NULL;
-        long parsedPort = strtol(portBuf, &endPtr, 10);
-        if (endPtr == portBuf || *endPtr != '\0' || parsedPort <= 0 || parsedPort > 65535) {
-            cub_secure_zero_bytes(portBuf, sizeof(portBuf));
-            cub_secure_zero_bytes(tokenBuf, sizeof(tokenBuf));
-            cub_secure_zero_bytes(bundleBuf, sizeof(bundleBuf));
-            return;
-        }
-        cub_secure_zero_bytes(portBuf, sizeof(portBuf));
-        port = (uint16_t)parsedPort;
-    }
-
-    const char *safeEnv = getenv("PLAYTOOLS_SAFE_MODE");
-    if (safeEnv != NULL && strcmp(safeEnv, "1") == 0) {
-        cub_secure_zero_bytes(tokenBuf, sizeof(tokenBuf));
-        cub_secure_zero_bytes(bundleBuf, sizeof(bundleBuf));
-        return;
-    }
-    if (port == 0 || tokenBuf[0] == '\0' || bundleBuf[0] == '\0') {
-        cub_secure_zero_bytes(tokenBuf, sizeof(tokenBuf));
-        cub_secure_zero_bytes(bundleBuf, sizeof(bundleBuf));
-        return;
-    }
-
-    NSString *token = [NSString stringWithUTF8String:tokenBuf];
-    NSString *bundleID = [NSString stringWithUTF8String:bundleBuf];
+    cub_secure_zero_bytes(portBuf, sizeof(portBuf));
     cub_secure_zero_bytes(tokenBuf, sizeof(tokenBuf));
     cub_secure_zero_bytes(bundleBuf, sizeof(bundleBuf));
+
     if (token.length == 0 || bundleID.length == 0) {
         return;
     }
 
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
-    s_cub_win_visible_obs = [center addObserverForName:UIWindowDidBecomeVisibleNotification
-                                                object:nil
-                                                 queue:[NSOperationQueue mainQueue]
-                                            usingBlock:^(NSNotification *note) { cub_record_observed_window(note); }];
-    s_cub_win_key_obs = [center addObserverForName:UIWindowDidBecomeKeyNotification
-                                            object:nil
-                                             queue:[NSOperationQueue mainQueue]
-                                        usingBlock:^(NSNotification *note) { cub_record_observed_window(note); }];
+    s_cub_win_observers = [NSMutableArray array];
+    for (NSNotificationName name in @[ UIWindowDidBecomeVisibleNotification, UIWindowDidBecomeKeyNotification ]) {
+        [s_cub_win_observers
+            addObject:[center addObserverForName:name
+                                          object:nil
+                                           queue:[NSOperationQueue mainQueue]
+                                      usingBlock:^(NSNotification *note) { cub_record_observed_window(note); }]];
+    }
 
     s_cub_io_queue = dispatch_queue_create("com.apple.uikit.axbridge", DISPATCH_QUEUE_SERIAL);
     dispatch_async(s_cub_io_queue, ^{

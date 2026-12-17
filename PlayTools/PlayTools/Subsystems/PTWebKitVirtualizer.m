@@ -109,21 +109,109 @@ static inline BOOL ps_vfile_claim_state_done(PSVFileTaskState *state) {
     return wasActive;
 }
 
-static void ps_vfile_fail_on_main(id urlSchemeTask, PSVFileTaskState *state, NSError *err) {
+static inline void ps_vfile_clear_task_state(id task) {
+    if (task != nil) {
+        objc_setAssociatedObject(task, &kPSVFileTaskStateAssocKey, nil, OBJC_ASSOCIATION_RETAIN);
+    }
+}
+
+static inline void ps_vfile_send_obj(id task, SEL sel, id arg) {
+    if ([task respondsToSelector:sel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(task, sel, arg);
+    }
+}
+
+static inline void ps_vfile_send_void(id task, SEL sel) {
+    if ([task respondsToSelector:sel]) {
+        ((void (*)(id, SEL))objc_msgSend)(task, sel);
+    }
+}
+
+static void ps_vfile_fail_now(id urlSchemeTask, PSVFileTaskState *state, NSInteger urlErrCode) {
+    if (!ps_vfile_claim_state_done(state)) {
+        return;
+    }
+    ps_vfile_clear_task_state(urlSchemeTask);
+    @try {
+        NSError *err = [NSError errorWithDomain:NSURLErrorDomain code:urlErrCode userInfo:nil];
+        ps_vfile_send_obj(urlSchemeTask, @selector(didFailWithError:), err);
+    } @catch (NSException *exception) {
+        (void)exception;
+    }
+}
+
+static void ps_vfile_fail_on_main(id urlSchemeTask, PSVFileTaskState *state, NSInteger urlErrCode) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!ps_vfile_claim_state_done(state)) {
+        ps_vfile_fail_now(urlSchemeTask, state, urlErrCode);
+    });
+}
+
+static void ps_vfile_deliver_single_on_main(id urlSchemeTask, PSVFileTaskState *state, NSURLResponse *resp, NSData *singleData) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!ps_vfile_is_state_active(state)) {
             return;
         }
-        objc_setAssociatedObject(urlSchemeTask, &kPSVFileTaskStateAssocKey, nil, OBJC_ASSOCIATION_RETAIN);
         @try {
-            SEL failSel = @selector(didFailWithError:);
-            if ([urlSchemeTask respondsToSelector:failSel]) {
-                ((void (*)(id, SEL, NSError *))objc_msgSend)(urlSchemeTask, failSel, err);
+            ps_vfile_send_obj(urlSchemeTask, @selector(didReceiveResponse:), resp);
+            if (singleData != nil && ps_vfile_is_state_active(state)) {
+                ps_vfile_send_obj(urlSchemeTask, @selector(didReceiveData:), singleData);
+            }
+            if (ps_vfile_claim_state_done(state)) {
+                ps_vfile_clear_task_state(urlSchemeTask);
+                ps_vfile_send_void(urlSchemeTask, @selector(didFinish));
             }
         } @catch (NSException *exception) {
+            ps_vfile_claim_state_done(state);
+            ps_vfile_clear_task_state(urlSchemeTask);
             (void)exception;
         }
     });
+}
+
+static inline id ps_wk_obj_get(id obj, SEL sel) {
+    return (obj != nil && [obj respondsToSelector:sel])
+        ? ((id (*)(id, SEL))objc_msgSend)(obj, sel)
+        : nil;
+}
+
+static inline id ps_wk_ucc_for_cfg(id cfg) {
+    return ps_wk_obj_get(cfg, NSSelectorFromString(@"userContentController"));
+}
+
+static inline id ps_wk_ucc_for_webview(id webView) {
+    return ps_wk_ucc_for_cfg(ps_wk_obj_get(webView, @selector(configuration)));
+}
+
+static inline NSString *ps_wk_user_script_source(id script) {
+    id src = ps_wk_obj_get(script, NSSelectorFromString(@"source"));
+    return [src isKindOfClass:[NSString class]] ? (NSString *)src : nil;
+}
+
+static inline NSString *ps_trimmed_lowercase(NSString *str) {
+    return str.length > 0
+        ? [[str stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString]
+        : @"";
+}
+
+static inline BOOL ps_lower_has_vfile_or_file_prefix(NSString *lower) {
+    return ([lower hasPrefix:@"file:"] || [lower hasPrefix:@"pt-vfile:"]);
+}
+
+static NSMutableDictionary<NSString *, NSString *> *ps_vfile_make_headers(NSString *contentType, BOOL allowOrigin) {
+    NSMutableDictionary<NSString *, NSString *> *headers = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"Cache-Control": @"no-cache",
+        @"Access-Control-Allow-Methods": @"GET, HEAD, OPTIONS",
+        @"Access-Control-Allow-Headers": @"*",
+        @"Access-Control-Expose-Headers": @"Content-Length, Content-Range, Accept-Ranges"
+    }];
+    if (contentType != nil) {
+        headers[@"Content-Type"] = contentType;
+        headers[@"Accept-Ranges"] = @"bytes";
+    }
+    if (allowOrigin) {
+        headers[@"Access-Control-Allow-Origin"] = @"*";
+    }
+    return headers;
 }
 
 static NSOperationQueue *ps_vfile_operation_queue(void) {
@@ -242,6 +330,25 @@ static NSString *ps_record_wk_canon_container_root(NSString *realRoot) {
     return canon;
 }
 
+static NSString *ps_resolve_real_home_path(void) {
+    const char *vh = pt_get_virtual_home_cstr();
+    if (vh == NULL || vh[0] != '/') {
+        return nil;
+    }
+    NSString *vHome = [NSString stringWithUTF8String:vh];
+    NSString *rHome = ps_resolve_virtual_nsstring_path(vHome);
+    return (rHome.length > 0 && ![rHome isEqualToString:vHome]) ? rHome : nil;
+}
+
+static NSString *ps_resolve_real_root_for_virtual_path(NSString *virtPath) {
+    NSString *virtRoot = ps_extract_virtual_container_root(virtPath);
+    if (virtRoot.length == 0) {
+        return nil;
+    }
+    NSString *realRoot = ps_resolve_virtual_nsstring_path(virtRoot);
+    return (realRoot.length > 0 && ![realRoot isEqualToString:virtRoot]) ? realRoot : nil;
+}
+
 static void ps_seed_wk_canon_container_roots(void) {
     os_unfair_lock_lock(&s_wkCanonRootsLock);
     BOOL needData = !s_wkDataRootSeeded;
@@ -249,16 +356,12 @@ static void ps_seed_wk_canon_container_roots(void) {
     os_unfair_lock_unlock(&s_wkCanonRootsLock);
 
     if (needData) {
-        const char *vh = pt_get_virtual_home_cstr();
-        if (vh != NULL && vh[0] == '/') {
-            NSString *vHome = [NSString stringWithUTF8String:vh];
-            NSString *rHome = ps_resolve_virtual_nsstring_path(vHome);
-            if (rHome.length > 0 && ![rHome isEqualToString:vHome]) {
-                ps_record_wk_canon_container_root(rHome);
-                os_unfair_lock_lock(&s_wkCanonRootsLock);
-                s_wkDataRootSeeded = YES;
-                os_unfair_lock_unlock(&s_wkCanonRootsLock);
-            }
+        NSString *rHome = ps_resolve_real_home_path();
+        if (rHome.length > 0) {
+            ps_record_wk_canon_container_root(rHome);
+            os_unfair_lock_lock(&s_wkCanonRootsLock);
+            s_wkDataRootSeeded = YES;
+            os_unfair_lock_unlock(&s_wkCanonRootsLock);
         }
     }
     if (needBundle) {
@@ -287,28 +390,19 @@ static NSString *ps_canonical_container_real_path_from_url(NSURL *url) {
     }
 
     NSString *preVirt = (preCanonPath.length > 0) ? ps_virtualize_nsstring_path_for_app(preCanonPath, YES) : nil;
-    BOOL mappedBefore = (preVirt.length > 0 && ps_is_virtual_container_nsstring(preVirt));
-    if (mappedBefore) {
-        NSString *virtRoot = ps_extract_virtual_container_root(preVirt);
-        if (virtRoot.length > 0) {
-            NSString *realRoot = ps_resolve_virtual_nsstring_path(virtRoot);
-            NSString *canonRoot = (realRoot.length > 0 && ![realRoot isEqualToString:virtRoot])
-                ? ps_record_wk_canon_container_root(realRoot)
-                : nil;
-            if (canonRoot.length > 0 && ps_real_path_matches_or_under(realPath, canonRoot, YES)) {
-                return realPath;
-            }
+    if (preVirt.length > 0 && ps_is_virtual_container_nsstring(preVirt)) {
+        NSString *realRoot = ps_resolve_real_root_for_virtual_path(preVirt);
+        NSString *canonRoot = realRoot.length > 0 ? ps_record_wk_canon_container_root(realRoot) : nil;
+        if (canonRoot.length > 0 && ps_real_path_matches_or_under(realPath, canonRoot, YES)) {
+            return realPath;
         }
     }
 
     NSString *postVirt = ps_virtualize_nsstring_path_for_app(realPath, YES);
     if (postVirt.length > 0 && ps_is_virtual_container_nsstring(postVirt)) {
-        NSString *virtRoot = ps_extract_virtual_container_root(postVirt);
-        if (virtRoot.length > 0) {
-            NSString *realRoot = ps_resolve_virtual_nsstring_path(virtRoot);
-            if (realRoot.length > 0 && ![realRoot isEqualToString:virtRoot]) {
-                ps_record_wk_canon_container_root(realRoot);
-            }
+        NSString *realRoot = ps_resolve_real_root_for_virtual_path(postVirt);
+        if (realRoot.length > 0) {
+            ps_record_wk_canon_container_root(realRoot);
         }
         return realPath;
     }
@@ -440,23 +534,19 @@ static BOOL ps_verify_wk_initiator_on_main(id webView, id urlSchemeTask, NSURLRe
             return NO;
         }
     }
-    NSString *originHdr = [req valueForHTTPHeaderField:@"Origin"];
-    if (originHdr.length > 0) {
-        NSString *lo = [[originHdr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    NSString *lo = ps_trimmed_lowercase([req valueForHTTPHeaderField:@"Origin"]);
+    if (lo.length > 0) {
         if ([lo isEqualToString:@"null"]) {
             if (!isMainFrame) {
                 return NO;
             }
-        } else if (![lo hasPrefix:@"file:"] && ![lo hasPrefix:@"pt-vfile:"]) {
+        } else if (!ps_lower_has_vfile_or_file_prefix(lo)) {
             return NO;
         }
     }
-    NSString *refererHdr = [req valueForHTTPHeaderField:@"Referer"];
-    if (refererHdr.length > 0) {
-        NSString *lr = [[refererHdr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
-        if (![lr hasPrefix:@"file:"] && ![lr hasPrefix:@"pt-vfile:"]) {
-            return NO;
-        }
+    NSString *lr = ps_trimmed_lowercase([req valueForHTTPHeaderField:@"Referer"]);
+    if (lr.length > 0 && !ps_lower_has_vfile_or_file_prefix(lr)) {
+        return NO;
     }
     return YES;
 }
@@ -472,26 +562,10 @@ __attribute__((visibility("hidden")))
         return;
     }
     PSVFileTaskState *state = ps_vfile_track_task_start(urlSchemeTask);
-    SEL reqSel = @selector(request);
-    NSURLRequest *req = [urlSchemeTask respondsToSelector:reqSel]
-        ? ((NSURLRequest *(*)(id, SEL))objc_msgSend)(urlSchemeTask, reqSel)
-        : nil;
+    NSURLRequest *req = ps_wk_obj_get(urlSchemeTask, @selector(request));
     PSVirtualFileReadScope *scope = ps_get_wkwebview_read_scope(webView);
     if (!ps_verify_wk_initiator_on_main(webView, urlSchemeTask, req, scope)) {
-        if (ps_vfile_claim_state_done(state)) {
-            objc_setAssociatedObject(urlSchemeTask, &kPSVFileTaskStateAssocKey, nil, OBJC_ASSOCIATION_RETAIN);
-            @try {
-                NSError *permErr = [NSError errorWithDomain:NSURLErrorDomain
-                                                       code:NSURLErrorNoPermissionsToReadFile
-                                                   userInfo:nil];
-                SEL failSel = @selector(didFailWithError:);
-                if ([urlSchemeTask respondsToSelector:failSel]) {
-                    ((void (*)(id, SEL, NSError *))objc_msgSend)(urlSchemeTask, failSel, permErr);
-                }
-            } @catch (NSException *exception) {
-                (void)exception;
-            }
-        }
+        ps_vfile_fail_now(urlSchemeTask, state, NSURLErrorNoPermissionsToReadFile);
         return;
     }
     NSURL *reqURL = req.URL;
@@ -508,17 +582,17 @@ __attribute__((visibility("hidden")))
         int fd = -1;
         uint8_t *buf = NULL;
         @try {
-            NSError *failErr = nil;
+            NSInteger failCode = 0;
             NSString *realPath = nil;
 
             do {
                 if (reqURL == nil || [reqURL.scheme caseInsensitiveCompare:@"pt-vfile"] != NSOrderedSame) {
-                    failErr = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorBadURL userInfo:nil];
+                    failCode = NSURLErrorBadURL;
                     break;
                 }
                 NSURLComponents *comp = [NSURLComponents componentsWithURL:reqURL resolvingAgainstBaseURL:NO];
                 if (comp == nil) {
-                    failErr = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorBadURL userInfo:nil];
+                    failCode = NSURLErrorBadURL;
                     break;
                 }
                 comp.scheme = @"file";
@@ -526,19 +600,19 @@ __attribute__((visibility("hidden")))
                 NSURL *virtFileURL = comp.URL;
                 NSString *virtPath = (virtFileURL != nil && [virtFileURL isFileURL]) ? virtFileURL.path : nil;
                 if (virtPath.length == 0 || !ps_is_virtual_container_nsstring(virtPath)) {
-                    failErr = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorFileDoesNotExist userInfo:nil];
+                    failCode = NSURLErrorFileDoesNotExist;
                     break;
                 }
                 realPath = ps_canonical_container_real_path_from_url(virtFileURL);
                 if (!ps_real_path_is_allowed_by_scope(realPath, scope)) {
-                    failErr = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNoPermissionsToReadFile userInfo:nil];
+                    failCode = NSURLErrorNoPermissionsToReadFile;
                     break;
                 }
             } while (0);
 
-            if (failErr != nil) {
+            if (failCode != 0) {
                 pt_shield_hit(PT_SHIELD_WK_SANDBOX_BLOCKED);
-                ps_vfile_fail_on_main(urlSchemeTask, state, failErr);
+                ps_vfile_fail_on_main(urlSchemeTask, state, failCode);
                 return;
             }
             pt_shield_hit(PT_SHIELD_WK_VFILE_SERVED);
@@ -547,55 +621,22 @@ __attribute__((visibility("hidden")))
                 return;
             }
 
-            NSString *lowerOrigin = originHeader
-                ? [[originHeader stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString]
-                : @"";
+            NSString *lowerOrigin = ps_trimmed_lowercase(originHeader);
             BOOL allowOrigin = (lowerOrigin.length > 0 &&
                                 ![lowerOrigin isEqualToString:@"null"] &&
-                                ([lowerOrigin hasPrefix:@"file:"] ||
-                                 [lowerOrigin hasPrefix:@"pt-vfile:"]));
+                                ps_lower_has_vfile_or_file_prefix(lowerOrigin));
 
             if (isOptions) {
-                NSMutableDictionary<NSString *, NSString *> *optHeaders = [NSMutableDictionary dictionaryWithDictionary:@{
-                    @"Cache-Control": @"no-cache",
-                    @"Access-Control-Allow-Methods": @"GET, HEAD, OPTIONS",
-                    @"Access-Control-Allow-Headers": @"*",
-                    @"Access-Control-Expose-Headers": @"Content-Length, Content-Range, Accept-Ranges"
-                }];
-                if (allowOrigin) {
-                    optHeaders[@"Access-Control-Allow-Origin"] = @"*";
-                }
+                NSMutableDictionary<NSString *, NSString *> *optHeaders = ps_vfile_make_headers(nil, allowOrigin);
                 NSHTTPURLResponse *optResp = [[NSHTTPURLResponse alloc] initWithURL:reqURL
                                                                          statusCode:204
                                                                         HTTPVersion:@"HTTP/1.1"
                                                                        headerFields:optHeaders];
                 if (optResp == nil) {
-                    ps_vfile_fail_on_main(urlSchemeTask, state,
-                                          [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotOpenFile userInfo:nil]);
+                    ps_vfile_fail_on_main(urlSchemeTask, state, NSURLErrorCannotOpenFile);
                     return;
                 }
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (!ps_vfile_is_state_active(state)) {
-                        return;
-                    }
-                    @try {
-                        SEL respSel = @selector(didReceiveResponse:);
-                        if ([urlSchemeTask respondsToSelector:respSel]) {
-                            ((void (*)(id, SEL, NSURLResponse *))objc_msgSend)(urlSchemeTask, respSel, optResp);
-                        }
-                        if (ps_vfile_claim_state_done(state)) {
-                            objc_setAssociatedObject(urlSchemeTask, &kPSVFileTaskStateAssocKey, nil, OBJC_ASSOCIATION_RETAIN);
-                            SEL finSel = @selector(didFinish);
-                            if ([urlSchemeTask respondsToSelector:finSel]) {
-                                ((void (*)(id, SEL))objc_msgSend)(urlSchemeTask, finSel);
-                            }
-                        }
-                    } @catch (NSException *exception) {
-                        ps_vfile_claim_state_done(state);
-                        objc_setAssociatedObject(urlSchemeTask, &kPSVFileTaskStateAssocKey, nil, OBJC_ASSOCIATION_RETAIN);
-                        (void)exception;
-                    }
-                });
+                ps_vfile_deliver_single_on_main(urlSchemeTask, state, optResp, nil);
                 return;
             }
 
@@ -608,8 +649,7 @@ __attribute__((visibility("hidden")))
                 } else if (errNo == EACCES || errNo == EPERM) {
                     urlErrCode = NSURLErrorNoPermissionsToReadFile;
                 }
-                ps_vfile_fail_on_main(urlSchemeTask, state,
-                                      [NSError errorWithDomain:NSURLErrorDomain code:urlErrCode userInfo:nil]);
+                ps_vfile_fail_on_main(urlSchemeTask, state, urlErrCode);
                 return;
             }
 
@@ -617,8 +657,7 @@ __attribute__((visibility("hidden")))
             if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode) || !S_ISREG(st.st_mode) || st.st_size < 0) {
                 close(fd);
                 fd = -1;
-                ps_vfile_fail_on_main(urlSchemeTask, state,
-                                      [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorFileDoesNotExist userInfo:nil]);
+                ps_vfile_fail_on_main(urlSchemeTask, state, NSURLErrorFileDoesNotExist);
                 return;
             }
 
@@ -628,17 +667,8 @@ __attribute__((visibility("hidden")))
             uint64_t endByte = (totalLen > 0) ? (totalLen - 1ULL) : 0ULL;
             uint64_t contentLength = totalLen;
 
-            NSMutableDictionary<NSString *, NSString *> *headers = [NSMutableDictionary dictionaryWithDictionary:@{
-                @"Content-Type": ps_guess_mime_type_for_path(realPath),
-                @"Accept-Ranges": @"bytes",
-                @"Cache-Control": @"no-cache",
-                @"Access-Control-Allow-Methods": @"GET, HEAD, OPTIONS",
-                @"Access-Control-Allow-Headers": @"*",
-                @"Access-Control-Expose-Headers": @"Content-Length, Content-Range, Accept-Ranges"
-            }];
-            if (allowOrigin) {
-                headers[@"Access-Control-Allow-Origin"] = @"*";
-            }
+            NSMutableDictionary<NSString *, NSString *> *headers =
+                ps_vfile_make_headers(ps_guess_mime_type_for_path(realPath), allowOrigin);
 
             NSString *trimmedRange = rangeHeader
                 ? [rangeHeader stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
@@ -720,8 +750,7 @@ __attribute__((visibility("hidden")))
                                                                      HTTPVersion:@"HTTP/1.1"
                                                                     headerFields:headers];
             if (httpResp == nil) {
-                ps_vfile_fail_on_main(urlSchemeTask, state,
-                                      [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotOpenFile userInfo:nil]);
+                ps_vfile_fail_on_main(urlSchemeTask, state, NSURLErrorCannotOpenFile);
                 return;
             }
 
@@ -732,8 +761,7 @@ __attribute__((visibility("hidden")))
                     size_t targetBytes = (size_t)contentLength;
                     buf = (uint8_t *)malloc(targetBytes);
                     if (buf == NULL) {
-                        ps_vfile_fail_on_main(urlSchemeTask, state,
-                                              [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotOpenFile userInfo:nil]);
+                        ps_vfile_fail_on_main(urlSchemeTask, state, NSURLErrorCannotOpenFile);
                         return;
                     }
                     size_t filled = 0;
@@ -747,8 +775,7 @@ __attribute__((visibility("hidden")))
                             continue;
                         }
                         if (nread <= 0) {
-                            ps_vfile_fail_on_main(urlSchemeTask, state,
-                                                  [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotOpenFile userInfo:nil]);
+                            ps_vfile_fail_on_main(urlSchemeTask, state, NSURLErrorCannotOpenFile);
                             return;
                         }
                         filled += (size_t)nread;
@@ -759,41 +786,13 @@ __attribute__((visibility("hidden")))
                 close(fd);
                 fd = -1;
 
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (!ps_vfile_is_state_active(state)) {
-                        return;
-                    }
-                    @try {
-                        SEL respSel = @selector(didReceiveResponse:);
-                        if ([urlSchemeTask respondsToSelector:respSel]) {
-                            ((void (*)(id, SEL, NSURLResponse *))objc_msgSend)(urlSchemeTask, respSel, httpResp);
-                        }
-                        if (singleData != nil && ps_vfile_is_state_active(state)) {
-                            SEL dataSel = @selector(didReceiveData:);
-                            if ([urlSchemeTask respondsToSelector:dataSel]) {
-                                ((void (*)(id, SEL, NSData *))objc_msgSend)(urlSchemeTask, dataSel, singleData);
-                            }
-                        }
-                        if (ps_vfile_claim_state_done(state)) {
-                            objc_setAssociatedObject(urlSchemeTask, &kPSVFileTaskStateAssocKey, nil, OBJC_ASSOCIATION_RETAIN);
-                            SEL finSel = @selector(didFinish);
-                            if ([urlSchemeTask respondsToSelector:finSel]) {
-                                ((void (*)(id, SEL))objc_msgSend)(urlSchemeTask, finSel);
-                            }
-                        }
-                    } @catch (NSException *exception) {
-                        ps_vfile_claim_state_done(state);
-                        objc_setAssociatedObject(urlSchemeTask, &kPSVFileTaskStateAssocKey, nil, OBJC_ASSOCIATION_RETAIN);
-                        (void)exception;
-                    }
-                });
+                ps_vfile_deliver_single_on_main(urlSchemeTask, state, httpResp, singleData);
                 return;
             }
 
             buf = (uint8_t *)malloc(kPSVFileChunkBytes);
             if (buf == NULL) {
-                ps_vfile_fail_on_main(urlSchemeTask, state,
-                                      [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotOpenFile userInfo:nil]);
+                ps_vfile_fail_on_main(urlSchemeTask, state, NSURLErrorCannotOpenFile);
                 return;
             }
 
@@ -802,13 +801,10 @@ __attribute__((visibility("hidden")))
                     return;
                 }
                 @try {
-                    SEL respSel = @selector(didReceiveResponse:);
-                    if ([urlSchemeTask respondsToSelector:respSel]) {
-                        ((void (*)(id, SEL, NSURLResponse *))objc_msgSend)(urlSchemeTask, respSel, httpResp);
-                    }
+                    ps_vfile_send_obj(urlSchemeTask, @selector(didReceiveResponse:), httpResp);
                 } @catch (NSException *exception) {
                     ps_vfile_claim_state_done(state);
-                    objc_setAssociatedObject(urlSchemeTask, &kPSVFileTaskStateAssocKey, nil, OBJC_ASSOCIATION_RETAIN);
+                    ps_vfile_clear_task_state(urlSchemeTask);
                     (void)exception;
                 }
             });
@@ -826,8 +822,7 @@ __attribute__((visibility("hidden")))
                 } while (nread < 0 && errno == EINTR);
 
                 if (nread <= 0) {
-                    ps_vfile_fail_on_main(urlSchemeTask, state,
-                                          [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotOpenFile userInfo:nil]);
+                    ps_vfile_fail_on_main(urlSchemeTask, state, NSURLErrorCannotOpenFile);
                     return;
                 }
 
@@ -836,13 +831,10 @@ __attribute__((visibility("hidden")))
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (ps_vfile_is_state_active(state)) {
                             @try {
-                                SEL dataSel = @selector(didReceiveData:);
-                                if ([urlSchemeTask respondsToSelector:dataSel]) {
-                                    ((void (*)(id, SEL, NSData *))objc_msgSend)(urlSchemeTask, dataSel, chunkData);
-                                }
+                                ps_vfile_send_obj(urlSchemeTask, @selector(didReceiveData:), chunkData);
                             } @catch (NSException *exception) {
                                 ps_vfile_claim_state_done(state);
-                                objc_setAssociatedObject(urlSchemeTask, &kPSVFileTaskStateAssocKey, nil, OBJC_ASSOCIATION_RETAIN);
+                                ps_vfile_clear_task_state(urlSchemeTask);
                                 (void)exception;
                             }
                         }
@@ -867,12 +859,9 @@ __attribute__((visibility("hidden")))
                 if (!ps_vfile_claim_state_done(state)) {
                     return;
                 }
-                objc_setAssociatedObject(urlSchemeTask, &kPSVFileTaskStateAssocKey, nil, OBJC_ASSOCIATION_RETAIN);
+                ps_vfile_clear_task_state(urlSchemeTask);
                 @try {
-                    SEL finSel = @selector(didFinish);
-                    if ([urlSchemeTask respondsToSelector:finSel]) {
-                        ((void (*)(id, SEL))objc_msgSend)(urlSchemeTask, finSel);
-                    }
+                    ps_vfile_send_void(urlSchemeTask, @selector(didFinish));
                 } @catch (NSException *exception) {
                     (void)exception;
                 }
@@ -1165,11 +1154,7 @@ static void ps_get_cached_wk_env(NSString **outSource, id *outScript) {
     s_cachedWKEnvCompat13 = compat13;
     s_cachedWKEnvMaxAppleFam = maxAppleFam;
     s_cachedWKEnvSource = built;
-    if (builtScript != nil) {
-        s_cachedWKEnvScript = builtScript;
-    } else {
-        s_cachedWKEnvScript = nil;
-    }
+    s_cachedWKEnvScript = builtScript;
     os_unfair_lock_unlock(&s_wkEnvCacheLock);
 
     if (outSource) *outSource = built;
@@ -1264,10 +1249,18 @@ static id ps_wk_user_script_content_world(id script) {
     if (![script respondsToSelector:cwSel]) {
         cwSel = NSSelectorFromString(@"_contentWorld");
     }
-    if ([script respondsToSelector:cwSel]) {
-        return ((id (*)(id, SEL))objc_msgSend)(script, cwSel);
+    return [script respondsToSelector:cwSel]
+        ? ((id (*)(id, SEL))objc_msgSend)(script, cwSel)
+        : nil;
+}
+
+static BOOL ps_wk_script_is_geo_in_world(id script, id contentWorld, BOOL targetIsPage) {
+    NSString *src = ps_wk_user_script_source(script);
+    if (src == nil || ![src hasPrefix:kPSWKGeoScriptMarker]) {
+        return NO;
     }
-    return nil;
+    id sw = ps_wk_user_script_content_world(script);
+    return targetIsPage ? ps_is_wk_page_content_world(sw) : (sw == contentWorld);
 }
 
 static NSString *ps_build_current_wk_geo_js(NSString **outKey) {
@@ -1302,24 +1295,15 @@ static void ps_sync_wk_geo_script_to_ucc(id ucc, id contentWorld) {
     SEL scriptsSel = [ucc respondsToSelector:@selector(pm_wk_userScripts)]
         ? @selector(pm_wk_userScripts)
         : NSSelectorFromString(@"userScripts");
-    SEL srcSel = NSSelectorFromString(@"source");
     SEL origRemoveSel = @selector(pm_wk_removeAllUserScripts);
 
     @synchronized (ucc) {
-        NSArray *existing = [ucc respondsToSelector:scriptsSel]
-            ? [((NSArray *(*)(id, SEL))objc_msgSend)(ucc, scriptsSel) copy]
-            : nil;
+        NSArray *existing = [ps_wk_obj_get(ucc, scriptsSel) copy];
         BOOL hasGeoInTargetWorld = NO;
         for (id s in existing) {
-            if ([s respondsToSelector:srcSel]) {
-                NSString *src = ((NSString *(*)(id, SEL))objc_msgSend)(s, srcSel);
-                if ([src isKindOfClass:[NSString class]] && [src hasPrefix:kPSWKGeoScriptMarker]) {
-                    id sw = ps_wk_user_script_content_world(s);
-                    if (targetIsPage ? ps_is_wk_page_content_world(sw) : (sw == contentWorld)) {
-                        hasGeoInTargetWorld = YES;
-                        break;
-                    }
-                }
+            if (ps_wk_script_is_geo_in_world(s, contentWorld, targetIsPage)) {
+                hasGeoInTargetWorld = YES;
+                break;
             }
         }
         NSString *prevKey = nil;
@@ -1344,15 +1328,7 @@ static void ps_sync_wk_geo_script_to_ucc(id ucc, id contentWorld) {
             ((void (*)(id, SEL))objc_msgSend)(ucc, origRemoveSel);
             BOOL replaced = NO;
             for (id s in existing) {
-                BOOL matchTargetGeo = NO;
-                if ([s respondsToSelector:srcSel]) {
-                    NSString *src = ((NSString *(*)(id, SEL))objc_msgSend)(s, srcSel);
-                    if ([src isKindOfClass:[NSString class]] && [src hasPrefix:kPSWKGeoScriptMarker]) {
-                        id sw = ps_wk_user_script_content_world(s);
-                        matchTargetGeo = targetIsPage ? ps_is_wk_page_content_world(sw) : (sw == contentWorld);
-                    }
-                }
-                if (matchTargetGeo) {
+                if (ps_wk_script_is_geo_in_world(s, contentWorld, targetIsPage)) {
                     if (!replaced) {
                         ps_wk_ucc_add_user_script_internal(ucc, geoScript);
                         replaced = YES;
@@ -1403,18 +1379,11 @@ static void ps_ensure_playtools_env_in_world(id ucc, id contentWorld) {
 }
 
 static BOOL ps_ucc_has_script_with_marker(id ucc, NSString *marker) {
-    SEL scriptsSel = NSSelectorFromString(@"userScripts");
-    if (ucc == nil || ![ucc respondsToSelector:scriptsSel]) {
-        return NO;
-    }
-    NSArray *scripts = ((NSArray *(*)(id, SEL))objc_msgSend)(ucc, scriptsSel);
-    SEL srcSel = NSSelectorFromString(@"source");
+    NSArray *scripts = ps_wk_obj_get(ucc, NSSelectorFromString(@"userScripts"));
     for (id script in scripts) {
-        if ([script respondsToSelector:srcSel]) {
-            NSString *src = ((NSString *(*)(id, SEL))objc_msgSend)(script, srcSel);
-            if ([src isKindOfClass:[NSString class]] && [src hasPrefix:marker]) {
-                return YES;
-            }
+        NSString *src = ps_wk_user_script_source(script);
+        if (src != nil && [src hasPrefix:marker]) {
+            return YES;
         }
     }
     return NO;
@@ -1439,30 +1408,22 @@ static void ps_apply_playtools_scripts_to_ucc_ex(id ucc, BOOL enableVFile, BOOL 
     if (!hasEnv) {
         id envScript = ps_cached_wk_env_user_script();
         id vfileScript = (enableVFile && !hasVFile) ? ps_cached_wk_vfile_user_script() : nil;
-        SEL scriptsSel = NSSelectorFromString(@"userScripts");
         SEL origRemoveSel = @selector(pm_wk_removeAllUserScripts);
-        NSArray *existing = (!alreadyCleared && [ucc respondsToSelector:scriptsSel])
-            ? [((NSArray *(*)(id, SEL))objc_msgSend)(ucc, scriptsSel) copy]
-            : nil;
-        if (!alreadyCleared && existing.count > 0 && [ucc respondsToSelector:origRemoveSel]) {
+        NSArray *existing = !alreadyCleared ? [ps_wk_obj_get(ucc, NSSelectorFromString(@"userScripts")) copy] : nil;
+        BOOL prependToExisting = (!alreadyCleared && existing.count > 0 && [ucc respondsToSelector:origRemoveSel]);
+        if (prependToExisting) {
             ((void (*)(id, SEL))objc_msgSend)(ucc, origRemoveSel);
-            if (envScript != nil) {
-                ps_wk_ucc_add_user_script_internal(ucc, envScript);
-            }
-            if (vfileScript != nil) {
-                ps_wk_ucc_add_user_script_internal(ucc, vfileScript);
-                hasVFile = YES;
-            }
+        }
+        if (envScript != nil) {
+            ps_wk_ucc_add_user_script_internal(ucc, envScript);
+        }
+        if (vfileScript != nil) {
+            ps_wk_ucc_add_user_script_internal(ucc, vfileScript);
+            hasVFile = YES;
+        }
+        if (prependToExisting) {
             for (id s in existing) {
                 ps_wk_ucc_add_user_script_internal(ucc, s);
-            }
-        } else {
-            if (envScript != nil) {
-                ps_wk_ucc_add_user_script_internal(ucc, envScript);
-            }
-            if (vfileScript != nil) {
-                ps_wk_ucc_add_user_script_internal(ucc, vfileScript);
-                hasVFile = YES;
             }
         }
     } else if (enableVFile && !hasVFile) {
@@ -1510,6 +1471,14 @@ static BOOL ps_wkwebview_has_custom_file_interception(id webView) {
     return NO;
 }
 
+static BOOL ps_real_path_is_dir(NSString *realPath, NSURL *fallbackURL) {
+    struct stat st;
+    if (stat([realPath fileSystemRepresentation], &st) == 0) {
+        return S_ISDIR(st.st_mode) ? YES : NO;
+    }
+    return [fallbackURL hasDirectoryPath];
+}
+
 static PSVirtualFileReadScope *ps_make_read_scope_for_explicit_access(NSURL *docURL, NSURL *readAccessURL) {
     NSString *docReal = ps_canonical_container_real_path_from_url(docURL);
     NSURL *effectiveRead = readAccessURL ?: docURL;
@@ -1517,17 +1486,10 @@ static PSVirtualFileReadScope *ps_make_read_scope_for_explicit_access(NSURL *doc
     if (readReal.length == 0) {
         return nil;
     }
-    BOOL allowSubtree = NO;
-    struct stat st;
-    if (stat([readReal fileSystemRepresentation], &st) == 0) {
-        allowSubtree = S_ISDIR(st.st_mode) ? YES : NO;
-    } else {
-        allowSubtree = [effectiveRead hasDirectoryPath];
-    }
     PSVirtualFileReadScope *scope = [[PSVirtualFileReadScope alloc] init];
     scope.allowedRealPath = readReal;
     scope.expectedDocRealPath = (docReal.length > 0) ? docReal : readReal;
-    scope.allowSubtree = allowSubtree;
+    scope.allowSubtree = ps_real_path_is_dir(readReal, effectiveRead);
     return scope;
 }
 
@@ -1587,14 +1549,7 @@ static PSVirtualFileReadScope *ps_make_read_scope_for_base_url(NSURL *baseURL) {
     }
     PSVirtualFileReadScope *scope = [[PSVirtualFileReadScope alloc] init];
     scope.expectedDocRealPath = baseReal;
-    struct stat st;
-    BOOL baseIsDir = NO;
-    if (stat([baseReal fileSystemRepresentation], &st) == 0) {
-        baseIsDir = S_ISDIR(st.st_mode) ? YES : NO;
-    } else {
-        baseIsDir = [baseURL hasDirectoryPath];
-    }
-    if (baseIsDir) {
+    if (ps_real_path_is_dir(baseReal, baseURL)) {
         scope.allowedRealPath = baseReal;
         scope.allowSubtree = YES;
         return scope;
@@ -1767,12 +1722,8 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
     if (userScript != nil &&
         ![PTSafeMode isActive] &&
         !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        SEL cwSel = NSSelectorFromString(@"contentWorld");
-        if (![userScript respondsToSelector:cwSel]) {
-            cwSel = NSSelectorFromString(@"_contentWorld");
-        }
-        if ([userScript respondsToSelector:cwSel]) {
-            id world = ((id (*)(id, SEL))objc_msgSend)(userScript, cwSel);
+        id world = ps_wk_user_script_content_world(userScript);
+        if (world != nil) {
             if (ps_wk_spoofing_active()) {
                 ps_ensure_playtools_env_in_world(self, world);
             }
@@ -1821,40 +1772,43 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
                  completionHandler:completionHandler];
 }
 
+static void ps_wk_prepare_js_eval_in_world(id webView, id frame, id contentWorld, const void *caller) {
+    if ([PTSafeMode isActive] || ps_is_effective_system_or_playtools_caller(caller)) {
+        return;
+    }
+    BOOL isPageWorld = ps_is_wk_page_content_world(contentWorld);
+    id ucc = ps_wk_ucc_for_webview(webView);
+    if (ucc != nil) {
+        if (!isPageWorld && ps_wk_spoofing_active()) {
+            ps_ensure_playtools_env_in_world(ucc, contentWorld);
+        }
+        ps_sync_wk_geo_script_to_ucc(ucc, isPageWorld ? nil : contentWorld);
+    }
+    if (ps_should_inject_bootstrap_for_world(webView, frame, contentWorld, isPageWorld)) {
+        SEL origEvalSel = @selector(pm_wk_evaluateJavaScript:inFrame:inContentWorld:completionHandler:);
+        if ([webView respondsToSelector:origEvalSel]) {
+            if (ps_wk_spoofing_active()) {
+                [webView pm_wk_evaluateJavaScript:ps_build_wk_env_user_script_source()
+                                          inFrame:frame
+                                   inContentWorld:contentWorld
+                                completionHandler:nil];
+            }
+            NSString *geoJS = ps_build_current_wk_geo_js(NULL);
+            if (geoJS.length > 0) {
+                [webView pm_wk_evaluateJavaScript:geoJS
+                                          inFrame:frame
+                                   inContentWorld:contentWorld
+                                completionHandler:nil];
+            }
+        }
+    }
+}
+
 - (void) pm_wk_evaluateJavaScript:(NSString *)javaScriptString
                           inFrame:(id)frame
                    inContentWorld:(id)contentWorld
                 completionHandler:(void (^)(id, NSError *))completionHandler {
-    if (![PTSafeMode isActive] &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        BOOL isPageWorld = ps_is_wk_page_content_world(contentWorld);
-        if ([self respondsToSelector:@selector(configuration)]) {
-            id cfg = ((id (*)(id, SEL))objc_msgSend)(self, @selector(configuration));
-            SEL uccSel = NSSelectorFromString(@"userContentController");
-            if (cfg != nil && [cfg respondsToSelector:uccSel]) {
-                id ucc = ((id (*)(id, SEL))objc_msgSend)(cfg, uccSel);
-                if (!isPageWorld && ps_wk_spoofing_active()) {
-                    ps_ensure_playtools_env_in_world(ucc, contentWorld);
-                }
-                ps_sync_wk_geo_script_to_ucc(ucc, isPageWorld ? nil : contentWorld);
-            }
-        }
-        if (ps_should_inject_bootstrap_for_world(self, frame, contentWorld, isPageWorld)) {
-            if (ps_wk_spoofing_active()) {
-                [self pm_wk_evaluateJavaScript:ps_build_wk_env_user_script_source()
-                                       inFrame:frame
-                                inContentWorld:contentWorld
-                             completionHandler:nil];
-            }
-            NSString *geoJS = ps_build_current_wk_geo_js(NULL);
-            if (geoJS.length > 0) {
-                [self pm_wk_evaluateJavaScript:geoJS
-                                       inFrame:frame
-                                inContentWorld:contentWorld
-                             completionHandler:nil];
-            }
-        }
-    }
+    ps_wk_prepare_js_eval_in_world(self, frame, contentWorld, __builtin_return_address(0));
     [self pm_wk_evaluateJavaScript:javaScriptString
                            inFrame:frame
                     inContentWorld:contentWorld
@@ -1866,39 +1820,7 @@ static void ps_sync_wkwebview_for_scope(id webView, PSVirtualFileReadScope *scop
                            inFrame:(id)frame
                     inContentWorld:(id)contentWorld
                  completionHandler:(void (^)(id, NSError *))completionHandler {
-    if (![PTSafeMode isActive] &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        BOOL isPageWorld = ps_is_wk_page_content_world(contentWorld);
-        if ([self respondsToSelector:@selector(configuration)]) {
-            id cfg = ((id (*)(id, SEL))objc_msgSend)(self, @selector(configuration));
-            SEL uccSel = NSSelectorFromString(@"userContentController");
-            if (cfg != nil && [cfg respondsToSelector:uccSel]) {
-                id ucc = ((id (*)(id, SEL))objc_msgSend)(cfg, uccSel);
-                if (!isPageWorld && ps_wk_spoofing_active()) {
-                    ps_ensure_playtools_env_in_world(ucc, contentWorld);
-                }
-                ps_sync_wk_geo_script_to_ucc(ucc, isPageWorld ? nil : contentWorld);
-            }
-        }
-        if (ps_should_inject_bootstrap_for_world(self, frame, contentWorld, isPageWorld)) {
-            SEL origEvalSel = @selector(pm_wk_evaluateJavaScript:inFrame:inContentWorld:completionHandler:);
-            if ([self respondsToSelector:origEvalSel]) {
-                if (ps_wk_spoofing_active()) {
-                    [self pm_wk_evaluateJavaScript:ps_build_wk_env_user_script_source()
-                                           inFrame:frame
-                                    inContentWorld:contentWorld
-                                 completionHandler:nil];
-                }
-                NSString *geoJS = ps_build_current_wk_geo_js(NULL);
-                if (geoJS.length > 0) {
-                    [self pm_wk_evaluateJavaScript:geoJS
-                                           inFrame:frame
-                                    inContentWorld:contentWorld
-                                 completionHandler:nil];
-                }
-            }
-        }
-    }
+    ps_wk_prepare_js_eval_in_world(self, frame, contentWorld, __builtin_return_address(0));
     [self pm_wk_callAsyncJavaScript:functionBody
                           arguments:arguments
                             inFrame:frame
@@ -1999,12 +1921,15 @@ static void ps_prepare_wk_configuration(id cfg) {
 
 static const char kPSWKAppVFileSchemeHandlerKey = 0;
 
+static BOOL ps_is_app_vfile_scheme_access(NSString *urlScheme, const void *caller) {
+    return ([urlScheme isKindOfClass:[NSString class]] &&
+            [urlScheme caseInsensitiveCompare:@"pt-vfile"] == NSOrderedSame &&
+            ps_wk_spoofing_active() &&
+            !ps_is_effective_system_or_playtools_caller(caller));
+}
+
 - (void) pm_wk_cfg_setURLSchemeHandler:(id)urlSchemeHandler forURLScheme:(NSString *)urlScheme {
-    const void *caller = __builtin_return_address(0);
-    if ([urlScheme isKindOfClass:[NSString class]] &&
-        [urlScheme caseInsensitiveCompare:@"pt-vfile"] == NSOrderedSame &&
-        ps_wk_spoofing_active() &&
-        !ps_is_effective_system_or_playtools_caller(caller)) {
+    if (ps_is_app_vfile_scheme_access(urlScheme, __builtin_return_address(0))) {
         objc_setAssociatedObject(self,
                                  &kPSWKAppVFileSchemeHandlerKey,
                                  urlSchemeHandler,
@@ -2017,10 +1942,7 @@ static const char kPSWKAppVFileSchemeHandlerKey = 0;
 - (id) pm_wk_cfg_urlSchemeHandlerForURLScheme:(NSString *)urlScheme {
     const void *caller = __builtin_return_address(0);
     id result = [self pm_wk_cfg_urlSchemeHandlerForURLScheme:urlScheme];
-    if ([urlScheme isKindOfClass:[NSString class]] &&
-        [urlScheme caseInsensitiveCompare:@"pt-vfile"] == NSOrderedSame &&
-        ps_wk_spoofing_active() &&
-        !ps_is_effective_system_or_playtools_caller(caller)) {
+    if (ps_is_app_vfile_scheme_access(urlScheme, caller)) {
         id appHandler = objc_getAssociatedObject(self, &kPSWKAppVFileSchemeHandlerKey);
         if (appHandler != nil) {
             return appHandler;
@@ -2172,13 +2094,9 @@ static NSURL *ps_wk_native_read_access_url_for_wide_ancestor(NSURL *docURL) {
     NSString *docPrePath = resolvedDoc.path;
     if (docPrePath.length > 0) {
         NSString *virtDoc = ps_virtualize_nsstring_path_for_app(docPrePath, YES);
-        NSString *virtRoot = ps_extract_virtual_container_root(virtDoc);
-        if (virtRoot.length > 0) {
-            NSString *realRoot = ps_resolve_virtual_nsstring_path(virtRoot);
-            if (realRoot.length > 0 && ![realRoot isEqualToString:virtRoot] &&
-                ps_real_path_matches_or_under(docPrePath, realRoot, YES)) {
-                return [NSURL fileURLWithPath:realRoot isDirectory:YES];
-            }
+        NSString *realRoot = ps_resolve_real_root_for_virtual_path(virtDoc);
+        if (realRoot.length > 0 && ps_real_path_matches_or_under(docPrePath, realRoot, YES)) {
+            return [NSURL fileURLWithPath:realRoot isDirectory:YES];
         }
         ps_seed_wk_canon_container_roots();
         os_unfair_lock_lock(&s_wkCanonRootsLock);
@@ -2198,25 +2116,48 @@ static NSURL *ps_wk_native_read_access_url_for_wide_ancestor(NSURL *docURL) {
             return parent;
         }
     }
-    const char *vh = pt_get_virtual_home_cstr();
-    if (vh != NULL && vh[0] == '/') {
-        NSString *vHome = [NSString stringWithUTF8String:vh];
-        NSString *rHome = ps_resolve_virtual_nsstring_path(vHome);
-        if (rHome.length > 0 && ![rHome isEqualToString:vHome]) {
-            return [NSURL fileURLWithPath:rHome isDirectory:YES];
-        }
+    NSString *rHome = ps_resolve_real_home_path();
+    if (rHome.length > 0) {
+        return [NSURL fileURLWithPath:rHome isDirectory:YES];
     }
     return [NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES];
 }
 
-static PSVirtualFileReadScope *ps_make_read_scope_for_base_url_or_nil(NSURL *baseURL) {
-    if (baseURL == nil || [baseURL.scheme caseInsensitiveCompare:@"about"] == NSOrderedSame) {
-        return nil;
+static PSVirtualFileReadScope *ps_make_wide_container_scope(NSURL *docURL, NSURL *nativeRead) {
+    NSString *docReal = ps_canonical_container_real_path_from_url(docURL);
+    NSString *readReal = ps_canonical_container_real_path_from_url(nativeRead);
+    PSVirtualFileReadScope *scope = [[PSVirtualFileReadScope alloc] init];
+    scope.allowAllAppContainers = YES;
+    scope.allowSubtree = YES;
+    scope.expectedDocRealPath = docReal ?: @"";
+    scope.allowedRealPath = readReal ?: (docReal ?: @"");
+    return scope;
+}
+
+static NSURLRequest *ps_resolve_virtual_file_request(NSURLRequest *request) {
+    if (request != nil && [request.URL isFileURL]) {
+        NSURL *resolved = ps_resolve_virtual_nsurl(request.URL);
+        if (resolved != request.URL) {
+            NSMutableURLRequest *mreq = [request mutableCopy];
+            mreq.URL = resolved;
+            return mreq;
+        }
     }
-    if ([baseURL isFileURL]) {
-        return ps_make_read_scope_for_base_url(baseURL);
+    return request;
+}
+
+static NSURL *ps_prepare_wk_base_url_load(id webView, NSURL *baseURL) {
+    ps_reset_wkwebview_bootstrap_state(webView);
+    if (ps_wkwebview_has_custom_file_interception(webView)) {
+        ps_sync_wkwebview_for_scope(webView, nil);
+        return baseURL;
     }
-    return nil;
+    PSVirtualFileReadScope *scope = nil;
+    if (baseURL != nil && [baseURL.scheme caseInsensitiveCompare:@"about"] != NSOrderedSame && [baseURL isFileURL]) {
+        scope = ps_make_read_scope_for_base_url(baseURL);
+    }
+    ps_sync_wkwebview_for_scope(webView, scope);
+    return ps_resolve_virtual_nsurl(baseURL);
 }
 
 - (id) pm_loadFileURL:(NSURL *)URL allowingReadAccessToURL:(NSURL *)readAccessURL {
@@ -2228,14 +2169,7 @@ static PSVirtualFileReadScope *ps_make_read_scope_for_base_url_or_nil(NSURL *bas
     if (ps_is_wk_wide_read_access_ancestor(readAccessURL)) {
         NSURL *resolvedDoc = ps_resolve_virtual_nsurl(URL);
         NSURL *nativeRead = ps_wk_native_read_access_url_for_wide_ancestor(URL);
-        NSString *docReal = ps_canonical_container_real_path_from_url(URL);
-        NSString *readReal = ps_canonical_container_real_path_from_url(nativeRead);
-        PSVirtualFileReadScope *scope = [[PSVirtualFileReadScope alloc] init];
-        scope.allowAllAppContainers = YES;
-        scope.allowSubtree = YES;
-        scope.expectedDocRealPath = docReal ?: @"";
-        scope.allowedRealPath = readReal ?: (docReal ?: @"");
-        ps_sync_wkwebview_for_scope(self, scope);
+        ps_sync_wkwebview_for_scope(self, ps_make_wide_container_scope(URL, nativeRead));
         return [self pm_loadFileURL:resolvedDoc allowingReadAccessToURL:nativeRead];
     }
     PSVirtualFileReadScope *scope = ps_make_read_scope_for_explicit_access(URL, readAccessURL);
@@ -2253,41 +2187,18 @@ static PSVirtualFileReadScope *ps_make_read_scope_for_base_url_or_nil(NSURL *bas
     if (ps_is_wk_wide_read_access_ancestor(readAccessURL)) {
         NSURL *docURL = (request != nil) ? request.URL : nil;
         NSURL *nativeRead = ps_wk_native_read_access_url_for_wide_ancestor(docURL);
-        NSString *docReal = (docURL != nil && [docURL isFileURL]) ? ps_canonical_container_real_path_from_url(docURL) : nil;
-        NSString *readReal = ps_canonical_container_real_path_from_url(nativeRead);
-        PSVirtualFileReadScope *scope = nil;
-        if (docURL != nil && [docURL isFileURL]) {
-            scope = [[PSVirtualFileReadScope alloc] init];
-            scope.allowAllAppContainers = YES;
-            scope.allowSubtree = YES;
-            scope.expectedDocRealPath = docReal ?: @"";
-            scope.allowedRealPath = readReal ?: (docReal ?: @"");
-        }
+        PSVirtualFileReadScope *scope = (docURL != nil && [docURL isFileURL])
+            ? ps_make_wide_container_scope(docURL, nativeRead)
+            : nil;
         ps_sync_wkwebview_for_scope(self, scope);
-        if (request != nil && [request.URL isFileURL]) {
-            NSURL *resolved = ps_resolve_virtual_nsurl(request.URL);
-            if (resolved != request.URL) {
-                NSMutableURLRequest *mreq = [request mutableCopy];
-                mreq.URL = resolved;
-                return [self pm_loadFileRequest:mreq allowingReadAccessToURL:nativeRead];
-            }
-        }
-        return [self pm_loadFileRequest:request allowingReadAccessToURL:nativeRead];
+        return [self pm_loadFileRequest:ps_resolve_virtual_file_request(request) allowingReadAccessToURL:nativeRead];
     }
     PSVirtualFileReadScope *scope = (request != nil && [request.URL isFileURL])
         ? ps_make_read_scope_for_explicit_access(request.URL, readAccessURL)
         : nil;
     ps_sync_wkwebview_for_scope(self, scope);
-    NSURL *resolvedRead = ps_resolve_virtual_nsurl(readAccessURL);
-    if (request != nil && [request.URL isFileURL]) {
-        NSURL *resolved = ps_resolve_virtual_nsurl(request.URL);
-        if (resolved != request.URL) {
-            NSMutableURLRequest *mreq = [request mutableCopy];
-            mreq.URL = resolved;
-            return [self pm_loadFileRequest:mreq allowingReadAccessToURL:resolvedRead];
-        }
-    }
-    return [self pm_loadFileRequest:request allowingReadAccessToURL:resolvedRead];
+    return [self pm_loadFileRequest:ps_resolve_virtual_file_request(request)
+              allowingReadAccessToURL:ps_resolve_virtual_nsurl(readAccessURL)];
 }
 
 static BOOL pt_webkit_is_payment_checkout_host(NSString *host) {
@@ -2321,49 +2232,24 @@ static BOOL pt_webkit_is_payment_checkout_host(NSString *host) {
         request != nil && [request.URL isFileURL]) {
         PSVirtualFileReadScope *scope = ps_make_read_scope_for_file_request(self, request.URL);
         ps_sync_wkwebview_for_scope(self, scope);
-        NSURL *resolved = ps_resolve_virtual_nsurl(request.URL);
-        if (resolved != request.URL) {
-            NSMutableURLRequest *mreq = [request mutableCopy];
-            mreq.URL = resolved;
-            return [self pm_wk_loadRequest:mreq];
-        }
-        return [self pm_wk_loadRequest:request];
+        return [self pm_wk_loadRequest:ps_resolve_virtual_file_request(request)];
     }
     ps_sync_wkwebview_for_scope(self, nil);
     return [self pm_wk_loadRequest:request];
 }
 
 - (id) pm_wk_loadHTMLString:(NSString *)string baseURL:(NSURL *)baseURL {
-    ps_reset_wkwebview_bootstrap_state(self);
-    if (ps_wkwebview_has_custom_file_interception(self)) {
-        ps_sync_wkwebview_for_scope(self, nil);
-        return [self pm_wk_loadHTMLString:string baseURL:baseURL];
-    }
-    PSVirtualFileReadScope *scope = ps_make_read_scope_for_base_url_or_nil(baseURL);
-    ps_sync_wkwebview_for_scope(self, scope);
-    NSURL *effectiveBase = ps_resolve_virtual_nsurl(baseURL);
-    return [self pm_wk_loadHTMLString:string baseURL:effectiveBase];
+    return [self pm_wk_loadHTMLString:string baseURL:ps_prepare_wk_base_url_load(self, baseURL)];
 }
 
 - (id) pm_wk_loadData:(NSData *)data
              MIMEType:(NSString *)MIMEType
 characterEncodingName:(NSString *)characterEncodingName
               baseURL:(NSURL *)baseURL {
-    ps_reset_wkwebview_bootstrap_state(self);
-    if (ps_wkwebview_has_custom_file_interception(self)) {
-        ps_sync_wkwebview_for_scope(self, nil);
-        return [self pm_wk_loadData:data
-                           MIMEType:MIMEType
-              characterEncodingName:characterEncodingName
-                            baseURL:baseURL];
-    }
-    PSVirtualFileReadScope *scope = ps_make_read_scope_for_base_url_or_nil(baseURL);
-    ps_sync_wkwebview_for_scope(self, scope);
-    NSURL *effectiveBase = ps_resolve_virtual_nsurl(baseURL);
     return [self pm_wk_loadData:data
                        MIMEType:MIMEType
           characterEncodingName:characterEncodingName
-                        baseURL:effectiveBase];
+                        baseURL:ps_prepare_wk_base_url_load(self, baseURL)];
 }
 
 
@@ -2400,9 +2286,12 @@ __attribute__((visibility("hidden"))) void ps_install_webkit_hooks_if_loaded(voi
     }
     static dispatch_once_t wkHiddenOnce;
     dispatch_once(&wkHiddenOnce, ^{
-        pt_register_hidden_class("PSVirtualFileSchemeHandler");
-        pt_register_hidden_class("PSVirtualFileReadScope");
-        pt_register_hidden_class("PSVFileTaskState");
+        static const char * const kHiddenWKClasses[] = {
+            "PSVirtualFileSchemeHandler", "PSVirtualFileReadScope", "PSVFileTaskState"
+        };
+        for (size_t i = 0; i < sizeof(kHiddenWKClasses) / sizeof(kHiddenWKClasses[0]); i++) {
+            pt_register_hidden_class(kHiddenWKClasses[i]);
+        }
     });
     Class wkCls = objc_getClass("WKWebView");
     if (wkCls != nil) {
@@ -2422,64 +2311,46 @@ __attribute__((visibility("hidden"))) void ps_install_webkit_hooks_if_loaded(voi
                 }
                 ps_swizzle_class_method(wkCls, handlesSchemeSel, @selector(pm_wk_handlesURLScheme:));
             }
-            Class wkCfgCls = objc_getClass("WKWebViewConfiguration");
-            if (wkCfgCls != Nil) {
-                if (class_getInstanceMethod(wkCfgCls, @selector(init)) != NULL) {
-                    ps_swizzle_instance_method(wkCfgCls, @selector(init), @selector(pm_wk_cfg_init));
+            typedef struct {
+                const char *clsName;
+                const char *origSelName;
+                const char *swizzledSelName;
+                uint8_t checkMode; // 0 = unconditional, 1 = class_getInstanceMethod, 2 = instancesRespondToSelector
+            } pt_wk_inst_swizzle_t;
+            static const pt_wk_inst_swizzle_t kInstSwizzles[] = {
+                { "WKWebViewConfiguration", "init", "pm_wk_cfg_init", 1 },
+                { "WKWebViewConfiguration", "initWithCoder:", "pm_wk_cfg_initWithCoder:", 1 },
+                { "WKWebView", "initWithFrame:configuration:", "pm_wk_initWithFrame:configuration:", 0 },
+                { "WKWebView", "initWithCoder:", "pm_wk_initWithCoder:", 1 },
+                { "WKWebView", "setCustomUserAgent:", "pm_wk_setCustomUserAgent:", 0 },
+                { "WKWebView", "customUserAgent", "pm_wk_customUserAgent", 0 },
+                { "WKWebView", "URL", "pm_wk_URL", 1 },
+                { "WKWebView", "loadFileURL:allowingReadAccessToURL:", "pm_loadFileURL:allowingReadAccessToURL:", 0 },
+                { "WKWebView", "loadFileRequest:allowingReadAccessToURL:", "pm_loadFileRequest:allowingReadAccessToURL:", 2 },
+                { "WKWebView", "loadRequest:", "pm_wk_loadRequest:", 0 },
+                { "WKWebView", "loadHTMLString:baseURL:", "pm_wk_loadHTMLString:baseURL:", 0 },
+                { "WKWebView", "loadData:MIMEType:characterEncodingName:baseURL:", "pm_wk_loadData:MIMEType:characterEncodingName:baseURL:", 0 },
+                { "WKWebView", "evaluateJavaScript:completionHandler:", "pm_wk_evaluateJavaScript:completionHandler:", 1 },
+                { "WKWebView", "evaluateJavaScript:inFrame:inContentWorld:completionHandler:", "pm_wk_evaluateJavaScript:inFrame:inContentWorld:completionHandler:", 1 },
+                { "WKWebView", "callAsyncJavaScript:arguments:inFrame:inContentWorld:completionHandler:", "pm_wk_callAsyncJavaScript:arguments:inFrame:inContentWorld:completionHandler:", 1 },
+                { "WKNavigationAction", "request", "pm_wk_nav_request", 1 },
+                { "WKFrameInfo", "request", "pm_wk_frame_request", 1 },
+                { "WKUserContentController", "userScripts", "pm_wk_userScripts", 1 },
+                { "WKUserContentController", "removeAllUserScripts", "pm_wk_removeAllUserScripts", 0 },
+            };
+            for (size_t i = 0; i < sizeof(kInstSwizzles) / sizeof(kInstSwizzles[0]); i++) {
+                Class targetCls = objc_getClass(kInstSwizzles[i].clsName);
+                if (targetCls == Nil) {
+                    continue;
                 }
-                if (class_getInstanceMethod(wkCfgCls, @selector(initWithCoder:)) != NULL) {
-                    ps_swizzle_instance_method(wkCfgCls, @selector(initWithCoder:), @selector(pm_wk_cfg_initWithCoder:));
+                SEL origSel = sel_registerName(kInstSwizzles[i].origSelName);
+                if (kInstSwizzles[i].checkMode == 1 && class_getInstanceMethod(targetCls, origSel) == NULL) {
+                    continue;
                 }
-            }
-            ps_swizzle_instance_method(wkCls, NSSelectorFromString(@"initWithFrame:configuration:"),
-                                       @selector(pm_wk_initWithFrame:configuration:));
-            if (class_getInstanceMethod(wkCls, @selector(initWithCoder:)) != NULL) {
-                ps_swizzle_instance_method(wkCls, @selector(initWithCoder:),
-                                           @selector(pm_wk_initWithCoder:));
-            }
-            ps_swizzle_instance_method(wkCls, NSSelectorFromString(@"setCustomUserAgent:"),
-                                       @selector(pm_wk_setCustomUserAgent:));
-            ps_swizzle_instance_method(wkCls, NSSelectorFromString(@"customUserAgent"),
-                                       @selector(pm_wk_customUserAgent));
-            if (class_getInstanceMethod(wkCls, @selector(URL)) != NULL) {
-                ps_swizzle_instance_method(wkCls, @selector(URL), @selector(pm_wk_URL));
-            }
-            ps_swizzle_instance_method(wkCls, NSSelectorFromString(@"loadFileURL:allowingReadAccessToURL:"),
-                                       @selector(pm_loadFileURL:allowingReadAccessToURL:));
-            SEL loadFileReqSel = NSSelectorFromString(@"loadFileRequest:allowingReadAccessToURL:");
-            if ([wkCls instancesRespondToSelector:loadFileReqSel]) {
-                ps_swizzle_instance_method(wkCls, loadFileReqSel,
-                                           @selector(pm_loadFileRequest:allowingReadAccessToURL:));
-            }
-            ps_swizzle_instance_method(wkCls, NSSelectorFromString(@"loadRequest:"),
-                                       @selector(pm_wk_loadRequest:));
-            ps_swizzle_instance_method(wkCls, NSSelectorFromString(@"loadHTMLString:baseURL:"),
-                                       @selector(pm_wk_loadHTMLString:baseURL:));
-            ps_swizzle_instance_method(wkCls, NSSelectorFromString(@"loadData:MIMEType:characterEncodingName:baseURL:"),
-                                       @selector(pm_wk_loadData:MIMEType:characterEncodingName:baseURL:));
-            SEL evalSel = NSSelectorFromString(@"evaluateJavaScript:completionHandler:");
-            if (class_getInstanceMethod(wkCls, evalSel) != NULL) {
-                ps_swizzle_instance_method(wkCls, evalSel,
-                                           @selector(pm_wk_evaluateJavaScript:completionHandler:));
-            }
-            SEL evalWorldSel = NSSelectorFromString(@"evaluateJavaScript:inFrame:inContentWorld:completionHandler:");
-            if (class_getInstanceMethod(wkCls, evalWorldSel) != NULL) {
-                ps_swizzle_instance_method(wkCls, evalWorldSel,
-                                           @selector(pm_wk_evaluateJavaScript:inFrame:inContentWorld:completionHandler:));
-            }
-            SEL callAsyncSel = NSSelectorFromString(@"callAsyncJavaScript:arguments:inFrame:inContentWorld:completionHandler:");
-            if (class_getInstanceMethod(wkCls, callAsyncSel) != NULL) {
-                ps_swizzle_instance_method(wkCls, callAsyncSel,
-                                           @selector(pm_wk_callAsyncJavaScript:arguments:inFrame:inContentWorld:completionHandler:));
-            }
-
-            Class navActionCls = objc_getClass("WKNavigationAction");
-            if (navActionCls != Nil && class_getInstanceMethod(navActionCls, @selector(request)) != NULL) {
-                ps_swizzle_instance_method(navActionCls, @selector(request), @selector(pm_wk_nav_request));
-            }
-            Class frameInfoCls = objc_getClass("WKFrameInfo");
-            if (frameInfoCls != Nil && class_getInstanceMethod(frameInfoCls, @selector(request)) != NULL) {
-                ps_swizzle_instance_method(frameInfoCls, @selector(request), @selector(pm_wk_frame_request));
+                if (kInstSwizzles[i].checkMode == 2 && ![targetCls instancesRespondToSelector:origSel]) {
+                    continue;
+                }
+                ps_swizzle_instance_method(targetCls, origSel, sel_registerName(kInstSwizzles[i].swizzledSelName));
             }
 
             Class uccCls = objc_getClass("WKUserContentController");
@@ -2493,25 +2364,19 @@ __attribute__((visibility("hidden"))) void ps_install_webkit_hooks_if_loaded(voi
                     }
                     ps_swizzle_instance_method(uccCls, addScriptSel, @selector(pm_wk_addUserScript:));
                 }
-                if (class_getInstanceMethod(uccCls, NSSelectorFromString(@"userScripts")) != NULL) {
-                    ps_swizzle_instance_method(uccCls, NSSelectorFromString(@"userScripts"),
-                                               @selector(pm_wk_userScripts));
-                }
-                ps_swizzle_instance_method(uccCls, NSSelectorFromString(@"removeAllUserScripts"),
-                                           @selector(pm_wk_removeAllUserScripts));
             }
 
             Class wkBccCls = objc_getClass("WKBrowsingContextController");
             if (wkBccCls != nil) {
-                SEL regSel = NSSelectorFromString(@"registerSchemeForCustomProtocol:");
-                if ([wkBccCls respondsToSelector:regSel]) {
-                    ps_swizzle_class_method(wkBccCls, regSel,
-                                            @selector(pm_wk_registerSchemeForCustomProtocol:));
-                }
-                SEL unregSel = NSSelectorFromString(@"unregisterSchemeForCustomProtocol:");
-                if ([wkBccCls respondsToSelector:unregSel]) {
-                    ps_swizzle_class_method(wkBccCls, unregSel,
-                                            @selector(pm_wk_unregisterSchemeForCustomProtocol:));
+                static const char * const kBccClsSwizzles[][2] = {
+                    { "registerSchemeForCustomProtocol:", "pm_wk_registerSchemeForCustomProtocol:" },
+                    { "unregisterSchemeForCustomProtocol:", "pm_wk_unregisterSchemeForCustomProtocol:" },
+                };
+                for (size_t i = 0; i < sizeof(kBccClsSwizzles) / sizeof(kBccClsSwizzles[0]); i++) {
+                    SEL regSel = sel_registerName(kBccClsSwizzles[i][0]);
+                    if ([wkBccCls respondsToSelector:regSel]) {
+                        ps_swizzle_class_method(wkBccCls, regSel, sel_registerName(kBccClsSwizzles[i][1]));
+                    }
                 }
             }
             ps_install_webkit_network_hooks_if_loaded();

@@ -85,21 +85,29 @@ static pt_cm_cv_api_t s_cm_cv_api;
 static void ps_vcam_ensure_cm_cv_api(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        s_cm_cv_api.pbCreate = (pt_cv_pb_create_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferCreate");
-        s_cm_cv_api.pbLock = (pt_cv_pb_lock_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferLockBaseAddress");
-        s_cm_cv_api.pbUnlock = (pt_cv_pb_unlock_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferUnlockBaseAddress");
-        s_cm_cv_api.pbBase = (pt_cv_pb_base_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetBaseAddress");
-        s_cm_cv_api.pbBPR = (pt_cv_pb_bpr_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetBytesPerRow");
-        s_cm_cv_api.pbPlaneBase = (pt_cv_pb_plane_base_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetBaseAddressOfPlane");
-        s_cm_cv_api.pbPlaneBPR = (pt_cv_pb_plane_bpr_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetBytesPerRowOfPlane");
-        s_cm_cv_api.pbWidth = (pt_cv_pb_dim_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetWidth");
-        s_cm_cv_api.pbHeight = (pt_cv_pb_dim_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetHeight");
-        s_cm_cv_api.pbRelease = (pt_cv_pb_rel_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferRelease");
-        s_cm_cv_api.pbRetain = (pt_cv_pb_ret_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferRetain");
-        s_cm_cv_api.fmtCreate = (pt_cm_fmt_create_fn)dlsym(RTLD_DEFAULT, "CMVideoFormatDescriptionCreateForImageBuffer");
-        s_cm_cv_api.sbCreate = (pt_cm_sb_create_fn)dlsym(RTLD_DEFAULT, "CMSampleBufferCreateReadyWithImageBuffer");
-        s_cm_cv_api.sbInvalidate = (pt_cm_sb_invalidate_fn)dlsym(RTLD_DEFAULT, "CMSampleBufferInvalidate");
-        s_cm_cv_api.sbImageBuffer = (pt_cm_sb_imgbuf_fn)dlsym(RTLD_DEFAULT, "CMSampleBufferGetImageBuffer");
+        const struct {
+            void **slot;
+            const char *name;
+        } kSyms[] = {
+            { (void **)&s_cm_cv_api.pbCreate, "CVPixelBufferCreate" },
+            { (void **)&s_cm_cv_api.pbLock, "CVPixelBufferLockBaseAddress" },
+            { (void **)&s_cm_cv_api.pbUnlock, "CVPixelBufferUnlockBaseAddress" },
+            { (void **)&s_cm_cv_api.pbBase, "CVPixelBufferGetBaseAddress" },
+            { (void **)&s_cm_cv_api.pbBPR, "CVPixelBufferGetBytesPerRow" },
+            { (void **)&s_cm_cv_api.pbPlaneBase, "CVPixelBufferGetBaseAddressOfPlane" },
+            { (void **)&s_cm_cv_api.pbPlaneBPR, "CVPixelBufferGetBytesPerRowOfPlane" },
+            { (void **)&s_cm_cv_api.pbWidth, "CVPixelBufferGetWidth" },
+            { (void **)&s_cm_cv_api.pbHeight, "CVPixelBufferGetHeight" },
+            { (void **)&s_cm_cv_api.pbRelease, "CVPixelBufferRelease" },
+            { (void **)&s_cm_cv_api.pbRetain, "CVPixelBufferRetain" },
+            { (void **)&s_cm_cv_api.fmtCreate, "CMVideoFormatDescriptionCreateForImageBuffer" },
+            { (void **)&s_cm_cv_api.sbCreate, "CMSampleBufferCreateReadyWithImageBuffer" },
+            { (void **)&s_cm_cv_api.sbInvalidate, "CMSampleBufferInvalidate" },
+            { (void **)&s_cm_cv_api.sbImageBuffer, "CMSampleBufferGetImageBuffer" },
+        };
+        for (size_t i = 0; i < sizeof(kSyms) / sizeof(kSyms[0]); i++) {
+            *kSyms[i].slot = dlsym(RTLD_DEFAULT, kSyms[i].name);
+        }
         s_cm_cv_api.resolved = (s_cm_cv_api.pbCreate != NULL &&
                                 s_cm_cv_api.pbLock != NULL &&
                                 s_cm_cv_api.pbUnlock != NULL &&
@@ -123,10 +131,7 @@ static pt_vcam_config_data_t s_vcam_cfg = {
     .detectedBarcodeType = nil,
     .generation = 0ULL
 };
-static time_t s_vcam_last_check = 0;
-static time_t s_vcam_last_mtime_sec = 0;
-static long s_vcam_last_mtime_nsec = 0;
-static BOOL s_vcam_last_exists = NO;
+static ps_plist_mtime_state_t s_vcam_mtime = {0};
 
 static pt_vcam_config_data_t ps_vcam_get_config(void) {
     if ([PTSafeMode isActive]) {
@@ -136,39 +141,21 @@ static pt_vcam_config_data_t ps_vcam_get_config(void) {
     time_t now = time(NULL);
     os_unfair_lock_lock(&s_vcam_cfg_lock);
     pt_vcam_config_data_t cached = s_vcam_cfg;
-    time_t lastCheck = s_vcam_last_check;
+    time_t lastCheck = s_vcam_mtime.lastCheck;
     os_unfair_lock_unlock(&s_vcam_cfg_lock);
 
     if (cached.generation > 0ULL && now == lastCheck) {
         return cached;
     }
 
-    NSString *plistPath = ps_app_settings_plist_path();
-    if (plistPath.length == 0) {
-        return cached;
-    }
-    struct stat st;
-    pt_enter_internal_scope();
-    BOOL exists = (stat([plistPath fileSystemRepresentation], &st) == 0);
-    pt_leave_internal_scope();
-
-    os_unfair_lock_lock(&s_vcam_cfg_lock);
-    BOOL unchanged = (exists == s_vcam_last_exists &&
-                      (!exists || (st.st_mtimespec.tv_sec == s_vcam_last_mtime_sec &&
-                                   st.st_mtimespec.tv_nsec == s_vcam_last_mtime_nsec)));
-    if (unchanged && s_vcam_cfg.generation > 0ULL) {
-        s_vcam_last_check = now;
+    struct stat st = {0};
+    BOOL exists = NO;
+    NSDictionary *dict = nil;
+    if (!ps_app_settings_plist_poll(&s_vcam_cfg_lock, &s_vcam_mtime, &s_vcam_cfg.generation, now, &st, &exists, &dict)) {
+        os_unfair_lock_lock(&s_vcam_cfg_lock);
         cached = s_vcam_cfg;
         os_unfair_lock_unlock(&s_vcam_cfg_lock);
         return cached;
-    }
-    os_unfair_lock_unlock(&s_vcam_cfg_lock);
-
-    NSDictionary *dict = nil;
-    if (exists) {
-        pt_enter_internal_scope();
-        dict = [NSDictionary dictionaryWithContentsOfFile:plistPath];
-        pt_leave_internal_scope();
     }
     pt_vcam_config_data_t next = {0};
     next.fps = 15;
@@ -221,15 +208,7 @@ static pt_vcam_config_data_t ps_vcam_get_config(void) {
     }
 
     os_unfair_lock_lock(&s_vcam_cfg_lock);
-    s_vcam_last_exists = exists;
-    if (exists) {
-        s_vcam_last_mtime_sec = st.st_mtimespec.tv_sec;
-        s_vcam_last_mtime_nsec = st.st_mtimespec.tv_nsec;
-    } else {
-        s_vcam_last_mtime_sec = 0;
-        s_vcam_last_mtime_nsec = 0;
-    }
-    s_vcam_last_check = now;
+    ps_app_settings_plist_commit_locked(&s_vcam_mtime, exists, &st, now);
     next.generation = s_vcam_cfg.generation + 1ULL;
     s_vcam_cfg = next;
     os_unfair_lock_unlock(&s_vcam_cfg_lock);
@@ -398,6 +377,35 @@ static uint8_t ps_clamp_u8(int val) {
     return (uint8_t)val;
 }
 
+static inline void ps_vcam_write_uv_pair(uint8_t *dst, int r, int g, int b, BOOL videoRange) {
+    int u = videoRange
+        ? (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128)
+        : (((-43 * r - 84 * g + 127 * b + 128) >> 8) + 128);
+    int v = videoRange
+        ? (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128)
+        : (((127 * r - 106 * g - 21 * b + 128) >> 8) + 128);
+    dst[0] = ps_clamp_u8(u);
+    dst[1] = ps_clamp_u8(v);
+}
+
+static inline void ps_vcam_release_pb(void **slot) {
+    if (slot != NULL && *slot != NULL) {
+        if (s_cm_cv_api.pbRelease != NULL) {
+            s_cm_cv_api.pbRelease(*slot);
+        }
+        *slot = NULL;
+    }
+}
+
+static void *ps_vcam_create_420_from_bgra(void *bgraPB, uint32_t targetFmt);
+
+static inline void *ps_vcam_get_or_make_420(void *bgraPB, void **cacheSlot, uint32_t fmt) {
+    if (*cacheSlot == NULL && bgraPB != NULL) {
+        *cacheSlot = ps_vcam_create_420_from_bgra(bgraPB, fmt);
+    }
+    return *cacheSlot;
+}
+
 static void *ps_vcam_create_420_from_bgra(void *bgraPB, uint32_t targetFmt) {
     ps_vcam_ensure_cm_cv_api();
     if (bgraPB == NULL || !s_cm_cv_api.resolved ||
@@ -456,17 +464,7 @@ static void *ps_vcam_create_420_from_bgra(void *bgraPB, uint32_t targetFmt) {
                 vst1_u8(yRow + col, yVec);
                 if (uvRow != NULL) {
                     for (size_t c = col; c < col + 8U; c += 2U) {
-                        int b = sRow[c * 4U + 0U];
-                        int g = sRow[c * 4U + 1U];
-                        int r = sRow[c * 4U + 2U];
-                        int u = videoRange
-                            ? (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128)
-                            : (((-43 * r - 84 * g + 127 * b + 128) >> 8) + 128);
-                        int v = videoRange
-                            ? (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128)
-                            : (((127 * r - 106 * g - 21 * b + 128) >> 8) + 128);
-                        uvRow[c] = ps_clamp_u8(u);
-                        uvRow[c + 1U] = ps_clamp_u8(v);
+                        ps_vcam_write_uv_pair(uvRow + c, sRow[c * 4U + 2U], sRow[c * 4U + 1U], sRow[c * 4U], videoRange);
                     }
                 }
             }
@@ -480,14 +478,7 @@ static void *ps_vcam_create_420_from_bgra(void *bgraPB, uint32_t targetFmt) {
                     : ((77 * r + 150 * g + 29 * b + 128) >> 8);
                 yRow[col] = ps_clamp_u8(y);
                 if (uvRow != NULL && (col & 1UL) == 0UL) {
-                    int u = videoRange
-                        ? (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128)
-                        : (((-43 * r - 84 * g + 127 * b + 128) >> 8) + 128);
-                    int v = videoRange
-                        ? (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128)
-                        : (((127 * r - 106 * g - 21 * b + 128) >> 8) + 128);
-                    uvRow[col] = ps_clamp_u8(u);
-                    uvRow[col + 1U] = ps_clamp_u8(v);
+                    ps_vcam_write_uv_pair(uvRow + col, r, g, b, videoRange);
                 }
             }
         }
@@ -657,18 +648,10 @@ static void ps_vcam_refresh_media_cache_if_needed(pt_vcam_config_data_t cfg) {
     }
     s_vcam_cached_cgimg = normCG;
     s_vcam_cached_jpeg = [jpegData copy];
-    if (s_vcam_pb_bgra != NULL && s_cm_cv_api.pbRelease != NULL) {
-        s_cm_cv_api.pbRelease(s_vcam_pb_bgra);
-    }
+    ps_vcam_release_pb(&s_vcam_pb_bgra);
     s_vcam_pb_bgra = bgraPB;
-    if (s_vcam_pb_420f != NULL && s_cm_cv_api.pbRelease != NULL) {
-        s_cm_cv_api.pbRelease(s_vcam_pb_420f);
-    }
-    s_vcam_pb_420f = NULL;
-    if (s_vcam_pb_420v != NULL && s_cm_cv_api.pbRelease != NULL) {
-        s_cm_cv_api.pbRelease(s_vcam_pb_420v);
-    }
-    s_vcam_pb_420v = NULL;
+    ps_vcam_release_pb(&s_vcam_pb_420f);
+    ps_vcam_release_pb(&s_vcam_pb_420v);
     s_vcam_cached_rev = cfg.mediaRevision;
     s_vcam_cached_rot = cfg.rotation;
     s_vcam_cached_mirror = cfg.mirror;
@@ -691,21 +674,12 @@ static void *ps_vcam_retain_pixel_buffer_for_format(uint32_t fmt,
     }
     void *selected = s_vcam_pb_bgra;
     uint32_t resolvedFmt = kPTPixelFormatBGRA;
-    if (fmt == kPTPixelFormat420f) {
-        if (s_vcam_pb_420f == NULL && s_vcam_pb_bgra != NULL) {
-            s_vcam_pb_420f = ps_vcam_create_420_from_bgra(s_vcam_pb_bgra, kPTPixelFormat420f);
-        }
-        if (s_vcam_pb_420f != NULL) {
-            selected = s_vcam_pb_420f;
-            resolvedFmt = kPTPixelFormat420f;
-        }
-    } else if (fmt == kPTPixelFormat420v) {
-        if (s_vcam_pb_420v == NULL && s_vcam_pb_bgra != NULL) {
-            s_vcam_pb_420v = ps_vcam_create_420_from_bgra(s_vcam_pb_bgra, kPTPixelFormat420v);
-        }
-        if (s_vcam_pb_420v != NULL) {
-            selected = s_vcam_pb_420v;
-            resolvedFmt = kPTPixelFormat420v;
+    if (fmt == kPTPixelFormat420f || fmt == kPTPixelFormat420v) {
+        void **slot = (fmt == kPTPixelFormat420f) ? &s_vcam_pb_420f : &s_vcam_pb_420v;
+        void *converted = ps_vcam_get_or_make_420(s_vcam_pb_bgra, slot, fmt);
+        if (converted != NULL) {
+            selected = converted;
+            resolvedFmt = fmt;
         }
     }
     void *retained = (selected != NULL) ? s_cm_cv_api.pbRetain(selected) : NULL;
@@ -751,41 +725,69 @@ static NSArray *ps_vcam_input_ports(id self, SEL _cmd) {
 
 extern __attribute__((visibility("hidden"))) void pt_register_hidden_runtime_class_ptr(Class cls);
 
+typedef struct {
+    const char *selName;
+    IMP imp;
+    const char *types;
+} pt_vcam_method_spec_t;
+
+static Class ps_vcam_first_class(const char *a, const char *b) {
+    Class cls = (a != NULL) ? objc_getClass(a) : Nil;
+    if (cls == Nil && b != NULL) {
+        cls = objc_getClass(b);
+    }
+    return (cls != Nil) ? cls : [NSObject class];
+}
+
+static pt_cm_time_t ps_vcam_zero_cm_time(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    pt_cm_time_t t = { 0, 1, 1U, 0 };
+    return t;
+}
+
+static Class ps_vcam_define_hidden_class(const char *className,
+                                         const char *super1,
+                                         const char *super2,
+                                         const pt_vcam_method_spec_t *methods,
+                                         size_t count) {
+    Class baseCls = ps_vcam_first_class(super1, super2);
+    Class cls = objc_allocateClassPair(baseCls, className, 0);
+    if (cls == Nil) {
+        Class existing = objc_getClass(className);
+        if (existing != Nil) {
+            pt_register_hidden_runtime_class_ptr(existing);
+        }
+        return existing;
+    }
+    IMP initIMP = class_getMethodImplementation([NSObject class], @selector(init));
+    if (initIMP != NULL) {
+        class_addMethod(cls, @selector(init), initIMP, "@@:");
+    }
+    for (size_t i = 0; i < count; i++) {
+        class_addMethod(cls, sel_registerName(methods[i].selName), methods[i].imp, methods[i].types);
+    }
+    objc_registerClassPair(cls);
+    pt_register_hidden_class(className);
+    pt_register_hidden_runtime_class_ptr(cls);
+    return cls;
+}
+
 static Class ps_vcam_input_class(id self, SEL _cmd) {
     (void)self; (void)_cmd;
-    Class inputCls = objc_getClass("AVCaptureDeviceInput");
-    if (inputCls == Nil) {
-        inputCls = objc_getClass("AVCaptureInput");
-    }
-    return (inputCls != Nil) ? inputCls : [NSObject class];
+    return ps_vcam_first_class("AVCaptureDeviceInput", "AVCaptureInput");
 }
 
 static Class ps_vcam_get_input_class(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        Class baseCls = objc_getClass("AVCaptureInput");
-        if (baseCls == Nil) {
-            baseCls = [NSObject class];
-        }
-        Class cls = objc_allocateClassPair(baseCls, "PSVirtualCaptureDeviceInput", 0);
-        if (cls == Nil) {
-            s_ps_vcam_input_cls = objc_getClass("PSVirtualCaptureDeviceInput");
-            if (s_ps_vcam_input_cls != Nil) {
-                pt_register_hidden_runtime_class_ptr(s_ps_vcam_input_cls);
-            }
-            return;
-        }
-        IMP initIMP = class_getMethodImplementation([NSObject class], @selector(init));
-        if (initIMP != NULL) {
-            class_addMethod(cls, @selector(init), initIMP, "@@:");
-        }
-        class_addMethod(cls, @selector(class), (IMP)ps_vcam_input_class, "#@:");
-        class_addMethod(cls, sel_registerName("device"), (IMP)ps_vcam_input_device, "@@:");
-        class_addMethod(cls, sel_registerName("ports"), (IMP)ps_vcam_input_ports, "@@:");
-        objc_registerClassPair(cls);
-        pt_register_hidden_class("PSVirtualCaptureDeviceInput");
-        pt_register_hidden_runtime_class_ptr(cls);
-        s_ps_vcam_input_cls = cls;
+        const pt_vcam_method_spec_t kMethods[] = {
+            { "class", (IMP)ps_vcam_input_class, "#@:" },
+            { "device", (IMP)ps_vcam_input_device, "@@:" },
+            { "ports", (IMP)ps_vcam_input_ports, "@@:" }
+        };
+        s_ps_vcam_input_cls = ps_vcam_define_hidden_class(
+            "PSVirtualCaptureDeviceInput", "AVCaptureInput", NULL,
+            kMethods, sizeof(kMethods) / sizeof(kMethods[0]));
     });
     return s_ps_vcam_input_cls;
 }
@@ -829,54 +831,26 @@ static NSArray *ps_vcam_meta_corners(id self, SEL _cmd) {
     ];
 }
 
-static pt_cm_time_t ps_vcam_meta_time(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-    pt_cm_time_t t = { 0, 1, 1U, 0 };
-    return t;
-}
-
 static Class ps_vcam_meta_class(id self, SEL _cmd) {
     (void)self; (void)_cmd;
-    Class metaCls = objc_getClass("AVMetadataMachineReadableCodeObject");
-    if (metaCls == Nil) {
-        metaCls = objc_getClass("AVMetadataObject");
-    }
-    return (metaCls != Nil) ? metaCls : [NSObject class];
+    return ps_vcam_first_class("AVMetadataMachineReadableCodeObject", "AVMetadataObject");
 }
 
 static Class ps_vcam_get_meta_class(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        Class baseCls = objc_getClass("AVMetadataMachineReadableCodeObject");
-        if (baseCls == Nil) {
-            baseCls = objc_getClass("AVMetadataObject");
-        }
-        if (baseCls == Nil) {
-            baseCls = [NSObject class];
-        }
-        Class cls = objc_allocateClassPair(baseCls, "PSVirtualMetadataObject", 0);
-        if (cls == Nil) {
-            s_ps_vcam_meta_cls = objc_getClass("PSVirtualMetadataObject");
-            if (s_ps_vcam_meta_cls != Nil) {
-                pt_register_hidden_runtime_class_ptr(s_ps_vcam_meta_cls);
-            }
-            return;
-        }
-        IMP initIMP = class_getMethodImplementation([NSObject class], @selector(init));
-        if (initIMP != NULL) {
-            class_addMethod(cls, @selector(init), initIMP, "@@:");
-        }
-        class_addMethod(cls, @selector(class), (IMP)ps_vcam_meta_class, "#@:");
-        class_addMethod(cls, sel_registerName("type"), (IMP)ps_vcam_meta_type, "@@:");
-        class_addMethod(cls, sel_registerName("stringValue"), (IMP)ps_vcam_meta_stringValue, "@@:");
-        class_addMethod(cls, sel_registerName("bounds"), (IMP)ps_vcam_meta_bounds, "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
-        class_addMethod(cls, sel_registerName("corners"), (IMP)ps_vcam_meta_corners, "@@:");
-        class_addMethod(cls, sel_registerName("time"), (IMP)ps_vcam_meta_time, "{CMTime=qiIq}@:");
-        class_addMethod(cls, sel_registerName("duration"), (IMP)ps_vcam_meta_time, "{CMTime=qiIq}@:");
-        objc_registerClassPair(cls);
-        pt_register_hidden_class("PSVirtualMetadataObject");
-        pt_register_hidden_runtime_class_ptr(cls);
-        s_ps_vcam_meta_cls = cls;
+        const pt_vcam_method_spec_t kMethods[] = {
+            { "class", (IMP)ps_vcam_meta_class, "#@:" },
+            { "type", (IMP)ps_vcam_meta_type, "@@:" },
+            { "stringValue", (IMP)ps_vcam_meta_stringValue, "@@:" },
+            { "bounds", (IMP)ps_vcam_meta_bounds, "{CGRect={CGPoint=dd}{CGSize=dd}}@:" },
+            { "corners", (IMP)ps_vcam_meta_corners, "@@:" },
+            { "time", (IMP)ps_vcam_zero_cm_time, "{CMTime=qiIq}@:" },
+            { "duration", (IMP)ps_vcam_zero_cm_time, "{CMTime=qiIq}@:" }
+        };
+        s_ps_vcam_meta_cls = ps_vcam_define_hidden_class(
+            "PSVirtualMetadataObject", "AVMetadataMachineReadableCodeObject", "AVMetadataObject",
+            kMethods, sizeof(kMethods) / sizeof(kMethods[0]));
     });
     return s_ps_vcam_meta_cls;
 }
@@ -926,51 +900,29 @@ static BOOL ps_vcam_photo_isRaw(id self, SEL _cmd) {
     return NO;
 }
 
-static pt_cm_time_t ps_vcam_photo_timestamp(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-    pt_cm_time_t t = { 0, 1, 1U, 0 };
-    return t;
-}
-
 static Class ps_vcam_photo_class(id self, SEL _cmd) {
     (void)self; (void)_cmd;
-    Class photoCls = objc_getClass("AVCapturePhoto");
-    return (photoCls != Nil) ? photoCls : [NSObject class];
+    return ps_vcam_first_class("AVCapturePhoto", NULL);
 }
 
 static Class ps_vcam_get_photo_class(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        Class baseCls = objc_getClass("AVCapturePhoto");
-        if (baseCls == Nil) {
-            baseCls = [NSObject class];
-        }
-        Class cls = objc_allocateClassPair(baseCls, "PSVirtualCapturePhoto", 0);
-        if (cls == Nil) {
-            s_ps_vcam_photo_cls = objc_getClass("PSVirtualCapturePhoto");
-            if (s_ps_vcam_photo_cls != Nil) {
-                pt_register_hidden_runtime_class_ptr(s_ps_vcam_photo_cls);
-            }
-            return;
-        }
-        IMP initIMP = class_getMethodImplementation([NSObject class], @selector(init));
-        if (initIMP != NULL) {
-            class_addMethod(cls, @selector(init), initIMP, "@@:");
-        }
-        class_addMethod(cls, @selector(class), (IMP)ps_vcam_photo_class, "#@:");
-        class_addMethod(cls, sel_registerName("fileDataRepresentation"), (IMP)ps_vcam_photo_fileData, "@@:");
-        class_addMethod(cls, sel_registerName("CGImageRepresentation"), (IMP)ps_vcam_photo_cgImage, "^{CGImage=}@:");
-        class_addMethod(cls, sel_registerName("previewCGImageRepresentation"), (IMP)ps_vcam_photo_cgImage, "^{CGImage=}@:");
-        class_addMethod(cls, sel_registerName("pixelBuffer"), (IMP)ps_vcam_photo_pixelBuffer, "^{__CVBuffer=}@:");
-        class_addMethod(cls, sel_registerName("previewPixelBuffer"), (IMP)ps_vcam_photo_pixelBuffer, "^{__CVBuffer=}@:");
-        class_addMethod(cls, sel_registerName("metadata"), (IMP)ps_vcam_photo_metadata, "@@:");
-        class_addMethod(cls, sel_registerName("resolvedSettings"), (IMP)ps_vcam_photo_resolvedSettings, "@@:");
-        class_addMethod(cls, sel_registerName("isRawPhoto"), (IMP)ps_vcam_photo_isRaw, "B@:");
-        class_addMethod(cls, sel_registerName("timestamp"), (IMP)ps_vcam_photo_timestamp, "{CMTime=qiIq}@:");
-        objc_registerClassPair(cls);
-        pt_register_hidden_class("PSVirtualCapturePhoto");
-        pt_register_hidden_runtime_class_ptr(cls);
-        s_ps_vcam_photo_cls = cls;
+        const pt_vcam_method_spec_t kMethods[] = {
+            { "class", (IMP)ps_vcam_photo_class, "#@:" },
+            { "fileDataRepresentation", (IMP)ps_vcam_photo_fileData, "@@:" },
+            { "CGImageRepresentation", (IMP)ps_vcam_photo_cgImage, "^{CGImage=}@:" },
+            { "previewCGImageRepresentation", (IMP)ps_vcam_photo_cgImage, "^{CGImage=}@:" },
+            { "pixelBuffer", (IMP)ps_vcam_photo_pixelBuffer, "^{__CVBuffer=}@:" },
+            { "previewPixelBuffer", (IMP)ps_vcam_photo_pixelBuffer, "^{__CVBuffer=}@:" },
+            { "metadata", (IMP)ps_vcam_photo_metadata, "@@:" },
+            { "resolvedSettings", (IMP)ps_vcam_photo_resolvedSettings, "@@:" },
+            { "isRawPhoto", (IMP)ps_vcam_photo_isRaw, "B@:" },
+            { "timestamp", (IMP)ps_vcam_zero_cm_time, "{CMTime=qiIq}@:" }
+        };
+        s_ps_vcam_photo_cls = ps_vcam_define_hidden_class(
+            "PSVirtualCapturePhoto", "AVCapturePhoto", NULL,
+            kMethods, sizeof(kMethods) / sizeof(kMethods[0]));
     });
     return s_ps_vcam_photo_cls;
 }
@@ -1416,19 +1368,11 @@ static void ps_vcam_emit_tick(id session, PSVirtualSessionController *ctrl) {
             if (videoFramePB != NULL) {
                 if (fmt == kPTPixelFormatBGRA) {
                     pb = s_cm_cv_api.pbRetain(videoFramePB);
-                } else if (fmt == kPTPixelFormat420f) {
-                    if (video420fPB == NULL) {
-                        video420fPB = ps_vcam_create_420_from_bgra(videoFramePB, kPTPixelFormat420f);
-                    }
-                    if (video420fPB != NULL) {
-                        pb = s_cm_cv_api.pbRetain(video420fPB);
-                    }
-                } else if (fmt == kPTPixelFormat420v) {
-                    if (video420vPB == NULL) {
-                        video420vPB = ps_vcam_create_420_from_bgra(videoFramePB, kPTPixelFormat420v);
-                    }
-                    if (video420vPB != NULL) {
-                        pb = s_cm_cv_api.pbRetain(video420vPB);
+                } else if (fmt == kPTPixelFormat420f || fmt == kPTPixelFormat420v) {
+                    void *converted = ps_vcam_get_or_make_420(
+                        videoFramePB, (fmt == kPTPixelFormat420f) ? &video420fPB : &video420vPB, fmt);
+                    if (converted != NULL) {
+                        pb = s_cm_cv_api.pbRetain(converted);
                     }
                 }
             }
@@ -1521,18 +1465,10 @@ static void ps_vcam_emit_tick(id session, PSVirtualSessionController *ctrl) {
         }
     }
 
-    if (video420fPB != NULL && s_cm_cv_api.pbRelease != NULL) {
-        s_cm_cv_api.pbRelease(video420fPB);
-    }
-    if (video420vPB != NULL && s_cm_cv_api.pbRelease != NULL) {
-        s_cm_cv_api.pbRelease(video420vPB);
-    }
-    if (videoFramePB != NULL && s_cm_cv_api.pbRelease != NULL) {
-        s_cm_cv_api.pbRelease(videoFramePB);
-    }
-    if (fallbackBGRA != NULL && s_cm_cv_api.pbRelease != NULL) {
-        s_cm_cv_api.pbRelease(fallbackBGRA);
-    }
+    ps_vcam_release_pb(&video420fPB);
+    ps_vcam_release_pb(&video420vPB);
+    ps_vcam_release_pb(&videoFramePB);
+    ps_vcam_release_pb(&fallbackBGRA);
     (void)session;
 }
 
@@ -1784,9 +1720,7 @@ __attribute__((visibility("hidden")))
         if (cgImg != NULL) {
             CGImageRelease(cgImg);
         }
-        if (pb != NULL && s_cm_cv_api.pbRelease != NULL) {
-            s_cm_cv_api.pbRelease(pb);
-        }
+        ps_vcam_release_pb(&pb);
         SEL finSel = sel_registerName("captureOutput:didFinishProcessingPhoto:error:");
         if (delegate != nil && photo != nil && [delegate respondsToSelector:finSel]) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -1798,128 +1732,90 @@ __attribute__((visibility("hidden")))
     [self pm_ps_vcam_capturePhotoWithSettings:settings delegate:delegate];
 }
 
-+ (id) pm_ps_vcam_layerWithSession:(id)session {
-    id layer = [self pm_ps_vcam_layerWithSession:session];
+static void ps_vcam_track_preview_layer(id session, id layer) {
     if (layer != nil && session != nil) {
         PSVirtualSessionController *ctrl = ps_vcam_session_ctrl(session, YES);
         os_unfair_lock_lock(&ctrl->_lock);
         [ctrl->_previewLayers addObject:layer];
         os_unfair_lock_unlock(&ctrl->_lock);
     }
+}
+
++ (id) pm_ps_vcam_layerWithSession:(id)session {
+    id layer = [self pm_ps_vcam_layerWithSession:session];
+    ps_vcam_track_preview_layer(session, layer);
     return layer;
 }
 
 - (id) pm_ps_vcam_initWithSession:(id)session __attribute__((objc_method_family(init))) {
     self = [self pm_ps_vcam_initWithSession:session];
-    if (self != nil && session != nil) {
-        PSVirtualSessionController *ctrl = ps_vcam_session_ctrl(session, YES);
-        os_unfair_lock_lock(&ctrl->_lock);
-        [ctrl->_previewLayers addObject:self];
-        os_unfair_lock_unlock(&ctrl->_lock);
-    }
+    ps_vcam_track_preview_layer(session, self);
     return self;
 }
 
 - (void) pm_ps_vcam_layer_setSession:(id)session {
     [self pm_ps_vcam_layer_setSession:session];
-    if (session != nil) {
-        PSVirtualSessionController *ctrl = ps_vcam_session_ctrl(session, YES);
-        os_unfair_lock_lock(&ctrl->_lock);
-        [ctrl->_previewLayers addObject:self];
-        os_unfair_lock_unlock(&ctrl->_lock);
-    }
+    ps_vcam_track_preview_layer(session, self);
 }
 
 @end
 
 static os_unfair_lock s_vcam_feed_hooks_lock = OS_UNFAIR_LOCK_INIT;
-static BOOL s_vcam_session_hooks_done = NO;
-static BOOL s_vcam_vdo_hooks_done = NO;
-static BOOL s_vcam_meta_hooks_done = NO;
-static BOOL s_vcam_photo_hooks_done = NO;
-static BOOL s_vcam_preview_hooks_done = NO;
+static uint8_t s_vcam_hooks_done_mask = 0;
 static _Atomic bool s_vcam_all_feed_hooks_done = false;
 
 __attribute__((visibility("hidden"))) void ps_install_vcam_feed_hooks_if_loaded(void) {
     if (atomic_load_explicit(&s_vcam_all_feed_hooks_done, memory_order_acquire)) {
         return;
     }
+    static const ps_swizzle_entry_t kSessEntries[] = {
+        { "canAddInput:", "pm_ps_vcam_canAddInput:", NO },
+        { "addInput:", "pm_ps_vcam_addInput:", NO },
+        { "removeInput:", "pm_ps_vcam_removeInput:", NO },
+        { "inputs", "pm_ps_vcam_inputs", NO },
+        { "canAddOutput:", "pm_ps_vcam_canAddOutput:", NO },
+        { "addOutput:", "pm_ps_vcam_addOutput:", NO },
+        { "removeOutput:", "pm_ps_vcam_removeOutput:", NO },
+        { "outputs", "pm_ps_vcam_outputs", NO },
+        { "startRunning", "pm_ps_vcam_startRunning", NO },
+        { "stopRunning", "pm_ps_vcam_stopRunning", NO },
+        { "isRunning", "pm_ps_vcam_isRunning", NO },
+    };
+    static const ps_swizzle_entry_t kVdoEntries[] = {
+        { "setSampleBufferDelegate:queue:", "pm_ps_vcam_setSampleBufferDelegate:queue:", NO },
+    };
+    static const ps_swizzle_entry_t kMetaEntries[] = {
+        { "setMetadataObjectsDelegate:queue:", "pm_ps_vcam_setMetadataObjectsDelegate:queue:", NO },
+    };
+    static const ps_swizzle_entry_t kPhotoEntries[] = {
+        { "capturePhotoWithSettings:delegate:", "pm_ps_vcam_capturePhotoWithSettings:delegate:", NO },
+    };
+    static const ps_swizzle_entry_t kPrevEntries[] = {
+        { "layerWithSession:", "pm_ps_vcam_layerWithSession:", YES },
+        { "initWithSession:", "pm_ps_vcam_initWithSession:", NO },
+        { "setSession:", "pm_ps_vcam_layer_setSession:", NO },
+    };
+    static const struct {
+        uint8_t bit;
+        const char *clsName;
+        const ps_swizzle_entry_t *entries;
+        size_t count;
+    } kGroups[] = {
+        { 0x01, "AVCaptureSession", kSessEntries, sizeof(kSessEntries) / sizeof(kSessEntries[0]) },
+        { 0x02, "AVCaptureVideoDataOutput", kVdoEntries, sizeof(kVdoEntries) / sizeof(kVdoEntries[0]) },
+        { 0x04, "AVCaptureMetadataOutput", kMetaEntries, sizeof(kMetaEntries) / sizeof(kMetaEntries[0]) },
+        { 0x08, "AVCapturePhotoOutput", kPhotoEntries, sizeof(kPhotoEntries) / sizeof(kPhotoEntries[0]) },
+        { 0x10, "AVCaptureVideoPreviewLayer", kPrevEntries, sizeof(kPrevEntries) / sizeof(kPrevEntries[0]) },
+    };
+
     os_unfair_lock_lock(&s_vcam_feed_hooks_lock);
-    if (!s_vcam_session_hooks_done) {
-        Class sessCls = objc_getClass("AVCaptureSession");
-        if (sessCls != Nil) {
-            SEL pairs[][2] = {
-                { sel_registerName("canAddInput:"), @selector(pm_ps_vcam_canAddInput:) },
-                { sel_registerName("addInput:"), @selector(pm_ps_vcam_addInput:) },
-                { sel_registerName("removeInput:"), @selector(pm_ps_vcam_removeInput:) },
-                { sel_registerName("inputs"), @selector(pm_ps_vcam_inputs) },
-                { sel_registerName("canAddOutput:"), @selector(pm_ps_vcam_canAddOutput:) },
-                { sel_registerName("addOutput:"), @selector(pm_ps_vcam_addOutput:) },
-                { sel_registerName("removeOutput:"), @selector(pm_ps_vcam_removeOutput:) },
-                { sel_registerName("outputs"), @selector(pm_ps_vcam_outputs) },
-                { sel_registerName("startRunning"), @selector(pm_ps_vcam_startRunning) },
-                { sel_registerName("stopRunning"), @selector(pm_ps_vcam_stopRunning) },
-                { sel_registerName("isRunning"), @selector(pm_ps_vcam_isRunning) }
-            };
-            for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
-                if (class_getInstanceMethod(sessCls, pairs[i][0]) != NULL) {
-                    ps_swizzle_instance_method(sessCls, pairs[i][0], pairs[i][1]);
-                }
-            }
-            s_vcam_session_hooks_done = YES;
+    for (size_t i = 0; i < sizeof(kGroups) / sizeof(kGroups[0]); i++) {
+        if ((s_vcam_hooks_done_mask & kGroups[i].bit) == 0 &&
+            ps_swizzle_class_entries(kGroups[i].clsName, kGroups[i].entries, kGroups[i].count)) {
+            s_vcam_hooks_done_mask |= kGroups[i].bit;
         }
     }
-    if (!s_vcam_vdo_hooks_done) {
-        Class vdoCls = objc_getClass("AVCaptureVideoDataOutput");
-        if (vdoCls != Nil) {
-            SEL setDelSel = sel_registerName("setSampleBufferDelegate:queue:");
-            if (class_getInstanceMethod(vdoCls, setDelSel) != NULL) {
-                ps_swizzle_instance_method(vdoCls, setDelSel, @selector(pm_ps_vcam_setSampleBufferDelegate:queue:));
-            }
-            s_vcam_vdo_hooks_done = YES;
-        }
-    }
-    if (!s_vcam_meta_hooks_done) {
-        Class metaCls = objc_getClass("AVCaptureMetadataOutput");
-        if (metaCls != Nil) {
-            SEL setMetaSel = sel_registerName("setMetadataObjectsDelegate:queue:");
-            if (class_getInstanceMethod(metaCls, setMetaSel) != NULL) {
-                ps_swizzle_instance_method(metaCls, setMetaSel, @selector(pm_ps_vcam_setMetadataObjectsDelegate:queue:));
-            }
-            s_vcam_meta_hooks_done = YES;
-        }
-    }
-    if (!s_vcam_photo_hooks_done) {
-        Class photoCls = objc_getClass("AVCapturePhotoOutput");
-        if (photoCls != Nil) {
-            SEL capSel = sel_registerName("capturePhotoWithSettings:delegate:");
-            if (class_getInstanceMethod(photoCls, capSel) != NULL) {
-                ps_swizzle_instance_method(photoCls, capSel, @selector(pm_ps_vcam_capturePhotoWithSettings:delegate:));
-            }
-            s_vcam_photo_hooks_done = YES;
-        }
-    }
-    if (!s_vcam_preview_hooks_done) {
-        Class prevCls = objc_getClass("AVCaptureVideoPreviewLayer");
-        if (prevCls != Nil) {
-            SEL clsLaySel = sel_registerName("layerWithSession:");
-            if (class_getClassMethod(prevCls, clsLaySel) != NULL) {
-                ps_swizzle_class_method(prevCls, clsLaySel, @selector(pm_ps_vcam_layerWithSession:));
-            }
-            SEL initSessSel = sel_registerName("initWithSession:");
-            if (class_getInstanceMethod(prevCls, initSessSel) != NULL) {
-                ps_swizzle_instance_method(prevCls, initSessSel, @selector(pm_ps_vcam_initWithSession:));
-            }
-            SEL setSessSel = sel_registerName("setSession:");
-            if (class_getInstanceMethod(prevCls, setSessSel) != NULL) {
-                ps_swizzle_instance_method(prevCls, setSessSel, @selector(pm_ps_vcam_layer_setSession:));
-            }
-            s_vcam_preview_hooks_done = YES;
-        }
-    }
-    BOOL allDone = (s_vcam_session_hooks_done && s_vcam_vdo_hooks_done &&
-                    s_vcam_meta_hooks_done && s_vcam_photo_hooks_done &&
-                    s_vcam_preview_hooks_done);
+    BOOL allDone = (s_vcam_hooks_done_mask == 0x1F);
     os_unfair_lock_unlock(&s_vcam_feed_hooks_lock);
     if (allDone) {
         atomic_store_explicit(&s_vcam_all_feed_hooks_done, true, memory_order_release);

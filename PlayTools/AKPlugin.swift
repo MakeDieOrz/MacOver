@@ -885,78 +885,12 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
         return NSSize(width: width, height: height)
     }
 
-    private static func resolveHostUserRoot() -> String {
-        let rawEnv = getenv("CFFIXED_USER_HOME") ?? getenv("HOME")
-        if let rawEnv, let envStr = String(validatingCString: rawEnv), envStr.hasPrefix("/") {
-            var path = envStr
-            if path.hasPrefix("/System/Volumes/Data/") {
-                path.removeFirst("/System/Volumes/Data".count)
-            }
-            if let range = path.range(of: "/Library/Containers/"), range.lowerBound > path.startIndex {
-                return String(path[..<range.lowerBound])
-            }
-            if path.hasPrefix("/Users/") {
-                let afterUsers = path.index(path.startIndex, offsetBy: "/Users/".count)
-                if let slash = path[afterUsers...].firstIndex(of: "/") {
-                    return String(path[..<slash])
-                }
-                if afterUsers < path.endIndex {
-                    return path
-                }
-            }
-        }
-        if let passwdEntry = getpwuid(getuid()), let dirPtr = passwdEntry.pointee.pw_dir {
-            let dir = String(cString: dirPtr)
-            if dir.hasPrefix("/") {
-                return dir
-            }
-        }
-        return FileManager.default.homeDirectoryForCurrentUser.path
-    }
-
-    private static func resolveSettingsURL(bundleIdentifier: String) -> URL {
-        if let overridePtr = getenv("PLAYTOOLS_SETTINGS_PLIST"),
-           let overridePath = String(validatingCString: overridePtr),
-           overridePath.hasPrefix("/") {
-            return URL(fileURLWithPath: overridePath)
-        }
-        let settingsDir = URL(fileURLWithPath: resolveHostUserRoot())
-            .appendingPathComponent("Library/Containers/app.makedie.MacOver")
-            .appendingPathComponent("App Settings")
-        if !bundleIdentifier.isEmpty {
-            let primary = settingsDir.appendingPathComponent("\(bundleIdentifier).plist")
-            if FileManager.default.fileExists(atPath: primary.path) {
-                return primary
-            }
-            if let cfHomePtr = getenv("CFFIXED_USER_HOME"),
-               let cfHome = String(validatingCString: cfHomePtr),
-               let marker = cfHome.range(of: "/Library/Containers/") {
-                let tail = cfHome[marker.upperBound...]
-                let cid = tail.prefix(while: { $0 != "/" })
-                if !cid.isEmpty {
-                    let alt = settingsDir.appendingPathComponent("\(cid).plist")
-                    if FileManager.default.fileExists(atPath: alt.path) {
-                        return alt
-                    }
-                }
-            }
-            return primary
-        }
-        if let cfHomePtr = getenv("CFFIXED_USER_HOME"),
-           let cfHome = String(validatingCString: cfHomePtr),
-           let marker = cfHome.range(of: "/Library/Containers/") {
-            let tail = cfHome[marker.upperBound...]
-            let cid = tail.prefix(while: { $0 != "/" })
-            if !cid.isEmpty {
-                return settingsDir.appendingPathComponent("\(cid).plist")
-            }
-        }
-        return settingsDir.appendingPathComponent("\(bundleIdentifier).plist")
-    }
-
     fileprivate static let akAppSettingsData: AppSettingsData? = {
         let bundleIdentifier = Bundle.main.bundleIdentifier ?? ""
-        let settingsURL = resolveSettingsURL(bundleIdentifier: bundleIdentifier)
+        let settingsURL = PTHostSettingsLocator.resolveSettingsURL(
+            bundleIdentifier: bundleIdentifier,
+            fallbackToUsersUsername: false
+        )
         guard let data = try? Data(contentsOf: settingsURL),
               let decoded = try? PropertyListDecoder().decode(AppSettingsData.self, from: data) else {
             return nil

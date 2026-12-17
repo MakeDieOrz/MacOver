@@ -364,16 +364,16 @@ static size_t s_backup_code_resources_len = 0;
 static dev_t s_backup_code_resources_dev = 0;
 static ino_t s_backup_code_resources_ino = 0;
 static BOOL s_has_backup_code_resources = NO;
-static os_unfair_lock s_synth_code_res_lock = OS_UNFAIR_LOCK_INIT;
-static _Atomic bool s_has_synth_code_res = false;
-static char s_synth_code_res_path[PATH_MAX];
-static dev_t s_synth_code_res_dev = 0;
-static ino_t s_synth_code_res_ino = 0;
-static os_unfair_lock s_synth_info_plist_lock = OS_UNFAIR_LOCK_INIT;
-static _Atomic bool s_has_synth_info_plist = false;
-static char s_synth_info_plist_path[PATH_MAX];
-static dev_t s_synth_info_plist_dev = 0;
-static ino_t s_synth_info_plist_ino = 0;
+typedef struct {
+    os_unfair_lock lock;
+    _Atomic bool has_path;
+    char path[PATH_MAX];
+    dev_t dev;
+    ino_t ino;
+} pt_synth_plist_cache_t;
+
+static pt_synth_plist_cache_t s_synth_code_res_cache = { .lock = OS_UNFAIR_LOCK_INIT };
+static pt_synth_plist_cache_t s_synth_info_plist_cache = { .lock = OS_UNFAIR_LOCK_INIT };
 static char s_backup_executable_path[PATH_MAX];
 static size_t s_backup_executable_len = 0;
 static dev_t s_backup_executable_dev = 0;
@@ -558,6 +558,57 @@ static BOOL pt_rel_data_subpath_is_host_user_symlink(const char *rel) {
     return NO;
 }
 
+static inline BOOL pt_caller_is_app_cached(const void *caller, int *inout_is_sys_caller) {
+    if (*inout_is_sys_caller < 0) {
+        *inout_is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
+    }
+    return (*inout_is_sys_caller == 0);
+}
+
+typedef enum {
+    PT_HM_DIR = 0,
+    PT_HM_EXACT = 1,
+    PT_HM_PREFIX = 2,
+} pt_hidden_match_mode_t;
+
+typedef struct {
+    const char *str;
+    uint16_t len;
+    uint8_t mode;
+    uint8_t bypass_only;
+} pt_hidden_rule_t;
+
+#define PT_HR_DIR(lit, bp)    { (lit), (uint16_t)(sizeof(lit) - 1U), PT_HM_DIR,    (bp) }
+#define PT_HR_EXACT(lit, bp)  { (lit), (uint16_t)(sizeof(lit) - 1U), PT_HM_EXACT,  (bp) }
+#define PT_HR_PREFIX(lit, bp) { (lit), (uint16_t)(sizeof(lit) - 1U), PT_HM_PREFIX, (bp) }
+
+static BOOL pt_match_hidden_rules(const char *s, const pt_hidden_rule_t *rules, size_t count, BOOL bypass_on) {
+    for (size_t i = 0; i < count; i++) {
+        if (rules[i].bypass_only && !bypass_on) {
+            continue;
+        }
+        size_t len = rules[i].len;
+        switch (rules[i].mode) {
+            case PT_HM_DIR:
+                if (strncasecmp(s, rules[i].str, len) == 0 && (s[len] == '\0' || s[len] == '/')) {
+                    return YES;
+                }
+                break;
+            case PT_HM_EXACT:
+                if (strcasecmp(s, rules[i].str) == 0) {
+                    return YES;
+                }
+                break;
+            case PT_HM_PREFIX:
+                if (strncasecmp(s, rules[i].str, len) == 0) {
+                    return YES;
+                }
+                break;
+        }
+    }
+    return NO;
+}
+
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_normalized_path_cached_caller(const char *norm, const void *caller, int *inout_is_sys_caller) {
     if (norm == NULL || norm[0] == '\0') {
         return NO;
@@ -574,10 +625,7 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_normalized_path_cached_c
                 if (!pt_rel_subpath_has_hidden_plugin_component(rel)) {
                     return NO;
                 }
-                if (*inout_is_sys_caller < 0) {
-                    *inout_is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
-                }
-                return (*inout_is_sys_caller == 0);
+                return pt_caller_is_app_cached(caller, inout_is_sys_caller);
             }
         }
         int data_state = atomic_load_explicit(&s_data_map_state, memory_order_acquire);
@@ -595,10 +643,7 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_normalized_path_cached_c
                     !pt_rel_data_subpath_is_host_user_symlink(rel)) {
                     return NO;
                 }
-                if (*inout_is_sys_caller < 0) {
-                    *inout_is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
-                }
-                return (*inout_is_sys_caller == 0);
+                return pt_caller_is_app_cached(caller, inout_is_sys_caller);
             }
         }
         const char *grp_rel = pt_match_group_container_subpath(stripped);
@@ -607,18 +652,11 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_normalized_path_cached_c
                 !pt_path_has_hidden_runtime_artifact_cstr(grp_rel)) {
                 return NO;
             }
-            if (*inout_is_sys_caller < 0) {
-                *inout_is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
-            }
-            return (*inout_is_sys_caller == 0);
+            return pt_caller_is_app_cached(caller, inout_is_sys_caller);
         }
-        if (had_data_vol_prefix && pt_is_bypass_enabled()) {
-            if (*inout_is_sys_caller < 0) {
-                *inout_is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
-            }
-            if (*inout_is_sys_caller == 0) {
-                return YES;
-            }
+        if (had_data_vol_prefix && pt_is_bypass_enabled() &&
+            pt_caller_is_app_cached(caller, inout_is_sys_caller)) {
+            return YES;
         }
         if (!atomic_load_explicit(&s_app_backup_ready, memory_order_acquire) &&
             strcasestr(stripped, "AppBackups") != NULL &&
@@ -629,17 +667,11 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_normalized_path_cached_c
         if (atomic_load_explicit(&s_app_backup_ready, memory_order_acquire) &&
             s_app_backup_dir_len > 0 &&
             pt_match_prefix_modulo_private(stripped, s_app_backup_dir, s_app_backup_dir_len) != NULL) {
-            if (*inout_is_sys_caller < 0) {
-                *inout_is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
-            }
-            return (*inout_is_sys_caller == 0);
+            return pt_caller_is_app_cached(caller, inout_is_sys_caller);
         }
         if (strcasestr(stripped, "/app.makedie.MacOver/SVCPatches") != NULL ||
             strcasestr(stripped, "/io.playcover.PlayCover/SVCPatches") != NULL) {
-            if (*inout_is_sys_caller < 0) {
-                *inout_is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
-            }
-            return (*inout_is_sys_caller == 0);
+            return pt_caller_is_app_cached(caller, inout_is_sys_caller);
         }
     }
 
@@ -798,213 +830,146 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_normalized_path_cached_c
     BOOL check_bypass_artifacts = pt_is_bypass_enabled();
     BOOL is_candidate = NO;
     if (stripped[0] == '/') {
+        static const pt_hidden_rule_t kCandVar[] = {
+            PT_HR_EXACT("/var/select/sh",        0),
+            PT_HR_DIR(  "/var/vm",                1),
+            PT_HR_EXACT("/var/run/utmpx",         1),
+            PT_HR_EXACT("/var/run/resolv.conf",   1),
+            PT_HR_DIR(  "/var/db/dslocal",        1),
+            PT_HR_DIR(  "/var/db/receipts",       1),
+            PT_HR_DIR(  "/var/db/SystemPolicy",   1),
+        };
+        static const pt_hidden_rule_t kCandEtc[] = {
+            PT_HR_EXACT("/etc/resolv.conf",    1),
+            PT_HR_EXACT("/etc/synthetic.conf", 1),
+            PT_HR_EXACT("/etc/paths",          1),
+            PT_HR_DIR(  "/etc/paths.d",        1),
+        };
+        static const pt_hidden_rule_t kCandDot[] = {
+            PT_HR_EXACT("/.VolumeIcon.icns", 1),
+            PT_HR_EXACT("/.file",            1),
+            PT_HR_DIR(  "/.vol",             1),
+        };
+        static const pt_hidden_rule_t kCandL[] = {
+            PT_HR_DIR(   "/Library/Application Support",                             1),
+            PT_HR_DIR(   "/Library/Desktop Pictures",                                1),
+            PT_HR_DIR(   "/Library/LaunchDaemons",                                   1),
+            PT_HR_DIR(   "/Library/LaunchAgents",                                    1),
+            PT_HR_DIR(   "/Library/Frameworks",                                      1),
+            PT_HR_DIR(   "/Library/Extensions",                                      1),
+            PT_HR_DIR(   "/Library/Printers",                                        1),
+            PT_HR_DIR(   "/Library/PreferencePanes",                                 1),
+            PT_HR_DIR(   "/Library/Screen Savers",                                   1),
+            PT_HR_DIR(   "/Library/PrivilegedHelperTools",                           1),
+            PT_HR_DIR(   "/Library/Input Methods",                                   1),
+            PT_HR_DIR(   "/Library/Internet Plug-Ins",                               1),
+            PT_HR_DIR(   "/Library/QuickLook",                                       1),
+            PT_HR_DIR(   "/Library/ScriptingAdditions",                              1),
+            PT_HR_DIR(   "/Library/StartupItems",                                    1),
+            PT_HR_DIR(   "/Library/SystemExtensions",                                1),
+            PT_HR_DIR(   "/Library/DriverExtensions",                                1),
+            PT_HR_DIR(   "/Library/KernelCollections",                               1),
+            PT_HR_DIR(   "/Library/Receipts",                                        1),
+            PT_HR_DIR(   "/Library/User Pictures",                                   1),
+            PT_HR_DIR(   "/Library/User Template",                                   1),
+            PT_HR_DIR(   "/Library/Sandbox",                                         1),
+            PT_HR_EXACT( "/Library/Preferences/SystemConfiguration/preferences.plist", 1),
+            PT_HR_EXACT( "/Library/Preferences/com.apple.TimeMachine.plist",          1),
+            PT_HR_PREFIX("/Library/Preferences/com.apple.windowserver",               1),
+            PT_HR_EXACT( "/Library/Preferences/com.apple.loginwindow.plist",          1),
+        };
+        static const pt_hidden_rule_t kCandS[] = {
+            PT_HR_DIR(  "/System/iOSSupport",                                     0),
+            PT_HR_DIR(  "/System/Applications",                                   1),
+            PT_HR_DIR(  "/System/Cryptexes",                                      1),
+            PT_HR_DIR(  "/System/DriverKit",                                      1),
+            PT_HR_DIR(  "/System/KernelKit",                                      1),
+            PT_HR_DIR(  "/System/x86Support",                                     1),
+            PT_HR_DIR(  "/System/Developer",                                      1),
+            PT_HR_DIR(  "/System/Library/Extensions",                             1),
+            PT_HR_DIR(  "/System/Library/CoreServices/Finder.app",                1),
+            PT_HR_DIR(  "/System/Library/CoreServices/Dock.app",                  1),
+            PT_HR_DIR(  "/System/Library/CoreServices/SystemUIServer.app",        1),
+            PT_HR_DIR(  "/System/Library/CoreServices/ControlCenter.app",         1),
+            PT_HR_DIR(  "/System/Library/CoreServices/WindowManager.app",         1),
+            PT_HR_DIR(  "/System/Library/CoreServices/NotificationCenter.app",    1),
+            PT_HR_EXACT("/System/Library/CoreServices/iOSSystemVersion.plist",    1),
+            PT_HR_DIR(  "/System/Volumes",                                        1),
+        };
+        static const pt_hidden_rule_t kCandU[] = {
+            PT_HR_DIR(   "/Users",                  1),
+            PT_HR_EXACT( "/usr/bin/sudo",           0),
+            PT_HR_EXACT( "/usr/bin/ssh",            0),
+            PT_HR_EXACT( "/usr/bin/sshd",           0),
+            PT_HR_PREFIX("/usr/local/Homebrew",     0),
+            PT_HR_PREFIX("/usr/local/bin/brew",     0),
+            PT_HR_DIR(   "/usr/local",              1),
+            PT_HR_EXACT( "/usr/share/firmlinks",    1),
+            PT_HR_EXACT( "/usr/bin/osascript",      1),
+            PT_HR_EXACT( "/usr/bin/sw_vers",        1),
+            PT_HR_EXACT( "/usr/bin/open",           1),
+            PT_HR_EXACT( "/usr/bin/mdls",           1),
+            PT_HR_EXACT( "/usr/bin/xcrun",          1),
+            PT_HR_EXACT( "/usr/bin/xcode-select",   1),
+            PT_HR_EXACT( "/usr/sbin/screencapture", 1),
+        };
+        static const pt_hidden_rule_t kCandB[] = {
+            PT_HR_EXACT("/bin/bash", 0),
+            PT_HR_EXACT("/bin/sh",   0),
+            PT_HR_EXACT("/bin/zsh",  0),
+        };
+        static const pt_hidden_rule_t kCandO[] = {
+            PT_HR_DIR("/opt",          1),
+            PT_HR_DIR("/opt/homebrew", 0),
+        };
         switch (tolower((unsigned char)stripped[1])) {
-            case 'a':
-                if (check_bypass_artifacts &&
-                    strncasecmp(stripped, "/Applications", 13) == 0 &&
-                    (stripped[13] == '\0' || stripped[13] == '/')) {
-                    is_candidate = YES;
-                }
+            case 'a': {
+                static const pt_hidden_rule_t kCandA[] = { PT_HR_DIR("/Applications", 1) };
+                is_candidate = pt_match_hidden_rules(stripped, kCandA, 1, check_bypass_artifacts);
                 break;
-            case 'c':
-                if (check_bypass_artifacts &&
-                    strncasecmp(stripped, "/cores", 6) == 0 &&
-                    (stripped[6] == '\0' || stripped[6] == '/')) {
-                    is_candidate = YES;
-                }
+            }
+            case 'c': {
+                static const pt_hidden_rule_t kCandC[] = { PT_HR_DIR("/cores", 1) };
+                is_candidate = pt_match_hidden_rules(stripped, kCandC, 1, check_bypass_artifacts);
                 break;
-            case 'h':
-                if (check_bypass_artifacts &&
-                    strncasecmp(stripped, "/home", 5) == 0 &&
-                    (stripped[5] == '\0' || stripped[5] == '/')) {
-                    is_candidate = YES;
-                }
+            }
+            case 'h': {
+                static const pt_hidden_rule_t kCandH[] = { PT_HR_DIR("/home", 1) };
+                is_candidate = pt_match_hidden_rules(stripped, kCandH, 1, check_bypass_artifacts);
                 break;
+            }
             case '.':
-                if (check_bypass_artifacts &&
-                    (strcasecmp(stripped, "/.VolumeIcon.icns") == 0 ||
-                     strcasecmp(stripped, "/.file") == 0 ||
-                     (strncasecmp(stripped, "/.vol", 5) == 0 && (stripped[5] == '\0' || stripped[5] == '/')))) {
-                    is_candidate = YES;
-                }
+                is_candidate = pt_match_hidden_rules(stripped, kCandDot, sizeof(kCandDot) / sizeof(kCandDot[0]), check_bypass_artifacts);
                 break;
             case 'l':
-                if (check_bypass_artifacts &&
-                    ((strncasecmp(stripped, "/Library/Application Support", 28) == 0 &&
-                      (stripped[28] == '\0' || stripped[28] == '/')) ||
-                     (strncasecmp(stripped, "/Library/Desktop Pictures", 25) == 0 &&
-                      (stripped[25] == '\0' || stripped[25] == '/')) ||
-                     (strncasecmp(stripped, "/Library/LaunchDaemons", 22) == 0 &&
-                      (stripped[22] == '\0' || stripped[22] == '/')) ||
-                     (strncasecmp(stripped, "/Library/LaunchAgents", 21) == 0 &&
-                      (stripped[21] == '\0' || stripped[21] == '/')) ||
-                     (strncasecmp(stripped, "/Library/Frameworks", 19) == 0 &&
-                      (stripped[19] == '\0' || stripped[19] == '/')) ||
-                     (strncasecmp(stripped, "/Library/Extensions", 19) == 0 &&
-                      (stripped[19] == '\0' || stripped[19] == '/')) ||
-                     (strncasecmp(stripped, "/Library/Printers", 17) == 0 &&
-                      (stripped[17] == '\0' || stripped[17] == '/')) ||
-                     (strncasecmp(stripped, "/Library/PreferencePanes", 24) == 0 &&
-                      (stripped[24] == '\0' || stripped[24] == '/')) ||
-                     (strncasecmp(stripped, "/Library/Screen Savers", 22) == 0 &&
-                      (stripped[22] == '\0' || stripped[22] == '/')) ||
-                     (strncasecmp(stripped, "/Library/PrivilegedHelperTools", 30) == 0 &&
-                      (stripped[30] == '\0' || stripped[30] == '/')) ||
-                     (strncasecmp(stripped, "/Library/Input Methods", 22) == 0 &&
-                      (stripped[22] == '\0' || stripped[22] == '/')) ||
-                     (strncasecmp(stripped, "/Library/Internet Plug-Ins", 26) == 0 &&
-                      (stripped[26] == '\0' || stripped[26] == '/')) ||
-                     (strncasecmp(stripped, "/Library/QuickLook", 18) == 0 &&
-                      (stripped[18] == '\0' || stripped[18] == '/')) ||
-                     (strncasecmp(stripped, "/Library/ScriptingAdditions", 27) == 0 &&
-                      (stripped[27] == '\0' || stripped[27] == '/')) ||
-                     (strncasecmp(stripped, "/Library/StartupItems", 21) == 0 &&
-                      (stripped[21] == '\0' || stripped[21] == '/')) ||
-                     (strncasecmp(stripped, "/Library/SystemExtensions", 25) == 0 &&
-                      (stripped[25] == '\0' || stripped[25] == '/')) ||
-                     (strncasecmp(stripped, "/Library/DriverExtensions", 25) == 0 &&
-                      (stripped[25] == '\0' || stripped[25] == '/')) ||
-                     (strncasecmp(stripped, "/Library/KernelCollections", 26) == 0 &&
-                      (stripped[26] == '\0' || stripped[26] == '/')) ||
-                     (strncasecmp(stripped, "/Library/Receipts", 17) == 0 &&
-                      (stripped[17] == '\0' || stripped[17] == '/')) ||
-                     (strncasecmp(stripped, "/Library/User Pictures", 22) == 0 &&
-                      (stripped[22] == '\0' || stripped[22] == '/')) ||
-                     (strncasecmp(stripped, "/Library/User Template", 22) == 0 &&
-                      (stripped[22] == '\0' || stripped[22] == '/')) ||
-                     (strncasecmp(stripped, "/Library/Sandbox", 16) == 0 &&
-                      (stripped[16] == '\0' || stripped[16] == '/')) ||
-                     strcasecmp(stripped, "/Library/Preferences/SystemConfiguration/preferences.plist") == 0 ||
-                     strcasecmp(stripped, "/Library/Preferences/com.apple.TimeMachine.plist") == 0 ||
-                     strncasecmp(stripped, "/Library/Preferences/com.apple.windowserver", 43) == 0 ||
-                     strcasecmp(stripped, "/Library/Preferences/com.apple.loginwindow.plist") == 0)) {
-                    is_candidate = YES;
-                }
+                is_candidate = pt_match_hidden_rules(stripped, kCandL, sizeof(kCandL) / sizeof(kCandL[0]), check_bypass_artifacts);
                 break;
             case 's':
-                if ((strncasecmp(stripped, "/System/iOSSupport", 18) == 0 &&
-                     (stripped[18] == '\0' || stripped[18] == '/')) ||
-                    (check_bypass_artifacts &&
-                     ((strncasecmp(stripped, "/System/Applications", 20) == 0 &&
-                       (stripped[20] == '\0' || stripped[20] == '/')) ||
-                      (strncasecmp(stripped, "/System/Cryptexes", 17) == 0 &&
-                       (stripped[17] == '\0' || stripped[17] == '/')) ||
-                      (strncasecmp(stripped, "/System/DriverKit", 17) == 0 &&
-                       (stripped[17] == '\0' || stripped[17] == '/')) ||
-                      (strncasecmp(stripped, "/System/KernelKit", 17) == 0 &&
-                       (stripped[17] == '\0' || stripped[17] == '/')) ||
-                      (strncasecmp(stripped, "/System/x86Support", 18) == 0 &&
-                       (stripped[18] == '\0' || stripped[18] == '/')) ||
-                      (strncasecmp(stripped, "/System/Developer", 17) == 0 &&
-                       (stripped[17] == '\0' || stripped[17] == '/')) ||
-                      (strncasecmp(stripped, "/System/Library/Extensions", 26) == 0 &&
-                       (stripped[26] == '\0' || stripped[26] == '/')) ||
-                      (strncasecmp(stripped, "/System/Library/CoreServices/Finder.app", 39) == 0 &&
-                       (stripped[39] == '\0' || stripped[39] == '/')) ||
-                      (strncasecmp(stripped, "/System/Library/CoreServices/Dock.app", 37) == 0 &&
-                       (stripped[37] == '\0' || stripped[37] == '/')) ||
-                      (strncasecmp(stripped, "/System/Library/CoreServices/SystemUIServer.app", 47) == 0 &&
-                       (stripped[47] == '\0' || stripped[47] == '/')) ||
-                      (strncasecmp(stripped, "/System/Library/CoreServices/ControlCenter.app", 46) == 0 &&
-                       (stripped[46] == '\0' || stripped[46] == '/')) ||
-                      (strncasecmp(stripped, "/System/Library/CoreServices/WindowManager.app", 46) == 0 &&
-                       (stripped[46] == '\0' || stripped[46] == '/')) ||
-                      (strncasecmp(stripped, "/System/Library/CoreServices/NotificationCenter.app", 51) == 0 &&
-                       (stripped[51] == '\0' || stripped[51] == '/')) ||
-                      strcasecmp(stripped, "/System/Library/CoreServices/iOSSystemVersion.plist") == 0 ||
-                      (strncasecmp(stripped, "/System/Volumes", 15) == 0 &&
-                       (stripped[15] == '\0' || stripped[15] == '/'))))) {
-                    is_candidate = YES;
-                }
+                is_candidate = pt_match_hidden_rules(stripped, kCandS, sizeof(kCandS) / sizeof(kCandS[0]), check_bypass_artifacts);
                 break;
             case 'e':
-                if (check_bypass_artifacts &&
-                    (strcasecmp(stripped, "/etc/resolv.conf") == 0 ||
-                     strcasecmp(stripped, "/etc/synthetic.conf") == 0 ||
-                     strcasecmp(stripped, "/etc/paths") == 0 ||
-                     (strncasecmp(stripped, "/etc/paths.d", 12) == 0 &&
-                      (stripped[12] == '\0' || stripped[12] == '/')))) {
-                    is_candidate = YES;
-                }
+                is_candidate = pt_match_hidden_rules(stripped, kCandEtc, sizeof(kCandEtc) / sizeof(kCandEtc[0]), check_bypass_artifacts);
                 break;
-            case 'v':
-                if (check_bypass_artifacts &&
-                    strncasecmp(stripped, "/Volumes", 8) == 0 &&
-                    (stripped[8] == '\0' || stripped[8] == '/')) {
-                    is_candidate = YES;
-                } else if (strcasecmp(stripped, "/var/select/sh") == 0 ||
-                           (check_bypass_artifacts &&
-                            ((strncasecmp(stripped, "/var/vm", 7) == 0 &&
-                              (stripped[7] == '\0' || stripped[7] == '/')) ||
-                             strcasecmp(stripped, "/var/run/utmpx") == 0 ||
-                             strcasecmp(stripped, "/var/run/resolv.conf") == 0 ||
-                             (strncasecmp(stripped, "/var/db/dslocal", 15) == 0 &&
-                              (stripped[15] == '\0' || stripped[15] == '/')) ||
-                             (strncasecmp(stripped, "/var/db/receipts", 16) == 0 &&
-                              (stripped[16] == '\0' || stripped[16] == '/')) ||
-                             (strncasecmp(stripped, "/var/db/SystemPolicy", 20) == 0 &&
-                              (stripped[20] == '\0' || stripped[20] == '/'))))) {
-                    is_candidate = YES;
-                }
+            case 'v': {
+                static const pt_hidden_rule_t kCandVol[] = { PT_HR_DIR("/Volumes", 1) };
+                is_candidate = pt_match_hidden_rules(stripped, kCandVol, 1, check_bypass_artifacts) ||
+                               pt_match_hidden_rules(stripped, kCandVar, sizeof(kCandVar) / sizeof(kCandVar[0]), check_bypass_artifacts);
                 break;
+            }
             case 'u':
-                if (check_bypass_artifacts &&
-                    strncasecmp(stripped, "/Users", 6) == 0 &&
-                    (stripped[6] == '\0' || stripped[6] == '/')) {
-                    is_candidate = YES;
-                } else if (strcasecmp(stripped, "/usr/bin/sudo") == 0 ||
-                           strcasecmp(stripped, "/usr/bin/ssh") == 0 ||
-                           strcasecmp(stripped, "/usr/bin/sshd") == 0 ||
-                           strncasecmp(stripped, "/usr/local/Homebrew", 19) == 0 ||
-                           strncasecmp(stripped, "/usr/local/bin/brew", 19) == 0 ||
-                           (check_bypass_artifacts &&
-                            ((strncasecmp(stripped, "/usr/local", 10) == 0 &&
-                              (stripped[10] == '\0' || stripped[10] == '/')) ||
-                             strcasecmp(stripped, "/usr/share/firmlinks") == 0 ||
-                             strcasecmp(stripped, "/usr/bin/osascript") == 0 ||
-                             strcasecmp(stripped, "/usr/bin/sw_vers") == 0 ||
-                             strcasecmp(stripped, "/usr/bin/open") == 0 ||
-                             strcasecmp(stripped, "/usr/bin/mdls") == 0 ||
-                             strcasecmp(stripped, "/usr/bin/xcrun") == 0 ||
-                             strcasecmp(stripped, "/usr/bin/xcode-select") == 0 ||
-                             strcasecmp(stripped, "/usr/sbin/screencapture") == 0))) {
-                    is_candidate = YES;
-                }
+                is_candidate = pt_match_hidden_rules(stripped, kCandU, sizeof(kCandU) / sizeof(kCandU[0]), check_bypass_artifacts);
                 break;
             case 'b':
-                if (strcasecmp(stripped, "/bin/bash") == 0 ||
-                    strcasecmp(stripped, "/bin/sh") == 0 ||
-                    strcasecmp(stripped, "/bin/zsh") == 0) {
-                    is_candidate = YES;
-                }
+                is_candidate = pt_match_hidden_rules(stripped, kCandB, sizeof(kCandB) / sizeof(kCandB[0]), check_bypass_artifacts);
                 break;
             case 'o':
-                if (check_bypass_artifacts
-                        ? (strncasecmp(stripped, "/opt", 4) == 0 && (stripped[4] == '\0' || stripped[4] == '/'))
-                        : (strncasecmp(stripped, "/opt/homebrew", 13) == 0 &&
-                           (stripped[13] == '\0' || stripped[13] == '/'))) {
-                    is_candidate = YES;
-                }
+                is_candidate = pt_match_hidden_rules(stripped, kCandO, sizeof(kCandO) / sizeof(kCandO[0]), check_bypass_artifacts);
                 break;
             case 'p':
-                if (strcasecmp(stripped, "/private/var/select/sh") == 0 ||
-                    (check_bypass_artifacts &&
-                     ((strncasecmp(stripped, "/private/var/vm", 15) == 0 &&
-                       (stripped[15] == '\0' || stripped[15] == '/')) ||
-                      strcasecmp(stripped, "/private/var/run/utmpx") == 0 ||
-                      strcasecmp(stripped, "/private/var/run/resolv.conf") == 0 ||
-                      strcasecmp(stripped, "/private/etc/resolv.conf") == 0 ||
-                      strcasecmp(stripped, "/private/etc/synthetic.conf") == 0 ||
-                      strcasecmp(stripped, "/private/etc/paths") == 0 ||
-                      (strncasecmp(stripped, "/private/etc/paths.d", 20) == 0 &&
-                       (stripped[20] == '\0' || stripped[20] == '/')) ||
-                      (strncasecmp(stripped, "/private/var/db/dslocal", 23) == 0 &&
-                       (stripped[23] == '\0' || stripped[23] == '/')) ||
-                      (strncasecmp(stripped, "/private/var/db/receipts", 24) == 0 &&
-                       (stripped[24] == '\0' || stripped[24] == '/')) ||
-                      (strncasecmp(stripped, "/private/var/db/SystemPolicy", 28) == 0 &&
-                       (stripped[28] == '\0' || stripped[28] == '/'))))) {
-                    is_candidate = YES;
+                if (strncasecmp(stripped, "/private/", 9) == 0) {
+                    const char *sub = stripped + 8;
+                    is_candidate = pt_match_hidden_rules(sub, kCandVar, sizeof(kCandVar) / sizeof(kCandVar[0]), check_bypass_artifacts) ||
+                                   pt_match_hidden_rules(sub, kCandEtc, sizeof(kCandEtc) / sizeof(kCandEtc[0]), check_bypass_artifacts);
                 }
                 break;
             default:
@@ -1084,13 +1049,8 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_normalized_path_cached_c
             }
         }
     }
-    if (is_candidate) {
-        if (*inout_is_sys_caller < 0) {
-            *inout_is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
-        }
-        if (*inout_is_sys_caller == 0) {
-            return YES;
-        }
+    if (is_candidate && pt_caller_is_app_cached(caller, inout_is_sys_caller)) {
+        return YES;
     }
     return NO;
 }
@@ -1788,37 +1748,44 @@ static BOOL pt_write_synth_plist_temp_file(NSData *xmlOut,
     return NO;
 }
 
-__attribute__((visibility("hidden"))) BOOL pt_is_synth_code_resources_path(const char *p) {
-    if (p == NULL || !atomic_load_explicit(&s_has_synth_code_res, memory_order_acquire) ||
-        strstr(p, ".pt_coderes_") == NULL) {
+static BOOL pt_is_synth_plist_cache_path(pt_synth_plist_cache_t *cache, const char *marker, const char *p) {
+    if (p == NULL || !atomic_load_explicit(&cache->has_path, memory_order_acquire) ||
+        strstr(p, marker) == NULL) {
         return NO;
     }
     BOOL match = NO;
-    os_unfair_lock_lock(&s_synth_code_res_lock);
-    if (s_synth_code_res_path[0] != '\0') {
-        const char *rem = pt_match_prefix_modulo_private(p, s_synth_code_res_path, strlen(s_synth_code_res_path));
+    os_unfair_lock_lock(&cache->lock);
+    if (cache->path[0] != '\0') {
+        const char *rem = pt_match_prefix_modulo_private(p, cache->path, strlen(cache->path));
         match = (rem != NULL && rem[0] == '\0');
     }
-    os_unfair_lock_unlock(&s_synth_code_res_lock);
+    os_unfair_lock_unlock(&cache->lock);
     return match;
+}
+
+__attribute__((visibility("hidden"))) BOOL pt_is_synth_code_resources_path(const char *p) {
+    return pt_is_synth_plist_cache_path(&s_synth_code_res_cache, ".pt_coderes_", p);
 }
 
 __attribute__((visibility("hidden"))) BOOL pt_is_synth_info_plist_path(const char *p) {
-    if (p == NULL || !atomic_load_explicit(&s_has_synth_info_plist, memory_order_acquire) ||
-        strstr(p, ".pt_info_") == NULL) {
-        return NO;
-    }
-    BOOL match = NO;
-    os_unfair_lock_lock(&s_synth_info_plist_lock);
-    if (s_synth_info_plist_path[0] != '\0') {
-        const char *rem = pt_match_prefix_modulo_private(p, s_synth_info_plist_path, strlen(s_synth_info_plist_path));
-        match = (rem != NULL && rem[0] == '\0');
-    }
-    os_unfair_lock_unlock(&s_synth_info_plist_lock);
-    return match;
+    return pt_is_synth_plist_cache_path(&s_synth_info_plist_cache, ".pt_info_", p);
 }
 
-static const char *pt_get_or_build_sanitized_code_resources_path(char *out_buf, size_t out_size) {
+static NSMutableDictionary *pt_build_clean_code_resources_dict(NSDictionary *dict) {
+    return pt_sanitize_code_resources_dict(dict, NO);
+}
+
+static NSMutableDictionary *pt_build_clean_info_plist_dict(NSDictionary *dict) {
+    return pt_info_dict_needs_sanitize(dict) ? pt_build_sanitized_mutable_info_dict(dict) : nil;
+}
+
+static const char *pt_get_or_build_synth_plist_path(pt_synth_plist_cache_t *cache,
+                                                    const char *rel_primary,
+                                                    const char *rel_contents,
+                                                    const char *tmp_prefix,
+                                                    NSMutableDictionary *(*build_clean_dict)(NSDictionary *),
+                                                    char *out_buf,
+                                                    size_t out_size) {
     if (s_real_app_bundle_len == 0 || out_buf == NULL || out_size == 0) {
         return NULL;
     }
@@ -1827,13 +1794,13 @@ static const char *pt_get_or_build_sanitized_code_resources_path(char *out_buf, 
     cached_path[0] = '\0';
     dev_t cached_dev = 0;
     ino_t cached_ino = 0;
-    os_unfair_lock_lock(&s_synth_code_res_lock);
-    if (s_synth_code_res_path[0] != '\0') {
-        strlcpy(cached_path, s_synth_code_res_path, sizeof(cached_path));
-        cached_dev = s_synth_code_res_dev;
-        cached_ino = s_synth_code_res_ino;
+    os_unfair_lock_lock(&cache->lock);
+    if (cache->path[0] != '\0') {
+        strlcpy(cached_path, cache->path, sizeof(cached_path));
+        cached_dev = cache->dev;
+        cached_ino = cache->ino;
     }
-    os_unfair_lock_unlock(&s_synth_code_res_lock);
+    os_unfair_lock_unlock(&cache->lock);
 
     if (cached_path[0] != '\0') {
         pt_enter_internal_scope();
@@ -1854,10 +1821,10 @@ static const char *pt_get_or_build_sanitized_code_resources_path(char *out_buf, 
     NSData *xmlOut = nil;
     @autoreleasepool {
         char src_path[PATH_MAX];
-        int sn = snprintf(src_path, sizeof(src_path), "%s/_CodeSignature/CodeResources", s_real_app_bundle_dir);
+        int sn = snprintf(src_path, sizeof(src_path), "%s/%s", s_real_app_bundle_dir, rel_primary);
         int rfd = (sn > 0 && (size_t)sn < sizeof(src_path)) ? pt_orig_open_nocancel(src_path, O_RDONLY) : -1;
         if (rfd < 0) {
-            sn = snprintf(src_path, sizeof(src_path), "%s/Contents/_CodeSignature/CodeResources", s_real_app_bundle_dir);
+            sn = snprintf(src_path, sizeof(src_path), "%s/%s", s_real_app_bundle_dir, rel_contents);
             if (sn > 0 && (size_t)sn < sizeof(src_path)) {
                 rfd = pt_orig_open_nocancel(src_path, O_RDONLY);
             }
@@ -1875,7 +1842,7 @@ static const char *pt_get_or_build_sanitized_code_resources_path(char *out_buf, 
                                                                       format:nil
                                                                        error:nil];
                 if ([plist isKindOfClass:[NSDictionary class]]) {
-                    NSMutableDictionary *cleanDict = pt_sanitize_code_resources_dict((NSDictionary *)plist, NO);
+                    NSMutableDictionary *cleanDict = build_clean_dict((NSDictionary *)plist);
                     if (cleanDict != nil) {
                         xmlOut = [NSPropertyListSerialization dataWithPropertyList:cleanDict
                                                                             format:NSPropertyListXMLFormat_v1_0
@@ -1891,7 +1858,7 @@ static const char *pt_get_or_build_sanitized_code_resources_path(char *out_buf, 
     char created_path[PATH_MAX];
     dev_t created_dev = 0;
     ino_t created_ino = 0;
-    if (!pt_write_synth_plist_temp_file(xmlOut, ".pt_coderes_", created_path, sizeof(created_path), &created_dev, &created_ino)) {
+    if (!pt_write_synth_plist_temp_file(xmlOut, tmp_prefix, created_path, sizeof(created_path), &created_dev, &created_ino)) {
         pt_leave_internal_scope();
         errno = saved_errno;
         return NULL;
@@ -1899,20 +1866,20 @@ static const char *pt_get_or_build_sanitized_code_resources_path(char *out_buf, 
 
     BOOL discard_created = NO;
     size_t copied_len = out_size;
-    os_unfair_lock_lock(&s_synth_code_res_lock);
-    if (s_synth_code_res_path[0] != '\0' &&
-        (s_synth_code_res_dev != cached_dev || s_synth_code_res_ino != cached_ino)) {
-        copied_len = strlcpy(out_buf, s_synth_code_res_path, out_size);
+    os_unfair_lock_lock(&cache->lock);
+    if (cache->path[0] != '\0' &&
+        (cache->dev != cached_dev || cache->ino != cached_ino)) {
+        copied_len = strlcpy(out_buf, cache->path, out_size);
         discard_created = YES;
     }
     if (!discard_created) {
-        strlcpy(s_synth_code_res_path, created_path, sizeof(s_synth_code_res_path));
-        s_synth_code_res_dev = created_dev;
-        s_synth_code_res_ino = created_ino;
-        atomic_store_explicit(&s_has_synth_code_res, true, memory_order_release);
+        strlcpy(cache->path, created_path, sizeof(cache->path));
+        cache->dev = created_dev;
+        cache->ino = created_ino;
+        atomic_store_explicit(&cache->has_path, true, memory_order_release);
         copied_len = strlcpy(out_buf, created_path, out_size);
     }
-    os_unfair_lock_unlock(&s_synth_code_res_lock);
+    os_unfair_lock_unlock(&cache->lock);
     if (discard_created) {
         unlink(created_path);
     }
@@ -1921,107 +1888,24 @@ static const char *pt_get_or_build_sanitized_code_resources_path(char *out_buf, 
     return (copied_len < out_size && out_buf[0] != '\0') ? out_buf : NULL;
 }
 
+static const char *pt_get_or_build_sanitized_code_resources_path(char *out_buf, size_t out_size) {
+    return pt_get_or_build_synth_plist_path(&s_synth_code_res_cache,
+                                            "_CodeSignature/CodeResources",
+                                            "Contents/_CodeSignature/CodeResources",
+                                            ".pt_coderes_",
+                                            pt_build_clean_code_resources_dict,
+                                            out_buf,
+                                            out_size);
+}
+
 static const char *pt_get_or_build_sanitized_info_plist_path(char *out_buf, size_t out_size) {
-    if (s_real_app_bundle_len == 0 || out_buf == NULL || out_size == 0) {
-        return NULL;
-    }
-    int saved_errno = errno;
-    char cached_path[PATH_MAX];
-    cached_path[0] = '\0';
-    dev_t cached_dev = 0;
-    ino_t cached_ino = 0;
-    os_unfair_lock_lock(&s_synth_info_plist_lock);
-    if (s_synth_info_plist_path[0] != '\0') {
-        strlcpy(cached_path, s_synth_info_plist_path, sizeof(cached_path));
-        cached_dev = s_synth_info_plist_dev;
-        cached_ino = s_synth_info_plist_ino;
-    }
-    os_unfair_lock_unlock(&s_synth_info_plist_lock);
-
-    if (cached_path[0] != '\0') {
-        pt_enter_internal_scope();
-        struct stat st;
-        BOOL alive = (stat(cached_path, &st) == 0 &&
-                      st.st_dev == cached_dev &&
-                      st.st_ino == cached_ino);
-        pt_leave_internal_scope();
-        if (alive) {
-            size_t n = strlcpy(out_buf, cached_path, out_size);
-            errno = saved_errno;
-            return (n < out_size) ? out_buf : NULL;
-        }
-    }
-
-    pt_ensure_data_container_map();
-    pt_enter_internal_scope();
-    NSData *xmlOut = nil;
-    @autoreleasepool {
-        char src_path[PATH_MAX];
-        int sn = snprintf(src_path, sizeof(src_path), "%s/Info.plist", s_real_app_bundle_dir);
-        int rfd = (sn > 0 && (size_t)sn < sizeof(src_path)) ? pt_orig_open_nocancel(src_path, O_RDONLY) : -1;
-        if (rfd < 0) {
-            sn = snprintf(src_path, sizeof(src_path), "%s/Contents/Info.plist", s_real_app_bundle_dir);
-            if (sn > 0 && (size_t)sn < sizeof(src_path)) {
-                rfd = pt_orig_open_nocancel(src_path, O_RDONLY);
-            }
-        }
-        if (rfd >= 0) {
-            size_t raw_len = 0;
-            size_t map_size = 0;
-            uint8_t *raw_bytes = pt_read_fd_plist_bytes(rfd, &raw_len, &map_size);
-            close(rfd);
-            if (raw_bytes != NULL && raw_len > 0) {
-                NSData *rawData = [NSData dataWithBytes:raw_bytes length:raw_len];
-                munmap(raw_bytes, map_size);
-                id plist = [NSPropertyListSerialization propertyListWithData:rawData
-                                                                     options:NSPropertyListImmutable
-                                                                      format:nil
-                                                                       error:nil];
-                if ([plist isKindOfClass:[NSDictionary class]] && pt_info_dict_needs_sanitize((NSDictionary *)plist)) {
-                    NSMutableDictionary *cleanDict = pt_build_sanitized_mutable_info_dict((NSDictionary *)plist);
-                    if (cleanDict != nil) {
-                        xmlOut = [NSPropertyListSerialization dataWithPropertyList:cleanDict
-                                                                            format:NSPropertyListXMLFormat_v1_0
-                                                                           options:0
-                                                                             error:nil];
-                    }
-                }
-            } else if (raw_bytes != NULL) {
-                munmap(raw_bytes, map_size);
-            }
-        }
-    }
-    char created_path[PATH_MAX];
-    dev_t created_dev = 0;
-    ino_t created_ino = 0;
-    if (!pt_write_synth_plist_temp_file(xmlOut, ".pt_info_", created_path, sizeof(created_path), &created_dev, &created_ino)) {
-        pt_leave_internal_scope();
-        errno = saved_errno;
-        return NULL;
-    }
-
-    BOOL discard_created = NO;
-    size_t copied_len = out_size;
-    os_unfair_lock_lock(&s_synth_info_plist_lock);
-    if (s_synth_info_plist_path[0] != '\0' &&
-        (s_synth_info_plist_dev != cached_dev || s_synth_info_plist_ino != cached_ino)) {
-        copied_len = strlcpy(out_buf, s_synth_info_plist_path, out_size);
-        discard_created = YES;
-    }
-    if (!discard_created) {
-        strlcpy(s_synth_info_plist_path, created_path, sizeof(s_synth_info_plist_path));
-        s_synth_info_plist_dev = created_dev;
-        s_synth_info_plist_ino = created_ino;
-        atomic_store_explicit(&s_has_synth_info_plist, true, memory_order_release);
-        copied_len = strlcpy(out_buf, created_path, out_size);
-    }
-    os_unfair_lock_unlock(&s_synth_info_plist_lock);
-    if (discard_created) {
-        unlink(created_path);
-    }
-    pt_leave_internal_scope();
-    errno = saved_errno;
-    return (copied_len < out_size && out_buf[0] != '\0') ? out_buf : NULL;
+    return pt_get_or_build_synth_plist_path(&s_synth_info_plist_cache,
+                                            "Info.plist",
+                                            "Contents/Info.plist",
+                                            ".pt_info_",
+                                            pt_build_clean_info_plist_dict,
+                                            out_buf,
+                                            out_size);
 }
 
 static const char *pt_lookup_app_backup_redirect_unlocked(const char *p, const char *bundle_rel, char *vbuf, size_t vbuf_size) {

@@ -31,33 +31,229 @@ static NSString *ps_js_quote_nsstring(NSString *str) {
     return [NSString stringWithFormat:@"\"%@\"", escaped];
 }
 
-static NSString *ps_wk_random_guard_nonce(void) {
-    uint8_t bytes[16];
-    arc4random_buf(bytes, sizeof(bytes));
-    NSMutableString *hex = [NSMutableString stringWithCapacity:32];
-    for (size_t i = 0; i < sizeof(bytes); i++) {
-        [hex appendFormat:@"%02x", bytes[i]];
-    }
-    return [hex copy];
+static NSString *ps_wk_cached_nonce(dispatch_once_t *token, NSString * __strong *slot) {
+    dispatch_once(token, ^{
+        uint8_t bytes[16];
+        arc4random_buf(bytes, sizeof(bytes));
+        NSMutableString *hex = [NSMutableString stringWithCapacity:32];
+        for (size_t i = 0; i < sizeof(bytes); i++) {
+            [hex appendFormat:@"%02x", bytes[i]];
+        }
+        *slot = [hex copy];
+    });
+    return *slot;
 }
 
 static NSString *ps_wk_env_guard_nonce(void) {
     static NSString *s_nonce = nil;
     static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        s_nonce = ps_wk_random_guard_nonce();
-    });
-    return s_nonce;
+    return ps_wk_cached_nonce(&onceToken, &s_nonce);
 }
 
 static NSString *ps_wk_vfile_guard_nonce(void) {
     static NSString *s_nonce = nil;
     static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        s_nonce = ps_wk_random_guard_nonce();
-    });
-    return s_nonce;
+    return ps_wk_cached_nonce(&onceToken, &s_nonce);
 }
+
+// Shared JS snippets compiled once and expanded into both workerBootstrap
+// (whose Function.prototype.toString source must stay self-contained) and outer scopes.
+#define PT_JS_BLOCKED_WEBGL_EXTS \
+    "'ext_disjoint_timer_query','ext_disjoint_timer_query_webgl2'," \
+    "'webgl_compressed_texture_s3tc','webgl_compressed_texture_s3tc_srgb'," \
+    "'ext_texture_compression_bptc','ext_texture_compression_rgtc'"
+
+#define PT_JS_PROXY_WRAP_BODY(G, OBJ, WRAPPED, TARGETS, MARK_FN) \
+    "      if (typeof " G ".Proxy === 'function' && !" WRAPPED ".has(" G ".Proxy)) {\n" \
+    "        try {\n" \
+    "          const OrigProxy = " G ".Proxy;\n" \
+    "          const origRevocable = (typeof OrigProxy.revocable === 'function') ? OrigProxy.revocable : null;\n" \
+    "          const WrappedProxy = new OrigProxy(OrigProxy, {\n" \
+    "            construct(target, args) {\n" \
+    "              const p = (" G ".Reflect && " G ".Reflect.construct) ? " G ".Reflect.construct(target, args, target) : new target(args[0], args[1]);\n" \
+    "              try { if (args.length > 0 && args[0] && (typeof args[0] === 'function' || typeof args[0] === 'object')) " TARGETS ".set(p, args[0]); } catch (_) {}\n" \
+    "              return p;\n" \
+    "            }\n" \
+    "          });\n" \
+    "          if (origRevocable) {\n" \
+    "            const wrappedRevocable = ({ revocable(target, handler) {\n" \
+    "              const res = origRevocable.call(OrigProxy, target, handler);\n" \
+    "              try { if (res && res.proxy && (typeof target === 'function' || typeof target === 'object')) " TARGETS ".set(res.proxy, target); } catch (_) {}\n" \
+    "              return res;\n" \
+    "            } }).revocable;\n" \
+    "            " MARK_FN "(wrappedRevocable, 'function revocable() {\\n    [native code]\\n}', 'revocable', " OBJ ");\n" \
+    "            try { " OBJ ".defineProperty(OrigProxy, 'revocable', { value: wrappedRevocable, configurable: true, writable: true, enumerable: false }); } catch (_) {}\n" \
+    "          }\n" \
+    "          " MARK_FN "(WrappedProxy, 'function Proxy() {\\n    [native code]\\n}', 'Proxy', " OBJ ");\n" \
+    "          " OBJ ".defineProperty(" G ", 'Proxy', { value: WrappedProxy, configurable: true, writable: true, enumerable: false });\n" \
+    "        } catch (_) {}\n" \
+    "      }\n"
+
+#define PT_JS_COMPAT13_STRIP_BODY(G, OBJ, WRAPPED, MARK_FN) \
+    "            const _gDel = ['WeakRef','FinalizationRegistry','BigInt','BigInt64Array','BigUint64Array','AggregateError','structuredClone','Float16Array','Iterator','WebGL2RenderingContext'];\n" \
+    "            for (let _gi = 0; _gi < _gDel.length; _gi++) delete " G "[_gDel[_gi]];\n" \
+    "            const _pDel = [\n" \
+    "              [" G ".Promise, ['any','withResolvers','try']],\n" \
+    "              [" G ".Math, ['sumPrecise']],\n" \
+    "              [" G ".Object, ['hasOwn','groupBy']],\n" \
+    "              [" G ".Map, ['groupBy']],\n" \
+    "              [" G ".RegExp, ['escape']],\n" \
+    "              [" G ".RegExp && " G ".RegExp.prototype, ['hasIndices']],\n" \
+    "              [" G ".Error, ['isError']],\n" \
+    "              [" G ".Array, ['fromAsync']],\n" \
+    "              [" G ".Array && " G ".Array.prototype, ['at','findLast','findLastIndex','toSorted','toReversed','toSpliced','with']],\n" \
+    "              [" G ".Int8Array && " G ".Int8Array.prototype && " OBJ ".getPrototypeOf(" G ".Int8Array.prototype), ['at','findLast','findLastIndex','toReversed','toSorted','with']],\n" \
+    "              [" G ".ArrayBuffer && " G ".ArrayBuffer.prototype, ['resize','transfer','transferToFixedLength','resizable','maxByteLength','detached']],\n" \
+    "              [" G ".SharedArrayBuffer && " G ".SharedArrayBuffer.prototype, ['grow','growable','maxByteLength']],\n" \
+    "              [" G ".Uint8Array, ['fromBase64','fromHex']],\n" \
+    "              [" G ".Uint8Array && " G ".Uint8Array.prototype, ['toBase64','toHex']],\n" \
+    "              [" G ".String && " G ".String.prototype, ['at','isWellFormed','toWellFormed']],\n" \
+    "              [" G ".Set && " G ".Set.prototype, ['union','intersection','difference','symmetricDifference','isSubsetOf','isSupersetOf','isDisjointFrom']],\n" \
+    "              [" G ".Intl, ['Segmenter','DisplayNames','ListFormat','DurationFormat','Locale','supportedValuesOf']],\n" \
+    "              [" G ".Intl && " G ".Intl.DateTimeFormat && " G ".Intl.DateTimeFormat.prototype, ['formatRange','formatRangeToParts']],\n" \
+    "              [" G ".WebAssembly, ['Exception','Tag']],\n" \
+    "              [" G ".URL, ['canParse','parse']],\n" \
+    "              [" G ".crypto, ['randomUUID']],\n" \
+    "              [" G ".Crypto && " G ".Crypto.prototype, ['randomUUID']],\n" \
+    "              [" G ".AbortSignal, ['timeout','any']]\n" \
+    "            ];\n" \
+    "            for (let _pi = 0; _pi < _pDel.length; _pi++) {\n" \
+    "              const _tgt = _pDel[_pi][0], _ks = _pDel[_pi][1];\n" \
+    "              if (_tgt) { for (let _ki = 0; _ki < _ks.length; _ki++) delete _tgt[_ks[_ki]]; }\n" \
+    "            }\n" \
+    "            const _errNames = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError'];\n" \
+    "            for (let _ei = 0; _ei < _errNames.length; _ei++) {\n" \
+    "              const _en = _errNames[_ei];\n" \
+    "              const _OrigE = " G "[_en];\n" \
+    "              if (typeof _OrigE === 'function' && !" WRAPPED ".has(_OrigE)) {\n" \
+    "                const _WrappedE = function(message) {\n" \
+    "                  const a = arguments.length > 0 ? [message] : [];\n" \
+    "                  if (new.target) {\n" \
+    "                    return (" G ".Reflect && " G ".Reflect.construct) ? " G ".Reflect.construct(_OrigE, a, new.target) : (a.length ? new _OrigE(a[0]) : new _OrigE());\n" \
+    "                  }\n" \
+    "                  return a.length ? _OrigE(a[0]) : _OrigE();\n" \
+    "                };\n" \
+    "                _WrappedE.prototype = _OrigE.prototype;\n" \
+    "                try { " OBJ ".setPrototypeOf(_WrappedE, _OrigE); } catch (_) {}\n" \
+    "                try { " OBJ ".defineProperty(_OrigE.prototype, 'constructor', { value: _WrappedE, configurable: true, writable: true, enumerable: false }); } catch (_) {}\n" \
+    "                " MARK_FN "(_WrappedE, 'function ' + _en + '() {\\n    [native code]\\n}', _en, " OBJ ");\n" \
+    "                try { " OBJ ".defineProperty(" G ", _en, { value: _WrappedE, configurable: true, writable: true, enumerable: false }); } catch (_) {}\n" \
+    "              }\n" \
+    "            }\n"
+
+#define PT_JS_PATCH_UA_BODY(NP, OBJ, UA_TOK, DEF_GETTER, WIN_ARG) \
+    "      ['userAgent', 'appVersion'].forEach(function(_up) {\n" \
+    "        const _od = " OBJ ".getOwnPropertyDescriptor(" NP ", _up);\n" \
+    "        if (_od && typeof _od.get === 'function') {\n" \
+    "          const _ug = " OBJ ".getOwnPropertyDescriptor(({ get [_up]() {\n" \
+    "            return String(_od.get.call(this) || '').replace(/Macintosh;\\s*(?:Intel|Apple)?\\s*Mac OS X[^)]*/g, " UA_TOK ");\n" \
+    "          } }), _up).get;\n" \
+    "          " DEF_GETTER "(" NP ", _up, _ug, " WIN_ARG ");\n" \
+    "        }\n" \
+    "      });\n"
+
+#define PT_JS_PATCH_WEBGL_BODY(CTOR, OBJ, WRAPPED, BLOCKED, DEBUG_CTX, MAX_FAM, MARK_FN) \
+    "    if (!" CTOR " || !" CTOR ".prototype) return;\n" \
+    "    const proto = " CTOR ".prototype;\n" \
+    "    if (typeof proto.getSupportedExtensions === 'function' && !" WRAPPED ".has(proto.getSupportedExtensions)) {\n" \
+    "      const origGetSupExts = proto.getSupportedExtensions;\n" \
+    "      const wrappedGetSupExts = ({ getSupportedExtensions() {\n" \
+    "        const list = origGetSupExts.apply(this, arguments);\n" \
+    "        if (!Array.isArray(list)) return list;\n" \
+    "        return list.filter(function(extName) {\n" \
+    "          return typeof extName === 'string' && !" BLOCKED ".has(extName.toLowerCase());\n" \
+    "        });\n" \
+    "      } }).getSupportedExtensions;\n" \
+    "      " MARK_FN "(wrappedGetSupExts, 'function getSupportedExtensions() {\\n    [native code]\\n}', 'getSupportedExtensions', " OBJ ");\n" \
+    "      try { proto.getSupportedExtensions = wrappedGetSupExts; } catch (_) {}\n" \
+    "    }\n" \
+    "    if (typeof proto.getExtension === 'function' && !" WRAPPED ".has(proto.getExtension)) {\n" \
+    "      const origGetExt = proto.getExtension;\n" \
+    "      const wrappedGetExt = ({ getExtension(name) {\n" \
+    "        if (typeof name === 'string' && " BLOCKED ".has(name.toLowerCase())) return null;\n" \
+    "        const ext = origGetExt.apply(this, arguments);\n" \
+    "        try {\n" \
+    "          if (ext && typeof name === 'string' && name.toLowerCase() === 'webgl_debug_renderer_info') {\n" \
+    "            " DEBUG_CTX ".add(this);\n" \
+    "          }\n" \
+    "        } catch (_) {}\n" \
+    "        return ext;\n" \
+    "      } }).getExtension;\n" \
+    "      " MARK_FN "(wrappedGetExt, 'function getExtension() {\\n    [native code]\\n}', 'getExtension', " OBJ ");\n" \
+    "      try { proto.getExtension = wrappedGetExt; } catch (_) {}\n" \
+    "    }\n" \
+    "    if (typeof proto.getParameter === 'function' && !" WRAPPED ".has(proto.getParameter)) {\n" \
+    "      const origGetParam = proto.getParameter;\n" \
+    "      const wrappedGetParam = ({ getParameter(pname) {\n" \
+    "        if (" DEBUG_CTX ".has(this)) {\n" \
+    "          if (pname === 37445) return 'Apple Inc.';\n" \
+    "          if (pname === 37446) return 'Apple GPU';\n" \
+    "        }\n" \
+    "        const val = origGetParam.apply(this, arguments);\n" \
+    "        if (" MAX_FAM " > 0 && " MAX_FAM " <= 1003 && (pname === 3379 || pname === 34024) && typeof val === 'number' && val > 8192) {\n" \
+    "          return 8192;\n" \
+    "        }\n" \
+    "        return val;\n" \
+    "      } }).getParameter;\n" \
+    "      " MARK_FN "(wrappedGetParam, 'function getParameter() {\\n    [native code]\\n}', 'getParameter', " OBJ ");\n" \
+    "      try { proto.getParameter = wrappedGetParam; } catch (_) {}\n" \
+    "    }\n"
+
+#define PT_JS_PATCH_OFFSCREEN_BODY(G_PREFIX, OBJ, COMPAT_COND, WRAPPED, PATCH_FN, MARK_FN) \
+    "    if (typeof " G_PREFIX "OffscreenCanvas !== 'undefined' && " G_PREFIX "OffscreenCanvas.prototype && typeof " G_PREFIX "OffscreenCanvas.prototype.getContext === 'function' && !" WRAPPED ".has(" G_PREFIX "OffscreenCanvas.prototype.getContext)) {\n" \
+    "      const origOffscreenGetContext = " G_PREFIX "OffscreenCanvas.prototype.getContext;\n" \
+    "      const wrappedOffscreenGetContext = ({ getContext(contextType) {\n" \
+    "        if (" COMPAT_COND " && typeof contextType === 'string' && /^(?:experimental-)?webgl2$/i.test(contextType)) {\n" \
+    "          return null;\n" \
+    "        }\n" \
+    "        const ctx = origOffscreenGetContext.apply(this, arguments);\n" \
+    "        try {\n" \
+    "          if (ctx && (contextType === 'webgl' || contextType === 'experimental-webgl' || contextType === 'webgl2')) {\n" \
+    "            const ctxProto = " OBJ ".getPrototypeOf(ctx);\n" \
+    "            if (ctxProto && typeof ctxProto.getParameter === 'function' && !" WRAPPED ".has(ctxProto.getParameter)) {\n" \
+    "              " PATCH_FN "(ctxProto.constructor || { prototype: ctxProto }, " OBJ ");\n" \
+    "            }\n" \
+    "          }\n" \
+    "        } catch (_) {}\n" \
+    "        return ctx;\n" \
+    "      } }).getContext;\n" \
+    "      " MARK_FN "(wrappedOffscreenGetContext, 'function getContext() {\\n    [native code]\\n}', 'getContext', " OBJ ");\n" \
+    "      try { " G_PREFIX "OffscreenCanvas.prototype.getContext = wrappedOffscreenGetContext; } catch (_) {}\n" \
+    "    }\n"
+
+#define PT_JS_SUBSCRIPT_CLOAK_BODY(MAP_VAR, PROTO_VAR, ENV_NONCE, MARK_FN, WRAP_VAR) \
+    "  var " MAP_VAR " = (typeof WeakMap === 'function') ? new WeakMap() : null;\n" \
+    "  var " PROTO_VAR " = (typeof Function !== 'undefined') ? Function.prototype : null;\n" \
+    "  var envHasCloak = false;\n" \
+    "  if (" PROTO_VAR " && typeof " PROTO_VAR ".toString === 'function') {\n" \
+    "    try { envHasCloak = (" PROTO_VAR ".toString(" ENV_NONCE ") === " ENV_NONCE "); } catch (_) {}\n" \
+    "  }\n" \
+    "  if (!envHasCloak && " MAP_VAR " && " PROTO_VAR " && typeof " PROTO_VAR ".toString === 'function') {\n" \
+    "    var _rawToStr = " PROTO_VAR ".toString;\n" \
+    "    var " WRAP_VAR " = ({ toString() {\n" \
+    "      if (" MAP_VAR ".has(this)) return " MAP_VAR ".get(this);\n" \
+    "      return _rawToStr.apply(this, arguments);\n" \
+    "    } }).toString;\n" \
+    "    " MAP_VAR ".set(" WRAP_VAR ", 'function toString() {\\n    [native code]\\n}');\n" \
+    "    try { Object.defineProperty(" WRAP_VAR ", 'name', { value: 'toString', configurable: true }); } catch (_) {}\n" \
+    "    try {\n" \
+    "      Object.defineProperty(" PROTO_VAR ", 'toString', {\n" \
+    "        value: " WRAP_VAR ", configurable: true, writable: true, enumerable: false\n" \
+    "      });\n" \
+    "    } catch (_) {}\n" \
+    "  }\n" \
+    "  function " MARK_FN "(fn, fnName) {\n" \
+    "    var nativeStr = 'function ' + fnName + '() {\\n    [native code]\\n}';\n" \
+    "    if (envHasCloak && " PROTO_VAR " && typeof " PROTO_VAR ".toString === 'function') {\n" \
+    "      try { " PROTO_VAR ".toString(" ENV_NONCE ", fn, nativeStr); } catch (_) {}\n" \
+    "    } else if (" MAP_VAR ") {\n" \
+    "      " MAP_VAR ".set(fn, nativeStr);\n" \
+    "    }\n" \
+    "    if (fnName) {\n" \
+    "      try { Object.defineProperty(fn, 'name', { value: fnName, configurable: true }); } catch (_) {}\n" \
+    "    }\n" \
+    "    return fn;\n" \
+    "  }\n"
 
 __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_source_uncached(NSString *plat,
                                                              NSString *uaToken,
@@ -99,14 +295,7 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_sour
         "  const virtualAudioRe = /blackhole|loopback|zoomaudiodevice|teamsaudiodevice|soundflower|vb-cable|obs\\s*virtual|krisp|aggregate|cadefaultdeviceaggregate/i;\n"
         "  const macCamLabelRe = /facetime|desk\\s*view|continuity/i;\n"
         "  const macNoveltyVoiceNameRe = /^(?:Albert|Alex|Agnes|Bad News|Bahh|Bells|Boing|Bruce|Bubbles|Cellos|Deranged|Fred|Good News|Hysterical|Jester|Junior|Kathy|Organ|Pipe Organ|Princess|Ralph|Superstar|Trinoids|Vicki|Victoria|Whisper|Wobble|Zarvox)$/i;\n"
-        "  const blockedWebGLExts = new Set([\n"
-        "    'ext_disjoint_timer_query',\n"
-        "    'ext_disjoint_timer_query_webgl2',\n"
-        "    'webgl_compressed_texture_s3tc',\n"
-        "    'webgl_compressed_texture_s3tc_srgb',\n"
-        "    'ext_texture_compression_bptc',\n"
-        "    'ext_texture_compression_rgtc'\n"
-        "  ]);\n"
+        "  const blockedWebGLExts = new Set([" PT_JS_BLOCKED_WEBGL_EXTS "]);\n"
         "  const ptBlobMap = (typeof Map === 'function') ? new Map() : null;\n"
         "  const ptPendingWorkerURLs = (typeof Set === 'function') ? new Set() : null;\n"
         "  const ptSharedEntries = (typeof Map === 'function') ? new Map() : null;\n"
@@ -149,14 +338,7 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_sour
         "    const wToStringMap = new WeakMap();\n"
         "    const wProxyTargets = new WeakMap();\n"
         "    const wDebugExtContexts = new WeakSet();\n"
-        "    const wBlockedWebGLExts = new Set([\n"
-        "      'ext_disjoint_timer_query',\n"
-        "      'ext_disjoint_timer_query_webgl2',\n"
-        "      'webgl_compressed_texture_s3tc',\n"
-        "      'webgl_compressed_texture_s3tc_srgb',\n"
-        "      'ext_texture_compression_bptc',\n"
-        "      'ext_texture_compression_rgtc'\n"
-        "    ]);\n"
+        "    const wBlockedWebGLExts = new Set([" PT_JS_BLOCKED_WEBGL_EXTS "]);\n"
         "    function wMark(fn, str, fnName) {\n"
         "      wWrappedFns.add(fn);\n"
         "      const norm = (typeof str === 'string' && str.indexOf('() { [native code] }') !== -1)\n"
@@ -200,145 +382,10 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_sour
         "        });\n"
         "      } catch (_) {}\n"
         "    }\n"
-        "    if (typeof Proxy === 'function' && !wWrappedFns.has(Proxy)) {\n"
-        "      try {\n"
-        "        const WOrigProxy = Proxy;\n"
-        "        const wOrigRevocable = (typeof WOrigProxy.revocable === 'function') ? WOrigProxy.revocable : null;\n"
-        "        const WWrappedProxy = new WOrigProxy(WOrigProxy, {\n"
-        "          construct(target, args) {\n"
-        "            const p = (typeof Reflect === 'object' && Reflect.construct) ? Reflect.construct(target, args, target) : new target(args[0], args[1]);\n"
-        "            try { if (args.length > 0 && args[0] && (typeof args[0] === 'function' || typeof args[0] === 'object')) wProxyTargets.set(p, args[0]); } catch (_) {}\n"
-        "            return p;\n"
-        "          }\n"
-        "        });\n"
-        "        if (wOrigRevocable) {\n"
-        "          const wWrappedRevocable = ({ revocable(target, handler) {\n"
-        "            const res = wOrigRevocable.call(WOrigProxy, target, handler);\n"
-        "            try { if (res && res.proxy && (typeof target === 'function' || typeof target === 'object')) wProxyTargets.set(res.proxy, target); } catch (_) {}\n"
-        "            return res;\n"
-        "          } }).revocable;\n"
-        "          wMark(wWrappedRevocable, 'function revocable() {\\n    [native code]\\n}', 'revocable');\n"
-        "          try { Object.defineProperty(WOrigProxy, 'revocable', { value: wWrappedRevocable, configurable: true, writable: true, enumerable: false }); } catch (_) {}\n"
-        "        }\n"
-        "        wMark(WWrappedProxy, 'function Proxy() {\\n    [native code]\\n}', 'Proxy');\n"
-        "        Object.defineProperty(globalThis, 'Proxy', { value: WWrappedProxy, configurable: true, writable: true, enumerable: false });\n"
-        "      } catch (_) {}\n"
-        "    }\n"
+PT_JS_PROXY_WRAP_BODY("globalThis", "Object", "wWrappedFns", "wProxyTargets", "wMark")
         "    if (wCompat13 === true) {\n"
         "      try {\n"
-        "        delete globalThis.WeakRef;\n"
-        "        delete globalThis.FinalizationRegistry;\n"
-        "        delete globalThis.BigInt;\n"
-        "        delete globalThis.BigInt64Array;\n"
-        "        delete globalThis.BigUint64Array;\n"
-        "        delete globalThis.AggregateError;\n"
-        "        delete globalThis.structuredClone;\n"
-        "        delete globalThis.Float16Array;\n"
-        "        delete globalThis.Iterator;\n"
-        "        delete globalThis.WebGL2RenderingContext;\n"
-        "        if (typeof Promise === 'function') { delete Promise.any; delete Promise.withResolvers; delete Promise.try; }\n"
-        "        if (typeof Math === 'object' && Math) { delete Math.sumPrecise; }\n"
-        "        if (typeof Object === 'function') { delete Object.hasOwn; delete Object.groupBy; }\n"
-        "        if (typeof Map === 'function') { delete Map.groupBy; }\n"
-        "        if (typeof RegExp === 'function') { delete RegExp.escape; if (RegExp.prototype) delete RegExp.prototype.hasIndices; }\n"
-        "        if (typeof Error === 'function') { delete Error.isError; }\n"
-        "        if (typeof Array === 'function') {\n"
-        "          delete Array.fromAsync;\n"
-        "          if (Array.prototype) {\n"
-        "            delete Array.prototype.at;\n"
-        "            delete Array.prototype.findLast;\n"
-        "            delete Array.prototype.findLastIndex;\n"
-        "            delete Array.prototype.toSorted;\n"
-        "            delete Array.prototype.toReversed;\n"
-        "            delete Array.prototype.toSpliced;\n"
-        "            delete Array.prototype.with;\n"
-        "          }\n"
-        "        }\n"
-        "        if (typeof Int8Array === 'function' && Int8Array.prototype) {\n"
-        "          const wTa = Object.getPrototypeOf(Int8Array.prototype);\n"
-        "          if (wTa) {\n"
-        "            delete wTa.at;\n"
-        "            delete wTa.findLast;\n"
-        "            delete wTa.findLastIndex;\n"
-        "            delete wTa.toReversed;\n"
-        "            delete wTa.toSorted;\n"
-        "            delete wTa.with;\n"
-        "          }\n"
-        "        }\n"
-        "        if (typeof ArrayBuffer === 'function' && ArrayBuffer.prototype) {\n"
-        "          delete ArrayBuffer.prototype.resize;\n"
-        "          delete ArrayBuffer.prototype.transfer;\n"
-        "          delete ArrayBuffer.prototype.transferToFixedLength;\n"
-        "          delete ArrayBuffer.prototype.resizable;\n"
-        "          delete ArrayBuffer.prototype.maxByteLength;\n"
-        "          delete ArrayBuffer.prototype.detached;\n"
-        "        }\n"
-        "        if (typeof SharedArrayBuffer === 'function' && SharedArrayBuffer.prototype) {\n"
-        "          delete SharedArrayBuffer.prototype.grow;\n"
-        "          delete SharedArrayBuffer.prototype.growable;\n"
-        "          delete SharedArrayBuffer.prototype.maxByteLength;\n"
-        "        }\n"
-        "        if (typeof Uint8Array === 'function') {\n"
-        "          delete Uint8Array.fromBase64;\n"
-        "          delete Uint8Array.fromHex;\n"
-        "          if (Uint8Array.prototype) {\n"
-        "            delete Uint8Array.prototype.toBase64;\n"
-        "            delete Uint8Array.prototype.toHex;\n"
-        "          }\n"
-        "        }\n"
-        "        if (typeof String === 'function' && String.prototype) {\n"
-        "          delete String.prototype.at;\n"
-        "          delete String.prototype.isWellFormed;\n"
-        "          delete String.prototype.toWellFormed;\n"
-        "        }\n"
-        "        if (typeof Set === 'function' && Set.prototype) {\n"
-        "          delete Set.prototype.union;\n"
-        "          delete Set.prototype.intersection;\n"
-        "          delete Set.prototype.difference;\n"
-        "          delete Set.prototype.symmetricDifference;\n"
-        "          delete Set.prototype.isSubsetOf;\n"
-        "          delete Set.prototype.isSupersetOf;\n"
-        "          delete Set.prototype.isDisjointFrom;\n"
-        "        }\n"
-        "        if (typeof Intl === 'object' && Intl) {\n"
-        "          delete Intl.Segmenter;\n"
-        "          delete Intl.DisplayNames;\n"
-        "          delete Intl.ListFormat;\n"
-        "          delete Intl.DurationFormat;\n"
-        "          delete Intl.Locale;\n"
-        "          delete Intl.supportedValuesOf;\n"
-        "          if (typeof Intl.DateTimeFormat === 'function' && Intl.DateTimeFormat.prototype) {\n"
-        "            delete Intl.DateTimeFormat.prototype.formatRange;\n"
-        "            delete Intl.DateTimeFormat.prototype.formatRangeToParts;\n"
-        "          }\n"
-        "        }\n"
-        "        if (typeof WebAssembly === 'object' && WebAssembly) {\n"
-        "          delete WebAssembly.Exception;\n"
-        "          delete WebAssembly.Tag;\n"
-        "        }\n"
-        "        if (typeof URL === 'function') { delete URL.canParse; delete URL.parse; }\n"
-        "        if (typeof crypto === 'object' && crypto) { delete crypto.randomUUID; }\n"
-        "        if (typeof Crypto === 'function' && Crypto.prototype) { delete Crypto.prototype.randomUUID; }\n"
-        "        if (typeof AbortSignal === 'function') { delete AbortSignal.timeout; delete AbortSignal.any; }\n"
-        "        const wErrNames = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError'];\n"
-        "        for (let ei = 0; ei < wErrNames.length; ei++) {\n"
-        "          const en = wErrNames[ei];\n"
-        "          const OrigE = globalThis[en];\n"
-        "          if (typeof OrigE === 'function' && !wWrappedFns.has(OrigE)) {\n"
-        "            const WrappedE = function(message) {\n"
-        "              const a = arguments.length > 0 ? [message] : [];\n"
-        "              if (new.target) {\n"
-        "                return (typeof Reflect === 'object' && Reflect.construct) ? Reflect.construct(OrigE, a, new.target) : (a.length ? new OrigE(a[0]) : new OrigE());\n"
-        "              }\n"
-        "              return a.length ? OrigE(a[0]) : OrigE();\n"
-        "            };\n"
-        "            WrappedE.prototype = OrigE.prototype;\n"
-        "            try { Object.setPrototypeOf(WrappedE, OrigE); } catch (_) {}\n"
-        "            try { Object.defineProperty(OrigE.prototype, 'constructor', { value: WrappedE, configurable: true, writable: true, enumerable: false }); } catch (_) {}\n"
-        "            wMark(WrappedE, 'function ' + en + '() {\\n    [native code]\\n}', en);\n"
-        "            try { Object.defineProperty(globalThis, en, { value: WrappedE, configurable: true, writable: true, enumerable: false }); } catch (_) {}\n"
-        "          }\n"
-        "        }\n"
+PT_JS_COMPAT13_STRIP_BODY("globalThis", "Object", "wWrappedFns", "wMark")
         "      } catch (_) {}\n"
         "    }\n"
         "    function wDefGetter(obj, prop, fn) {\n"
@@ -375,8 +422,6 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_sour
         "        ? WorkerNavigator.prototype\n"
         "        : (typeof self !== 'undefined' && self.navigator ? Object.getPrototypeOf(self.navigator) : null));\n"
         "    if (np) {\n"
-        "      const oua = Object.getOwnPropertyDescriptor(np, 'userAgent');\n"
-        "      const oav = Object.getOwnPropertyDescriptor(np, 'appVersion');\n"
         "      wDefGetter(np, 'platform', () => p);\n"
         "      wDefGetter(np, 'hardwareConcurrency', () => c);\n"
         "      wDefGetter(np, 'maxTouchPoints', () => 5);\n"
@@ -385,90 +430,14 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_sour
         "        try { delete np.gpu; } catch (_) {}\n"
         "        if ('gpu' in np) wDefGetter(np, 'gpu', () => undefined);\n"
         "      }\n"
-        "      if (oua && typeof oua.get === 'function') {\n"
-        "        const wUaGet = Object.getOwnPropertyDescriptor(({ get userAgent() {\n"
-        "          return String(oua.get.call(this) || '').replace(/Macintosh;\\s*(?:Intel|Apple)?\\s*Mac OS X[^)]*/g, u);\n"
-        "        } }), 'userAgent').get;\n"
-        "        wDefGetter(np, 'userAgent', wUaGet);\n"
-        "      }\n"
-        "      if (oav && typeof oav.get === 'function') {\n"
-        "        const wAvGet = Object.getOwnPropertyDescriptor(({ get appVersion() {\n"
-        "          return String(oav.get.call(this) || '').replace(/Macintosh;\\s*(?:Intel|Apple)?\\s*Mac OS X[^)]*/g, u);\n"
-        "        } }), 'appVersion').get;\n"
-        "        wDefGetter(np, 'appVersion', wAvGet);\n"
-        "      }\n"
+PT_JS_PATCH_UA_BODY("np", "Object", "u", "wDefGetter", "globalThis")
         "    }\n"
         "    function wPatchWebGL(ctor) {\n"
-        "      if (!ctor || !ctor.prototype) return;\n"
-        "      const proto = ctor.prototype;\n"
-        "      if (typeof proto.getSupportedExtensions === 'function' && !wWrappedFns.has(proto.getSupportedExtensions)) {\n"
-        "        const origGetSupExts = proto.getSupportedExtensions;\n"
-        "        const wrappedGetSupExts = ({ getSupportedExtensions() {\n"
-        "          const list = origGetSupExts.apply(this, arguments);\n"
-        "          if (!Array.isArray(list)) return list;\n"
-        "          return list.filter(function(extName) {\n"
-        "            return typeof extName === 'string' && !wBlockedWebGLExts.has(extName.toLowerCase());\n"
-        "          });\n"
-        "        } }).getSupportedExtensions;\n"
-        "        wMark(wrappedGetSupExts, 'function getSupportedExtensions() {\\n    [native code]\\n}', 'getSupportedExtensions');\n"
-        "        try { proto.getSupportedExtensions = wrappedGetSupExts; } catch (_) {}\n"
-        "      }\n"
-        "      if (typeof proto.getExtension === 'function' && !wWrappedFns.has(proto.getExtension)) {\n"
-        "        const origGetExt = proto.getExtension;\n"
-        "        const wrappedGetExt = ({ getExtension(name) {\n"
-        "          if (typeof name === 'string' && wBlockedWebGLExts.has(name.toLowerCase())) {\n"
-        "            return null;\n"
-        "          }\n"
-        "          const ext = origGetExt.apply(this, arguments);\n"
-        "          try {\n"
-        "            if (ext && typeof name === 'string' && name.toLowerCase() === 'webgl_debug_renderer_info') {\n"
-        "              wDebugExtContexts.add(this);\n"
-        "            }\n"
-        "          } catch (_) {}\n"
-        "          return ext;\n"
-        "        } }).getExtension;\n"
-        "        wMark(wrappedGetExt, 'function getExtension() {\\n    [native code]\\n}', 'getExtension');\n"
-        "        try { proto.getExtension = wrappedGetExt; } catch (_) {}\n"
-        "      }\n"
-        "      if (typeof proto.getParameter === 'function' && !wWrappedFns.has(proto.getParameter)) {\n"
-        "        const origGetParam = proto.getParameter;\n"
-        "        const wrappedGetParam = ({ getParameter(pname) {\n"
-        "          if (wDebugExtContexts.has(this)) {\n"
-        "            if (pname === 37445) return 'Apple Inc.';\n"
-        "            if (pname === 37446) return 'Apple GPU';\n"
-        "          }\n"
-        "          const val = origGetParam.apply(this, arguments);\n"
-        "          if (wMaxAppleFam > 0 && wMaxAppleFam <= 1003 && (pname === 3379 || pname === 34024) && typeof val === 'number' && val > 8192) {\n"
-        "            return 8192;\n"
-        "          }\n"
-        "          return val;\n"
-        "        } }).getParameter;\n"
-        "        wMark(wrappedGetParam, 'function getParameter() {\\n    [native code]\\n}', 'getParameter');\n"
-        "        try { proto.getParameter = wrappedGetParam; } catch (_) {}\n"
-        "      }\n"
+PT_JS_PATCH_WEBGL_BODY("ctor", "Object", "wWrappedFns", "wBlockedWebGLExts", "wDebugExtContexts", "wMaxAppleFam", "wMark")
         "    }\n"
         "    if (typeof WebGLRenderingContext !== 'undefined') wPatchWebGL(WebGLRenderingContext);\n"
         "    if (wCompat13 !== true && typeof WebGL2RenderingContext !== 'undefined') wPatchWebGL(WebGL2RenderingContext);\n"
-        "    if (typeof OffscreenCanvas !== 'undefined' && OffscreenCanvas.prototype && typeof OffscreenCanvas.prototype.getContext === 'function' && !wWrappedFns.has(OffscreenCanvas.prototype.getContext)) {\n"
-        "      const origOffscreenGetContext = OffscreenCanvas.prototype.getContext;\n"
-        "      const wrappedOffscreenGetContext = ({ getContext(contextType) {\n"
-        "        if (wCompat13 === true && typeof contextType === 'string' && /^(?:experimental-)?webgl2$/i.test(contextType)) {\n"
-        "          return null;\n"
-        "        }\n"
-        "        const ctx = origOffscreenGetContext.apply(this, arguments);\n"
-        "        try {\n"
-        "          if (ctx && (contextType === 'webgl' || contextType === 'experimental-webgl' || contextType === 'webgl2')) {\n"
-        "            const ctxProto = Object.getPrototypeOf(ctx);\n"
-        "            if (ctxProto && typeof ctxProto.getParameter === 'function' && !wWrappedFns.has(ctxProto.getParameter)) {\n"
-        "              wPatchWebGL(ctxProto.constructor || { prototype: ctxProto });\n"
-        "            }\n"
-        "          }\n"
-        "        } catch (_) {}\n"
-        "        return ctx;\n"
-        "      } }).getContext;\n"
-        "      wMark(wrappedOffscreenGetContext, 'function getContext() {\\n    [native code]\\n}', 'getContext');\n"
-        "      try { OffscreenCanvas.prototype.getContext = wrappedOffscreenGetContext; } catch (_) {}\n"
-        "    }\n"
+PT_JS_PATCH_OFFSCREEN_BODY("", "Object", "(wCompat13 === true)", "wWrappedFns", "wPatchWebGL", "wMark")
         "    let parsedBase = null;\n"
         "    try {\n"
         "      if (baseHref && typeof baseHref === 'string') parsedBase = new URL(baseHref);\n"
@@ -926,53 +895,7 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_sour
         "    return '(' + workerBootSrc + ')(' + argsStr + ');';\n"
         "  }\n"
         "  function patchWebGL(ctor, ObjCtor) {\n"
-        "    if (!ctor || !ctor.prototype) return;\n"
-        "    const proto = ctor.prototype;\n"
-        "    if (typeof proto.getSupportedExtensions === 'function' && !wrappedFns.has(proto.getSupportedExtensions)) {\n"
-        "      const origGetSupExts = proto.getSupportedExtensions;\n"
-        "      const wrappedGetSupExts = ({ getSupportedExtensions() {\n"
-        "        const list = origGetSupExts.apply(this, arguments);\n"
-        "        if (!Array.isArray(list)) return list;\n"
-        "        return list.filter(function(extName) {\n"
-        "          return typeof extName === 'string' && !blockedWebGLExts.has(extName.toLowerCase());\n"
-        "        });\n"
-        "      } }).getSupportedExtensions;\n"
-        "      markNativeFn(wrappedGetSupExts, 'function getSupportedExtensions() {\\n    [native code]\\n}', 'getSupportedExtensions', ObjCtor);\n"
-        "      try { proto.getSupportedExtensions = wrappedGetSupExts; } catch (_) {}\n"
-        "    }\n"
-        "    if (typeof proto.getExtension === 'function' && !wrappedFns.has(proto.getExtension)) {\n"
-        "      const origGetExt = proto.getExtension;\n"
-        "      const wrappedGetExt = ({ getExtension(name) {\n"
-        "        if (typeof name === 'string' && blockedWebGLExts.has(name.toLowerCase())) {\n"
-        "          return null;\n"
-        "        }\n"
-        "        const ext = origGetExt.apply(this, arguments);\n"
-        "        try {\n"
-        "          if (ext && typeof name === 'string' && name.toLowerCase() === 'webgl_debug_renderer_info') {\n"
-        "            debugExtContexts.add(this);\n"
-        "          }\n"
-        "        } catch (_) {}\n"
-        "        return ext;\n"
-        "      } }).getExtension;\n"
-        "      markNativeFn(wrappedGetExt, 'function getExtension() {\\n    [native code]\\n}', 'getExtension', ObjCtor);\n"
-        "      try { proto.getExtension = wrappedGetExt; } catch (_) {}\n"
-        "    }\n"
-        "    if (typeof proto.getParameter === 'function' && !wrappedFns.has(proto.getParameter)) {\n"
-        "      const origGetParam = proto.getParameter;\n"
-        "      const wrappedGetParam = ({ getParameter(pname) {\n"
-        "        if (debugExtContexts.has(this)) {\n"
-        "          if (pname === 37445) return 'Apple Inc.';\n"
-        "          if (pname === 37446) return 'Apple GPU';\n"
-        "        }\n"
-        "        const val = origGetParam.apply(this, arguments);\n"
-        "        if (maxAppleFam > 0 && maxAppleFam <= 1003 && (pname === 3379 || pname === 34024) && typeof val === 'number' && val > 8192) {\n"
-        "          return 8192;\n"
-        "        }\n"
-        "        return val;\n"
-        "      } }).getParameter;\n"
-        "      markNativeFn(wrappedGetParam, 'function getParameter() {\\n    [native code]\\n}', 'getParameter', ObjCtor);\n"
-        "      try { proto.getParameter = wrappedGetParam; } catch (_) {}\n"
-        "    }\n"
+PT_JS_PATCH_WEBGL_BODY("ctor", "ObjCtor", "wrappedFns", "blockedWebGLExts", "debugExtContexts", "maxAppleFam", "markNativeFn")
         "  }\n"
         "  function makeEmptyArrayLike(proto, winObj) {\n"
         "    const Obj = (winObj && winObj.Object) || Object;\n"
@@ -1076,36 +999,11 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_sour
         "          });\n"
         "        } catch (_) {}\n"
         "      }\n"
-        "      if (typeof win.Proxy === 'function' && !wrappedFns.has(win.Proxy)) {\n"
-        "        try {\n"
-        "          const OrigProxy = win.Proxy;\n"
-        "          const origRevocable = (typeof OrigProxy.revocable === 'function') ? OrigProxy.revocable : null;\n"
-        "          const WrappedProxy = new OrigProxy(OrigProxy, {\n"
-        "            construct(target, args) {\n"
-        "              const p = (win.Reflect && win.Reflect.construct) ? win.Reflect.construct(target, args, target) : new target(args[0], args[1]);\n"
-        "              try { if (args.length > 0 && args[0] && (typeof args[0] === 'function' || typeof args[0] === 'object')) proxyTargets.set(p, args[0]); } catch (_) {}\n"
-        "              return p;\n"
-        "            }\n"
-        "          });\n"
-        "          if (origRevocable) {\n"
-        "            const wrappedRevocable = ({ revocable(target, handler) {\n"
-        "              const res = origRevocable.call(OrigProxy, target, handler);\n"
-        "              try { if (res && res.proxy && (typeof target === 'function' || typeof target === 'object')) proxyTargets.set(res.proxy, target); } catch (_) {}\n"
-        "              return res;\n"
-        "            } }).revocable;\n"
-        "            markNativeFn(wrappedRevocable, 'function revocable() {\\n    [native code]\\n}', 'revocable', winObj);\n"
-        "            try { winObj.defineProperty(OrigProxy, 'revocable', { value: wrappedRevocable, configurable: true, writable: true, enumerable: false }); } catch (_) {}\n"
-        "          }\n"
-        "          markNativeFn(WrappedProxy, 'function Proxy() {\\n    [native code]\\n}', 'Proxy', winObj);\n"
-        "          winObj.defineProperty(win, 'Proxy', { value: WrappedProxy, configurable: true, writable: true, enumerable: false });\n"
-        "        } catch (_) {}\n"
-        "      }\n"
+PT_JS_PROXY_WRAP_BODY("win", "winObj", "wrappedFns", "proxyTargets", "markNativeFn")
         "      const navProto = (win.Navigator && win.Navigator.prototype)\n"
         "        ? win.Navigator.prototype\n"
         "        : (win.navigator ? winObj.getPrototypeOf(win.navigator) : null);\n"
         "      if (navProto) {\n"
-        "        const origUADesc = winObj.getOwnPropertyDescriptor(navProto, 'userAgent');\n"
-        "        const origAVDesc = winObj.getOwnPropertyDescriptor(navProto, 'appVersion');\n"
         "        defGetter(navProto, 'platform', () => plat, win);\n"
         "        defGetter(navProto, 'hardwareConcurrency', () => cores, win);\n"
         "        defGetter(navProto, 'maxTouchPoints', () => 5, win);\n"
@@ -1123,119 +1021,7 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_sour
         "              try { delete navProto.gpu; } catch (_) {}\n"
         "              if ('gpu' in navProto) defGetter(navProto, 'gpu', () => undefined, win);\n"
         "            }\n"
-        "            delete win.WeakRef;\n"
-        "            delete win.FinalizationRegistry;\n"
-        "            delete win.BigInt;\n"
-        "            delete win.BigInt64Array;\n"
-        "            delete win.BigUint64Array;\n"
-        "            delete win.AggregateError;\n"
-        "            delete win.structuredClone;\n"
-        "            delete win.Float16Array;\n"
-        "            delete win.Iterator;\n"
-        "            delete win.WebGL2RenderingContext;\n"
-        "            if (win.Promise) { delete win.Promise.any; delete win.Promise.withResolvers; delete win.Promise.try; }\n"
-        "            if (win.Math) delete win.Math.sumPrecise;\n"
-        "            if (win.Object) { delete win.Object.hasOwn; delete win.Object.groupBy; }\n"
-        "            if (win.Map) delete win.Map.groupBy;\n"
-        "            if (win.RegExp) { delete win.RegExp.escape; if (win.RegExp.prototype) delete win.RegExp.prototype.hasIndices; }\n"
-        "            if (win.Error) delete win.Error.isError;\n"
-        "            if (win.Array) {\n"
-        "              delete win.Array.fromAsync;\n"
-        "              if (win.Array.prototype) {\n"
-        "                delete win.Array.prototype.at;\n"
-        "                delete win.Array.prototype.findLast;\n"
-        "                delete win.Array.prototype.findLastIndex;\n"
-        "                delete win.Array.prototype.toSorted;\n"
-        "                delete win.Array.prototype.toReversed;\n"
-        "                delete win.Array.prototype.toSpliced;\n"
-        "                delete win.Array.prototype.with;\n"
-        "              }\n"
-        "            }\n"
-        "            if (win.Int8Array && win.Int8Array.prototype) {\n"
-        "              const winTa = winObj.getPrototypeOf(win.Int8Array.prototype);\n"
-        "              if (winTa) {\n"
-        "                delete winTa.at;\n"
-        "                delete winTa.findLast;\n"
-        "                delete winTa.findLastIndex;\n"
-        "                delete winTa.toReversed;\n"
-        "                delete winTa.toSorted;\n"
-        "                delete winTa.with;\n"
-        "              }\n"
-        "            }\n"
-        "            if (win.ArrayBuffer && win.ArrayBuffer.prototype) {\n"
-        "              delete win.ArrayBuffer.prototype.resize;\n"
-        "              delete win.ArrayBuffer.prototype.transfer;\n"
-        "              delete win.ArrayBuffer.prototype.transferToFixedLength;\n"
-        "              delete win.ArrayBuffer.prototype.resizable;\n"
-        "              delete win.ArrayBuffer.prototype.maxByteLength;\n"
-        "              delete win.ArrayBuffer.prototype.detached;\n"
-        "            }\n"
-        "            if (win.SharedArrayBuffer && win.SharedArrayBuffer.prototype) {\n"
-        "              delete win.SharedArrayBuffer.prototype.grow;\n"
-        "              delete win.SharedArrayBuffer.prototype.growable;\n"
-        "              delete win.SharedArrayBuffer.prototype.maxByteLength;\n"
-        "            }\n"
-        "            if (win.Uint8Array) {\n"
-        "              delete win.Uint8Array.fromBase64;\n"
-        "              delete win.Uint8Array.fromHex;\n"
-        "              if (win.Uint8Array.prototype) {\n"
-        "                delete win.Uint8Array.prototype.toBase64;\n"
-        "                delete win.Uint8Array.prototype.toHex;\n"
-        "              }\n"
-        "            }\n"
-        "            if (win.String && win.String.prototype) {\n"
-        "              delete win.String.prototype.at;\n"
-        "              delete win.String.prototype.isWellFormed;\n"
-        "              delete win.String.prototype.toWellFormed;\n"
-        "            }\n"
-        "            if (win.Set && win.Set.prototype) {\n"
-        "              delete win.Set.prototype.union;\n"
-        "              delete win.Set.prototype.intersection;\n"
-        "              delete win.Set.prototype.difference;\n"
-        "              delete win.Set.prototype.symmetricDifference;\n"
-        "              delete win.Set.prototype.isSubsetOf;\n"
-        "              delete win.Set.prototype.isSupersetOf;\n"
-        "              delete win.Set.prototype.isDisjointFrom;\n"
-        "            }\n"
-        "            if (win.Intl) {\n"
-        "              delete win.Intl.Segmenter;\n"
-        "              delete win.Intl.DisplayNames;\n"
-        "              delete win.Intl.ListFormat;\n"
-        "              delete win.Intl.DurationFormat;\n"
-        "              delete win.Intl.Locale;\n"
-        "              delete win.Intl.supportedValuesOf;\n"
-        "              if (win.Intl.DateTimeFormat && win.Intl.DateTimeFormat.prototype) {\n"
-        "                delete win.Intl.DateTimeFormat.prototype.formatRange;\n"
-        "                delete win.Intl.DateTimeFormat.prototype.formatRangeToParts;\n"
-        "              }\n"
-        "            }\n"
-        "            if (win.WebAssembly) {\n"
-        "              delete win.WebAssembly.Exception;\n"
-        "              delete win.WebAssembly.Tag;\n"
-        "            }\n"
-        "            if (win.URL) { delete win.URL.canParse; delete win.URL.parse; }\n"
-        "            if (win.crypto) delete win.crypto.randomUUID;\n"
-        "            if (win.Crypto && win.Crypto.prototype) delete win.Crypto.prototype.randomUUID;\n"
-        "            if (win.AbortSignal) { delete win.AbortSignal.timeout; delete win.AbortSignal.any; }\n"
-        "            const errNames = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError'];\n"
-        "            for (let ei = 0; ei < errNames.length; ei++) {\n"
-        "              const en = errNames[ei];\n"
-        "              const OrigE = win[en];\n"
-        "              if (typeof OrigE === 'function' && !wrappedFns.has(OrigE)) {\n"
-        "                const WrappedE = function(message) {\n"
-        "                  const a = arguments.length > 0 ? [message] : [];\n"
-        "                  if (new.target) {\n"
-        "                    return (win.Reflect && win.Reflect.construct) ? win.Reflect.construct(OrigE, a, new.target) : (a.length ? new OrigE(a[0]) : new OrigE());\n"
-        "                  }\n"
-        "                  return a.length ? OrigE(a[0]) : OrigE();\n"
-        "                };\n"
-        "                WrappedE.prototype = OrigE.prototype;\n"
-        "                try { winObj.setPrototypeOf(WrappedE, OrigE); } catch (_) {}\n"
-        "                try { winObj.defineProperty(OrigE.prototype, 'constructor', { value: WrappedE, configurable: true, writable: true, enumerable: false }); } catch (_) {}\n"
-        "                markNativeFn(WrappedE, 'function ' + en + '() {\\n    [native code]\\n}', en, winObj);\n"
-        "                try { winObj.defineProperty(win, en, { value: WrappedE, configurable: true, writable: true, enumerable: false }); } catch (_) {}\n"
-        "              }\n"
-        "            }\n"
+PT_JS_COMPAT13_STRIP_BODY("win", "winObj", "wrappedFns", "markNativeFn")
         "          } catch (_) {}\n"
         "        } else {\n"
         "          try {\n"
@@ -1274,20 +1060,7 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_sour
         "        const emptyMimeTypes = makeEmptyArrayLike(win.MimeTypeArray ? win.MimeTypeArray.prototype : winObj.prototype, win);\n"
         "        defGetter(navProto, 'plugins', () => emptyPlugins, win);\n"
         "        defGetter(navProto, 'mimeTypes', () => emptyMimeTypes, win);\n"
-        "        if (origUADesc && typeof origUADesc.get === 'function') {\n"
-        "          const uaGet = winObj.getOwnPropertyDescriptor(({ get userAgent() {\n"
-        "            const ua = String(origUADesc.get.call(this) || '');\n"
-        "            return ua.replace(/Macintosh;\\s*(?:Intel|Apple)?\\s*Mac OS X[^)]*/g, uaToken);\n"
-        "          } }), 'userAgent').get;\n"
-        "          defGetter(navProto, 'userAgent', uaGet, win);\n"
-        "        }\n"
-        "        if (origAVDesc && typeof origAVDesc.get === 'function') {\n"
-        "          const avGet = winObj.getOwnPropertyDescriptor(({ get appVersion() {\n"
-        "            const av = String(origAVDesc.get.call(this) || '');\n"
-        "            return av.replace(/Macintosh;\\s*(?:Intel|Apple)?\\s*Mac OS X[^)]*/g, uaToken);\n"
-        "          } }), 'appVersion').get;\n"
-        "          defGetter(navProto, 'appVersion', avGet, win);\n"
-        "        }\n"
+PT_JS_PATCH_UA_BODY("navProto", "winObj", "uaToken", "defGetter", "win")
         "      }\n"
         "      const md = win.navigator && win.navigator.mediaDevices;\n"
         "      const micLabel = (plat === 'iPhone') ? 'iPhone Microphone' : 'iPad Microphone';\n"
@@ -1640,26 +1413,7 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_sour
         "        markNativeFn(wrappedCanvasGetContext, 'function getContext() {\\n    [native code]\\n}', 'getContext', winObj);\n"
         "        try { win.HTMLCanvasElement.prototype.getContext = wrappedCanvasGetContext; } catch (_) {}\n"
         "      }\n"
-        "      if (typeof win.OffscreenCanvas !== 'undefined' && win.OffscreenCanvas.prototype && typeof win.OffscreenCanvas.prototype.getContext === 'function' && !wrappedFns.has(win.OffscreenCanvas.prototype.getContext)) {\n"
-        "        const origOffscreenGetContext = win.OffscreenCanvas.prototype.getContext;\n"
-        "        const wrappedOffscreenGetContext = ({ getContext(contextType) {\n"
-        "          if (compat13 && typeof contextType === 'string' && /^(?:experimental-)?webgl2$/i.test(contextType)) {\n"
-        "            return null;\n"
-        "          }\n"
-        "          const ctx = origOffscreenGetContext.apply(this, arguments);\n"
-        "          try {\n"
-        "            if (ctx && (contextType === 'webgl' || contextType === 'experimental-webgl' || contextType === 'webgl2')) {\n"
-        "              const ctxProto = winObj.getPrototypeOf(ctx);\n"
-        "              if (ctxProto && typeof ctxProto.getParameter === 'function' && !wrappedFns.has(ctxProto.getParameter)) {\n"
-        "                patchWebGL(ctxProto.constructor || { prototype: ctxProto }, winObj);\n"
-        "              }\n"
-        "            }\n"
-        "          } catch (_) {}\n"
-        "          return ctx;\n"
-        "        } }).getContext;\n"
-        "        markNativeFn(wrappedOffscreenGetContext, 'function getContext() {\\n    [native code]\\n}', 'getContext', winObj);\n"
-        "        try { win.OffscreenCanvas.prototype.getContext = wrappedOffscreenGetContext; } catch (_) {}\n"
-        "      }\n"
+PT_JS_PATCH_OFFSCREEN_BODY("win.", "winObj", "compat13", "wrappedFns", "patchWebGL", "markNativeFn")
         "      const iframeProto = win.HTMLIFrameElement && win.HTMLIFrameElement.prototype;\n"
         "      if (iframeProto) {\n"
         "        const cwDesc = winObj.getOwnPropertyDescriptor(iframeProto, 'contentWindow');\n"
@@ -2465,41 +2219,7 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_vfile_user_script_so
         "      if (origGetAttr.call(null, vfileGuardNonce) === vfileGuardNonce) return;\n"
         "    } catch (_) {}\n"
         "  }\n"
-        "  var vToStringMap = (typeof WeakMap === 'function') ? new WeakMap() : null;\n"
-        "  var vFnProto = (typeof Function !== 'undefined') ? Function.prototype : null;\n"
-        "  var envHasCloak = false;\n"
-        "  if (vFnProto && typeof vFnProto.toString === 'function') {\n"
-        "    try { envHasCloak = (vFnProto.toString(envGuardNonce) === envGuardNonce); } catch (_) {}\n"
-        "  }\n"
-        "  if (!envHasCloak && vToStringMap && vFnProto && typeof vFnProto.toString === 'function') {\n"
-        "    var vOrigToString = vFnProto.toString;\n"
-        "    var vToStringWrapper = ({ toString() {\n"
-        "      if (vToStringMap.has(this)) return vToStringMap.get(this);\n"
-        "      return vOrigToString.apply(this, arguments);\n"
-        "    } }).toString;\n"
-        "    vToStringMap.set(vToStringWrapper, 'function toString() {\\n    [native code]\\n}');\n"
-        "    try { Object.defineProperty(vToStringWrapper, 'name', { value: 'toString', configurable: true }); } catch (_) {}\n"
-        "    try {\n"
-        "      Object.defineProperty(vFnProto, 'toString', {\n"
-        "        value: vToStringWrapper,\n"
-        "        configurable: true,\n"
-        "        writable: true,\n"
-        "        enumerable: false\n"
-        "      });\n"
-        "    } catch (_) {}\n"
-        "  }\n"
-        "  function vMark(fn, fnName) {\n"
-        "    var nativeStr = 'function ' + fnName + '() {\\n    [native code]\\n}';\n"
-        "    if (envHasCloak && vFnProto && typeof vFnProto.toString === 'function') {\n"
-        "      try { vFnProto.toString(envGuardNonce, fn, nativeStr); } catch (_) {}\n"
-        "    } else if (vToStringMap) {\n"
-        "      vToStringMap.set(fn, nativeStr);\n"
-        "    }\n"
-        "    if (fnName) {\n"
-        "      try { Object.defineProperty(fn, 'name', { value: fnName, configurable: true }); } catch (_) {}\n"
-        "    }\n"
-        "    return fn;\n"
-        "  }\n"
+PT_JS_SUBSCRIPT_CLOAK_BODY("vToStringMap", "vFnProto", "envGuardNonce", "vMark", "vToStringWrapper")
         "  var VCONT_RE = /^\\/(?:private\\/)?var\\/(?:mobile\\/Containers\\/(?:Data\\/Application|Shared\\/AppGroup)|containers\\/Bundle\\/Application)\\/[0-9A-Fa-f-]{36}(?:\\/|$)/;\n"
         "  function toVFile(raw) {\n"
         "    if (typeof raw !== 'string' || raw.length < 12) return raw;\n"
@@ -2569,26 +2289,21 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_vfile_user_script_so
         "      get: vMark(g, 'get ' + prop)\n"
         "    });\n"
         "  }\n"
-        "  if (typeof HTMLImageElement !== 'undefined') {\n"
-        "    wrapUrlProp(HTMLImageElement, 'src', false);\n"
-        "    wrapUrlProp(HTMLImageElement, 'srcset', true);\n"
-        "    wrapGetterOnly(HTMLImageElement, 'currentSrc');\n"
-        "  }\n"
-        "  if (typeof HTMLMediaElement !== 'undefined') {\n"
-        "    wrapUrlProp(HTMLMediaElement, 'src', false);\n"
-        "    wrapGetterOnly(HTMLMediaElement, 'currentSrc');\n"
-        "  }\n"
-        "  if (typeof HTMLVideoElement !== 'undefined') wrapUrlProp(HTMLVideoElement, 'poster', false);\n"
-        "  if (typeof HTMLSourceElement !== 'undefined') {\n"
-        "    wrapUrlProp(HTMLSourceElement, 'src', false);\n"
-        "    wrapUrlProp(HTMLSourceElement, 'srcset', true);\n"
-        "  }\n"
-        "  if (typeof HTMLScriptElement !== 'undefined') wrapUrlProp(HTMLScriptElement, 'src', false);\n"
-        "  if (typeof HTMLIFrameElement !== 'undefined') wrapUrlProp(HTMLIFrameElement, 'src', false);\n"
-        "  if (typeof HTMLEmbedElement !== 'undefined') wrapUrlProp(HTMLEmbedElement, 'src', false);\n"
-        "  if (typeof HTMLTrackElement !== 'undefined') wrapUrlProp(HTMLTrackElement, 'src', false);\n"
-        "  if (typeof HTMLObjectElement !== 'undefined') wrapUrlProp(HTMLObjectElement, 'data', false);\n"
-        "  if (typeof HTMLLinkElement !== 'undefined') wrapUrlProp(HTMLLinkElement, 'href', false);\n"
+        "  [typeof HTMLImageElement !== 'undefined' ? [HTMLImageElement, [['src',0],['srcset',1]], 'currentSrc'] : null,\n"
+        "   typeof HTMLMediaElement !== 'undefined' ? [HTMLMediaElement, [['src',0]], 'currentSrc'] : null,\n"
+        "   typeof HTMLVideoElement !== 'undefined' ? [HTMLVideoElement, [['poster',0]], null] : null,\n"
+        "   typeof HTMLSourceElement !== 'undefined' ? [HTMLSourceElement, [['src',0],['srcset',1]], null] : null,\n"
+        "   typeof HTMLScriptElement !== 'undefined' ? [HTMLScriptElement, [['src',0]], null] : null,\n"
+        "   typeof HTMLIFrameElement !== 'undefined' ? [HTMLIFrameElement, [['src',0]], null] : null,\n"
+        "   typeof HTMLEmbedElement !== 'undefined' ? [HTMLEmbedElement, [['src',0]], null] : null,\n"
+        "   typeof HTMLTrackElement !== 'undefined' ? [HTMLTrackElement, [['src',0]], null] : null,\n"
+        "   typeof HTMLObjectElement !== 'undefined' ? [HTMLObjectElement, [['data',0]], null] : null,\n"
+        "   typeof HTMLLinkElement !== 'undefined' ? [HTMLLinkElement, [['href',0]], null] : null\n"
+        "  ].forEach(function(spec) {\n"
+        "    if (!spec) return;\n"
+        "    for (var i = 0; i < spec[1].length; i++) wrapUrlProp(spec[0], spec[1][i][0], !!spec[1][i][1]);\n"
+        "    if (spec[2]) wrapGetterOnly(spec[0], spec[2]);\n"
+        "  });\n"
         "  if (origSetAttr && origGetAttr) {\n"
         "    Element.prototype.setAttribute = vMark(({ setAttribute(name, value) {\n"
         "      if (arguments.length < 2) return origSetAttr.apply(this, arguments);\n"
@@ -2841,36 +2556,7 @@ NSString *ps_build_wk_geolocation_override_js(double lat,
         "  const nav = (typeof navigator !== 'undefined') ? navigator : null;\n"
         "  const geo = nav && nav.geolocation;\n"
         "  if (!geo) return;\n"
-        "  const fnToStrMap = (typeof WeakMap === 'function') ? new WeakMap() : null;\n"
-        "  const fnProto = (typeof Function !== 'undefined') ? Function.prototype : null;\n"
-        "  let envHasCloak = false;\n"
-        "  if (fnProto && typeof fnProto.toString === 'function') {\n"
-        "    try { envHasCloak = (fnProto.toString(envGuardNonce) === envGuardNonce); } catch (_) {}\n"
-        "  }\n"
-        "  if (!envHasCloak && fnToStrMap && fnProto && typeof fnProto.toString === 'function') {\n"
-        "    const rawToString = fnProto.toString;\n"
-        "    const geoToStrWrapper = ({ toString() {\n"
-        "      if (fnToStrMap.has(this)) return fnToStrMap.get(this);\n"
-        "      return rawToString.apply(this, arguments);\n"
-        "    } }).toString;\n"
-        "    fnToStrMap.set(geoToStrWrapper, 'function toString() {\\n    [native code]\\n}');\n"
-        "    try { Object.defineProperty(geoToStrWrapper, 'name', { value: 'toString', configurable: true }); } catch (_) {}\n"
-        "    try {\n"
-        "      Object.defineProperty(fnProto, 'toString', {\n"
-        "        value: geoToStrWrapper, configurable: true, writable: true, enumerable: false\n"
-        "      });\n"
-        "    } catch (_) {}\n"
-        "  }\n"
-        "  function tagNative(fn, name) {\n"
-        "    const s = 'function ' + name + '() {\\n    [native code]\\n}';\n"
-        "    if (envHasCloak && fnProto && typeof fnProto.toString === 'function') {\n"
-        "      try { fnProto.toString(envGuardNonce, fn, s); } catch (_) {}\n"
-        "    } else if (fnToStrMap) {\n"
-        "      fnToStrMap.set(fn, s);\n"
-        "    }\n"
-        "    try { Object.defineProperty(fn, 'name', { value: name, configurable: true }); } catch (_) {}\n"
-        "    return fn;\n"
-        "  }\n"
+PT_JS_SUBSCRIPT_CLOAK_BODY("fnToStrMap", "fnProto", "envGuardNonce", "tagNative", "geoToStrWrapper")
         "  function natDelay() { return 45 + Math.floor(Math.random() * 115); }\n"
         "  const patchedGet = tagNative(({ getCurrentPosition(ok, err) {\n"
         "    if (typeof ok === 'function') setTimeout(() => ok(makePos(st.coords)), natDelay());\n"
@@ -2888,21 +2574,11 @@ NSString *ps_build_wk_geolocation_override_js(double lat,
         "    ? Geolocation.prototype\n"
         "    : Object.getPrototypeOf(geo);\n"
         "  const patchTarget = (geoProto && geoProto !== Object.prototype) ? geoProto : geo;\n"
-        "  try {\n"
-        "    Object.defineProperty(patchTarget, 'getCurrentPosition', {\n"
-        "      value: patchedGet, enumerable: true, configurable: true, writable: true\n"
-        "    });\n"
-        "    Object.defineProperty(patchTarget, 'watchPosition', {\n"
-        "      value: patchedWatch, enumerable: true, configurable: true, writable: true\n"
-        "    });\n"
-        "    Object.defineProperty(patchTarget, 'clearWatch', {\n"
-        "      value: patchedClear, enumerable: true, configurable: true, writable: true\n"
-        "    });\n"
-        "  } catch (_) {\n"
-        "    try { patchTarget.getCurrentPosition = patchedGet; } catch (_) {}\n"
-        "    try { patchTarget.watchPosition = patchedWatch; } catch (_) {}\n"
-        "    try { patchTarget.clearWatch = patchedClear; } catch (_) {}\n"
-        "  }\n"
+        "  [['getCurrentPosition', patchedGet], ['watchPosition', patchedWatch], ['clearWatch', patchedClear]].forEach(([k, v]) => {\n"
+        "    try { Object.defineProperty(patchTarget, k, { value: v, enumerable: true, configurable: true, writable: true }); } catch (_) {\n"
+        "      try { patchTarget[k] = v; } catch (_) {}\n"
+        "    }\n"
+        "  });\n"
         "})();",
         kPSWKGeoScriptMarker,
         ps_js_quote_nsstring(nonceKey),
@@ -2915,3 +2591,11 @@ NSString *ps_build_wk_geolocation_override_js(double lat,
         headingExpr,
         speedExpr];
 }
+
+#undef PT_JS_BLOCKED_WEBGL_EXTS
+#undef PT_JS_PROXY_WRAP_BODY
+#undef PT_JS_COMPAT13_STRIP_BODY
+#undef PT_JS_PATCH_UA_BODY
+#undef PT_JS_PATCH_WEBGL_BODY
+#undef PT_JS_PATCH_OFFSCREEN_BODY
+#undef PT_JS_SUBSCRIPT_CLOAK_BODY

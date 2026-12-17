@@ -30,9 +30,6 @@ _Static_assert(sizeof(pt_kevent_qos_s) == 72, "pt_kevent_qos_s ABI size mismatch
 _Static_assert(offsetof(pt_kevent_qos_s, udata) == 16, "pt_kevent_qos_s udata offset mismatch");
 _Static_assert(offsetof(pt_kevent_qos_s, data) == 32, "pt_kevent_qos_s data offset mismatch");
 
-struct OpaqueAudioComponent;
-__attribute__((visibility("hidden"))) BOOL pt_is_hidden_audio_component(struct OpaqueAudioComponent *comp);
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -170,6 +167,11 @@ __attribute__((visibility("hidden"))) kern_return_t pt_vm_region_recurse_64_with
 __attribute__((visibility("hidden"))) kern_return_t pt_mach_vm_region_with_caller(vm_map_read_t target_task, mach_vm_address_t *address, mach_vm_size_t *size, vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t *infoCnt, mach_port_t *object_name, const void *caller);
 __attribute__((visibility("hidden"))) kern_return_t pt_mach_vm_region_recurse_with_caller(vm_map_read_t target_task, mach_vm_address_t *address, mach_vm_size_t *size, natural_t *nesting_depth, vm_region_recurse_info_t info, mach_msg_type_number_t *infoCnt, const void *caller);
 __attribute__((visibility("hidden"))) void pt_sanitize_host_basic_info_buf(host_basic_info_data_t *info, size_t out_bytes);
+__attribute__((visibility("hidden"))) BOOL pt_resize_processor_info_array(
+    natural_t *inout_proc_cnt,
+    void **inout_info_buf,
+    mach_msg_type_number_t *inout_info_cnt,
+    BOOL zero_pad_always);
 __attribute__((visibility("hidden"))) void pt_sanitize_host_vm_info_buf(vm_statistics_data_t *v, size_t out_bytes);
 __attribute__((visibility("hidden"))) void pt_sanitize_host_vm_info64_buf(vm_statistics64_data_t *v, size_t out_bytes, BOOL clear_swaps);
 __attribute__((visibility("hidden"))) void pt_sanitize_task_vm_info_buf(task_vm_info_data_t *vm, size_t out_bytes);

@@ -70,43 +70,19 @@ __attribute__((visibility("hidden"))) _Thread_local BOOL s_tls_initializing_devi
 #endif
 
 static const pt_device_profile_t s_device_profiles[] = {
-    { "iPad6,7",    "J98aAP",  "Apple A9X",        "Apple A9X GPU",     2, 2, 0, 4ULL << 30,  CPUFAMILY_ARM_TWISTER,            "RELEASE_ARM64_S8001", "s8001", "iPad Pro (12.9-inch)",                  "ML0F2", "A1584", YES, 2048, 2732, 2.0, 60,  1003, "applegpu_g8s",  12, "G8S"  },
-    { "iPad8,6",    "J320xAP", "Apple A12X Bionic","Apple A12X GPU",    8, 4, 4, 4ULL << 30,  CPUFAMILY_ARM_VORTEX_TEMPEST,     "RELEASE_ARM64_T8027", "t8027", "iPad Pro (12.9-inch) (3rd generation)", "MTEL2", "A1876", YES, 2048, 2732, 2.0, 120, 1005, "applegpu_g11g",  7, "G11G" },
-    { "iPad13,8",   "J522AP",  "Apple M1",         "Apple M1 GPU",      8, 4, 4, 8ULL << 30,  CPUFAMILY_ARM_FIRESTORM_ICESTORM, "RELEASE_ARM64_T8103", "t8103", "iPad Pro (12.9-inch) (5th generation)", "MHNF3", "A2378", YES, 2048, 2732, 2.0, 120, 1007, "applegpu_g13g",  8, "G13G" },
-    { "iPad14,5",   "J620AP",  "Apple M2",         "Apple M2 GPU",      8, 4, 4, 8ULL << 30,  CPUFAMILY_ARM_BLIZZARD_AVALANCHE, "RELEASE_ARM64_T8112", "t8112", "iPad Pro (12.9-inch) (6th generation)", "MNXP3", "A2436", YES, 2048, 2732, 2.0, 120, 1008, "applegpu_g14g", 10, "G14G" },
-    { "iPad16,6",   "J720AP",  "Apple M4",         "Apple M4 GPU",      9, 3, 6, 8ULL << 30,  CPUFAMILY_ARM_DONAN,              "RELEASE_ARM64_T8132", "t8132", "iPad Pro 13-inch (M4)",                 "MVX23", "A2925", YES, 2064, 2752, 2.0, 120, 1009, "applegpu_g16g", 10, "G16G" },
-    { "iPad17,3",   "J820AP",  "Apple M5",         "Apple M5 GPU",      9, 3, 6, 12ULL << 30, CPUFAMILY_ARM_HIDRA,              "RELEASE_ARM64_T8142", "t8142", "iPad Pro 13-inch (M5)",                 "MD8R4", "A3360", YES, 2064, 2752, 2.0, 120, 1010, "applegpu_g18g", 10, "G18G" },
-    { "iPhone12,5", "D431AP",  "Apple A13 Bionic", "Apple A13 GPU",     6, 2, 4, 4ULL << 30,  CPUFAMILY_ARM_LIGHTNING_THUNDER,  "RELEASE_ARM64_T8030", "t8030", "iPhone 11 Pro Max",                     "MWHD2", "A2161", NO,  1242, 2688, 3.0, 60,  1006, "applegpu_g12p",  4, "G12P" },
-    { "iPhone14,3", "D64AP",   "Apple A15 Bionic", "Apple A15 GPU",     6, 2, 4, 6ULL << 30,  CPUFAMILY_ARM_BLIZZARD_AVALANCHE, "RELEASE_ARM64_T8110", "t8110", "iPhone 13 Pro Max",                     "MLL63", "A2484", NO,  1284, 2778, 3.0, 120, 1008, "applegpu_g14p",  5, "G14P" },
-    { "iPhone15,3", "D74AP",   "Apple A16 Bionic", "Apple A16 GPU",     6, 2, 4, 6ULL << 30,  CPUFAMILY_ARM_EVEREST_SAWTOOTH,   "RELEASE_ARM64_T8120", "t8120", "iPhone 14 Pro Max",                     "MQ8N3", "A2651", NO,  1290, 2796, 3.0, 120, 1008, "applegpu_g15p",  5, "G15P" },
-    { "iPhone16,2", "D84AP",   "Apple A17 Pro",    "Apple A17 Pro GPU", 6, 2, 4, 8ULL << 30,  CPUFAMILY_ARM_COLL,               "RELEASE_ARM64_T8130", "t8130", "iPhone 15 Pro Max",                     "MU683", "A2849", NO,  1290, 2796, 3.0, 120, 1009, "applegpu_g16p",  6, "G16P" },
-    { "iPhone17,2", "D94AP",   "Apple A18 Pro",    "Apple A18 Pro GPU", 6, 2, 4, 8ULL << 30,  CPUFAMILY_ARM_TUPAI,              "RELEASE_ARM64_T8140", "t8140", "iPhone 16 Pro Max",                     "MYWV3", "A3084", NO,  1320, 2868, 3.0, 120, 1009, "applegpu_g17p",  6, "G17P" },
-    { "iPhone18,2", "D94xAP",  "Apple A19 Pro",    "Apple A19 Pro GPU", 6, 2, 4, 12ULL << 30, CPUFAMILY_ARM_THERA,              "RELEASE_ARM64_T8150", "t8150", "iPhone 17 Pro Max",                     "MFY84", "A3257", NO,  1320, 2868, 3.0, 120, 1010, "applegpu_g18p",  6, "G18P" },
+    { "iPad6,7",    "J98aAP",  "Apple A9X",        "Apple A9X GPU",     2, 2, 0, 4ULL << 30,  CPUFAMILY_ARM_TWISTER,            "RELEASE_ARM64_S8001", "s8001", "iPad Pro (12.9-inch)",                  "ML0F2", "A1584", YES, 2048, 2732, 2.0, 60,  1003, "applegpu_g8s",  12, "G8S",  9,  16, 0x10, 3826259891U, NO  },
+    { "iPad8,6",    "J320xAP", "Apple A12X Bionic","Apple A12X GPU",    8, 4, 4, 4ULL << 30,  CPUFAMILY_ARM_VORTEX_TEMPEST,     "RELEASE_ARM64_T8027", "t8027", "iPad Pro (12.9-inch) (3rd generation)", "MTEL2", "A1876", YES, 2048, 2732, 2.0, 120, 1005, "applegpu_g11g",  7, "G11G", 12, 18, 0x0C, 2219225672U, YES },
+    { "iPad13,8",   "J522AP",  "Apple M1",         "Apple M1 GPU",      8, 4, 4, 8ULL << 30,  CPUFAMILY_ARM_FIRESTORM_ICESTORM, "RELEASE_ARM64_T8103", "t8103", "iPad Pro (12.9-inch) (5th generation)", "MHNF3", "A2378", YES, 2048, 2732, 2.0, 120, 1007, "applegpu_g13g",  8, "G13G", 14, 99, 0x06, 3047992373U, YES },
+    { "iPad14,5",   "J620AP",  "Apple M2",         "Apple M2 GPU",      8, 4, 4, 8ULL << 30,  CPUFAMILY_ARM_BLIZZARD_AVALANCHE, "RELEASE_ARM64_T8112", "t8112", "iPad Pro (12.9-inch) (6th generation)", "MNXP3", "A2436", YES, 2048, 2732, 2.0, 120, 1008, "applegpu_g14g", 10, "G14G", 16, 99, 0x0E, 2959110358U, YES },
+    { "iPad16,6",   "J720AP",  "Apple M4",         "Apple M4 GPU",      9, 3, 6, 8ULL << 30,  CPUFAMILY_ARM_DONAN,              "RELEASE_ARM64_T8132", "t8132", "iPad Pro 13-inch (M4)",                 "MVX23", "A2925", YES, 2064, 2752, 2.0, 120, 1009, "applegpu_g16g", 10, "G16G", 17, 99, 0x14, 3482895411U, YES },
+    { "iPad17,3",   "J820AP",  "Apple M5",         "Apple M5 GPU",      9, 3, 6, 12ULL << 30, CPUFAMILY_ARM_HIDRA,              "RELEASE_ARM64_T8142", "t8142", "iPad Pro 13-inch (M5)",                 "MD8R4", "A3360", YES, 2064, 2752, 2.0, 120, 1010, "applegpu_g18g", 10, "G18G", 26, 99, 0x16, 2739481651U, YES },
+    { "iPhone12,5", "D431AP",  "Apple A13 Bionic", "Apple A13 GPU",     6, 2, 4, 4ULL << 30,  CPUFAMILY_ARM_LIGHTNING_THUNDER,  "RELEASE_ARM64_T8030", "t8030", "iPhone 11 Pro Max",                     "MWHD2", "A2161", NO,  1242, 2688, 3.0, 60,  1006, "applegpu_g12p",  4, "G12P", 13, 99, 0x06, 1790878510U, YES },
+    { "iPhone14,3", "D64AP",   "Apple A15 Bionic", "Apple A15 GPU",     6, 2, 4, 6ULL << 30,  CPUFAMILY_ARM_BLIZZARD_AVALANCHE, "RELEASE_ARM64_T8110", "t8110", "iPhone 13 Pro Max",                     "MLL63", "A2484", NO,  1284, 2778, 3.0, 120, 1008, "applegpu_g14p",  5, "G14P", 15, 99, 0x0A, 1179926470U, YES },
+    { "iPhone15,3", "D74AP",   "Apple A16 Bionic", "Apple A16 GPU",     6, 2, 4, 6ULL << 30,  CPUFAMILY_ARM_EVEREST_SAWTOOTH,   "RELEASE_ARM64_T8120", "t8120", "iPhone 14 Pro Max",                     "MQ8N3", "A2651", NO,  1290, 2796, 3.0, 120, 1008, "applegpu_g15p",  5, "G15P", 16, 99, 0x0C, 2816236405U, YES },
+    { "iPhone16,2", "D84AP",   "Apple A17 Pro",    "Apple A17 Pro GPU", 6, 2, 4, 8ULL << 30,  CPUFAMILY_ARM_COLL,               "RELEASE_ARM64_T8130", "t8130", "iPhone 15 Pro Max",                     "MU683", "A2849", NO,  1290, 2796, 3.0, 120, 1009, "applegpu_g16p",  6, "G16P", 17, 99, 0x0E, 2376455129U, YES },
+    { "iPhone17,2", "D94AP",   "Apple A18 Pro",    "Apple A18 Pro GPU", 6, 2, 4, 8ULL << 30,  CPUFAMILY_ARM_TUPAI,              "RELEASE_ARM64_T8140", "t8140", "iPhone 16 Pro Max",                     "MYWV3", "A3084", NO,  1320, 2868, 3.0, 120, 1009, "applegpu_g17p",  6, "G17P", 18, 99, 0x10, 3104882917U, YES },
+    { "iPhone18,2", "D94xAP",  "Apple A19 Pro",    "Apple A19 Pro GPU", 6, 2, 4, 12ULL << 30, CPUFAMILY_ARM_THERA,              "RELEASE_ARM64_T8150", "t8150", "iPhone 17 Pro Max",                     "MFY84", "A3257", NO,  1320, 2868, 3.0, 120, 1010, "applegpu_g18p",  6, "G18P", 26, 99, 0x12, 4019283745U, YES },
 };
-
-typedef struct {
-    int min_ios_major;
-    int max_ios_major;
-} pt_device_os_bounds_t;
-
-static const pt_device_os_bounds_t s_device_os_bounds[] = {
-    {  9, 16 }, // iPad6,7    (A9X, EOL iPadOS 16.7.x)
-    { 12, 18 }, // iPad8,6    (A12X, EOL iPadOS 18.x)
-    { 14, 99 }, // iPad13,8   (M1)
-    { 16, 99 }, // iPad14,5   (M2)
-    { 17, 99 }, // iPad16,6   (M4)
-    { 26, 99 }, // iPad17,3   (M5)
-    { 13, 99 }, // iPhone12,5 (A13)
-    { 15, 99 }, // iPhone14,3 (A15)
-    { 16, 99 }, // iPhone15,3 (A16)
-    { 17, 99 }, // iPhone16,2 (A17 Pro)
-    { 18, 99 }, // iPhone17,2 (A18 Pro)
-    { 26, 99 }, // iPhone18,2 (A19 Pro)
-};
-
-_Static_assert(sizeof(s_device_os_bounds) / sizeof(s_device_os_bounds[0]) ==
-               sizeof(s_device_profiles) / sizeof(s_device_profiles[0]),
-               "s_device_os_bounds count mismatch");
 
 static _Atomic(const pt_device_profile_t *) s_active_device_profile = &s_device_profiles[2];
 
@@ -481,14 +457,21 @@ static BOOL pt_decode_xml_text_span(const char *start, const char *end, char *ou
             const char *semi = (const char *)memchr(p + 1, ';', (size_t)(end - (p + 1)));
             if (semi != NULL) {
                 size_t elen = (size_t)(semi - (p + 1));
+                static const struct { const char *name; size_t len; char ch; } kXmlEntities[] = {
+                    { "amp", 3, '&' }, { "lt", 2, '<' }, { "gt", 2, '>' },
+                    { "apos", 4, '\'' }, { "quot", 4, '"' }
+                };
                 char repl = '\0';
-                BOOL matched_entity = YES;
-                if (elen == 3 && strncmp(p + 1, "amp", 3) == 0) repl = '&';
-                else if (elen == 2 && strncmp(p + 1, "lt", 2) == 0) repl = '<';
-                else if (elen == 2 && strncmp(p + 1, "gt", 2) == 0) repl = '>';
-                else if (elen == 4 && strncmp(p + 1, "apos", 4) == 0) repl = '\'';
-                else if (elen == 4 && strncmp(p + 1, "quot", 4) == 0) repl = '"';
-                else if (elen >= 2 && p[1] == '#') {
+                BOOL matched_entity = NO;
+                for (size_t ei = 0; ei < sizeof(kXmlEntities) / sizeof(kXmlEntities[0]); ei++) {
+                    if (elen == kXmlEntities[ei].len && strncmp(p + 1, kXmlEntities[ei].name, elen) == 0) {
+                        repl = kXmlEntities[ei].ch;
+                        matched_entity = YES;
+                        break;
+                    }
+                }
+                if (!matched_entity && elen >= 2 && p[1] == '#') {
+                    matched_entity = YES;
                     uint32_t cp = 0;
                     if (p[2] == 'x' || p[2] == 'X') {
                         for (const char *h = p + 3; h < semi; h++) {
@@ -513,8 +496,6 @@ static BOOL pt_decode_xml_text_span(const char *start, const char *end, char *ou
                         continue;
                     }
                     matched_entity = NO;
-                } else {
-                    matched_entity = NO;
                 }
                 if (matched_entity) {
                     if (w + 1 >= out_size) return NO;
@@ -533,8 +514,10 @@ static BOOL pt_decode_xml_text_span(const char *start, const char *end, char *ou
     return YES;
 }
 
-static BOOL pt_is_xml_tag_delim(char c) {
-    return (c == '>' || c == '/' || c == ' ' || c == '\t' || c == '\r' || c == '\n');
+static inline BOOL pt_xml_tag_is(const char *tname, size_t rem, const char *tag, size_t tlen) {
+    char c = (rem >= tlen) ? tname[tlen] : '\0';
+    return rem >= tlen && strncmp(tname, tag, tlen) == 0 &&
+           (c == '>' || c == '/' || c == ' ' || c == '\t' || c == '\r' || c == '\n');
 }
 
 static BOOL pt_xml_plist_find_top_value_tag(const char *xml,
@@ -599,18 +582,17 @@ static BOOL pt_xml_plist_find_top_value_tag(const char *xml,
         }
 
         if (!is_closing) {
-            if (rem >= 4 && strncmp(tname, "dict", 4) == 0 && pt_is_xml_tag_delim(tname[4])) {
+            if (pt_xml_tag_is(tname, rem, "dict", 4)) {
                 if (!is_self_closing) dict_depth++;
                 p = gt + 1;
                 continue;
             }
-            if (rem >= 5 && strncmp(tname, "array", 5) == 0 && pt_is_xml_tag_delim(tname[5])) {
+            if (pt_xml_tag_is(tname, rem, "array", 5)) {
                 if (!is_self_closing) array_depth++;
                 p = gt + 1;
                 continue;
             }
-            if (dict_depth == 1 && array_depth == 0 &&
-                rem >= 3 && strncmp(tname, "key", 3) == 0 && pt_is_xml_tag_delim(tname[3])) {
+            if (dict_depth == 1 && array_depth == 0 && pt_xml_tag_is(tname, rem, "key", 3)) {
                 if (is_self_closing) {
                     p = gt + 1;
                     continue;
@@ -629,15 +611,10 @@ static BOOL pt_xml_plist_find_top_value_tag(const char *xml,
                 continue;
             }
         } else {
-            if (rem >= 4 && strncmp(tname, "dict", 4) == 0 && pt_is_xml_tag_delim(tname[4])) {
+            if (pt_xml_tag_is(tname, rem, "dict", 4)) {
                 if (dict_depth > 0) dict_depth--;
-                p = gt + 1;
-                continue;
-            }
-            if (rem >= 5 && strncmp(tname, "array", 5) == 0 && pt_is_xml_tag_delim(tname[5])) {
+            } else if (pt_xml_tag_is(tname, rem, "array", 5)) {
                 if (array_depth > 0) array_depth--;
-                p = gt + 1;
-                continue;
             }
         }
         p = gt + 1;
@@ -659,7 +636,7 @@ static BOOL pt_extract_xml_plist_top_string(const char *xml,
     if (!pt_xml_plist_find_top_value_tag(xml, len, key, &tname, &rem, &gt, &is_self_closing, &end)) {
         return NO;
     }
-    if (rem >= 6 && strncmp(tname, "string", 6) == 0 && pt_is_xml_tag_delim(tname[6])) {
+    if (pt_xml_tag_is(tname, rem, "string", 6)) {
         if (is_self_closing) {
             out_val[0] = '\0';
             return YES;
@@ -687,11 +664,11 @@ static BOOL pt_extract_xml_plist_top_bool(const char *xml,
     if (!pt_xml_plist_find_top_value_tag(xml, len, key, &tname, &rem, &gt, &is_self_closing, &end)) {
         return NO;
     }
-    if (rem >= 4 && strncmp(tname, "true", 4) == 0 && pt_is_xml_tag_delim(tname[4])) {
+    if (pt_xml_tag_is(tname, rem, "true", 4)) {
         *out_val = YES;
         return YES;
     }
-    if (rem >= 5 && strncmp(tname, "false", 5) == 0 && pt_is_xml_tag_delim(tname[5])) {
+    if (pt_xml_tag_is(tname, rem, "false", 5)) {
         *out_val = NO;
         return YES;
     }
@@ -742,44 +719,35 @@ __attribute__((visibility("hidden"))) uint8_t *pt_read_fd_plist_bytes(int fd, si
     return buf;
 }
 
-__attribute__((visibility("hidden"))) BOOL pt_read_plist_top_string_from_fd(int fd, const char *key, char *out_val, size_t out_size) {
-    if (key == NULL || out_val == NULL || out_size < 2) {
+static BOOL pt_read_plist_top_from_fd(int fd, const char *key, char *out_str, size_t out_size, BOOL *out_bool) {
+    if (key == NULL || ((out_bool == NULL) ? (out_str == NULL || out_size < 2) : (out_str != NULL))) {
         return NO;
     }
-    size_t total = 0;
-    size_t map_size = 0;
+    size_t total = 0, map_size = 0;
     uint8_t *buf = pt_read_fd_plist_bytes(fd, &total, &map_size);
     if (buf == NULL) {
         return NO;
     }
     BOOL ok = NO;
     if (total >= 40U && memcmp(buf, "bplist00", 8) == 0) {
-        ok = pt_extract_bplist_top_string(buf, total, key, out_val, out_size);
+        ok = (out_bool != NULL)
+            ? pt_extract_bplist_top_bool(buf, total, key, out_bool)
+            : pt_extract_bplist_top_string(buf, total, key, out_str, out_size);
     } else if (total > 0) {
-        ok = pt_extract_xml_plist_top_string((const char *)buf, total, key, out_val, out_size);
+        ok = (out_bool != NULL)
+            ? pt_extract_xml_plist_top_bool((const char *)buf, total, key, out_bool)
+            : pt_extract_xml_plist_top_string((const char *)buf, total, key, out_str, out_size);
     }
     munmap(buf, map_size);
     return ok;
 }
 
+__attribute__((visibility("hidden"))) BOOL pt_read_plist_top_string_from_fd(int fd, const char *key, char *out_val, size_t out_size) {
+    return pt_read_plist_top_from_fd(fd, key, out_val, out_size, NULL);
+}
+
 static BOOL pt_read_plist_top_bool_from_fd(int fd, const char *key, BOOL *out_val) {
-    if (key == NULL || out_val == NULL) {
-        return NO;
-    }
-    size_t total = 0;
-    size_t map_size = 0;
-    uint8_t *buf = pt_read_fd_plist_bytes(fd, &total, &map_size);
-    if (buf == NULL) {
-        return NO;
-    }
-    BOOL ok = NO;
-    if (total >= 40U && memcmp(buf, "bplist00", 8) == 0) {
-        ok = pt_extract_bplist_top_bool(buf, total, key, out_val);
-    } else if (total > 0) {
-        ok = pt_extract_xml_plist_top_bool((const char *)buf, total, key, out_val);
-    }
-    munmap(buf, map_size);
-    return ok;
+    return pt_read_plist_top_from_fd(fd, key, NULL, 0, out_val);
 }
 
 static char s_cached_host_user_root[256];
@@ -831,18 +799,21 @@ __attribute__((visibility("hidden"))) BOOL pt_is_in_early_init_no_getpwuid(void)
     return (s_tls_early_init_no_getpwuid_depth > 0);
 }
 
+static BOOL pt_extract_host_user_root_from_env(char *out_buf, size_t out_size) {
+    return pt_extract_host_user_root_from_env_val(pt_raw_getenv("HOME"), out_buf, out_size) ||
+           pt_extract_host_user_root_from_env_val(pt_raw_getenv("CFFIXED_USER_HOME"), out_buf, out_size);
+}
+
+static inline BOOL pt_in_early_init_no_pw(void) {
+    return (s_tls_bypass_init_depth > 0 || s_tls_early_device_init > 0 ||
+            s_tls_host_kern_init_depth > 0 || pt_is_in_early_init_no_getpwuid());
+}
+
 static void pt_init_host_user_root(void) {
-    if (pt_extract_host_user_root_from_env_val(pt_raw_getenv("HOME"), s_cached_host_user_root, sizeof(s_cached_host_user_root))) {
+    if (pt_extract_host_user_root_from_env(s_cached_host_user_root, sizeof(s_cached_host_user_root))) {
         return;
     }
-    if (pt_extract_host_user_root_from_env_val(pt_raw_getenv("CFFIXED_USER_HOME"), s_cached_host_user_root, sizeof(s_cached_host_user_root))) {
-        return;
-    }
-    if (atomic_load_explicit(&s_libsystem_ready, memory_order_acquire) &&
-        s_tls_bypass_init_depth == 0 &&
-        s_tls_early_device_init == 0 &&
-        s_tls_host_kern_init_depth == 0 &&
-        !pt_is_in_early_init_no_getpwuid()) {
+    if (atomic_load_explicit(&s_libsystem_ready, memory_order_acquire) && !pt_in_early_init_no_pw()) {
         pt_enter_internal_scope();
         struct passwd *pw = getpwuid(getuid());
         if (pw != NULL && pw->pw_dir != NULL && pw->pw_dir[0] == '/') {
@@ -857,15 +828,13 @@ const char *pt_get_host_user_root_cstr(void) {
     if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
         return NULL;
     }
-    if (s_tls_bypass_init_depth > 0 || s_tls_early_device_init > 0 ||
-        s_tls_host_kern_init_depth > 0 || pt_is_in_early_init_no_getpwuid()) {
+    if (pt_in_early_init_no_pw()) {
         if (s_cached_host_user_root[0] != '\0') {
             return s_cached_host_user_root;
         }
         // Compute directly into stack or return without calling getpwuid inside early pthread_once
         static _Thread_local char tls_early_root[256];
-        if (pt_extract_host_user_root_from_env_val(pt_raw_getenv("HOME"), tls_early_root, sizeof(tls_early_root)) ||
-            pt_extract_host_user_root_from_env_val(pt_raw_getenv("CFFIXED_USER_HOME"), tls_early_root, sizeof(tls_early_root))) {
+        if (pt_extract_host_user_root_from_env(tls_early_root, sizeof(tls_early_root))) {
             return tls_early_root;
         }
         return NULL;
@@ -877,27 +846,39 @@ const char *pt_get_host_user_root_cstr(void) {
 static _Atomic(const char *) s_cached_main_exec_path = NULL;
 static _Atomic(const struct mach_header *) s_cached_main_exec_mh = NULL;
 
+static void pt_cache_main_executable(void) {
+    const struct mach_header *found_mh = NULL;
+    const char *found_path = NULL;
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const struct mach_header *mh = _dyld_get_image_header(i);
+        if (mh != NULL && mh->filetype == MH_EXECUTE) {
+            found_mh = mh;
+            found_path = _dyld_get_image_name(i);
+            break;
+        }
+    }
+    if (found_mh == NULL) {
+        found_mh = _dyld_get_image_header(0);
+    }
+    if (found_path == NULL) {
+        found_path = _dyld_get_image_name(0);
+    }
+    if (found_path != NULL && found_path[0] != '\0') {
+        atomic_store_explicit(&s_cached_main_exec_path, found_path, memory_order_release);
+    }
+    if (found_mh != NULL) {
+        atomic_store_explicit(&s_cached_main_exec_mh, found_mh, memory_order_release);
+    }
+}
+
 __attribute__((visibility("hidden"))) const char *pt_get_main_executable_path(void) {
     const char *cached = atomic_load_explicit(&s_cached_main_exec_path, memory_order_acquire);
     if (cached != NULL) {
         return cached;
     }
-    const char *found = NULL;
-    uint32_t count = _dyld_image_count();
-    for (uint32_t i = 0; i < count; i++) {
-        const struct mach_header *mh = _dyld_get_image_header(i);
-        if (mh != NULL && mh->filetype == MH_EXECUTE) {
-            found = _dyld_get_image_name(i);
-            break;
-        }
-    }
-    if (found == NULL) {
-        found = _dyld_get_image_name(0);
-    }
-    if (found != NULL && found[0] != '\0') {
-        atomic_store_explicit(&s_cached_main_exec_path, found, memory_order_release);
-    }
-    return found;
+    pt_cache_main_executable();
+    return atomic_load_explicit(&s_cached_main_exec_path, memory_order_acquire);
 }
 
 __attribute__((visibility("hidden"))) const struct mach_header *pt_get_main_executable_header(void) {
@@ -905,22 +886,8 @@ __attribute__((visibility("hidden"))) const struct mach_header *pt_get_main_exec
     if (cached != NULL) {
         return cached;
     }
-    const struct mach_header *found = NULL;
-    uint32_t count = _dyld_image_count();
-    for (uint32_t i = 0; i < count; i++) {
-        const struct mach_header *mh = _dyld_get_image_header(i);
-        if (mh != NULL && mh->filetype == MH_EXECUTE) {
-            found = mh;
-            break;
-        }
-    }
-    if (found == NULL) {
-        found = _dyld_get_image_header(0);
-    }
-    if (found != NULL) {
-        atomic_store_explicit(&s_cached_main_exec_mh, found, memory_order_release);
-    }
-    return found;
+    pt_cache_main_executable();
+    return atomic_load_explicit(&s_cached_main_exec_mh, memory_order_acquire);
 }
 
 __attribute__((visibility("hidden"))) BOOL pt_read_main_bundle_id_early(char *out_bid, size_t out_size) {
@@ -1000,8 +967,6 @@ static const pt_device_profile_t *pt_set_cached_device_profile_from_model(const 
     return profile;
 }
 
-static BOOL pt_is_safe_mode_env_active(void);
-
 static void pt_copy_trimmed_ascii(const char *src, char *dst, size_t dst_size) {
     if (dst == NULL || dst_size == 0) {
         return;
@@ -1047,20 +1012,32 @@ static int pt_parse_reported_ios_override_mode_cstr(const char *raw_mode) {
     return 0;
 }
 
+static const char *pt_newest_model_for_ios_major(BOOL is_ipad, int ios_major) {
+    size_t count = sizeof(s_device_profiles) / sizeof(s_device_profiles[0]);
+    for (size_t i = count; i > 0; i--) {
+        size_t idx = i - 1U;
+        if (s_device_profiles[idx].is_ipad == is_ipad &&
+            ios_major >= s_device_profiles[idx].min_ios_major &&
+            ios_major <= s_device_profiles[idx].max_ios_major) {
+            return s_device_profiles[idx].model;
+        }
+    }
+    return NULL;
+}
+
 static const char *pt_coerce_model_for_ios_major(const char *model, int ios_major) {
     const char *base = (model != NULL && model[0] != '\0') ? model : "iPad13,8";
     if (ios_major <= 0) {
         return base;
     }
     BOOL is_iphone = (strncmp(base, "iPhone", 6) == 0);
-    int min_major = 0;
-    int max_major = 99;
+    int min_major = 0, max_major = 99;
     BOOL matched_bounds = NO;
     size_t count = sizeof(s_device_profiles) / sizeof(s_device_profiles[0]);
     for (size_t i = 0; i < count; i++) {
         if (strcmp(base, s_device_profiles[i].model) == 0) {
-            min_major = s_device_os_bounds[i].min_ios_major;
-            max_major = s_device_os_bounds[i].max_ios_major;
+            min_major = s_device_profiles[i].min_ios_major;
+            max_major = s_device_profiles[i].max_ios_major;
             matched_bounds = YES;
             break;
         }
@@ -1068,47 +1045,31 @@ static const char *pt_coerce_model_for_ios_major(const char *model, int ios_majo
     if (!matched_bounds) {
         if (strncmp(base, "iPhone18,", 9) == 0 || strncmp(base, "iPad17,", 7) == 0) {
             min_major = 26;
-            max_major = 99;
-        } else if (ios_major <= 13) {
-            return is_iphone ? "iPhone12,5" : "iPad8,6";
         } else {
-            return base;
+            return (!matched_bounds && ios_major <= 13) ? (is_iphone ? "iPhone12,5" : "iPad8,6") : base;
         }
     }
     if (ios_major >= min_major && ios_major <= max_major) {
         return base;
     }
     if (ios_major < min_major) {
-        // Model is newer than target iOS major: choose newest profile of same form factor within bounds.
-        for (size_t i = count; i > 0; i--) {
-            size_t idx = i - 1U;
-            if (s_device_profiles[idx].is_ipad == (!is_iphone) &&
-                ios_major >= s_device_os_bounds[idx].min_ios_major &&
-                ios_major <= s_device_os_bounds[idx].max_ios_major) {
-                return s_device_profiles[idx].model;
-            }
-        }
-        return is_iphone ? "iPhone12,5" : "iPad8,6";
+        const char *m = pt_newest_model_for_ios_major(!is_iphone, ios_major);
+        return (m != NULL) ? m : (is_iphone ? "iPhone12,5" : "iPad8,6");
     }
-    // Model is EOL (ios_major > max_major): coerce to a current supported model of same form factor.
     if (!is_iphone) {
-        if (ios_major >= 14) {
-            return "iPad13,8";
-        }
-        return "iPad8,6";
+        return (ios_major >= 14) ? "iPad13,8" : "iPad8,6";
     }
     if (ios_major >= 18) {
         return "iPhone17,2";
     }
-    for (size_t i = count; i > 0; i--) {
-        size_t idx = i - 1U;
-        if (!s_device_profiles[idx].is_ipad &&
-            ios_major >= s_device_os_bounds[idx].min_ios_major &&
-            ios_major <= s_device_os_bounds[idx].max_ios_major) {
-            return s_device_profiles[idx].model;
-        }
-    }
-    return "iPhone12,5";
+    const char *m = pt_newest_model_for_ios_major(NO, ios_major);
+    return (m != NULL) ? m : "iPhone12,5";
+}
+
+static void pt_publish_active_profile(const pt_device_profile_t *profile, const char *model, const char *oem) {
+    atomic_store_explicit(&s_active_device_profile, profile, memory_order_release);
+    atomic_store_explicit(&s_active_device_model, model, memory_order_release);
+    atomic_store_explicit(&s_active_oem_id, oem, memory_order_release);
 }
 
 static int pt_effective_ios_major_for_override(int override_mode) {
@@ -1158,9 +1119,7 @@ static void pt_init_early_device_info(void) {
         effective_model,
         s_early_device_model, sizeof(s_early_device_model),
         s_early_oem_id, sizeof(s_early_oem_id));
-    atomic_store_explicit(&s_active_device_profile, profile, memory_order_release);
-    atomic_store_explicit(&s_active_device_model, profile->model, memory_order_release);
-    atomic_store_explicit(&s_active_oem_id, profile->oem_id, memory_order_release);
+    pt_publish_active_profile(profile, profile->model, profile->oem_id);
     os_unfair_lock_unlock(&s_device_info_lock);
 }
 
@@ -1248,9 +1207,7 @@ __attribute__((visibility("hidden"))) void pt_init_device_info(void) {
         published_oem = s_custom_final_oem_id;
     }
 
-    atomic_store_explicit(&s_active_device_profile, final_profile, memory_order_release);
-    atomic_store_explicit(&s_active_device_model, published_model, memory_order_release);
-    atomic_store_explicit(&s_active_oem_id, published_oem, memory_order_release);
+    pt_publish_active_profile(final_profile, published_model, published_oem);
     atomic_store_explicit(&s_pt_device_info_ready, YES, memory_order_release);
     os_unfair_lock_unlock(&s_device_info_lock);
     pt_leave_internal_scope();
@@ -1265,204 +1222,74 @@ __attribute__((visibility("hidden"))) void pt_ensure_early_device_info_safe(void
     s_tls_early_device_init--;
 }
 
-static const char *pt_get_device_model(void) {
+static void pt_ensure_device_info_initialized(void) {
     if (atomic_load_explicit(&s_pt_device_info_ready, memory_order_acquire) ||
         !atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
-        return atomic_load_explicit(&s_active_device_model, memory_order_acquire);
+        return;
     }
     pt_ensure_early_device_info_safe();
     if (!atomic_load_explicit(&s_pt_loaded, memory_order_acquire) || s_tls_initializing_device_info) {
-        return atomic_load_explicit(&s_active_device_model, memory_order_acquire);
+        return;
     }
     pthread_once(&s_pt_device_info_once, pt_init_device_info);
-    return atomic_load_explicit(&s_active_device_model, memory_order_acquire);
-}
-
-static const char *pt_get_oem_id(void) {
-    if (atomic_load_explicit(&s_pt_device_info_ready, memory_order_acquire) ||
-        !atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
-        return atomic_load_explicit(&s_active_oem_id, memory_order_acquire);
-    }
-    pt_ensure_early_device_info_safe();
-    if (!atomic_load_explicit(&s_pt_loaded, memory_order_acquire) || s_tls_initializing_device_info) {
-        return atomic_load_explicit(&s_active_oem_id, memory_order_acquire);
-    }
-    pthread_once(&s_pt_device_info_once, pt_init_device_info);
-    return atomic_load_explicit(&s_active_oem_id, memory_order_acquire);
-}
-
-static inline const char *pt_get_model_cstr(void) {
-    return pt_get_device_model();
 }
 
 __attribute__((visibility("hidden"))) const pt_device_profile_t *pt_get_active_device_profile(void) {
-    if (atomic_load_explicit(&s_pt_device_info_ready, memory_order_acquire) ||
-        !atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
-        return atomic_load_explicit(&s_active_device_profile, memory_order_acquire);
-    }
-    (void)pt_get_device_model();
+    pt_ensure_device_info_initialized();
     return atomic_load_explicit(&s_active_device_profile, memory_order_acquire);
 }
 
-__attribute__((visibility("hidden")))
-const char *pt_get_device_model_cstr(void) {
-    return pt_get_device_model();
+__attribute__((visibility("hidden"))) const char *pt_get_device_model_cstr(void) {
+    pt_ensure_device_info_initialized();
+    return atomic_load_explicit(&s_active_device_model, memory_order_acquire);
 }
 
-__attribute__((visibility("hidden")))
-const char *pt_get_oem_id_cstr(void) {
-    return pt_get_oem_id();
+__attribute__((visibility("hidden"))) const char *pt_get_oem_id_cstr(void) {
+    pt_ensure_device_info_initialized();
+    return atomic_load_explicit(&s_active_oem_id, memory_order_acquire);
 }
 
-__attribute__((visibility("hidden")))
-uint32_t pt_get_spoofed_cpu_cores(void) {
-    return pt_get_active_device_profile()->cores;
-}
-
-__attribute__((visibility("hidden")))
-uint64_t pt_get_spoofed_physical_memory(void) {
-    return pt_get_active_device_profile()->ram_bytes;
-}
-
-__attribute__((visibility("hidden")))
-const char *pt_get_spoofed_gpu_name_cstr(void) {
-    return pt_get_active_device_profile()->gpu_name;
-}
-
-__attribute__((visibility("hidden")))
-int32_t pt_get_spoofed_max_apple_gpu_family(void) {
+__attribute__((visibility("hidden"))) uint32_t pt_get_spoofed_cpu_cores(void) { return pt_get_active_device_profile()->cores; }
+__attribute__((visibility("hidden"))) uint64_t pt_get_spoofed_physical_memory(void) { return pt_get_active_device_profile()->ram_bytes; }
+__attribute__((visibility("hidden"))) const char *pt_get_spoofed_gpu_name_cstr(void) { return pt_get_active_device_profile()->gpu_name; }
+__attribute__((visibility("hidden"))) int32_t pt_get_spoofed_max_apple_gpu_family(void) {
     int32_t fam = pt_get_active_device_profile()->max_apple_gpu_family;
     return (fam > 0) ? fam : 1007;
 }
-
-__attribute__((visibility("hidden")))
-const char *pt_get_spoofed_gpu_arch_cstr(void) {
+__attribute__((visibility("hidden"))) const char *pt_get_spoofed_gpu_arch_cstr(void) {
     const char *arch = pt_get_active_device_profile()->gpu_arch;
     return (arch != NULL && arch[0] != '\0') ? arch : "applegpu_g13g";
 }
-
-__attribute__((visibility("hidden")))
-BOOL pt_get_spoofed_device_is_ipad(void) {
-    return pt_get_active_device_profile()->is_ipad;
-}
+__attribute__((visibility("hidden"))) BOOL pt_get_spoofed_device_is_ipad(void) { return pt_get_active_device_profile()->is_ipad; }
 
 __attribute__((visibility("hidden")))
 void pt_get_spoofed_screen_native_bounds(double *out_portrait_width,
                                          double *out_portrait_height,
                                          double *out_native_scale) {
     const pt_device_profile_t *profile = pt_get_active_device_profile();
-    if (out_portrait_width != NULL) {
-        *out_portrait_width = (double)profile->native_width;
-    }
-    if (out_portrait_height != NULL) {
-        *out_portrait_height = (double)profile->native_height;
-    }
-    if (out_native_scale != NULL) {
-        *out_native_scale = profile->native_scale;
-    }
+    if (out_portrait_width != NULL) *out_portrait_width = (double)profile->native_width;
+    if (out_portrait_height != NULL) *out_portrait_height = (double)profile->native_height;
+    if (out_native_scale != NULL) *out_native_scale = profile->native_scale;
 }
 
-__attribute__((visibility("hidden")))
-double pt_get_device_native_scale(void) {
-    return pt_get_active_device_profile()->native_scale;
-}
-
-__attribute__((visibility("hidden")))
-uint32_t pt_get_device_native_width(void) {
-    return pt_get_active_device_profile()->native_width;
-}
-
-__attribute__((visibility("hidden")))
-uint32_t pt_get_device_native_height(void) {
-    return pt_get_active_device_profile()->native_height;
-}
-
-__attribute__((visibility("hidden")))
-uint32_t pt_get_device_max_fps(void) {
+__attribute__((visibility("hidden"))) double pt_get_device_native_scale(void) { return pt_get_active_device_profile()->native_scale; }
+__attribute__((visibility("hidden"))) uint32_t pt_get_device_native_width(void) { return pt_get_active_device_profile()->native_width; }
+__attribute__((visibility("hidden"))) uint32_t pt_get_device_native_height(void) { return pt_get_active_device_profile()->native_height; }
+__attribute__((visibility("hidden"))) uint32_t pt_get_device_max_fps(void) {
     uint32_t fps = pt_get_active_device_profile()->max_fps;
     return (fps > 0U) ? fps : 60U;
 }
 
-
-
-__attribute__((visibility("hidden"))) int pt_write_sysctl_string(const char *value, void *oldp, size_t *oldlenp) {
-    if (value == NULL) {
-        value = "";
-    }
-    size_t requiredSize = strlen(value) + 1;
-    if (oldp == NULL) {
-        if (oldlenp != NULL) {
-            *oldlenp = requiredSize;
-        }
-        return 0;
-    }
-    if (oldlenp == NULL || *oldlenp < requiredSize) {
-        if (oldlenp != NULL) {
-            *oldlenp = requiredSize;
-        }
-        errno = ENOMEM;
-        return -1;
-    }
-    memcpy(oldp, value, requiredSize);
-    *oldlenp = requiredSize;
-    return 0;
-}
-
-__attribute__((visibility("hidden"))) int pt_write_sysctl_int(int value, void *oldp, size_t *oldlenp) {
-    size_t requiredSize = sizeof(int);
-    if (oldp == NULL) {
-        if (oldlenp != NULL) {
-            *oldlenp = requiredSize;
-        }
-        return 0;
-    }
-    if (oldlenp == NULL || *oldlenp < requiredSize) {
-        if (oldlenp != NULL) {
-            *oldlenp = requiredSize;
-        }
-        errno = ENOMEM;
-        return -1;
-    }
-    memcpy(oldp, &value, requiredSize);
-    *oldlenp = requiredSize;
-    return 0;
-}
-
-__attribute__((visibility("hidden"))) int pt_write_sysctl_uint64(void *oldp, size_t *oldlenp, void *newp, uint64_t val) {
+static int pt_write_sysctl_bytes(const void *src,
+                                 size_t required,
+                                 void *oldp,
+                                 size_t *oldlenp,
+                                 void *newp,
+                                 int null_len_errno) {
     if (newp != NULL) {
         errno = EPERM;
         return -1;
     }
-    if (oldp == NULL) {
-        if (oldlenp != NULL) {
-            *oldlenp = sizeof(uint64_t);
-        }
-        return 0;
-    }
-    if (oldlenp == NULL) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (*oldlenp < sizeof(uint64_t)) {
-        *oldlenp = sizeof(uint64_t);
-        errno = ENOMEM;
-        return -1;
-    }
-    memcpy(oldp, &val, sizeof(uint64_t));
-    *oldlenp = sizeof(uint64_t);
-    return 0;
-}
-
-__attribute__((visibility("hidden"))) int pt_write_sysctl_uint64_array(void *oldp,
-                                        size_t *oldlenp,
-                                        void *newp,
-                                        const uint64_t *vals,
-                                        size_t count) {
-    if (newp != NULL) {
-        errno = EPERM;
-        return -1;
-    }
-    size_t required = count * sizeof(uint64_t);
     if (oldp == NULL) {
         if (oldlenp != NULL) {
             *oldlenp = required;
@@ -1470,7 +1297,7 @@ __attribute__((visibility("hidden"))) int pt_write_sysctl_uint64_array(void *old
         return 0;
     }
     if (oldlenp == NULL) {
-        errno = EINVAL;
+        errno = null_len_errno;
         return -1;
     }
     if (*oldlenp < required) {
@@ -1478,9 +1305,32 @@ __attribute__((visibility("hidden"))) int pt_write_sysctl_uint64_array(void *old
         errno = ENOMEM;
         return -1;
     }
-    memcpy(oldp, vals, required);
+    memcpy(oldp, src, required);
     *oldlenp = required;
     return 0;
+}
+
+__attribute__((visibility("hidden"))) int pt_write_sysctl_string(const char *value, void *oldp, size_t *oldlenp) {
+    if (value == NULL) {
+        value = "";
+    }
+    return pt_write_sysctl_bytes(value, strlen(value) + 1, oldp, oldlenp, NULL, ENOMEM);
+}
+
+__attribute__((visibility("hidden"))) int pt_write_sysctl_int(int value, void *oldp, size_t *oldlenp) {
+    return pt_write_sysctl_bytes(&value, sizeof(int), oldp, oldlenp, NULL, ENOMEM);
+}
+
+__attribute__((visibility("hidden"))) int pt_write_sysctl_uint64(void *oldp, size_t *oldlenp, void *newp, uint64_t val) {
+    return pt_write_sysctl_bytes(&val, sizeof(uint64_t), oldp, oldlenp, newp, EINVAL);
+}
+
+__attribute__((visibility("hidden"))) int pt_write_sysctl_uint64_array(void *oldp,
+                                        size_t *oldlenp,
+                                        void *newp,
+                                        const uint64_t *vals,
+                                        size_t count) {
+    return pt_write_sysctl_bytes(vals, count * sizeof(uint64_t), oldp, oldlenp, newp, EINVAL);
 }
 
 
@@ -1524,27 +1374,9 @@ static BOOL pt_is_safe_mode_env_active(void) {
     if (raw == NULL) {
         return NO;
     }
-    while (*raw == ' ' || *raw == '\t' || *raw == '\n' || *raw == '\r') {
-        raw++;
-    }
-    if (raw[0] == '\0') {
-        return NO;
-    }
-    char buf[8] = {0};
-    size_t len = 0;
-    while (raw[len] != '\0' && raw[len] != ' ' && raw[len] != '\t' &&
-           raw[len] != '\n' && raw[len] != '\r' && len < sizeof(buf) - 1) {
-        char c = raw[len];
-        buf[len] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
-        len++;
-    }
-    while (raw[len] == ' ' || raw[len] == '\t' || raw[len] == '\n' || raw[len] == '\r') {
-        len++;
-    }
-    if (raw[len] != '\0') {
-        return NO;
-    }
-    return strcmp(buf, "1") == 0 || strcmp(buf, "true") == 0 || strcmp(buf, "yes") == 0;
+    char buf[16];
+    pt_copy_trimmed_ascii(raw, buf, sizeof(buf));
+    return (strcasecmp(buf, "1") == 0 || strcasecmp(buf, "true") == 0 || strcasecmp(buf, "yes") == 0);
 }
 
 static void pt_synthesize_ios_kernel_version_prefix(const char *release_str, char *out_buf, size_t out_size) {
@@ -1614,41 +1446,26 @@ __attribute__((visibility("hidden"))) void pt_fallback_ios_version_for_kern_majo
     if (out_buf == NULL || out_size == 0) {
         return;
     }
-    switch (kern_major) {
-        case 19: strlcpy(out_buf, "13.7", out_size); break;
-        case 20: strlcpy(out_buf, "14.8", out_size); break;
-        case 21: strlcpy(out_buf, "15.8", out_size); break;
-        case 22: strlcpy(out_buf, "16.7", out_size); break;
-        case 23: strlcpy(out_buf, "17.6", out_size); break;
-        case 24: strlcpy(out_buf, "18.3", out_size); break;
-        case 25: strlcpy(out_buf, "26.0", out_size); break;
-        case 26: strlcpy(out_buf, "26.0", out_size); break;
-        default:
-            if (kern_major >= 27) {
-                snprintf(out_buf, out_size, "%d.0", kern_major);
-            } else {
-                strlcpy(out_buf, "18.3", out_size);
-            }
-            break;
+    static const char *const kVers[] = { "13.7", "14.8", "15.8", "16.7", "17.6", "18.3", "26.0", "26.0" };
+    if (kern_major >= 19 && kern_major <= 26) {
+        strlcpy(out_buf, kVers[kern_major - 19], out_size);
+    } else if (kern_major >= 27) {
+        snprintf(out_buf, out_size, "%d.0", kern_major);
+    } else {
+        strlcpy(out_buf, "18.3", out_size);
     }
 }
 
 static const char *pt_canonical_ios_build_for_prefix(int expected_prefix, char *buf, size_t buf_size) {
-    switch (expected_prefix) {
-        case 17: return "17H35";
-        case 18: return "18H17";
-        case 19: return "19H12";
-        case 20: return "20H19";
-        case 21: return "21G93";
-        case 22: return "22D63";
-        case 23: return "23A341";
-        default:
-            if (buf != NULL && buf_size >= 6 && expected_prefix >= 15 && expected_prefix <= 99) {
-                snprintf(buf, buf_size, "%dA340", expected_prefix);
-                return buf;
-            }
-            return "22D63";
+    static const char *const kBuilds[] = { "17H35", "18H17", "19H12", "20H19", "21G93", "22D63", "23A341" };
+    if (expected_prefix >= 17 && expected_prefix <= 23) {
+        return kBuilds[expected_prefix - 17];
     }
+    if (buf != NULL && buf_size >= 6 && expected_prefix >= 15 && expected_prefix <= 99) {
+        snprintf(buf, buf_size, "%dA340", expected_prefix);
+        return buf;
+    }
+    return "22D63";
 }
 
 static BOOL pt_expected_ios_build_prefix_for_major(int ios_major, int *out_expected_prefix) {
@@ -1835,9 +1652,7 @@ __attribute__((visibility("hidden"))) void pt_disable_reported_ios_override_for_
             s_uncoerced_device_model,
             s_final_device_model, sizeof(s_final_device_model),
             s_final_oem_id, sizeof(s_final_oem_id));
-        atomic_store_explicit(&s_active_device_profile, orig_profile, memory_order_release);
-        atomic_store_explicit(&s_active_device_model, orig_profile->model, memory_order_release);
-        atomic_store_explicit(&s_active_oem_id, orig_profile->oem_id, memory_order_release);
+        pt_publish_active_profile(orig_profile, orig_profile->model, orig_profile->oem_id);
     }
     os_unfair_lock_unlock(&s_device_info_lock);
 }
@@ -1937,6 +1752,12 @@ uint32_t pt_get_compat_version_clamp(void) {
     }
 }
 
+static uint32_t pt_get_effective_packed_ios_version(void) {
+    pt_ensure_host_kernel_info();
+    uint32_t v = pt_get_compat_version_clamp();
+    return (v != 0U) ? v : pt_parse_packed_os_version_cstr(pt_get_spoofed_ios_version_cstr());
+}
+
 __attribute__((visibility("hidden")))
 bool pt_availability_version_check(uint32_t count, const pt_dyld_build_version_t versions[]) {
     if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire) ||
@@ -1949,11 +1770,7 @@ bool pt_availability_version_check(uint32_t count, const pt_dyld_build_version_t
     const void *caller = __builtin_return_address(0);
     const void *fp = __builtin_frame_address(0);
     if (pt_is_availability_app_caller_fp(caller, fp)) {
-        pt_ensure_host_kernel_info();
-        uint32_t spoofed_ver = pt_get_compat_version_clamp();
-        if (spoofed_ver == 0) {
-            spoofed_ver = pt_parse_packed_os_version_cstr(pt_get_spoofed_ios_version_cstr());
-        }
+        uint32_t spoofed_ver = pt_get_effective_packed_ios_version();
         for (uint32_t i = 0; i < count; i++) {
             if (versions[i].platform == 2U) { // PLATFORM_IOS
                 if (spoofed_ver != 0) {
@@ -1982,11 +1799,7 @@ int32_t pt_isPlatformVersionAtLeast(uint32_t platform, uint32_t major, uint32_t 
             return 0;
         }
         if (platform == 2U) { // PLATFORM_IOS
-            pt_ensure_host_kernel_info();
-            uint32_t spoofed_ver = pt_get_compat_version_clamp();
-            if (spoofed_ver == 0) {
-                spoofed_ver = pt_parse_packed_os_version_cstr(pt_get_spoofed_ios_version_cstr());
-            }
+            uint32_t spoofed_ver = pt_get_effective_packed_ios_version();
             if (spoofed_ver != 0 && major <= 255U && minor <= 255U && subminor <= 255U) {
                 uint32_t target = (major << 16) | (minor << 8) | subminor;
                 return (spoofed_ver >= target) ? 1 : 0;
@@ -2076,7 +1889,7 @@ static int pt_uname(struct utsname *uts) {
         strlcpy(uts->nodename, profile->is_ipad ? "iPad" : "iPhone", sizeof(uts->nodename));
         strlcpy(uts->release, pt_get_effective_kern_release(), sizeof(uts->release));
         pt_format_kernel_version(profile, uts->version, sizeof(uts->version));
-        strlcpy(uts->machine, pt_get_model_cstr(), sizeof(uts->machine));
+        strlcpy(uts->machine, pt_get_device_model_cstr(), sizeof(uts->machine));
         return 0;
     }
     return uname(uts);

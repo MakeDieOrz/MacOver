@@ -307,13 +307,44 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         PlayedAppleDBBackup.readExactKeyFileNoFollow(atPath: path, byteCount: keyFileByteCount)
     }
 
+    private static func resolveRealPath(_ path: String) -> String {
+        var resolvedBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        return Darwin.realpath(path, &resolvedBuf).map { String(cString: $0) } ?? path
+    }
+
+    private static func resolveRealDBPath(_ dbPath: String) -> String {
+        let parent = (dbPath as NSString).deletingLastPathComponent
+        let fileName = (dbPath as NSString).lastPathComponent
+        return (resolveRealPath(parent) as NSString).appendingPathComponent(fileName)
+    }
+
+    private static func ensureSecurePlayChainDir(_ playChainDir: String, logNonDir: Bool = false) -> Bool {
+        var dirSt = Darwin.stat()
+        if Darwin.lstat(playChainDir, &dirSt) != 0 {
+            try? FileManager.default.createDirectory(
+                atPath: playChainDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: 0o700)]
+            )
+            guard Darwin.lstat(playChainDir, &dirSt) == 0 else { return false }
+        }
+        guard (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+            if logNonDir {
+                PlayKeychain.debugLogger("Refusing non-directory PlayChain path")
+            }
+            return false
+        }
+        if dirSt.st_uid == Darwin.geteuid() {
+            _ = Darwin.chmod(playChainDir, mode_t(0o700))
+        }
+        return true
+    }
+
     private func loadOrCreatePerUserKeyFileLocked(forDBPath dbPath: String) -> Data? {
         let playChainDir = (dbPath as NSString).deletingLastPathComponent
         let dbFileName = (dbPath as NSString).lastPathComponent
         let perAppKeyName = PlayedAppleDBBackup.perAppKeyFileName(forDBFileName: dbFileName)
-        var resolvedBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
-        let resolvedDir = Darwin.realpath(playChainDir, &resolvedBuf)
-            .map { String(cString: $0) } ?? playChainDir
+        let resolvedDir = Self.resolveRealPath(playChainDir)
 
         // 1. Prefer the sandbox-accessible per-app `<BundleID>.key` pre-created by the MacOver host.
         let perAppKeyPath = (resolvedDir as NSString).appendingPathComponent(perAppKeyName)
@@ -322,25 +353,10 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         }
 
         // 2. Fallback to legacy shared `.playchain_key` when running unsandboxed or in unit tests.
-        var dirSt = Darwin.stat()
-        if Darwin.lstat(playChainDir, &dirSt) != 0 {
-            try? FileManager.default.createDirectory(
-                atPath: playChainDir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: NSNumber(value: 0o700)]
-            )
-            guard Darwin.lstat(playChainDir, &dirSt) == 0 else {
-                return nil
-            }
-        }
-        guard (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+        guard Self.ensureSecurePlayChainDir(playChainDir) else {
             return nil
         }
-        if dirSt.st_uid == Darwin.geteuid() {
-            _ = Darwin.chmod(playChainDir, mode_t(0o700))
-        }
-        let resolvedAfter = Darwin.realpath(playChainDir, &resolvedBuf)
-            .map { String(cString: $0) } ?? resolvedDir
+        let resolvedAfter = Self.resolveRealPath(playChainDir)
         let keyPath = (resolvedAfter as NSString).appendingPathComponent(Self.keyFileName)
 
         if let existing = Self.readExactKeyFileNoFollow(atPath: keyPath) {
@@ -397,8 +413,16 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         return nil
     }
 
-    private func deriveLegacyDeterministicKey(fileName: String, uid: uid_t) -> SymmetricKey {
+    private static func deriveHKDFKey(
+        fileName: String,
+        uid: uid_t,
+        version: String,
+        perUserSecret: Data? = nil
+    ) -> SymmetricKey {
         var material = Data()
+        if let perUserSecret {
+            material.append(perUserSecret)
+        }
         material.append(Self.hostHardwareIdentityBytes)
         var uidLE = uid.littleEndian
         withUnsafeBytes(of: &uidLE) { material.append(contentsOf: $0) }
@@ -406,7 +430,7 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         material.append(Data(fileName.utf8))
         return HKDF<SHA256>.deriveKey(
             inputKeyMaterial: SymmetricKey(data: material),
-            salt: Data("app.makedie.MacOver.PlayChain.v1".utf8),
+            salt: Data("app.makedie.MacOver.PlayChain.\(version)".utf8),
             info: Data("AES-256-GCM:\(fileName):uid=\(uid)".utf8),
             outputByteCount: 32
         )
@@ -418,21 +442,14 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         }
         let fileName = (dbPath as NSString).lastPathComponent
         let uid = Darwin.getuid()
-        let legacyV1 = deriveLegacyDeterministicKey(fileName: fileName, uid: uid)
+        let legacyV1 = Self.deriveHKDFKey(fileName: fileName, uid: uid, version: "v1")
 
         if let perUserSecret = loadOrCreatePerUserKeyFileLocked(forDBPath: dbPath) {
-            var material = Data()
-            material.append(perUserSecret)
-            material.append(Self.hostHardwareIdentityBytes)
-            var uidLE = uid.littleEndian
-            withUnsafeBytes(of: &uidLE) { material.append(contentsOf: $0) }
-            material.append(Data(PlaySettings.resolveHostUserRoot().utf8))
-            material.append(Data(fileName.utf8))
-            let derived = HKDF<SHA256>.deriveKey(
-                inputKeyMaterial: SymmetricKey(data: material),
-                salt: Data("app.makedie.MacOver.PlayChain.v2".utf8),
-                info: Data("AES-256-GCM:\(fileName):uid=\(uid)".utf8),
-                outputByteCount: 32
+            let derived = Self.deriveHKDFKey(
+                fileName: fileName,
+                uid: uid,
+                version: "v2",
+                perUserSecret: perUserSecret
             )
             cachedEncryptionKeys[dbPath] = derived
             cachedLegacyFallbackKeys[dbPath] = legacyV1
@@ -507,10 +524,6 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         default:
             return false
         }
-    }
-
-    private static func isEncodableForFilter(_ val: Any) -> Bool {
-        return isEncodableValue(val)
     }
 
     private static func validateQueryParameters(_ raw: NSDictionary) -> OSStatus {
@@ -877,7 +890,7 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
             if attr is NSNull {
                 clauses.append("\(key) IS NULL")
                 hasEffectiveFilter = true
-            } else if Self.isEncodableForFilter(attr) {
+            } else if Self.isEncodableValue(attr) {
                 clauses.append("\(key) = ?")
                 values.append(attr as CFTypeRef)
                 hasEffectiveFilter = true
@@ -1005,49 +1018,165 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         return items
     }
 
-    func queryWithStatus(_ attributes: NSDictionary) -> (status: OSStatus, items: [NSMutableDictionary]?) {
-        let paramStatus = Self.validateQueryParameters(attributes)
-        guard paramStatus == errSecSuccess else {
-            return (paramStatus, nil)
+    private enum QueryContextResult {
+        case failure(OSStatus)
+        case ready(normalized: NSMutableDictionary, candidateTables: [String])
+    }
+
+    private struct TxOutcome {
+        let commit: Bool
+        let status: OSStatus
+        let hardenSidecars: Bool
+
+        static func rollback(_ status: OSStatus) -> TxOutcome {
+            TxOutcome(commit: false, status: status, hardenSidecars: false)
         }
-        let normalized = Self.normalizeAttributes(
+
+        static func commit(_ status: OSStatus = errSecSuccess, harden: Bool = true) -> TxOutcome {
+            TxOutcome(commit: true, status: status, hardenSidecars: harden)
+        }
+    }
+
+    private static func prepareQueryContext(_ attributes: NSDictionary) -> QueryContextResult {
+        let paramStatus = validateQueryParameters(attributes)
+        guard paramStatus == errSecSuccess else {
+            return .failure(paramStatus)
+        }
+        let normalized = normalizeAttributes(
             attributes,
             forPersistence: false,
             populateCertMetadataFromData: false
         )
-        if normalized[Self.internalInvalidQueryKey] != nil {
-            return (errSecParam, nil)
+        if normalized[internalInvalidQueryKey] != nil {
+            return .failure(errSecParam)
         }
-        if let predicates = normalized[Self.internalMatchItemListKey] as? [MatchItemPredicate],
+        if let predicates = normalized[internalMatchItemListKey] as? [MatchItemPredicate],
            predicates.isEmpty {
-            return (errSecItemNotFound, nil)
+            return .failure(errSecItemNotFound)
         }
-        let candidateTables = Self.resolveCandidateTables(for: normalized)
+        let candidateTables = resolveCandidateTables(for: normalized)
         guard !candidateTables.isEmpty else {
+            return .failure(errSecParam)
+        }
+        return .ready(normalized: normalized, candidateTables: candidateTables)
+    }
+
+    private static func parseMatchLimit(_ obj: Any?, defaultLimit: Int64?) -> (status: OSStatus, limit: Int64?) {
+        if let str = obj as? String {
+            if str == (kSecMatchLimitAll as String) { return (errSecSuccess, nil) }
+            if str == (kSecMatchLimitOne as String) { return (errSecSuccess, 1) }
             return (errSecParam, nil)
+        }
+        if obj == nil {
+            return (errSecSuccess, defaultLimit)
+        }
+        if let num = obj as? NSNumber {
+            return (errSecSuccess, max(1, num.int64Value))
+        }
+        return (errSecParam, nil)
+    }
+
+    private func runImmediateTransaction(
+        in sqlite3DB: OpaquePointer,
+        dbPath: String,
+        logLabel: String? = nil,
+        _ body: () -> TxOutcome
+    ) -> OSStatus {
+        guard sqlite3_exec(sqlite3DB, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+            if let logLabel {
+                let msg = String(cString: sqlite3_errmsg(sqlite3DB))
+                PlayKeychain.debugLogger("Failed to start \(logLabel): \(msg)")
+            }
+            return errSecIO
+        }
+        let outcome = body()
+        guard outcome.commit else {
+            _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
+            return outcome.status
+        }
+        guard sqlite3_exec(sqlite3DB, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+            if let logLabel {
+                let msg = String(cString: sqlite3_errmsg(sqlite3DB))
+                PlayKeychain.debugLogger("Failed to commit \(logLabel): \(msg)")
+            }
+            _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
+            return errSecIO
+        }
+        if outcome.hardenSidecars {
+            hardenDatabaseSidecars(forDBPath: dbPath)
+        }
+        return outcome.status
+    }
+
+    private static func columnNames(of stmt: OpaquePointer) -> [String] {
+        let count = Int(sqlite3_column_count(stmt))
+        return (0..<count).map { String(cString: sqlite3_column_name(stmt, Int32($0))) }
+    }
+
+    private func decodeRowColumns(
+        from stmt: OpaquePointer,
+        columnNames: [String],
+        encryptionKey: SymmetricKey,
+        extraCapacity: Int = 0
+    ) -> NSMutableDictionary {
+        let row = NSMutableDictionary(capacity: columnNames.count + extraCapacity)
+        for index in 1..<columnNames.count {
+            if let value = decodeData(
+                stmt: stmt,
+                index: Int32(index),
+                columnName: columnNames[index],
+                encryptionKey: encryptionKey
+            ) {
+                row[columnNames[index]] = value
+            }
+        }
+        return row
+    }
+
+    private static func applyRowDefaults(
+        _ row: NSMutableDictionary,
+        tableName: String,
+        rowID: Int64,
+        defaultAccessGroup: String?
+    ) -> Data? {
+        row[kSecClass as String] = tableName
+        if row[kSecAttrSynchronizable as String] == nil {
+            row[kSecAttrSynchronizable as String] = false as CFBoolean
+        }
+        if row[kSecAttrAccessGroup as String] == nil, let defGroup = defaultAccessGroup {
+            row[kSecAttrAccessGroup as String] = defGroup
+        }
+        if row[kSecValuePersistentRef as String] == nil {
+            let pRef = makePersistentRef(tableName: tableName, rowID: rowID)
+            row[kSecValuePersistentRef as String] = pRef
+            return pRef
+        }
+        return nil
+    }
+
+    func queryWithStatus(_ attributes: NSDictionary) -> (status: OSStatus, items: [NSMutableDictionary]?) {
+        let normalized: NSMutableDictionary
+        let candidateTables: [String]
+        switch Self.prepareQueryContext(attributes) {
+        case .failure(let status):
+            return (status, nil)
+        case .ready(let norm, let tables):
+            normalized = norm
+            candidateTables = tables
         }
 
-        let matchLimitObj = normalized[kSecMatchLimit]
-        let isLimitAll = (matchLimitObj as? String == kSecMatchLimitAll as String)
-        let isLimitOne = (matchLimitObj as? String == kSecMatchLimitOne as String)
-        let explicitLimit: Int64
-        if isLimitAll {
-            explicitLimit = -1
-        } else if isLimitOne || matchLimitObj == nil {
-            explicitLimit = 1
-        } else if let num = matchLimitObj as? NSNumber {
-            explicitLimit = max(1, num.int64Value)
-        } else {
-            return (errSecParam, nil)
+        let (limitStatus, parsedLimit) = Self.parseMatchLimit(normalized[kSecMatchLimit], defaultLimit: 1)
+        guard limitStatus == errSecSuccess else {
+            return (limitStatus, nil)
         }
-        let selectLimit = (explicitLimit < 0) ? Int.max : Int(explicitLimit)
+        let selectLimit = parsedLimit.map { Int($0) } ?? Int.max
 
         let defaultGroup = currentDefaultAccessGroup()
         var dictArr: [NSMutableDictionary] = []
         var finalStatus: OSStatus = errSecIO
-        let ok = usingDB { sqlite3DB, dbPath, encKey in
+        let ok = withDatabase { sqlite3DB, dbPath, encKey in
             for tableName in candidateTables {
-                if explicitLimit >= 0 && dictArr.count >= selectLimit {
+                if let parsedLimit, dictArr.count >= selectLimit {
                     break
                 }
                 guard let primaryColumns = PlayedAppleDBConstants.primaries[tableName as CFString],
@@ -1067,7 +1196,7 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
                     continue
                 }
 
-                let remainingLimit: Int64 = (explicitLimit < 0 || plan.needsPostFetchFilter)
+                let remainingLimit: Int64 = (parsedLimit == nil || plan.needsPostFetchFilter)
                     ? -1
                     : Int64(selectLimit - dictArr.count)
                 let selectQuery = "SELECT rowid, * FROM \(tableName) WHERE \(plan.clause) LIMIT ?"
@@ -1096,13 +1225,7 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
                         return false
                     }
 
-                    let columns = sqlite3_column_count(stmt)
-                    var columnNames: [String] = []
-                    columnNames.reserveCapacity(Int(columns))
-                    for index in 0..<columns {
-                        columnNames.append(String(cString: sqlite3_column_name(stmt, index)))
-                    }
-
+                    let columnNames = Self.columnNames(of: stmt)
                     var lastStepRc: Int32 = SQLITE_DONE
                     while dictArr.count < selectLimit {
                         lastStepRc = sqlite3_step(stmt)
@@ -1110,28 +1233,19 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
                             break
                         }
                         let rowID = sqlite3_column_int64(stmt, 0)
-                        let newDict = NSMutableDictionary(capacity: Int(columns) + 2)
-                        newDict[kSecClass as String] = tableName
-                        for index in 1..<Int(columns) {
-                            if let value = decodeData(
-                                stmt: stmt,
-                                index: Int32(index),
-                                columnName: columnNames[index],
-                                encryptionKey: encKey
-                            ) {
-                                newDict[columnNames[index]] = value
-                            }
-                        }
-                        if newDict[kSecAttrSynchronizable as String] == nil {
-                            newDict[kSecAttrSynchronizable as String] = false as CFBoolean
-                        }
-                        if newDict[kSecAttrAccessGroup as String] == nil, let defGroup = defaultGroup {
-                            newDict[kSecAttrAccessGroup as String] = defGroup
-                        }
-                        if newDict[kSecValuePersistentRef as String] == nil {
-                            let pRef = Self.makePersistentRef(tableName: tableName, rowID: rowID)
-                            newDict[kSecValuePersistentRef as String] = pRef
-                            missingPersistentRefs.append((rowID, pRef))
+                        let newDict = decodeRowColumns(
+                            from: stmt,
+                            columnNames: columnNames,
+                            encryptionKey: encKey,
+                            extraCapacity: 2
+                        )
+                        if let generatedPRef = Self.applyRowDefaults(
+                            newDict,
+                            tableName: tableName,
+                            rowID: rowID,
+                            defaultAccessGroup: defaultGroup
+                        ) {
+                            missingPersistentRefs.append((rowID, generatedPRef))
                         }
                         if !plan.needsPostFetchFilter || Self.rowMatchesPostFilters(newDict, plan: plan) {
                             dictArr.append(newDict)
@@ -1186,31 +1300,22 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         in sqlite3DB: OpaquePointer,
         dbPath: String
     ) {
-        guard sqlite3_exec(sqlite3DB, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
-            return
-        }
-        let backfillSQL = "UPDATE \(tableName) SET \(kSecValuePersistentRef) = ? WHERE rowid = ?"
-        var succeeded = true
-        if let updStmt = preparedStatement(for: backfillSQL, in: sqlite3DB) {
+        _ = runImmediateTransaction(in: sqlite3DB, dbPath: dbPath) {
+            let backfillSQL = "UPDATE \(tableName) SET \(kSecValuePersistentRef) = ? WHERE rowid = ?"
+            guard let updStmt = preparedStatement(for: backfillSQL, in: sqlite3DB) else {
+                return .rollback(errSecIO)
+            }
             defer { sqlite3_reset(updStmt) }
             for (rowID, pRef) in refs {
                 sqlite3_reset(updStmt)
                 sqlite3_clear_bindings(updStmt)
-                if encodeData(stmt: updStmt, index: 1, value: pRef as CFData),
-                   sqlite3_bind_int64(updStmt, 2, rowID) == SQLITE_OK,
-                   sqlite3_step(updStmt) == SQLITE_DONE {
-                    continue
+                guard encodeData(stmt: updStmt, index: 1, value: pRef as CFData),
+                      sqlite3_bind_int64(updStmt, 2, rowID) == SQLITE_OK,
+                      sqlite3_step(updStmt) == SQLITE_DONE else {
+                    return .rollback(errSecIO)
                 }
-                succeeded = false
-                break
             }
-        } else {
-            succeeded = false
-        }
-        if succeeded && sqlite3_exec(sqlite3DB, "COMMIT", nil, nil, nil) == SQLITE_OK {
-            hardenDatabaseSidecars(forDBPath: dbPath)
-        } else {
-            _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
+            return .commit()
         }
     }
 
@@ -1225,39 +1330,20 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
             return (errSecIO, [])
         }
         defer { sqlite3_reset(stmt) }
-        let columns = sqlite3_column_count(stmt)
-        var columnNames: [String] = []
-        columnNames.reserveCapacity(Int(columns))
-        for index in 0..<columns {
-            columnNames.append(String(cString: sqlite3_column_name(stmt, index)))
-        }
+        let columnNames = Self.columnNames(of: stmt)
         var rows: [NSMutableDictionary] = []
         var stepRc: Int32 = SQLITE_DONE
         while true {
             stepRc = sqlite3_step(stmt)
             guard stepRc == SQLITE_ROW else { break }
             let rowID = sqlite3_column_int64(stmt, 0)
-            let row = NSMutableDictionary(capacity: Int(columns) + 2)
-            row[kSecClass as String] = tableName
-            for index in 1..<Int(columns) {
-                if let value = decodeData(
-                    stmt: stmt,
-                    index: Int32(index),
-                    columnName: columnNames[index],
-                    encryptionKey: encryptionKey
-                ) {
-                    row[columnNames[index]] = value
-                }
-            }
-            if row[kSecAttrSynchronizable as String] == nil {
-                row[kSecAttrSynchronizable as String] = false as CFBoolean
-            }
-            if row[kSecAttrAccessGroup as String] == nil, let defGroup = defaultAccessGroup {
-                row[kSecAttrAccessGroup as String] = defGroup
-            }
-            if row[kSecValuePersistentRef as String] == nil {
-                row[kSecValuePersistentRef as String] = Self.makePersistentRef(tableName: tableName, rowID: rowID)
-            }
+            let row = decodeRowColumns(
+                from: stmt,
+                columnNames: columnNames,
+                encryptionKey: encryptionKey,
+                extraCapacity: 2
+            )
+            _ = Self.applyRowDefaults(row, tableName: tableName, rowID: rowID, defaultAccessGroup: defaultAccessGroup)
             rows.append(row)
         }
         guard stepRc == SQLITE_DONE else {
@@ -1647,33 +1733,21 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         }
 
         var finalStatus: OSStatus = errSecIO
-        let ok = usingDB { sqlite3DB, dbPath, encKey in
-            guard sqlite3_exec(sqlite3DB, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
-                finalStatus = errSecIO
-                return false
-            }
-
-            for prep in preparedItems {
-                let status = executePreparedInsertInTransaction(
-                    prep,
-                    sqlite3DB: sqlite3DB,
-                    encryptionKey: encKey
-                )
-                guard status == errSecSuccess else {
-                    _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                    finalStatus = status
-                    return false
+        let ok = withDatabase { sqlite3DB, dbPath, encKey in
+            finalStatus = runImmediateTransaction(in: sqlite3DB, dbPath: dbPath) {
+                for prep in preparedItems {
+                    let status = executePreparedInsertInTransaction(
+                        prep,
+                        sqlite3DB: sqlite3DB,
+                        encryptionKey: encKey
+                    )
+                    if status != errSecSuccess {
+                        return .rollback(status)
+                    }
                 }
+                return .commit()
             }
-
-            guard sqlite3_exec(sqlite3DB, "COMMIT", nil, nil, nil) == SQLITE_OK else {
-                _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                finalStatus = errSecIO
-                return false
-            }
-            hardenDatabaseSidecars(forDBPath: dbPath)
-            finalStatus = errSecSuccess
-            return true
+            return finalStatus == errSecSuccess
         }
 
         return ok ? (errSecSuccess, preparedItems.map(\.resultDict)) : (finalStatus, nil)
@@ -1684,21 +1758,14 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
     }
 
     func updateMatching(_ query: NSDictionary, attributesToUpdate: NSDictionary) -> OSStatus {
-        let paramStatus = Self.validateQueryParameters(query)
-        guard paramStatus == errSecSuccess else {
-            return paramStatus
-        }
-        let normalizedQuery = Self.normalizeAttributes(
-            query,
-            forPersistence: false,
-            populateCertMetadataFromData: false
-        )
-        if normalizedQuery[Self.internalInvalidQueryKey] != nil {
-            return errSecParam
-        }
-        if let predicates = normalizedQuery[Self.internalMatchItemListKey] as? [MatchItemPredicate],
-           predicates.isEmpty {
-            return errSecItemNotFound
+        let normalizedQuery: NSMutableDictionary
+        let candidateTables: [String]
+        switch Self.prepareQueryContext(query) {
+        case .failure(let status):
+            return status
+        case .ready(let norm, let tables):
+            normalizedQuery = norm
+            candidateTables = tables
         }
         let normalizedUpdates = Self.normalizeAttributes(
             attributesToUpdate,
@@ -1708,252 +1775,185 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         if normalizedUpdates[Self.internalInvalidQueryKey] != nil {
             return errSecParam
         }
-        let candidateTables = Self.resolveCandidateTables(for: normalizedQuery)
-        guard !candidateTables.isEmpty else {
-            return errSecParam
-        }
 
         let defaultGroup = currentDefaultAccessGroup()
         var finalStatus: OSStatus = errSecItemNotFound
-        _ = usingDB { sqlite3DB, dbPath, encKey in
-            guard sqlite3_exec(sqlite3DB, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
-                finalStatus = errSecIO
-                return false
-            }
-
-            for tableName in candidateTables {
-                guard let primaryColumns = PlayedAppleDBConstants.primaries[tableName as CFString],
-                      let allowedCols = Self.allowedColumnsByTable[tableName],
-                      let plan = buildFilterPlan(
-                          tableName: tableName,
-                          primaryColumns: primaryColumns,
-                          attributes: normalizedQuery,
-                          defaultAccessGroup: defaultGroup
-                      ) else {
-                    continue
-                }
-
-                // Refuse WHERE 1 = 1 fallback when non-meta keys were dropped or neither filter nor class exists.
-                if PTPlayChainMutationFilterPolicy.shouldRejectMutation(
-                    droppedNonMetaFilterKey: plan.droppedNonMetaFilterKey,
-                    hasEffectiveFilter: plan.hasEffectiveFilter,
-                    hasExplicitSecClass: normalizedQuery[kSecClass] != nil
-                ) {
-                    _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                    finalStatus = errSecParam
-                    return false
-                }
-                if plan.isGuaranteedEmpty {
-                    continue
-                }
-
-                let pkNames = primaryColumns.map { $0 as String }
-                let selectRowIDsSQL: String
-                if plan.needsPostFetchFilter {
-                    selectRowIDsSQL = "SELECT rowid, * FROM \(tableName) WHERE \(plan.clause)"
-                } else {
-                    let pkSelect = pkNames.joined(separator: ", ")
-                    selectRowIDsSQL = "SELECT rowid, \(pkSelect) FROM \(tableName) WHERE \(plan.clause)"
-                }
-
-                var matchedRows: [(rowID: Int64, pkValues: [CFTypeRef?])] = []
-                do {
-                    guard let selectStmt = preparedStatement(for: selectRowIDsSQL, in: sqlite3DB) else {
-                        let errMsg = String(cString: sqlite3_errmsg(sqlite3DB))
-                        PlayKeychain.debugLogger("Failed query \(selectRowIDsSQL): \(errMsg)")
-                        _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                        finalStatus = errSecIO
-                        return false
-                    }
-                    defer { sqlite3_reset(selectStmt) }
-
-                    let selCtx = "select for update"
-                    guard bindValues(plan.values, to: selectStmt, in: sqlite3DB, context: selCtx) else {
-                        _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                        finalStatus = errSecIO
-                        return false
-                    }
-
-                    let colCount = sqlite3_column_count(selectStmt)
-                    var colNames: [String] = []
-                    colNames.reserveCapacity(Int(colCount))
-                    for idx in 0..<colCount {
-                        colNames.append(String(cString: sqlite3_column_name(selectStmt, idx)))
-                    }
-
-                    var stepRc: Int32 = SQLITE_DONE
-                    while true {
-                        stepRc = sqlite3_step(selectStmt)
-                        guard stepRc == SQLITE_ROW else { break }
-                        let rowID = sqlite3_column_int64(selectStmt, 0)
-                        if plan.needsPostFetchFilter {
-                            let row = NSMutableDictionary(capacity: Int(colCount))
-                            for idx in 1..<Int(colCount) {
-                                if let val = decodeData(
-                                    stmt: selectStmt,
-                                    index: Int32(idx),
-                                    columnName: colNames[idx],
-                                    encryptionKey: encKey
-                                ) {
-                                    row[colNames[idx]] = val
-                                }
-                            }
-                            if !Self.rowMatchesPostFilters(row, plan: plan) {
-                                continue
-                            }
-                            let pks: [CFTypeRef?] = pkNames.map { row[$0].map { $0 as CFTypeRef } }
-                            matchedRows.append((rowID: rowID, pkValues: pks))
-                        } else {
-                            var pks: [CFTypeRef?] = []
-                            pks.reserveCapacity(pkNames.count)
-                            for idx in 0..<pkNames.count {
-                                pks.append(
-                                    decodeData(
-                                        stmt: selectStmt,
-                                        index: Int32(idx + 1),
-                                        columnName: pkNames[idx],
-                                        encryptionKey: encKey
-                                    )
-                                )
-                            }
-                            matchedRows.append((rowID: rowID, pkValues: pks))
-                        }
-                    }
-                    guard stepRc == SQLITE_DONE else {
-                        _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                        finalStatus = errSecIO
-                        return false
-                    }
-                }
-
-                guard !matchedRows.isEmpty else {
-                    continue
-                }
-
-                var updateCols: [String] = []
-                var updateVals: [CFTypeRef] = []
-                var updateMap: [String: CFTypeRef] = [:]
-                for (rawKey, val) in normalizedUpdates {
-                    guard let col = rawKey as? String,
-                          allowedCols.contains(col),
-                          !Self.nonUpdatableKeys.contains(col),
-                          PTPlayChainKeyUpdatePolicy.isUpdatableColumn(
-                              col,
-                              internalTokenIDColumn: Self.internalTokenIDColumn
+        _ = withDatabase { sqlite3DB, dbPath, encKey in
+            finalStatus = runImmediateTransaction(in: sqlite3DB, dbPath: dbPath) {
+                for tableName in candidateTables {
+                    guard let primaryColumns = PlayedAppleDBConstants.primaries[tableName as CFString],
+                          let allowedCols = Self.allowedColumnsByTable[tableName],
+                          let plan = buildFilterPlan(
+                              tableName: tableName,
+                              primaryColumns: primaryColumns,
+                              attributes: normalizedQuery,
+                              defaultAccessGroup: defaultGroup
                           ) else {
                         continue
                     }
-                    if col == Self.internalPrivateKeyColumn && tableName != (kSecClassIdentity as String) {
+
+                    // Refuse WHERE 1 = 1 fallback when non-meta keys were dropped or neither filter nor class exists.
+                    if PTPlayChainMutationFilterPolicy.shouldRejectMutation(
+                        droppedNonMetaFilterKey: plan.droppedNonMetaFilterKey,
+                        hasEffectiveFilter: plan.hasEffectiveFilter,
+                        hasExplicitSecClass: normalizedQuery[kSecClass] != nil
+                    ) {
+                        return .rollback(errSecParam)
+                    }
+                    if plan.isGuaranteedEmpty {
                         continue
                     }
-                    if col == (kSecAttrSynchronizable as String) {
-                        if (val as? String) == (kSecAttrSynchronizableAny as String) {
+
+                    let pkNames = primaryColumns.map { $0 as String }
+                    let selectRowIDsSQL = plan.needsPostFetchFilter
+                        ? "SELECT rowid, * FROM \(tableName) WHERE \(plan.clause)"
+                        : "SELECT rowid, \(pkNames.joined(separator: ", ")) FROM \(tableName) WHERE \(plan.clause)"
+
+                    var matchedRows: [(rowID: Int64, pkValues: [CFTypeRef?])] = []
+                    do {
+                        guard let selectStmt = preparedStatement(for: selectRowIDsSQL, in: sqlite3DB) else {
+                            let errMsg = String(cString: sqlite3_errmsg(sqlite3DB))
+                            PlayKeychain.debugLogger("Failed query \(selectRowIDsSQL): \(errMsg)")
+                            return .rollback(errSecIO)
+                        }
+                        defer { sqlite3_reset(selectStmt) }
+
+                        guard bindValues(
+                            plan.values,
+                            to: selectStmt,
+                            in: sqlite3DB,
+                            context: "select for update"
+                        ) else {
+                            return .rollback(errSecIO)
+                        }
+
+                        let colNames = Self.columnNames(of: selectStmt)
+                        var stepRc: Int32 = SQLITE_DONE
+                        while true {
+                            stepRc = sqlite3_step(selectStmt)
+                            guard stepRc == SQLITE_ROW else { break }
+                            let rowID = sqlite3_column_int64(selectStmt, 0)
+                            if plan.needsPostFetchFilter {
+                                let row = decodeRowColumns(
+                                    from: selectStmt,
+                                    columnNames: colNames,
+                                    encryptionKey: encKey
+                                )
+                                if !Self.rowMatchesPostFilters(row, plan: plan) {
+                                    continue
+                                }
+                                let pks: [CFTypeRef?] = pkNames.map { row[$0].map { $0 as CFTypeRef } }
+                                matchedRows.append((rowID: rowID, pkValues: pks))
+                            } else {
+                                let pks: [CFTypeRef?] = pkNames.enumerated().map { idx, pkName in
+                                    decodeData(
+                                        stmt: selectStmt,
+                                        index: Int32(idx + 1),
+                                        columnName: pkName,
+                                        encryptionKey: encKey
+                                    )
+                                }
+                                matchedRows.append((rowID: rowID, pkValues: pks))
+                            }
+                        }
+                        guard stepRc == SQLITE_DONE else {
+                            return .rollback(errSecIO)
+                        }
+                    }
+
+                    guard !matchedRows.isEmpty else {
+                        continue
+                    }
+
+                    var updateCols: [String] = []
+                    var updateVals: [CFTypeRef] = []
+                    var updateMap: [String: CFTypeRef] = [:]
+                    func appendUpdate(_ col: String, _ val: CFTypeRef) {
+                        updateCols.append(col)
+                        updateVals.append(val)
+                        updateMap[col] = val
+                    }
+
+                    for (rawKey, val) in normalizedUpdates {
+                        guard let col = rawKey as? String,
+                              allowedCols.contains(col),
+                              !Self.nonUpdatableKeys.contains(col),
+                              PTPlayChainKeyUpdatePolicy.isUpdatableColumn(
+                                  col,
+                                  internalTokenIDColumn: Self.internalTokenIDColumn
+                              ) else {
                             continue
                         }
-                        if let boolVal = Self.boolValue(from: val) {
-                            let cfBool: CFTypeRef = (boolVal ? true : false) as CFBoolean
-                            updateCols.append(col)
-                            updateVals.append(cfBool)
-                            updateMap[col] = cfBool
+                        if col == Self.internalPrivateKeyColumn && tableName != (kSecClassIdentity as String) {
+                            continue
                         }
-                        continue
-                    }
-                    if val is NSNull {
-                        let nullRef = NSNull() as CFTypeRef
-                        updateCols.append(col)
-                        updateVals.append(nullRef)
-                        updateMap[col] = nullRef
-                    } else if Self.isEncodableValue(val) {
-                        let cfVal = val as CFTypeRef
-                        updateCols.append(col)
-                        updateVals.append(cfVal)
-                        updateMap[col] = cfVal
-                    }
-                }
-
-                let mdatKey = kSecAttrModificationDate as String
-                if allowedCols.contains(mdatKey), updateMap[mdatKey] == nil {
-                    let nowRef = Date() as CFTypeRef
-                    updateCols.append(mdatKey)
-                    updateVals.append(nowRef)
-                    updateMap[mdatKey] = nowRef
-                }
-
-                if updateCols.isEmpty {
-                    guard sqlite3_exec(sqlite3DB, "COMMIT", nil, nil, nil) == SQLITE_OK else {
-                        _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                        finalStatus = errSecIO
-                        return false
-                    }
-                    finalStatus = errSecSuccess
-                    return true
-                }
-
-                let anyPKUpdated = pkNames.contains { updateMap[$0] != nil }
-                let setClause = updateCols.map { "\($0) = ?" }.joined(separator: ", ")
-                let updateSQL = "UPDATE \(tableName) SET \(setClause) WHERE rowid = ?"
-                let rowIDParamIndex = Int32(updateVals.count + 1)
-
-                for (rowID, currentPKs) in matchedRows {
-                    if anyPKUpdated {
-                        let defGroup = defaultGroup
-                        var dupClauses: [String] = []
-                        var dupVals: [CFTypeRef] = []
-                        for (idx, pkCol) in pkNames.enumerated() {
-                            let effectiveVal: CFTypeRef?
-                            if let updatedVal = updateMap[pkCol] {
-                                effectiveVal = (updatedVal is NSNull) ? nil : updatedVal
-                            } else {
-                                effectiveVal = currentPKs[idx]
+                        if col == (kSecAttrSynchronizable as String) {
+                            if (val as? String) != (kSecAttrSynchronizableAny as String),
+                               let boolVal = Self.boolValue(from: val) {
+                                appendUpdate(col, (boolVal ? true : false) as CFBoolean)
                             }
-                            if let val = effectiveVal {
-                                if pkCol == "agrp", let defGroup, (val as? String) == defGroup {
-                                    dupClauses.append("(agrp = ? OR agrp IS NULL)")
+                            continue
+                        }
+                        if val is NSNull {
+                            appendUpdate(col, NSNull() as CFTypeRef)
+                        } else if Self.isEncodableValue(val) {
+                            appendUpdate(col, val as CFTypeRef)
+                        }
+                    }
+
+                    let mdatKey = kSecAttrModificationDate as String
+                    if allowedCols.contains(mdatKey), updateMap[mdatKey] == nil {
+                        appendUpdate(mdatKey, Date() as CFTypeRef)
+                    }
+
+                    if updateCols.isEmpty {
+                        return .commit(harden: false)
+                    }
+
+                    let anyPKUpdated = pkNames.contains { updateMap[$0] != nil }
+                    let setClause = updateCols.map { "\($0) = ?" }.joined(separator: ", ")
+                    let updateSQL = "UPDATE \(tableName) SET \(setClause) WHERE rowid = ?"
+                    let rowIDParamIndex = Int32(updateVals.count + 1)
+
+                    for (rowID, currentPKs) in matchedRows {
+                        if anyPKUpdated {
+                            var dupClauses: [String] = []
+                            var dupVals: [CFTypeRef] = []
+                            for (idx, pkCol) in pkNames.enumerated() {
+                                let updatedVal = updateMap[pkCol]
+                                let effectiveVal = updatedVal.map { ($0 is NSNull) ? nil : $0 } ?? currentPKs[idx]
+                                if let val = effectiveVal {
+                                    if pkCol == "agrp", let defaultGroup, (val as? String) == defaultGroup {
+                                        dupClauses.append("(agrp = ? OR agrp IS NULL)")
+                                    } else {
+                                        dupClauses.append("\(pkCol) = ?")
+                                    }
                                     dupVals.append(val)
                                 } else {
-                                    dupClauses.append("\(pkCol) = ?")
-                                    dupVals.append(val)
+                                    dupClauses.append("\(pkCol) IS NULL")
                                 }
-                            } else {
-                                dupClauses.append("\(pkCol) IS NULL")
                             }
-                        }
-                        let dupFilter = dupClauses.joined(separator: " AND ")
-                        let dupCheckSQL = "SELECT 1 FROM \(tableName) WHERE \(dupFilter) AND rowid != ? LIMIT 1"
-                        var hasCollision = false
-                        do {
+                            let dupFilter = dupClauses.joined(separator: " AND ")
+                            let dupCheckSQL = "SELECT 1 FROM \(tableName) WHERE \(dupFilter) AND rowid != ? LIMIT 1"
                             guard let dupStmt = preparedStatement(for: dupCheckSQL, in: sqlite3DB) else {
-                                _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                                finalStatus = errSecIO
-                                return false
+                                return .rollback(errSecIO)
                             }
                             defer { sqlite3_reset(dupStmt) }
                             guard bindValues(dupVals, to: dupStmt, in: sqlite3DB, context: "check update duplicate"),
                                   sqlite3_bind_int64(dupStmt, Int32(dupVals.count + 1), rowID) == SQLITE_OK else {
-                                _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                                finalStatus = errSecIO
-                                return false
+                                return .rollback(errSecIO)
                             }
                             let dupRc = sqlite3_step(dupStmt)
-                            if dupRc != SQLITE_ROW && dupRc != SQLITE_DONE {
-                                _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                                finalStatus = errSecIO
-                                return false
+                            if dupRc == SQLITE_ROW {
+                                return .rollback(errSecDuplicateItem)
                             }
-                            hasCollision = (dupRc == SQLITE_ROW)
+                            if dupRc != SQLITE_DONE {
+                                return .rollback(errSecIO)
+                            }
                         }
-                        if hasCollision {
-                            _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                            finalStatus = errSecDuplicateItem
-                            return false
-                        }
-                    }
 
-                    do {
                         guard let updStmt = preparedStatement(for: updateSQL, in: sqlite3DB) else {
-                            _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                            finalStatus = errSecIO
-                            return false
+                            return .rollback(errSecIO)
                         }
                         defer { sqlite3_reset(updStmt) }
                         guard bindValues(
@@ -1965,35 +1965,25 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
                             context: "update into"
                         ),
                               sqlite3_bind_int64(updStmt, rowIDParamIndex, rowID) == SQLITE_OK else {
-                            _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                            finalStatus = errSecIO
-                            return false
+                            return .rollback(errSecIO)
                         }
                         let rc = sqlite3_step(updStmt)
                         if rc != SQLITE_DONE {
                             let errCode = sqlite3_errcode(sqlite3DB)
-                            _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                            finalStatus = (rc == SQLITE_CONSTRAINT || errCode == SQLITE_CONSTRAINT)
-                                ? errSecDuplicateItem
-                                : errSecIO
-                            return false
+                            return .rollback(
+                                (rc == SQLITE_CONSTRAINT || errCode == SQLITE_CONSTRAINT)
+                                    ? errSecDuplicateItem
+                                    : errSecIO
+                            )
                         }
                     }
+
+                    return .commit()
                 }
 
-                guard sqlite3_exec(sqlite3DB, "COMMIT", nil, nil, nil) == SQLITE_OK else {
-                    _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                    finalStatus = errSecIO
-                    return false
-                }
-                hardenDatabaseSidecars(forDBPath: dbPath)
-                finalStatus = errSecSuccess
-                return true
+                return .rollback(errSecItemNotFound)
             }
-
-            _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-            finalStatus = errSecItemNotFound
-            return false
+            return finalStatus == errSecSuccess
         }
         return finalStatus
     }
@@ -2003,199 +1993,144 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
     }
 
     func deleteMatching(_ attributes: NSDictionary) -> OSStatus {
-        let paramStatus = Self.validateQueryParameters(attributes)
-        guard paramStatus == errSecSuccess else {
-            return paramStatus
-        }
-        let normalized = Self.normalizeAttributes(
-            attributes,
-            forPersistence: false,
-            populateCertMetadataFromData: false
-        )
-        if normalized[Self.internalInvalidQueryKey] != nil {
-            return errSecParam
-        }
-        if let predicates = normalized[Self.internalMatchItemListKey] as? [MatchItemPredicate],
-           predicates.isEmpty {
-            return errSecItemNotFound
-        }
-        let candidateTables = Self.resolveCandidateTables(for: normalized)
-        guard !candidateTables.isEmpty else {
-            return errSecParam
+        let normalized: NSMutableDictionary
+        let candidateTables: [String]
+        switch Self.prepareQueryContext(attributes) {
+        case .failure(let status):
+            return status
+        case .ready(let norm, let tables):
+            normalized = norm
+            candidateTables = tables
         }
 
-        let matchLimitObj = normalized[kSecMatchLimit]
-        let explicitDeleteLimit: Int64?
-        if (matchLimitObj as? String) == (kSecMatchLimitOne as String) {
-            explicitDeleteLimit = 1
-        } else if (matchLimitObj as? String) == (kSecMatchLimitAll as String) {
-            explicitDeleteLimit = nil
-        } else if let num = matchLimitObj as? NSNumber {
-            explicitDeleteLimit = max(1, num.int64Value)
-        } else if matchLimitObj == nil {
-            explicitDeleteLimit = nil
-        } else {
-            return errSecParam
+        let (limitStatus, explicitDeleteLimit) = Self.parseMatchLimit(normalized[kSecMatchLimit], defaultLimit: nil)
+        guard limitStatus == errSecSuccess else {
+            return limitStatus
         }
 
         let defaultGroup = currentDefaultAccessGroup()
         var finalStatus: OSStatus = errSecIO
-        _ = usingDB { sqlite3DB, dbPath, encKey in
-            guard sqlite3_exec(sqlite3DB, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
-                finalStatus = errSecIO
-                return false
-            }
+        _ = withDatabase { sqlite3DB, dbPath, encKey in
+            finalStatus = runImmediateTransaction(in: sqlite3DB, dbPath: dbPath) {
+                var totalChanged: Int64 = 0
+                for tableName in candidateTables {
+                    if let limit = explicitDeleteLimit, totalChanged >= limit {
+                        break
+                    }
+                    guard let primaryColumns = PlayedAppleDBConstants.primaries[tableName as CFString],
+                          let plan = buildFilterPlan(
+                              tableName: tableName,
+                              primaryColumns: primaryColumns,
+                              attributes: normalized,
+                              defaultAccessGroup: defaultGroup
+                          ) else {
+                        continue
+                    }
 
-            var totalChanged: Int64 = 0
-            for tableName in candidateTables {
-                if let limit = explicitDeleteLimit, totalChanged >= limit {
-                    break
-                }
-                guard let primaryColumns = PlayedAppleDBConstants.primaries[tableName as CFString],
-                      let plan = buildFilterPlan(
-                          tableName: tableName,
-                          primaryColumns: primaryColumns,
-                          attributes: normalized,
-                          defaultAccessGroup: defaultGroup
-                      ) else {
-                    continue
-                }
+                    // Refuse WHERE 1 = 1 fallback when non-meta keys were dropped or neither filter nor class exists.
+                    if PTPlayChainMutationFilterPolicy.shouldRejectMutation(
+                        droppedNonMetaFilterKey: plan.droppedNonMetaFilterKey,
+                        hasEffectiveFilter: plan.hasEffectiveFilter,
+                        hasExplicitSecClass: normalized[kSecClass] != nil
+                    ) {
+                        return .rollback(errSecParam)
+                    }
+                    if plan.isGuaranteedEmpty {
+                        continue
+                    }
 
-                // Refuse WHERE 1 = 1 fallback when non-meta keys were dropped or neither filter nor class exists.
-                if PTPlayChainMutationFilterPolicy.shouldRejectMutation(
-                    droppedNonMetaFilterKey: plan.droppedNonMetaFilterKey,
-                    hasEffectiveFilter: plan.hasEffectiveFilter,
-                    hasExplicitSecClass: normalized[kSecClass] != nil
-                ) {
-                    _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                    finalStatus = errSecParam
-                    return false
-                }
-                if plan.isGuaranteedEmpty {
-                    continue
-                }
-
-                if plan.needsPostFetchFilter {
-                    let selectSQL = "SELECT rowid, * FROM \(tableName) WHERE \(plan.clause)"
-                    var rowIDsToDelete: [Int64] = []
-                    do {
-                        guard let selStmt = preparedStatement(for: selectSQL, in: sqlite3DB) else {
-                            _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                            finalStatus = errSecIO
-                            return false
-                        }
-                        defer { sqlite3_reset(selStmt) }
-                        guard bindValues(plan.values, to: selStmt, in: sqlite3DB, context: "select for delete") else {
-                            _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                            finalStatus = errSecIO
-                            return false
-                        }
-                        let colCount = sqlite3_column_count(selStmt)
-                        var colNames: [String] = []
-                        colNames.reserveCapacity(Int(colCount))
-                        for idx in 0..<colCount {
-                            colNames.append(String(cString: sqlite3_column_name(selStmt, idx)))
-                        }
-                        var stepRc: Int32 = SQLITE_DONE
-                        while true {
-                            if let limit = explicitDeleteLimit,
-                               totalChanged + Int64(rowIDsToDelete.count) >= limit {
-                                break
+                    if plan.needsPostFetchFilter {
+                        let selectSQL = "SELECT rowid, * FROM \(tableName) WHERE \(plan.clause)"
+                        var rowIDsToDelete: [Int64] = []
+                        do {
+                            guard let selStmt = preparedStatement(for: selectSQL, in: sqlite3DB) else {
+                                return .rollback(errSecIO)
                             }
-                            stepRc = sqlite3_step(selStmt)
-                            guard stepRc == SQLITE_ROW else { break }
-                            let rowID = sqlite3_column_int64(selStmt, 0)
-                            let row = NSMutableDictionary(capacity: Int(colCount))
-                            for idx in 1..<Int(colCount) {
-                                if let val = decodeData(
-                                    stmt: selStmt,
-                                    index: Int32(idx),
-                                    columnName: colNames[idx],
+                            defer { sqlite3_reset(selStmt) }
+                            guard bindValues(
+                                plan.values,
+                                to: selStmt,
+                                in: sqlite3DB,
+                                context: "select for delete"
+                            ) else {
+                                return .rollback(errSecIO)
+                            }
+                            let colNames = Self.columnNames(of: selStmt)
+                            var stepRc: Int32 = SQLITE_DONE
+                            while true {
+                                if let limit = explicitDeleteLimit,
+                                   totalChanged + Int64(rowIDsToDelete.count) >= limit {
+                                    break
+                                }
+                                stepRc = sqlite3_step(selStmt)
+                                guard stepRc == SQLITE_ROW else { break }
+                                let rowID = sqlite3_column_int64(selStmt, 0)
+                                let row = decodeRowColumns(
+                                    from: selStmt,
+                                    columnNames: colNames,
                                     encryptionKey: encKey
-                                ) {
-                                    row[colNames[idx]] = val
+                                )
+                                if Self.rowMatchesPostFilters(row, plan: plan) {
+                                    rowIDsToDelete.append(rowID)
                                 }
                             }
-                            if Self.rowMatchesPostFilters(row, plan: plan) {
-                                rowIDsToDelete.append(rowID)
+                            let hitLimit = explicitDeleteLimit.map { totalChanged + Int64(rowIDsToDelete.count) >= $0 }
+                                ?? false
+                            if !hitLimit && stepRc != SQLITE_DONE {
+                                return .rollback(errSecIO)
                             }
                         }
-                        let hitLimit = explicitDeleteLimit.map { totalChanged + Int64(rowIDsToDelete.count) >= $0 }
-                            ?? false
-                        if !hitLimit && stepRc != SQLITE_DONE {
-                            _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                            finalStatus = errSecIO
-                            return false
-                        }
-                    }
 
-                    if !rowIDsToDelete.isEmpty {
-                        let delByRowSQL = "DELETE FROM \(tableName) WHERE rowid = ?"
-                        guard let delStmt = preparedStatement(for: delByRowSQL, in: sqlite3DB) else {
-                            _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                            finalStatus = errSecIO
-                            return false
-                        }
-                        defer { sqlite3_reset(delStmt) }
-                        for rowID in rowIDsToDelete {
-                            sqlite3_reset(delStmt)
-                            sqlite3_clear_bindings(delStmt)
-                            guard sqlite3_bind_int64(delStmt, 1, rowID) == SQLITE_OK,
-                                  sqlite3_step(delStmt) == SQLITE_DONE else {
-                                _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                                finalStatus = errSecIO
-                                return false
+                        if !rowIDsToDelete.isEmpty {
+                            let delByRowSQL = "DELETE FROM \(tableName) WHERE rowid = ?"
+                            guard let delStmt = preparedStatement(for: delByRowSQL, in: sqlite3DB) else {
+                                return .rollback(errSecIO)
                             }
-                            totalChanged += Int64(sqlite3_changes(sqlite3DB))
+                            defer { sqlite3_reset(delStmt) }
+                            for rowID in rowIDsToDelete {
+                                sqlite3_reset(delStmt)
+                                sqlite3_clear_bindings(delStmt)
+                                guard sqlite3_bind_int64(delStmt, 1, rowID) == SQLITE_OK,
+                                      sqlite3_step(delStmt) == SQLITE_DONE else {
+                                    return .rollback(errSecIO)
+                                }
+                                totalChanged += Int64(sqlite3_changes(sqlite3DB))
+                            }
                         }
+                        continue
                     }
-                    continue
+
+                    let deleteQuery: String
+                    if let limit = explicitDeleteLimit {
+                        let remaining = limit - totalChanged
+                        deleteQuery = "DELETE FROM \(tableName) WHERE rowid IN "
+                            + "(SELECT rowid FROM \(tableName) WHERE \(plan.clause) LIMIT \(remaining))"
+                    } else {
+                        deleteQuery = "DELETE FROM \(tableName) WHERE \(plan.clause)"
+                    }
+
+                    guard let stmt = preparedStatement(for: deleteQuery, in: sqlite3DB) else {
+                        let errorMessage = String(cString: sqlite3_errmsg(sqlite3DB))
+                        PlayKeychain.debugLogger("Failed query \(deleteQuery)")
+                        PlayKeychain.debugLogger("Failed to delete items from db table: \(errorMessage)")
+                        return .rollback(errSecIO)
+                    }
+                    defer { sqlite3_reset(stmt) }
+
+                    guard bindValues(plan.values, to: stmt, in: sqlite3DB, context: "delete from"),
+                          sqlite3_step(stmt) == SQLITE_DONE else {
+                        return .rollback(errSecIO)
+                    }
+
+                    totalChanged += Int64(sqlite3_changes(sqlite3DB))
                 }
 
-                let deleteQuery: String
-                if let limit = explicitDeleteLimit {
-                    let remaining = limit - totalChanged
-                    deleteQuery = "DELETE FROM \(tableName) WHERE rowid IN "
-                        + "(SELECT rowid FROM \(tableName) WHERE \(plan.clause) LIMIT \(remaining))"
-                } else {
-                    deleteQuery = "DELETE FROM \(tableName) WHERE \(plan.clause)"
-                }
-
-                guard let stmt = preparedStatement(for: deleteQuery, in: sqlite3DB) else {
-                    let errorMessage = String(cString: sqlite3_errmsg(sqlite3DB))
-                    PlayKeychain.debugLogger("Failed query \(deleteQuery)")
-                    PlayKeychain.debugLogger("Failed to delete items from db table: \(errorMessage)")
-                    _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                    finalStatus = errSecIO
-                    return false
-                }
-                defer { sqlite3_reset(stmt) }
-
-                guard bindValues(plan.values, to: stmt, in: sqlite3DB, context: "delete from") else {
-                    _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                    finalStatus = errSecIO
-                    return false
-                }
-
-                guard sqlite3_step(stmt) == SQLITE_DONE else {
-                    _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                    finalStatus = errSecIO
-                    return false
-                }
-
-                totalChanged += Int64(sqlite3_changes(sqlite3DB))
+                return .commit(
+                    totalChanged > 0 ? errSecSuccess : errSecItemNotFound,
+                    harden: totalChanged > 0
+                )
             }
-
-            guard sqlite3_exec(sqlite3DB, "COMMIT", nil, nil, nil) == SQLITE_OK else {
-                _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                finalStatus = errSecIO
-                return false
-            }
-            if totalChanged > 0 {
-                hardenDatabaseSidecars(forDBPath: dbPath)
-            }
-            finalStatus = (totalChanged > 0) ? errSecSuccess : errSecItemNotFound
-            return totalChanged > 0
+            return finalStatus == errSecSuccess
         }
         return finalStatus
     }
@@ -2217,103 +2152,85 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
             PlayKeychain.debugLogger(msg)
         }
 
-        guard sqlite3_exec(sqlite3DB, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
-            let errorMessage = String(cString: sqlite3_errmsg(sqlite3DB))
-            PlayKeychain.debugLogger("Failed to start schema transaction: \(errorMessage)")
-            return false
-        }
-
-        for (key, value) in PlayedAppleDBConstants.primaries {
-            let tableName = key as String
-            var columns: [String] = value.map { $0 as String }
-            if let attrs = PlayedAppleDBConstants.attributes[key] {
-                columns.append(contentsOf: attrs.map { $0 as String })
-            }
-            columns.append(contentsOf: PlayedAppleDBConstants.values.map { $0 as String })
-            if tableName == (kSecClassIdentity as String) {
-                columns.append(Self.internalPrivateKeyColumn)
-            }
-            if tableName == (kSecClassKey as String) {
-                columns.append(Self.internalTokenIDColumn)
-            }
-            let columnsSetting = columns.map { "\($0) TEXT" }.joined(separator: ", ")
-            let primaryKeysSetting = "PRIMARY KEY (\(value.map { "\($0)" }.joined(separator: ", ")))"
-            let createTableQuery = "CREATE TABLE IF NOT EXISTS \(tableName) (\(columnsSetting), \(primaryKeysSetting));"
-            guard sqlite3_exec(sqlite3DB, createTableQuery, nil, nil, nil) == SQLITE_OK else {
-                let errorMessage = String(cString: sqlite3_errmsg(sqlite3DB))
-                PlayKeychain.debugLogger("Failed query \(createTableQuery)")
-                PlayKeychain.debugLogger("Failed to create db table: \(errorMessage)")
-                _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                return false
-            }
-
-            var existingColumns = Set<String>()
-            let pragmaSQL = "PRAGMA table_info(\(tableName));"
-            var infoStmt: OpaquePointer?
-            guard sqlite3_prepare_v2(sqlite3DB, pragmaSQL, -1, &infoStmt, nil) == SQLITE_OK,
-                  let stmt = infoStmt else {
-                let errorMessage = String(cString: sqlite3_errmsg(sqlite3DB))
-                PlayKeychain.debugLogger("Failed query \(pragmaSQL): \(errorMessage)")
-                _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                return false
-            }
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let namePtr = sqlite3_column_text(stmt, 1) {
-                    existingColumns.insert(String(cString: namePtr))
+        let status = runImmediateTransaction(in: sqlite3DB, dbPath: dbPath, logLabel: "schema transaction") {
+            for (key, value) in PlayedAppleDBConstants.primaries {
+                let tableName = key as String
+                var columns: [String] = value.map { $0 as String }
+                if let attrs = PlayedAppleDBConstants.attributes[key] {
+                    columns.append(contentsOf: attrs.map { $0 as String })
                 }
-            }
-            sqlite3_finalize(stmt)
-
-            let expectedColumns = (Self.allowedColumnsByTable[tableName] ?? []).sorted()
-            for col in expectedColumns where !existingColumns.contains(col) {
-                let alterSQL = "ALTER TABLE \(tableName) ADD COLUMN \(col) TEXT;"
-                guard sqlite3_exec(sqlite3DB, alterSQL, nil, nil, nil) == SQLITE_OK else {
+                columns.append(contentsOf: PlayedAppleDBConstants.values.map { $0 as String })
+                if tableName == (kSecClassIdentity as String) {
+                    columns.append(Self.internalPrivateKeyColumn)
+                }
+                if tableName == (kSecClassKey as String) {
+                    columns.append(Self.internalTokenIDColumn)
+                }
+                let columnsSetting = columns.map { "\($0) TEXT" }.joined(separator: ", ")
+                let primaryKeysSetting = "PRIMARY KEY (\(value.map { "\($0)" }.joined(separator: ", ")))"
+                let createTableQuery =
+                    "CREATE TABLE IF NOT EXISTS \(tableName) (\(columnsSetting), \(primaryKeysSetting));"
+                guard sqlite3_exec(sqlite3DB, createTableQuery, nil, nil, nil) == SQLITE_OK else {
                     let errorMessage = String(cString: sqlite3_errmsg(sqlite3DB))
-                    PlayKeychain.debugLogger("Failed query \(alterSQL): \(errorMessage)")
-                    _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                    return false
+                    PlayKeychain.debugLogger("Failed query \(createTableQuery)")
+                    PlayKeychain.debugLogger("Failed to create db table: \(errorMessage)")
+                    return .rollback(errSecIO)
+                }
+
+                var existingColumns = Set<String>()
+                let pragmaSQL = "PRAGMA table_info(\(tableName));"
+                var infoStmt: OpaquePointer?
+                guard sqlite3_prepare_v2(sqlite3DB, pragmaSQL, -1, &infoStmt, nil) == SQLITE_OK,
+                      let stmt = infoStmt else {
+                    let errorMessage = String(cString: sqlite3_errmsg(sqlite3DB))
+                    PlayKeychain.debugLogger("Failed query \(pragmaSQL): \(errorMessage)")
+                    return .rollback(errSecIO)
+                }
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let namePtr = sqlite3_column_text(stmt, 1) {
+                        existingColumns.insert(String(cString: namePtr))
+                    }
+                }
+                sqlite3_finalize(stmt)
+
+                let expectedColumns = (Self.allowedColumnsByTable[tableName] ?? []).sorted()
+                for col in expectedColumns where !existingColumns.contains(col) {
+                    let alterSQL = "ALTER TABLE \(tableName) ADD COLUMN \(col) TEXT;"
+                    guard sqlite3_exec(sqlite3DB, alterSQL, nil, nil, nil) == SQLITE_OK else {
+                        let errorMessage = String(cString: sqlite3_errmsg(sqlite3DB))
+                        PlayKeychain.debugLogger("Failed query \(alterSQL): \(errorMessage)")
+                        return .rollback(errSecIO)
+                    }
                 }
             }
+
+            let currentVersion = PlayedAppleDBBackup.queryUserVersion(sqlite3DB)
+            if Int(currentVersion) < dbVersion {
+                guard migrateLegacyUntaggedScalars(sqlite3DB) else {
+                    return .rollback(errSecIO)
+                }
+                guard sqlite3_exec(sqlite3DB, "PRAGMA user_version = \(dbVersion);", nil, nil, nil) == SQLITE_OK else {
+                    let errorMessage = String(cString: sqlite3_errmsg(sqlite3DB))
+                    PlayKeychain.debugLogger("Failed to set user_version=\(dbVersion): \(errorMessage)")
+                    return .rollback(errSecIO)
+                }
+            }
+
+            guard migrateLegacyPlaintextSecrets(sqlite3DB, encryptionKey: encryptionKey) else {
+                return .rollback(errSecIO)
+            }
+            return .commit()
         }
 
-        let currentVersion = PlayedAppleDBBackup.queryUserVersion(sqlite3DB)
-        if Int(currentVersion) < dbVersion {
-            guard migrateLegacyUntaggedScalars(sqlite3DB) else {
-                _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                return false
-            }
-            guard sqlite3_exec(sqlite3DB, "PRAGMA user_version = \(dbVersion);", nil, nil, nil) == SQLITE_OK else {
-                let errorMessage = String(cString: sqlite3_errmsg(sqlite3DB))
-                PlayKeychain.debugLogger("Failed to set user_version=\(dbVersion): \(errorMessage)")
-                _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-                return false
-            }
-        }
-
-        guard migrateLegacyPlaintextSecrets(sqlite3DB, encryptionKey: encryptionKey) else {
-            _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
+        guard status == errSecSuccess else {
             return false
         }
-
-        guard sqlite3_exec(sqlite3DB, "COMMIT", nil, nil, nil) == SQLITE_OK else {
-            let errorMessage = String(cString: sqlite3_errmsg(sqlite3DB))
-            PlayKeychain.debugLogger("Failed to commit schema transaction: \(errorMessage)")
-            _ = sqlite3_exec(sqlite3DB, "ROLLBACK", nil, nil, nil)
-            return false
-        }
-
-        hardenDatabaseSidecars(forDBPath: dbPath)
         cleanupPlaintextPreMigrationBackups(forDBPath: dbPath)
         return true
     }
 
     private func cleanupPlaintextPreMigrationBackups(forDBPath dbPath: String) {
-        let parentDir = (dbPath as NSString).deletingLastPathComponent
-        var resolvedBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
-        let resolvedParent = Darwin.realpath(parentDir, &resolvedBuf)
-            .map { String(cString: $0) } ?? parentDir
-        let resolvedDBPath = (resolvedParent as NSString)
-            .appendingPathComponent((dbPath as NSString).lastPathComponent)
+        let resolvedDBPath = Self.resolveRealDBPath(dbPath)
         for legacyVer in 0..<dbVersion {
             let bakPath = PlayedAppleDBBackup.backupPath(for: resolvedDBPath, fromVersion: legacyVer)
             var st = Darwin.stat()
@@ -2323,13 +2240,17 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         }
     }
 
+    private static func bytesMatch(_ bytes: UnsafePointer<UInt8>, offset: Int = 0, prefix: [UInt8]) -> Bool {
+        for i in 0..<prefix.count where bytes[offset + i] != prefix[i] {
+            return false
+        }
+        return true
+    }
+
     private func isAlreadyEncryptedBlob(_ bytes: UnsafePointer<UInt8>, size: Int) -> Bool {
         let magicLen = Self.plistBlobMagic.count
         guard size > magicLen + 28 else { return false }
-        for i in 0..<magicLen where bytes[i] != Self.plistBlobMagic[i] {
-            return false
-        }
-        return bytes[magicLen] == Self.tagEncryptedData
+        return Self.bytesMatch(bytes, prefix: Self.plistBlobMagic) && bytes[magicLen] == Self.tagEncryptedData
     }
 
     @discardableResult
@@ -2507,10 +2428,6 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         return path
     }
 
-    private func usingDB(_ callback: (OpaquePointer, String, SymmetricKey) -> Bool) -> Bool {
-        return withDatabase(callback)
-    }
-
     private func withDatabase(_ callback: (OpaquePointer, String, SymmetricKey) -> Bool) -> Bool {
         dbLock.withLock {
             pt_PlayChainEnterInternalScope()
@@ -2570,32 +2487,17 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         let playChainDir = (dbPath as NSString).deletingLastPathComponent
         var dirSt = Darwin.stat()
         if Darwin.lstat(playChainDir, &dirSt) == 0 {
-            guard (dirSt.st_mode & S_IFMT) == S_IFDIR else {
-                PlayKeychain.debugLogger("Refusing non-directory PlayChain path")
+            guard Self.ensureSecurePlayChainDir(playChainDir, logNonDir: true) else {
                 return nil
             }
-            if dirSt.st_uid == Darwin.geteuid() {
-                _ = Darwin.chmod(playChainDir, mode_t(0o700))
-            }
         } else {
-            try? FileManager.default.createDirectory(
-                atPath: playChainDir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: NSNumber(value: 0o700)]
-            )
-            if Darwin.lstat(playChainDir, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR {
-                _ = Darwin.chmod(playChainDir, mode_t(0o700))
-            }
+            _ = Self.ensureSecurePlayChainDir(playChainDir)
         }
 
         // Canonicalize OS-level ancestor symlinks via Darwin.realpath (e.g. /var -> /private/var)
         // on the already-verified non-symlink PlayChain directory so SQLITE_OPEN_NOFOLLOW succeeds
         // while still rejecting any symlink at the leaf database file.
-        var resolvedBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
-        let resolvedPlayChainDir = Darwin.realpath(playChainDir, &resolvedBuf)
-            .map { String(cString: $0) } ?? playChainDir
-        let resolvedDBPath = (resolvedPlayChainDir as NSString)
-            .appendingPathComponent((dbPath as NSString).lastPathComponent)
+        let resolvedDBPath = Self.resolveRealDBPath(dbPath)
 
         // Pre-open with O_NOFOLLOW and 0600 permissions to prevent symlink redirection and 0644 creation.
         let preFD = Darwin.open(resolvedDBPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
@@ -2673,6 +2575,32 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         }
     }
 
+    private static func createBinaryPlistData(_ value: CFTypeRef) -> Data? {
+        CFPropertyListCreateData(
+            kCFAllocatorDefault,
+            value,
+            .binaryFormat_v1_0,
+            0,
+            nil
+        )?.takeRetainedValue() as Data?
+    }
+
+    private func bindTaggedBlob(
+        _ tag: UInt8,
+        payloadBytes: Data = Data(),
+        to stmt: OpaquePointer,
+        index: Int32
+    ) -> Int32 {
+        let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        var payload = Data(capacity: Self.plistBlobMagic.count + 1 + payloadBytes.count)
+        payload.append(contentsOf: Self.plistBlobMagic)
+        payload.append(tag)
+        if !payloadBytes.isEmpty {
+            payload.append(payloadBytes)
+        }
+        return bindBlob(payload, to: stmt, index: index, transient: sqliteTransient)
+    }
+
     private func encodeData(
         stmt: OpaquePointer,
         index: Int32,
@@ -2695,25 +2623,13 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
                 }
                 result = bindBlob(encrypted, to: stmt, index: index, transient: sqliteTransient)
             } else if data.starts(with: Self.plistBlobMagic) {
-                var payload = Data(capacity: Self.plistBlobMagic.count + 1 + data.count)
-                payload.append(contentsOf: Self.plistBlobMagic)
-                payload.append(Self.tagEscapedRawData)
-                payload.append(data)
-                result = bindBlob(payload, to: stmt, index: index, transient: sqliteTransient)
+                result = bindTaggedBlob(Self.tagEscapedRawData, payloadBytes: data, to: stmt, index: index)
             } else {
                 result = bindBlob(data, to: stmt, index: index, transient: sqliteTransient)
             }
         case CFBooleanGetTypeID():
             let boolVal = CFBooleanGetValue(unsafeDowncast(value, to: CFBoolean.self))
-            let magicLen = Self.plistBlobMagic.count
-            var stackBuf = [UInt8](repeating: 0, count: magicLen + 1)
-            for i in 0..<magicLen {
-                stackBuf[i] = Self.plistBlobMagic[i]
-            }
-            stackBuf[magicLen] = boolVal ? Self.tagBoolTrue : Self.tagBoolFalse
-            result = stackBuf.withUnsafeBytes { rawBuf in
-                sqlite3_bind_blob(stmt, index, rawBuf.baseAddress, Int32(rawBuf.count), sqliteTransient)
-            }
+            result = bindTaggedBlob(boolVal ? Self.tagBoolTrue : Self.tagBoolFalse, to: stmt, index: index)
         case CFNumberGetTypeID():
             let numRef = unsafeDowncast(value, to: CFNumber.self)
             if !CFNumberIsFloatType(numRef) {
@@ -2742,20 +2658,11 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
                     break
                 }
             }
-            guard let plistData = CFPropertyListCreateData(
-                kCFAllocatorDefault,
-                value,
-                .binaryFormat_v1_0,
-                0,
-                nil
-            )?.takeRetainedValue() else {
+            guard let plistData = Self.createBinaryPlistData(value) else {
                 PlayKeychain.debugLogger("Failed to serialize plist number type: \(typeID)")
                 return false
             }
-            var payload = Data(Self.plistBlobMagic)
-            payload.append(Self.tagTypedPlistScalar)
-            payload.append(plistData as Data)
-            result = bindBlob(payload, to: stmt, index: index, transient: sqliteTransient)
+            result = bindTaggedBlob(Self.tagTypedPlistScalar, payloadBytes: plistData, to: stmt, index: index)
         case CFDateGetTypeID():
             let dateRef = unsafeDowncast(value, to: CFDate.self)
             let absTime = CFDateGetAbsoluteTime(dateRef)
@@ -2768,17 +2675,8 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
             )
         case CFDictionaryGetTypeID(), CFArrayGetTypeID():
             if CFPropertyListIsValid(value, .binaryFormat_v1_0),
-               let plistData = CFPropertyListCreateData(
-                   kCFAllocatorDefault,
-                   value,
-                   .binaryFormat_v1_0,
-                   0,
-                   nil
-               )?.takeRetainedValue() {
-                var payload = Data(Self.plistBlobMagic)
-                payload.append(Self.tagPlistContainer)
-                payload.append(plistData as Data)
-                result = bindBlob(payload, to: stmt, index: index, transient: sqliteTransient)
+               let plistData = Self.createBinaryPlistData(value) {
+                result = bindTaggedBlob(Self.tagPlistContainer, payloadBytes: plistData, to: stmt, index: index)
             } else {
                 PlayKeychain.debugLogger("Cannot serialize non-plist container type: \(typeID)")
                 return false
@@ -2831,13 +2729,9 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
         }
         let magicLen = Self.plistBlobMagic.count
         let bplistLen = Self.legacyBplistPrefix.count
-        guard size > magicLen + bplistLen else {
-            return nil
-        }
-        for i in 0..<magicLen where bytes[i] != Self.plistBlobMagic[i] {
-            return nil
-        }
-        for i in 0..<bplistLen where bytes[magicLen + i] != Self.legacyBplistPrefix[i] {
+        guard size > magicLen + bplistLen,
+              Self.bytesMatch(bytes, prefix: Self.plistBlobMagic),
+              Self.bytesMatch(bytes, offset: magicLen, prefix: Self.legacyBplistPrefix) else {
             return nil
         }
         guard let plist = decodeBinaryPlistSlice(bytes: bytes.advanced(by: magicLen), length: size - magicLen) else {
@@ -2883,98 +2777,83 @@ final class PlayKeychainDB: NSObject, @unchecked Sendable {
             }
             let bytes = rawPtr.assumingMemoryBound(to: UInt8.self)
             let magicLen = Self.plistBlobMagic.count
-            if size > magicLen {
-                var matchesMagic = true
-                for i in 0..<magicLen where bytes[i] != Self.plistBlobMagic[i] {
-                    matchesMagic = false
-                    break
-                }
-                if matchesMagic {
-                    let tag = bytes[magicLen]
-                    let payloadStart = magicLen + 1
-                    let payloadLen = size - payloadStart
-                    switch tag {
-                    case Self.tagEscapedRawData:
-                        return CFDataCreate(kCFAllocatorDefault, bytes.advanced(by: payloadStart), payloadLen)
-                    case Self.tagEncryptedData:
-                        guard let col = columnName,
-                              let key = encryptionKey else {
-                            return nil
-                        }
+            if size > magicLen, Self.bytesMatch(bytes, prefix: Self.plistBlobMagic) {
+                let tag = bytes[magicLen]
+                let payloadStart = magicLen + 1
+                let payloadLen = size - payloadStart
+                switch tag {
+                case Self.tagEscapedRawData:
+                    return CFDataCreate(kCFAllocatorDefault, bytes.advanced(by: payloadStart), payloadLen)
+                case Self.tagEncryptedData:
+                    guard let col = columnName, let key = encryptionKey else {
+                        return nil
+                    }
+                    let legacyKey = activeDBPathForDecryption.flatMap { cachedLegacyFallbackKeys[$0] }
+                    for candidateKey in [key, legacyKey].compactMap({ $0 }) {
                         if let decrypted = Self.decryptSecretBlob(
                             bytes: bytes.advanced(by: payloadStart),
                             length: payloadLen,
                             columnName: col,
-                            key: key
+                            key: candidateKey
                         ) {
                             return decrypted as CFData
                         }
-                        if let activePath = activeDBPathForDecryption,
-                           let fallbackKey = cachedLegacyFallbackKeys[activePath],
-                           let decrypted = Self.decryptSecretBlob(
-                               bytes: bytes.advanced(by: payloadStart),
-                               length: payloadLen,
-                               columnName: col,
-                               key: fallbackKey
-                           ) {
-                            return decrypted as CFData
+                    }
+                    return nil
+                case Self.tagBoolFalse:
+                    if payloadLen == 0 {
+                        return kCFBooleanFalse
+                    }
+                case Self.tagBoolTrue:
+                    if payloadLen == 0 {
+                        return kCFBooleanTrue
+                    }
+                case Self.tagInt64:
+                    if payloadLen == 8 {
+                        let val = Int64(bitPattern: decodeFixed64(bytes, offset: payloadStart))
+                        return NSNumber(value: val)
+                    }
+                case Self.tagDouble:
+                    if payloadLen == 8 {
+                        let val = Double(bitPattern: decodeFixed64(bytes, offset: payloadStart))
+                        return NSNumber(value: val)
+                    }
+                case Self.tagDate:
+                    if payloadLen == 8 {
+                        let absTime = Double(bitPattern: decodeFixed64(bytes, offset: payloadStart))
+                        return CFDateCreate(kCFAllocatorDefault, absTime)
+                    }
+                case Self.tagTypedPlistScalar:
+                    if let plist = decodeBinaryPlistSlice(
+                        bytes: bytes.advanced(by: payloadStart),
+                        length: payloadLen
+                    ) {
+                        let typeID = CFGetTypeID(plist)
+                        if typeID == CFBooleanGetTypeID() ||
+                            typeID == CFNumberGetTypeID() ||
+                            typeID == CFDateGetTypeID() {
+                            return plist
                         }
-                        return nil
-                    case Self.tagBoolFalse:
-                        if payloadLen == 0 {
-                            return kCFBooleanFalse
+                    }
+                    return nil
+                case Self.tagPlistContainer:
+                    if let plist = decodeBinaryPlistSlice(
+                        bytes: bytes.advanced(by: payloadStart),
+                        length: payloadLen
+                    ) {
+                        let typeID = CFGetTypeID(plist)
+                        if typeID == CFDictionaryGetTypeID() || typeID == CFArrayGetTypeID() {
+                            return plist
                         }
-                    case Self.tagBoolTrue:
-                        if payloadLen == 0 {
-                            return kCFBooleanTrue
-                        }
-                    case Self.tagInt64:
-                        if payloadLen == 8 {
-                            let val = Int64(bitPattern: decodeFixed64(bytes, offset: payloadStart))
-                            return NSNumber(value: val)
-                        }
-                    case Self.tagDouble:
-                        if payloadLen == 8 {
-                            let val = Double(bitPattern: decodeFixed64(bytes, offset: payloadStart))
-                            return NSNumber(value: val)
-                        }
-                    case Self.tagDate:
-                        if payloadLen == 8 {
-                            let absTime = Double(bitPattern: decodeFixed64(bytes, offset: payloadStart))
-                            return CFDateCreate(kCFAllocatorDefault, absTime)
-                        }
-                    case Self.tagTypedPlistScalar:
-                        if let plist = decodeBinaryPlistSlice(
-                            bytes: bytes.advanced(by: payloadStart),
-                            length: payloadLen
-                        ) {
-                            let typeID = CFGetTypeID(plist)
-                            if typeID == CFBooleanGetTypeID() ||
-                                typeID == CFNumberGetTypeID() ||
-                                typeID == CFDateGetTypeID() {
-                                return plist
-                            }
-                        }
-                        return nil
-                    case Self.tagPlistContainer:
-                        if let plist = decodeBinaryPlistSlice(
-                            bytes: bytes.advanced(by: payloadStart),
-                            length: payloadLen
-                        ) {
-                            let typeID = CFGetTypeID(plist)
-                            if typeID == CFDictionaryGetTypeID() || typeID == CFArrayGetTypeID() {
-                                return plist
-                            }
-                        }
-                        return nil
-                    default:
-                        if let legacyVal = decodeLegacyUntaggedScalar(
-                            bytes: bytes,
-                            size: size,
-                            columnName: columnName
-                        ) {
-                            return legacyVal
-                        }
+                    }
+                    return nil
+                default:
+                    if let legacyVal = decodeLegacyUntaggedScalar(
+                        bytes: bytes,
+                        size: size,
+                        columnName: columnName
+                    ) {
+                        return legacyVal
                     }
                 }
             }

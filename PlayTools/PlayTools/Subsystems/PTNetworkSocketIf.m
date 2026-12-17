@@ -18,14 +18,27 @@
 #include <sys/ioctl.h>
 #include <time.h>
 
-static BOOL pt_should_block_cfstring_host(CFStringRef hostRef) {
+static inline void pt_net_record_host_block(void) {
+    pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
+    pt_telemetry_record_inproc_net(false, true, false);
+}
+
+static BOOL pt_should_block_host_and_record(const char *host) {
+    if (host != NULL && ps_should_block_host_cstr(host) != 0) {
+        pt_net_record_host_block();
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL pt_should_block_cfhost_and_record(CFStringRef hostRef) {
     if (hostRef == NULL) return NO;
     char buf[512];
     const char *cstr = CFStringGetCStringPtr(hostRef, kCFStringEncodingUTF8);
     if (cstr == NULL && CFStringGetCString(hostRef, buf, sizeof(buf), kCFStringEncodingUTF8)) {
         cstr = buf;
     }
-    return (cstr != NULL && ps_should_block_host_cstr(cstr) != 0);
+    return pt_should_block_host_and_record(cstr);
 }
 
 static void pt_mitm_record_recent_dns_from_addrinfo(const struct addrinfo *res);
@@ -33,9 +46,7 @@ static void pt_net_cache_dns_addrinfo(const char *hostname, const struct addrinf
 
 static int pt_getaddrinfo(const char *hostname, const char *servname,
                           const struct addrinfo *hints, struct addrinfo **res) {
-    if (hostname != NULL && ps_should_block_host_cstr(hostname)) {
-        pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
-        pt_telemetry_record_inproc_net(false, true, false);
+    if (pt_should_block_host_and_record(hostname)) {
         pt_net_flow_emit_deduped(hostname, 0, NULL, PT_NET_FLOW_PROTO_UDP,
                                  PT_NET_FLOW_DISP_BLOCKED, PT_NET_FLOW_METHOD_CONNECT,
                                  PT_NET_FLOW_SRC_DNS, NULL);
@@ -51,9 +62,7 @@ static int pt_getaddrinfo(const char *hostname, const char *servname,
 }
 
 static struct hostent *pt_gethostbyname(const char *name) {
-    if (name != NULL && ps_should_block_host_cstr(name)) {
-        pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
-        pt_telemetry_record_inproc_net(false, true, false);
+    if (pt_should_block_host_and_record(name)) {
         h_errno = HOST_NOT_FOUND;
         return NULL;
     }
@@ -61,9 +70,7 @@ static struct hostent *pt_gethostbyname(const char *name) {
 }
 
 static struct hostent *pt_gethostbyname2(const char *name, int af) {
-    if (name != NULL && ps_should_block_host_cstr(name)) {
-        pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
-        pt_telemetry_record_inproc_net(false, true, false);
+    if (pt_should_block_host_and_record(name)) {
         h_errno = HOST_NOT_FOUND;
         return NULL;
     }
@@ -78,18 +85,14 @@ static DNSServiceErrorType pt_DNSServiceGetAddrInfo(
     const char *hostname,
     DNSServiceGetAddrInfoReply callBack,
     void *context) {
-    if (hostname != NULL && ps_should_block_host_cstr(hostname)) {
-        pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
-        pt_telemetry_record_inproc_net(false, true, false);
+    if (pt_should_block_host_and_record(hostname)) {
         return kDNSServiceErr_NoSuchRecord;
     }
     return DNSServiceGetAddrInfo(sdRef, flags, interfaceIndex, protocol, hostname, callBack, context);
 }
 
 static CFHostRef pt_CFHostCreateWithName(CFAllocatorRef allocator, CFStringRef hostname) {
-    if (pt_should_block_cfstring_host(hostname)) {
-        pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
-        pt_telemetry_record_inproc_net(false, true, false);
+    if (pt_should_block_cfhost_and_record(hostname)) {
         return CFHostCreateWithName(allocator, CFSTR("invalid.invalid."));
     }
     return CFHostCreateWithName(allocator, hostname);
@@ -101,9 +104,7 @@ static void pt_CFStreamCreatePairWithSocketToHost(
     UInt32 port,
     CFReadStreamRef *readStream,
     CFWriteStreamRef *writeStream) {
-    if (pt_should_block_cfstring_host(host)) {
-        pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
-        pt_telemetry_record_inproc_net(false, true, false);
+    if (pt_should_block_cfhost_and_record(host)) {
         CFStreamCreatePairWithSocketToHost(alloc, CFSTR("0.0.0.0"), 1, readStream, writeStream);
         return;
     }
@@ -123,8 +124,7 @@ static NW_RETURNS_RETAINED nw_endpoint_t pt_nw_endpoint_create_host(const char *
                              strcmp(port, "8080") == 0 || strcmp(port, "8443") == 0 ||
                              strcasecmp(port, "http") == 0 || strcasecmp(port, "https") == 0));
         if (!deferToMITM) {
-            pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
-            pt_telemetry_record_inproc_net(false, true, false);
+            pt_net_record_host_block();
             PT_DEBUG_TRACE("network", "blocked nw_endpoint host=%s port=%s", hostname, port);
             return nw_endpoint_create_host("0.0.0.0", "1");
         }
@@ -144,8 +144,7 @@ static SCNetworkReachabilityRef pt_SCNetworkReachabilityCreateWithName(
         PSNetworkRuleSnapshot *snap = ps_get_network_rules();
         BOOL deferToMITM = (snap != nil && snap.isBuiltInMITM && snap.proxyPort > 0);
         if (!deferToMITM) {
-            pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
-            pt_telemetry_record_inproc_net(false, true, false);
+            pt_net_record_host_block();
             return SCNetworkReachabilityCreateWithName(allocator, "invalid.invalid.");
         }
     }
@@ -176,83 +175,183 @@ static int (*pt_get_pthread_fchdir_fn(void))(int) {
 
 extern int pt_orig_close_nocancel(int fd) __asm("_close$NOCANCEL");
 
-#define PT_UNIX_REL_SOCK_SLOTS 256U
-#define PT_UNIX_SUN_PATH_CAP sizeof(((struct sockaddr_un *)0)->sun_path)
-
 typedef struct {
     BOOL in_use;
     int fd;
     uint64_t sock_ino;
     uint64_t seq;
+} pt_fd_slot_hdr_t;
+
+typedef struct {
+    os_unfair_lock lock;
+    void *entries;
+    size_t entry_size;
+    size_t slot_count;
+    uint64_t seq;
+    _Atomic int tracked_count;
+    _Atomic uint64_t fd_bitmap[4];
+    _Atomic uint32_t high_count;
+} pt_fd_table_t;
+
+static inline pt_fd_slot_hdr_t *pt_fd_table_slot(const pt_fd_table_t *t, size_t i) {
+    return (pt_fd_slot_hdr_t *)((uint8_t *)t->entries + i * t->entry_size);
+}
+
+static void pt_fd_table_recompute_bitmap_locked(pt_fd_table_t *t) {
+    uint64_t bits[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+    uint32_t high = 0U;
+    for (size_t i = 0; i < t->slot_count; i++) {
+        const pt_fd_slot_hdr_t *e = pt_fd_table_slot(t, i);
+        if (e->in_use && e->fd >= 0) {
+            if ((unsigned int)e->fd < 256U) {
+                bits[(unsigned int)e->fd >> 6U] |= (1ULL << ((unsigned int)e->fd & 63U));
+            } else {
+                high++;
+            }
+        }
+    }
+    for (size_t w = 0; w < 4U; w++) {
+        atomic_store_explicit(&t->fd_bitmap[w], bits[w], memory_order_release);
+    }
+    atomic_store_explicit(&t->high_count, high, memory_order_release);
+}
+
+static BOOL pt_fd_table_may_contain_fd(const pt_fd_table_t *t, int fd) {
+    if (fd < 0 || atomic_load_explicit(&t->tracked_count, memory_order_acquire) <= 0) {
+        return NO;
+    }
+    if ((unsigned int)fd < 256U) {
+        uint64_t word = atomic_load_explicit(&t->fd_bitmap[(unsigned int)fd >> 6U], memory_order_acquire);
+        return ((word >> ((unsigned int)fd & 63U)) & 1ULL) != 0ULL;
+    }
+    return atomic_load_explicit(&t->high_count, memory_order_acquire) != 0U;
+}
+
+static pt_fd_slot_hdr_t *pt_fd_table_find_or_alloc_locked(pt_fd_table_t *t, int fd, BOOL *out_was_existing) {
+    pt_fd_slot_hdr_t *free_slot = NULL;
+    pt_fd_slot_hdr_t *oldest_slot = pt_fd_table_slot(t, 0U);
+    for (size_t i = 0; i < t->slot_count; i++) {
+        pt_fd_slot_hdr_t *e = pt_fd_table_slot(t, i);
+        if (!e->in_use) {
+            if (free_slot == NULL) {
+                free_slot = e;
+            }
+            continue;
+        }
+        if (e->fd == fd) {
+            if (out_was_existing != NULL) *out_was_existing = YES;
+            return e;
+        }
+        if (e->seq < oldest_slot->seq) {
+            oldest_slot = e;
+        }
+    }
+    if (out_was_existing != NULL) *out_was_existing = NO;
+    return (free_slot != NULL) ? free_slot : oldest_slot;
+}
+
+static void pt_fd_table_forget_fd(pt_fd_table_t *t, int fd) {
+    if (!pt_fd_table_may_contain_fd(t, fd)) {
+        return;
+    }
+    os_unfair_lock_lock(&t->lock);
+    BOOL changed = NO;
+    for (size_t i = 0; i < t->slot_count; i++) {
+        pt_fd_slot_hdr_t *e = pt_fd_table_slot(t, i);
+        if (e->in_use && e->fd == fd) {
+            memset(e, 0, t->entry_size);
+            atomic_fetch_sub_explicit(&t->tracked_count, 1, memory_order_release);
+            changed = YES;
+        }
+    }
+    if (changed) {
+        pt_fd_table_recompute_bitmap_locked(t);
+    }
+    os_unfair_lock_unlock(&t->lock);
+}
+
+static void pt_fd_table_dup_fd(pt_fd_table_t *t, int oldfd, int newfd) {
+    if (oldfd < 0 || newfd < 0 || oldfd == newfd ||
+        atomic_load_explicit(&t->tracked_count, memory_order_acquire) <= 0) {
+        return;
+    }
+    os_unfair_lock_lock(&t->lock);
+    pt_fd_slot_hdr_t *src = NULL;
+    pt_fd_slot_hdr_t *stale_new = NULL;
+    pt_fd_slot_hdr_t *free_slot = NULL;
+    pt_fd_slot_hdr_t *oldest_slot = pt_fd_table_slot(t, 0U);
+    for (size_t i = 0; i < t->slot_count; i++) {
+        pt_fd_slot_hdr_t *e = pt_fd_table_slot(t, i);
+        if (!e->in_use) {
+            if (free_slot == NULL) {
+                free_slot = e;
+            }
+            continue;
+        }
+        if (e->fd == oldfd && src == NULL) {
+            src = e;
+        } else if (e->fd == newfd && stale_new == NULL) {
+            stale_new = e;
+        }
+        if (e->seq < oldest_slot->seq) {
+            oldest_slot = e;
+        }
+    }
+    if (src != NULL) {
+        pt_fd_slot_hdr_t *dst = (stale_new != NULL) ? stale_new : ((free_slot != NULL) ? free_slot : oldest_slot);
+        BOOL was_in_use = dst->in_use;
+        memmove(dst, src, t->entry_size);
+        dst->in_use = YES;
+        dst->fd = newfd;
+        dst->seq = ++t->seq;
+        if (!was_in_use) {
+            atomic_fetch_add_explicit(&t->tracked_count, 1, memory_order_release);
+        }
+    } else if (stale_new != NULL) {
+        memset(stale_new, 0, t->entry_size);
+        atomic_fetch_sub_explicit(&t->tracked_count, 1, memory_order_release);
+    }
+    pt_fd_table_recompute_bitmap_locked(t);
+    os_unfair_lock_unlock(&t->lock);
+}
+
+#define PT_UNIX_REL_SOCK_SLOTS 256U
+#define PT_UNIX_SUN_PATH_CAP sizeof(((struct sockaddr_un *)0)->sun_path)
+
+typedef struct {
+    pt_fd_slot_hdr_t hdr;
     BOOL has_local;
     BOOL has_peer;
     char leaf[PT_UNIX_SUN_PATH_CAP];
     char local_path[PT_UNIX_SUN_PATH_CAP];
     char peer_path[PT_UNIX_SUN_PATH_CAP];
 } pt_unix_rel_sock_entry_t;
+_Static_assert(offsetof(pt_unix_rel_sock_entry_t, hdr) == 0, "hdr must be first");
 
-static os_unfair_lock s_unix_rel_sock_lock = OS_UNFAIR_LOCK_INIT;
 static pt_unix_rel_sock_entry_t s_unix_rel_sock_table[PT_UNIX_REL_SOCK_SLOTS];
-static uint64_t s_unix_rel_sock_seq = 0;
-static _Atomic int s_unix_sock_tracked_count = 0;
-static _Atomic uint64_t s_unix_sock_fd_bitmap[4] = {0ULL, 0ULL, 0ULL, 0ULL};
-static _Atomic uint32_t s_unix_sock_high_count = 0U;
-
-static void pt_unix_recompute_fd_bitmap_locked(void) {
-    uint64_t bits[4] = {0ULL, 0ULL, 0ULL, 0ULL};
-    uint32_t high = 0U;
-    for (size_t i = 0; i < PT_UNIX_REL_SOCK_SLOTS; i++) {
-        const pt_unix_rel_sock_entry_t *e = &s_unix_rel_sock_table[i];
-        if (e->in_use && e->fd >= 0) {
-            if ((unsigned int)e->fd < 256U) {
-                bits[(unsigned int)e->fd >> 6U] |= (1ULL << ((unsigned int)e->fd & 63U));
-            } else {
-                high++;
-            }
-        }
-    }
-    for (size_t w = 0; w < 4U; w++) {
-        atomic_store_explicit(&s_unix_sock_fd_bitmap[w], bits[w], memory_order_release);
-    }
-    atomic_store_explicit(&s_unix_sock_high_count, high, memory_order_release);
-}
+static pt_fd_table_t s_unix_sock_table_ctl = {
+    .lock = OS_UNFAIR_LOCK_INIT,
+    .entries = s_unix_rel_sock_table,
+    .entry_size = sizeof(pt_unix_rel_sock_entry_t),
+    .slot_count = PT_UNIX_REL_SOCK_SLOTS,
+};
 
 #define PT_MITM_PEER_SLOTS 256U
 
 typedef struct {
-    BOOL in_use;
-    int fd;
-    uint64_t sock_ino;
-    uint64_t seq;
+    pt_fd_slot_hdr_t hdr;
     struct sockaddr_storage orig_peer;
     socklen_t orig_len;
 } pt_mitm_peer_entry_t;
+_Static_assert(offsetof(pt_mitm_peer_entry_t, hdr) == 0, "hdr must be first");
 
-static os_unfair_lock s_mitm_peer_lock = OS_UNFAIR_LOCK_INIT;
 static pt_mitm_peer_entry_t s_mitm_peer_table[PT_MITM_PEER_SLOTS];
-static uint64_t s_mitm_peer_seq = 0;
-static _Atomic int s_mitm_peer_tracked_count = 0;
-static _Atomic uint64_t s_mitm_peer_fd_bitmap[4] = {0ULL, 0ULL, 0ULL, 0ULL};
-static _Atomic uint32_t s_mitm_peer_high_count = 0U;
-
-static void pt_mitm_recompute_fd_bitmap_locked(void) {
-    uint64_t bits[4] = {0ULL, 0ULL, 0ULL, 0ULL};
-    uint32_t high = 0U;
-    for (size_t i = 0; i < PT_MITM_PEER_SLOTS; i++) {
-        const pt_mitm_peer_entry_t *e = &s_mitm_peer_table[i];
-        if (e->in_use && e->fd >= 0) {
-            if ((unsigned int)e->fd < 256U) {
-                bits[(unsigned int)e->fd >> 6U] |= (1ULL << ((unsigned int)e->fd & 63U));
-            } else {
-                high++;
-            }
-        }
-    }
-    for (size_t w = 0; w < 4U; w++) {
-        atomic_store_explicit(&s_mitm_peer_fd_bitmap[w], bits[w], memory_order_release);
-    }
-    atomic_store_explicit(&s_mitm_peer_high_count, high, memory_order_release);
-}
+static pt_fd_table_t s_mitm_peer_table_ctl = {
+    .lock = OS_UNFAIR_LOCK_INIT,
+    .entries = s_mitm_peer_table,
+    .entry_size = sizeof(pt_mitm_peer_entry_t),
+    .slot_count = PT_MITM_PEER_SLOTS,
+};
 
 static BOOL s_recent_dns_has_v4 = NO;
 static struct sockaddr_in s_recent_dns_v4;
@@ -271,6 +370,58 @@ static struct in6_addr s_spoofed_local_v6;
 static uint64_t pt_net_monotonic_ns(void);
 static uint64_t pt_unix_sock_ino(int fd);
 
+static inline BOOL pt_ipv4_be_is_loopback(uint32_t addr_be) {
+    return (ntohl(addr_be) & 0xFF000000U) == 0x7F000000U;
+}
+
+static inline BOOL pt_ipv4_be_is_unroutable(uint32_t addr_be, BOOL reject_linklocal) {
+    uint32_t ip = ntohl(addr_be);
+    return ip == 0U ||
+           (ip & 0xFF000000U) == 0x7F000000U ||
+           (reject_linklocal && (ip & 0xFFFF0000U) == 0xA9FE0000U);
+}
+
+static BOOL pt_ipv6_is_loopback(const struct in6_addr *a, BOOL check_v4mapped) {
+    if (IN6_IS_ADDR_LOOPBACK(a)) {
+        return YES;
+    }
+    if (check_v4mapped && IN6_IS_ADDR_V4MAPPED(a)) {
+        uint32_t v4be = 0U;
+        memcpy(&v4be, &a->s6_addr[12], sizeof(v4be));
+        return pt_ipv4_be_is_loopback(v4be);
+    }
+    return NO;
+}
+
+static BOOL pt_ipv6_is_unroutable(const struct in6_addr *a, BOOL reject_linklocal, BOOL check_v4mapped) {
+    if (IN6_IS_ADDR_UNSPECIFIED(a) || IN6_IS_ADDR_LOOPBACK(a) ||
+        (reject_linklocal && IN6_IS_ADDR_LINKLOCAL(a))) {
+        return YES;
+    }
+    if (check_v4mapped && IN6_IS_ADDR_V4MAPPED(a)) {
+        uint32_t v4be = 0U;
+        memcpy(&v4be, &a->s6_addr[12], sizeof(v4be));
+        return pt_ipv4_be_is_unroutable(v4be, reject_linklocal);
+    }
+    return NO;
+}
+
+static void pt_sockaddr_init_v4(struct sockaddr_in *sin, uint32_t addr_be, uint16_t port_host) {
+    memset(sin, 0, sizeof(*sin));
+    sin->sin_len = (uint8_t)sizeof(*sin);
+    sin->sin_family = AF_INET;
+    sin->sin_port = htons(port_host);
+    sin->sin_addr.s_addr = addr_be;
+}
+
+static void pt_sockaddr_init_v6(struct sockaddr_in6 *sin6, const struct in6_addr *addr6, uint16_t port_host) {
+    memset(sin6, 0, sizeof(*sin6));
+    sin6->sin6_len = (uint8_t)sizeof(*sin6);
+    sin6->sin6_family = AF_INET6;
+    sin6->sin6_port = htons(port_host);
+    sin6->sin6_addr = *addr6;
+}
+
 static void pt_mitm_record_recent_dns_from_addrinfo(const struct addrinfo *res) {
     if (res == NULL) {
         return;
@@ -282,15 +433,13 @@ static void pt_mitm_record_recent_dns_from_addrinfo(const struct addrinfo *res) 
     struct sockaddr_in6 v6;
     memset(&v6, 0, sizeof(v6));
     for (const struct addrinfo *cur = res; cur != NULL && (!found_v4 || !found_v6); cur = cur->ai_next) {
-        if (cur->ai_addr == NULL) {
+        if (cur->ai_addr == NULL || ps_is_hidden_proxy_sockaddr(cur->ai_addr, cur->ai_addrlen)) {
             continue;
         }
         if (!found_v4 && cur->ai_family == AF_INET && cur->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
             struct sockaddr_in sin;
             memcpy(&sin, cur->ai_addr, sizeof(sin));
-            uint32_t ip = ntohl(sin.sin_addr.s_addr);
-            if (ip != 0U && (ip & 0xFF000000U) != 0x7F000000U &&
-                !ps_is_hidden_proxy_sockaddr(cur->ai_addr, cur->ai_addrlen)) {
+            if (!pt_ipv4_be_is_unroutable(sin.sin_addr.s_addr, NO)) {
                 sin.sin_len = (uint8_t)sizeof(sin);
                 if (sin.sin_port == 0) {
                     sin.sin_port = htons(443);
@@ -301,9 +450,7 @@ static void pt_mitm_record_recent_dns_from_addrinfo(const struct addrinfo *res) 
         } else if (!found_v6 && cur->ai_family == AF_INET6 && cur->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in6)) {
             struct sockaddr_in6 sin6;
             memcpy(&sin6, cur->ai_addr, sizeof(sin6));
-            if (!IN6_IS_ADDR_UNSPECIFIED(&sin6.sin6_addr) &&
-                !IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr) &&
-                !ps_is_hidden_proxy_sockaddr(cur->ai_addr, cur->ai_addrlen)) {
+            if (!pt_ipv6_is_unroutable(&sin6.sin6_addr, NO, NO)) {
                 sin6.sin6_len = (uint8_t)sizeof(sin6);
                 if (sin6.sin6_port == 0) {
                     sin6.sin6_port = htons(443);
@@ -317,7 +464,7 @@ static void pt_mitm_record_recent_dns_from_addrinfo(const struct addrinfo *res) 
         return;
     }
     uint64_t now_ns = pt_net_monotonic_ns();
-    os_unfair_lock_lock(&s_mitm_peer_lock);
+    os_unfair_lock_lock(&s_mitm_peer_table_ctl.lock);
     if (found_v4) {
         s_recent_dns_v4 = v4;
         s_recent_dns_v4_ns = now_ns;
@@ -328,7 +475,7 @@ static void pt_mitm_record_recent_dns_from_addrinfo(const struct addrinfo *res) 
         s_recent_dns_v6_ns = now_ns;
         s_recent_dns_has_v6 = YES;
     }
-    os_unfair_lock_unlock(&s_mitm_peer_lock);
+    os_unfair_lock_unlock(&s_mitm_peer_table_ctl.lock);
 }
 
 #define PT_NET_DNS_HOST_CACHE_SLOTS 64U
@@ -369,8 +516,7 @@ static void pt_net_cache_dns_addrinfo(const char *hostname, const struct addrinf
         if (fam == AF_INET && cur->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
             struct sockaddr_in sin;
             memcpy(&sin, cur->ai_addr, sizeof(sin));
-            uint32_t ip = ntohl(sin.sin_addr.s_addr);
-            if (ip == 0U || (ip & 0xFF000000U) == 0x7F000000U) {
+            if (pt_ipv4_be_is_unroutable(sin.sin_addr.s_addr, NO)) {
                 continue;
             }
             memcpy(addr_bytes, &sin.sin_addr, 4U);
@@ -378,7 +524,7 @@ static void pt_net_cache_dns_addrinfo(const char *hostname, const struct addrinf
         } else if (fam == AF_INET6 && cur->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in6)) {
             struct sockaddr_in6 sin6;
             memcpy(&sin6, cur->ai_addr, sizeof(sin6));
-            if (IN6_IS_ADDR_UNSPECIFIED(&sin6.sin6_addr) || IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr)) {
+            if (pt_ipv6_is_unroutable(&sin6.sin6_addr, NO, NO)) {
                 continue;
             }
             memcpy(addr_bytes, &sin6.sin6_addr, 16U);
@@ -413,8 +559,7 @@ static void pt_net_cache_dns_addrinfo(const char *hostname, const struct addrinf
     os_unfair_lock_unlock(&s_dns_host_cache_lock);
 }
 
-__attribute__((visibility("hidden")))
-BOOL pt_net_lookup_cached_hostname(const struct sockaddr *sa, socklen_t sa_len, char *out_host, size_t out_cap) {
+static BOOL pt_net_lookup_cached_hostname(const struct sockaddr *sa, socklen_t sa_len, char *out_host, size_t out_cap) {
     if (sa == NULL || out_host == NULL || out_cap == 0U) {
         return NO;
     }
@@ -485,15 +630,13 @@ static void pt_net_emit_direct_socket_flow(int sockfd, const struct sockaddr *sa
         }
         struct sockaddr_in sin;
         memcpy(&sin, sa, sizeof(sin));
-        uint32_t ip = ntohl(sin.sin_addr.s_addr);
-        if (ip == 0U || (ip & 0xFF000000U) == 0x7F000000U) {
+        if (pt_ipv4_be_is_unroutable(sin.sin_addr.s_addr, NO)) {
             return;
         }
         port = ntohs(sin.sin_port);
-        if (!pt_net_lookup_cached_hostname(sa, sa_len, host_buf, sizeof(host_buf))) {
-            if (inet_ntop(AF_INET, &sin.sin_addr, host_buf, (socklen_t)sizeof(host_buf)) == NULL) {
-                return;
-            }
+        if (!pt_net_lookup_cached_hostname(sa, sa_len, host_buf, sizeof(host_buf)) &&
+            inet_ntop(AF_INET, &sin.sin_addr, host_buf, (socklen_t)sizeof(host_buf)) == NULL) {
+            return;
         }
     } else if (sa->sa_family == AF_INET6) {
         if (sa_len < (socklen_t)sizeof(struct sockaddr_in6)) {
@@ -501,22 +644,13 @@ static void pt_net_emit_direct_socket_flow(int sockfd, const struct sockaddr *sa
         }
         struct sockaddr_in6 sin6;
         memcpy(&sin6, sa, sizeof(sin6));
-        if (IN6_IS_ADDR_UNSPECIFIED(&sin6.sin6_addr) || IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr)) {
+        if (pt_ipv6_is_unroutable(&sin6.sin6_addr, NO, YES)) {
             return;
         }
-        if (IN6_IS_ADDR_V4MAPPED(&sin6.sin6_addr)) {
-            uint32_t mapped_be = 0U;
-            memcpy(&mapped_be, &sin6.sin6_addr.s6_addr[12], 4U);
-            uint32_t mapped_ip = ntohl(mapped_be);
-            if (mapped_ip == 0U || (mapped_ip & 0xFF000000U) == 0x7F000000U) {
-                return;
-            }
-        }
         port = ntohs(sin6.sin6_port);
-        if (!pt_net_lookup_cached_hostname(sa, sa_len, host_buf, sizeof(host_buf))) {
-            if (inet_ntop(AF_INET6, &sin6.sin6_addr, host_buf, (socklen_t)sizeof(host_buf)) == NULL) {
-                return;
-            }
+        if (!pt_net_lookup_cached_hostname(sa, sa_len, host_buf, sizeof(host_buf)) &&
+            inet_ntop(AF_INET6, &sin6.sin6_addr, host_buf, (socklen_t)sizeof(host_buf)) == NULL) {
+            return;
         }
     } else {
         return;
@@ -544,40 +678,23 @@ void pt_network_record_mitm_peer(int fd, const struct sockaddr *peer, socklen_t 
         return;
     }
     uint64_t ino = pt_unix_sock_ino(fd);
-    os_unfair_lock_lock(&s_mitm_peer_lock);
-    pt_mitm_peer_entry_t *existing = NULL;
-    pt_mitm_peer_entry_t *free_slot = NULL;
-    pt_mitm_peer_entry_t *oldest_slot = &s_mitm_peer_table[0];
-    for (size_t i = 0; i < PT_MITM_PEER_SLOTS; i++) {
-        pt_mitm_peer_entry_t *e = &s_mitm_peer_table[i];
-        if (!e->in_use) {
-            if (free_slot == NULL) {
-                free_slot = e;
-            }
-            continue;
-        }
-        if (e->fd == fd) {
-            existing = e;
-            break;
-        }
-        if (e->seq < oldest_slot->seq) {
-            oldest_slot = e;
-        }
-    }
-    pt_mitm_peer_entry_t *dst = (existing != NULL) ? existing : ((free_slot != NULL) ? free_slot : oldest_slot);
-    BOOL was_in_use = dst->in_use;
+    os_unfair_lock_lock(&s_mitm_peer_table_ctl.lock);
+    BOOL was_existing = NO;
+    pt_mitm_peer_entry_t *dst = (pt_mitm_peer_entry_t *)pt_fd_table_find_or_alloc_locked(
+        &s_mitm_peer_table_ctl, fd, &was_existing);
+    BOOL was_in_use = dst->hdr.in_use;
     memset(dst, 0, sizeof(*dst));
-    dst->in_use = YES;
-    dst->fd = fd;
-    dst->sock_ino = ino;
-    dst->seq = ++s_mitm_peer_seq;
+    dst->hdr.in_use = YES;
+    dst->hdr.fd = fd;
+    dst->hdr.sock_ino = ino;
+    dst->hdr.seq = ++s_mitm_peer_table_ctl.seq;
     memcpy(&dst->orig_peer, peer, (size_t)len);
     dst->orig_len = len;
     if (!was_in_use) {
-        atomic_fetch_add_explicit(&s_mitm_peer_tracked_count, 1, memory_order_release);
+        atomic_fetch_add_explicit(&s_mitm_peer_table_ctl.tracked_count, 1, memory_order_release);
     }
-    pt_mitm_recompute_fd_bitmap_locked();
-    os_unfair_lock_unlock(&s_mitm_peer_lock);
+    pt_fd_table_recompute_bitmap_locked(&s_mitm_peer_table_ctl);
+    os_unfair_lock_unlock(&s_mitm_peer_table_ctl.lock);
 }
 
 __attribute__((visibility("hidden")))
@@ -598,39 +715,32 @@ BOOL pt_network_get_or_synth_mitm_peer(int fd,
     uint64_t now_ns = pt_net_monotonic_ns();
     const uint64_t kRecentDnsTTLNs = 30000000000ULL;
 
-    os_unfair_lock_lock(&s_mitm_peer_lock);
+    os_unfair_lock_lock(&s_mitm_peer_table_ctl.lock);
     if (family == AF_INET6) {
         if (s_recent_dns_has_v6 &&
             (now_ns == 0 || (now_ns >= s_recent_dns_v6_ns && (now_ns - s_recent_dns_v6_ns) < kRecentDnsTTLNs))) {
             memcpy(&synth, &s_recent_dns_v6, sizeof(s_recent_dns_v6));
             synth_len = (socklen_t)sizeof(struct sockaddr_in6);
         }
-    } else {
-        if (s_recent_dns_has_v4 &&
-            (now_ns == 0 || (now_ns >= s_recent_dns_v4_ns && (now_ns - s_recent_dns_v4_ns) < kRecentDnsTTLNs))) {
-            memcpy(&synth, &s_recent_dns_v4, sizeof(s_recent_dns_v4));
-            synth_len = (socklen_t)sizeof(struct sockaddr_in);
-        }
+    } else if (s_recent_dns_has_v4 &&
+               (now_ns == 0 || (now_ns >= s_recent_dns_v4_ns && (now_ns - s_recent_dns_v4_ns) < kRecentDnsTTLNs))) {
+        memcpy(&synth, &s_recent_dns_v4, sizeof(s_recent_dns_v4));
+        synth_len = (socklen_t)sizeof(struct sockaddr_in);
     }
-    os_unfair_lock_unlock(&s_mitm_peer_lock);
+    os_unfair_lock_unlock(&s_mitm_peer_table_ctl.lock);
 
     if (synth_len == 0) {
         if (family == AF_INET6) {
             struct sockaddr_in6 sin6;
-            memset(&sin6, 0, sizeof(sin6));
-            sin6.sin6_len = (uint8_t)sizeof(sin6);
-            sin6.sin6_family = AF_INET6;
-            sin6.sin6_port = htons(443);
-            (void)inet_pton(AF_INET6, "2620:149:a44::10", &sin6.sin6_addr);
+            struct in6_addr addr6;
+            memset(&addr6, 0, sizeof(addr6));
+            (void)inet_pton(AF_INET6, "2620:149:a44::10", &addr6);
+            pt_sockaddr_init_v6(&sin6, &addr6, 443);
             memcpy(&synth, &sin6, sizeof(sin6));
             synth_len = (socklen_t)sizeof(sin6);
         } else {
             struct sockaddr_in sin;
-            memset(&sin, 0, sizeof(sin));
-            sin.sin_len = (uint8_t)sizeof(sin);
-            sin.sin_family = AF_INET;
-            sin.sin_port = htons(443);
-            sin.sin_addr.s_addr = htonl(0x11FD900AU); // 17.253.144.10
+            pt_sockaddr_init_v4(&sin, htonl(0x11FD900AU), 443); // 17.253.144.10
             memcpy(&synth, &sin, sizeof(sin));
             synth_len = (socklen_t)sizeof(sin);
         }
@@ -687,24 +797,19 @@ BOOL pt_network_get_spoofed_local_ip_for_proxied_socket(int family,
                         (cur->ifa_flags & IFF_LOOPBACK) != 0) {
                         continue;
                     }
-                    if (pass == 0 && strcmp(cur->ifa_name, "en0") != 0) {
-                        continue;
-                    }
-                    if (pass == 1 && pt_is_hidden_network_ifname(cur->ifa_name)) {
+                    if ((pass == 0 && strcmp(cur->ifa_name, "en0") != 0) ||
+                        (pass == 1 && pt_is_hidden_network_ifname(cur->ifa_name))) {
                         continue;
                     }
                     if (!have_v4 && cur->ifa_addr->sa_family == AF_INET) {
                         const struct sockaddr_in *sin = (const struct sockaddr_in *)cur->ifa_addr;
-                        uint32_t ip = ntohl(sin->sin_addr.s_addr);
-                        if (ip != 0U && (ip & 0xFF000000U) != 0x7F000000U && (ip & 0xFFFF0000U) != 0xA9FE0000U) {
+                        if (!pt_ipv4_be_is_unroutable(sin->sin_addr.s_addr, YES)) {
                             v4 = sin->sin_addr;
                             have_v4 = YES;
                         }
                     } else if (!have_v6 && cur->ifa_addr->sa_family == AF_INET6) {
                         const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)cur->ifa_addr;
-                        if (!IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr) &&
-                            !IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr) &&
-                            !IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
+                        if (!pt_ipv6_is_unroutable(&sin6->sin6_addr, YES, NO)) {
                             v6 = sin6->sin6_addr;
                             have_v6 = YES;
                         }
@@ -726,116 +831,40 @@ BOOL pt_network_get_spoofed_local_ip_for_proxied_socket(int family,
 
     memset(out_addr, 0, sizeof(*out_addr));
     if (family == AF_INET6) {
-        struct sockaddr_in6 sin6;
-        memset(&sin6, 0, sizeof(sin6));
-        sin6.sin6_len = (uint8_t)sizeof(sin6);
-        sin6.sin6_family = AF_INET6;
-        if (have_v6) {
-            sin6.sin6_addr = v6;
-        } else {
-            (void)inet_pton(AF_INET6, "fd00::2", &sin6.sin6_addr);
+        struct in6_addr addr6 = v6;
+        if (!have_v6) {
+            memset(&addr6, 0, sizeof(addr6));
+            (void)inet_pton(AF_INET6, "fd00::2", &addr6);
         }
+        struct sockaddr_in6 sin6;
+        pt_sockaddr_init_v6(&sin6, &addr6, 0);
         memcpy(out_addr, &sin6, sizeof(sin6));
         *out_len = (socklen_t)sizeof(sin6);
         return YES;
     }
     struct sockaddr_in sin;
-    memset(&sin, 0, sizeof(sin));
-    sin.sin_len = (uint8_t)sizeof(sin);
-    sin.sin_family = AF_INET;
-    sin.sin_addr.s_addr = have_v4 ? v4.s_addr : htonl(0xC0A80164U); // 192.168.1.100
+    pt_sockaddr_init_v4(&sin, have_v4 ? v4.s_addr : htonl(0xC0A80164U), 0); // 192.168.1.100
     memcpy(out_addr, &sin, sizeof(sin));
     *out_len = (socklen_t)sizeof(sin);
     return YES;
 }
 
-static void pt_mitm_peer_forget_fd(int fd) {
-    if (fd < 0 || atomic_load_explicit(&s_mitm_peer_tracked_count, memory_order_acquire) <= 0) {
-        return;
-    }
-    if ((unsigned int)fd < 256U) {
-        uint64_t word = atomic_load_explicit(&s_mitm_peer_fd_bitmap[(unsigned int)fd >> 6U], memory_order_acquire);
-        if (((word >> ((unsigned int)fd & 63U)) & 1ULL) == 0ULL) {
-            return;
-        }
-    } else if (atomic_load_explicit(&s_mitm_peer_high_count, memory_order_acquire) == 0U) {
-        return;
-    }
-    os_unfair_lock_lock(&s_mitm_peer_lock);
-    BOOL changed = NO;
-    for (size_t i = 0; i < PT_MITM_PEER_SLOTS; i++) {
-        if (s_mitm_peer_table[i].in_use && s_mitm_peer_table[i].fd == fd) {
-            memset(&s_mitm_peer_table[i], 0, sizeof(s_mitm_peer_table[i]));
-            atomic_fetch_sub_explicit(&s_mitm_peer_tracked_count, 1, memory_order_release);
-            changed = YES;
-        }
-    }
-    if (changed) {
-        pt_mitm_recompute_fd_bitmap_locked();
-    }
-    os_unfair_lock_unlock(&s_mitm_peer_lock);
-}
-
-static void pt_mitm_peer_dup_fd(int oldfd, int newfd) {
-    if (oldfd < 0 || newfd < 0 || oldfd == newfd ||
-        atomic_load_explicit(&s_mitm_peer_tracked_count, memory_order_acquire) <= 0) {
-        return;
-    }
-    os_unfair_lock_lock(&s_mitm_peer_lock);
-    pt_mitm_peer_entry_t *src = NULL;
-    pt_mitm_peer_entry_t *stale_new = NULL;
-    pt_mitm_peer_entry_t *free_slot = NULL;
-    pt_mitm_peer_entry_t *oldest_slot = &s_mitm_peer_table[0];
-    for (size_t i = 0; i < PT_MITM_PEER_SLOTS; i++) {
-        pt_mitm_peer_entry_t *e = &s_mitm_peer_table[i];
-        if (!e->in_use) {
-            if (free_slot == NULL) {
-                free_slot = e;
-            }
-            continue;
-        }
-        if (e->fd == oldfd) {
-            src = e;
-        } else if (e->fd == newfd) {
-            stale_new = e;
-        }
-        if (e->seq < oldest_slot->seq) {
-            oldest_slot = e;
-        }
-    }
-    if (src != NULL) {
-        pt_mitm_peer_entry_t *dst = (stale_new != NULL) ? stale_new : ((free_slot != NULL) ? free_slot : oldest_slot);
-        BOOL was_in_use = dst->in_use;
-        *dst = *src;
-        dst->in_use = YES;
-        dst->fd = newfd;
-        dst->seq = ++s_mitm_peer_seq;
-        if (!was_in_use) {
-            atomic_fetch_add_explicit(&s_mitm_peer_tracked_count, 1, memory_order_release);
-        }
-    } else if (stale_new != NULL) {
-        memset(stale_new, 0, sizeof(*stale_new));
-        atomic_fetch_sub_explicit(&s_mitm_peer_tracked_count, 1, memory_order_release);
-    }
-    pt_mitm_recompute_fd_bitmap_locked();
-    os_unfair_lock_unlock(&s_mitm_peer_lock);
-}
-
 __attribute__((visibility("hidden")))
 BOOL pt_network_lookup_mitm_peer(int fd, struct sockaddr_storage *out_addr, socklen_t *out_len) {
     if (fd < 0 || out_addr == NULL || out_len == NULL ||
-        atomic_load_explicit(&s_mitm_peer_tracked_count, memory_order_acquire) <= 0) {
+        atomic_load_explicit(&s_mitm_peer_table_ctl.tracked_count, memory_order_acquire) <= 0) {
         return NO;
     }
     uint64_t ino = pt_unix_sock_ino(fd);
     BOOL found = NO;
-    os_unfair_lock_lock(&s_mitm_peer_lock);
+    os_unfair_lock_lock(&s_mitm_peer_table_ctl.lock);
     for (size_t i = 0; i < PT_MITM_PEER_SLOTS; i++) {
         pt_mitm_peer_entry_t *e = &s_mitm_peer_table[i];
-        if (e->in_use && e->fd == fd) {
-            if (ino != 0 && e->sock_ino != 0 && e->sock_ino != ino) {
+        if (e->hdr.in_use && e->hdr.fd == fd) {
+            if (ino != 0 && e->hdr.sock_ino != 0 && e->hdr.sock_ino != ino) {
                 memset(e, 0, sizeof(*e));
-                atomic_fetch_sub_explicit(&s_mitm_peer_tracked_count, 1, memory_order_release);
+                atomic_fetch_sub_explicit(&s_mitm_peer_table_ctl.tracked_count, 1, memory_order_release);
+                pt_fd_table_recompute_bitmap_locked(&s_mitm_peer_table_ctl);
             } else {
                 *out_addr = e->orig_peer;
                 *out_len = e->orig_len;
@@ -844,7 +873,7 @@ BOOL pt_network_lookup_mitm_peer(int fd, struct sockaddr_storage *out_addr, sock
             break;
         }
     }
-    os_unfair_lock_unlock(&s_mitm_peer_lock);
+    os_unfair_lock_unlock(&s_mitm_peer_table_ctl.lock);
     return found;
 }
 
@@ -855,19 +884,14 @@ static BOOL pt_sockaddr_is_hidden_loopback_peer(const struct sockaddr *sa, sockl
     if (sa->sa_family == AF_INET && sa_len >= (socklen_t)sizeof(struct sockaddr_in)) {
         struct sockaddr_in sin;
         memcpy(&sin, sa, sizeof(sin));
-        return ((ntohl(sin.sin_addr.s_addr) & 0xFF000000U) == 0x7F000000U) &&
+        return pt_ipv4_be_is_loopback(sin.sin_addr.s_addr) &&
                pt_is_hidden_loopback_port(ntohs(sin.sin_port));
     }
     if (sa->sa_family == AF_INET6 && sa_len >= (socklen_t)sizeof(struct sockaddr_in6)) {
         struct sockaddr_in6 sin6;
         memcpy(&sin6, sa, sizeof(sin6));
-        BOOL is_lo = IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr);
-        if (!is_lo && IN6_IS_ADDR_V4MAPPED(&sin6.sin6_addr)) {
-            uint32_t v4be = 0;
-            memcpy(&v4be, &sin6.sin6_addr.s6_addr[12], sizeof(v4be));
-            is_lo = ((ntohl(v4be) & 0xFF000000U) == 0x7F000000U);
-        }
-        return is_lo && pt_is_hidden_loopback_port(ntohs(sin6.sin6_port));
+        return pt_ipv6_is_loopback(&sin6.sin6_addr, YES) &&
+               pt_is_hidden_loopback_port(ntohs(sin6.sin6_port));
     }
     return NO;
 }
@@ -878,35 +902,17 @@ static uint64_t pt_unix_sock_ino(int fd) {
 }
 
 static void pt_unix_record_sock_path(int fd, BOOL is_peer, const char *leaf, const char *reported_path) {
-    if (fd < 0 || reported_path == NULL || reported_path[0] == '\0') {
-        return;
-    }
-    if (strlen(reported_path) >= PT_UNIX_SUN_PATH_CAP) {
+    if (fd < 0 || reported_path == NULL || reported_path[0] == '\0' ||
+        strlen(reported_path) >= PT_UNIX_SUN_PATH_CAP) {
         return;
     }
     uint64_t ino = pt_unix_sock_ino(fd);
-    os_unfair_lock_lock(&s_unix_rel_sock_lock);
-    pt_unix_rel_sock_entry_t *dst = NULL;
-    pt_unix_rel_sock_entry_t *free_slot = NULL;
-    pt_unix_rel_sock_entry_t *oldest_slot = &s_unix_rel_sock_table[0];
-    for (size_t i = 0; i < PT_UNIX_REL_SOCK_SLOTS; i++) {
-        pt_unix_rel_sock_entry_t *e = &s_unix_rel_sock_table[i];
-        if (!e->in_use) {
-            if (free_slot == NULL) {
-                free_slot = e;
-            }
-            continue;
-        }
-        if (e->fd == fd) {
-            dst = e;
-            break;
-        }
-        if (e->seq < oldest_slot->seq) {
-            oldest_slot = e;
-        }
-    }
-    if (dst != NULL) {
-        if (ino != 0 && dst->sock_ino != 0 && dst->sock_ino != ino) {
+    os_unfair_lock_lock(&s_unix_sock_table_ctl.lock);
+    BOOL was_existing = NO;
+    pt_unix_rel_sock_entry_t *dst = (pt_unix_rel_sock_entry_t *)pt_fd_table_find_or_alloc_locked(
+        &s_unix_sock_table_ctl, fd, &was_existing);
+    if (was_existing) {
+        if (ino != 0 && dst->hdr.sock_ino != 0 && dst->hdr.sock_ino != ino) {
             dst->has_local = NO;
             dst->has_peer = NO;
             dst->leaf[0] = '\0';
@@ -914,16 +920,15 @@ static void pt_unix_record_sock_path(int fd, BOOL is_peer, const char *leaf, con
             dst->peer_path[0] = '\0';
         }
     } else {
-        dst = (free_slot != NULL) ? free_slot : oldest_slot;
-        if (!dst->in_use) {
-            atomic_fetch_add_explicit(&s_unix_sock_tracked_count, 1, memory_order_release);
+        if (!dst->hdr.in_use) {
+            atomic_fetch_add_explicit(&s_unix_sock_table_ctl.tracked_count, 1, memory_order_release);
         }
         memset(dst, 0, sizeof(*dst));
-        dst->in_use = YES;
-        dst->fd = fd;
+        dst->hdr.in_use = YES;
+        dst->hdr.fd = fd;
     }
-    dst->sock_ino = ino;
-    dst->seq = ++s_unix_rel_sock_seq;
+    dst->hdr.sock_ino = ino;
+    dst->hdr.seq = ++s_unix_sock_table_ctl.seq;
     if (leaf != NULL && leaf[0] != '\0') {
         strlcpy(dst->leaf, leaf, sizeof(dst->leaf));
     }
@@ -934,8 +939,8 @@ static void pt_unix_record_sock_path(int fd, BOOL is_peer, const char *leaf, con
         dst->has_local = YES;
         strlcpy(dst->local_path, reported_path, sizeof(dst->local_path));
     }
-    pt_unix_recompute_fd_bitmap_locked();
-    os_unfair_lock_unlock(&s_unix_rel_sock_lock);
+    pt_fd_table_recompute_bitmap_locked(&s_unix_sock_table_ctl);
+    os_unfair_lock_unlock(&s_unix_sock_table_ctl.lock);
 }
 
 static void pt_unix_copy_local_for_accept(int listen_fd, int client_fd) {
@@ -943,24 +948,22 @@ static void pt_unix_copy_local_for_accept(int listen_fd, int client_fd) {
         return;
     }
     uint64_t listen_ino = pt_unix_sock_ino(listen_fd);
-    char leaf_buf[PT_UNIX_SUN_PATH_CAP];
-    char local_buf[PT_UNIX_SUN_PATH_CAP];
-    leaf_buf[0] = '\0';
-    local_buf[0] = '\0';
+    char leaf_buf[PT_UNIX_SUN_PATH_CAP] = {0};
+    char local_buf[PT_UNIX_SUN_PATH_CAP] = {0};
     BOOL found = NO;
 
-    os_unfair_lock_lock(&s_unix_rel_sock_lock);
+    os_unfair_lock_lock(&s_unix_sock_table_ctl.lock);
     const pt_unix_rel_sock_entry_t *best = NULL;
     for (size_t i = 0; i < PT_UNIX_REL_SOCK_SLOTS; i++) {
         const pt_unix_rel_sock_entry_t *e = &s_unix_rel_sock_table[i];
-        if (!e->in_use || !e->has_local || e->local_path[0] == '\0') {
+        if (!e->hdr.in_use || !e->has_local || e->local_path[0] == '\0') {
             continue;
         }
-        if (e->fd == listen_fd && (listen_ino == 0 || e->sock_ino == 0 || e->sock_ino == listen_ino)) {
+        if (e->hdr.fd == listen_fd && (listen_ino == 0 || e->hdr.sock_ino == 0 || e->hdr.sock_ino == listen_ino)) {
             best = e;
             break;
         }
-        if (listen_ino != 0 && e->sock_ino == listen_ino && (best == NULL || e->seq > best->seq)) {
+        if (listen_ino != 0 && e->hdr.sock_ino == listen_ino && (best == NULL || e->hdr.seq > best->hdr.seq)) {
             best = e;
         }
     }
@@ -969,39 +972,11 @@ static void pt_unix_copy_local_for_accept(int listen_fd, int client_fd) {
         strlcpy(local_buf, best->local_path, sizeof(local_buf));
         found = YES;
     }
-    os_unfair_lock_unlock(&s_unix_rel_sock_lock);
+    os_unfair_lock_unlock(&s_unix_sock_table_ctl.lock);
 
     if (found) {
         pt_unix_record_sock_path(client_fd, NO, leaf_buf, local_buf);
     }
-}
-
-static void pt_unix_forget_fd(int fd) {
-    if (fd < 0) {
-        return;
-    }
-    if ((unsigned int)fd < 256U) {
-        uint64_t word = atomic_load_explicit(&s_unix_sock_fd_bitmap[(unsigned int)fd >> 6U], memory_order_acquire);
-        if (((word >> ((unsigned int)fd & 63U)) & 1ULL) == 0ULL) {
-            return;
-        }
-    } else if (atomic_load_explicit(&s_unix_sock_high_count, memory_order_acquire) == 0U) {
-        return;
-    }
-    os_unfair_lock_lock(&s_unix_rel_sock_lock);
-    BOOL changed = NO;
-    for (size_t i = 0; i < PT_UNIX_REL_SOCK_SLOTS; i++) {
-        pt_unix_rel_sock_entry_t *e = &s_unix_rel_sock_table[i];
-        if (e->in_use && e->fd == fd) {
-            memset(e, 0, sizeof(*e));
-            atomic_fetch_sub_explicit(&s_unix_sock_tracked_count, 1, memory_order_release);
-            changed = YES;
-        }
-    }
-    if (changed) {
-        pt_unix_recompute_fd_bitmap_locked();
-    }
-    os_unfair_lock_unlock(&s_unix_rel_sock_lock);
 }
 
 __attribute__((visibility("hidden")))
@@ -1009,53 +984,8 @@ void pt_network_notify_fd_dup(int oldfd, int newfd) {
     if (oldfd < 0 || newfd < 0 || oldfd == newfd) {
         return;
     }
-    pt_mitm_peer_dup_fd(oldfd, newfd);
-    if (atomic_load_explicit(&s_unix_sock_tracked_count, memory_order_acquire) <= 0) {
-        return;
-    }
-    os_unfair_lock_lock(&s_unix_rel_sock_lock);
-    const pt_unix_rel_sock_entry_t *src = NULL;
-    pt_unix_rel_sock_entry_t *stale_new = NULL;
-    pt_unix_rel_sock_entry_t *free_slot = NULL;
-    pt_unix_rel_sock_entry_t *oldest_slot = &s_unix_rel_sock_table[0];
-    for (size_t i = 0; i < PT_UNIX_REL_SOCK_SLOTS; i++) {
-        pt_unix_rel_sock_entry_t *e = &s_unix_rel_sock_table[i];
-        if (!e->in_use) {
-            if (free_slot == NULL) {
-                free_slot = e;
-            }
-            continue;
-        }
-        if (e->fd == oldfd && src == NULL) {
-            src = e;
-        }
-        if (e->fd == newfd && stale_new == NULL) {
-            stale_new = e;
-        }
-        if (e->seq < oldest_slot->seq) {
-            oldest_slot = e;
-        }
-    }
-    if (src == NULL) {
-        if (stale_new != NULL) {
-            memset(stale_new, 0, sizeof(*stale_new));
-            atomic_fetch_sub_explicit(&s_unix_sock_tracked_count, 1, memory_order_release);
-            pt_unix_recompute_fd_bitmap_locked();
-        }
-        os_unfair_lock_unlock(&s_unix_rel_sock_lock);
-        return;
-    }
-    pt_unix_rel_sock_entry_t copy = *src;
-    pt_unix_rel_sock_entry_t *dst = (stale_new != NULL) ? stale_new : ((free_slot != NULL) ? free_slot : oldest_slot);
-    if (!dst->in_use) {
-        atomic_fetch_add_explicit(&s_unix_sock_tracked_count, 1, memory_order_release);
-    }
-    *dst = copy;
-    dst->in_use = YES;
-    dst->fd = newfd;
-    dst->seq = ++s_unix_rel_sock_seq;
-    pt_unix_recompute_fd_bitmap_locked();
-    os_unfair_lock_unlock(&s_unix_rel_sock_lock);
+    pt_fd_table_dup_fd(&s_mitm_peer_table_ctl, oldfd, newfd);
+    pt_fd_table_dup_fd(&s_unix_sock_table_ctl, oldfd, newfd);
 }
 
 static BOOL pt_unix_lookup_sock_path(int fd,
@@ -1068,15 +998,15 @@ static BOOL pt_unix_lookup_sock_path(int fd,
     }
     uint64_t ino = pt_unix_sock_ino(fd);
     BOOL found = NO;
-    os_unfair_lock_lock(&s_unix_rel_sock_lock);
+    os_unfair_lock_lock(&s_unix_sock_table_ctl.lock);
     const pt_unix_rel_sock_entry_t *matched = NULL;
     if (fd >= 0) {
         for (size_t i = 0; i < PT_UNIX_REL_SOCK_SLOTS; i++) {
             const pt_unix_rel_sock_entry_t *e = &s_unix_rel_sock_table[i];
-            if (!e->in_use || e->fd != fd) {
+            if (!e->hdr.in_use || e->hdr.fd != fd) {
                 continue;
             }
-            if (ino != 0 && e->sock_ino != 0 && e->sock_ino != ino) {
+            if (ino != 0 && e->hdr.sock_ino != 0 && e->hdr.sock_ino != ino) {
                 continue;
             }
             if (is_peer ? e->has_peer : e->has_local) {
@@ -1088,10 +1018,10 @@ static BOOL pt_unix_lookup_sock_path(int fd,
     if (matched == NULL && ino != 0) {
         for (size_t i = 0; i < PT_UNIX_REL_SOCK_SLOTS; i++) {
             const pt_unix_rel_sock_entry_t *e = &s_unix_rel_sock_table[i];
-            if (!e->in_use || e->sock_ino != ino || !(is_peer ? e->has_peer : e->has_local)) {
+            if (!e->hdr.in_use || e->hdr.sock_ino != ino || !(is_peer ? e->has_peer : e->has_local)) {
                 continue;
             }
-            if (matched == NULL || e->seq > matched->seq) {
+            if (matched == NULL || e->hdr.seq > matched->hdr.seq) {
                 matched = e;
             }
         }
@@ -1101,17 +1031,12 @@ static BOOL pt_unix_lookup_sock_path(int fd,
         const char *leaf = raw_kernel_path + 2;
         for (size_t i = 0; i < PT_UNIX_REL_SOCK_SLOTS; i++) {
             const pt_unix_rel_sock_entry_t *e = &s_unix_rel_sock_table[i];
-            if (!e->in_use || e->leaf[0] == '\0' || strcmp(e->leaf, leaf) != 0) {
+            if (!e->hdr.in_use || e->leaf[0] == '\0' || strcmp(e->leaf, leaf) != 0) {
                 continue;
             }
-            if ((is_peer && e->has_peer) || (!is_peer && e->has_local)) {
-                if (matched == NULL || e->seq > matched->seq) {
-                    matched = e;
-                }
-            } else if (is_peer && e->has_local) {
-                if (matched == NULL || e->seq > matched->seq) {
-                    matched = e;
-                }
+            if (((is_peer && (e->has_peer || e->has_local)) || (!is_peer && e->has_local)) &&
+                (matched == NULL || e->hdr.seq > matched->hdr.seq)) {
+                matched = e;
             }
         }
     }
@@ -1126,7 +1051,7 @@ static BOOL pt_unix_lookup_sock_path(int fd,
             found = YES;
         }
     }
-    os_unfair_lock_unlock(&s_unix_rel_sock_lock);
+    os_unfair_lock_unlock(&s_unix_sock_table_ctl.lock);
     return found;
 }
 
@@ -1204,6 +1129,14 @@ static BOOL pt_normalize_relative_path(const char *src, char *dst, size_t dst_si
     return YES;
 }
 
+static void pt_unix_guard_init(pt_unix_fchdir_guard_t *out_guard) {
+    if (out_guard != NULL) {
+        memset(out_guard, 0, sizeof(*out_guard));
+        out_guard->dirfd = -1;
+        out_guard->saved_fd = -1;
+    }
+}
+
 static int pt_prepare_unix_sockaddr(const struct sockaddr *address,
                                     socklen_t address_len,
                                     const void *caller,
@@ -1214,12 +1147,7 @@ static int pt_prepare_unix_sockaddr(const struct sockaddr *address,
                                     size_t out_leaf_cap,
                                     char *out_virt,
                                     size_t out_virt_cap) {
-    if (out_guard != NULL) {
-        out_guard->active = NO;
-        out_guard->dirfd = -1;
-        out_guard->saved_fd = -1;
-        out_guard->fn_pthread_fchdir = NULL;
-    }
+    pt_unix_guard_init(out_guard);
     if (out_leaf != NULL && out_leaf_cap > 0) {
         out_leaf[0] = '\0';
     }
@@ -1437,6 +1365,12 @@ static void pt_end_unix_fchdir(pt_unix_fchdir_guard_t *guard) {
     errno = saved_errno;
 }
 
+static void pt_unix_clear_sensitive_sockaddr(struct sockaddr_un *un, socklen_t *address_len, size_t avail) {
+    memset(un->sun_path, 0, avail);
+    un->sun_len = (unsigned char)offsetof(struct sockaddr_un, sun_path);
+    *address_len = (socklen_t)offsetof(struct sockaddr_un, sun_path);
+}
+
 static void pt_virtualize_unix_sockaddr_out(int socket_fd,
                                             BOOL is_peer,
                                             struct sockaddr *address,
@@ -1471,16 +1405,12 @@ static void pt_virtualize_unix_sockaddr_out(int socket_fd,
     }
     if (virt == NULL || strcmp(virt, raw_path) == 0) {
         if (pt_is_sensitive_unix_socket_path(raw_path, caller)) {
-            memset(un->sun_path, 0, avail);
-            un->sun_len = (unsigned char)offsetof(struct sockaddr_un, sun_path);
-            *address_len = (socklen_t)offsetof(struct sockaddr_un, sun_path);
+            pt_unix_clear_sensitive_sockaddr(un, address_len, avail);
         }
         return;
     }
     if (pt_is_sensitive_unix_socket_path(virt, caller)) {
-        memset(un->sun_path, 0, avail);
-        un->sun_len = (unsigned char)offsetof(struct sockaddr_un, sun_path);
-        *address_len = (socklen_t)offsetof(struct sockaddr_un, sun_path);
+        pt_unix_clear_sensitive_sockaddr(un, address_len, avail);
         return;
     }
     size_t vlen = strlen(virt);
@@ -1544,7 +1474,7 @@ static void pt_rewrite_loopback_local_sockaddr_in_place(struct sockaddr *address
     if (address->sa_family == AF_INET && len >= (socklen_t)sizeof(struct sockaddr_in)) {
         struct sockaddr_in sin;
         memcpy(&sin, address, sizeof(sin));
-        if ((ntohl(sin.sin_addr.s_addr) & 0xFF000000U) == 0x7F000000U) {
+        if (pt_ipv4_be_is_loopback(sin.sin_addr.s_addr)) {
             struct sockaddr_storage local_ss;
             socklen_t local_len = 0;
             if (pt_network_get_spoofed_local_ip_for_proxied_socket(AF_INET, &local_ss, &local_len) &&
@@ -1558,13 +1488,7 @@ static void pt_rewrite_loopback_local_sockaddr_in_place(struct sockaddr *address
     } else if (address->sa_family == AF_INET6 && len >= (socklen_t)sizeof(struct sockaddr_in6)) {
         struct sockaddr_in6 sin6;
         memcpy(&sin6, address, sizeof(sin6));
-        BOOL is_lo = IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr);
-        if (!is_lo && IN6_IS_ADDR_V4MAPPED(&sin6.sin6_addr)) {
-            uint32_t v4be = 0;
-            memcpy(&v4be, &sin6.sin6_addr.s6_addr[12], sizeof(v4be));
-            is_lo = ((ntohl(v4be) & 0xFF000000U) == 0x7F000000U);
-        }
-        if (is_lo) {
+        if (pt_ipv6_is_loopback(&sin6.sin6_addr, YES)) {
             struct sockaddr_storage local_ss;
             socklen_t local_len = 0;
             if (pt_network_get_spoofed_local_ip_for_proxied_socket(AF_INET6, &local_ss, &local_len) &&
@@ -1576,6 +1500,14 @@ static void pt_rewrite_loopback_local_sockaddr_in_place(struct sockaddr *address
             }
         }
     }
+}
+
+static inline BOOL pt_hidden_fd_denied(int fd, const void *caller) {
+    if (pt_is_hidden_fd(fd) && !ps_is_effective_system_or_playtools_caller(caller)) {
+        errno = EBADF;
+        return YES;
+    }
+    return NO;
 }
 
 static void pt_maybe_track_proxied_connect(int socket, const struct sockaddr *addr, socklen_t addr_len) {
@@ -1598,8 +1530,7 @@ int pt_network_bind_with_caller(int socket,
                                 socklen_t address_len,
                                 int raw_syscall_num,
                                 const void *caller) {
-    if (pt_is_hidden_fd(socket) && !ps_is_effective_system_or_playtools_caller(caller)) {
-        errno = EBADF;
+    if (pt_hidden_fd_denied(socket, caller)) {
         return -1;
     }
     struct sockaddr_un mapped;
@@ -1640,8 +1571,7 @@ static int pt_network_connect_impl(int socket,
                                    int raw_syscall_num,
                                    BOOL nocancel,
                                    const void *caller) {
-    if (pt_is_hidden_fd(socket) && !ps_is_effective_system_or_playtools_caller(caller)) {
-        errno = EBADF;
+    if (pt_hidden_fd_denied(socket, caller)) {
         return -1;
     }
     struct sockaddr_un mapped;
@@ -1680,23 +1610,6 @@ static int pt_network_connect_impl(int socket,
 }
 
 __attribute__((visibility("hidden")))
-int pt_network_connect_with_caller(int socket,
-                                   const struct sockaddr *address,
-                                   socklen_t address_len,
-                                   int raw_syscall_num,
-                                   const void *caller) {
-    return pt_network_connect_impl(socket, address, address_len, raw_syscall_num, NO, caller);
-}
-
-static int pt_connect(int socket, const struct sockaddr *address, socklen_t address_len) {
-    return pt_network_connect_impl(socket, address, address_len, -1, NO, __builtin_return_address(0));
-}
-
-static int pt_connect_nocancel(int socket, const struct sockaddr *address, socklen_t address_len) {
-    return pt_network_connect_impl(socket, address, address_len, -1, YES, __builtin_return_address(0));
-}
-
-__attribute__((visibility("hidden")))
 int pt_network_connectx_with_caller(int socket,
                                     const sa_endpoints_t *endpoints,
                                     sae_associd_t associd,
@@ -1707,25 +1620,20 @@ int pt_network_connectx_with_caller(int socket,
                                     sae_connid_t *connid,
                                     int raw_syscall_num,
                                     const void *caller) {
-    if (pt_is_hidden_fd(socket) && !ps_is_effective_system_or_playtools_caller(caller)) {
-        errno = EBADF;
+    if (pt_hidden_fd_denied(socket, caller)) {
         return -1;
     }
     struct sockaddr_un dst_mapped;
     socklen_t dst_mapped_len = 0;
     pt_unix_fchdir_guard_t dst_guard;
-    memset(&dst_guard, 0, sizeof(dst_guard));
-    dst_guard.dirfd = -1;
-    dst_guard.saved_fd = -1;
+    pt_unix_guard_init(&dst_guard);
     char dst_leaf[sizeof(dst_mapped.sun_path)] = {0};
     char dst_virt[sizeof(dst_mapped.sun_path)] = {0};
 
     struct sockaddr_un src_mapped;
     socklen_t src_mapped_len = 0;
     pt_unix_fchdir_guard_t src_guard;
-    memset(&src_guard, 0, sizeof(src_guard));
-    src_guard.dirfd = -1;
-    src_guard.saved_fd = -1;
+    pt_unix_guard_init(&src_guard);
     char src_leaf[sizeof(src_mapped.sun_path)] = {0};
     char src_virt[sizeof(src_mapped.sun_path)] = {0};
 
@@ -1733,12 +1641,11 @@ int pt_network_connectx_with_caller(int socket,
     const sa_endpoints_t *use_ep = endpoints;
     if (endpoints != NULL) {
         local_ep = *endpoints;
-        int dst_prep = 0;
         if (endpoints->sae_dstaddr != NULL && endpoints->sae_dstaddrlen > 0) {
             dst_mapped_len = endpoints->sae_dstaddrlen;
-            dst_prep = pt_prepare_unix_sockaddr(endpoints->sae_dstaddr, endpoints->sae_dstaddrlen, caller,
-                                                &dst_mapped, &dst_mapped_len, &dst_guard,
-                                                dst_leaf, sizeof(dst_leaf), dst_virt, sizeof(dst_virt));
+            int dst_prep = pt_prepare_unix_sockaddr(endpoints->sae_dstaddr, endpoints->sae_dstaddrlen, caller,
+                                                    &dst_mapped, &dst_mapped_len, &dst_guard,
+                                                    dst_leaf, sizeof(dst_leaf), dst_virt, sizeof(dst_virt));
             if (dst_prep < 0) {
                 return -1;
             }
@@ -1748,13 +1655,12 @@ int pt_network_connectx_with_caller(int socket,
                 use_ep = &local_ep;
             }
         }
-        int src_prep = 0;
         if (endpoints->sae_srcaddr != NULL && endpoints->sae_srcaddrlen > 0) {
             src_mapped_len = endpoints->sae_srcaddrlen;
-            src_prep = pt_prepare_unix_sockaddr(endpoints->sae_srcaddr, endpoints->sae_srcaddrlen, caller,
-                                                &src_mapped, &src_mapped_len,
-                                                dst_guard.active ? NULL : &src_guard,
-                                                src_leaf, sizeof(src_leaf), src_virt, sizeof(src_virt));
+            int src_prep = pt_prepare_unix_sockaddr(endpoints->sae_srcaddr, endpoints->sae_srcaddrlen, caller,
+                                                    &src_mapped, &src_mapped_len,
+                                                    dst_guard.active ? NULL : &src_guard,
+                                                    src_leaf, sizeof(src_leaf), src_virt, sizeof(src_virt));
             if (src_prep < 0) {
                 int saved_err = errno;
                 pt_end_unix_fchdir(&dst_guard);
@@ -1771,14 +1677,8 @@ int pt_network_connectx_with_caller(int socket,
 
     int ret = (raw_syscall_num >= 0)
         ? (int)pt_orig_syscall(raw_syscall_num,
-                               (uintptr_t)socket,
-                               (uintptr_t)use_ep,
-                               (uintptr_t)associd,
-                               (uintptr_t)flags,
-                               (uintptr_t)iov,
-                               (uintptr_t)iovcnt,
-                               (uintptr_t)len,
-                               (uintptr_t)connid)
+                               (uintptr_t)socket, (uintptr_t)use_ep, (uintptr_t)associd, (uintptr_t)flags,
+                               (uintptr_t)iov, (uintptr_t)iovcnt, (uintptr_t)len, (uintptr_t)connid)
         : connectx(socket, use_ep, associd, flags, iov, iovcnt, len, connid);
     int saved_err = errno;
     pt_end_unix_fchdir(&src_guard);
@@ -1814,6 +1714,12 @@ extern int pt_orig_accept_nocancel(int, struct sockaddr *, socklen_t *)
     __asm__("_accept$NOCANCEL") __attribute__((weak_import));
 extern ssize_t pt_orig_sendto_nocancel(int, const void *, size_t, int, const struct sockaddr *, socklen_t)
     __asm__("_sendto$NOCANCEL") __attribute__((weak_import));
+extern ssize_t pt_orig_sendmsg_nocancel(int, const struct msghdr *, int)
+    __asm__("_sendmsg$NOCANCEL") __attribute__((weak_import));
+extern ssize_t pt_orig_recvfrom_nocancel(int, void *, size_t, int, struct sockaddr *, socklen_t *)
+    __asm__("_recvfrom$NOCANCEL") __attribute__((weak_import));
+extern ssize_t pt_orig_recvmsg_nocancel(int, struct msghdr *, int)
+    __asm__("_recvmsg$NOCANCEL") __attribute__((weak_import));
 
 static int pt_network_accept_impl(int socket,
                                   struct sockaddr * __restrict address,
@@ -1821,8 +1727,7 @@ static int pt_network_accept_impl(int socket,
                                   int raw_syscall_num,
                                   BOOL nocancel,
                                   const void *caller) {
-    if (pt_is_hidden_fd(socket) && !ps_is_effective_system_or_playtools_caller(caller)) {
-        errno = EBADF;
+    if (pt_hidden_fd_denied(socket, caller)) {
         return -1;
     }
     socklen_t caller_cap = (address_len != NULL) ? *address_len : 0;
@@ -1843,23 +1748,6 @@ static int pt_network_accept_impl(int socket,
     return ret;
 }
 
-__attribute__((visibility("hidden")))
-int pt_network_accept_with_caller(int socket,
-                                  struct sockaddr * __restrict address,
-                                  socklen_t * __restrict address_len,
-                                  int raw_syscall_num,
-                                  const void *caller) {
-    return pt_network_accept_impl(socket, address, address_len, raw_syscall_num, NO, caller);
-}
-
-static int pt_accept(int socket, struct sockaddr * __restrict address, socklen_t * __restrict address_len) {
-    return pt_network_accept_impl(socket, address, address_len, -1, NO, __builtin_return_address(0));
-}
-
-static int pt_accept_nocancel(int socket, struct sockaddr * __restrict address, socklen_t * __restrict address_len) {
-    return pt_network_accept_impl(socket, address, address_len, -1, YES, __builtin_return_address(0));
-}
-
 static ssize_t pt_network_sendto_impl(int socket,
                                       const void *buffer,
                                       size_t length,
@@ -1869,8 +1757,7 @@ static ssize_t pt_network_sendto_impl(int socket,
                                       int raw_syscall_num,
                                       BOOL nocancel,
                                       const void *caller) {
-    if (pt_is_hidden_fd(socket) && !ps_is_effective_system_or_playtools_caller(caller)) {
-        errno = EBADF;
+    if (pt_hidden_fd_denied(socket, caller)) {
         return -1;
     }
     struct sockaddr_un mapped;
@@ -1898,40 +1785,6 @@ static ssize_t pt_network_sendto_impl(int socket,
     return ret;
 }
 
-__attribute__((visibility("hidden")))
-ssize_t pt_network_sendto_with_caller(int socket,
-                                      const void *buffer,
-                                      size_t length,
-                                      int flags,
-                                      const struct sockaddr *dest_addr,
-                                      socklen_t dest_len,
-                                      int raw_syscall_num,
-                                      const void *caller) {
-    return pt_network_sendto_impl(socket, buffer, length, flags, dest_addr, dest_len, raw_syscall_num, NO, caller);
-}
-
-static ssize_t pt_sendto(int socket,
-                         const void *buffer,
-                         size_t length,
-                         int flags,
-                         const struct sockaddr *dest_addr,
-                         socklen_t dest_len) {
-    return pt_network_sendto_impl(socket, buffer, length, flags, dest_addr, dest_len, -1, NO, __builtin_return_address(0));
-}
-
-static ssize_t pt_sendto_nocancel(int socket,
-                                  const void *buffer,
-                                  size_t length,
-                                  int flags,
-                                  const struct sockaddr *dest_addr,
-                                  socklen_t dest_len) {
-    return pt_network_sendto_impl(socket, buffer, length, flags, dest_addr, dest_len, -1, YES, __builtin_return_address(0));
-}
-
-extern ssize_t pt_orig_sendmsg_nocancel(int, const struct msghdr *, int) __asm__("_sendmsg$NOCANCEL") __attribute__((weak_import));
-extern ssize_t pt_orig_recvfrom_nocancel(int, void *, size_t, int, struct sockaddr *, socklen_t *) __asm__("_recvfrom$NOCANCEL") __attribute__((weak_import));
-extern ssize_t pt_orig_recvmsg_nocancel(int, struct msghdr *, int) __asm__("_recvmsg$NOCANCEL") __attribute__((weak_import));
-
 static ssize_t pt_network_sendmsg_impl(int socket,
                                        const struct msghdr *message,
                                        int flags,
@@ -1946,20 +1799,14 @@ static ssize_t pt_network_sendmsg_impl(int socket,
     struct sockaddr_un mapped;
     socklen_t mapped_len = 0;
     pt_unix_fchdir_guard_t guard;
-    memset(&guard, 0, sizeof(guard));
-    guard.dirfd = -1;
-    guard.saved_fd = -1;
+    pt_unix_guard_init(&guard);
     struct msghdr local_msg;
     const struct msghdr *use_msg = message;
     if (message != NULL && message->msg_name != NULL && message->msg_namelen > 0) {
         mapped_len = message->msg_namelen;
         int prep = pt_prepare_unix_sockaddr((const struct sockaddr *)message->msg_name,
-                                            message->msg_namelen,
-                                            caller,
-                                            &mapped,
-                                            &mapped_len,
-                                            &guard,
-                                            NULL, 0, NULL, 0);
+                                            message->msg_namelen, caller,
+                                            &mapped, &mapped_len, &guard, NULL, 0, NULL, 0);
         if (prep < 0) {
             return -1;
         }
@@ -1984,23 +1831,6 @@ static ssize_t pt_network_sendmsg_impl(int socket,
     return ret;
 }
 
-__attribute__((visibility("hidden")))
-ssize_t pt_network_sendmsg_with_caller(int socket,
-                                       const struct msghdr *message,
-                                       int flags,
-                                       int raw_syscall_num,
-                                       const void *caller) {
-    return pt_network_sendmsg_impl(socket, message, flags, raw_syscall_num, NO, caller);
-}
-
-static ssize_t pt_sendmsg(int socket, const struct msghdr *message, int flags) {
-    return pt_network_sendmsg_impl(socket, message, flags, -1, NO, __builtin_return_address(0));
-}
-
-static ssize_t pt_sendmsg_nocancel(int socket, const struct msghdr *message, int flags) {
-    return pt_network_sendmsg_impl(socket, message, flags, -1, YES, __builtin_return_address(0));
-}
-
 static ssize_t pt_network_recvfrom_impl(int socket,
                                         void * __restrict buffer,
                                         size_t length,
@@ -2010,21 +1840,15 @@ static ssize_t pt_network_recvfrom_impl(int socket,
                                         int raw_syscall_num,
                                         BOOL nocancel,
                                         const void *caller) {
-    if (pt_is_hidden_fd(socket) && !ps_is_effective_system_or_playtools_caller(caller)) {
-        errno = EBADF;
+    if (pt_hidden_fd_denied(socket, caller)) {
         return -1;
     }
     socklen_t caller_cap = (address_len != NULL) ? *address_len : 0;
     ssize_t ret;
     if (raw_syscall_num >= 0) {
         ret = (ssize_t)pt_orig_syscall(raw_syscall_num,
-                                       (uintptr_t)socket,
-                                       (uintptr_t)buffer,
-                                       (uintptr_t)length,
-                                       (uintptr_t)flags,
-                                       (uintptr_t)address,
-                                       (uintptr_t)address_len,
-                                       0, 0);
+                                       (uintptr_t)socket, (uintptr_t)buffer, (uintptr_t)length,
+                                       (uintptr_t)flags, (uintptr_t)address, (uintptr_t)address_len, 0, 0);
     } else if (nocancel && &pt_orig_recvfrom_nocancel != NULL) {
         ret = pt_orig_recvfrom_nocancel(socket, buffer, length, flags, address, address_len);
     } else {
@@ -2036,44 +1860,13 @@ static ssize_t pt_network_recvfrom_impl(int socket,
     return ret;
 }
 
-__attribute__((visibility("hidden")))
-ssize_t pt_network_recvfrom_with_caller(int socket,
-                                        void * __restrict buffer,
-                                        size_t length,
-                                        int flags,
-                                        struct sockaddr * __restrict address,
-                                        socklen_t * __restrict address_len,
-                                        int raw_syscall_num,
-                                        const void *caller) {
-    return pt_network_recvfrom_impl(socket, buffer, length, flags, address, address_len, raw_syscall_num, NO, caller);
-}
-
-static ssize_t pt_recvfrom(int socket,
-                           void * __restrict buffer,
-                           size_t length,
-                           int flags,
-                           struct sockaddr * __restrict address,
-                           socklen_t * __restrict address_len) {
-    return pt_network_recvfrom_impl(socket, buffer, length, flags, address, address_len, -1, NO, __builtin_return_address(0));
-}
-
-static ssize_t pt_recvfrom_nocancel(int socket,
-                                    void * __restrict buffer,
-                                    size_t length,
-                                    int flags,
-                                    struct sockaddr * __restrict address,
-                                    socklen_t * __restrict address_len) {
-    return pt_network_recvfrom_impl(socket, buffer, length, flags, address, address_len, -1, YES, __builtin_return_address(0));
-}
-
 static ssize_t pt_network_recvmsg_impl(int socket,
                                        struct msghdr *message,
                                        int flags,
                                        int raw_syscall_num,
                                        BOOL nocancel,
                                        const void *caller) {
-    if (pt_is_hidden_fd(socket) && !ps_is_effective_system_or_playtools_caller(caller)) {
-        errno = EBADF;
+    if (pt_hidden_fd_denied(socket, caller)) {
         return -1;
     }
     socklen_t caller_cap = (message != NULL && message->msg_name != NULL) ? message->msg_namelen : 0;
@@ -2086,32 +1879,46 @@ static ssize_t pt_network_recvmsg_impl(int socket,
         ret = recvmsg(socket, message, flags);
     }
     if (ret >= 0 && message != NULL && message->msg_name != NULL && message->msg_namelen > 0) {
-        pt_virtualize_unix_sockaddr_out(socket,
-                                        YES,
+        pt_virtualize_unix_sockaddr_out(socket, YES,
                                         (struct sockaddr *)message->msg_name,
-                                        &message->msg_namelen,
-                                        caller_cap,
-                                        caller);
+                                        &message->msg_namelen, caller_cap, caller);
     }
     return ret;
 }
 
-__attribute__((visibility("hidden")))
-ssize_t pt_network_recvmsg_with_caller(int socket,
-                                       struct msghdr *message,
-                                       int flags,
-                                       int raw_syscall_num,
-                                       const void *caller) {
-    return pt_network_recvmsg_impl(socket, message, flags, raw_syscall_num, NO, caller);
-}
+#define PT_NET_WRAPPER_TRIPLET(retType, name, protoParams, implCallArgs) \
+    __attribute__((visibility("hidden"))) \
+    retType pt_network_##name##_with_caller(protoParams, int raw_syscall_num, const void *caller) { \
+        return pt_network_##name##_impl(implCallArgs, raw_syscall_num, NO, caller); \
+    } \
+    static retType pt_##name(protoParams) { \
+        return pt_network_##name##_impl(implCallArgs, -1, NO, __builtin_return_address(0)); \
+    } \
+    static retType pt_##name##_nocancel(protoParams) { \
+        return pt_network_##name##_impl(implCallArgs, -1, YES, __builtin_return_address(0)); \
+    }
 
-static ssize_t pt_recvmsg(int socket, struct msghdr *message, int flags) {
-    return pt_network_recvmsg_impl(socket, message, flags, -1, NO, __builtin_return_address(0));
-}
-
-static ssize_t pt_recvmsg_nocancel(int socket, struct msghdr *message, int flags) {
-    return pt_network_recvmsg_impl(socket, message, flags, -1, YES, __builtin_return_address(0));
-}
+#define PT_ARGS(...) __VA_ARGS__
+PT_NET_WRAPPER_TRIPLET(int, connect,
+    PT_ARGS(int socket, const struct sockaddr *address, socklen_t address_len),
+    PT_ARGS(socket, address, address_len))
+PT_NET_WRAPPER_TRIPLET(int, accept,
+    PT_ARGS(int socket, struct sockaddr * __restrict address, socklen_t * __restrict address_len),
+    PT_ARGS(socket, address, address_len))
+PT_NET_WRAPPER_TRIPLET(ssize_t, sendto,
+    PT_ARGS(int socket, const void *buffer, size_t length, int flags, const struct sockaddr *dest_addr, socklen_t dest_len),
+    PT_ARGS(socket, buffer, length, flags, dest_addr, dest_len))
+PT_NET_WRAPPER_TRIPLET(ssize_t, sendmsg,
+    PT_ARGS(int socket, const struct msghdr *message, int flags),
+    PT_ARGS(socket, message, flags))
+PT_NET_WRAPPER_TRIPLET(ssize_t, recvfrom,
+    PT_ARGS(int socket, void * __restrict buffer, size_t length, int flags, struct sockaddr * __restrict address, socklen_t * __restrict address_len),
+    PT_ARGS(socket, buffer, length, flags, address, address_len))
+PT_NET_WRAPPER_TRIPLET(ssize_t, recvmsg,
+    PT_ARGS(int socket, struct msghdr *message, int flags),
+    PT_ARGS(socket, message, flags))
+#undef PT_ARGS
+#undef PT_NET_WRAPPER_TRIPLET
 
 __attribute__((visibility("hidden")))
 int pt_network_getsockname_with_caller(int socket,
@@ -2217,38 +2024,8 @@ static int pt_getpeername(int socket, struct sockaddr * __restrict address, sock
 
 __attribute__((visibility("hidden")))
 void pt_network_notify_fd_close(int fd) {
-    if (fd >= 0 && atomic_load_explicit(&s_unix_sock_tracked_count, memory_order_acquire) > 0) {
-        pt_unix_forget_fd(fd);
-    }
-    if (fd >= 0) {
-        pt_mitm_peer_forget_fd(fd);
-    }
-}
-
-static int pt_close(int fd) {
-    if (pt_is_hidden_fd(fd) && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        errno = EBADF;
-        return -1;
-    }
-    int ret = close(fd);
-    if (ret == 0) {
-        pt_fs_notify_dir_fd_changed(fd);
-        pt_network_notify_fd_close(fd);
-    }
-    return ret;
-}
-
-static int pt_close_nocancel(int fd) {
-    if (pt_is_hidden_fd(fd) && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        errno = EBADF;
-        return -1;
-    }
-    int ret = pt_orig_close_nocancel(fd);
-    if (ret == 0) {
-        pt_fs_notify_dir_fd_changed(fd);
-        pt_network_notify_fd_close(fd);
-    }
-    return ret;
+    pt_fd_table_forget_fd(&s_unix_sock_table_ctl, fd);
+    pt_fd_table_forget_fd(&s_mitm_peer_table_ctl, fd);
 }
 
 extern int pt_orig_guarded_close_np(int fd, const void *guard)
@@ -2256,14 +2033,20 @@ extern int pt_orig_guarded_close_np(int fd, const void *guard)
 extern int pt_orig_dup3(int fd, int fd2, int flags)
     __asm__("_dup3") __attribute__((weak_import));
 
-static int pt_guarded_close_np(int fd, const void *guard) {
-    if (pt_is_hidden_fd(fd) && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        errno = EBADF;
+static int pt_close_common(int fd, int kind, const void *guard, const void *caller) {
+    if (pt_hidden_fd_denied(fd, caller)) {
         return -1;
     }
-    int ret = (&pt_orig_guarded_close_np != NULL)
-        ? pt_orig_guarded_close_np(fd, guard)
-        : (int)pt_orig_syscall(442, (uintptr_t)fd, (uintptr_t)guard, 0, 0, 0, 0, 0, 0);
+    int ret;
+    if (kind == 0) {
+        ret = close(fd);
+    } else if (kind == 1) {
+        ret = pt_orig_close_nocancel(fd);
+    } else {
+        ret = (&pt_orig_guarded_close_np != NULL)
+            ? pt_orig_guarded_close_np(fd, guard)
+            : (int)pt_orig_syscall(442, (uintptr_t)fd, (uintptr_t)guard, 0, 0, 0, 0, 0, 0);
+    }
     if (ret == 0) {
         pt_fs_notify_dir_fd_changed(fd);
         pt_network_notify_fd_close(fd);
@@ -2271,10 +2054,21 @@ static int pt_guarded_close_np(int fd, const void *guard) {
     return ret;
 }
 
-static int pt_dup(int fd) {
-    const void *caller = __builtin_return_address(0);
+static int pt_close(int fd) {
+    return pt_close_common(fd, 0, NULL, __builtin_return_address(0));
+}
+
+static int pt_close_nocancel(int fd) {
+    return pt_close_common(fd, 1, NULL, __builtin_return_address(0));
+}
+
+static int pt_guarded_close_np(int fd, const void *guard) {
+    return pt_close_common(fd, 2, guard, __builtin_return_address(0));
+}
+
+static int pt_dup_common(int fd, int fd2, int flags, int kind, const void *caller) {
     BOOL is_sys = ps_is_effective_system_or_playtools_caller(caller);
-    if (!is_sys && pt_is_hidden_fd(fd)) {
+    if (!is_sys && (pt_is_hidden_fd(fd) || (kind != 0 && pt_is_hidden_fd(fd2)))) {
         errno = EBADF;
         return -1;
     }
@@ -2282,57 +2076,36 @@ static int pt_dup(int fd) {
         errno = EBADF;
         return -1;
     }
-    int ret = dup(fd);
+    int ret;
+    if (kind == 0) {
+        ret = dup(fd);
+    } else if (kind == 1) {
+        ret = dup2(fd, fd2);
+    } else {
+        ret = (&pt_orig_dup3 != NULL)
+            ? pt_orig_dup3(fd, fd2, flags)
+            : (int)pt_orig_syscall(149, (uintptr_t)fd, (uintptr_t)fd2, (uintptr_t)flags, 0, 0, 0, 0, 0);
+    }
     if (ret >= 0) {
+        if (kind != 0 && fd2 >= 0 && fd2 != fd) {
+            pt_fs_notify_dir_fd_changed(fd2);
+            pt_network_notify_fd_close(fd2);
+        }
         pt_network_notify_fd_dup(fd, ret);
     }
     return ret;
+}
+
+static int pt_dup(int fd) {
+    return pt_dup_common(fd, -1, 0, 0, __builtin_return_address(0));
 }
 
 static int pt_dup2(int fd, int fd2) {
-    const void *caller = __builtin_return_address(0);
-    BOOL is_sys = ps_is_effective_system_or_playtools_caller(caller);
-    if (!is_sys && (pt_is_hidden_fd(fd) || pt_is_hidden_fd(fd2))) {
-        errno = EBADF;
-        return -1;
-    }
-    if (pt_is_bypass_enabled() && !is_sys && pt_fd_is_sensitive(fd, caller)) {
-        errno = EBADF;
-        return -1;
-    }
-    int ret = dup2(fd, fd2);
-    if (ret >= 0) {
-        if (fd2 >= 0 && fd2 != fd) {
-            pt_fs_notify_dir_fd_changed(fd2);
-            pt_network_notify_fd_close(fd2);
-        }
-        pt_network_notify_fd_dup(fd, ret);
-    }
-    return ret;
+    return pt_dup_common(fd, fd2, 0, 1, __builtin_return_address(0));
 }
 
 static int pt_dup3(int fd, int fd2, int flags) {
-    const void *caller = __builtin_return_address(0);
-    BOOL is_sys = ps_is_effective_system_or_playtools_caller(caller);
-    if (!is_sys && (pt_is_hidden_fd(fd) || pt_is_hidden_fd(fd2))) {
-        errno = EBADF;
-        return -1;
-    }
-    if (pt_is_bypass_enabled() && !is_sys && pt_fd_is_sensitive(fd, caller)) {
-        errno = EBADF;
-        return -1;
-    }
-    int ret = (&pt_orig_dup3 != NULL)
-        ? pt_orig_dup3(fd, fd2, flags)
-        : (int)pt_orig_syscall(149, (uintptr_t)fd, (uintptr_t)fd2, (uintptr_t)flags, 0, 0, 0, 0, 0);
-    if (ret >= 0) {
-        if (fd2 >= 0 && fd2 != fd) {
-            pt_fs_notify_dir_fd_changed(fd2);
-            pt_network_notify_fd_close(fd2);
-        }
-        pt_network_notify_fd_dup(fd, ret);
-    }
-    return ret;
+    return pt_dup_common(fd, fd2, flags, 2, __builtin_return_address(0));
 }
 
 #define PT_IFADDRS_HEAD_MAP_CAP 64
@@ -2437,9 +2210,7 @@ static BOOL pt_network_ifname_is_inactive(const char *name) {
                         cur->ifa_addr != NULL &&
                         cur->ifa_addr->sa_family == AF_INET6) {
                         const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)cur->ifa_addr;
-                        if (!IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) &&
-                            !IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr) &&
-                            !IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) {
+                        if (!pt_ipv6_is_unroutable(&sin6->sin6_addr, YES, NO)) {
                             has_routable_ip = YES;
                             break;
                         }
@@ -2501,10 +2272,6 @@ BOOL pt_is_hidden_network_ifname(const char *name) {
     return NO;
 }
 
-static BOOL pt_is_hidden_ifname(const char *name) {
-    return pt_is_hidden_network_ifname(name);
-}
-
 static BOOL pt_record_ifaddrs_head_remap(struct ifaddrs *returned_head, struct ifaddrs *orig_head) {
     BOOL stored = NO;
     os_unfair_lock_lock(&s_ifaddrs_lock);
@@ -2550,7 +2317,7 @@ static int pt_getifaddrs(struct ifaddrs **ifap) {
     struct ifaddrs *tail = NULL;
     BOOL skipped_hidden = NO;
     for (struct ifaddrs *cur = orig_head; cur != NULL; cur = cur->ifa_next) {
-        if (pt_is_hidden_ifname(cur->ifa_name)) {
+        if (pt_is_hidden_network_ifname(cur->ifa_name)) {
             skipped_hidden = YES;
             continue;
         }
@@ -2576,7 +2343,7 @@ static int pt_getifaddrs(struct ifaddrs **ifap) {
         // Restore original chain rather than risking an untracked freeifaddrs pointer.
         struct ifaddrs *kept_tail = orig_head;
         for (struct ifaddrs *cur = orig_head->ifa_next; cur != NULL; cur = cur->ifa_next) {
-            if (!pt_is_hidden_ifname(cur->ifa_name)) {
+            if (!pt_is_hidden_network_ifname(cur->ifa_name)) {
                 kept_tail->ifa_next = cur;
                 kept_tail = cur;
             }
@@ -2776,90 +2543,95 @@ static void pt_filter_ifconf_buffer(struct ifconf *ifc) {
     ifc->ifc_len = (int)write_off;
 }
 
+static BOOL pt_is_ifreq_query_ioctl(unsigned long request) {
+    static const unsigned long kIfreqIoctls[] = {
+        SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFNETMASK, SIOCGIFBRDADDR, SIOCGIFDSTADDR, SIOCGIFMTU,
+#ifdef SIOCGIFINDEX
+        SIOCGIFINDEX,
+#endif
+#ifdef SIOCGIFTYPE
+        SIOCGIFTYPE,
+#endif
+#ifdef SIOCGIFPHYS
+        SIOCGIFPHYS,
+#endif
+#ifdef SIOCGIFMETRIC
+        SIOCGIFMETRIC,
+#endif
+#ifdef SIOCGIFVLAN
+        SIOCGIFVLAN,
+#endif
+#ifdef SIOCGIFBOND
+        SIOCGIFBOND,
+#endif
+#ifdef SIOCGIFDESC
+        SIOCGIFDESC,
+#endif
+#ifdef SIOCGIFWAKEFLAGS
+        SIOCGIFWAKEFLAGS,
+#endif
+#ifdef SIOCGIFALIFETIME_IN6
+        SIOCGIFALIFETIME_IN6,
+#endif
+#ifdef SIOCGIFFUNCTIONALTYPE
+        SIOCGIFFUNCTIONALTYPE,
+#endif
+#ifdef SIOCGIFSTATUS
+        SIOCGIFSTATUS,
+#endif
+#ifdef SIOCGIFALTMTU
+        SIOCGIFALTMTU,
+#endif
+#ifdef SIOCGIFGENERIC
+        SIOCGIFGENERIC,
+#endif
+#ifdef SIOCGIFMEDIA
+        SIOCGIFMEDIA,
+#endif
+#ifdef SIOCGIFDEVMTU
+        SIOCGIFDEVMTU,
+#endif
+#ifdef SIOCGIFCAP
+        SIOCGIFCAP,
+#endif
+#ifdef SIOCGIFEFLAGS
+        SIOCGIFEFLAGS,
+#endif
+#ifdef SIOCGIFXFLAGS
+        SIOCGIFXFLAGS,
+#endif
+#ifdef SIOCGIFXMEDIA
+        SIOCGIFXMEDIA,
+#endif
+#ifdef SIOCGIFAFLAG_IN6
+        SIOCGIFAFLAG_IN6,
+#endif
+#ifdef SIOCGIFSTAT_IN6
+        SIOCGIFSTAT_IN6,
+#endif
+    };
+    for (size_t i = 0; i < sizeof(kIfreqIoctls) / sizeof(kIfreqIoctls[0]); i++) {
+        if (kIfreqIoctls[i] == request) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 __attribute__((visibility("hidden")))
 int pt_network_ioctl_with_caller(int fd, unsigned long request, uintptr_t arg, const void *caller) {
     BOOL has_arg = ((request & (IOC_IN | IOC_OUT)) != 0);
     BOOL filter = (pt_is_bypass_enabled() &&
                    !pt_is_effective_system_or_playtools_caller(caller));
-    if (filter && has_arg && arg != 0 && pt_is_valid_user_pointer((const void *)arg)) {
-        if (request == SIOCGIFFLAGS ||
-            request == SIOCGIFADDR ||
-            request == SIOCGIFNETMASK ||
-            request == SIOCGIFBRDADDR ||
-            request == SIOCGIFDSTADDR ||
-            request == SIOCGIFMTU
-#ifdef SIOCGIFINDEX
-            || request == SIOCGIFINDEX
-#endif
-#ifdef SIOCGIFTYPE
-            || request == SIOCGIFTYPE
-#endif
-#ifdef SIOCGIFPHYS
-            || request == SIOCGIFPHYS
-#endif
-#ifdef SIOCGIFMETRIC
-            || request == SIOCGIFMETRIC
-#endif
-#ifdef SIOCGIFVLAN
-            || request == SIOCGIFVLAN
-#endif
-#ifdef SIOCGIFBOND
-            || request == SIOCGIFBOND
-#endif
-#ifdef SIOCGIFDESC
-            || request == SIOCGIFDESC
-#endif
-#ifdef SIOCGIFWAKEFLAGS
-            || request == SIOCGIFWAKEFLAGS
-#endif
-#ifdef SIOCGIFALIFETIME_IN6
-            || request == SIOCGIFALIFETIME_IN6
-#endif
-#ifdef SIOCGIFFUNCTIONALTYPE
-            || request == SIOCGIFFUNCTIONALTYPE
-#endif
-#ifdef SIOCGIFSTATUS
-            || request == SIOCGIFSTATUS
-#endif
-#ifdef SIOCGIFALTMTU
-            || request == SIOCGIFALTMTU
-#endif
-#ifdef SIOCGIFGENERIC
-            || request == SIOCGIFGENERIC
-#endif
-#ifdef SIOCGIFMEDIA
-            || request == SIOCGIFMEDIA
-#endif
-#ifdef SIOCGIFDEVMTU
-            || request == SIOCGIFDEVMTU
-#endif
-#ifdef SIOCGIFCAP
-            || request == SIOCGIFCAP
-#endif
-#ifdef SIOCGIFEFLAGS
-            || request == SIOCGIFEFLAGS
-#endif
-#ifdef SIOCGIFXFLAGS
-            || request == SIOCGIFXFLAGS
-#endif
-#ifdef SIOCGIFXMEDIA
-            || request == SIOCGIFXMEDIA
-#endif
-#ifdef SIOCGIFAFLAG_IN6
-            || request == SIOCGIFAFLAG_IN6
-#endif
-#ifdef SIOCGIFSTAT_IN6
-            || request == SIOCGIFSTAT_IN6
-#endif
-        ) {
-            const struct ifreq *ifr = (const struct ifreq *)arg;
-            char namebuf[IFNAMSIZ + 1];
-            memcpy(namebuf, ifr->ifr_name, IFNAMSIZ);
-            namebuf[IFNAMSIZ] = '\0';
-            if (pt_is_hidden_network_ifname(namebuf)) {
-                errno = ENXIO;
-                return -1;
-            }
+    if (filter && has_arg && arg != 0 && pt_is_valid_user_pointer((const void *)arg) &&
+        pt_is_ifreq_query_ioctl(request)) {
+        const struct ifreq *ifr = (const struct ifreq *)arg;
+        char namebuf[IFNAMSIZ + 1];
+        memcpy(namebuf, ifr->ifr_name, IFNAMSIZ);
+        namebuf[IFNAMSIZ] = '\0';
+        if (pt_is_hidden_network_ifname(namebuf)) {
+            errno = ENXIO;
+            return -1;
         }
     }
     int ret = has_arg ? ioctl(fd, request, (void *)arg) : ioctl(fd, request);
@@ -2948,18 +2720,14 @@ static BOOL pt_net_is_desktop_or_host_rdns_name(const char *host) {
             return YES;
         }
     }
-    if (strcasestr(host, "macbook") != NULL ||
-        strcasestr(host, "mac-mini") != NULL ||
-        strcasestr(host, "macmini") != NULL ||
-        strcasestr(host, "mac-studio") != NULL ||
-        strcasestr(host, "macstudio") != NULL ||
-        strcasestr(host, "mac-pro") != NULL ||
-        strcasestr(host, "macpro") != NULL ||
-        strcasestr(host, "imac") != NULL ||
-        strcasestr(host, "macos") != NULL ||
-        strcasestr(host, "playcover") != NULL ||
-        strcasestr(host, "macover") != NULL) {
-        return YES;
+    static const char *const kDesktopNeedles[] = {
+        "macbook", "mac-mini", "macmini", "mac-studio", "macstudio",
+        "mac-pro", "macpro", "imac", "macos", "playcover", "macover",
+    };
+    for (size_t i = 0; i < sizeof(kDesktopNeedles) / sizeof(kDesktopNeedles[0]); i++) {
+        if (strcasestr(host, kDesktopNeedles[i]) != NULL) {
+            return YES;
+        }
     }
     return NO;
 }
@@ -2969,12 +2737,10 @@ static BOOL pt_net_sockaddr_is_loopback(const struct sockaddr *sa) {
         return NO;
     }
     if (sa->sa_family == AF_INET) {
-        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
-        return ((ntohl(sin->sin_addr.s_addr) >> 24) == 127U);
+        return pt_ipv4_be_is_loopback(((const struct sockaddr_in *)sa)->sin_addr.s_addr);
     }
     if (sa->sa_family == AF_INET6) {
-        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
-        return IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr) ? YES : NO;
+        return pt_ipv6_is_loopback(&((const struct sockaddr_in6 *)sa)->sin6_addr, NO);
     }
     return NO;
 }
@@ -3046,11 +2812,11 @@ static struct hostent *pt_gethostbyaddr(const void *addr, socklen_t len, int typ
         if (type == AF_INET && len >= (socklen_t)sizeof(struct in_addr)) {
             struct in_addr in4;
             memcpy(&in4, addr, sizeof(in4));
-            is_loopback = ((ntohl(in4.s_addr) >> 24) == 127U);
+            is_loopback = pt_ipv4_be_is_loopback(in4.s_addr);
         } else if (type == AF_INET6 && len >= (socklen_t)sizeof(struct in6_addr)) {
             struct in6_addr in6;
             memcpy(&in6, addr, sizeof(in6));
-            is_loopback = IN6_IS_ADDR_LOOPBACK(&in6) ? YES : NO;
+            is_loopback = pt_ipv6_is_loopback(&in6, NO);
         }
     }
     static _Thread_local struct hostent s_tls_he;

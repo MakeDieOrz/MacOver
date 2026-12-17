@@ -98,20 +98,24 @@ static void pt_sanitize_dlerror_buf(const char *src, char *dst, size_t dst_cap) 
             p += s_real_data_container_len;
             continue;
         }
-        if (strncmp(p, "/System/Volumes/Preboot/Cryptexes/OS/", 37) == 0) {
-            p += 36;
-            continue;
+        static const struct {
+            const char *prefix;
+            size_t len;
+        } kPathStrips[] = {
+            PT_STR_ENTRY("/System/Volumes/Preboot/Cryptexes/OS/"),
+            PT_STR_ENTRY("/System/Cryptexes/OS/"),
+            PT_STR_ENTRY("/System/Volumes/Data/"),
+            PT_STR_ENTRY("/System/iOSSupport/"),
+        };
+        BOOL stripped = NO;
+        for (size_t si = 0; si < sizeof(kPathStrips) / sizeof(kPathStrips[0]); si++) {
+            if (strncmp(p, kPathStrips[si].prefix, kPathStrips[si].len) == 0) {
+                p += kPathStrips[si].len - 1U;
+                stripped = YES;
+                break;
+            }
         }
-        if (strncmp(p, "/System/Cryptexes/OS/", 21) == 0) {
-            p += 20;
-            continue;
-        }
-        if (strncmp(p, "/System/Volumes/Data/", 21) == 0) {
-            p += 20;
-            continue;
-        }
-        if (strncmp(p, "/System/iOSSupport/", 19) == 0) {
-            p += 18;
+        if (stripped) {
             continue;
         }
         if (strncmp(p, ".app/Contents/", 14) == 0) {
@@ -192,51 +196,19 @@ static BOOL pt_has_blocked_jailbreak_dlopen_component(const char *path) {
     if (path == NULL || path[0] == '\0') {
         return NO;
     }
-    static const struct {
-        const char *name;
-        size_t len;
-    } s_dir_or_fw_components[] = {
-        PT_STR_ENTRY("MobileSubstrate"),
-        PT_STR_ENTRY("TweakInject"),
-        PT_STR_ENTRY("CydiaSubstrate.framework"),
-        PT_STR_ENTRY("ElleKit.framework"),
-        PT_STR_ENTRY("libhooker.framework"),
-        PT_STR_ENTRY("Substitute.framework"),
-        PT_STR_ENTRY("FridaGadget.framework"),
-        PT_STR_ENTRY("SubstrateBootstrap.framework")
+    static const char *const kDirOrFwComponents[] = {
+        "MobileSubstrate", "TweakInject", "CydiaSubstrate.framework",
+        "ElleKit.framework", "libhooker.framework", "Substitute.framework",
+        "FridaGadget.framework", "SubstrateBootstrap.framework"
     };
-#define PT_DLOPEN_PREFIX_ENTRY(lit, req_delim) { (lit), sizeof(lit) - 1, (req_delim) }
-    static const struct {
-        const char *prefix;
-        size_t len;
-        BOOL require_delim;
-    } s_basename_prefixes[] = {
-        PT_DLOPEN_PREFIX_ENTRY("MobileSubstrate", YES),
-        PT_DLOPEN_PREFIX_ENTRY("libMobileSubstrate", YES),
-        PT_DLOPEN_PREFIX_ENTRY("CydiaSubstrate", YES),
-        PT_DLOPEN_PREFIX_ENTRY("libCydiaSubstrate", YES),
-        PT_DLOPEN_PREFIX_ENTRY("SubstrateInserter", YES),
-        PT_DLOPEN_PREFIX_ENTRY("libSubstrateInserter", YES),
-        PT_DLOPEN_PREFIX_ENTRY("SubstrateBootstrap", YES),
-        PT_DLOPEN_PREFIX_ENTRY("libSubstrateBootstrap", YES),
-        PT_DLOPEN_PREFIX_ENTRY("TweakInject", YES),
-        PT_DLOPEN_PREFIX_ENTRY("libTweakInject", YES),
-        PT_DLOPEN_PREFIX_ENTRY("ellekit", YES),
-        PT_DLOPEN_PREFIX_ENTRY("libellekit", YES),
-        PT_DLOPEN_PREFIX_ENTRY("libhooker", YES),
-        PT_DLOPEN_PREFIX_ENTRY("libsubstitute", YES),
-        PT_DLOPEN_PREFIX_ENTRY("fridagadget", YES),
-        PT_DLOPEN_PREFIX_ENTRY("libfridagadget", YES),
-        PT_DLOPEN_PREFIX_ENTRY("frida", YES),
-        PT_DLOPEN_PREFIX_ENTRY("libfrida", YES),
-        PT_DLOPEN_PREFIX_ENTRY("cycript", YES),
-        PT_DLOPEN_PREFIX_ENTRY("libcycript", YES),
-        PT_DLOPEN_PREFIX_ENTRY("SSLKillSwitch2", YES),
-        PT_DLOPEN_PREFIX_ENTRY("libSSLKillSwitch2", YES),
-        PT_DLOPEN_PREFIX_ENTRY("Choicy", YES),
-        PT_DLOPEN_PREFIX_ENTRY("libChoicy", YES)
+    static const char *const kBasenamePrefixes[] = {
+        "MobileSubstrate", "libMobileSubstrate", "CydiaSubstrate", "libCydiaSubstrate",
+        "SubstrateInserter", "libSubstrateInserter", "SubstrateBootstrap", "libSubstrateBootstrap",
+        "TweakInject", "libTweakInject", "ellekit", "libellekit",
+        "libhooker", "libsubstitute", "fridagadget", "libfridagadget",
+        "frida", "libfrida", "cycript", "libcycript",
+        "SSLKillSwitch2", "libSSLKillSwitch2", "Choicy", "libChoicy"
     };
-#undef PT_DLOPEN_PREFIX_ENTRY
 
     const char *last_seg = NULL;
     size_t last_seg_len = 0;
@@ -255,20 +227,19 @@ static BOOL pt_has_blocked_jailbreak_dlopen_component(const char *path) {
         size_t seg_len = (size_t)(p - seg_start);
         last_seg = seg_start;
         last_seg_len = seg_len;
-        for (size_t i = 0; i < sizeof(s_dir_or_fw_components) / sizeof(s_dir_or_fw_components[0]); ++i) {
-            if (seg_len == s_dir_or_fw_components[i].len &&
-                strncasecmp(seg_start, s_dir_or_fw_components[i].name, seg_len) == 0) {
+        for (size_t i = 0; i < sizeof(kDirOrFwComponents) / sizeof(kDirOrFwComponents[0]); ++i) {
+            if (strlen(kDirOrFwComponents[i]) == seg_len &&
+                strncasecmp(seg_start, kDirOrFwComponents[i], seg_len) == 0) {
                 return YES;
             }
         }
     }
 
     if (last_seg != NULL && last_seg_len > 0) {
-        for (size_t i = 0; i < sizeof(s_basename_prefixes) / sizeof(s_basename_prefixes[0]); ++i) {
-            size_t plen = s_basename_prefixes[i].len;
-            if (last_seg_len >= plen &&
-                strncasecmp(last_seg, s_basename_prefixes[i].prefix, plen) == 0) {
-                if (!s_basename_prefixes[i].require_delim || last_seg_len == plen) {
+        for (size_t i = 0; i < sizeof(kBasenamePrefixes) / sizeof(kBasenamePrefixes[0]); ++i) {
+            size_t plen = strlen(kBasenamePrefixes[i]);
+            if (last_seg_len >= plen && strncasecmp(last_seg, kBasenamePrefixes[i], plen) == 0) {
+                if (last_seg_len == plen) {
                     return YES;
                 }
                 char delim = last_seg[plen];
@@ -335,15 +306,23 @@ static BOOL pt_should_block_resolved_dlopen_path(const char *orig_path,
         : pt_should_block_dlopen_path(resolved_path, caller);
 }
 
-static void pt_set_blocked_dlopen_preflight_error(const char *path) {
+static void pt_set_blocked_dlopen_error(const char *fn_name, const char *path, BOOL has_mode, int mode) {
     const char *base = (path != NULL) ? strrchr(path, '/') : NULL;
     const char *shown = (base != NULL && base[1] != '\0') ? (base + 1) : (path != NULL ? path : "<null>");
     if (pt_is_hidden_dyld_image_name(shown)) {
         shown = "image";
     }
     char msg[256];
-    snprintf(msg, sizeof(msg), "dlopen_preflight(%s): image not found", shown);
+    if (has_mode) {
+        snprintf(msg, sizeof(msg), "%s(%s, 0x%04x): image not found", fn_name, shown, mode);
+    } else {
+        snprintf(msg, sizeof(msg), "%s(%s): image not found", fn_name, shown);
+    }
     pt_set_synthetic_dlerror(msg);
+}
+
+static void pt_set_blocked_dlopen_preflight_error(const char *path) {
+    pt_set_blocked_dlopen_error("dlopen_preflight", path, NO, 0);
 }
 
 static BOOL pt_copy_parent_dir(const char *file_path, char *out_dir, size_t out_size) {
@@ -484,23 +463,28 @@ static uint32_t s_explicit_fw_handle_cap = 0;
 static uint32_t s_explicit_fw_handle_next = 0;
 static _Atomic uint32_t s_explicit_fw_handle_active = 0;
 
+static void pt_evict_explicit_framework_handle_locked(void *handle) {
+    if (s_explicit_fw_handle_ptrs == NULL) {
+        return;
+    }
+    for (uint32_t i = 0; i < s_explicit_fw_handle_cap; i++) {
+        if (s_explicit_fw_handle_ptrs[i] == handle) {
+            s_explicit_fw_handle_ptrs[i] = NULL;
+            if (s_explicit_fw_handle_paths[i] != NULL) {
+                free(s_explicit_fw_handle_paths[i]);
+                s_explicit_fw_handle_paths[i] = NULL;
+                atomic_fetch_sub_explicit(&s_explicit_fw_handle_active, 1U, memory_order_release);
+            }
+        }
+    }
+}
+
 static void pt_evict_explicit_framework_handle(void *handle) {
     if (handle == NULL || atomic_load_explicit(&s_explicit_fw_handle_active, memory_order_acquire) == 0U) {
         return;
     }
     os_unfair_lock_lock(&s_explicit_fw_handle_lock);
-    if (s_explicit_fw_handle_ptrs != NULL) {
-        for (uint32_t i = 0; i < s_explicit_fw_handle_cap; i++) {
-            if (s_explicit_fw_handle_ptrs[i] == handle) {
-                s_explicit_fw_handle_ptrs[i] = NULL;
-                if (s_explicit_fw_handle_paths[i] != NULL) {
-                    free(s_explicit_fw_handle_paths[i]);
-                    s_explicit_fw_handle_paths[i] = NULL;
-                    atomic_fetch_sub_explicit(&s_explicit_fw_handle_active, 1U, memory_order_release);
-                }
-            }
-        }
-    }
+    pt_evict_explicit_framework_handle_locked(handle);
     os_unfair_lock_unlock(&s_explicit_fw_handle_lock);
 }
 
@@ -517,18 +501,7 @@ static void pt_record_explicit_framework_handle(void *handle,
                          strstr(resolved_path, "/System.framework/") == NULL);
     os_unfair_lock_lock(&s_explicit_fw_handle_lock);
     if (!is_framework) {
-        if (s_explicit_fw_handle_ptrs != NULL) {
-            for (uint32_t i = 0; i < s_explicit_fw_handle_cap; i++) {
-                if (s_explicit_fw_handle_ptrs[i] == handle) {
-                    s_explicit_fw_handle_ptrs[i] = NULL;
-                    if (s_explicit_fw_handle_paths[i] != NULL) {
-                        free(s_explicit_fw_handle_paths[i]);
-                        s_explicit_fw_handle_paths[i] = NULL;
-                        atomic_fetch_sub_explicit(&s_explicit_fw_handle_active, 1U, memory_order_release);
-                    }
-                }
-            }
-        }
+        pt_evict_explicit_framework_handle_locked(handle);
         os_unfair_lock_unlock(&s_explicit_fw_handle_lock);
         return;
     }
@@ -645,107 +618,35 @@ static int pt_dlclose(void *handle) {
 }
 
 extern void *dlopen_from(const char *path, int mode, void *addressInCaller);
-
-static void *pt_dlopen_from(const char *path, int mode, void *addressInCaller) {
-    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
-        return dlopen_from(path, mode, addressInCaller);
-    }
-    s_tls_dlerror_pending = false;
-    const void *caller = __builtin_return_address(0);
-    const char *orig_path = path;
-    char resolved_buf[PATH_MAX];
-    if (path != NULL) {
-        path = pt_resolve_virtual_bundle_path(path, resolved_buf, sizeof(resolved_buf));
-    }
-    if (pt_should_block_resolved_dlopen_path(orig_path, path, caller)) {
-        pt_shield_hit(PT_SHIELD_DLOPEN_DLSYM_FILTERED);
-        PT_DEBUG_TRACE("dyld", "blocked dlopen_from path=%s", path != NULL ? path : "<null>");
-        const char *base = (path != NULL) ? strrchr(path, '/') : NULL;
-        const char *shown = (base != NULL && base[1] != '\0') ? (base + 1) : (path != NULL ? path : "<null>");
-        if (pt_is_hidden_dyld_image_name(shown)) {
-            shown = "image";
-        }
-        char msg[256];
-        snprintf(msg, sizeof(msg), "dlopen(%s, 0x%04x): image not found", shown, mode);
-        pt_set_synthetic_dlerror(msg);
-        return NULL;
-    }
-    void *handle = dlopen_from(path, mode, addressInCaller != NULL ? addressInCaller : (void *)caller);
-    if (handle != NULL) {
-        pt_record_explicit_framework_handle(handle, orig_path, path, caller);
-        if (orig_path != NULL) {
-            ps_notify_dynamic_image_loaded();
-        }
-    }
-    return handle;
-}
-
-static void *pt_dlopen(const char *path, int mode) {
-    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
-        return dlopen(path, mode);
-    }
-    s_tls_dlerror_pending = false;
-    const void *caller = __builtin_return_address(0);
-    const char *orig_path = path;
-    char resolved_buf[PATH_MAX];
-    if (path != NULL) {
-        path = pt_resolve_virtual_bundle_path(path, resolved_buf, sizeof(resolved_buf));
-    }
-    if (pt_should_block_resolved_dlopen_path(orig_path, path, caller)) {
-        pt_shield_hit(PT_SHIELD_DLOPEN_DLSYM_FILTERED);
-        PT_DEBUG_TRACE("dyld", "blocked dlopen path=%s", path != NULL ? path : "<null>");
-        const char *base = (path != NULL) ? strrchr(path, '/') : NULL;
-        const char *shown = (base != NULL && base[1] != '\0') ? (base + 1) : (path != NULL ? path : "<null>");
-        if (pt_is_hidden_dyld_image_name(shown)) {
-            shown = "image";
-        }
-        char msg[256];
-        snprintf(msg, sizeof(msg), "dlopen(%s, 0x%04x): image not found", shown, mode);
-        pt_set_synthetic_dlerror(msg);
-        return NULL;
-    }
-    void *handle = (caller != NULL) ? dlopen_from(path, mode, (void *)caller) : dlopen(path, mode);
-    if (handle != NULL) {
-        pt_record_explicit_framework_handle(handle, orig_path, path, caller);
-        if (orig_path != NULL) {
-            ps_notify_dynamic_image_loaded();
-        }
-    }
-    return handle;
-}
-
 extern void *dlopen_audited(const char *path, int mode) __attribute__((weak_import));
 
-static void *pt_dlopen_audited(const char *path, int mode) {
-    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
-        if (&dlopen_audited != NULL) {
-            return dlopen_audited(path, mode);
-        }
-        return dlopen(path, mode);
-    }
+// kind: 0 = dlopen, 1 = dlopen_from, 2 = dlopen_audited
+static void *pt_dlopen_common(const char *path,
+                              int mode,
+                              void *addressInCaller,
+                              const void *caller,
+                              int kind) {
     s_tls_dlerror_pending = false;
-    const void *caller = __builtin_return_address(0);
     const char *orig_path = path;
     char resolved_buf[PATH_MAX];
     if (path != NULL) {
         path = pt_resolve_virtual_bundle_path(path, resolved_buf, sizeof(resolved_buf));
     }
     if (pt_should_block_resolved_dlopen_path(orig_path, path, caller)) {
-        PT_DEBUG_TRACE("dyld", "blocked dlopen_audited path=%s", path != NULL ? path : "<null>");
-        const char *base = (path != NULL) ? strrchr(path, '/') : NULL;
-        const char *shown = (base != NULL && base[1] != '\0') ? (base + 1) : (path != NULL ? path : "<null>");
-        if (pt_is_hidden_dyld_image_name(shown)) {
-            shown = "image";
+        if (kind != 2) {
+            pt_shield_hit(PT_SHIELD_DLOPEN_DLSYM_FILTERED);
         }
-        char msg[256];
-        snprintf(msg, sizeof(msg), "dlopen_audited(%s, 0x%04x): image not found", shown, mode);
-        pt_set_synthetic_dlerror(msg);
+        const char *tag = (kind == 1) ? "dlopen_from" : ((kind == 2) ? "dlopen_audited" : "dlopen");
+        PT_DEBUG_TRACE("dyld", "blocked %s path=%s", tag, path != NULL ? path : "<null>");
+        pt_set_blocked_dlopen_error((kind == 2) ? "dlopen_audited" : "dlopen", path, YES, mode);
         return NULL;
     }
     void *handle = NULL;
-    if (path != NULL &&
-        (path[0] == '@' || path[0] != '/') &&
-        caller != NULL) {
+    if (kind == 1) {
+        handle = dlopen_from(path, mode, addressInCaller != NULL ? addressInCaller : (void *)caller);
+    } else if (kind == 0) {
+        handle = (caller != NULL) ? dlopen_from(path, mode, (void *)caller) : dlopen(path, mode);
+    } else if (path != NULL && (path[0] == '@' || path[0] != '/') && caller != NULL) {
         handle = dlopen_from(path, mode, (void *)caller);
     } else if (&dlopen_audited != NULL) {
         handle = dlopen_audited(path, mode);
@@ -761,6 +662,30 @@ static void *pt_dlopen_audited(const char *path, int mode) {
         }
     }
     return handle;
+}
+
+static void *pt_dlopen_from(const char *path, int mode, void *addressInCaller) {
+    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
+        return dlopen_from(path, mode, addressInCaller);
+    }
+    return pt_dlopen_common(path, mode, addressInCaller, __builtin_return_address(0), 1);
+}
+
+static void *pt_dlopen(const char *path, int mode) {
+    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
+        return dlopen(path, mode);
+    }
+    return pt_dlopen_common(path, mode, NULL, __builtin_return_address(0), 0);
+}
+
+static void *pt_dlopen_audited(const char *path, int mode) {
+    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire)) {
+        if (&dlopen_audited != NULL) {
+            return dlopen_audited(path, mode);
+        }
+        return dlopen(path, mode);
+    }
+    return pt_dlopen_common(path, mode, NULL, __builtin_return_address(0), 2);
 }
 
 __attribute__((noinline))
@@ -1076,26 +1001,16 @@ static BOOL pt_should_hide_swift_metadata_ptr_uncached(const void *meta, int dep
 }
 
 static BOOL pt_should_hide_swift_metadata_ptr_with_gen(const void *meta, uint64_t gen) {
-    if (meta == NULL || (((uintptr_t)meta & 0x7U) != 0) || !pt_is_valid_user_pointer(meta)) {
+    if (!pt_is_valid_user_pointer(meta)) {
         return NO;
     }
-    uintptr_t mkey = (uintptr_t)meta;
-    BOOL cacheable = ((mkey >> 48) == 0ULL && (mkey & 0x7U) == 0ULL);
-    size_t slot = 0U;
-    uint64_t tag_prefix = 0ULL;
-    if (cacheable) {
-        slot = (size_t)(((mkey >> 3) * 11400714819323198485ULL) >> 52) & (PT_SWIFT_META_CACHE_SIZE - 1U);
-        tag_prefix = (gen << 48) | (uint64_t)mkey;
-        uint64_t entry = atomic_load_explicit(&s_swift_meta_hide_cache[slot], memory_order_relaxed);
-        if ((entry & ~0x3ULL) == tag_prefix && (entry & 0x1ULL) != 0ULL) {
-            return ((entry & 0x2ULL) != 0ULL);
-        }
+    pt_ptr_bool_cache_key_t ck;
+    BOOL cached = NO;
+    if (pt_ptr_bool_cache_try_get(s_swift_meta_hide_cache, PT_SWIFT_META_CACHE_SIZE, meta, gen, 0x7U, &ck, &cached)) {
+        return cached;
     }
     BOOL hide = pt_should_hide_swift_metadata_ptr_uncached(meta, 0);
-    if (cacheable) {
-        uint64_t val = tag_prefix | (hide ? 0x3ULL : 0x1ULL);
-        atomic_store_explicit(&s_swift_meta_hide_cache[slot], val, memory_order_relaxed);
-    }
+    pt_ptr_bool_cache_put(s_swift_meta_hide_cache, &ck, hide);
     return hide;
 }
 
@@ -1110,24 +1025,16 @@ static _Thread_local uintptr_t s_tls_swift_stack_top = 0;
 static _Atomic uint64_t s_swift_caller_img_cache[PT_SWIFT_CALLER_IMG_CACHE_SIZE];
 
 static BOOL pt_is_libswift_or_usr_lib_addr(const void *stripped_addr) {
-    uintptr_t akey = (uintptr_t)stripped_addr;
-    if (stripped_addr != NULL && (akey >> 48) == 0ULL && (akey & 0x3U) == 0ULL) {
-        uint64_t dyld_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire) & 0xFFFFULL;
-        uint64_t tag_prefix = (dyld_gen << 48) | (uint64_t)akey;
-        size_t slot = (size_t)(((akey >> 2) * 11400714819323198485ULL) >> 56) & (PT_SWIFT_CALLER_IMG_CACHE_SIZE - 1U);
-        uint64_t entry = atomic_load_explicit(&s_swift_caller_img_cache[slot], memory_order_relaxed);
-        if ((entry & ~0x3ULL) == tag_prefix && (entry & 0x1ULL) != 0ULL) {
-            return ((entry & 0x2ULL) != 0ULL);
-        }
-        const char *img0 = dyld_image_path_containing_address(stripped_addr);
-        BOOL is_sys_swift = (img0 != NULL && (strncmp(img0, "/usr/lib/", 9) == 0 || strstr(img0, "libswift") != NULL));
-        atomic_store_explicit(&s_swift_caller_img_cache[slot],
-                              tag_prefix | (is_sys_swift ? 0x3ULL : 0x1ULL),
-                              memory_order_relaxed);
-        return is_sys_swift;
+    uint64_t dyld_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire) & 0xFFFFULL;
+    pt_ptr_bool_cache_key_t ck;
+    BOOL cached = NO;
+    if (pt_ptr_bool_cache_try_get(s_swift_caller_img_cache, PT_SWIFT_CALLER_IMG_CACHE_SIZE, stripped_addr, dyld_gen, 0x3U, &ck, &cached)) {
+        return cached;
     }
     const char *img0 = dyld_image_path_containing_address(stripped_addr);
-    return (img0 != NULL && (strncmp(img0, "/usr/lib/", 9) == 0 || strstr(img0, "libswift") != NULL));
+    BOOL is_sys_swift = (img0 != NULL && (strncmp(img0, "/usr/lib/", 9) == 0 || strstr(img0, "libswift") != NULL));
+    pt_ptr_bool_cache_put(s_swift_caller_img_cache, &ck, is_sys_swift);
+    return is_sys_swift;
 }
 
 static BOOL pt_is_swift_type_lookup_app_caller(const void *ret_addr, uintptr_t start_fp) {
@@ -1210,165 +1117,64 @@ static BOOL pt_should_hide_returned_swift_metadata_cached(const void *meta,
     return (*inoutAppCaller != 0 && pt_should_hide_swift_metadata_ptr(meta));
 }
 
-static const void *pt_swift_getTypeByMangledNameInContext(const char *typeNameStart,
-                                                         size_t typeNameLength,
-                                                         const void *context,
-                                                         const void * const *genericArgs)
-    __attribute__((swiftcall)) {
-    const void *caller = __builtin_return_address(0);
-    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-    int appCaller = -1;
-    if (pt_should_hide_swift_type_lookup_cached(typeNameStart, typeNameLength, caller, fp, &appCaller) ||
-        &swift_getTypeByMangledNameInContext == NULL) {
-        return NULL;
-    }
-    const void *meta = swift_getTypeByMangledNameInContext(typeNameStart, typeNameLength, context, genericArgs);
-    if (pt_should_hide_returned_swift_metadata_cached(meta, caller, fp, &appCaller)) {
-        return NULL;
-    }
-    return meta;
+#define PT_DYLD_UNWRAP(...) __VA_ARGS__
+
+#define PT_DEFINE_SWIFT_MANGLED_LOOKUP_HOOK(fn_name, orig_fn, params, call_args) \
+static const void *fn_name(PT_DYLD_UNWRAP params) __attribute__((swiftcall)) { \
+    const void *caller = __builtin_return_address(0); \
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0); \
+    int appCaller = -1; \
+    if (pt_should_hide_swift_type_lookup_cached(typeNameStart, typeNameLength, caller, fp, &appCaller) || \
+        &(orig_fn) == NULL) { \
+        return NULL; \
+    } \
+    const void *meta = orig_fn(PT_DYLD_UNWRAP call_args); \
+    if (pt_should_hide_returned_swift_metadata_cached(meta, caller, fp, &appCaller)) { \
+        return NULL; \
+    } \
+    return meta; \
 }
 
-static const void *pt_swift_getTypeByMangledNameInContext2(const char *typeNameStart,
-                                                          size_t typeNameLength,
-                                                          const void *context,
-                                                          const void * const *genericArgs)
-    __attribute__((swiftcall)) {
-    const void *caller = __builtin_return_address(0);
-    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-    int appCaller = -1;
-    if (pt_should_hide_swift_type_lookup_cached(typeNameStart, typeNameLength, caller, fp, &appCaller) ||
-        &swift_getTypeByMangledNameInContext2 == NULL) {
-        return NULL;
-    }
-    const void *meta = swift_getTypeByMangledNameInContext2(typeNameStart, typeNameLength, context, genericArgs);
-    if (pt_should_hide_returned_swift_metadata_cached(meta, caller, fp, &appCaller)) {
-        return NULL;
-    }
-    return meta;
-}
-
-static const void *pt_swift_getTypeByMangledNameInContextInMetadataState(size_t metadataState,
-                                                                        const char *typeNameStart,
-                                                                        size_t typeNameLength,
-                                                                        const void *context,
-                                                                        const void * const *genericArgs)
-    __attribute__((swiftcall)) {
-    const void *caller = __builtin_return_address(0);
-    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-    int appCaller = -1;
-    if (pt_should_hide_swift_type_lookup_cached(typeNameStart, typeNameLength, caller, fp, &appCaller) ||
-        &swift_getTypeByMangledNameInContextInMetadataState == NULL) {
-        return NULL;
-    }
-    const void *meta = swift_getTypeByMangledNameInContextInMetadataState(metadataState,
-                                                                          typeNameStart,
-                                                                          typeNameLength,
-                                                                          context,
-                                                                          genericArgs);
-    if (pt_should_hide_returned_swift_metadata_cached(meta, caller, fp, &appCaller)) {
-        return NULL;
-    }
-    return meta;
-}
-
-static const void *pt_swift_getTypeByMangledNameInContextInMetadataState2(size_t metadataState,
-                                                                         const char *typeNameStart,
-                                                                         size_t typeNameLength,
-                                                                         const void *context,
-                                                                         const void * const *genericArgs)
-    __attribute__((swiftcall)) {
-    const void *caller = __builtin_return_address(0);
-    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-    int appCaller = -1;
-    if (pt_should_hide_swift_type_lookup_cached(typeNameStart, typeNameLength, caller, fp, &appCaller) ||
-        &swift_getTypeByMangledNameInContextInMetadataState2 == NULL) {
-        return NULL;
-    }
-    const void *meta = swift_getTypeByMangledNameInContextInMetadataState2(metadataState,
-                                                                           typeNameStart,
-                                                                           typeNameLength,
-                                                                           context,
-                                                                           genericArgs);
-    if (pt_should_hide_returned_swift_metadata_cached(meta, caller, fp, &appCaller)) {
-        return NULL;
-    }
-    return meta;
-}
-
-static const void *pt_swift_getTypeByMangledNameInEnvironment(const char *typeNameStart,
-                                                              size_t typeNameLength,
-                                                              const void *environment,
-                                                              const void * const *genericArgs)
-    __attribute__((swiftcall)) {
-    const void *caller = __builtin_return_address(0);
-    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-    int appCaller = -1;
-    if (pt_should_hide_swift_type_lookup_cached(typeNameStart, typeNameLength, caller, fp, &appCaller) ||
-        &swift_getTypeByMangledNameInEnvironment == NULL) {
-        return NULL;
-    }
-    const void *meta = swift_getTypeByMangledNameInEnvironment(typeNameStart,
-                                                              typeNameLength,
-                                                              environment,
-                                                              genericArgs);
-    if (pt_should_hide_returned_swift_metadata_cached(meta, caller, fp, &appCaller)) {
-        return NULL;
-    }
-    return meta;
-}
-
-static const void *pt_swift_getTypeByMangledNameInEnvironmentInMetadataState(size_t metadataState,
-                                                                             const char *typeNameStart,
-                                                                             size_t typeNameLength,
-                                                                             const void *environment,
-                                                                             const void * const *genericArgs)
-    __attribute__((swiftcall)) {
-    const void *caller = __builtin_return_address(0);
-    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-    int appCaller = -1;
-    if (pt_should_hide_swift_type_lookup_cached(typeNameStart, typeNameLength, caller, fp, &appCaller) ||
-        &swift_getTypeByMangledNameInEnvironmentInMetadataState == NULL) {
-        return NULL;
-    }
-    const void *meta = swift_getTypeByMangledNameInEnvironmentInMetadataState(metadataState,
-                                                                             typeNameStart,
-                                                                             typeNameLength,
-                                                                             environment,
-                                                                             genericArgs);
-    if (pt_should_hide_returned_swift_metadata_cached(meta, caller, fp, &appCaller)) {
-        return NULL;
-    }
-    return meta;
-}
-
-static const void *pt_swift_getTypeByMangledName(size_t metadataState,
-                                                 const char *typeNameStart,
-                                                 size_t typeNameLength,
-                                                 const void * const *origGenericArgs,
-                                                 void *substGenericParam,
-                                                 void *substWitnessTable)
-    __attribute__((swiftcall)) {
-    const void *caller = __builtin_return_address(0);
-    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-    int appCaller = -1;
-    if (pt_should_hide_swift_type_lookup_cached(typeNameStart, typeNameLength, caller, fp, &appCaller) ||
-        &swift_getTypeByMangledName == NULL) {
-        return NULL;
-    }
-    const void *meta = swift_getTypeByMangledName(metadataState,
-                                                  typeNameStart,
-                                                  typeNameLength,
-                                                  origGenericArgs,
-                                                  substGenericParam,
-                                                  substWitnessTable);
-    if (pt_should_hide_returned_swift_metadata_cached(meta, caller, fp, &appCaller)) {
-        return NULL;
-    }
-    return meta;
-}
+PT_DEFINE_SWIFT_MANGLED_LOOKUP_HOOK(
+    pt_swift_getTypeByMangledNameInContext,
+    swift_getTypeByMangledNameInContext,
+    (const char *typeNameStart, size_t typeNameLength, const void *context, const void * const *genericArgs),
+    (typeNameStart, typeNameLength, context, genericArgs))
+PT_DEFINE_SWIFT_MANGLED_LOOKUP_HOOK(
+    pt_swift_getTypeByMangledNameInContext2,
+    swift_getTypeByMangledNameInContext2,
+    (const char *typeNameStart, size_t typeNameLength, const void *context, const void * const *genericArgs),
+    (typeNameStart, typeNameLength, context, genericArgs))
+PT_DEFINE_SWIFT_MANGLED_LOOKUP_HOOK(
+    pt_swift_getTypeByMangledNameInContextInMetadataState,
+    swift_getTypeByMangledNameInContextInMetadataState,
+    (size_t metadataState, const char *typeNameStart, size_t typeNameLength, const void *context, const void * const *genericArgs),
+    (metadataState, typeNameStart, typeNameLength, context, genericArgs))
+PT_DEFINE_SWIFT_MANGLED_LOOKUP_HOOK(
+    pt_swift_getTypeByMangledNameInContextInMetadataState2,
+    swift_getTypeByMangledNameInContextInMetadataState2,
+    (size_t metadataState, const char *typeNameStart, size_t typeNameLength, const void *context, const void * const *genericArgs),
+    (metadataState, typeNameStart, typeNameLength, context, genericArgs))
+PT_DEFINE_SWIFT_MANGLED_LOOKUP_HOOK(
+    pt_swift_getTypeByMangledNameInEnvironment,
+    swift_getTypeByMangledNameInEnvironment,
+    (const char *typeNameStart, size_t typeNameLength, const void *environment, const void * const *genericArgs),
+    (typeNameStart, typeNameLength, environment, genericArgs))
+PT_DEFINE_SWIFT_MANGLED_LOOKUP_HOOK(
+    pt_swift_getTypeByMangledNameInEnvironmentInMetadataState,
+    swift_getTypeByMangledNameInEnvironmentInMetadataState,
+    (size_t metadataState, const char *typeNameStart, size_t typeNameLength, const void *environment, const void * const *genericArgs),
+    (metadataState, typeNameStart, typeNameLength, environment, genericArgs))
+PT_DEFINE_SWIFT_MANGLED_LOOKUP_HOOK(
+    pt_swift_getTypeByMangledName,
+    swift_getTypeByMangledName,
+    (size_t metadataState, const char *typeNameStart, size_t typeNameLength, const void * const *origGenericArgs, void *substGenericParam, void *substWitnessTable),
+    (metadataState, typeNameStart, typeNameLength, origGenericArgs, substGenericParam, substWitnessTable))
 
 static BOOL pt_should_hide_swift_protocol_descriptor_uncached(const void *protocol) {
+    if (protocol == NULL || (((uintptr_t)protocol & 0x3U) != 0U) || !pt_is_valid_user_pointer(protocol)) {
+        return NO;
+    }
     const struct mach_header *mh = dyld_image_header_containing_address(protocol);
     const char *img = dyld_image_path_containing_address(protocol);
     if ((mh != NULL && pt_is_hidden_dyld_image_header(mh)) ||
@@ -1400,37 +1206,24 @@ static BOOL pt_should_hide_swift_protocol_descriptor_uncached(const void *protoc
     if (!pt_is_compat13_7_active()) {
         return NO;
     }
-    return (strcmp(pbuf, "Sendable") == 0 ||
-            strcmp(pbuf, "App") == 0 ||
-            strcmp(pbuf, "Scene") == 0 ||
-            strcmp(pbuf, "FormatStyle") == 0 ||
-            strcmp(pbuf, "Observable") == 0 ||
-            strcmp(pbuf, "Actor") == 0 ||
-            strcmp(pbuf, "Clock") == 0 ||
-            strcmp(pbuf, "DurationProtocol") == 0);
+    static const char *const kCompat13Protocols[] = {
+        "Sendable", "App", "Scene", "FormatStyle",
+        "Observable", "Actor", "Clock", "DurationProtocol"
+    };
+    return pt_cstr_in_list(pbuf, kCompat13Protocols, sizeof(kCompat13Protocols) / sizeof(kCompat13Protocols[0]));
 }
 
 static BOOL pt_should_hide_swift_protocol_descriptor_with_gen(const void *protocol, uint64_t gen) {
-    if (protocol == NULL || (((uintptr_t)protocol & 0x3U) != 0) || !pt_is_valid_user_pointer(protocol)) {
+    if (protocol == NULL || (((uintptr_t)protocol & 0x3U) != 0U) || !pt_is_valid_user_pointer(protocol)) {
         return NO;
     }
-    uintptr_t pkey = (uintptr_t)protocol;
-    BOOL cacheable = ((pkey >> 48) == 0ULL && (pkey & 0x3U) == 0ULL);
-    size_t slot = 0U;
-    uint64_t tag_prefix = 0ULL;
-    if (cacheable) {
-        slot = (size_t)(((pkey >> 2) * 11400714819323198485ULL) >> 53) & (PT_SWIFT_PROTO_CACHE_SIZE - 1U);
-        tag_prefix = (gen << 48) | (uint64_t)pkey;
-        uint64_t entry = atomic_load_explicit(&s_swift_proto_hide_cache[slot], memory_order_relaxed);
-        if ((entry & ~0x3ULL) == tag_prefix && (entry & 0x1ULL) != 0ULL) {
-            return ((entry & 0x2ULL) != 0ULL);
-        }
+    pt_ptr_bool_cache_key_t ck;
+    BOOL cached = NO;
+    if (pt_ptr_bool_cache_try_get(s_swift_proto_hide_cache, PT_SWIFT_PROTO_CACHE_SIZE, protocol, gen, 0x3U, &ck, &cached)) {
+        return cached;
     }
     BOOL hide = pt_should_hide_swift_protocol_descriptor_uncached(protocol);
-    if (cacheable) {
-        uint64_t val = tag_prefix | (hide ? 0x3ULL : 0x1ULL);
-        atomic_store_explicit(&s_swift_proto_hide_cache[slot], val, memory_order_relaxed);
-    }
+    pt_ptr_bool_cache_put(s_swift_proto_hide_cache, &ck, hide);
     return hide;
 }
 
@@ -1438,114 +1231,61 @@ static BOOL pt_swift_wt_is_hidden_with_gen(const void *wt, uint64_t gen) {
     if (wt == NULL) {
         return NO;
     }
-    uintptr_t wkey = (uintptr_t)wt;
-    BOOL cacheable = ((wkey >> 48) == 0ULL && (wkey & 0x3U) == 0ULL);
-    size_t slot = 0U;
-    uint64_t tag_prefix = 0ULL;
-    if (cacheable) {
-        slot = (size_t)(((wkey >> 2) * 11400714819323198485ULL) >> 52) & (PT_SWIFT_WT_CACHE_SIZE - 1U);
-        tag_prefix = (gen << 48) | (uint64_t)wkey;
-        uint64_t entry = atomic_load_explicit(&s_swift_wt_hide_cache[slot], memory_order_relaxed);
-        if ((entry & ~0x3ULL) == tag_prefix && (entry & 0x1ULL) != 0ULL) {
-            return ((entry & 0x2ULL) != 0ULL);
-        }
+    pt_ptr_bool_cache_key_t ck;
+    BOOL cached = NO;
+    if (pt_ptr_bool_cache_try_get(s_swift_wt_hide_cache, PT_SWIFT_WT_CACHE_SIZE, wt, gen, 0x3U, &ck, &cached)) {
+        return cached;
     }
     const struct mach_header *wmh = dyld_image_header_containing_address(wt);
     const char *wimg = dyld_image_path_containing_address(wt);
     BOOL hide = ((wmh != NULL && pt_is_hidden_dyld_image_header(wmh)) ||
                  (wimg != NULL && pt_should_hide_dyld_image(wimg)));
-    if (cacheable) {
-        uint64_t val = tag_prefix | (hide ? 0x3ULL : 0x1ULL);
-        atomic_store_explicit(&s_swift_wt_hide_cache[slot], val, memory_order_relaxed);
-    }
+    pt_ptr_bool_cache_put(s_swift_wt_hide_cache, &ck, hide);
     return hide;
 }
 
-static const void *pt_swift_conformsToProtocol(const void *type, const void *protocol) {
-    if (&swift_conformsToProtocol == NULL) {
-        return NULL;
-    }
-    BOOL appCaller = (pt_is_bypass_enabled() &&
-                      pt_is_swift_type_lookup_app_caller(__builtin_return_address(0), (uintptr_t)__builtin_frame_address(0)));
-    uint64_t gen = 0ULL;
-    if (appCaller) {
-        gen = pt_swift_cache_gen_tag();
-        if (pt_should_hide_swift_metadata_ptr_with_gen(type, gen) ||
-            pt_should_hide_swift_protocol_descriptor_with_gen(protocol, gen)) {
-            return NULL;
-        }
-    }
-    const void *wt = swift_conformsToProtocol(type, protocol);
-    if (appCaller && wt != NULL && pt_swift_wt_is_hidden_with_gen(wt, gen)) {
-        return NULL;
-    }
-    return wt;
+#define PT_DEFINE_SWIFT_CONFORMS_HOOK(fn_name, orig_fn, params, call_args) \
+static const void *fn_name(PT_DYLD_UNWRAP params) { \
+    if (&(orig_fn) == NULL) { \
+        return NULL; \
+    } \
+    BOOL appCaller = (pt_is_bypass_enabled() && \
+                      pt_is_swift_type_lookup_app_caller(__builtin_return_address(0), (uintptr_t)__builtin_frame_address(0))); \
+    uint64_t gen = 0ULL; \
+    if (appCaller) { \
+        gen = pt_swift_cache_gen_tag(); \
+        if (pt_should_hide_swift_metadata_ptr_with_gen(type, gen) || \
+            pt_should_hide_swift_protocol_descriptor_with_gen(protocol, gen)) { \
+            return NULL; \
+        } \
+    } \
+    const void *wt = orig_fn(PT_DYLD_UNWRAP call_args); \
+    if (appCaller && wt != NULL && pt_swift_wt_is_hidden_with_gen(wt, gen)) { \
+        return NULL; \
+    } \
+    return wt; \
 }
 
-static const void *pt_swift_conformsToProtocol2(const void *type, const void *protocol) {
-    if (&swift_conformsToProtocol2 == NULL) {
-        return NULL;
-    }
-    BOOL appCaller = (pt_is_bypass_enabled() &&
-                      pt_is_swift_type_lookup_app_caller(__builtin_return_address(0), (uintptr_t)__builtin_frame_address(0)));
-    uint64_t gen = 0ULL;
-    if (appCaller) {
-        gen = pt_swift_cache_gen_tag();
-        if (pt_should_hide_swift_metadata_ptr_with_gen(type, gen) ||
-            pt_should_hide_swift_protocol_descriptor_with_gen(protocol, gen)) {
-            return NULL;
-        }
-    }
-    const void *wt = swift_conformsToProtocol2(type, protocol);
-    if (appCaller && wt != NULL && pt_swift_wt_is_hidden_with_gen(wt, gen)) {
-        return NULL;
-    }
-    return wt;
-}
-
-static const void *pt_swift_conformsToProtocolCommon(const void *type, const void *protocol) {
-    if (&swift_conformsToProtocolCommon == NULL) {
-        return NULL;
-    }
-    BOOL appCaller = (pt_is_bypass_enabled() &&
-                      pt_is_swift_type_lookup_app_caller(__builtin_return_address(0), (uintptr_t)__builtin_frame_address(0)));
-    uint64_t gen = 0ULL;
-    if (appCaller) {
-        gen = pt_swift_cache_gen_tag();
-        if (pt_should_hide_swift_metadata_ptr_with_gen(type, gen) ||
-            pt_should_hide_swift_protocol_descriptor_with_gen(protocol, gen)) {
-            return NULL;
-        }
-    }
-    const void *wt = swift_conformsToProtocolCommon(type, protocol);
-    if (appCaller && wt != NULL && pt_swift_wt_is_hidden_with_gen(wt, gen)) {
-        return NULL;
-    }
-    return wt;
-}
-
-static const void *pt_swift_conformsToProtocolWithExecutionContext(const void *type,
-                                                                 const void *protocol,
-                                                                 const void *ctx) {
-    if (&swift_conformsToProtocolWithExecutionContext == NULL) {
-        return NULL;
-    }
-    BOOL appCaller = (pt_is_bypass_enabled() &&
-                      pt_is_swift_type_lookup_app_caller(__builtin_return_address(0), (uintptr_t)__builtin_frame_address(0)));
-    uint64_t gen = 0ULL;
-    if (appCaller) {
-        gen = pt_swift_cache_gen_tag();
-        if (pt_should_hide_swift_metadata_ptr_with_gen(type, gen) ||
-            pt_should_hide_swift_protocol_descriptor_with_gen(protocol, gen)) {
-            return NULL;
-        }
-    }
-    const void *wt = swift_conformsToProtocolWithExecutionContext(type, protocol, ctx);
-    if (appCaller && wt != NULL && pt_swift_wt_is_hidden_with_gen(wt, gen)) {
-        return NULL;
-    }
-    return wt;
-}
+PT_DEFINE_SWIFT_CONFORMS_HOOK(
+    pt_swift_conformsToProtocol,
+    swift_conformsToProtocol,
+    (const void *type, const void *protocol),
+    (type, protocol))
+PT_DEFINE_SWIFT_CONFORMS_HOOK(
+    pt_swift_conformsToProtocol2,
+    swift_conformsToProtocol2,
+    (const void *type, const void *protocol),
+    (type, protocol))
+PT_DEFINE_SWIFT_CONFORMS_HOOK(
+    pt_swift_conformsToProtocolCommon,
+    swift_conformsToProtocolCommon,
+    (const void *type, const void *protocol),
+    (type, protocol))
+PT_DEFINE_SWIFT_CONFORMS_HOOK(
+    pt_swift_conformsToProtocolWithExecutionContext,
+    swift_conformsToProtocolWithExecutionContext,
+    (const void *type, const void *protocol, const void *ctx),
+    (type, protocol, ctx))
 
 static BOOL pt_is_hidden_swift_type_cstr(const char *buf, size_t len) {
     if (pt_is_hidden_swift_mangled_type_name(buf, len)) {
@@ -1642,58 +1382,24 @@ static BOOL pt_is_compat13_hidden_swift_dlsym_symbol(const char *symbol) {
     if (symbol[0] != '$' || symbol[1] != 's') {
         return NO;
     }
-    switch (symbol[2]) {
-    case '7':
-        if (!PT_HAS_PREFIX_LIT(symbol + 3, "SwiftUI")) {
-            return NO;
-        }
-        return PT_HAS_PREFIX_LIT(symbol + 10, "10LazyVStack") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "12ProgressView") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "10LazyHStack") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "9LazyVGrid") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "9LazyHGrid") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "10TextEditor") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "11ColorPicker") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "10AsyncImage") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "15NavigationStack") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "19NavigationSplitViewV") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "4GridV") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "7GridRowV") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "10AppStorage") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "11StateObject") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "12SceneStorage") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "12ScaledMetric") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "3AppP") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "5SceneP") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "11WindowGroupV") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "6CanvasV") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "12TimelineViewV") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "5LabelV") ||
-               PT_HAS_PREFIX_LIT(symbol + 10, "4LinkV");
-    case '1':
-        return PT_HAS_PREFIX_LIT(symbol, "$s10Foundation16AttributedString") ||
-               PT_HAS_PREFIX_LIT(symbol, "$s10Foundation11FormatStyle") ||
-               PT_HAS_PREFIX_LIT(symbol, "$s10Foundation10Morphology") ||
-               PT_HAS_PREFIX_LIT(symbol, "$s17_StringProcessing") ||
-               PT_HAS_PREFIX_LIT(symbol, "$s11Observation") ||
-               PT_HAS_PREFIX_LIT(symbol, "$s12_Concurrency");
-    case '8':
-        return PT_HAS_PREFIX_LIT(symbol, "$s8StoreKit7Product") ||
-               PT_HAS_PREFIX_LIT(symbol, "$s8StoreKit11Transaction");
-    case 's':
-        return PT_HAS_PREFIX_LIT(symbol, "$ss8DurationV") ||
-               PT_HAS_PREFIX_LIT(symbol, "$ss15ContinuousClockV") ||
-               PT_HAS_PREFIX_LIT(symbol, "$ss15SuspendingClockV") ||
-               PT_HAS_PREFIX_LIT(symbol, "$ss8SendableP");
-    case 'S':
-        return PT_HAS_PREFIX_LIT(symbol, "$sScT");
-    case '2':
-        return PT_HAS_PREFIX_LIT(symbol, "$s22UniformTypeIdentifiers6UTType");
-    case '5':
-        return PT_HAS_PREFIX_LIT(symbol, "$s5OSLog6Logger");
-    default:
-        return NO;
+    static const char *const kSwiftUIPrefixes[] = {
+        "10LazyVStack", "12ProgressView", "10LazyHStack", "9LazyVGrid", "9LazyHGrid",
+        "10TextEditor", "11ColorPicker", "10AsyncImage", "15NavigationStack",
+        "19NavigationSplitViewV", "4GridV", "7GridRowV", "10AppStorage",
+        "11StateObject", "12SceneStorage", "12ScaledMetric", "3AppP", "5SceneP",
+        "11WindowGroupV", "6CanvasV", "12TimelineViewV", "5LabelV", "4LinkV"
+    };
+    static const char *const kOtherPrefixes[] = {
+        "10Foundation16AttributedString", "10Foundation11FormatStyle", "10Foundation10Morphology",
+        "17_StringProcessing", "11Observation", "12_Concurrency",
+        "8StoreKit7Product", "8StoreKit11Transaction",
+        "s8DurationV", "s15ContinuousClockV", "s15SuspendingClockV", "s8SendableP",
+        "ScT", "22UniformTypeIdentifiers6UTType", "5OSLog6Logger"
+    };
+    if (PT_HAS_PREFIX_LIT(symbol + 2, "7SwiftUI")) {
+        return pt_cstr_has_any_prefix(symbol + 10, kSwiftUIPrefixes, sizeof(kSwiftUIPrefixes) / sizeof(kSwiftUIPrefixes[0]));
     }
+    return pt_cstr_has_any_prefix(symbol + 2, kOtherPrefixes, sizeof(kOtherPrefixes) / sizeof(kOtherPrefixes[0]));
 }
 
 static void *pt_dlsym(void *handle, const char *symbol) {
@@ -1710,22 +1416,19 @@ static void *pt_dlsym(void *handle, const char *symbol) {
     }
     BOOL app_caller = (pt_is_bypass_enabled() && !is_sys_or_pt);
     if (app_caller && symbol != NULL) {
-        if (strncmp(symbol, "OBJC_CLASS_$_", 13) == 0) {
-            const char *clsName = symbol + 13;
-            if (pt_should_hide_resolved_objc_class(clsName, (__bridge Class)pt_orig_objc_lookUpClass(clsName))) {
-                PT_DEBUG_TRACE("dyld", "hid dlsym symbol=%s", symbol);
-                pt_set_synthetic_dlerror("symbol not found");
-                return NULL;
+        const char *clsName = NULL;
+        static const struct { const char *pfx; size_t len; } kObjcSyms[] = {
+            PT_STR_ENTRY("OBJC_CLASS_$_"),
+            PT_STR_ENTRY("OBJC_METACLASS_$_"),
+            PT_STR_ENTRY("OBJC_EHTYPE_$_"),
+        };
+        for (size_t i = 0; i < sizeof(kObjcSyms) / sizeof(kObjcSyms[0]); i++) {
+            if (strncmp(symbol, kObjcSyms[i].pfx, kObjcSyms[i].len) == 0) {
+                clsName = symbol + kObjcSyms[i].len;
+                break;
             }
-        } else if (strncmp(symbol, "OBJC_METACLASS_$_", 17) == 0) {
-            const char *clsName = symbol + 17;
-            if (pt_should_hide_resolved_objc_class(clsName, (__bridge Class)pt_orig_objc_lookUpClass(clsName))) {
-                PT_DEBUG_TRACE("dyld", "hid dlsym symbol=%s", symbol);
-                pt_set_synthetic_dlerror("symbol not found");
-                return NULL;
-            }
-        } else if (strncmp(symbol, "OBJC_EHTYPE_$_", 14) == 0) {
-            const char *clsName = symbol + 14;
+        }
+        if (clsName != NULL) {
             if (pt_should_hide_resolved_objc_class(clsName, (__bridge Class)pt_orig_objc_lookUpClass(clsName))) {
                 PT_DEBUG_TRACE("dyld", "hid dlsym symbol=%s", symbol);
                 pt_set_synthetic_dlerror("symbol not found");

@@ -365,6 +365,7 @@ __attribute__((visibility("hidden"))) int pt_fs_fgetattrlist_with_caller(int fd,
 __attribute__((visibility("hidden"))) int pt_fs_getattrlistat_with_caller(int fd, const char *path, void *attrList, void *attrBuf, size_t attrBufSize, unsigned long options, const void *caller);
 __attribute__((visibility("hidden"))) int pt_fs_getattrlistbulk_with_caller(int dirfd, void *attrList, void *attrBuf, size_t attrBufSize, uint64_t options, const void *caller);
 __attribute__((visibility("hidden"))) int pt_fs_statfs_with_caller(const char *path, struct statfs *buf, const void *caller);
+__attribute__((visibility("hidden"))) int pt_fs_statfs_with_caller_ex(const char *path, struct statfs *buf, int (*ext_statfs_fn)(const char *, struct statfs *, int), int ext_flags, const void *caller);
 __attribute__((visibility("hidden"))) int pt_fs_fstatfs_with_caller(int fd, struct statfs *buf, const void *caller);
 __attribute__((visibility("hidden"))) int pt_fs_getfsstat_with_caller(struct statfs *buf, int bufsize, int mode, const void *caller);
 __attribute__((visibility("hidden"))) int pt_fs_prepare_statfs_path_with_caller(const char *path, const void *caller, char *vbuf, size_t vbuf_size, const char **out_resolved);

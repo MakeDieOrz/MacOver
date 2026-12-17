@@ -375,8 +375,33 @@ static NSDictionary *ps_virtualize_nserror_dict(NSDictionary *ui,
                                                 const ps_nserror_visit_stack_t *visitStack,
                                                 NSMutableDictionary<NSString *, NSString *> * __strong *parentReplacedStringsPtr);
 
+static id ps_virtualize_nserror_value(id val,
+                                      BOOL usePrivatePrefix,
+                                      int depth,
+                                      const ps_nserror_visit_stack_t *visitStack,
+                                      NSMutableDictionary<NSString *, NSString *> * __strong *replacedStringsPtr);
+
 static NSError *ps_virtualize_nserror_recursive(NSError *err, BOOL usePrivatePrefix, int depth) {
     return ps_virtualize_nserror_recursive_inner(err, usePrivatePrefix, depth, NULL);
+}
+
+static NSArray *ps_virtualize_nserror_array(NSArray *items,
+                                            BOOL usePrivatePrefix,
+                                            int depth,
+                                            const ps_nserror_visit_stack_t *nextStack,
+                                            NSMutableDictionary<NSString *, NSString *> * __strong *replacedStringsPtr) {
+    NSMutableArray *mapped = nil;
+    for (NSUInteger i = 0; i < items.count; i++) {
+        id elem = items[i];
+        id newElem = ps_virtualize_nserror_value(elem, usePrivatePrefix, depth + 1, nextStack, replacedStringsPtr);
+        if (newElem != elem && newElem != nil) {
+            if (mapped == nil) {
+                mapped = [items mutableCopy];
+            }
+            mapped[i] = newElem;
+        }
+    }
+    return mapped;
 }
 
 static id ps_virtualize_nserror_value(id val,
@@ -440,38 +465,16 @@ static id ps_virtualize_nserror_value(id val,
             return val;
         }
         ps_nserror_visit_stack_t nextStack = ps_nserror_visit_push(visitStack, valPtr);
-        NSArray *arr = (NSArray *)val;
-        NSMutableArray *mappedArr = nil;
-        for (NSUInteger i = 0; i < arr.count; i++) {
-            id elem = arr[i];
-            id newElem = ps_virtualize_nserror_value(elem, usePrivatePrefix, depth + 1, &nextStack, replacedStringsPtr);
-            if (newElem != elem && newElem != nil) {
-                if (mappedArr == nil) {
-                    mappedArr = [arr mutableCopy];
-                }
-                mappedArr[i] = newElem;
-            }
-        }
-        return (mappedArr != nil) ? [mappedArr copy] : val;
+        NSArray *mapped = ps_virtualize_nserror_array((NSArray *)val, usePrivatePrefix, depth, &nextStack, replacedStringsPtr);
+        return (mapped != nil) ? [mapped copy] : val;
     }
     if ([val isKindOfClass:[NSSet class]]) {
         if (depth >= PS_NSERROR_MAX_DEPTH || ps_nserror_visit_contains(visitStack, valPtr)) {
             return val;
         }
         ps_nserror_visit_stack_t nextStack = ps_nserror_visit_push(visitStack, valPtr);
-        NSArray *items = [(NSSet *)val allObjects];
-        NSMutableArray *mappedItems = nil;
-        for (NSUInteger i = 0; i < items.count; i++) {
-            id elem = items[i];
-            id newElem = ps_virtualize_nserror_value(elem, usePrivatePrefix, depth + 1, &nextStack, replacedStringsPtr);
-            if (newElem != elem && newElem != nil) {
-                if (mappedItems == nil) {
-                    mappedItems = [items mutableCopy];
-                }
-                mappedItems[i] = newElem;
-            }
-        }
-        return (mappedItems != nil) ? [NSSet setWithArray:mappedItems] : val;
+        NSArray *mapped = ps_virtualize_nserror_array([(NSSet *)val allObjects], usePrivatePrefix, depth, &nextStack, replacedStringsPtr);
+        return (mapped != nil) ? [NSSet setWithArray:mapped] : val;
     }
     return val;
 }
@@ -568,6 +571,12 @@ static NSError *ps_virtualize_nserror_recursive_inner(NSError *err,
         return err;
     }
     return [NSError errorWithDomain:err.domain code:err.code userInfo:newUI];
+}
+
+static inline void ps_set_cocoa_error(NSError **error, NSInteger code) {
+    if (error != NULL) {
+        *error = [NSError errorWithDomain:NSCocoaErrorDomain code:code userInfo:nil];
+    }
 }
 
 __attribute__((visibility("hidden")))
@@ -984,67 +993,48 @@ static inline BOOL ps_is_hidden_url_item(NSString *itemPath, const void *caller)
     return ps_is_hidden_path(itemPath, caller);
 }
 
-- (NSArray<NSString *> *) pm_contentsOfDirectoryAtPath:(NSString *)path error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
+static NSArray<NSString *> *ps_fm_dir_list_at_path(id fm,
+                                                     NSString *path,
+                                                     SEL swzSel,
+                                                     BOOL hasError,
+                                                     NSError **error,
+                                                     const void *caller) {
     NSString *origPath = path;
     BOOL wasVirtual = (origPath != nil && ps_is_virtual_container_nsstring(origPath));
     BOOL usePrivatePrefix = (origPath != nil && [origPath hasPrefix:@"/private/"]);
     path = ps_resolve_virtual_nsstring_path(path);
-    if (ps_is_hidden_path(path, caller) || ps_is_virtual_ancestor_nsstring(path)) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain
-                                         code:ps_is_virtual_ancestor_nsstring(path) ? NSFileReadNoPermissionError : NSFileReadNoSuchFileError
-                                     userInfo:nil];
+    BOOL hidden = ps_is_hidden_path(path, caller);
+    BOOL ancestor = ps_is_virtual_ancestor_nsstring(path);
+    if (hidden || ancestor) {
+        if (hasError) {
+            ps_set_cocoa_error(error, ancestor ? NSFileReadNoPermissionError : NSFileReadNoSuchFileError);
         }
         return nil;
     }
-    NSError *localErr = nil;
-    NSArray<NSString *> *items = [self pm_contentsOfDirectoryAtPath:path error:(error != NULL ? &localErr : NULL)];
-    if (items == nil) {
+    NSError * __autoreleasing localErr = nil;
+    NSError * __autoreleasing *errPtr = (hasError && error != NULL) ? &localErr : NULL;
+    NSArray<NSString *> *items = hasError
+        ? ((NSArray<NSString *> *(*)(id, SEL, NSString *, NSError * __autoreleasing *))objc_msgSend)(fm, swzSel, path, errPtr)
+        : ((NSArray<NSString *> *(*)(id, SEL, NSString *))objc_msgSend)(fm, swzSel, path);
+    if (hasError && items == nil) {
         ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
     }
     NSString *baseDir = (path.length > 0 && ![path hasPrefix:@"/"])
-        ? [[self pm_currentDirectoryPath] stringByAppendingPathComponent:path]
+        ? [[fm pm_currentDirectoryPath] stringByAppendingPathComponent:path]
         : path;
     return ps_filter_dir_items(items, baseDir, caller);
+}
+
+- (NSArray<NSString *> *) pm_contentsOfDirectoryAtPath:(NSString *)path error:(NSError **)error {
+    return ps_fm_dir_list_at_path(self, path, @selector(pm_contentsOfDirectoryAtPath:error:), YES, error, __builtin_return_address(0));
 }
 
 - (NSArray<NSString *> *) pm_subpathsOfDirectoryAtPath:(NSString *)path error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    NSString *origPath = path;
-    BOOL wasVirtual = (origPath != nil && ps_is_virtual_container_nsstring(origPath));
-    BOOL usePrivatePrefix = (origPath != nil && [origPath hasPrefix:@"/private/"]);
-    path = ps_resolve_virtual_nsstring_path(path);
-    if (ps_is_hidden_path(path, caller) || ps_is_virtual_ancestor_nsstring(path)) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain
-                                         code:ps_is_virtual_ancestor_nsstring(path) ? NSFileReadNoPermissionError : NSFileReadNoSuchFileError
-                                     userInfo:nil];
-        }
-        return nil;
-    }
-    NSError *localErr = nil;
-    NSArray<NSString *> *items = [self pm_subpathsOfDirectoryAtPath:path error:(error != NULL ? &localErr : NULL)];
-    if (items == nil) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    NSString *baseDir = (path.length > 0 && ![path hasPrefix:@"/"])
-        ? [[self pm_currentDirectoryPath] stringByAppendingPathComponent:path]
-        : path;
-    return ps_filter_dir_items(items, baseDir, caller);
+    return ps_fm_dir_list_at_path(self, path, @selector(pm_subpathsOfDirectoryAtPath:error:), YES, error, __builtin_return_address(0));
 }
 
 - (NSArray<NSString *> *) pm_subpathsAtPath:(NSString *)path {
-    const void *caller = __builtin_return_address(0);
-    path = ps_resolve_virtual_nsstring_path(path);
-    if (ps_is_hidden_path(path, caller) || ps_is_virtual_ancestor_nsstring(path)) {
-        return nil;
-    }
-    NSArray<NSString *> *items = [self pm_subpathsAtPath:path];
-    NSString *baseDir = (path.length > 0 && ![path hasPrefix:@"/"])
-        ? [[self pm_currentDirectoryPath] stringByAppendingPathComponent:path]
-        : path;
-    return ps_filter_dir_items(items, baseDir, caller);
+    return ps_fm_dir_list_at_path(self, path, @selector(pm_subpathsAtPath:), NO, NULL, __builtin_return_address(0));
 }
 
 static const uint8_t kPSEnumVirtualModeKey = 0;
@@ -1190,18 +1180,24 @@ static const uint8_t kPSEnumBasePathKey = 0;
     }
 }
 
-static BOOL ps_is_safe_declared_app_group_id(NSString *rawGroupID) {
-    if (![rawGroupID isKindOfClass:[NSString class]] || rawGroupID.length == 0 || rawGroupID.length > 128) {
+static BOOL ps_is_valid_reverse_dns_ident(NSString *ident,
+                                            NSUInteger maxLen,
+                                            BOOL requireTrimmed,
+                                            BOOL blockGroupAndGlobal) {
+    if (![ident isKindOfClass:[NSString class]] || ident.length == 0 || ident.length > maxLen) {
         return NO;
     }
-    NSString *trimmed = [rawGroupID stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (![trimmed isEqualToString:rawGroupID] ||
-        [rawGroupID hasPrefix:@"."] ||
-        [rawGroupID containsString:@".."]) {
+    if (requireTrimmed) {
+        NSString *trimmed = [ident stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (![trimmed isEqualToString:ident]) {
+            return NO;
+        }
+    }
+    if ([ident hasPrefix:@"."] || [ident containsString:@".."]) {
         return NO;
     }
-    for (NSUInteger i = 0; i < rawGroupID.length; i++) {
-        unichar ch = [rawGroupID characterAtIndex:i];
+    for (NSUInteger i = 0; i < ident.length; i++) {
+        unichar ch = [ident characterAtIndex:i];
         BOOL ok = ((ch >= '0' && ch <= '9') ||
                    (ch >= 'A' && ch <= 'Z') ||
                    (ch >= 'a' && ch <= 'z') ||
@@ -1210,49 +1206,31 @@ static BOOL ps_is_safe_declared_app_group_id(NSString *rawGroupID) {
             return NO;
         }
     }
-    NSString *lower = [rawGroupID lowercaseString];
+    NSString *lower = [ident lowercaseString];
     if ([lower isEqualToString:@"app.makedie"] ||
         [lower isEqualToString:@"io.playcover"] ||
         [lower isEqualToString:@"com.apple"] ||
-        [lower isEqualToString:@".globalpreferences"] ||
         [lower hasPrefix:@"app.makedie."] ||
         [lower hasPrefix:@"io.playcover."] ||
-        [lower hasPrefix:@"com.apple."] ||
-        [lower hasPrefix:@"group.app.makedie."] ||
-        [lower hasPrefix:@"group.io.playcover."] ||
-        [lower hasPrefix:@"group.com.apple."]) {
+        [lower hasPrefix:@"com.apple."]) {
+        return NO;
+    }
+    if (blockGroupAndGlobal &&
+        ([lower isEqualToString:@".globalpreferences"] ||
+         [lower hasPrefix:@"group.app.makedie."] ||
+         [lower hasPrefix:@"group.io.playcover."] ||
+         [lower hasPrefix:@"group.com.apple."])) {
         return NO;
     }
     return YES;
 }
 
+static BOOL ps_is_safe_declared_app_group_id(NSString *rawGroupID) {
+    return ps_is_valid_reverse_dns_ident(rawGroupID, 128, YES, YES);
+}
+
 static BOOL ps_is_valid_guest_bundle_id_for_app_groups(NSString *bid) {
-    if (![bid isKindOfClass:[NSString class]] || bid.length == 0 || bid.length > 255) {
-        return NO;
-    }
-    if ([bid hasPrefix:@"."] || [bid containsString:@".."]) {
-        return NO;
-    }
-    for (NSUInteger i = 0; i < bid.length; i++) {
-        unichar ch = [bid characterAtIndex:i];
-        BOOL ok = ((ch >= '0' && ch <= '9') ||
-                   (ch >= 'A' && ch <= 'Z') ||
-                   (ch >= 'a' && ch <= 'z') ||
-                   ch == '.' || ch == '-' || ch == '_');
-        if (!ok) {
-            return NO;
-        }
-    }
-    NSString *lower = [bid lowercaseString];
-    if ([lower isEqualToString:@"app.makedie"] ||
-        [lower hasPrefix:@"app.makedie."] ||
-        [lower isEqualToString:@"io.playcover"] ||
-        [lower hasPrefix:@"io.playcover."] ||
-        [lower isEqualToString:@"com.apple"] ||
-        [lower hasPrefix:@"com.apple."]) {
-        return NO;
-    }
-    return YES;
+    return ps_is_valid_reverse_dns_ident(bid, 255, NO, NO);
 }
 
 static NSString *ps_resolve_guest_bundle_id_for_app_groups(void) {
@@ -1675,44 +1653,192 @@ static id ps_sanitize_url_resource_value(NSURL *origURL,
     return val;
 }
 
+static void ps_record_dpclass_for_path(NSString *resolvedPath, id protectionVal) {
+    int dp = ps_dpclass_from_file_protection(protectionVal);
+    if (dp > 0 && resolvedPath.length > 0) {
+        char raw[PATH_MAX];
+        struct stat st;
+        if (CFStringGetFileSystemRepresentation((__bridge CFStringRef)resolvedPath, raw, sizeof(raw)) &&
+            stat(raw, &st) == 0) {
+            pt_record_stat_dpclass(st.st_dev, st.st_ino, dp);
+        }
+    }
+}
+
+static NSDictionary<NSURLResourceKey, id> *ps_synthesize_virtual_ancestor_resource_values(
+    NSURL *origURL,
+    NSString *ancPath,
+    NSArray<NSURLResourceKey> *keys,
+    BOOL usePrivatePrefix,
+    BOOL useCFBacking,
+    const void *caller) {
+    NSMutableDictionary<NSURLResourceKey, id> *synth = [NSMutableDictionary dictionaryWithCapacity:keys.count];
+    NSMutableArray<NSURLResourceKey> *fallbackKeys = nil;
+    for (NSURLResourceKey k in keys) {
+        BOOL handled = NO;
+        id v = ps_virtual_ancestor_resource_value_for_key(ancPath, k, &handled);
+        if (handled) {
+            if (v != nil) {
+                synth[k] = v;
+            }
+        } else {
+            if (fallbackKeys == nil) {
+                fallbackKeys = [NSMutableArray array];
+            }
+            [fallbackKeys addObject:k];
+        }
+    }
+    if (fallbackKeys.count > 0) {
+        NSURL *backingURL = [NSURL fileURLWithPath:@"/private/var" isDirectory:YES];
+        NSDictionary<NSURLResourceKey, id> *backingVals = nil;
+        if (useCFBacking) {
+            CFDictionaryRef backingRef = CFURLCopyResourcePropertiesForKeys(
+                (__bridge CFURLRef)backingURL, (__bridge CFArrayRef)fallbackKeys, NULL);
+            if (backingRef != NULL) {
+                backingVals = (__bridge_transfer NSDictionary<NSURLResourceKey, id> *)backingRef;
+            }
+        } else {
+            backingVals = [(id)backingURL pm_resourceValuesForKeys:fallbackKeys error:nil];
+        }
+        if (backingVals != nil) {
+            for (NSURLResourceKey bk in backingVals) {
+                id bval = ps_sanitize_url_resource_value(origURL, bk, backingVals[bk], usePrivatePrefix, caller);
+                if (bval != nil) {
+                    synth[bk] = bval;
+                }
+            }
+        }
+    }
+    return [synth copy];
+}
+
+static NSDictionary *ps_sanitize_url_resource_dict(NSURL *origURL,
+                                                   NSURL *resolvedURL,
+                                                   NSDictionary *dict,
+                                                   NSArray<NSURLResourceKey> *requestedKeys,
+                                                   BOOL usePrivatePrefix,
+                                                   BOOL synthesizeProtectionIfMissing,
+                                                   const void *caller) {
+    NSMutableDictionary *mapped = nil;
+    for (NSURLResourceKey k in dict) {
+        id val = dict[k];
+        id cleanVal = ps_sanitize_url_resource_value(origURL, k, val, usePrivatePrefix, caller);
+        if (cleanVal != val && ![cleanVal isEqual:val]) {
+            if (mapped == nil) {
+                mapped = [dict mutableCopy];
+            }
+            mapped[k] = cleanVal;
+        }
+    }
+    if (synthesizeProtectionIfMissing &&
+        [requestedKeys containsObject:NSURLFileProtectionKey] &&
+        (mapped ?: dict)[NSURLFileProtectionKey] == nil) {
+        if (mapped == nil) {
+            mapped = [dict mutableCopy];
+        }
+        mapped[NSURLFileProtectionKey] = ps_synthesized_file_protection_for_path(
+            [resolvedURL isFileURL] ? [resolvedURL path] : nil,
+            [resolvedURL hasDirectoryPath]);
+    }
+    return (mapped != nil) ? [mapped copy] : nil;
+}
+
+typedef enum {
+    PS_URL_SET_OK = 0,
+    PS_URL_SET_HIDDEN = 1,
+    PS_URL_SET_ANCESTOR = 2,
+} ps_url_set_prep_t;
+
+static ps_url_set_prep_t ps_prepare_url_for_set_resource(NSURL *origURL,
+                                                         const void *caller,
+                                                         NSURL * __autoreleasing *outResolved,
+                                                         NSString * __autoreleasing *outResolvedPath,
+                                                         BOOL *outWasVirtual,
+                                                         BOOL *outUsePrivatePrefix) {
+    NSString *origPath = [origURL path];
+    BOOL wasVirt = (origPath != nil && ps_is_virtual_container_nsstring(origPath));
+    BOOL usePriv = (origPath != nil && [origPath hasPrefix:@"/private/"]);
+    NSURL *url = ps_resolve_virtual_nsurl(origURL);
+    NSString *resolvedPath = [url path];
+    *outWasVirtual = wasVirt;
+    *outUsePrivatePrefix = usePriv;
+    *outResolved = url;
+    *outResolvedPath = resolvedPath;
+    if (ps_is_hidden_path(resolvedPath, caller)) {
+        return PS_URL_SET_HIDDEN;
+    }
+    if (!wasVirt && (ps_is_virtual_ancestor_nsstring(resolvedPath) || ps_is_virtual_ancestor_nsstring(origPath))) {
+        return PS_URL_SET_ANCESTOR;
+    }
+    return PS_URL_SET_OK;
+}
+
+static BOOL ps_nsurl_set_resource_common(NSURL *selfURL,
+                                         id valueOrDict,
+                                         NSURLResourceKey keyOrNil,
+                                         BOOL isMulti,
+                                         NSError **error,
+                                         const void *caller) {
+    if (![selfURL isFileURL] ||
+        !pt_is_bypass_enabled() ||
+        ps_is_effective_system_or_playtools_caller(caller)) {
+        return isMulti
+            ? [(id)selfURL pm_setResourceValues:(NSDictionary *)valueOrDict error:error]
+            : [(id)selfURL pm_setResourceValue:valueOrDict forKey:keyOrNil error:error];
+    }
+    NSURL *url = nil;
+    NSString *resolvedPath = nil;
+    BOOL wasVirtual = NO, usePrivatePrefix = NO;
+    ps_url_set_prep_t prep = ps_prepare_url_for_set_resource(
+        selfURL, caller, &url, &resolvedPath, &wasVirtual, &usePrivatePrefix);
+    if (prep != PS_URL_SET_OK) {
+        ps_set_cocoa_error(error, prep == PS_URL_SET_HIDDEN ? NSFileNoSuchFileError : NSFileWriteNoPermissionError);
+        return NO;
+    }
+    id protVal = isMulti
+        ? ((NSDictionary *)valueOrDict)[NSURLFileProtectionKey]
+        : ([keyOrNil isEqualToString:NSURLFileProtectionKey] ? valueOrDict : nil);
+    ps_record_dpclass_for_path(resolvedPath, protVal);
+    NSError * __autoreleasing localErr = nil;
+    NSError * __autoreleasing *errPtr = (error != NULL) ? &localErr : NULL;
+    NSURL *target = (url != selfURL) ? url : selfURL;
+    BOOL ok = isMulti
+        ? [(id)target pm_setResourceValues:(NSDictionary *)valueOrDict error:errPtr]
+        : [(id)target pm_setResourceValue:valueOrDict forKey:keyOrNil error:errPtr];
+    if (!ok) {
+        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
+    }
+    return ok;
+}
+
 - (BOOL) pm_checkResourceIsReachableAndReturnError:(NSError **)error {
     const void *caller = __builtin_return_address(0);
     NSURL *selfURL = (NSURL *)self;
     BOOL wasVirtual = NO;
     BOOL usePrivatePrefix = NO;
     BOOL usedBackup = NO;
+    NSURL *targetURL = selfURL;
     if ([selfURL isFileURL]) {
         NSString *origPath = [selfURL path];
-        NSURL *url = ps_resolve_readonly_nsurl_and_backup(
+        targetURL = ps_resolve_readonly_nsurl_and_backup(
             selfURL, caller, &wasVirtual, &usePrivatePrefix, &usedBackup);
-        NSString *resolvedPath = [url path];
+        NSString *resolvedPath = [targetURL path];
         if (!usedBackup && ps_is_hidden_path(resolvedPath, caller)) {
-            if (error != NULL) {
-                *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-            }
+            ps_set_cocoa_error(error, NSFileReadNoSuchFileError);
             return NO;
         }
         if (ps_is_virtual_ancestor_nsstring(resolvedPath) || ps_is_virtual_ancestor_nsstring(origPath)) {
             return YES;
         }
-        if (url != selfURL) {
-            NSError *localErr = nil;
-            BOOL ok = NO;
-            if (usedBackup) {
-                pt_enter_internal_scope();
-                ok = [(id)url pm_checkResourceIsReachableAndReturnError:(error != NULL ? &localErr : NULL)];
-                pt_leave_internal_scope();
-            } else {
-                ok = [(id)url pm_checkResourceIsReachableAndReturnError:(error != NULL ? &localErr : NULL)];
-            }
-            if (!ok) {
-                ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-            }
-            return ok;
-        }
     }
     NSError *localErr = nil;
-    BOOL ok = [self pm_checkResourceIsReachableAndReturnError:(error != NULL ? &localErr : NULL)];
+    if (usedBackup) {
+        pt_enter_internal_scope();
+    }
+    BOOL ok = [(id)targetURL pm_checkResourceIsReachableAndReturnError:(error != NULL ? &localErr : NULL)];
+    if (usedBackup) {
+        pt_leave_internal_scope();
+    }
     if (!ok) {
         ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
     }
@@ -1729,86 +1855,30 @@ static id ps_sanitize_url_resource_value(NSURL *origURL,
     if ([url isFileURL]) {
         NSString *resolvedPath = [url path];
         if (!usedBackup && ps_is_hidden_path(resolvedPath, caller)) {
-            if (error != NULL) {
-                *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-            }
+            ps_set_cocoa_error(error, NSFileReadNoSuchFileError);
             return nil;
         }
         if (!wasVirtual && (ps_is_virtual_ancestor_nsstring(resolvedPath) || ps_is_virtual_ancestor_nsstring(origPath))) {
-            NSMutableDictionary<NSURLResourceKey, id> *synth = [NSMutableDictionary dictionaryWithCapacity:keys.count];
-            NSMutableArray<NSURLResourceKey> *fallbackKeys = nil;
-            for (NSURLResourceKey k in keys) {
-                BOOL handled = NO;
-                id v = ps_virtual_ancestor_resource_value_for_key(origPath ?: resolvedPath, k, &handled);
-                if (handled) {
-                    if (v != nil) {
-                        synth[k] = v;
-                    }
-                } else {
-                    if (fallbackKeys == nil) {
-                        fallbackKeys = [NSMutableArray array];
-                    }
-                    [fallbackKeys addObject:k];
-                }
-            }
-            if (fallbackKeys.count > 0) {
-                NSURL *backingURL = [NSURL fileURLWithPath:@"/private/var" isDirectory:YES];
-                NSDictionary<NSURLResourceKey, id> *backingVals = [(id)backingURL pm_resourceValuesForKeys:fallbackKeys error:nil];
-                if (backingVals != nil) {
-                    for (NSURLResourceKey bk in backingVals) {
-                        id bval = ps_sanitize_url_resource_value(selfURL, bk, backingVals[bk], usePrivatePrefix, caller);
-                        if (bval != nil) {
-                            synth[bk] = bval;
-                        }
-                    }
-                }
-            }
-            return [synth copy];
+            return ps_synthesize_virtual_ancestor_resource_values(
+                selfURL, origPath ?: resolvedPath, keys, usePrivatePrefix, NO, caller);
         }
     }
     NSError *localErr = nil;
-    NSDictionary<NSURLResourceKey, id> *res = nil;
     if (usedBackup) {
         pt_enter_internal_scope();
-        res = (url != selfURL)
-            ? [(id)url pm_resourceValuesForKeys:keys error:(error != NULL ? &localErr : NULL)]
-            : [self pm_resourceValuesForKeys:keys error:(error != NULL ? &localErr : NULL)];
+    }
+    NSDictionary<NSURLResourceKey, id> *res = [(id)url pm_resourceValuesForKeys:keys error:(error != NULL ? &localErr : NULL)];
+    if (usedBackup) {
         pt_leave_internal_scope();
-    } else {
-        res = (url != selfURL)
-            ? [(id)url pm_resourceValuesForKeys:keys error:(error != NULL ? &localErr : NULL)]
-            : [self pm_resourceValuesForKeys:keys error:(error != NULL ? &localErr : NULL)];
     }
     if (res == nil) {
         ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
+        return nil;
     }
-    if (res != nil) {
-        NSMutableDictionary<NSURLResourceKey, id> *mapped = nil;
-        for (NSURLResourceKey k in res) {
-            id val = res[k];
-            id newVal = ps_sanitize_url_resource_value(selfURL, k, val, usePrivatePrefix, caller);
-            if (newVal != val && ![newVal isEqual:val]) {
-                if (mapped == nil) {
-                    mapped = [res mutableCopy];
-                }
-                mapped[k] = newVal;
-            }
-        }
-        if (pt_is_bypass_enabled() &&
-            !ps_is_effective_system_or_playtools_caller(caller) &&
-            [keys containsObject:NSURLFileProtectionKey] &&
-            (mapped ?: res)[NSURLFileProtectionKey] == nil) {
-            if (mapped == nil) {
-                mapped = [res mutableCopy];
-            }
-            mapped[NSURLFileProtectionKey] = ps_synthesized_file_protection_for_path(
-                [url isFileURL] ? [url path] : nil, [url hasDirectoryPath]);
-        }
-        if (mapped != nil) {
-            return [mapped copy];
-        }
-    }
-    return res;
+    BOOL synthProt = (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller));
+    NSDictionary *mapped = ps_sanitize_url_resource_dict(
+        selfURL, url, res, keys, usePrivatePrefix, synthProt, caller);
+    return mapped ?: res;
 }
 
 - (BOOL) pm_getResourceValue:(out id  _Nullable *)value forKey:(NSURLResourceKey)key error:(out NSError **)error {
@@ -1822,9 +1892,7 @@ static id ps_sanitize_url_resource_value(NSURL *origURL,
         NSString *resolvedPath = [url path];
         if (!usedBackup && ps_is_hidden_path(resolvedPath, caller)) {
             if (value != NULL) *value = nil;
-            if (error != NULL) {
-                *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-            }
+            ps_set_cocoa_error(error, NSFileReadNoSuchFileError);
             return NO;
         }
         if (!wasVirtual && (ps_is_virtual_ancestor_nsstring(resolvedPath) || ps_is_virtual_ancestor_nsstring(origPath))) {
@@ -1845,17 +1913,12 @@ static id ps_sanitize_url_resource_value(NSURL *origURL,
         }
     }
     NSError *localErr = nil;
-    BOOL ok = NO;
     if (usedBackup) {
         pt_enter_internal_scope();
-        ok = (url != selfURL)
-            ? [(id)url pm_getResourceValue:value forKey:key error:(error != NULL ? &localErr : NULL)]
-            : [self pm_getResourceValue:value forKey:key error:(error != NULL ? &localErr : NULL)];
+    }
+    BOOL ok = [(id)url pm_getResourceValue:value forKey:key error:(error != NULL ? &localErr : NULL)];
+    if (usedBackup) {
         pt_leave_internal_scope();
-    } else {
-        ok = (url != selfURL)
-            ? [(id)url pm_getResourceValue:value forKey:key error:(error != NULL ? &localErr : NULL)]
-            : [self pm_getResourceValue:value forKey:key error:(error != NULL ? &localErr : NULL)];
     }
     if (!ok) {
         ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
@@ -1874,93 +1937,11 @@ static id ps_sanitize_url_resource_value(NSURL *origURL,
 }
 
 - (BOOL) pm_setResourceValue:(id)value forKey:(NSURLResourceKey)key error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    NSURL *selfURL = (NSURL *)self;
-    if (![selfURL isFileURL] ||
-        !pt_is_bypass_enabled() ||
-        ps_is_effective_system_or_playtools_caller(caller)) {
-        return [self pm_setResourceValue:value forKey:key error:error];
-    }
-    NSString *origPath = [selfURL path];
-    BOOL wasVirtual = (origPath != nil && ps_is_virtual_container_nsstring(origPath));
-    BOOL usePrivatePrefix = (origPath != nil && [origPath hasPrefix:@"/private/"]);
-    NSURL *url = ps_resolve_virtual_nsurl(selfURL);
-    NSString *resolvedPath = [url path];
-    if (ps_is_hidden_path(resolvedPath, caller)) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil];
-        }
-        return NO;
-    }
-    if (!wasVirtual && (ps_is_virtual_ancestor_nsstring(resolvedPath) || ps_is_virtual_ancestor_nsstring(origPath))) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
-        return NO;
-    }
-    if ([key isEqualToString:NSURLFileProtectionKey]) {
-        int dp = ps_dpclass_from_file_protection(value);
-        if (dp > 0 && resolvedPath.length > 0) {
-            char raw[PATH_MAX];
-            struct stat st;
-            if (CFStringGetFileSystemRepresentation((__bridge CFStringRef)resolvedPath, raw, sizeof(raw)) &&
-                stat(raw, &st) == 0) {
-                pt_record_stat_dpclass(st.st_dev, st.st_ino, dp);
-            }
-        }
-    }
-    NSError *localErr = nil;
-    BOOL ok = (url != selfURL)
-        ? [(id)url pm_setResourceValue:value forKey:key error:(error != NULL ? &localErr : NULL)]
-        : [self pm_setResourceValue:value forKey:key error:(error != NULL ? &localErr : NULL)];
-    if (!ok) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    return ps_nsurl_set_resource_common((NSURL *)self, value, key, NO, error, __builtin_return_address(0));
 }
 
 - (BOOL) pm_setResourceValues:(NSDictionary<NSURLResourceKey, id> *)keyedValues error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    NSURL *selfURL = (NSURL *)self;
-    if (![selfURL isFileURL] ||
-        !pt_is_bypass_enabled() ||
-        ps_is_effective_system_or_playtools_caller(caller)) {
-        return [self pm_setResourceValues:keyedValues error:error];
-    }
-    NSString *origPath = [selfURL path];
-    BOOL wasVirtual = (origPath != nil && ps_is_virtual_container_nsstring(origPath));
-    BOOL usePrivatePrefix = (origPath != nil && [origPath hasPrefix:@"/private/"]);
-    NSURL *url = ps_resolve_virtual_nsurl(selfURL);
-    NSString *resolvedPath = [url path];
-    if (ps_is_hidden_path(resolvedPath, caller)) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil];
-        }
-        return NO;
-    }
-    if (!wasVirtual && (ps_is_virtual_ancestor_nsstring(resolvedPath) || ps_is_virtual_ancestor_nsstring(origPath))) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
-        return NO;
-    }
-    int dp = ps_dpclass_from_file_protection(keyedValues[NSURLFileProtectionKey]);
-    if (dp > 0 && resolvedPath.length > 0) {
-        char raw[PATH_MAX];
-        struct stat st;
-        if (CFStringGetFileSystemRepresentation((__bridge CFStringRef)resolvedPath, raw, sizeof(raw)) &&
-            stat(raw, &st) == 0) {
-            pt_record_stat_dpclass(st.st_dev, st.st_ino, dp);
-        }
-    }
-    NSError *localErr = nil;
-    BOOL ok = (url != selfURL)
-        ? [(id)url pm_setResourceValues:keyedValues error:(error != NULL ? &localErr : NULL)]
-        : [self pm_setResourceValues:keyedValues error:(error != NULL ? &localErr : NULL)];
-    if (!ok) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    return ps_nsurl_set_resource_common((NSURL *)self, keyedValues, nil, YES, error, __builtin_return_address(0));
 }
 
 - (NSArray<NSURL *> *) pm_mountedVolumeURLsIncludingResourceValuesForKeys:(NSArray<NSURLResourceKey> *)propertyKeys
@@ -1995,20 +1976,17 @@ static id ps_sanitize_url_resource_value(NSURL *origURL,
     }
     if (ancestor) {
         pt_ensure_data_container_map();
-        if (s_real_data_container_len > 0) {
-            resolved = [NSString stringWithUTF8String:s_real_data_container_dir];
-        } else {
-            resolved = @"/private/var";
-        }
+        resolved = (s_real_data_container_len > 0)
+            ? [NSString stringWithUTF8String:s_real_data_container_dir]
+            : @"/private/var";
     }
     NSError *localErr = nil;
-    NSDictionary<NSFileAttributeKey, id> *attrs = nil;
     if (usedBackup) {
         pt_enter_internal_scope();
-        attrs = [self pm_attributesOfFileSystemForPath:resolved error:(error != NULL ? &localErr : NULL)];
+    }
+    NSDictionary<NSFileAttributeKey, id> *attrs = [self pm_attributesOfFileSystemForPath:resolved error:(error != NULL ? &localErr : NULL)];
+    if (usedBackup) {
         pt_leave_internal_scope();
-    } else {
-        attrs = [self pm_attributesOfFileSystemForPath:resolved error:(error != NULL ? &localErr : NULL)];
     }
     if (attrs == nil) {
         ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
@@ -2016,22 +1994,36 @@ static id ps_sanitize_url_resource_value(NSURL *origURL,
     return attrs;
 }
 
-- (BOOL) pm_fileExistsAtPath:(NSString *)path {
+static BOOL ps_fm_bool_path_query(id fm,
+                                  NSString *path,
+                                  SEL swzSel,
+                                  BOOL allowReadOnlyBackup,
+                                  BOOL ancestorResult,
+                                  const void *caller) {
     BOOL hidden = NO, ancestor = NO, usedBackup = NO;
-    ps_prepare_fm_path_mode(path, __builtin_return_address(0), YES, &path, &hidden, &ancestor, &usedBackup);
+    if (allowReadOnlyBackup) {
+        ps_prepare_fm_path_mode(path, caller, YES, &path, &hidden, &ancestor, &usedBackup);
+    } else {
+        ps_prepare_fm_path(path, caller, &path, &hidden, &ancestor);
+    }
     if (hidden) {
         return NO;
     }
     if (ancestor) {
-        return YES;
+        return ancestorResult;
     }
     if (usedBackup) {
         pt_enter_internal_scope();
-        BOOL exists = [self pm_fileExistsAtPath:path];
-        pt_leave_internal_scope();
-        return exists;
     }
-    return [self pm_fileExistsAtPath:path];
+    BOOL res = ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(fm, swzSel, path);
+    if (usedBackup) {
+        pt_leave_internal_scope();
+    }
+    return res;
+}
+
+- (BOOL) pm_fileExistsAtPath:(NSString *)path {
+    return ps_fm_bool_path_query(self, path, @selector(pm_fileExistsAtPath:), YES, YES, __builtin_return_address(0));
 }
 
 - (BOOL) pm_fileExistsAtPath:(NSString *)path isDirectory:(BOOL *)isDirectory {
@@ -2048,65 +2040,28 @@ static id ps_sanitize_url_resource_value(NSURL *origURL,
     }
     if (usedBackup) {
         pt_enter_internal_scope();
-        BOOL exists = [self pm_fileExistsAtPath:path isDirectory:isDirectory];
-        pt_leave_internal_scope();
-        return exists;
     }
-    return [self pm_fileExistsAtPath:path isDirectory:isDirectory];
+    BOOL exists = [self pm_fileExistsAtPath:path isDirectory:isDirectory];
+    if (usedBackup) {
+        pt_leave_internal_scope();
+    }
+    return exists;
 }
 
 - (BOOL) pm_isReadableFileAtPath:(NSString *)path {
-    BOOL hidden = NO, ancestor = NO, usedBackup = NO;
-    ps_prepare_fm_path_mode(path, __builtin_return_address(0), YES, &path, &hidden, &ancestor, &usedBackup);
-    if (hidden) {
-        return NO;
-    }
-    if (ancestor) {
-        return YES;
-    }
-    if (usedBackup) {
-        pt_enter_internal_scope();
-        BOOL readable = [self pm_isReadableFileAtPath:path];
-        pt_leave_internal_scope();
-        return readable;
-    }
-    return [self pm_isReadableFileAtPath:path];
+    return ps_fm_bool_path_query(self, path, @selector(pm_isReadableFileAtPath:), YES, YES, __builtin_return_address(0));
 }
 
 - (BOOL) pm_isWritableFileAtPath:(NSString *)path {
-    BOOL hidden = NO, ancestor = NO;
-    ps_prepare_fm_path(path, __builtin_return_address(0), &path, &hidden, &ancestor);
-    if (hidden || ancestor) {
-        return NO;
-    }
-    return [self pm_isWritableFileAtPath:path];
+    return ps_fm_bool_path_query(self, path, @selector(pm_isWritableFileAtPath:), NO, NO, __builtin_return_address(0));
 }
 
 - (BOOL) pm_isExecutableFileAtPath:(NSString *)path {
-    BOOL hidden = NO, ancestor = NO, usedBackup = NO;
-    ps_prepare_fm_path_mode(path, __builtin_return_address(0), YES, &path, &hidden, &ancestor, &usedBackup);
-    if (hidden) {
-        return NO;
-    }
-    if (ancestor) {
-        return YES;
-    }
-    if (usedBackup) {
-        pt_enter_internal_scope();
-        BOOL executable = [self pm_isExecutableFileAtPath:path];
-        pt_leave_internal_scope();
-        return executable;
-    }
-    return [self pm_isExecutableFileAtPath:path];
+    return ps_fm_bool_path_query(self, path, @selector(pm_isExecutableFileAtPath:), YES, YES, __builtin_return_address(0));
 }
 
 - (BOOL) pm_isDeletableFileAtPath:(NSString *)path {
-    BOOL hidden = NO, ancestor = NO;
-    ps_prepare_fm_path(path, __builtin_return_address(0), &path, &hidden, &ancestor);
-    if (hidden || ancestor) {
-        return NO;
-    }
-    return [self pm_isDeletableFileAtPath:path];
+    return ps_fm_bool_path_query(self, path, @selector(pm_isDeletableFileAtPath:), NO, NO, __builtin_return_address(0));
 }
 
 static inline void ps_detect_path_virtual_flags(NSString *p1, NSString *p2, BOOL *outWasVirtual, BOOL *outUsePrivate) {
@@ -2123,9 +2078,7 @@ static inline void ps_detect_path_virtual_flags(NSString *p1, NSString *p2, BOOL
     BOOL hidden = NO, ancestor = NO, usedBackup = NO;
     ps_prepare_fm_path_mode(path, caller, YES, &path, &hidden, &ancestor, &usedBackup);
     if (hidden) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-        }
+        ps_set_cocoa_error(error, NSFileReadNoSuchFileError);
         return nil;
     }
     if (ancestor) {
@@ -2135,13 +2088,12 @@ static inline void ps_detect_path_virtual_flags(NSString *p1, NSString *p2, BOOL
         };
     }
     NSError *localErr = nil;
-    NSDictionary<NSFileAttributeKey, id> *attrs = nil;
     if (usedBackup) {
         pt_enter_internal_scope();
-        attrs = [self pm_attributesOfItemAtPath:path error:(error != NULL ? &localErr : NULL)];
+    }
+    NSDictionary<NSFileAttributeKey, id> *attrs = [self pm_attributesOfItemAtPath:path error:(error != NULL ? &localErr : NULL)];
+    if (usedBackup) {
         pt_leave_internal_scope();
-    } else {
-        attrs = [self pm_attributesOfItemAtPath:path error:(error != NULL ? &localErr : NULL)];
     }
     if (attrs == nil) {
         ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
@@ -2190,19 +2142,99 @@ static inline void ps_detect_path_virtual_flags(NSString *p1, NSString *p2, BOOL
     return attrs;
 }
 
+#define PS_IO_READ_NOERR_PATH_BODY(pathParam, callExpr) \
+    BOOL hidden = NO, usedBackup = NO; \
+    ps_prepare_fm_path_mode((pathParam), __builtin_return_address(0), YES, &(pathParam), &hidden, NULL, &usedBackup); \
+    if (hidden) { return nil; } \
+    if (usedBackup) { pt_enter_internal_scope(); } \
+    id ps_io_res = (callExpr); \
+    if (usedBackup) { pt_leave_internal_scope(); } \
+    return ps_io_res;
+
+#define PS_IO_READ_NOERR_URL_BODY(urlParam, callExpr) \
+    BOOL hidden = NO, usedBackup = NO; \
+    NSURL *resolvedURL = nil; \
+    ps_prepare_file_url_for_io((urlParam), __builtin_return_address(0), YES, &resolvedURL, &hidden, NULL, NULL, &usedBackup); \
+    if (hidden) { return nil; } \
+    if (usedBackup) { pt_enter_internal_scope(); } \
+    id ps_io_res = (callExpr); \
+    if (usedBackup) { pt_leave_internal_scope(); } \
+    return ps_io_res;
+
+#define PS_IO_READ_ERR_PATH_BODY(pathParam, errParam, callWithErrExpr) \
+    const void *caller = __builtin_return_address(0); \
+    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO, usedBackup = NO; \
+    ps_detect_path_virtual_flags((pathParam), nil, &wasVirtual, &usePrivatePrefix); \
+    ps_prepare_fm_path_mode((pathParam), caller, YES, &(pathParam), &hidden, NULL, &usedBackup); \
+    if (hidden) { \
+        ps_set_cocoa_error((errParam), NSFileReadNoSuchFileError); \
+        return nil; \
+    } \
+    NSError *localErr = nil; \
+    if (usedBackup) { pt_enter_internal_scope(); } \
+    id ps_io_res = (callWithErrExpr); \
+    if (usedBackup) { pt_leave_internal_scope(); } \
+    if (ps_io_res == nil) { \
+        ps_assign_virtualized_nserror((errParam), localErr, usePrivatePrefix, wasVirtual, caller); \
+    } \
+    return ps_io_res;
+
+#define PS_IO_READ_ERR_URL_BODY(urlParam, errParam, clearErrOnHidden, callWithErrExpr) \
+    const void *caller = __builtin_return_address(0); \
+    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO, usedBackup = NO; \
+    NSURL *resolvedURL = nil; \
+    ps_prepare_file_url_for_io((urlParam), caller, YES, &resolvedURL, &hidden, &wasVirtual, &usePrivatePrefix, &usedBackup); \
+    if (hidden) { \
+        if ((clearErrOnHidden)) { \
+            if ((errParam) != NULL) { *(errParam) = nil; } \
+        } else { \
+            ps_set_cocoa_error((errParam), NSFileReadNoSuchFileError); \
+        } \
+        return nil; \
+    } \
+    NSError *localErr = nil; \
+    if (usedBackup) { pt_enter_internal_scope(); } \
+    id ps_io_res = (callWithErrExpr); \
+    if (usedBackup) { pt_leave_internal_scope(); } \
+    if (ps_io_res == nil) { \
+        ps_assign_virtualized_nserror((errParam), localErr, usePrivatePrefix, wasVirtual, caller); \
+    } \
+    return ps_io_res;
+
+#define PS_IO_WRITE_ERR_PATH_BODY(pathParam, errParam, callWithErrExpr) \
+    const void *caller = __builtin_return_address(0); \
+    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO; \
+    ps_detect_path_virtual_flags((pathParam), nil, &wasVirtual, &usePrivatePrefix); \
+    ps_prepare_fm_path((pathParam), caller, &(pathParam), &hidden, NULL); \
+    if (hidden) { \
+        ps_set_cocoa_error((errParam), NSFileWriteNoPermissionError); \
+        return NO; \
+    } \
+    NSError *localErr = nil; \
+    BOOL ok = (callWithErrExpr); \
+    if (!ok) { \
+        ps_assign_virtualized_nserror((errParam), localErr, usePrivatePrefix, wasVirtual, caller); \
+    } \
+    return ok;
+
+#define PS_IO_WRITE_ERR_URL_BODY(urlParam, errParam, callWithErrExpr) \
+    const void *caller = __builtin_return_address(0); \
+    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO; \
+    NSURL *resolvedURL = nil; \
+    ps_prepare_file_url_for_io((urlParam), caller, NO, &resolvedURL, &hidden, &wasVirtual, &usePrivatePrefix, NULL); \
+    if (hidden) { \
+        ps_set_cocoa_error((errParam), NSFileWriteNoPermissionError); \
+        return NO; \
+    } \
+    NSError *localErr = nil; \
+    BOOL ok = (callWithErrExpr); \
+    if (!ok) { \
+        ps_assign_virtualized_nserror((errParam), localErr, usePrivatePrefix, wasVirtual, caller); \
+    } \
+    return ok;
+
 - (NSData *) pm_contentsAtPath:(NSString *)path {
-    BOOL hidden = NO, ancestor = NO, usedBackup = NO;
-    ps_prepare_fm_path_mode(path, __builtin_return_address(0), YES, &path, &hidden, &ancestor, &usedBackup);
-    if (hidden) {
-        return nil;
-    }
-    if (usedBackup) {
-        pt_enter_internal_scope();
-        NSData *data = [self pm_contentsAtPath:path];
-        pt_leave_internal_scope();
-        return data;
-    }
-    return [self pm_contentsAtPath:path];
+    PS_IO_READ_NOERR_PATH_BODY(path, [self pm_contentsAtPath:path])
 }
 
 - (NSString *) pm_destinationOfSymbolicLinkAtPath:(NSString *)path error:(NSError **)error {
@@ -2211,16 +2243,8 @@ static inline void ps_detect_path_virtual_flags(NSString *p1, NSString *p2, BOOL
     ps_detect_path_virtual_flags(path, nil, &wasVirtual, &usePrivatePrefix);
     BOOL hidden = NO, ancestor = NO;
     ps_prepare_fm_path(path, caller, &path, &hidden, &ancestor);
-    if (hidden) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-        }
-        return nil;
-    }
-    if (ancestor) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadUnknownError userInfo:nil];
-        }
+    if (hidden || ancestor) {
+        ps_set_cocoa_error(error, ancestor ? NSFileReadUnknownError : NSFileReadNoSuchFileError);
         return nil;
     }
     NSError *localErr = nil;
@@ -2231,9 +2255,7 @@ static inline void ps_detect_path_virtual_flags(NSString *p1, NSString *p2, BOOL
     }
     if (!ps_is_effective_system_or_playtools_caller(caller)) {
         if (ps_is_sensitive_or_hidden_nsstring(dest, caller)) {
-            if (error != NULL) {
-                *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-            }
+            ps_set_cocoa_error(error, NSFileReadNoSuchFileError);
             return nil;
         }
         if (pt_is_bypass_enabled() && dest.length > 0 && ![dest hasPrefix:@"/"] && path.length > 0) {
@@ -2245,18 +2267,14 @@ static inline void ps_detect_path_virtual_flags(NSString *p1, NSString *p2, BOOL
                 joinedC[0] == '/') {
                 const char *norm = pt_normalize_lexical_path(joinedC, normC, sizeof(normC)) ?: joinedC;
                 if (pt_is_sensitive_host_fd_path(norm, caller) || pt_is_hidden_path(norm, caller)) {
-                    if (error != NULL) {
-                        *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-                    }
+                    ps_set_cocoa_error(error, NSFileReadNoSuchFileError);
                     return nil;
                 }
             }
         }
         NSString *virt = ps_virtualize_nsstring_path_for_app(dest, NO);
         if (virt != nil && ps_is_sensitive_or_hidden_nsstring(virt, caller)) {
-            if (error != NULL) {
-                *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-            }
+            ps_set_cocoa_error(error, NSFileReadNoSuchFileError);
             return nil;
         }
         if (virt != dest) {
@@ -2322,316 +2340,67 @@ static void ps_prepare_file_url_for_io(NSURL *url,
 }
 
 + (NSData *) pm_dataWithContentsOfFile:(NSString *)path {
-    BOOL hidden = NO, usedBackup = NO;
-    ps_prepare_fm_path_mode(path, __builtin_return_address(0), YES, &path, &hidden, NULL, &usedBackup);
-    if (hidden) {
-        return nil;
-    }
-    if (usedBackup) {
-        pt_enter_internal_scope();
-        NSData *data = [self pm_dataWithContentsOfFile:path];
-        pt_leave_internal_scope();
-        return data;
-    }
-    return [self pm_dataWithContentsOfFile:path];
+    PS_IO_READ_NOERR_PATH_BODY(path, [self pm_dataWithContentsOfFile:path])
 }
 
 + (NSData *) pm_dataWithContentsOfFile:(NSString *)path options:(NSDataReadingOptions)readOptionsMask error:(NSError **)errorPtr {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO, usedBackup = NO;
-    ps_detect_path_virtual_flags(path, nil, &wasVirtual, &usePrivatePrefix);
-    ps_prepare_fm_path_mode(path, caller, YES, &path, &hidden, NULL, &usedBackup);
-    if (hidden) {
-        if (errorPtr != NULL) {
-            *errorPtr = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-        }
-        return nil;
-    }
-    NSError *localErr = nil;
-    NSData *data = nil;
-    if (usedBackup) {
-        pt_enter_internal_scope();
-        data = [self pm_dataWithContentsOfFile:path options:readOptionsMask error:(errorPtr != NULL ? &localErr : NULL)];
-        pt_leave_internal_scope();
-    } else {
-        data = [self pm_dataWithContentsOfFile:path options:readOptionsMask error:(errorPtr != NULL ? &localErr : NULL)];
-    }
-    if (data == nil) {
-        ps_assign_virtualized_nserror(errorPtr, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return data;
+    PS_IO_READ_ERR_PATH_BODY(path, errorPtr, [self pm_dataWithContentsOfFile:path options:readOptionsMask error:(errorPtr != NULL ? &localErr : NULL)])
 }
 
 + (NSData *) pm_dataWithContentsOfURL:(NSURL *)url options:(NSDataReadingOptions)readOptionsMask error:(NSError **)errorPtr {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO, usedBackup = NO;
-    NSURL *resolvedURL = nil;
-    ps_prepare_file_url_for_io(url, caller, YES, &resolvedURL, &hidden, &wasVirtual, &usePrivatePrefix, &usedBackup);
-    if (hidden) {
-        if (errorPtr != NULL) {
-            *errorPtr = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-        }
-        return nil;
-    }
-    NSError *localErr = nil;
-    NSData *data = nil;
-    if (usedBackup) {
-        pt_enter_internal_scope();
-        data = [self pm_dataWithContentsOfURL:resolvedURL options:readOptionsMask error:(errorPtr != NULL ? &localErr : NULL)];
-        pt_leave_internal_scope();
-    } else {
-        data = [self pm_dataWithContentsOfURL:resolvedURL options:readOptionsMask error:(errorPtr != NULL ? &localErr : NULL)];
-    }
-    if (data == nil) {
-        ps_assign_virtualized_nserror(errorPtr, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return data;
+    PS_IO_READ_ERR_URL_BODY(url, errorPtr, NO, [self pm_dataWithContentsOfURL:resolvedURL options:readOptionsMask error:(errorPtr != NULL ? &localErr : NULL)])
 }
 
 - (BOOL) pm_data_writeToFile:(NSString *)path options:(NSDataWritingOptions)writeOptionsMask error:(NSError **)errorPtr {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO;
-    ps_detect_path_virtual_flags(path, nil, &wasVirtual, &usePrivatePrefix);
-    ps_prepare_fm_path(path, caller, &path, &hidden, NULL);
-    if (hidden) {
-        if (errorPtr != NULL) {
-            *errorPtr = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
-        return NO;
-    }
-    NSError *localErr = nil;
-    BOOL ok = [self pm_data_writeToFile:path options:writeOptionsMask error:(errorPtr != NULL ? &localErr : NULL)];
-    if (!ok) {
-        ps_assign_virtualized_nserror(errorPtr, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    PS_IO_WRITE_ERR_PATH_BODY(path, errorPtr, [self pm_data_writeToFile:path options:writeOptionsMask error:(errorPtr != NULL ? &localErr : NULL)])
 }
 
 - (BOOL) pm_data_writeToURL:(NSURL *)url options:(NSDataWritingOptions)writeOptionsMask error:(NSError **)errorPtr {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO;
-    NSURL *resolvedURL = nil;
-    ps_prepare_file_url_for_io(url, caller, NO, &resolvedURL, &hidden, &wasVirtual, &usePrivatePrefix, NULL);
-    if (hidden) {
-        if (errorPtr != NULL) {
-            *errorPtr = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
-        return NO;
-    }
-    NSError *localErr = nil;
-    BOOL ok = [self pm_data_writeToURL:resolvedURL options:writeOptionsMask error:(errorPtr != NULL ? &localErr : NULL)];
-    if (!ok) {
-        ps_assign_virtualized_nserror(errorPtr, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    PS_IO_WRITE_ERR_URL_BODY(url, errorPtr, [self pm_data_writeToURL:resolvedURL options:writeOptionsMask error:(errorPtr != NULL ? &localErr : NULL)])
 }
 
 + (NSString *) pm_stringWithContentsOfFile:(NSString *)path encoding:(NSStringEncoding)enc error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO, usedBackup = NO;
-    ps_detect_path_virtual_flags(path, nil, &wasVirtual, &usePrivatePrefix);
-    ps_prepare_fm_path_mode(path, caller, YES, &path, &hidden, NULL, &usedBackup);
-    if (hidden) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-        }
-        return nil;
-    }
-    NSError *localErr = nil;
-    NSString *res = nil;
-    if (usedBackup) {
-        pt_enter_internal_scope();
-        res = [self pm_stringWithContentsOfFile:path encoding:enc error:(error != NULL ? &localErr : NULL)];
-        pt_leave_internal_scope();
-    } else {
-        res = [self pm_stringWithContentsOfFile:path encoding:enc error:(error != NULL ? &localErr : NULL)];
-    }
-    if (res == nil) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return res;
+    PS_IO_READ_ERR_PATH_BODY(path, error, [self pm_stringWithContentsOfFile:path encoding:enc error:(error != NULL ? &localErr : NULL)])
 }
 
 + (NSString *) pm_stringWithContentsOfURL:(NSURL *)url encoding:(NSStringEncoding)enc error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO, usedBackup = NO;
-    NSURL *resolvedURL = nil;
-    ps_prepare_file_url_for_io(url, caller, YES, &resolvedURL, &hidden, &wasVirtual, &usePrivatePrefix, &usedBackup);
-    if (hidden) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-        }
-        return nil;
-    }
-    NSError *localErr = nil;
-    NSString *res = nil;
-    if (usedBackup) {
-        pt_enter_internal_scope();
-        res = [self pm_stringWithContentsOfURL:resolvedURL encoding:enc error:(error != NULL ? &localErr : NULL)];
-        pt_leave_internal_scope();
-    } else {
-        res = [self pm_stringWithContentsOfURL:resolvedURL encoding:enc error:(error != NULL ? &localErr : NULL)];
-    }
-    if (res == nil) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return res;
+    PS_IO_READ_ERR_URL_BODY(url, error, NO, [self pm_stringWithContentsOfURL:resolvedURL encoding:enc error:(error != NULL ? &localErr : NULL)])
 }
 
 + (NSArray *) pm_arrayWithContentsOfFile:(NSString *)path {
-    BOOL hidden = NO, usedBackup = NO;
-    ps_prepare_fm_path_mode(path, __builtin_return_address(0), YES, &path, &hidden, NULL, &usedBackup);
-    if (hidden) {
-        return nil;
-    }
-    if (usedBackup) {
-        pt_enter_internal_scope();
-        NSArray *arr = [self pm_arrayWithContentsOfFile:path];
-        pt_leave_internal_scope();
-        return arr;
-    }
-    return [self pm_arrayWithContentsOfFile:path];
+    PS_IO_READ_NOERR_PATH_BODY(path, [self pm_arrayWithContentsOfFile:path])
 }
 
 + (NSArray *) pm_arrayWithContentsOfURL:(NSURL *)url {
-    BOOL hidden = NO, usedBackup = NO;
-    NSURL *resolvedURL = nil;
-    ps_prepare_file_url_for_io(url, __builtin_return_address(0), YES, &resolvedURL, &hidden, NULL, NULL, &usedBackup);
-    if (hidden) {
-        return nil;
-    }
-    if (usedBackup) {
-        pt_enter_internal_scope();
-        NSArray *arr = [self pm_arrayWithContentsOfURL:resolvedURL];
-        pt_leave_internal_scope();
-        return arr;
-    }
-    return [self pm_arrayWithContentsOfURL:resolvedURL];
+    PS_IO_READ_NOERR_URL_BODY(url, [self pm_arrayWithContentsOfURL:resolvedURL])
 }
 
 + (NSArray *) pm_arrayWithContentsOfURL:(NSURL *)url error:(NSError * __autoreleasing *)error {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO, usedBackup = NO;
-    NSURL *resolvedURL = nil;
-    ps_prepare_file_url_for_io(url, caller, YES, &resolvedURL, &hidden, &wasVirtual, &usePrivatePrefix, &usedBackup);
-    if (hidden) {
-        // Clear *error instead of populating an autoreleased NSError for hidden host paths so
-        // manual/non-ARC callers that pass &strongVar directly do not over-release on exit.
-        if (error != NULL) {
-            *error = nil;
-        }
-        return nil;
-    }
-    NSError *localErr = nil;
-    NSArray *arr = nil;
-    if (usedBackup) {
-        pt_enter_internal_scope();
-        arr = [self pm_arrayWithContentsOfURL:resolvedURL error:(error != NULL ? &localErr : NULL)];
-        pt_leave_internal_scope();
-    } else {
-        arr = [self pm_arrayWithContentsOfURL:resolvedURL error:(error != NULL ? &localErr : NULL)];
-    }
-    if (arr == nil) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return arr;
+    // Clear *error instead of populating an autoreleased NSError for hidden host paths so
+    // manual/non-ARC callers that pass &strongVar directly do not over-release on exit.
+    PS_IO_READ_ERR_URL_BODY(url, error, YES, [self pm_arrayWithContentsOfURL:resolvedURL error:(error != NULL ? &localErr : NULL)])
 }
 
 - (instancetype) pm_arr_initWithContentsOfFile:(NSString *)path __attribute__((objc_method_family(init))) {
-    BOOL hidden = NO, usedBackup = NO;
-    ps_prepare_fm_path_mode(path, __builtin_return_address(0), YES, &path, &hidden, NULL, &usedBackup);
-    if (hidden) {
-        return nil;
-    }
-    if (usedBackup) {
-        pt_enter_internal_scope();
-        id arr = [self pm_arr_initWithContentsOfFile:path];
-        pt_leave_internal_scope();
-        return arr;
-    }
-    return [self pm_arr_initWithContentsOfFile:path];
+    PS_IO_READ_NOERR_PATH_BODY(path, [self pm_arr_initWithContentsOfFile:path])
 }
 
 - (instancetype) pm_arr_initWithContentsOfURL:(NSURL *)url __attribute__((objc_method_family(init))) {
-    BOOL hidden = NO, usedBackup = NO;
-    NSURL *resolvedURL = nil;
-    ps_prepare_file_url_for_io(url, __builtin_return_address(0), YES, &resolvedURL, &hidden, NULL, NULL, &usedBackup);
-    if (hidden) {
-        return nil;
-    }
-    if (usedBackup) {
-        pt_enter_internal_scope();
-        id arr = [self pm_arr_initWithContentsOfURL:resolvedURL];
-        pt_leave_internal_scope();
-        return arr;
-    }
-    return [self pm_arr_initWithContentsOfURL:resolvedURL];
+    PS_IO_READ_NOERR_URL_BODY(url, [self pm_arr_initWithContentsOfURL:resolvedURL])
 }
 
 - (instancetype) pm_arr_initWithContentsOfURL:(NSURL *)url error:(NSError * __autoreleasing *)error __attribute__((objc_method_family(init))) {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO, usedBackup = NO;
-    NSURL *resolvedURL = nil;
-    ps_prepare_file_url_for_io(url, caller, YES, &resolvedURL, &hidden, &wasVirtual, &usePrivatePrefix, &usedBackup);
-    if (hidden) {
-        // Clear *error instead of populating an autoreleased NSError for hidden host paths so
-        // manual/non-ARC callers that pass &strongVar directly do not over-release on exit.
-        if (error != NULL) {
-            *error = nil;
-        }
-        return nil;
-    }
-    NSError *localErr = nil;
-    id arr = nil;
-    if (usedBackup) {
-        pt_enter_internal_scope();
-        arr = [self pm_arr_initWithContentsOfURL:resolvedURL error:(error != NULL ? &localErr : NULL)];
-        pt_leave_internal_scope();
-    } else {
-        arr = [self pm_arr_initWithContentsOfURL:resolvedURL error:(error != NULL ? &localErr : NULL)];
-    }
-    if (arr == nil) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return arr;
+    // Clear *error instead of populating an autoreleased NSError for hidden host paths so
+    // manual/non-ARC callers that pass &strongVar directly do not over-release on exit.
+    PS_IO_READ_ERR_URL_BODY(url, error, YES, [self pm_arr_initWithContentsOfURL:resolvedURL error:(error != NULL ? &localErr : NULL)])
 }
 
 - (BOOL) pm_str_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile encoding:(NSStringEncoding)enc error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO;
-    ps_detect_path_virtual_flags(path, nil, &wasVirtual, &usePrivatePrefix);
-    ps_prepare_fm_path(path, caller, &path, &hidden, NULL);
-    if (hidden) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
-        return NO;
-    }
-    NSError *localErr = nil;
-    BOOL ok = [self pm_str_writeToFile:path atomically:useAuxiliaryFile encoding:enc error:(error != NULL ? &localErr : NULL)];
-    if (!ok) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    PS_IO_WRITE_ERR_PATH_BODY(path, error, [self pm_str_writeToFile:path atomically:useAuxiliaryFile encoding:enc error:(error != NULL ? &localErr : NULL)])
 }
 
 - (BOOL) pm_str_writeToURL:(NSURL *)url atomically:(BOOL)useAuxiliaryFile encoding:(NSStringEncoding)enc error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO, hidden = NO;
-    NSURL *resolvedURL = nil;
-    ps_prepare_file_url_for_io(url, caller, NO, &resolvedURL, &hidden, &wasVirtual, &usePrivatePrefix, NULL);
-    if (hidden) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
-        return NO;
-    }
-    NSError *localErr = nil;
-    BOOL ok = [self pm_str_writeToURL:resolvedURL atomically:useAuxiliaryFile encoding:enc error:(error != NULL ? &localErr : NULL)];
-    if (!ok) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    PS_IO_WRITE_ERR_URL_BODY(url, error, [self pm_str_writeToURL:resolvedURL atomically:useAuxiliaryFile encoding:enc error:(error != NULL ? &localErr : NULL)])
 }
 
 - (NSArray<NSURL *> *) pm_URLsForDirectory:(NSSearchPathDirectory)directory inDomains:(NSSearchPathDomainMask)domainMask {
@@ -2733,18 +2502,26 @@ static void ps_prepare_file_url_for_io(NSURL *url,
     return [self pm_temporaryDirectory];
 }
 
+static NSURL *ps_virtual_home_dir_url(void) {
+    const char *vh = pt_get_virtual_home_cstr();
+    if (vh != NULL && vh[0] == '/') {
+        NSString *vhStr = [NSString stringWithUTF8String:vh];
+        if (vhStr.length > 0) {
+            return [NSURL fileURLWithPath:vhStr isDirectory:YES];
+        }
+    }
+    NSString *virtHome = ps_virtualize_nsstring_path_for_app(NSHomeDirectory(), NO);
+    if (virtHome.length > 0) {
+        return [NSURL fileURLWithPath:virtHome isDirectory:YES];
+    }
+    return nil;
+}
+
 - (NSURL *) pm_ps_homeDirectoryForCurrentUser {
     if (!ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        const char *vh = pt_get_virtual_home_cstr();
-        if (vh != NULL && vh[0] == '/') {
-            NSString *vhStr = [NSString stringWithUTF8String:vh];
-            if (vhStr.length > 0) {
-                return [NSURL fileURLWithPath:vhStr isDirectory:YES];
-            }
-        }
-        NSString *virtHome = ps_virtualize_nsstring_path_for_app(NSHomeDirectory(), NO);
-        if (virtHome.length > 0) {
-            return [NSURL fileURLWithPath:virtHome isDirectory:YES];
+        NSURL *vh = ps_virtual_home_dir_url();
+        if (vh != nil) {
+            return vh;
         }
     }
     return [self pm_ps_homeDirectoryForCurrentUser];
@@ -2756,16 +2533,9 @@ static void ps_prepare_file_url_for_io(NSURL *url,
         if (userName.length == 0 ||
             [userName isEqualToString:NSUserName()] ||
             [userName isEqualToString:@"mobile"]) {
-            const char *vh = pt_get_virtual_home_cstr();
-            if (vh != NULL && vh[0] == '/') {
-                NSString *vhStr = [NSString stringWithUTF8String:vh];
-                if (vhStr.length > 0) {
-                    return [NSURL fileURLWithPath:vhStr isDirectory:YES];
-                }
-            }
-            NSString *virtHome = ps_virtualize_nsstring_path_for_app(NSHomeDirectory(), NO);
-            if (virtHome.length > 0) {
-                return [NSURL fileURLWithPath:virtHome isDirectory:YES];
+            NSURL *vh = ps_virtual_home_dir_url();
+            if (vh != nil) {
+                return vh;
             }
         }
         NSURL *orig = [self pm_ps_homeDirectoryForUser:userName];
@@ -2812,74 +2582,141 @@ static void ps_prepare_file_url_for_io(NSURL *url,
     return [self pm_changeCurrentDirectoryPath:path];
 }
 
-- (BOOL) pm_createDirectoryAtPath:(NSString *)path
-      withIntermediateDirectories:(BOOL)createIntermediates
-                       attributes:(NSDictionary<NSFileAttributeKey, id> *)attributes
-                            error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO;
-    ps_detect_path_virtual_flags(path, nil, &wasVirtual, &usePrivatePrefix);
+static void ps_fm_prepare_single_modify(id item,
+                                        BOOL isURL,
+                                        const void *caller,
+                                        id __autoreleasing *outResolved,
+                                        BOOL *outHidden,
+                                        BOOL *outAncestor,
+                                        BOOL *outWasVirtual,
+                                        BOOL *outUsePrivate) {
+    NSString *flagPath = isURL
+        ? ([(NSURL *)item isFileURL] ? ((NSURL *)item).path : nil)
+        : (NSString *)item;
+    ps_detect_path_virtual_flags(flagPath, nil, outWasVirtual, outUsePrivate);
     BOOL hidden = NO, ancestor = NO;
-    ps_prepare_fm_path(path, caller, &path, &hidden, &ancestor);
-    if (hidden || ps_is_hidden_path(path, caller)) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
-        return NO;
+    if (isURL) {
+        NSURL *resolvedURL = nil;
+        ps_prepare_fm_url_for_modify((NSURL *)item, caller, &resolvedURL, &hidden, &ancestor);
+        *outResolved = resolvedURL;
+    } else {
+        NSString *resolvedPath = nil;
+        ps_prepare_fm_path((NSString *)item, caller, &resolvedPath, &hidden, &ancestor);
+        hidden = hidden || ps_is_hidden_path(resolvedPath, caller);
+        ancestor = ancestor || ps_is_virtual_ancestor_nsstring(resolvedPath);
+        *outResolved = resolvedPath;
     }
-    if (ancestor || ps_is_virtual_ancestor_nsstring(path)) {
-        if (createIntermediates) {
-            return YES;
-        }
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteFileExistsError userInfo:nil];
-        }
-        return NO;
-    }
-    NSError *localErr = nil;
-    BOOL ok = [self pm_createDirectoryAtPath:path
-                 withIntermediateDirectories:createIntermediates
-                                  attributes:attributes
-                                       error:(error != NULL ? &localErr : NULL)];
-    if (!ok) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    *outHidden = hidden;
+    *outAncestor = ancestor;
 }
 
-- (BOOL) pm_createDirectoryAtURL:(NSURL *)url
-     withIntermediateDirectories:(BOOL)createIntermediates
-                      attributes:(NSDictionary<NSFileAttributeKey, id> *)attributes
-                           error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO;
-    ps_detect_path_virtual_flags([url isFileURL] ? url.path : nil, nil, &wasVirtual, &usePrivatePrefix);
-    BOOL hidden = NO, ancestor = NO;
-    ps_prepare_fm_url_for_modify(url, caller, &url, &hidden, &ancestor);
+static BOOL ps_fm_create_dir_common(id fm,
+                                    id target,
+                                    BOOL isURL,
+                                    BOOL createIntermediates,
+                                    NSDictionary<NSFileAttributeKey, id> *attributes,
+                                    SEL swzSel,
+                                    NSError **error,
+                                    const void *caller) {
+    id resolved = nil;
+    BOOL hidden = NO, ancestor = NO, wasVirtual = NO, usePrivatePrefix = NO;
+    ps_fm_prepare_single_modify(target, isURL, caller, &resolved, &hidden, &ancestor, &wasVirtual, &usePrivatePrefix);
     if (hidden) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
+        ps_set_cocoa_error(error, NSFileWriteNoPermissionError);
         return NO;
     }
     if (ancestor) {
         if (createIntermediates) {
             return YES;
         }
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteFileExistsError userInfo:nil];
-        }
+        ps_set_cocoa_error(error, NSFileWriteFileExistsError);
         return NO;
     }
-    NSError *localErr = nil;
-    BOOL ok = [self pm_createDirectoryAtURL:url
-                withIntermediateDirectories:createIntermediates
-                                 attributes:attributes
-                                      error:(error != NULL ? &localErr : NULL)];
+    NSError * __autoreleasing localErr = nil;
+    NSError * __autoreleasing *errPtr = (error != NULL) ? &localErr : NULL;
+    BOOL ok = ((BOOL (*)(id, SEL, id, BOOL, NSDictionary *, NSError * __autoreleasing *))objc_msgSend)(
+        fm, swzSel, resolved, createIntermediates, attributes, errPtr);
     if (!ok) {
         ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
     }
     return ok;
+}
+
+static BOOL ps_fm_remove_item_common(id fm,
+                                     id target,
+                                     BOOL isURL,
+                                     SEL swzSel,
+                                     NSError **error,
+                                     const void *caller) {
+    id resolved = nil;
+    BOOL hidden = NO, ancestor = NO, wasVirtual = NO, usePrivatePrefix = NO;
+    ps_fm_prepare_single_modify(target, isURL, caller, &resolved, &hidden, &ancestor, &wasVirtual, &usePrivatePrefix);
+    if (hidden || ancestor) {
+        ps_set_cocoa_error(error, hidden ? NSFileNoSuchFileError : NSFileWriteNoPermissionError);
+        return NO;
+    }
+    NSError * __autoreleasing localErr = nil;
+    NSError * __autoreleasing *errPtr = (error != NULL) ? &localErr : NULL;
+    BOOL ok = ((BOOL (*)(id, SEL, id, NSError * __autoreleasing *))objc_msgSend)(fm, swzSel, resolved, errPtr);
+    if (!ok) {
+        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
+    }
+    return ok;
+}
+
+static BOOL ps_fm_two_item_op(id fm,
+                              id src,
+                              id dst,
+                              BOOL isURL,
+                              SEL swzSel,
+                              NSInteger srcHiddenErrCode,
+                              NSError **error,
+                              const void *caller) {
+    NSString *srcFlag = isURL ? ([(NSURL *)src isFileURL] ? ((NSURL *)src).path : nil) : (NSString *)src;
+    NSString *dstFlag = isURL ? ([(NSURL *)dst isFileURL] ? ((NSURL *)dst).path : nil) : (NSString *)dst;
+    BOOL wasVirtual = NO, usePrivatePrefix = NO;
+    ps_detect_path_virtual_flags(srcFlag, dstFlag, &wasVirtual, &usePrivatePrefix);
+    id resolvedSrc = nil, resolvedDst = nil;
+    BOOL srcHidden = NO, srcAncestor = NO, dstHidden = NO, dstAncestor = NO;
+    BOOL dummy1 = NO, dummy2 = NO;
+    ps_fm_prepare_single_modify(src, isURL, caller, &resolvedSrc, &srcHidden, &srcAncestor, &dummy1, &dummy2);
+    ps_fm_prepare_single_modify(dst, isURL, caller, &resolvedDst, &dstHidden, &dstAncestor, &dummy1, &dummy2);
+    if (srcHidden) {
+        ps_set_cocoa_error(error, srcHiddenErrCode);
+        return NO;
+    }
+    if (dstHidden || srcAncestor || dstAncestor) {
+        ps_set_cocoa_error(error, NSFileWriteNoPermissionError);
+        return NO;
+    }
+    NSError * __autoreleasing localErr = nil;
+    NSError * __autoreleasing *errPtr = (error != NULL) ? &localErr : NULL;
+    BOOL ok = ((BOOL (*)(id, SEL, id, id, NSError * __autoreleasing *))objc_msgSend)(
+        fm, swzSel, resolvedSrc, resolvedDst, errPtr);
+    if (!ok) {
+        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
+    }
+    return ok;
+}
+
+- (BOOL) pm_createDirectoryAtPath:(NSString *)path
+      withIntermediateDirectories:(BOOL)createIntermediates
+                       attributes:(NSDictionary<NSFileAttributeKey, id> *)attributes
+                            error:(NSError **)error {
+    return ps_fm_create_dir_common(
+        self, path, NO, createIntermediates, attributes,
+        @selector(pm_createDirectoryAtPath:withIntermediateDirectories:attributes:error:),
+        error, __builtin_return_address(0));
+}
+
+- (BOOL) pm_createDirectoryAtURL:(NSURL *)url
+     withIntermediateDirectories:(BOOL)createIntermediates
+                      attributes:(NSDictionary<NSFileAttributeKey, id> *)attributes
+                           error:(NSError **)error {
+    return ps_fm_create_dir_common(
+        self, url, YES, createIntermediates, attributes,
+        @selector(pm_createDirectoryAtURL:withIntermediateDirectories:attributes:error:),
+        error, __builtin_return_address(0));
 }
 
 - (BOOL) pm_createFileAtPath:(NSString *)path
@@ -2895,244 +2732,41 @@ static void ps_prepare_file_url_for_io(NSURL *url,
 }
 
 - (BOOL) pm_removeItemAtPath:(NSString *)path error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO;
-    ps_detect_path_virtual_flags(path, nil, &wasVirtual, &usePrivatePrefix);
-    BOOL hidden = NO, ancestor = NO;
-    ps_prepare_fm_path(path, caller, &path, &hidden, &ancestor);
-    if (hidden || ps_is_hidden_path(path, caller)) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil];
-        }
-        return NO;
-    }
-    if (ancestor || ps_is_virtual_ancestor_nsstring(path)) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
-        return NO;
-    }
-    NSError *localErr = nil;
-    BOOL ok = [self pm_removeItemAtPath:path error:(error != NULL ? &localErr : NULL)];
-    if (!ok) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    return ps_fm_remove_item_common(self, path, NO, @selector(pm_removeItemAtPath:error:), error, __builtin_return_address(0));
 }
 
 - (BOOL) pm_removeItemAtURL:(NSURL *)URL error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO;
-    ps_detect_path_virtual_flags([URL isFileURL] ? URL.path : nil, nil, &wasVirtual, &usePrivatePrefix);
-    BOOL hidden = NO, ancestor = NO;
-    ps_prepare_fm_url_for_modify(URL, caller, &URL, &hidden, &ancestor);
-    if (hidden) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil];
-        }
-        return NO;
-    }
-    if (ancestor) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
-        return NO;
-    }
-    NSError *localErr = nil;
-    BOOL ok = [self pm_removeItemAtURL:URL error:(error != NULL ? &localErr : NULL)];
-    if (!ok) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    return ps_fm_remove_item_common(self, URL, YES, @selector(pm_removeItemAtURL:error:), error, __builtin_return_address(0));
 }
 
 - (BOOL) pm_copyItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO;
-    ps_detect_path_virtual_flags(srcPath, dstPath, &wasVirtual, &usePrivatePrefix);
-    BOOL srcHidden = NO, srcAncestor = NO, dstHidden = NO, dstAncestor = NO;
-    ps_prepare_fm_path(srcPath, caller, &srcPath, &srcHidden, &srcAncestor);
-    ps_prepare_fm_path(dstPath, caller, &dstPath, &dstHidden, &dstAncestor);
-    if (srcHidden || ps_is_hidden_path(srcPath, caller)) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-        }
-        return NO;
-    }
-    if (dstHidden || ps_is_hidden_path(dstPath, caller) ||
-        srcAncestor || dstAncestor ||
-        ps_is_virtual_ancestor_nsstring(srcPath) || ps_is_virtual_ancestor_nsstring(dstPath)) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
-        return NO;
-    }
-    NSError *localErr = nil;
-    BOOL ok = [self pm_copyItemAtPath:srcPath
-                                toPath:dstPath
-                                 error:(error != NULL ? &localErr : NULL)];
-    if (!ok) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    return ps_fm_two_item_op(self, srcPath, dstPath, NO, @selector(pm_copyItemAtPath:toPath:error:),
+                             NSFileReadNoSuchFileError, error, __builtin_return_address(0));
 }
 
 - (BOOL) pm_copyItemAtURL:(NSURL *)srcURL toURL:(NSURL *)dstURL error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO;
-    ps_detect_path_virtual_flags([srcURL isFileURL] ? srcURL.path : nil,
-                                 [dstURL isFileURL] ? dstURL.path : nil,
-                                 &wasVirtual,
-                                 &usePrivatePrefix);
-    BOOL srcHidden = NO, srcAncestor = NO, dstHidden = NO, dstAncestor = NO;
-    ps_prepare_fm_url_for_modify(srcURL, caller, &srcURL, &srcHidden, &srcAncestor);
-    ps_prepare_fm_url_for_modify(dstURL, caller, &dstURL, &dstHidden, &dstAncestor);
-    if (srcHidden) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-        }
-        return NO;
-    }
-    if (dstHidden || srcAncestor || dstAncestor) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
-        return NO;
-    }
-    NSError *localErr = nil;
-    BOOL ok = [self pm_copyItemAtURL:srcURL
-                               toURL:dstURL
-                               error:(error != NULL ? &localErr : NULL)];
-    if (!ok) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    return ps_fm_two_item_op(self, srcURL, dstURL, YES, @selector(pm_copyItemAtURL:toURL:error:),
+                             NSFileReadNoSuchFileError, error, __builtin_return_address(0));
 }
 
 - (BOOL) pm_moveItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO;
-    ps_detect_path_virtual_flags(srcPath, dstPath, &wasVirtual, &usePrivatePrefix);
-    BOOL srcHidden = NO, srcAncestor = NO, dstHidden = NO, dstAncestor = NO;
-    ps_prepare_fm_path(srcPath, caller, &srcPath, &srcHidden, &srcAncestor);
-    ps_prepare_fm_path(dstPath, caller, &dstPath, &dstHidden, &dstAncestor);
-    if (srcHidden || ps_is_hidden_path(srcPath, caller)) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil];
-        }
-        return NO;
-    }
-    if (dstHidden || ps_is_hidden_path(dstPath, caller) ||
-        srcAncestor || dstAncestor ||
-        ps_is_virtual_ancestor_nsstring(srcPath) || ps_is_virtual_ancestor_nsstring(dstPath)) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
-        return NO;
-    }
-    NSError *localErr = nil;
-    BOOL ok = [self pm_moveItemAtPath:srcPath
-                                toPath:dstPath
-                                 error:(error != NULL ? &localErr : NULL)];
-    if (!ok) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    return ps_fm_two_item_op(self, srcPath, dstPath, NO, @selector(pm_moveItemAtPath:toPath:error:),
+                             NSFileNoSuchFileError, error, __builtin_return_address(0));
 }
 
 - (BOOL) pm_moveItemAtURL:(NSURL *)srcURL toURL:(NSURL *)dstURL error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO;
-    ps_detect_path_virtual_flags([srcURL isFileURL] ? srcURL.path : nil,
-                                 [dstURL isFileURL] ? dstURL.path : nil,
-                                 &wasVirtual,
-                                 &usePrivatePrefix);
-    BOOL srcHidden = NO, srcAncestor = NO, dstHidden = NO, dstAncestor = NO;
-    ps_prepare_fm_url_for_modify(srcURL, caller, &srcURL, &srcHidden, &srcAncestor);
-    ps_prepare_fm_url_for_modify(dstURL, caller, &dstURL, &dstHidden, &dstAncestor);
-    if (srcHidden) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil];
-        }
-        return NO;
-    }
-    if (dstHidden || srcAncestor || dstAncestor) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
-        return NO;
-    }
-    NSError *localErr = nil;
-    BOOL ok = [self pm_moveItemAtURL:srcURL
-                               toURL:dstURL
-                               error:(error != NULL ? &localErr : NULL)];
-    if (!ok) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    return ps_fm_two_item_op(self, srcURL, dstURL, YES, @selector(pm_moveItemAtURL:toURL:error:),
+                             NSFileNoSuchFileError, error, __builtin_return_address(0));
 }
 
 - (BOOL) pm_linkItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO;
-    ps_detect_path_virtual_flags(srcPath, dstPath, &wasVirtual, &usePrivatePrefix);
-    BOOL srcHidden = NO, srcAncestor = NO, dstHidden = NO, dstAncestor = NO;
-    ps_prepare_fm_path(srcPath, caller, &srcPath, &srcHidden, &srcAncestor);
-    ps_prepare_fm_path(dstPath, caller, &dstPath, &dstHidden, &dstAncestor);
-    if (srcHidden || ps_is_hidden_path(srcPath, caller)) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil];
-        }
-        return NO;
-    }
-    if (dstHidden || ps_is_hidden_path(dstPath, caller) ||
-        srcAncestor || dstAncestor ||
-        ps_is_virtual_ancestor_nsstring(srcPath) || ps_is_virtual_ancestor_nsstring(dstPath)) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
-        return NO;
-    }
-    NSError *localErr = nil;
-    BOOL ok = [self pm_linkItemAtPath:srcPath
-                                toPath:dstPath
-                                 error:(error != NULL ? &localErr : NULL)];
-    if (!ok) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    return ps_fm_two_item_op(self, srcPath, dstPath, NO, @selector(pm_linkItemAtPath:toPath:error:),
+                             NSFileNoSuchFileError, error, __builtin_return_address(0));
 }
 
 - (BOOL) pm_linkItemAtURL:(NSURL *)srcURL toURL:(NSURL *)dstURL error:(NSError **)error {
-    const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO;
-    ps_detect_path_virtual_flags([srcURL isFileURL] ? srcURL.path : nil,
-                                 [dstURL isFileURL] ? dstURL.path : nil,
-                                 &wasVirtual,
-                                 &usePrivatePrefix);
-    BOOL srcHidden = NO, srcAncestor = NO, dstHidden = NO, dstAncestor = NO;
-    ps_prepare_fm_url_for_modify(srcURL, caller, &srcURL, &srcHidden, &srcAncestor);
-    ps_prepare_fm_url_for_modify(dstURL, caller, &dstURL, &dstHidden, &dstAncestor);
-    if (srcHidden) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil];
-        }
-        return NO;
-    }
-    if (dstHidden || srcAncestor || dstAncestor) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
-        return NO;
-    }
-    NSError *localErr = nil;
-    BOOL ok = [self pm_linkItemAtURL:srcURL
-                               toURL:dstURL
-                               error:(error != NULL ? &localErr : NULL)];
-    if (!ok) {
-        ps_assign_virtualized_nserror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    return ps_fm_two_item_op(self, srcURL, dstURL, YES, @selector(pm_linkItemAtURL:toURL:error:),
+                             NSFileNoSuchFileError, error, __builtin_return_address(0));
 }
 
 - (BOOL) pm_createSymbolicLinkAtPath:(NSString *)path
@@ -3280,21 +2914,12 @@ static BOOL ps_is_unallowed_other_user_tilde(NSString *path, const void *caller)
              ofItemAtPath:(NSString *)path
                     error:(NSError **)error {
     const void *caller = __builtin_return_address(0);
-    BOOL wasVirtual = NO, usePrivatePrefix = NO;
-    ps_detect_path_virtual_flags(path, nil, &wasVirtual, &usePrivatePrefix);
-    NSString *resolvedPath = path;
-    BOOL hidden = NO, ancestor = NO;
-    ps_prepare_fm_path(path, caller, &resolvedPath, &hidden, &ancestor);
-    if (hidden || ps_is_hidden_path(resolvedPath, caller)) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil];
-        }
-        return NO;
-    }
-    if (ancestor || ps_is_virtual_ancestor_nsstring(resolvedPath)) {
-        if (error != NULL) {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
-        }
+    id resolvedObj = nil;
+    BOOL hidden = NO, ancestor = NO, wasVirtual = NO, usePrivatePrefix = NO;
+    ps_fm_prepare_single_modify(path, NO, caller, &resolvedObj, &hidden, &ancestor, &wasVirtual, &usePrivatePrefix);
+    NSString *resolvedPath = (NSString *)resolvedObj;
+    if (hidden || ancestor) {
+        ps_set_cocoa_error(error, hidden ? NSFileNoSuchFileError : NSFileWriteNoPermissionError);
         return NO;
     }
     BOOL isSys = ps_is_effective_system_or_playtools_caller(caller);
@@ -3323,190 +2948,107 @@ static BOOL ps_is_unallowed_other_user_tilde(NSString *path, const void *caller)
     return ok;
 }
 
-- (NSString *) pm_stringByExpandingTildeInPath {
-    const void *caller = __builtin_return_address(0);
-    NSString *orig = (NSString *)self;
+static NSString *ps_nsstring_expand_tilde(NSString *orig, SEL swzSel, const void *caller) {
     if (ps_is_unallowed_other_user_tilde(orig, caller)) {
         return orig;
     }
-    NSString *expanded = [self pm_stringByExpandingTildeInPath];
+    NSString *expanded = ((NSString *(*)(id, SEL))objc_msgSend)(orig, swzSel);
     BOOL isSys = ps_is_effective_system_or_playtools_caller(caller);
     return ps_finalize_sanitized_nsstring_path(orig, expanded, isSys, caller);
+}
+
+static NSString *ps_nsstring_resolve_or_standardize(NSString *orig,
+                                                    SEL swzSel,
+                                                    SEL pubSel,
+                                                    BOOL handleTilde,
+                                                    const void *caller) {
+    BOOL isSys = ps_is_effective_system_or_playtools_caller(caller);
+    if (handleTilde && [orig hasPrefix:@"~"]) {
+        if (ps_is_unallowed_other_user_tilde(orig, caller)) {
+            return orig;
+        }
+        NSString *res = ((NSString *(*)(id, SEL))objc_msgSend)(orig, swzSel);
+        return ps_finalize_sanitized_nsstring_path(orig, res, isSys, caller);
+    }
+    if (ps_is_virtual_container_nsstring(orig)) {
+        NSString *resolvedIn = ps_resolve_virtual_nsstring_path(orig);
+        if (!isSys && ps_is_hidden_path(resolvedIn, caller)) {
+            return orig;
+        }
+        pt_enter_internal_scope();
+        NSString *resolvedOut = ((NSString *(*)(id, SEL))objc_msgSend)(resolvedIn, pubSel);
+        pt_leave_internal_scope();
+        return ps_finalize_sanitized_nsstring_path(orig, resolvedOut, isSys, caller);
+    }
+    if (ps_is_virtual_ancestor_nsstring(orig)) {
+        return ps_normalize_virtual_ancestor_nsstring(orig);
+    }
+    if (!isSys && ps_is_hidden_path(orig, caller)) {
+        return ps_finalize_sanitized_nsstring_path(orig, orig, isSys, caller);
+    }
+    NSString *res = ((NSString *(*)(id, SEL))objc_msgSend)(orig, swzSel);
+    return ps_finalize_sanitized_nsstring_path(orig, res, isSys, caller);
+}
+
+static NSURL *ps_nsurl_resolve_or_standardize(NSURL *selfURL, SEL swzSel, const void *caller) {
+    BOOL isSys = ps_is_effective_system_or_playtools_caller(caller);
+    if ([selfURL isFileURL]) {
+        NSString *origPath = [selfURL path];
+        if (ps_is_virtual_container_nsstring(origPath)) {
+            NSURL *resolvedIn = ps_resolve_virtual_nsurl(selfURL);
+            if (!isSys && ps_is_hidden_path([resolvedIn path], caller)) {
+                return selfURL;
+            }
+            pt_enter_internal_scope();
+            NSURL *resolvedOut = ((NSURL *(*)(id, SEL))objc_msgSend)(resolvedIn, swzSel);
+            pt_leave_internal_scope();
+            return ps_finalize_sanitized_nsurl(selfURL, resolvedOut, isSys, caller);
+        }
+        if (ps_is_virtual_ancestor_nsstring(origPath)) {
+            return ps_rebuild_file_nsurl(selfURL, ps_normalize_virtual_ancestor_nsstring(origPath));
+        }
+        if (!isSys && ps_is_hidden_path(origPath, caller)) {
+            return ps_finalize_sanitized_nsurl(selfURL, selfURL, isSys, caller);
+        }
+    }
+    NSURL *res = ((NSURL *(*)(id, SEL))objc_msgSend)(selfURL, swzSel);
+    return ps_finalize_sanitized_nsurl(selfURL, res, isSys, caller);
+}
+
+- (NSString *) pm_stringByExpandingTildeInPath {
+    return ps_nsstring_expand_tilde((NSString *)self, @selector(pm_stringByExpandingTildeInPath), __builtin_return_address(0));
 }
 
 - (NSString *) pm_ps2_stringByExpandingTildeInPath {
-    const void *caller = __builtin_return_address(0);
-    NSString *orig = (NSString *)self;
-    if (ps_is_unallowed_other_user_tilde(orig, caller)) {
-        return orig;
-    }
-    NSString *expanded = [self pm_ps2_stringByExpandingTildeInPath];
-    BOOL isSys = ps_is_effective_system_or_playtools_caller(caller);
-    return ps_finalize_sanitized_nsstring_path(orig, expanded, isSys, caller);
+    return ps_nsstring_expand_tilde((NSString *)self, @selector(pm_ps2_stringByExpandingTildeInPath), __builtin_return_address(0));
 }
 
 - (NSString *) pm_stringByResolvingSymlinksInPath {
-    const void *caller = __builtin_return_address(0);
-    NSString *orig = (NSString *)self;
-    BOOL isSys = ps_is_effective_system_or_playtools_caller(caller);
-    if (ps_is_virtual_container_nsstring(orig)) {
-        NSString *resolvedIn = ps_resolve_virtual_nsstring_path(orig);
-        if (!isSys && ps_is_hidden_path(resolvedIn, caller)) {
-            return orig;
-        }
-        pt_enter_internal_scope();
-        NSString *resolvedOut = [resolvedIn stringByResolvingSymlinksInPath];
-        pt_leave_internal_scope();
-        return ps_finalize_sanitized_nsstring_path(orig, resolvedOut, isSys, caller);
-    }
-    if (ps_is_virtual_ancestor_nsstring(orig)) {
-        return ps_normalize_virtual_ancestor_nsstring(orig);
-    }
-    if (!isSys && ps_is_hidden_path(orig, caller)) {
-        return ps_finalize_sanitized_nsstring_path(orig, orig, isSys, caller);
-    }
-    NSString *res = [self pm_stringByResolvingSymlinksInPath];
-    return ps_finalize_sanitized_nsstring_path(orig, res, isSys, caller);
+    return ps_nsstring_resolve_or_standardize((NSString *)self, @selector(pm_stringByResolvingSymlinksInPath),
+                                              @selector(stringByResolvingSymlinksInPath), NO, __builtin_return_address(0));
 }
 
 - (NSString *) pm_ps2_stringByResolvingSymlinksInPath {
-    const void *caller = __builtin_return_address(0);
-    NSString *orig = (NSString *)self;
-    BOOL isSys = ps_is_effective_system_or_playtools_caller(caller);
-    if (ps_is_virtual_container_nsstring(orig)) {
-        NSString *resolvedIn = ps_resolve_virtual_nsstring_path(orig);
-        if (!isSys && ps_is_hidden_path(resolvedIn, caller)) {
-            return orig;
-        }
-        pt_enter_internal_scope();
-        NSString *resolvedOut = [resolvedIn stringByResolvingSymlinksInPath];
-        pt_leave_internal_scope();
-        return ps_finalize_sanitized_nsstring_path(orig, resolvedOut, isSys, caller);
-    }
-    if (ps_is_virtual_ancestor_nsstring(orig)) {
-        return ps_normalize_virtual_ancestor_nsstring(orig);
-    }
-    if (!isSys && ps_is_hidden_path(orig, caller)) {
-        return ps_finalize_sanitized_nsstring_path(orig, orig, isSys, caller);
-    }
-    NSString *res = [self pm_ps2_stringByResolvingSymlinksInPath];
-    return ps_finalize_sanitized_nsstring_path(orig, res, isSys, caller);
+    return ps_nsstring_resolve_or_standardize((NSString *)self, @selector(pm_ps2_stringByResolvingSymlinksInPath),
+                                              @selector(stringByResolvingSymlinksInPath), NO, __builtin_return_address(0));
 }
 
 - (NSString *) pm_stringByStandardizingPath {
-    const void *caller = __builtin_return_address(0);
-    NSString *orig = (NSString *)self;
-    BOOL isSys = ps_is_effective_system_or_playtools_caller(caller);
-    if ([orig hasPrefix:@"~"]) {
-        if (ps_is_unallowed_other_user_tilde(orig, caller)) {
-            return orig;
-        }
-        NSString *res = [self pm_stringByStandardizingPath];
-        return ps_finalize_sanitized_nsstring_path(orig, res, isSys, caller);
-    }
-    if (ps_is_virtual_container_nsstring(orig)) {
-        NSString *resolvedIn = ps_resolve_virtual_nsstring_path(orig);
-        if (!isSys && ps_is_hidden_path(resolvedIn, caller)) {
-            return orig;
-        }
-        pt_enter_internal_scope();
-        NSString *resolvedOut = [resolvedIn stringByStandardizingPath];
-        pt_leave_internal_scope();
-        return ps_finalize_sanitized_nsstring_path(orig, resolvedOut, isSys, caller);
-    }
-    if (ps_is_virtual_ancestor_nsstring(orig)) {
-        return ps_normalize_virtual_ancestor_nsstring(orig);
-    }
-    if (!isSys && ps_is_hidden_path(orig, caller)) {
-        return ps_finalize_sanitized_nsstring_path(orig, orig, isSys, caller);
-    }
-    NSString *res = [self pm_stringByStandardizingPath];
-    return ps_finalize_sanitized_nsstring_path(orig, res, isSys, caller);
+    return ps_nsstring_resolve_or_standardize((NSString *)self, @selector(pm_stringByStandardizingPath),
+                                              @selector(stringByStandardizingPath), YES, __builtin_return_address(0));
 }
 
 - (NSString *) pm_ps2_stringByStandardizingPath {
-    const void *caller = __builtin_return_address(0);
-    NSString *orig = (NSString *)self;
-    BOOL isSys = ps_is_effective_system_or_playtools_caller(caller);
-    if ([orig hasPrefix:@"~"]) {
-        if (ps_is_unallowed_other_user_tilde(orig, caller)) {
-            return orig;
-        }
-        NSString *res = [self pm_ps2_stringByStandardizingPath];
-        return ps_finalize_sanitized_nsstring_path(orig, res, isSys, caller);
-    }
-    if (ps_is_virtual_container_nsstring(orig)) {
-        NSString *resolvedIn = ps_resolve_virtual_nsstring_path(orig);
-        if (!isSys && ps_is_hidden_path(resolvedIn, caller)) {
-            return orig;
-        }
-        pt_enter_internal_scope();
-        NSString *resolvedOut = [resolvedIn stringByStandardizingPath];
-        pt_leave_internal_scope();
-        return ps_finalize_sanitized_nsstring_path(orig, resolvedOut, isSys, caller);
-    }
-    if (ps_is_virtual_ancestor_nsstring(orig)) {
-        return ps_normalize_virtual_ancestor_nsstring(orig);
-    }
-    if (!isSys && ps_is_hidden_path(orig, caller)) {
-        return ps_finalize_sanitized_nsstring_path(orig, orig, isSys, caller);
-    }
-    NSString *res = [self pm_ps2_stringByStandardizingPath];
-    return ps_finalize_sanitized_nsstring_path(orig, res, isSys, caller);
+    return ps_nsstring_resolve_or_standardize((NSString *)self, @selector(pm_ps2_stringByStandardizingPath),
+                                              @selector(stringByStandardizingPath), YES, __builtin_return_address(0));
 }
 
 - (NSURL *) pm_URLByResolvingSymlinksInPath {
-    const void *caller = __builtin_return_address(0);
-    NSURL *selfURL = (NSURL *)self;
-    BOOL isSys = ps_is_effective_system_or_playtools_caller(caller);
-    if ([selfURL isFileURL]) {
-        NSString *origPath = [selfURL path];
-        if (ps_is_virtual_container_nsstring(origPath)) {
-            NSURL *resolvedIn = ps_resolve_virtual_nsurl(selfURL);
-            if (!isSys && ps_is_hidden_path([resolvedIn path], caller)) {
-                return selfURL;
-            }
-            pt_enter_internal_scope();
-            NSURL *resolvedOut = [(id)resolvedIn pm_URLByResolvingSymlinksInPath];
-            pt_leave_internal_scope();
-            return ps_finalize_sanitized_nsurl(selfURL, resolvedOut, isSys, caller);
-        }
-        if (ps_is_virtual_ancestor_nsstring(origPath)) {
-            return ps_rebuild_file_nsurl(selfURL, ps_normalize_virtual_ancestor_nsstring(origPath));
-        }
-        if (!isSys && ps_is_hidden_path(origPath, caller)) {
-            return ps_finalize_sanitized_nsurl(selfURL, selfURL, isSys, caller);
-        }
-    }
-    NSURL *res = [self pm_URLByResolvingSymlinksInPath];
-    return ps_finalize_sanitized_nsurl(selfURL, res, isSys, caller);
+    return ps_nsurl_resolve_or_standardize((NSURL *)self, @selector(pm_URLByResolvingSymlinksInPath), __builtin_return_address(0));
 }
 
 - (NSURL *) pm_URLByStandardizingPath {
-    const void *caller = __builtin_return_address(0);
-    NSURL *selfURL = (NSURL *)self;
-    BOOL isSys = ps_is_effective_system_or_playtools_caller(caller);
-    if ([selfURL isFileURL]) {
-        NSString *origPath = [selfURL path];
-        if (ps_is_virtual_container_nsstring(origPath)) {
-            NSURL *resolvedIn = ps_resolve_virtual_nsurl(selfURL);
-            if (!isSys && ps_is_hidden_path([resolvedIn path], caller)) {
-                return selfURL;
-            }
-            pt_enter_internal_scope();
-            NSURL *resolvedOut = [(id)resolvedIn pm_URLByStandardizingPath];
-            pt_leave_internal_scope();
-            return ps_finalize_sanitized_nsurl(selfURL, resolvedOut, isSys, caller);
-        }
-        if (ps_is_virtual_ancestor_nsstring(origPath)) {
-            return ps_rebuild_file_nsurl(selfURL, ps_normalize_virtual_ancestor_nsstring(origPath));
-        }
-        if (!isSys && ps_is_hidden_path(origPath, caller)) {
-            return ps_finalize_sanitized_nsurl(selfURL, selfURL, isSys, caller);
-        }
-    }
-    NSURL *res = [self pm_URLByStandardizingPath];
-    return ps_finalize_sanitized_nsurl(selfURL, res, isSys, caller);
+    return ps_nsurl_resolve_or_standardize((NSURL *)self, @selector(pm_URLByStandardizingPath), __builtin_return_address(0));
 }
 
 - (NSURL *) pm_fileReferenceURL {
@@ -3622,50 +3164,24 @@ static BOOL ps_is_unallowed_other_user_tilde(NSString *path, const void *caller)
 
 
 __attribute__((visibility("hidden"))) void ps_install_quicklook_hooks_if_loaded(void) {
-    static _Atomic bool s_ql_done = false;
-    static _Atomic bool s_dic_done = false;
-    static _Atomic bool s_act_done = false;
-    if (!atomic_load_explicit(&s_ql_done, memory_order_acquire)) {
-        Class qlCls = objc_getClass("QLPreviewController");
-        if (qlCls != nil) {
-            static dispatch_once_t qlOnce;
-            dispatch_once(&qlOnce, ^{
-                ps_swizzle_instance_method(qlCls, @selector(setDataSource:),
-                                           @selector(pm_ql_setDataSource:));
-                ps_swizzle_instance_method(qlCls, @selector(dataSource),
-                                           @selector(pm_ql_dataSource));
-                atomic_store_explicit(&s_ql_done, true, memory_order_release);
-            });
-        }
-    }
-    if (!atomic_load_explicit(&s_dic_done, memory_order_acquire)) {
-        Class dicCls = objc_getClass("UIDocumentInteractionController");
-        if (dicCls != nil) {
-            static dispatch_once_t dicOnce;
-            dispatch_once(&dicOnce, ^{
-                ps_swizzle_instance_method(dicCls, @selector(initWithURL:),
-                                           @selector(pm_dic_initWithURL:));
-                ps_swizzle_instance_method(dicCls, @selector(setURL:),
-                                           @selector(pm_dic_setURL:));
-                if (class_getInstanceMethod(dicCls, @selector(URL)) != NULL) {
-                    ps_swizzle_instance_method(dicCls, @selector(URL),
-                                               @selector(pm_dic_URL));
-                }
-                atomic_store_explicit(&s_dic_done, true, memory_order_release);
-            });
-        }
-    }
-    if (!atomic_load_explicit(&s_act_done, memory_order_acquire)) {
-        Class actCls = objc_getClass("UIActivityViewController");
-        if (actCls != nil) {
-            static dispatch_once_t actOnce;
-            dispatch_once(&actOnce, ^{
-                ps_swizzle_instance_method(actCls, @selector(initWithActivityItems:applicationActivities:),
-                                           @selector(pm_initWithActivityItems:applicationActivities:));
-                atomic_store_explicit(&s_act_done, true, memory_order_release);
-            });
-        }
-    }
+    static const ps_dynamic_hook_spec_t kQLSpecs[] = {
+        PS_HOOK_SPEC_INST("setDataSource:", "pm_ql_setDataSource:"),
+        PS_HOOK_SPEC_INST("dataSource",     "pm_ql_dataSource"),
+    };
+    static const ps_dynamic_hook_spec_t kDICSpecs[] = {
+        PS_HOOK_SPEC_INST("initWithURL:", "pm_dic_initWithURL:"),
+        PS_HOOK_SPEC_INST("setURL:",      "pm_dic_setURL:"),
+        PS_HOOK_SPEC_INST("URL",          "pm_dic_URL"),
+    };
+    static const ps_dynamic_hook_spec_t kActSpecs[] = {
+        PS_HOOK_SPEC_INST("initWithActivityItems:applicationActivities:", "pm_initWithActivityItems:applicationActivities:"),
+    };
+    static ps_dynamic_hook_group_t s_groups[] = {
+        PS_HOOK_GROUP("QLPreviewController",            kQLSpecs),
+        PS_HOOK_GROUP("UIDocumentInteractionController", kDICSpecs),
+        PS_HOOK_GROUP("UIActivityViewController",        kActSpecs),
+    };
+    ps_install_dynamic_hook_groups(s_groups, PS_ARRAY_COUNT(s_groups));
 }
 
 __attribute__((constructor))
@@ -3705,6 +3221,32 @@ static BOOL ps_assign_virtualized_cferror(CFErrorRef *outError,
     ps_assign_virtualized_nserror(&virtErr, nsErr, usePrivatePrefix, forceVirtualize, caller);
     *outError = (virtErr != nil) ? (__bridge_retained CFErrorRef)virtErr : NULL;
     return (*outError != NULL);
+}
+
+static void ps_sanitize_cfurl_single_property_out(NSURL *origURL,
+                                                  NSURL *resolvedURL,
+                                                  CFStringRef key,
+                                                  void *propertyValueTypeRefPtr,
+                                                  BOOL usePrivatePrefix,
+                                                  BOOL synthProtectionIfNull,
+                                                  const void *caller) {
+    if (propertyValueTypeRefPtr == NULL) {
+        return;
+    }
+    CFTypeRef rawVal = *(CFTypeRef *)propertyValueTypeRefPtr;
+    if (rawVal != NULL) {
+        id objVal = (__bridge id)rawVal;
+        id cleanVal = ps_sanitize_url_resource_value(origURL, (__bridge NSURLResourceKey)key, objVal, usePrivatePrefix, caller);
+        if (cleanVal != objVal && ![cleanVal isEqual:objVal]) {
+            CFRelease(rawVal);
+            *(CFTypeRef *)propertyValueTypeRefPtr = (cleanVal != nil) ? CFBridgingRetain(cleanVal) : NULL;
+        }
+    } else if (synthProtectionIfNull && CFEqual(key, (__bridge CFStringRef)NSURLFileProtectionKey)) {
+        NSString *prot = ps_synthesized_file_protection_for_path(
+            [resolvedURL isFileURL] ? [resolvedURL path] : nil,
+            [resolvedURL hasDirectoryPath]);
+        *(CFTypeRef *)propertyValueTypeRefPtr = CFBridgingRetain(prot);
+    }
 }
 
 __attribute__((visibility("hidden")))
@@ -3755,55 +3297,26 @@ Boolean pt_CFURLCopyResourcePropertyForKey(CFURLRef url,
             ps_assign_virtualized_cferror(error, localErr, usePrivatePrefix, YES, caller);
             return false;
         }
-        if (propertyValueTypeRefPtr != NULL) {
-            CFTypeRef rawVal = *(CFTypeRef *)propertyValueTypeRefPtr;
-            if (rawVal != NULL) {
-                id objVal = (__bridge id)rawVal;
-                id cleanVal = ps_sanitize_url_resource_value(origURL, (__bridge NSURLResourceKey)key, objVal, usePrivatePrefix, caller);
-                if (cleanVal != objVal && ![cleanVal isEqual:objVal]) {
-                    CFRelease(rawVal);
-                    *(CFTypeRef *)propertyValueTypeRefPtr = (cleanVal != nil) ? CFBridgingRetain(cleanVal) : NULL;
-                }
-            }
-        }
+        ps_sanitize_cfurl_single_property_out(origURL, resolvedURL, key, propertyValueTypeRefPtr, usePrivatePrefix, NO, caller);
         return true;
     }
     CFURLRef queryURL = (resolvedURL != nil) ? (__bridge CFURLRef)resolvedURL : url;
     CFErrorRef localErr = NULL;
-    Boolean ok = false;
     if (usedBackup) {
         pt_enter_internal_scope();
-        ok = CFURLCopyResourcePropertyForKey(queryURL,
-                                             key,
-                                             propertyValueTypeRefPtr,
-                                             (error != NULL) ? &localErr : NULL);
+    }
+    Boolean ok = CFURLCopyResourcePropertyForKey(queryURL,
+                                                 key,
+                                                 propertyValueTypeRefPtr,
+                                                 (error != NULL) ? &localErr : NULL);
+    if (usedBackup) {
         pt_leave_internal_scope();
-    } else {
-        ok = CFURLCopyResourcePropertyForKey(queryURL,
-                                             key,
-                                             propertyValueTypeRefPtr,
-                                             (error != NULL) ? &localErr : NULL);
     }
     if (!ok) {
         ps_assign_virtualized_cferror(error, localErr, usePrivatePrefix, wasVirtual, caller);
         return false;
     }
-    if (ok && propertyValueTypeRefPtr != NULL) {
-        CFTypeRef rawVal = *(CFTypeRef *)propertyValueTypeRefPtr;
-        if (rawVal != NULL) {
-            id objVal = (__bridge id)rawVal;
-            id cleanVal = ps_sanitize_url_resource_value(origURL, (__bridge NSURLResourceKey)key, objVal, usePrivatePrefix, caller);
-            if (cleanVal != objVal && ![cleanVal isEqual:objVal]) {
-                CFRelease(rawVal);
-                *(CFTypeRef *)propertyValueTypeRefPtr = (cleanVal != nil) ? CFBridgingRetain(cleanVal) : NULL;
-            }
-        } else if (CFEqual(key, (__bridge CFStringRef)NSURLFileProtectionKey)) {
-            NSString *prot = ps_synthesized_file_protection_for_path(
-                [resolvedURL isFileURL] ? [resolvedURL path] : nil,
-                [resolvedURL hasDirectoryPath]);
-            *(CFTypeRef *)propertyValueTypeRefPtr = CFBridgingRetain(prot);
-        }
-    }
+    ps_sanitize_cfurl_single_property_out(origURL, resolvedURL, key, propertyValueTypeRefPtr, usePrivatePrefix, YES, caller);
     return ok;
 }
 
@@ -3829,87 +3342,90 @@ CFDictionaryRef pt_CFURLCopyResourcePropertiesForKeys(CFURLRef url,
         }
         return NULL;
     }
+    NSArray<NSURLResourceKey> *nsKeys = (__bridge NSArray<NSURLResourceKey> *)keys;
     if (!wasVirtual && [origURL isFileURL] &&
         (ps_is_virtual_ancestor_nsstring(resolvedPath) || ps_is_virtual_ancestor_nsstring(origPath))) {
-        NSArray<NSURLResourceKey> *nsKeys = (__bridge NSArray<NSURLResourceKey> *)keys;
-        NSMutableDictionary<NSURLResourceKey, id> *synth = [NSMutableDictionary dictionaryWithCapacity:nsKeys.count];
-        NSMutableArray<NSURLResourceKey> *fallbackKeys = nil;
-        for (NSURLResourceKey k in nsKeys) {
-            BOOL handled = NO;
-            id v = ps_virtual_ancestor_resource_value_for_key(origPath ?: resolvedPath, k, &handled);
-            if (handled) {
-                if (v != nil) {
-                    synth[k] = v;
-                }
-            } else {
-                if (fallbackKeys == nil) {
-                    fallbackKeys = [NSMutableArray array];
-                }
-                [fallbackKeys addObject:k];
-            }
-        }
-        if (fallbackKeys.count > 0) {
-            NSURL *backingURL = [NSURL fileURLWithPath:@"/private/var" isDirectory:YES];
-            CFDictionaryRef backingRef = CFURLCopyResourcePropertiesForKeys((__bridge CFURLRef)backingURL,
-                                                                            (__bridge CFArrayRef)fallbackKeys,
-                                                                            NULL);
-            if (backingRef != NULL) {
-                NSDictionary<NSURLResourceKey, id> *backingVals = (__bridge_transfer NSDictionary<NSURLResourceKey, id> *)backingRef;
-                for (NSURLResourceKey bk in backingVals) {
-                    id bval = ps_sanitize_url_resource_value(origURL, bk, backingVals[bk], usePrivatePrefix, caller);
-                    if (bval != nil) {
-                        synth[bk] = bval;
-                    }
-                }
-            }
-        }
-        return (__bridge_retained CFDictionaryRef)[synth copy];
+        NSDictionary *synth = ps_synthesize_virtual_ancestor_resource_values(
+            origURL, origPath ?: resolvedPath, nsKeys, usePrivatePrefix, YES, caller);
+        return (__bridge_retained CFDictionaryRef)synth;
     }
     CFURLRef queryURL = (resolvedURL != nil) ? (__bridge CFURLRef)resolvedURL : url;
     CFErrorRef localErr = NULL;
-    CFDictionaryRef dictRef = NULL;
     if (usedBackup) {
         pt_enter_internal_scope();
-        dictRef = CFURLCopyResourcePropertiesForKeys(queryURL,
-                                                     keys,
-                                                     (error != NULL) ? &localErr : NULL);
+    }
+    CFDictionaryRef dictRef = CFURLCopyResourcePropertiesForKeys(queryURL,
+                                                                  keys,
+                                                                  (error != NULL) ? &localErr : NULL);
+    if (usedBackup) {
         pt_leave_internal_scope();
-    } else {
-        dictRef = CFURLCopyResourcePropertiesForKeys(queryURL,
-                                                     keys,
-                                                     (error != NULL) ? &localErr : NULL);
     }
     if (dictRef == NULL) {
         ps_assign_virtualized_cferror(error, localErr, usePrivatePrefix, wasVirtual, caller);
         return NULL;
     }
     NSDictionary *dict = (__bridge NSDictionary *)dictRef;
-    NSMutableDictionary *mapped = nil;
-    for (NSURLResourceKey k in dict) {
-        id val = dict[k];
-        id cleanVal = ps_sanitize_url_resource_value(origURL, k, val, usePrivatePrefix, caller);
-        if (cleanVal != val && ![cleanVal isEqual:val]) {
-            if (mapped == nil) {
-                mapped = [dict mutableCopy];
-            }
-            mapped[k] = cleanVal;
-        }
-    }
-    if (keys != NULL &&
-        CFArrayContainsValue(keys, CFRangeMake(0, CFArrayGetCount(keys)), (__bridge CFStringRef)NSURLFileProtectionKey) &&
-        (mapped ?: dict)[(__bridge id)(__bridge CFStringRef)NSURLFileProtectionKey] == nil) {
-        if (mapped == nil) {
-            mapped = [dict mutableCopy];
-        }
-        mapped[(__bridge id)(__bridge CFStringRef)NSURLFileProtectionKey] = ps_synthesized_file_protection_for_path(
-            [resolvedURL isFileURL] ? [resolvedURL path] : nil,
-            [resolvedURL hasDirectoryPath]);
-    }
+    NSDictionary *mapped = ps_sanitize_url_resource_dict(
+        origURL, resolvedURL, dict, nsKeys, usePrivatePrefix, keys != NULL, caller);
     if (mapped != nil) {
         CFRelease(dictRef);
-        return (__bridge_retained CFDictionaryRef)[mapped copy];
+        return (__bridge_retained CFDictionaryRef)mapped;
     }
     return dictRef;
+}
+
+static Boolean ps_cfurl_set_resource_common(CFURLRef url,
+                                            CFStringRef keyOrNull,
+                                            CFTypeRef valueOrDict,
+                                            BOOL isMulti,
+                                            CFErrorRef *error,
+                                            const void *caller) {
+    if (url == NULL || (!isMulti && keyOrNull == NULL) ||
+        !pt_is_bypass_enabled() ||
+        ps_is_effective_system_or_playtools_caller(caller)) {
+        return isMulti
+            ? CFURLSetResourcePropertiesForKeys(url, (CFDictionaryRef)valueOrDict, error)
+            : CFURLSetResourcePropertyForKey(url, keyOrNull, valueOrDict, error);
+    }
+    NSURL *origURL = (__bridge NSURL *)url;
+    if (![origURL isFileURL]) {
+        return isMulti
+            ? CFURLSetResourcePropertiesForKeys(url, (CFDictionaryRef)valueOrDict, error)
+            : CFURLSetResourcePropertyForKey(url, keyOrNull, valueOrDict, error);
+    }
+    NSURL *resolvedURL = nil;
+    NSString *resolvedPath = nil;
+    BOOL wasVirtual = NO, usePrivatePrefix = NO;
+    ps_url_set_prep_t prep = ps_prepare_url_for_set_resource(
+        origURL, caller, &resolvedURL, &resolvedPath, &wasVirtual, &usePrivatePrefix);
+    if (prep != PS_URL_SET_OK) {
+        if (error != NULL) {
+            *error = CFErrorCreate(kCFAllocatorDefault,
+                                   kCFErrorDomainCocoa,
+                                   prep == PS_URL_SET_HIDDEN ? NSFileNoSuchFileError : NSFileWriteNoPermissionError,
+                                   NULL);
+        }
+        return false;
+    }
+    id protVal = nil;
+    if (isMulti) {
+        if (valueOrDict != NULL) {
+            protVal = ((__bridge NSDictionary *)valueOrDict)[NSURLFileProtectionKey];
+        }
+    } else if (CFEqual(keyOrNull, (__bridge CFStringRef)NSURLFileProtectionKey)) {
+        protVal = (__bridge id)valueOrDict;
+    }
+    ps_record_dpclass_for_path(resolvedPath, protVal);
+    CFURLRef targetURL = (resolvedURL != nil) ? (__bridge CFURLRef)resolvedURL : url;
+    CFErrorRef localErr = NULL;
+    CFErrorRef *errPtr = (error != NULL) ? &localErr : NULL;
+    Boolean ok = isMulti
+        ? CFURLSetResourcePropertiesForKeys(targetURL, (CFDictionaryRef)valueOrDict, errPtr)
+        : CFURLSetResourcePropertyForKey(targetURL, keyOrNull, valueOrDict, errPtr);
+    if (!ok) {
+        ps_assign_virtualized_cferror(error, localErr, usePrivatePrefix, wasVirtual, caller);
+    }
+    return ok;
 }
 
 __attribute__((visibility("hidden")))
@@ -3917,103 +3433,14 @@ Boolean pt_CFURLSetResourcePropertyForKey(CFURLRef url,
                                           CFStringRef key,
                                           CFTypeRef propertyValue,
                                           CFErrorRef *error) {
-    const void *caller = __builtin_return_address(0);
-    if (url == NULL || key == NULL ||
-        !pt_is_bypass_enabled() ||
-        ps_is_effective_system_or_playtools_caller(caller)) {
-        return CFURLSetResourcePropertyForKey(url, key, propertyValue, error);
-    }
-    NSURL *origURL = (__bridge NSURL *)url;
-    if (![origURL isFileURL]) {
-        return CFURLSetResourcePropertyForKey(url, key, propertyValue, error);
-    }
-    NSString *origPath = [origURL path];
-    BOOL wasVirtual = (origPath != nil && ps_is_virtual_container_nsstring(origPath));
-    BOOL usePrivatePrefix = (origPath != nil && [origPath hasPrefix:@"/private/"]);
-    NSURL *resolvedURL = ps_resolve_virtual_nsurl(origURL);
-    NSString *resolvedPath = [resolvedURL path];
-    if (ps_is_hidden_path(resolvedPath, caller)) {
-        if (error != NULL) {
-            *error = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainCocoa, NSFileNoSuchFileError, NULL);
-        }
-        return false;
-    }
-    if (!wasVirtual && (ps_is_virtual_ancestor_nsstring(resolvedPath) || ps_is_virtual_ancestor_nsstring(origPath))) {
-        if (error != NULL) {
-            *error = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainCocoa, NSFileWriteNoPermissionError, NULL);
-        }
-        return false;
-    }
-    if (CFEqual(key, (__bridge CFStringRef)NSURLFileProtectionKey)) {
-        int dp = ps_dpclass_from_file_protection((__bridge id)propertyValue);
-        if (dp > 0 && resolvedPath.length > 0) {
-            char raw[PATH_MAX];
-            struct stat st;
-            if (CFStringGetFileSystemRepresentation((__bridge CFStringRef)resolvedPath, raw, sizeof(raw)) &&
-                stat(raw, &st) == 0) {
-                pt_record_stat_dpclass(st.st_dev, st.st_ino, dp);
-            }
-        }
-    }
-    CFURLRef targetURL = (resolvedURL != nil) ? (__bridge CFURLRef)resolvedURL : url;
-    CFErrorRef localErr = NULL;
-    Boolean ok = CFURLSetResourcePropertyForKey(targetURL, key, propertyValue, error != NULL ? &localErr : NULL);
-    if (!ok) {
-        ps_assign_virtualized_cferror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    return ps_cfurl_set_resource_common(url, key, propertyValue, NO, error, __builtin_return_address(0));
 }
 
 __attribute__((visibility("hidden")))
 Boolean pt_CFURLSetResourcePropertiesForKeys(CFURLRef url,
                                              CFDictionaryRef keyedPropertyValues,
                                              CFErrorRef *error) {
-    const void *caller = __builtin_return_address(0);
-    if (url == NULL ||
-        !pt_is_bypass_enabled() ||
-        ps_is_effective_system_or_playtools_caller(caller)) {
-        return CFURLSetResourcePropertiesForKeys(url, keyedPropertyValues, error);
-    }
-    NSURL *origURL = (__bridge NSURL *)url;
-    if (![origURL isFileURL]) {
-        return CFURLSetResourcePropertiesForKeys(url, keyedPropertyValues, error);
-    }
-    NSString *origPath = [origURL path];
-    BOOL wasVirtual = (origPath != nil && ps_is_virtual_container_nsstring(origPath));
-    BOOL usePrivatePrefix = (origPath != nil && [origPath hasPrefix:@"/private/"]);
-    NSURL *resolvedURL = ps_resolve_virtual_nsurl(origURL);
-    NSString *resolvedPath = [resolvedURL path];
-    if (ps_is_hidden_path(resolvedPath, caller)) {
-        if (error != NULL) {
-            *error = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainCocoa, NSFileNoSuchFileError, NULL);
-        }
-        return false;
-    }
-    if (!wasVirtual && (ps_is_virtual_ancestor_nsstring(resolvedPath) || ps_is_virtual_ancestor_nsstring(origPath))) {
-        if (error != NULL) {
-            *error = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainCocoa, NSFileWriteNoPermissionError, NULL);
-        }
-        return false;
-    }
-    if (keyedPropertyValues != NULL) {
-        NSDictionary *dict = (__bridge NSDictionary *)keyedPropertyValues;
-        int dp = ps_dpclass_from_file_protection(dict[(__bridge id)(__bridge CFStringRef)NSURLFileProtectionKey]);
-        if (dp > 0 && resolvedPath.length > 0) {
-            char raw[PATH_MAX];
-            struct stat st;
-            if (CFStringGetFileSystemRepresentation((__bridge CFStringRef)resolvedPath, raw, sizeof(raw)) &&
-                stat(raw, &st) == 0) {
-                pt_record_stat_dpclass(st.st_dev, st.st_ino, dp);
-            }
-        }
-    }
-    CFURLRef targetURL = (resolvedURL != nil) ? (__bridge CFURLRef)resolvedURL : url;
-    CFErrorRef localErr = NULL;
-    Boolean ok = CFURLSetResourcePropertiesForKeys(targetURL, keyedPropertyValues, error != NULL ? &localErr : NULL);
-    if (!ok) {
-        ps_assign_virtualized_cferror(error, localErr, usePrivatePrefix, wasVirtual, caller);
-    }
-    return ok;
+    return ps_cfurl_set_resource_common(url, NULL, keyedPropertyValues, YES, error, __builtin_return_address(0));
 }
 
 __attribute__((visibility("hidden")))
