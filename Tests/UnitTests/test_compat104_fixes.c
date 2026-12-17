@@ -2188,6 +2188,8 @@ static void test_lumine_synthetic_input_shm_and_payment_guard(void) {
     pt_synth_input_slot_t next_slot;
     assert(pt_synthetic_input_poll_slot(&next_slot));
     assert(pt_synthetic_input_is_agent_active());
+    assert(page.guest.guard_trip_reason == PT_SYNTH_GUARD_NONE);
+    assert(page.guest.guard_trip_detail[0] == '\0');
 
     uintptr_t shm_base = 0;
     uintptr_t shm_size = 0;

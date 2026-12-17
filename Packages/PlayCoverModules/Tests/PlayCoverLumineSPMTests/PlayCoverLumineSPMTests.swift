@@ -2051,4 +2051,76 @@ struct PlayCoverLumineSPMTests {
         let validChunked = try LumineWireClient.decodeChunkedBody(Data("4\r\nping\r\n0\r\n\r\n".utf8))
         #expect(validChunked == Data("ping".utf8))
     }
+
+    @Test
+    func batch1ShmMonotonicGenerationWireURLAndSafetyKeyAliases() async throws {
+        // 1. SHM client advances monotonic host.generation past prior guest.guard_trip_generation across re-opens
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent(
+            "lumine-shm-gen-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let bundleID = "com.example.monotonicgen"
+        let firstClient = LuminePlayToolsSHMClient(bundleID: bundleID, baseDirectoryURL: tmpDir)
+        try firstClient.openAndInitialize()
+        do {
+            let fd = Darwin.open(firstClient.shmFileURL.path, O_RDWR | O_CLOEXEC)
+            #expect(fd >= 0)
+            defer { if fd >= 0 { _ = Darwin.close(fd) } }
+            let mapped = try #require(pc_lumine_shm_map(fd))
+            defer { pc_lumine_shm_unmap(mapped) }
+            #expect(mapped.pointee.host.generation >= 1)
+            mapped.pointee.guest.magic = PT_SYNTH_SHM_MAGIC
+            mapped.pointee.guest.version = PT_SYNTH_SHM_VERSION
+            mapped.pointee.guest.guard_trip_generation = 7
+            mapped.pointee.guest.guard_trip_reason = 1
+            mapped.pointee.guest.status_seq = 2
+        }
+        firstClient.closeDescriptor()
+
+        let secondClient = LuminePlayToolsSHMClient(bundleID: bundleID, baseDirectoryURL: tmpDir)
+        try secondClient.openAndInitialize()
+        defer { secondClient.closeDescriptor() }
+        do {
+            let fd = Darwin.open(secondClient.shmFileURL.path, O_RDWR | O_CLOEXEC)
+            #expect(fd >= 0)
+            defer { if fd >= 0 { _ = Darwin.close(fd) } }
+            let mapped = try #require(pc_lumine_shm_map(fd))
+            defer { pc_lumine_shm_unmap(mapped) }
+            #expect(mapped.pointee.host.generation == 8)
+        }
+
+        // 2. Wire URL resolver avoids /v1/v1 duplication while preserving versioned prefixes for non-root paths
+        let v1Base = try #require(URL(string: "https://api.example.com/v1/"))
+        let v1Act = try LumineWireClient.resolveEndpointURL(baseURL: v1Base, path: "/v1/act")
+        let v1Health = try LumineWireClient.resolveEndpointURL(baseURL: v1Base, path: "/health")
+        let v1Reset = try LumineWireClient.resolveEndpointURL(baseURL: v1Base, path: "/reset")
+        #expect(v1Act.absoluteString == "https://api.example.com/v1/act")
+        #expect(v1Health.absoluteString == "https://api.example.com/health")
+        #expect(v1Reset.absoluteString == "https://api.example.com/reset")
+
+        let rootBase = try #require(URL(string: "http://127.0.0.1:8080/"))
+        let rootAct = try LumineWireClient.resolveEndpointURL(baseURL: rootBase, path: "/v1/act")
+        let rootHealth = try LumineWireClient.resolveEndpointURL(baseURL: rootBase, path: "/health")
+        #expect(rootAct.absoluteString == "http://127.0.0.1:8080/v1/act")
+        #expect(rootHealth.absoluteString == "http://127.0.0.1:8080/health")
+
+        // 3. Safety key alias mapping covers CAPSLOCK, UPARROW, GRAVE, L_SHIFT
+        let guardEngine = LumineSafetyGuard()
+        let slices = guardEngine.sanitizeTurn(
+            LumineParsedTurn(
+                thought: nil,
+                dx: 0,
+                dy: 0,
+                wheel: 0,
+                slices: [LumineActionSlice(tokens: ["CAPSLOCK", "UPARROW", "GRAVE", "L_SHIFT"])]
+            ),
+            cursorReferenceSize: CGSize(width: 960, height: 544)
+        )
+        #expect(slices.count == 1)
+        #expect(slices[0].keyCodes == [57, 82, 53, 225])
+    }
 }

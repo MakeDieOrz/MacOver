@@ -162,6 +162,7 @@
 		AA71E0042F00003000623C15 /* PTSyntheticInputShm.c in Sources */ = {isa = PBXBuildFile; fileRef = AA71E0032F00003000623C15 /* PTSyntheticInputShm.c */; };
 		AA71E0062F00003000623C15 /* PTSyntheticInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71E0052F00003000623C15 /* PTSyntheticInput.swift */; };
 		AA71E0082F00003000623C15 /* PTSyntheticInputTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71E0072F00003000623C15 /* PTSyntheticInputTests.swift */; };
+		AA71E0092F00003000623C15 /* KeyCodeNames.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71979E287A481500623C15 /* KeyCodeNames.swift */; };
 		AA71A1612F00000C00623C15 /* PTCommon.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1602F00000C00623C15 /* PTCommon.h */; };
 		AA71A1632F00000C00623C15 /* PTDyldInternal.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1622F00000C00623C15 /* PTDyldInternal.h */; };
 		AA71A1652F00000C00623C15 /* PTEntitlementsInternal.h in Headers */ = {isa = PBXBuildFile; fileRef = AA71A1642F00000C00623C15 /* PTEntitlementsInternal.h */; };
@@ -1622,6 +1623,7 @@
 				AA71A1222F00000700623C15 /* PTRegistrationTests.swift in Sources */,
 				AA71A1232F00000700623C15 /* PTPluginContainerTests.swift in Sources */,
 				AA71E0082F00003000623C15 /* PTSyntheticInputTests.swift in Sources */,
+				AA71E0092F00003000623C15 /* KeyCodeNames.swift in Sources */,
 				B127172628817C040025112C /* DiscordIPC.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

@@ -434,4 +434,117 @@ struct LumineHostIntegrationTests {
         #expect(reloaded.customPromptTemplates.isEmpty)
         #expect(reloaded.selectedTemplateID == "generic-action-rpg")
     }
+
+    @Test
+    func adaptiveReasoningAndSessionSafetyBudgetEvaluateCorrectly() {
+        typealias ARInput = LumineAgentCoordinator.AdaptiveReasoningInput
+
+        // Server forbids action-only -> always request thought
+        #expect(
+            LumineAgentCoordinator.shouldUseActionOnly(
+                ARInput(
+                    enableAdaptiveReasoning: true,
+                    serverAllowsActionOnly: false,
+                    turnIndex: 5,
+                    isSceneCut: false,
+                    consecutiveNoProgressTurns: 0,
+                    turnsSinceLastThought: 1,
+                    forceThinkingSteps: 10
+                )
+            ) == false
+        )
+
+        // Turn 0, scene cut, >= 3 no-progress turns, and cadence hit trigger thought; normal mid-turn stays action-only
+        #expect(
+            LumineAgentCoordinator.shouldUseActionOnly(
+                ARInput(
+                    enableAdaptiveReasoning: true,
+                    serverAllowsActionOnly: true,
+                    turnIndex: 0,
+                    isSceneCut: false,
+                    consecutiveNoProgressTurns: 0,
+                    turnsSinceLastThought: 0,
+                    forceThinkingSteps: 10
+                )
+            ) == false
+        )
+        #expect(
+            LumineAgentCoordinator.shouldUseActionOnly(
+                ARInput(
+                    enableAdaptiveReasoning: true,
+                    serverAllowsActionOnly: true,
+                    turnIndex: 4,
+                    isSceneCut: true,
+                    consecutiveNoProgressTurns: 0,
+                    turnsSinceLastThought: 2,
+                    forceThinkingSteps: 10
+                )
+            ) == false
+        )
+        #expect(
+            LumineAgentCoordinator.shouldUseActionOnly(
+                ARInput(
+                    enableAdaptiveReasoning: true,
+                    serverAllowsActionOnly: true,
+                    turnIndex: 4,
+                    isSceneCut: false,
+                    consecutiveNoProgressTurns: 3,
+                    turnsSinceLastThought: 2,
+                    forceThinkingSteps: 10
+                )
+            ) == false
+        )
+        #expect(
+            LumineAgentCoordinator.shouldUseActionOnly(
+                ARInput(
+                    enableAdaptiveReasoning: true,
+                    serverAllowsActionOnly: true,
+                    turnIndex: 4,
+                    isSceneCut: false,
+                    consecutiveNoProgressTurns: 0,
+                    turnsSinceLastThought: 10,
+                    forceThinkingSteps: 10
+                )
+            ) == false
+        )
+        #expect(
+            LumineAgentCoordinator.shouldUseActionOnly(
+                ARInput(
+                    enableAdaptiveReasoning: true,
+                    serverAllowsActionOnly: true,
+                    turnIndex: 4,
+                    isSceneCut: false,
+                    consecutiveNoProgressTurns: 1,
+                    turnsSinceLastThought: 3,
+                    forceThinkingSteps: 10
+                )
+            ) == true
+        )
+
+        // Session safety budget enforcement (0 = unlimited)
+        #expect(
+            LumineAgentCoordinator.evaluateSessionSafetyLimits(
+                turnCount: 3000,
+                elapsedSeconds: 10,
+                maxTurns: 3000,
+                maxDurationMinutes: 30
+            ) != nil
+        )
+        #expect(
+            LumineAgentCoordinator.evaluateSessionSafetyLimits(
+                turnCount: 100,
+                elapsedSeconds: 1800,
+                maxTurns: 3000,
+                maxDurationMinutes: 30
+            ) != nil
+        )
+        #expect(
+            LumineAgentCoordinator.evaluateSessionSafetyLimits(
+                turnCount: 99999,
+                elapsedSeconds: 99999,
+                maxTurns: 0,
+                maxDurationMinutes: 0
+            ) == nil
+        )
+    }
 }
