@@ -431,11 +431,8 @@ enum VirtualCameraUIHelper {
         settings: AppSettings,
         onComplete: @escaping @MainActor (String?) -> Void
     ) {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.png, .jpeg, .heic, .tiff, .webP, .image]
-        panel.allowsMultipleSelection = false
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
+        let types: [UTType] = [.png, .jpeg, .heic, .tiff, .webP, .image]
+        MCFilePanels.openSingle(MCFilePanels.OpenConfig(allowedContentTypes: types)) { url in
             Task { @MainActor in
                 do {
                     let result = try VirtualCameraMediaStore.importImage(from: url, for: bundleID)
@@ -453,11 +450,8 @@ enum VirtualCameraUIHelper {
         settings: AppSettings,
         onComplete: @escaping @MainActor (String?) -> Void
     ) {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.mpeg4Movie, .quickTimeMovie]
-        panel.allowsMultipleSelection = false
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
+        let types: [UTType] = [.mpeg4Movie, .quickTimeMovie]
+        MCFilePanels.openSingle(MCFilePanels.OpenConfig(allowedContentTypes: types)) { url in
             Task { @MainActor in
                 do {
                     let result = try await VirtualCameraMediaStore.importVideo(from: url, for: bundleID)

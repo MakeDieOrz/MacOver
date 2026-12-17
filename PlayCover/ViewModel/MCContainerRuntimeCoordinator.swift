@@ -423,9 +423,7 @@ final class MCContainerRuntimeCoordinator {
     func removeImage(id: String, force: Bool = false) async {
         await runOperation("Removing image") { [self] in
             try await manager.removeImage(reference: id, force: force)
-            images = try manager.listImages()
-            containers = try manager.listContainers(all: true)
-            installedApps = try manager.listInstalledContainerApps()
+            try syncStoreSnapshots(containers: true, images: true, apps: true)
             pruneDerivedMaps(validContainers: containers)
         }
     }
@@ -433,7 +431,7 @@ final class MCContainerRuntimeCoordinator {
     func pruneImages() async {
         await runOperation("Pruning dangling images") { [self] in
             let removed = try await manager.pruneImages()
-            images = try manager.listImages()
+            try syncStoreSnapshots(images: true)
             lastNotice = "Pruned \(removed.count) image(s)"
         }
     }
@@ -444,7 +442,7 @@ final class MCContainerRuntimeCoordinator {
     func runContainer(options: MCContainerRunOptions) async -> MCContainerRecord? {
         await runOperation("Running container") { [self] in
             let container = try await manager.runContainer(options: options)
-            containers = try manager.listContainers(all: true)
+            try syncStoreSnapshots(containers: true)
             selectedContainerID = container.id
             lastNotice = "\(container.name) is running"
             return container
@@ -455,7 +453,7 @@ final class MCContainerRuntimeCoordinator {
     func createContainer(options: MCContainerCreateOptions) async -> MCContainerRecord? {
         await runOperation("Creating container") { [self] in
             let container = try await manager.createContainer(options: options)
-            containers = try manager.listContainers(all: true)
+            try syncStoreSnapshots(containers: true)
             selectedContainerID = container.id
             return container
         }
@@ -464,15 +462,14 @@ final class MCContainerRuntimeCoordinator {
     func startContainer(id: String, mode: MCContainerExecutionMode? = nil) async {
         await runOperation("Starting container") { [self] in
             _ = try await manager.startContainer(reference: id, mode: mode)
-            containers = try manager.listContainers(all: true)
+            try syncStoreSnapshots(containers: true)
         }
     }
 
     func stopContainer(id: String) async {
         await runOperation("Stopping container") { [self] in
             _ = try await manager.stopContainer(reference: id)
-            containers = try manager.listContainers(all: true)
-            installedApps = try manager.listInstalledContainerApps()
+            try syncStoreSnapshots(containers: true, apps: true)
             pruneDerivedMaps(validContainers: containers)
         }
     }
@@ -480,22 +477,21 @@ final class MCContainerRuntimeCoordinator {
     func pauseContainer(id: String) async {
         await runOperation("Pausing container") { [self] in
             _ = try await manager.pauseContainer(reference: id)
-            containers = try manager.listContainers(all: true)
+            try syncStoreSnapshots(containers: true)
         }
     }
 
     func unpauseContainer(id: String) async {
         await runOperation("Resuming container") { [self] in
             _ = try await manager.unpauseContainer(reference: id)
-            containers = try manager.listContainers(all: true)
+            try syncStoreSnapshots(containers: true)
         }
     }
 
     func removeContainer(id: String, force: Bool = false) async {
         await runOperation("Removing container") { [self] in
             try await manager.removeContainer(reference: id, force: force)
-            containers = try manager.listContainers(all: true)
-            installedApps = try manager.listInstalledContainerApps()
+            try syncStoreSnapshots(containers: true, apps: true)
             invalidateIconCaches(forContainerID: id)
             pruneDerivedMaps(validContainers: containers)
         }
@@ -714,8 +710,7 @@ final class MCContainerRuntimeCoordinator {
 
     func loadCheckpoints(containerID: String) async {
         await runOperation("Loading checkpoints") { [self] in
-            let list = try await manager.checkpointList(containerRef: containerID)
-            snapshotsByContainerID[containerID] = list
+            snapshotsByContainerID[containerID] = try await manager.checkpointList(containerRef: containerID)
         }
     }
 
@@ -743,8 +738,7 @@ final class MCContainerRuntimeCoordinator {
 
     func loadGuestApps(containerID: String) async {
         await runOperation("Loading guest apps") { [self] in
-            let apps = try await manager.appList(containerRef: containerID)
-            guestAppsByContainerID[containerID] = apps
+            guestAppsByContainerID[containerID] = try await manager.appList(containerRef: containerID)
         }
     }
 
@@ -760,7 +754,7 @@ final class MCContainerRuntimeCoordinator {
             _ = try await manager.appInstall(containerRef: containerID, ipaURL: ipaURL)
             invalidateIconCaches(forContainerID: containerID)
             guestAppsByContainerID[containerID] = try await manager.appList(containerRef: containerID)
-            installedApps = try manager.listInstalledContainerApps()
+            try syncStoreSnapshots(apps: true)
         }
     }
 
@@ -774,15 +768,6 @@ final class MCContainerRuntimeCoordinator {
     func terminateGuestApp(containerID: String, bundleID: String) async {
         await runOperation("Stopping \(bundleID)") { [self] in
             try await manager.appTerminate(containerRef: containerID, bundleID: bundleID)
-        }
-    }
-
-    func uninstallGuestApp(containerID: String, bundleID: String) async {
-        await runOperation("Uninstalling \(bundleID)") { [self] in
-            _ = try await manager.appUninstall(containerRef: containerID, bundleID: bundleID)
-            invalidateIconCaches(forContainerID: containerID)
-            guestAppsByContainerID[containerID] = try await manager.appList(containerRef: containerID)
-            installedApps = try manager.listInstalledContainerApps()
         }
     }
 
@@ -815,6 +800,22 @@ final class MCContainerRuntimeCoordinator {
 
     // MARK: - Helper
 
+    private func syncStoreSnapshots(
+        containers includeContainers: Bool = false,
+        images includeImages: Bool = false,
+        apps includeApps: Bool = false
+    ) throws {
+        if includeContainers {
+            containers = try manager.listContainers(all: true)
+        }
+        if includeImages {
+            images = try manager.listImages()
+        }
+        if includeApps {
+            installedApps = try manager.listInstalledContainerApps()
+        }
+    }
+
     private func runOperation<T>(_ label: String, _ work: () async throws -> T) async -> T? {
         guard !isBusy else { return nil }
         invalidatePendingReconcile()
@@ -829,15 +830,7 @@ final class MCContainerRuntimeCoordinator {
             return try await work()
         } catch {
             lastError = error.localizedDescription
-            if let latestContainers = try? manager.listContainers(all: true) {
-                containers = latestContainers
-            }
-            if let latestImages = try? manager.listImages() {
-                images = latestImages
-            }
-            if let latestApps = try? manager.listInstalledContainerApps() {
-                installedApps = latestApps
-            }
+            try? syncStoreSnapshots(containers: true, images: true, apps: true)
             return nil
         }
     }

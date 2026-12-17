@@ -280,33 +280,3 @@ nonisolated final class LumineHumanTakeoverMonitor: @unchecked Sendable {
         fireCallback?(reason)
     }
 }
-
-#if DEBUG
-/// Debug-only fallback executor that stamps `LumineHumanTakeoverMonitor.syntheticEventTag`
-/// so the listen-only CGEventTap does not confuse synthetic debug events with human input.
-nonisolated final class LumineCGEventExecutor: LumineInputExecutor, @unchecked Sendable {
-    func setControlMode(_ mode: LumineControlMode) async throws {
-        _ = mode
-    }
-
-    func applySlice(_ slice: LuminePreparedSlice) async throws {
-        let source = CGEventSource(stateID: .privateState)
-        if slice.dx != 0 || slice.dy != 0,
-           let moveEvent = CGEvent(
-               mouseEventSource: source,
-               mouseType: .mouseMoved,
-               mouseCursorPosition: .zero,
-               mouseButton: .left
-           ) {
-            moveEvent.setIntegerValueField(.eventSourceUserData, value: LumineHumanTakeoverMonitor.syntheticEventTag)
-            moveEvent.setDoubleValueField(.mouseEventDeltaX, value: Double(slice.dx))
-            moveEvent.setDoubleValueField(.mouseEventDeltaY, value: Double(slice.dy))
-            moveEvent.post(tap: .cgSessionEventTap)
-        }
-    }
-
-    func releaseAllInputs() async {}
-
-    func pollFeedback() async -> LumineGuestFeedback? { nil }
-}
-#endif

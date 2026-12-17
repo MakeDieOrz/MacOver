@@ -3,12 +3,6 @@ import Observation
 import PlayCoverCore
 import PlayCoverMCP
 
-struct ResolverCacheHint: Codable, Equatable, Sendable {
-    var preferredEngine: String
-    var lastNormRect: MCPExtensionNormRect
-    var updatedAt: TimeInterval
-}
-
 @MainActor
 @Observable
 final class MCPExtensionStore {
@@ -110,47 +104,10 @@ final class MCPExtensionStore {
         return imported
     }
 
-    // MARK: - Host-Private Self-Healing Resolver Cache
-
-    private func resolverCacheURL(for bundleID: String) -> URL? {
-        guard let dir = try? MCPExtensionBundleIO.bundleDirectory(bundleID: bundleID, rootDir: rootURL) else {
-            return nil
-        }
-        return dir.appendingPathComponent(MCPExtensionBundleIO.resolverCacheFilename)
-    }
-
-    func cachedHint(bundleID: String, key: String) -> ResolverCacheHint? {
-        guard let url = resolverCacheURL(for: bundleID),
-              let data = try? Data(contentsOf: url),
-              let dict = try? JSONDecoder().decode([String: ResolverCacheHint].self, from: data) else {
-            return nil
-        }
-        return dict[key]
-    }
-
-    func recordHint(bundleID: String, key: String, hint: ResolverCacheHint) {
+    func invalidateCache(for bundleID: String) {
         guard let dir = try? MCPExtensionBundleIO.bundleDirectory(bundleID: bundleID, rootDir: rootURL) else {
             return
         }
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent(MCPExtensionBundleIO.resolverCacheFilename)
-        var dict: [String: ResolverCacheHint] = [:]
-        if let existingData = try? Data(contentsOf: url),
-           let decoded = try? JSONDecoder().decode([String: ResolverCacheHint].self, from: existingData) {
-            dict = decoded
-        }
-        dict[key] = hint
-        if dict.count > 128 {
-            let trimmed = dict.sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(96)
-            dict = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
-        }
-        if let encoded = try? JSONEncoder().encode(dict) {
-            try? encoded.write(to: url, options: [.atomic])
-        }
-    }
-
-    func invalidateCache(for bundleID: String) {
-        guard let url = resolverCacheURL(for: bundleID) else { return }
-        try? FileManager.default.removeItem(at: url)
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent(MCPExtensionBundleIO.resolverCacheFilename))
     }
 }

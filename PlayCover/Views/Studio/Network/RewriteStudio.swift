@@ -33,11 +33,9 @@ struct RewriteStudio: View {
         ) {
             headerControls
             if rules.isEmpty {
-                MCRowDivider()
                 MCNoteRow("studio.network.rewrites.empty")
             } else {
                 ForEach(rules) { rule in
-                    MCRowDivider()
                     ruleRow(rule)
                 }
             }

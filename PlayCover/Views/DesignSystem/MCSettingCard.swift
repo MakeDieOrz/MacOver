@@ -6,13 +6,16 @@
 //  Replaces grouped `Form` sections inside the Studio.
 //
 
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct MCSettingCard<Content: View>: View {
     let titleKey: String
     var subtitleKey: String?
     var systemImage: String = "slider.horizontal.3"
     var tone: MCTone = .accent
+    var showsDividers = true
     @ViewBuilder var content: Content
 
     var body: some View {
@@ -41,7 +44,19 @@ struct MCSettingCard<Content: View>: View {
                 Spacer(minLength: 0)
             }
             VStack(alignment: .leading, spacing: 0) {
-                content
+                if showsDividers {
+                    Group(subviews: content) { subviews in
+                        let firstID = subviews.first?.id
+                        ForEach(subviews) { subview in
+                            if subview.id != firstID {
+                                MCRowDivider()
+                            }
+                            subview
+                        }
+                    }
+                } else {
+                    content
+                }
             }
         }
         .padding(MCSpacing.large)
@@ -50,31 +65,13 @@ struct MCSettingCard<Content: View>: View {
     }
 }
 
-/// Label + optional detail + trailing control, with restart/lock affordances.
-struct MCSettingRow<Trailing: View>: View {
+private struct MCSettingRowLabels: View {
     let title: Text
     var detail: Text?
     var requiresRestart = false
     var isLocked = false
-    @ViewBuilder var trailing: Trailing
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: MCSpacing.medium) {
-                labels
-                Spacer(minLength: MCSpacing.small)
-                trailing
-            }
-            VStack(alignment: .leading, spacing: MCSpacing.xSmall) {
-                labels
-                trailing
-            }
-        }
-        .padding(.vertical, MCSpacing.small)
-        .opacity(isLocked ? 0.6 : 1)
-    }
-
-    private var labels: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: MCSpacing.xSmall) {
                 title
@@ -97,6 +94,41 @@ struct MCSettingRow<Trailing: View>: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+}
+
+/// Label + optional detail + trailing control, with restart/lock affordances.
+struct MCSettingRow<Trailing: View>: View {
+    let title: Text
+    var detail: Text?
+    var requiresRestart = false
+    var isLocked = false
+    @ViewBuilder var trailing: Trailing
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: MCSpacing.medium) {
+                MCSettingRowLabels(
+                    title: title,
+                    detail: detail,
+                    requiresRestart: requiresRestart,
+                    isLocked: isLocked
+                )
+                Spacer(minLength: MCSpacing.small)
+                trailing
+            }
+            VStack(alignment: .leading, spacing: MCSpacing.xSmall) {
+                MCSettingRowLabels(
+                    title: title,
+                    detail: detail,
+                    requiresRestart: requiresRestart,
+                    isLocked: isLocked
+                )
+                trailing
+            }
+        }
+        .padding(.vertical, MCSpacing.small)
+        .opacity(isLocked ? 0.6 : 1)
     }
 }
 
@@ -126,28 +158,12 @@ struct MCToggleRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: MCSpacing.medium) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: MCSpacing.xSmall) {
-                    Text(LocalizedStringKey(titleKey))
-                        .font(MCTypography.body)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if requiresRestart {
-                        MCRestartBadge()
-                    }
-                    if isLocked {
-                        Image(systemName: "lock.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .accessibilityLabel(Text("studio.settings.locked"))
-                    }
-                }
-                if let detailKey {
-                    Text(LocalizedStringKey(detailKey))
-                        .font(MCTypography.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            MCSettingRowLabels(
+                title: Text(LocalizedStringKey(titleKey)),
+                detail: detailKey.map { Text(LocalizedStringKey($0)) },
+                requiresRestart: requiresRestart,
+                isLocked: isLocked
+            )
             Spacer(minLength: MCSpacing.small)
             Toggle("", isOn: $isOn)
                 .labelsHidden()
@@ -158,6 +174,178 @@ struct MCToggleRow: View {
         .padding(.vertical, MCSpacing.small)
         .opacity(isLocked ? 0.6 : 1)
         .disabled(isLocked)
+    }
+}
+
+struct MCValueRow: View {
+    let titleKey: String
+    let value: String
+    var monospaced = true
+
+    var body: some View {
+        MCSettingRow(titleKey) {
+            Text(verbatim: value)
+                .font(monospaced ? MCTypography.captionMono : MCTypography.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+    }
+}
+
+struct MCPickerRow<Selection: Hashable, Content: View>: View {
+    let title: Text
+    var detail: Text?
+    @Binding var selection: Selection
+    var requiresRestart = false
+    var isLocked = false
+    var helpKey: String?
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        MCSettingRow(
+            title: title,
+            detail: detail,
+            requiresRestart: requiresRestart,
+            isLocked: isLocked
+        ) {
+            Picker("", selection: $selection) {
+                content
+            }
+            .labelsHidden()
+            .fixedSize()
+            .help(helpKey.map { Text(LocalizedStringKey($0)) } ?? Text(verbatim: ""))
+        }
+        .disabled(isLocked)
+    }
+}
+
+extension MCPickerRow {
+    init(
+        _ titleKey: String,
+        detailKey: String? = nil,
+        selection: Binding<Selection>,
+        requiresRestart: Bool = false,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.title = Text(LocalizedStringKey(titleKey))
+        self.detail = detailKey.map { Text(LocalizedStringKey($0)) }
+        self._selection = selection
+        self.requiresRestart = requiresRestart
+        self.content = content()
+    }
+}
+
+@MainActor
+enum MCFilePanels {
+    struct OpenConfig {
+        var title: String?
+        var message: String?
+        var prompt: String?
+        var directoryURL: URL?
+        var allowedContentTypes: [UTType] = []
+        var canChooseFiles = true
+        var canChooseDirectories = false
+        var canCreateDirectories = false
+        var showsHiddenFiles = false
+        var allowsMultipleSelection = false
+    }
+
+    struct SaveConfig {
+        var title: String?
+        var message: String?
+        var prompt: String?
+        var nameFieldStringValue: String?
+        var directoryURL: URL?
+        var allowedContentTypes: [UTType] = []
+        var canCreateDirectories = true
+    }
+
+    static func open(
+        _ config: OpenConfig = OpenConfig(),
+        completion: @escaping ([URL]) -> Void
+    ) {
+        let panel = configuredOpenPanel(config)
+        panel.begin { response in
+            guard response == .OK else { return }
+            completion(panel.urls)
+        }
+    }
+
+    static func openSingle(
+        _ config: OpenConfig = OpenConfig(),
+        completion: @escaping (URL) -> Void
+    ) {
+        open(config) { urls in
+            guard let first = urls.first else { return }
+            completion(first)
+        }
+    }
+
+    static func openModal(_ config: OpenConfig = OpenConfig()) -> [URL] {
+        let panel = configuredOpenPanel(config)
+        return panel.runModal() == .OK ? panel.urls : []
+    }
+
+    static func save(
+        _ config: SaveConfig = SaveConfig(),
+        completion: @escaping (URL) -> Void
+    ) {
+        let panel = configuredSavePanel(config)
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            completion(url)
+        }
+    }
+
+    static func saveModal(_ config: SaveConfig = SaveConfig()) -> URL? {
+        let panel = configuredSavePanel(config)
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    private static func configuredOpenPanel(_ config: OpenConfig) -> NSOpenPanel {
+        let panel = NSOpenPanel()
+        if let title = config.title { panel.title = title }
+        if let message = config.message { panel.message = message }
+        if let prompt = config.prompt { panel.prompt = prompt }
+        if let directoryURL = config.directoryURL { panel.directoryURL = directoryURL }
+        if !config.allowedContentTypes.isEmpty { panel.allowedContentTypes = config.allowedContentTypes }
+        panel.canChooseFiles = config.canChooseFiles
+        panel.canChooseDirectories = config.canChooseDirectories
+        panel.canCreateDirectories = config.canCreateDirectories
+        panel.showsHiddenFiles = config.showsHiddenFiles
+        panel.allowsMultipleSelection = config.allowsMultipleSelection
+        return panel
+    }
+
+    private static func configuredSavePanel(_ config: SaveConfig) -> NSSavePanel {
+        let panel = NSSavePanel()
+        if let title = config.title { panel.title = title }
+        if let message = config.message { panel.message = message }
+        if let prompt = config.prompt { panel.prompt = prompt }
+        if let name = config.nameFieldStringValue { panel.nameFieldStringValue = name }
+        if let directoryURL = config.directoryURL { panel.directoryURL = directoryURL }
+        if !config.allowedContentTypes.isEmpty { panel.allowedContentTypes = config.allowedContentTypes }
+        panel.canCreateDirectories = config.canCreateDirectories
+        return panel
+    }
+}
+
+/// Vertical stack inserting `MCRowDivider()` between adjacent subviews.
+struct MCDividedColumn<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Group(subviews: content) { subviews in
+                let firstID = subviews.first?.id
+                ForEach(subviews) { subview in
+                    if subview.id != firstID {
+                        MCRowDivider()
+                    }
+                    subview
+                }
+            }
+        }
     }
 }
 

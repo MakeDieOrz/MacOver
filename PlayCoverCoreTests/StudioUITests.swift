@@ -8,53 +8,32 @@ import SwiftUI
 import Testing
 @testable import PlayCover
 
-private struct StudioRenderSpec {
-    let name: String
-    let size: NSSize
-    let appearance: NSAppearance.Name
-    var delay: TimeInterval = 0.7
-}
-
-private struct StudioRenderResult {
-    let width, height, uniqueColors: Int
-    let windowWidth, backingScale: CGFloat
-}
-
 @MainActor
-private final class StudioFixture {
-    private static let suiteName = "app.makedie.MacOverCoreTests.StudioUI"
-
-    let defaults: UserDefaults
-    let deps: PlayCoverDependencies
-    let navState = AppNavigationState()
+private final class StudioFixture: StudioBaseFixture {
     let updaterVM = UpdaterViewModel()
     let apps: [PlayApp]
-    private let tempDir: URL
-    private let bundleIDs: [String]
 
     init() throws {
-        let defaults = try #require(UserDefaults(suiteName: Self.suiteName))
-        defaults.removePersistentDomain(forName: Self.suiteName)
-        self.defaults = defaults
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MacOverStudioUI-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        tempDir = dir
-        let deps = PlayCoverDependencies(userDefaults: defaults, loadInitialData: false, configureDiagnostics: false)
-        deps.appIntegrity.integrityOff = false
-        deps.startupAlerts.activeAlert = nil
-        deps.keyCoverObservable.isKeyCoverUnlockingPromptShown = false
-        deps.toastVM.isShown = false
-        self.deps = deps
+        let env = try Self.makeEnvironment(
+            suiteName: "app.makedie.MacOverCoreTests.StudioUI",
+            tempPrefix: "MacOverStudioUI"
+        )
         let specs: [(String, String, String, NSColor)] = [
             ("nebula", "Nebula Drift", "app.makedie.studiotest.nebula", .systemIndigo),
             ("harbor", "Harbor Tactics", "app.makedie.studiotest.harbor", .systemTeal),
             ("ember", "Ember Arena", "app.makedie.studiotest.ember", .systemOrange)
         ]
-        bundleIDs = specs.map(\.2)
         apps = try specs.map { slug, name, bundleID, color in
-            try Self.makeApp(slug: slug, name: name, bundleID: bundleID, color: color, dir: dir, deps: deps)
+            try Self.makeApp(StudioAppSpec(
+                slug: slug,
+                name: name,
+                bundleID: bundleID,
+                version: "1.1.0",
+                iconData: try Self.makeGradientIcon(color: color, size: 128)
+            ), in: env.tempDir, deps: env.deps)
         }
+        super.init(suiteName: env.suiteName, defaults: env.defaults, deps: env.deps, tempDir: env.tempDir)
+        trackApps(apps)
         apps[0].settings.update { data in
             data.resolution = 2
             data.windowWidth = 1920
@@ -73,139 +52,8 @@ private final class StudioFixture {
         deps.appsVM.applyFilter()
     }
 
-    func cleanup() {
-        apps.forEach { $0.settings.flush() }
-        for bundleID in bundleIDs {
-            let settingsURL = AppSettings.appSettingsDir
-                .appendingPathComponent(bundleID).appendingPathExtension("plist")
-            try? FileManager.default.removeItem(at: settingsURL)
-            try? FileManager.default.removeItem(at: Keymapping.keymappingDir.appendingPathComponent(bundleID))
-        }
-        try? FileManager.default.removeItem(at: tempDir)
-        defaults.removePersistentDomain(forName: Self.suiteName)
-    }
-
     func inject<Content: View>(_ content: Content) -> some View {
-        content
-            .environment(deps).environment(deps.installVM)
-            .environment(deps.downloadVM).environment(deps.appsVM)
-            .environment(deps.storeVM).environment(deps.toastVM)
-            .environment(deps.appIntegrity).environment(deps.alertPresenter)
-            .environment(deps.startupAlerts).environment(deps.keyCoverObservable)
-            .environment(deps.keyCoverPreferences).environment(deps.installPreferences)
-            .environment(deps.uninstallPreferences).environment(deps.urlObservable)
-            .environment(deps.modifierKeyObserver).environment(deps.mitmCoordinator)
-            .environment(deps.mcpCoordinator)
-            .environment(deps.mcpPreferences)
-            .environment(deps.mcpExtensionStore)
-            .environment(deps.containerRuntime)
-            .environment(updaterVM)
-            .environment(navState)
-            .environment(\.locale, Locale(identifier: "en"))
-    }
-
-    private static func makeApp(
-        slug: String, name: String, bundleID: String, color: NSColor, dir: URL, deps: PlayCoverDependencies
-    ) throws -> PlayApp {
-        let appURL = dir.appendingPathComponent("\(slug).app", isDirectory: true)
-        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
-        let plist: [String: Any] = [
-            "CFBundleDisplayName": name, "CFBundleName": name, "CFBundleIdentifier": bundleID,
-            "CFBundleShortVersionString": "1.1.0", "CFBundleExecutable": slug,
-            "MinimumOSVersion": "17.0", "CFBundleIconName": "AppIcon"
-        ]
-        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
-        try data.write(to: appURL.appendingPathComponent("Info.plist"))
-        try makeIcon(color: color).write(to: appURL.appendingPathComponent("AppIcon.png"))
-        return PlayApp(appUrl: appURL, dependencies: deps)
-    }
-
-    private static func makeIcon(color: NSColor) throws -> Data {
-        guard let bitmap = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: 128, pixelsHigh: 128, bitsPerSample: 8, samplesPerPixel: 4,
-            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
-        ), let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
-            throw NSError(domain: "StudioUITests", code: 1)
-        }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = context
-        let bounds = NSRect(x: 0, y: 0, width: 128, height: 128)
-        NSGradient(starting: color, ending: .white)?.draw(
-            in: NSBezierPath(roundedRect: bounds, xRadius: 28, yRadius: 28), angle: -45
-        )
-        NSGraphicsContext.restoreGraphicsState()
-        return try #require(bitmap.representation(using: .png, properties: [:]))
-    }
-}
-
-private final class StudioUnconstrainedWindow: NSWindow {
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
-        frameRect
-    }
-}
-
-@MainActor
-private enum StudioRenderer {
-    static func render<Content: View>(_ rootView: Content, spec: StudioRenderSpec) -> StudioRenderResult {
-        let scheme: ColorScheme = spec.appearance == .darkAqua ? .dark : .light
-        let controller = NSHostingController(rootView: rootView.preferredColorScheme(scheme))
-        let window = StudioUnconstrainedWindow(
-            contentRect: NSRect(origin: .zero, size: spec.size),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        window.isReleasedWhenClosed = false
-        window.title = spec.name
-        window.toolbarStyle = .unified
-        window.appearance = NSAppearance(named: spec.appearance)
-        window.contentViewController = controller
-        window.setContentSize(spec.size)
-        window.orderBack(nil)
-        defer { window.close() }
-        RunLoop.main.run(until: Date().addingTimeInterval(spec.delay))
-        window.layoutIfNeeded()
-        window.displayIfNeeded()
-        guard let target = window.contentView?.superview ?? window.contentView,
-              let bitmap = target.bitmapImageRepForCachingDisplay(in: target.bounds) else {
-            return StudioRenderResult(
-                width: 0, height: 0, uniqueColors: 0,
-                windowWidth: window.frame.width, backingScale: window.backingScaleFactor
-            )
-        }
-        window.effectiveAppearance.performAsCurrentDrawingAppearance {
-            target.cacheDisplay(in: target.bounds, to: bitmap)
-        }
-        if let outputPath = ProcessInfo.processInfo.environment["PLAYCOVER_UI_SNAPSHOT_DIR"], !outputPath.isEmpty,
-           let png = bitmap.representation(using: .png, properties: [:]) {
-            let outputDir = URL(fileURLWithPath: outputPath, isDirectory: true)
-            try? FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
-            try? png.write(to: outputDir.appendingPathComponent("\(spec.name).png"), options: .atomic)
-        }
-        return StudioRenderResult(
-            width: bitmap.pixelsWide,
-            height: bitmap.pixelsHigh,
-            uniqueColors: sampledColors(bitmap),
-            windowWidth: window.frame.width,
-            backingScale: window.backingScaleFactor
-        )
-    }
-
-    private static func sampledColors(_ bitmap: NSBitmapImageRep) -> Int {
-        var colors = Set<UInt32>()
-        let stepX = max(1, bitmap.pixelsWide / 40)
-        let stepY = max(1, bitmap.pixelsHigh / 40)
-        for posY in stride(from: 0, to: bitmap.pixelsHigh, by: stepY) {
-            for posX in stride(from: 0, to: bitmap.pixelsWide, by: stepX) {
-                if let color = bitmap.colorAt(x: posX, y: posY)?.usingColorSpace(.sRGB) {
-                    let red = UInt32(min(max(color.redComponent, 0), 1) * 255)
-                    let green = UInt32(min(max(color.greenComponent, 0), 1) * 255)
-                    let blue = UInt32(min(max(color.blueComponent, 0), 1) * 255)
-                    colors.insert((red << 16) | (green << 8) | blue)
-                }
-            }
-        }
-        return colors.count
+        super.inject(content).environment(updaterVM)
     }
 }
 
@@ -367,7 +215,7 @@ struct StudioUITests {
         fixture.navState.selectedAppID = fixture.apps[0].id
 
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            assertRendered(
+            StudioViewRenderer.assertRendered(
                 fixture.inject(MacOverShellRouter(autoFetchOnAppear: false)),
                 StudioRenderSpec(name: "studio_root_\(appearance.rawValue)", size: size, appearance: appearance)
             )
@@ -399,7 +247,7 @@ struct StudioUITests {
             shell.libraryLayout = layout
             fixture.navState.selectedAppID = fixture.apps[0].id
             let root = StudioRootView(shell: shell, registry: registry, autoFetchOnAppear: false)
-            assertRendered(
+            StudioViewRenderer.assertRendered(
                 fixture.inject(root),
                 StudioRenderSpec(name: "studio_dest_\(name)", size: size, appearance: name == "overview" ? .darkAqua : .aqua)
             )
@@ -426,7 +274,7 @@ struct StudioUITests {
         for (tab, section) in targets {
             shell.openStage(for: fixture.apps[0], tab: tab, section: section, navState: fixture.navState)
             let root = StudioRootView(shell: shell, registry: registry, autoFetchOnAppear: false)
-            assertRendered(
+            StudioViewRenderer.assertRendered(
                 fixture.inject(root),
                 StudioRenderSpec(name: "studio_stage_\(tab)_\(section ?? "main")", size: NSSize(width: 1280, height: 800),
                               appearance: .aqua, delay: 0.8)
@@ -454,7 +302,7 @@ struct StudioUITests {
             configure()
             for appearance in [NSAppearance.Name.aqua, .darkAqua] {
                 let root = StudioRootView(shell: shell, registry: registry, autoFetchOnAppear: false)
-                let result = assertRendered(
+                let result = StudioViewRenderer.assertRendered(
                     fixture.inject(root),
                     StudioRenderSpec(name: "studio_narrow_\(name)_\(appearance.rawValue)",
                                   size: NSSize(width: 1024, height: 677), appearance: appearance, delay: 0.8)
@@ -480,7 +328,7 @@ struct StudioUITests {
             )
             .padding(16)
             .frame(width: 760, height: 900)
-            assertRendered(
+            StudioViewRenderer.assertRendered(
                 fixture.inject(cards),
                 StudioRenderSpec(name: "studio_advanced_sandbox_\(tag)", size: NSSize(width: 760, height: 900),
                               appearance: .aqua, delay: 0.35)
@@ -504,7 +352,7 @@ struct StudioUITests {
         let view = MCTelemetryTile(metric: metric)
             .padding(16)
             .frame(width: 240, height: 150)
-        assertRendered(
+        StudioViewRenderer.assertRendered(
             view,
             StudioRenderSpec(name: "studio_sparkline_tile", size: NSSize(width: 240, height: 150), appearance: .darkAqua)
         )
@@ -548,7 +396,7 @@ struct StudioUITests {
             homeDirectory: tempRoot,
             systemLaunchpadBundlesDirectory: tempRoot.appendingPathComponent("empty-bundles", isDirectory: true)
         )
-        let driver = OfflineUIStubDriver(vphoneRootURL: vphoneRoot)
+        let driver = TestVPhoneBackendDriverStub.offlineUI(vphoneRootURL: vphoneRoot)
         let manager = MCContainerManager(
             toolchain: toolchain,
             store: MCContainerStore(runtimeRootURL: runtimeRoot),
@@ -602,7 +450,7 @@ struct StudioUITests {
             StudioLibraryView(shell: shell)
                 .environment(coordinator)
         )
-        assertRendered(
+        StudioViewRenderer.assertRendered(
             libraryView,
             StudioRenderSpec(
                 name: "library_with_container_apps",
@@ -627,7 +475,7 @@ struct StudioUITests {
                 .environment(coordinator)
         )
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            assertRendered(
+            StudioViewRenderer.assertRendered(
                 workspaceView,
                 StudioRenderSpec(
                     name: "containers_workspace_\(appearance.rawValue)",
@@ -655,7 +503,7 @@ struct StudioUITests {
             homeDirectory: tempRoot,
             systemLaunchpadBundlesDirectory: tempRoot.appendingPathComponent("no-bundles", isDirectory: true)
         )
-        let driver = OfflineUIStubDriver(vphoneRootURL: vphoneRoot)
+        let driver = TestVPhoneBackendDriverStub.offlineUI(vphoneRootURL: vphoneRoot)
         let manager = MCContainerManager(
             toolchain: toolchain,
             store: MCContainerStore(runtimeRootURL: runtimeRoot),
@@ -686,7 +534,7 @@ struct StudioUITests {
             StudioLibraryView(shell: shell)
                 .environment(coordinator)
         )
-        assertRendered(
+        StudioViewRenderer.assertRendered(
             libraryNoVPhone,
             StudioRenderSpec(name: "library_without_vphone", size: NSSize(width: 1120, height: 760), appearance: .aqua)
         )
@@ -699,7 +547,7 @@ struct StudioUITests {
             )
             .environment(coordinator)
         )
-        assertRendered(
+        StudioViewRenderer.assertRendered(
             sheetNoVPhone,
             StudioRenderSpec(
                 name: "install_sheet_without_vphone",
@@ -739,7 +587,7 @@ struct StudioUITests {
                     .environment(coordinator)
             )
             for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-                assertRendered(
+                StudioViewRenderer.assertRendered(
                     dualListView,
                     StudioRenderSpec(
                         name: "library_list_dual_runtime_\(appearance.rawValue)",
@@ -749,7 +597,7 @@ struct StudioUITests {
                 )
             }
             shell.libraryScope = StudioLibraryScope.container.rawValue
-            assertRendered(
+            StudioViewRenderer.assertRendered(
                 dualListView,
                 StudioRenderSpec(
                     name: "library_list_container_only",
@@ -789,7 +637,7 @@ struct StudioUITests {
                         selectedCategory: .constant(category)
                     )
                 )
-                let res = assertRendered(
+                let res = StudioViewRenderer.assertRendered(
                     view,
                     StudioRenderSpec(
                         name: "settings_\(category.rawValue)_\(appearance.rawValue)",
@@ -802,100 +650,5 @@ struct StudioUITests {
             }
         }
     }
-
-    @discardableResult
-    private func assertRendered<Content: View>(_ view: Content, _ spec: StudioRenderSpec) -> StudioRenderResult {
-        let result = StudioRenderer.render(view, spec: spec)
-        #expect(result.width > 0, "Zero width bitmap for \(spec.name)")
-        #expect(result.height > 0, "Zero height bitmap for \(spec.name)")
-        #expect(result.uniqueColors > 15, "Snapshot \(spec.name) appears blank")
-        return result
-    }
 }
-}
-
-private final class OfflineUIStubDaemon: MCVPhoneDaemonControlling, @unchecked Sendable {
-    func healthStatus() async throws -> MCVPhoneHealthStatus {
-        MCVPhoneHealthStatus(status: "ok")
-    }
-    func health() async throws -> Bool { true }
-    func methodsList() async throws -> Set<String> { ["apps.list"] }
-    func rpc(method: String, params: [String: MCJSONValue]?) async throws -> MCJSONValue { .object([:]) }
-    func appsList(filter: String?) async throws -> [MCGuestAppInfo] { [] }
-    func appsRefresh(directory: String?) async throws -> MCJSONValue { .object([:]) }
-    func appInstall(localIPAURL: URL) async throws -> MCJSONValue { .object([:]) }
-    func appLaunch(bundleID: String) async throws {}
-    func appTerminate(bundleID: String) async throws {}
-    func appUninstall(bundleID: String) async throws -> MCJSONValue { .object([:]) }
-    func appInfo(bundleID: String) async throws -> MCJSONValue { .object([:]) }
-    func foregroundApp() async throws -> MCJSONValue { .object([:]) }
-    func uploadFile(localURL: URL, guestPath: String, mode: String?) async throws {}
-    func downloadFile(guestPath: String, localURL: URL) async throws {}
-    func spawnProcess(executable: String, arguments: [String], timeoutMs: Int?) async throws -> MCJSONValue {
-        .object(["stdout": .string("ok")])
-    }
-    func evalScript(source: String, timeoutMs: Int?) async throws -> MCJSONValue { .object([:]) }
-    func settingGet(domain: String, key: String?) async throws -> MCJSONValue { .object([:]) }
-    func settingSet(domain: String, key: String, value: MCJSONValue, type: String?) async throws -> MCJSONValue {
-        .object([:])
-    }
-    func settingDelete(domain: String, key: String) async throws -> MCJSONValue { .object([:]) }
-    func installCA(pemData: Data, admin: Bool) async throws {}
-    func listCAs() async throws -> MCJSONValue { .array([]) }
-    func removeCA(sha256: String) async throws {}
-    func syslog(seconds: Int) async throws -> String { "SpringBoard: UI stub syslog" }
-    func crashes(bundleID: String?) async throws -> MCJSONValue { .array([]) }
-    func crashContent(path: String) async throws -> MCJSONValue { .object([:]) }
-}
-
-private final class OfflineUIStubSocket: MCVPhoneSocketControlling, @unchecked Sendable {
-    func sendRequest(
-        socketPath: String,
-        payload: [String: MCJSONValue],
-        timeoutSeconds: TimeInterval
-    ) throws -> MCJSONValue {
-        .object(["ok": .bool(true)])
-    }
-    func ping(socketPath: String) throws -> Bool { true }
-    func runShellCommand(
-        socketPath: String,
-        command: String,
-        program: String?,
-        timeoutSeconds: TimeInterval
-    ) throws -> MCVPhoneShellResult {
-        MCVPhoneShellResult(output: "ok", exitCode: 0)
-    }
-}
-
-private final class OfflineUIStubDriver: MCContainerBackendDriver, @unchecked Sendable {
-    let driverName = "ui-stub"
-    let vphoneRootURL: URL
-    private let daemon = OfflineUIStubDaemon()
-    private let socket = OfflineUIStubSocket()
-
-    init(vphoneRootURL: URL) {
-        self.vphoneRootURL = vphoneRootURL
-    }
-
-    func socketPath(forVMNamed vmName: String) -> String {
-        machinesDirectoryURL.appendingPathComponent("\(vmName)/vphone.sock").path
-    }
-    func prepareBaseVM(_ request: MCPrepareBaseVMRequest) async throws {}
-    func cloneVM(sourceVMName: String, targetVMName: String, newIdentity: Bool) async throws {}
-    func launchVM(_ request: MCVMLaunchRequest) async throws {}
-    func stopVM(vmName: String) async throws {}
-    func pauseVM(vmName: String) async throws {}
-    func resumeVM(vmName: String) async throws {}
-    func deleteVM(vmName: String) async throws {}
-    func rebaseVM(vmName: String, ontoBaseVMName: String) async throws {}
-    func snapshotCreate(vmName: String, snapshotName: String) async throws {}
-    func snapshotList(vmName: String) async throws -> [MCContainerSnapshotRecord] {
-        [MCContainerSnapshotRecord(name: "snap1")]
-    }
-    func snapshotRevert(vmName: String, snapshotName: String) async throws {}
-    func snapshotDelete(vmName: String, snapshotName: String) async throws {}
-    func exportVM(vmName: String, outputArchiveURL: URL, maxCompression: Bool) async throws {}
-    func importVM(archiveURL: URL, targetVMName: String) async throws {}
-    func daemonClient(port: UInt16, token: String) throws -> any MCVPhoneDaemonControlling { daemon }
-    func socketClient() -> any MCVPhoneSocketControlling { socket }
 }

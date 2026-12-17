@@ -471,11 +471,11 @@ struct StudioTrafficBrowser: View {
     }
 
     private func exportHAR(_ bundleID: String) {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "\(bundleID)-traffic.har"
-        panel.allowedContentTypes = [UTType(filenameExtension: "har") ?? .json, .json]
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
+        let config = MCFilePanels.SaveConfig(
+            nameFieldStringValue: "\(bundleID)-traffic.har",
+            allowedContentTypes: [UTType(filenameExtension: "har") ?? .json, .json]
+        )
+        MCFilePanels.save(config) { url in
             let store = mitm.captureStore(for: bundleID)
             Task.detached(priority: .userInitiated) {
                 do {

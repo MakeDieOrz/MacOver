@@ -62,7 +62,6 @@ struct StudioAdvancedCards: View {
                 isLocked: !hasPlayTools && !isStrict
             )
             if isStrict {
-                MCRowDivider()
                 MCSettingRow("strict.orientation.title", requiresRestart: true) {
                     Picker("strict.orientation.title", selection: $settings.settings.strictViewportOrientation) {
                         Text("strict.orientation.landscape").tag(StrictViewportOrientation.landscape)
@@ -73,7 +72,6 @@ struct StudioAdvancedCards: View {
                     .fixedSize()
                 }
                 .disabled(!hasPlayTools)
-                MCRowDivider()
                 MCSettingRow("strict.scaleMode.title", requiresRestart: true) {
                     Picker("strict.scaleMode.title", selection: $settings.settings.strictViewportScaleMode) {
                         Text("strict.scaleMode.fitScreen").tag(StrictViewportScaleMode.fitScreen)
@@ -83,7 +81,6 @@ struct StudioAdvancedCards: View {
                     .fixedSize()
                 }
                 .disabled(!hasPlayTools)
-                MCRowDivider()
                 strictDiagnostics
             }
         }
@@ -147,29 +144,30 @@ struct StudioAdvancedCards: View {
                 detailKey: "settings.playChain.help",
                 isLocked: !hasPlayTools
             )
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "settings.toggle.jbBypass",
-                isOn: lockedBinding(effective: settings.settings.effectiveBypass, stored: $settings.settings.bypass),
+                isOn: settings.lockedBinding(\.bypass, effective: \.effectiveBypass, isLocked: isStrict),
                 detailKey: "settings.toggle.jbBypass.help",
                 isLocked: !hasPlayTools || isStrict
             )
-            MCRowDivider()
-            MCToggleRow(
-                titleKey: "settings.toggle.interceptInlineSyscalls",
-                isOn: lockedBinding(
-                    effective: settings.settings.effectiveInterceptInlineSyscalls,
-                    stored: $settings.settings.interceptInlineSyscalls
-                ),
-                detailKey: "settings.toggle.interceptInlineSyscalls.help",
-                requiresRestart: true,
-                isLocked: !hasPlayTools || isStrict
-            )
-            if settings.settings.effectiveInterceptInlineSyscalls {
-                MCNoteRow("settings.toggle.interceptInlineSyscalls.warning", tone: .caution)
-            }
-            if isStrict {
-                MCNoteRow("strict.lockedByMode.bypasses", systemImage: "lock.fill")
+            VStack(alignment: .leading, spacing: 0) {
+                MCToggleRow(
+                    titleKey: "settings.toggle.interceptInlineSyscalls",
+                    isOn: settings.lockedBinding(
+                        \.interceptInlineSyscalls,
+                        effective: \.effectiveInterceptInlineSyscalls,
+                        isLocked: isStrict
+                    ),
+                    detailKey: "settings.toggle.interceptInlineSyscalls.help",
+                    requiresRestart: true,
+                    isLocked: !hasPlayTools || isStrict
+                )
+                if settings.settings.effectiveInterceptInlineSyscalls {
+                    MCNoteRow("settings.toggle.interceptInlineSyscalls.warning", tone: .caution)
+                }
+                if isStrict {
+                    MCNoteRow("strict.lockedByMode.bypasses", systemImage: "lock.fill")
+                }
             }
         }
     }
@@ -182,15 +180,15 @@ struct StudioAdvancedCards: View {
         ) {
             MCToggleRow(
                 titleKey: "settings.toggle.allowHostUserFolders",
-                isOn: lockedBinding(
-                    effective: settings.settings.effectiveAllowHostUserFolders,
-                    stored: $settings.settings.allowHostUserFolders
+                isOn: settings.lockedBinding(
+                    \.allowHostUserFolders,
+                    effective: \.effectiveAllowHostUserFolders,
+                    isLocked: isStrict
                 ),
                 detailKey: "settings.toggle.allowHostUserFolders.help",
                 requiresRestart: true,
                 isLocked: !hasPlayTools || isStrict
             )
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "settings.toggle.allowNetworkServer",
                 isOn: $settings.settings.allowNetworkServerEntitlement,
@@ -198,7 +196,6 @@ struct StudioAdvancedCards: View {
                 requiresRestart: true,
                 isLocked: !hasPlayTools
             )
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "settings.toggle.allowDeviceMedia",
                 isOn: $settings.settings.allowDeviceMediaEntitlements,
@@ -206,58 +203,51 @@ struct StudioAdvancedCards: View {
                 requiresRestart: true,
                 isLocked: !hasPlayTools
             )
-            MCRowDivider()
-            MCToggleRow(
-                titleKey: "settings.toggle.allowPersonalInfo",
-                isOn: $settings.settings.allowPersonalInfoEntitlements,
-                detailKey: "settings.toggle.allowPersonalInfo.help",
-                requiresRestart: true,
-                isLocked: !hasPlayTools
-            )
-            if isStrict {
-                MCNoteRow("strict.lockedByMode.sandboxPermissions", systemImage: "lock.fill")
+            VStack(alignment: .leading, spacing: 0) {
+                MCToggleRow(
+                    titleKey: "settings.toggle.allowPersonalInfo",
+                    isOn: $settings.settings.allowPersonalInfoEntitlements,
+                    detailKey: "settings.toggle.allowPersonalInfo.help",
+                    requiresRestart: true,
+                    isLocked: !hasPlayTools
+                )
+                if isStrict {
+                    MCNoteRow("strict.lockedByMode.sandboxPermissions", systemImage: "lock.fill")
+                }
             }
         }
     }
 
     private var discordCard: some View {
         MCSettingCard(titleKey: "settings.button.discord", systemImage: "bubble.left.and.text.bubble.right") {
-            MCToggleRow(
-                titleKey: "settings.toggle.discord",
-                isOn: $settings.settings.discordActivity.enable,
-                isLocked: !hasPlayTools
-            )
-            if settings.settings.discordActivity.enable {
-                VStack(spacing: MCSpacing.small) {
-                    TextField("settings.text.applicationID", text: $settings.settings.discordActivity.applicationID)
-                    TextField("settings.text.details", text: $settings.settings.discordActivity.details)
-                        .help("settings.text.details.help")
-                    TextField("settings.text.state", text: $settings.settings.discordActivity.state)
-                        .help("settings.text.state.help")
-                    TextField("settings.text.image", text: $settings.settings.discordActivity.image)
-                        .help("settings.text.image.help")
-                    HStack {
-                        Spacer(minLength: 0)
-                        Button("settings.button.clearActivity") {
-                            settings.update { $0.discordActivity = DiscordActivity() }
+            VStack(alignment: .leading, spacing: 0) {
+                MCToggleRow(
+                    titleKey: "settings.toggle.discord",
+                    isOn: $settings.settings.discordActivity.enable,
+                    isLocked: !hasPlayTools
+                )
+                if settings.settings.discordActivity.enable {
+                    VStack(spacing: MCSpacing.small) {
+                        TextField("settings.text.applicationID", text: $settings.settings.discordActivity.applicationID)
+                        TextField("settings.text.details", text: $settings.settings.discordActivity.details)
+                            .help("settings.text.details.help")
+                        TextField("settings.text.state", text: $settings.settings.discordActivity.state)
+                            .help("settings.text.state.help")
+                        TextField("settings.text.image", text: $settings.settings.discordActivity.image)
+                            .help("settings.text.image.help")
+                        HStack {
+                            Spacer(minLength: 0)
+                            Button("settings.button.clearActivity") {
+                                settings.update { $0.discordActivity = DiscordActivity() }
+                            }
+                            .buttonStyle(.mcSecondary)
                         }
-                        .buttonStyle(.mcSecondary)
                     }
+                    .textFieldStyle(.roundedBorder)
+                    .padding(.top, MCSpacing.small)
                 }
-                .textFieldStyle(.roundedBorder)
-                .padding(.top, MCSpacing.small)
             }
         }
-    }
-
-    private func lockedBinding(effective: Bool, stored: Binding<Bool>) -> Binding<Bool> {
-        Binding(
-            get: { isStrict ? effective : stored.wrappedValue },
-            set: { newValue in
-                guard !isStrict else { return }
-                stored.wrappedValue = newValue
-            }
-        )
     }
 }
 
@@ -323,87 +313,77 @@ struct StudioTroubleshootingCard: View {
             if isActiveOrBusy {
                 MCNoteRow("config.runningLock.advancedNote", tone: .caution)
             }
-            MCToggleRow(
-                titleKey: "settings.playChain.debugging",
-                isOn: locked(settings.settings.effectivePlayChainDebugging, $settings.settings.playChainDebugging),
-                requiresRestart: true,
-                isLocked: !settings.settings.playChain || !hasPlayTools || isStrict
-            )
-            MCRowDivider()
-            asyncDyldRow("settings.toggle.introspection", task: .introspection, path: PlayApp.introspection)
-            MCRowDivider()
-            asyncDyldRow("settings.toggle.iosFrameworks", task: .iosFrameworks, path: PlayApp.iosFrameworks)
-            MCRowDivider()
-            MCToggleRow(
-                titleKey: "settings.toggle.checkMicPermissionSync",
-                isOn: $settings.settings.checkMicPermissionSync,
-                isLocked: !hasPlayTools
-            )
-            MCRowDivider()
-            MCToggleRow(
-                titleKey: "settings.toggle.blockSleepSpamming",
-                isOn: $settings.settings.blockSleepSpamming,
-                requiresRestart: true,
-                isLocked: !hasPlayTools
-            )
-            MCRowDivider()
-            MCToggleRow(
-                titleKey: "settings.toggle.rootWorkDir",
-                isOn: locked(settings.settings.effectiveRootWorkDir, $settings.settings.rootWorkDir),
-                requiresRestart: true,
-                isLocked: !hasPlayTools || isStrict
-            )
-            MCRowDivider()
-            MCToggleRow(
-                titleKey: "settings.toggle.limitMotionUpdateFrequency",
-                isOn: $settings.settings.limitMotionUpdateFrequency,
-                isLocked: !hasPlayTools
-            )
-            MCRowDivider()
-            MCToggleRow(
-                titleKey: "settings.toggle.ignoreUnityKeyboardInitializationError",
-                isOn: $settings.settings.ignoreUnityKeyboardInitializationError,
-                requiresRestart: true,
-                isLocked: !hasPlayTools
-            )
-            MCRowDivider()
-            MCToggleRow(
-                titleKey: "settings.toggle.hud",
-                isOn: locked(settings.settings.effectiveMetalHUD, $settings.settings.metalHUD),
-                requiresRestart: true,
-                isLocked: isStrict
-            )
-            MCRowDivider()
-            MCToggleRow(
-                titleKey: "settings.toggle.lldb",
-                isOn: Binding(
-                    get: { settings.effectiveOpenWithLLDB },
-                    set: { newValue in
-                        guard !isStrict else { return }
-                        settings.openWithLLDB = newValue
-                    }
-                ),
-                detailKey: "config.advanced.lldbSessionOnly",
-                isLocked: isStrict
-            )
-            MCRowDivider()
-            MCToggleRow(
-                titleKey: "settings.toggle.lldbWithTerminal",
-                isOn: $settings.openLLDBWithTerminal,
-                isLocked: !settings.effectiveOpenWithLLDB || isStrict
-            )
+            MCDividedColumn {
+                MCToggleRow(
+                    titleKey: "settings.playChain.debugging",
+                    isOn: settings.lockedBinding(
+                        \.playChainDebugging,
+                        effective: \.effectivePlayChainDebugging,
+                        isLocked: isStrict
+                    ),
+                    requiresRestart: true,
+                    isLocked: !settings.settings.playChain || !hasPlayTools || isStrict
+                )
+                asyncDyldRow("settings.toggle.introspection", task: .introspection, path: PlayApp.introspection)
+                asyncDyldRow("settings.toggle.iosFrameworks", task: .iosFrameworks, path: PlayApp.iosFrameworks)
+                MCToggleRow(
+                    titleKey: "settings.toggle.checkMicPermissionSync",
+                    isOn: $settings.settings.checkMicPermissionSync,
+                    isLocked: !hasPlayTools
+                )
+                MCToggleRow(
+                    titleKey: "settings.toggle.blockSleepSpamming",
+                    isOn: $settings.settings.blockSleepSpamming,
+                    requiresRestart: true,
+                    isLocked: !hasPlayTools
+                )
+                MCToggleRow(
+                    titleKey: "settings.toggle.rootWorkDir",
+                    isOn: settings.lockedBinding(
+                        \.rootWorkDir,
+                        effective: \.effectiveRootWorkDir,
+                        isLocked: isStrict
+                    ),
+                    requiresRestart: true,
+                    isLocked: !hasPlayTools || isStrict
+                )
+                MCToggleRow(
+                    titleKey: "settings.toggle.limitMotionUpdateFrequency",
+                    isOn: $settings.settings.limitMotionUpdateFrequency,
+                    isLocked: !hasPlayTools
+                )
+                MCToggleRow(
+                    titleKey: "settings.toggle.ignoreUnityKeyboardInitializationError",
+                    isOn: $settings.settings.ignoreUnityKeyboardInitializationError,
+                    requiresRestart: true,
+                    isLocked: !hasPlayTools
+                )
+                MCToggleRow(
+                    titleKey: "settings.toggle.hud",
+                    isOn: settings.lockedBinding(\.metalHUD, effective: \.effectiveMetalHUD, isLocked: isStrict),
+                    requiresRestart: true,
+                    isLocked: isStrict
+                )
+                MCToggleRow(
+                    titleKey: "settings.toggle.lldb",
+                    isOn: Binding(
+                        get: { settings.effectiveOpenWithLLDB },
+                        set: { newValue in
+                            guard !isStrict else { return }
+                            settings.openWithLLDB = newValue
+                        }
+                    ),
+                    detailKey: "config.advanced.lldbSessionOnly",
+                    isLocked: isStrict
+                )
+                MCToggleRow(
+                    titleKey: "settings.toggle.lldbWithTerminal",
+                    isOn: $settings.openLLDBWithTerminal,
+                    isLocked: !settings.effectiveOpenWithLLDB || isStrict
+                )
+            }
         }
         .padding(.top, MCSpacing.small)
-    }
-
-    private func locked(_ effective: Bool, _ stored: Binding<Bool>) -> Binding<Bool> {
-        Binding(
-            get: { isStrict ? effective : stored.wrappedValue },
-            set: { newValue in
-                guard !isStrict else { return }
-                stored.wrappedValue = newValue
-            }
-        )
     }
 
     private func asyncDyldRow(_ titleKey: String, task: StudioBlockingTask, path: String) -> some View {
@@ -486,7 +466,6 @@ struct StudioTelemetrySettingsCards: View {
                     isLocked: !hasPlayTools
                 )
                 if isStrict {
-                    MCRowDivider()
                     MCToggleRow(
                         titleKey: "config.telemetry.strictAllow",
                         isOn: $settings.settings.allowStealthTelemetryInStrictMode,

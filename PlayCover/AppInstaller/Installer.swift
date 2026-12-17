@@ -61,6 +61,36 @@ nonisolated class Installer {
     @MainActor
     private static var isInstallInProgress = false
 
+    private struct FileRollbackSnapshot: Sendable {
+        let url: URL
+        let existedBefore: Bool
+        let previousData: Data?
+
+        static func capture(at url: URL) -> FileRollbackSnapshot {
+            var st = stat()
+            let existed = Darwin.lstat(url.path, &st) == 0
+            return FileRollbackSnapshot(
+                url: url,
+                existedBefore: existed,
+                previousData: existed ? (try? Data(contentsOf: url)) : nil
+            )
+        }
+
+        func restore(label: String) {
+            restoreRollbackFile(
+                at: url,
+                existedBefore: existedBefore,
+                previousData: previousData,
+                label: label
+            )
+        }
+    }
+
+    private static func renameOrMove(_ source: URL, to destination: URL) -> Bool {
+        Darwin.rename(source.path, destination.path) == 0
+            || (try? FileManager.default.moveItem(at: source, to: destination)) != nil
+    }
+
     static func install(
         ipaUrl: URL,
         export: Bool,
@@ -112,8 +142,8 @@ nonisolated class Installer {
                 let ipa = IPA(url: ipaUrl)
                 defer { ipa.releaseTempDir() }
 
-                var touchedEntitlementsState: (url: URL, existedBefore: Bool, previousData: Data?)?
-                var touchedSettingsState: (url: URL, existedBefore: Bool, previousData: Data?)?
+                var touchedEntitlementsState: FileRollbackSnapshot?
+                var touchedSettingsState: FileRollbackSnapshot?
                 var quarantinedAppBackups: (quarantinedDir: URL, targetDir: URL, bundleID: String)?
                 var unrolledPublishedBackupsTarget: (dir: URL, bundleID: String)?
 
@@ -197,13 +227,9 @@ nonisolated class Installer {
                 }
 
                 let entitlementsURL = app.entitlements
-                var entStat = stat()
-                let entitlementsExistedBefore = Darwin.lstat(entitlementsURL.path, &entStat) == 0
-                let previousEntitlementsData = entitlementsExistedBefore
-                    ? (try? Data(contentsOf: entitlementsURL))
-                    : nil
+                let capturedEntitlements = FileRollbackSnapshot.capture(at: entitlementsURL)
                 try saveEntitlements(app)
-                touchedEntitlementsState = (entitlementsURL, entitlementsExistedBefore, previousEntitlementsData)
+                touchedEntitlementsState = capturedEntitlements
 
                 let backupStagingResult: AppBackupStagingResult
                 if !export, !app.info.bundleIdentifier.isEmpty {
@@ -284,12 +310,7 @@ nonisolated class Installer {
                 if !export, !info.bundleIdentifier.isEmpty {
                     let originalMinimumOSVersion = info.minimumOSVersion
                     let settingsURL = AppSettings.settingsURL(forBundleIdentifier: info.bundleIdentifier)
-                    var settingsStat = stat()
-                    let settingsExistedBefore = Darwin.lstat(settingsURL.path, &settingsStat) == 0
-                    let previousSettingsData = settingsExistedBefore
-                        ? (try? Data(contentsOf: settingsURL))
-                        : nil
-                    touchedSettingsState = (settingsURL, settingsExistedBefore, previousSettingsData)
+                    touchedSettingsState = FileRollbackSnapshot.capture(at: settingsURL)
                     let appSettings = AppSettings(info)
                     appSettings.update { updatedSettings in
                         updatedSettings.originalBundleName = app.url.lastPathComponent
@@ -470,22 +491,8 @@ nonisolated class Installer {
                     )
                 }
                 if unrolledPublishedBackupsTarget == nil {
-                    if let touchedEntitlementsState {
-                        restoreRollbackFile(
-                            at: touchedEntitlementsState.url,
-                            existedBefore: touchedEntitlementsState.existedBefore,
-                            previousData: touchedEntitlementsState.previousData,
-                            label: "entitlements"
-                        )
-                    }
-                    if let touchedSettingsState {
-                        restoreRollbackFile(
-                            at: touchedSettingsState.url,
-                            existedBefore: touchedSettingsState.existedBefore,
-                            previousData: touchedSettingsState.previousData,
-                            label: "settings"
-                        )
-                    }
+                    touchedEntitlementsState?.restore(label: "entitlements")
+                    touchedSettingsState?.restore(label: "settings")
                 } else {
                     PlayCoverDiagnostics.log(
                         "Keeping updated entitlements/settings because published bundle could not be rolled back",
@@ -912,14 +919,10 @@ nonisolated class Installer {
                 let siblingParkURL = location.deletingLastPathComponent().appendingPathComponent(
                     ".\(location.lastPathComponent).failed-\(UUID().uuidString)"
                 )
-                var parkedNewURL: URL?
-                if Darwin.rename(location.path, stagingParkURL.path) == 0 {
+                let parkedNewURL: URL?
+                if renameOrMove(location, to: stagingParkURL) {
                     parkedNewURL = stagingParkURL
-                } else if (try? fm.moveItem(at: location, to: stagingParkURL)) != nil {
-                    parkedNewURL = stagingParkURL
-                } else if Darwin.rename(location.path, siblingParkURL.path) == 0 {
-                    parkedNewURL = siblingParkURL
-                } else if (try? fm.moveItem(at: location, to: siblingParkURL)) != nil {
+                } else if renameOrMove(location, to: siblingParkURL) {
                     parkedNewURL = siblingParkURL
                 } else {
                     PlayCoverDiagnostics.log(
@@ -930,14 +933,7 @@ nonisolated class Installer {
                     return false
                 }
 
-                let restoredToLocation: Bool
-                if Darwin.rename(displacedPreviousURL.path, location.path) == 0 {
-                    restoredToLocation = true
-                } else if (try? fm.moveItem(at: displacedPreviousURL, to: location)) != nil {
-                    restoredToLocation = true
-                } else {
-                    restoredToLocation = false
-                }
+                let restoredToLocation = renameOrMove(displacedPreviousURL, to: location)
 
                 if restoredToLocation {
                     var restoredStat = stat()
@@ -1090,10 +1086,7 @@ nonisolated class Installer {
                         .deletingLastPathComponent()
                         .appendingPathComponent(backupName)
                     let parkedPreviousURL = stagingRoot.appendingPathComponent(backupName)
-                    if Darwin.rename(candidateBackupURL.path, parkedPreviousURL.path) == 0 {
-                        displacedPreviousURL = parkedPreviousURL
-                        allowStagingCleanup = false
-                    } else if (try? fm.moveItem(at: candidateBackupURL, to: parkedPreviousURL)) != nil {
+                    if renameOrMove(candidateBackupURL, to: parkedPreviousURL) {
                         displacedPreviousURL = parkedPreviousURL
                         allowStagingCleanup = false
                     } else {
@@ -1107,14 +1100,7 @@ nonisolated class Installer {
                         try fm.moveItem(at: stagedBundleURL, to: location)
                         displacedPreviousURL = previousURL
                     } catch {
-                        let restoredPreSwap: Bool
-                        if Darwin.rename(previousURL.path, location.path) == 0 {
-                            restoredPreSwap = true
-                        } else if (try? fm.moveItem(at: previousURL, to: location)) != nil {
-                            restoredPreSwap = true
-                        } else {
-                            restoredPreSwap = false
-                        }
+                        let restoredPreSwap = renameOrMove(previousURL, to: location)
                         var verifyStat = stat()
                         if restoredPreSwap && Darwin.lstat(location.path, &verifyStat) == 0 {
                             allowStagingCleanup = true

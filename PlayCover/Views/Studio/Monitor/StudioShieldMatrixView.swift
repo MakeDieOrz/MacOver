@@ -78,7 +78,6 @@ struct StudioShieldMatrixView: View {
                 )
             }
             if let tier1 = snapshot.tier1 {
-                MCRowDivider()
                 HStack(spacing: MCSpacing.large) {
                     StudioMetricCell(titleKey: "studio.shield.svcSites", value: "\(tier1.svcPatchedSitesCount)")
                     StudioMetricCell(titleKey: "studio.shield.svcTraps", value: "\(tier1.svcTrapsPerSec)/s")
@@ -104,38 +103,39 @@ struct StudioShieldMatrixView: View {
             subtitleKey: "studio.shield.matrix.subtitle",
             systemImage: "square.grid.3x3"
         ) {
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 150), spacing: MCSpacing.small)],
-                spacing: MCSpacing.small
-            ) {
-                ForEach(domains) { domain in
-                    Button {
-                        withAnimation(.snappy(duration: 0.18)) {
-                            selectedDomain = selectedDomain == domain.domainID ? nil : domain.domainID
+            VStack(alignment: .leading, spacing: 0) {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 150), spacing: MCSpacing.small)],
+                    spacing: MCSpacing.small
+                ) {
+                    ForEach(domains) { domain in
+                        Button {
+                            withAnimation(.snappy(duration: 0.18)) {
+                                selectedDomain = selectedDomain == domain.domainID ? nil : domain.domainID
+                            }
+                        } label: {
+                            MCHeatCell(
+                                title: MCLocalizer.localized("studio.shield.domain.\(domain.code)", locale: locale),
+                                code: domain.code,
+                                total: domain.totalHits,
+                                routine: domain.routineHits,
+                                security: domain.securityHits,
+                                ratePerSecond: domain.deltaPerSec,
+                                intensity: Double(domain.totalHits) / peak,
+                                isSelected: selectedDomain == domain.domainID
+                            )
                         }
-                    } label: {
-                        MCHeatCell(
-                            title: MCLocalizer.localized("studio.shield.domain.\(domain.code)", locale: locale),
-                            code: domain.code,
-                            total: domain.totalHits,
-                            routine: domain.routineHits,
-                            security: domain.securityHits,
-                            ratePerSecond: domain.deltaPerSec,
-                            intensity: Double(domain.totalHits) / peak,
-                            isSelected: selectedDomain == domain.domainID
-                        )
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
+                HStack(spacing: MCSpacing.medium) {
+                    legend(tone: .info, key: "studio.shield.routine")
+                    legend(tone: .caution, key: "studio.shield.security")
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, MCSpacing.small)
             }
-            HStack(spacing: MCSpacing.medium) {
-                legend(tone: .info, key: "studio.shield.routine")
-                legend(tone: .caution, key: "studio.shield.security")
-                Spacer(minLength: 0)
-            }
-            .padding(.top, MCSpacing.small)
             if let selectedDomain {
-                MCRowDivider()
                 probeDetail(domainID: selectedDomain, probes: snapshot.tier1?.shieldProbes ?? [])
             }
         }
@@ -175,7 +175,7 @@ struct StudioShieldMatrixView: View {
     private func leaderboard(_ titleKey: String, entries: [TelemetryHotEntry]) -> some View {
         let sorted = entries.sorted { $0.hits > $1.hits }.prefix(8)
         let peak = max(Double(sorted.first?.hits ?? 1), 1)
-        return MCSettingCard(titleKey: titleKey, systemImage: "list.number") {
+        return MCSettingCard(titleKey: titleKey, systemImage: "list.number", showsDividers: false) {
             if sorted.isEmpty {
                 MCNoteRow("studio.shield.noEntries")
             } else {
@@ -199,7 +199,11 @@ struct StudioShieldMatrixView: View {
     private func eventsCard(_ tier1: Tier1ShmSnapshot?) -> some View {
         let events = Array((tier1?.recentEvents ?? []).suffix(10).reversed())
         let newest = events.first?.timestampNs ?? 0
-        return MCSettingCard(titleKey: "studio.shield.events", systemImage: "clock.arrow.circlepath") {
+        return MCSettingCard(
+            titleKey: "studio.shield.events",
+            systemImage: "clock.arrow.circlepath",
+            showsDividers: false
+        ) {
             if events.isEmpty {
                 MCNoteRow("studio.shield.noEntries")
             } else {

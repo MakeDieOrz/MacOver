@@ -32,7 +32,6 @@ struct MCPSettingsView: View {
                         set: { mcpCoordinator.setEnabled($0) }
                     )
                 )
-                MCRowDivider()
                 MCSettingRow("settings.mcp.statusLabel") {
                     if mcpCoordinator.isRunning, let port = mcpCoordinator.daemonPort {
                         Text("127.0.0.1:\(port)")
@@ -45,7 +44,6 @@ struct MCPSettingsView: View {
                     }
                 }
                 if !mcpCoordinator.connectedBridgeBundleIDs.isEmpty {
-                    MCRowDivider()
                     MCSettingRow("settings.mcp.connectedBridges") {
                         Text(mcpCoordinator.connectedBridgeBundleIDs.joined(separator: ", "))
                             .font(MCTypography.captionMono)
@@ -53,7 +51,6 @@ struct MCPSettingsView: View {
                     }
                 }
                 if let error = mcpCoordinator.lastError, !error.isEmpty {
-                    MCRowDivider()
                     MCNoteRow(verbatim: error, tone: .critical)
                 }
             }
@@ -83,7 +80,6 @@ struct MCPSettingsView: View {
                         .buttonStyle(.mcSecondary)
                     }
                 }
-                MCRowDivider()
                 HStack {
                     Button("settings.mcp.openSystemSettings") {
                         if let url = URL(
@@ -98,7 +94,6 @@ struct MCPSettingsView: View {
                 .padding(.vertical, MCSpacing.xSmall)
 
                 if !mcpCoordinator.axTrusted {
-                    MCRowDivider()
                     MCNoteRow("settings.mcp.axResignHint", tone: .neutral)
                 }
             }
@@ -119,52 +114,18 @@ struct MCPSettingsView: View {
                 subtitleKey: "mcp.ext.console.quickStepsBody",
                 systemImage: "puzzlepiece.extension"
             ) {
-                VStack(alignment: .leading, spacing: MCSpacing.small) {
-                    HStack(spacing: MCSpacing.small) {
-                        Button {
-                            copyMCPConfigToPasteboard()
-                        } label: {
-                            Label(
-                                copiedConfig ? "settings.mcp.copied" : "settings.mcp.copyConfig",
-                                systemImage: copiedConfig ? "checkmark" : "doc.on.doc"
-                            )
-                        }
-                        .buttonStyle(.mcSecondary)
-
-                        Button {
-                            copySkillPromptToPasteboard()
-                        } label: {
-                            Label(
-                                copiedSkillPrompt ? "settings.mcp.skillPromptCopied" : "settings.mcp.copySkillPrompt",
-                                systemImage: copiedSkillPrompt ? "checkmark" : "sparkles"
-                            )
-                        }
-                        .buttonStyle(.mcSecondary)
-                    }
-
-                    HStack(spacing: MCSpacing.small) {
-                        Button {
-                            linkAgentSkill()
-                        } label: {
-                            Label("settings.mcp.linkSkill", systemImage: "link")
-                        }
-                        .buttonStyle(.mcSecondary)
-
-                        Button {
-                            exportAgentPlugin()
-                        } label: {
-                            Label("settings.mcp.exportPlugin", systemImage: "square.and.arrow.up")
-                        }
-                        .buttonStyle(.mcSecondary)
-                    }
-                }
+                MCPIntegrationActionButtons(
+                    copiedConfig: $copiedConfig,
+                    copiedSkillPrompt: $copiedSkillPrompt,
+                    exportMessage: $exportMessage,
+                    copyFeedbackResetTask: $copyFeedbackResetTask,
+                    skillPromptResetTask: $skillPromptResetTask
+                )
                 .padding(.vertical, MCSpacing.xSmall)
 
                 if let exportMessage {
-                    MCRowDivider()
                     MCNoteRow(verbatim: exportMessage, tone: .info)
                 }
-                MCRowDivider()
                 MCNoteRow("settings.mcp.skillSymlinkHint", tone: .neutral)
             }
 
@@ -173,24 +134,8 @@ struct MCPSettingsView: View {
                     Text(verbatim: "\(extensionStore.sortedManifests.count) / \(extensionStore.totalCommandCount)")
                         .font(MCTypography.captionMono)
                 }
-                MCRowDivider()
                 HStack(spacing: MCSpacing.small) {
-                    Button {
-                        MCPExtensionUIHelper.importExtension(for: nil, store: extensionStore) { result in
-                            switch result {
-                            case .success(let imported):
-                                extImportMessage = String(
-                                    format: MCLocalizer.localized("mcp.ext.importedFormat", locale: locale),
-                                    imported.commands.count
-                                )
-                            case .failure(let error):
-                                extImportMessage = error.localizedDescription
-                            }
-                        }
-                    } label: {
-                        Label("mcp.ext.import", systemImage: "square.and.arrow.down")
-                    }
-                    .buttonStyle(.mcSecondary)
+                    MCPExtensionImportButton(extMessage: $extImportMessage)
 
                     Button {
                         try? FileManager.default.createDirectory(
@@ -206,7 +151,6 @@ struct MCPSettingsView: View {
                 .padding(.top, MCSpacing.xSmall)
 
                 if let extImportMessage {
-                    MCRowDivider()
                     MCNoteRow(verbatim: extImportMessage, tone: .info)
                 }
             }
@@ -221,75 +165,135 @@ struct MCPSettingsView: View {
             skillPromptResetTask = nil
         }
     }
+}
 
-    private func mcpCliExecutablePath() -> String {
-        let bundled = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/MacOS/macover-mcp")
-        if FileManager.default.fileExists(atPath: bundled.path) {
-            return bundled.path
+struct MCPExtensionImportButton: View {
+    @Environment(MCPExtensionStore.self) private var extensionStore
+    @Environment(\.locale) private var locale
+    @Binding var extMessage: String?
+
+    var body: some View {
+        Button {
+            MCPExtensionUIHelper.importExtension(for: nil, store: extensionStore) { result in
+                switch result {
+                case .success(let imported):
+                    extMessage = String(
+                        format: MCLocalizer.localized("mcp.ext.importedFormat", locale: locale),
+                        imported.commands.count
+                    )
+                case .failure(let error):
+                    extMessage = error.localizedDescription
+                }
+            }
+        } label: {
+            Label("mcp.ext.import", systemImage: "square.and.arrow.down")
         }
-        return "/Applications/MacOver.app/Contents/MacOS/macover-mcp"
+        .buttonStyle(.mcSecondary)
+    }
+}
+
+struct MCPIntegrationActionButtons: View {
+    @Environment(\.locale) private var locale
+    @Binding var copiedConfig: Bool
+    @Binding var copiedSkillPrompt: Bool
+    @Binding var exportMessage: String?
+    @Binding var copyFeedbackResetTask: Task<Void, Never>?
+    @Binding var skillPromptResetTask: Task<Void, Never>?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MCSpacing.small) {
+            HStack(spacing: MCSpacing.small) {
+                Button {
+                    MCPIntegrationActions.copyMCPConfig()
+                    scheduleReset(flag: $copiedConfig, task: $copyFeedbackResetTask)
+                } label: {
+                    Label(
+                        copiedConfig ? "settings.mcp.copied" : "settings.mcp.copyConfig",
+                        systemImage: copiedConfig ? "checkmark" : "doc.on.doc"
+                    )
+                }
+                Button {
+                    MCPIntegrationActions.copySkillPrompt()
+                    scheduleReset(flag: $copiedSkillPrompt, task: $skillPromptResetTask)
+                } label: {
+                    Label(
+                        copiedSkillPrompt ? "settings.mcp.skillPromptCopied" : "settings.mcp.copySkillPrompt",
+                        systemImage: copiedSkillPrompt ? "checkmark" : "sparkles"
+                    )
+                }
+            }
+            HStack(spacing: MCSpacing.small) {
+                Button {
+                    MCPIntegrationActions.linkAgentSkill(locale: locale) { exportMessage = $0 }
+                } label: {
+                    Label("settings.mcp.linkSkill", systemImage: "link")
+                }
+                Button {
+                    MCPIntegrationActions.exportAgentPlugin(locale: locale) { exportMessage = $0 }
+                } label: {
+                    Label("settings.mcp.exportPlugin", systemImage: "square.and.arrow.up")
+                }
+            }
+        }
+        .buttonStyle(.mcSecondary)
     }
 
-    private func skillsDirectoryURL() -> URL {
+    private func scheduleReset(flag: Binding<Bool>, task: Binding<Task<Void, Never>?>) {
+        task.wrappedValue?.cancel()
+        flag.wrappedValue = true
+        task.wrappedValue = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            flag.wrappedValue = false
+        }
+    }
+}
+
+@MainActor
+enum MCPIntegrationActions {
+    static func cliPath() -> String {
+        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/macover-mcp")
+        return FileManager.default.fileExists(atPath: bundled.path)
+            ? bundled.path
+            : "/Applications/MacOver.app/Contents/MacOS/macover-mcp"
+    }
+
+    static func skillsDirectoryURL() -> URL {
         MCPAgentSkillLinker.resolveSkillsDirectory(in: Bundle.main.bundleURL)
     }
 
-    private func copyMCPConfigToPasteboard() {
-        let payload: [String: Any] = [
-            "mcpServers": [
-                "macover": [
-                    "command": mcpCliExecutablePath(),
-                    "args": []
-                ]
-            ]
-        ]
-        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
-           let json = String(bytes: data, encoding: .utf8) {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(json, forType: .string)
-            copyFeedbackResetTask?.cancel()
-            copiedConfig = true
-            copyFeedbackResetTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard !Task.isCancelled else { return }
-                copiedConfig = false
-            }
-        }
+    static func copyMCPConfig() {
+        let payload: [String: Any] = ["mcpServers": ["macover": ["command": cliPath(), "args": [String]()]]]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+              let json = String(bytes: data, encoding: .utf8) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(json, forType: .string)
     }
 
-    private func copySkillPromptToPasteboard() {
+    static func copySkillPrompt() {
         let prompt = MCPAgentSkillLinker.installPrompt(skillsDirectoryPath: skillsDirectoryURL().path)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(prompt, forType: .string)
-        skillPromptResetTask?.cancel()
-        copiedSkillPrompt = true
-        skillPromptResetTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled else { return }
-            copiedSkillPrompt = false
-        }
     }
 
-    private func linkAgentSkill() {
+    static func linkAgentSkill(locale: Locale, onStatus: @escaping @MainActor (String) -> Void) {
         let skillsDir = skillsDirectoryURL()
         let skillEntry = skillsDir
             .appendingPathComponent(MCPAgentSkillLinker.defaultSkillName, isDirectory: true)
             .appendingPathComponent("SKILL.md")
         guard FileManager.default.fileExists(atPath: skillEntry.path) else {
-            exportMessage = MCLocalizer.localized("settings.mcp.skillsMissing", locale: locale)
+            onStatus(MCLocalizer.localized("settings.mcp.skillsMissing", locale: locale))
             return
         }
-
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.showsHiddenFiles = true
-        panel.message = MCLocalizer.localized("settings.mcp.linkSkillPanelMessage", locale: locale)
-        panel.begin { response in
-            guard response == .OK, let targetDir = panel.url else { return }
-            let bundleURL = Bundle.main.bundleURL
+        let config = MCFilePanels.OpenConfig(
+            message: MCLocalizer.localized("settings.mcp.linkSkillPanelMessage", locale: locale),
+            canChooseFiles: false,
+            canChooseDirectories: true,
+            canCreateDirectories: true,
+            showsHiddenFiles: true
+        )
+        let bundleURL = Bundle.main.bundleURL
+        MCFilePanels.openSingle(config) { targetDir in
             Task {
                 do {
                     let linkURL = try await Task.detached(priority: .userInitiated) {
@@ -303,38 +307,31 @@ struct MCPSettingsView: View {
                         .appendingPathComponent(MCPAgentSkillLinker.defaultSkillName, isDirectory: true)
                         .standardizedFileURL
                         .path
-                    exportMessage = String(
+                    let msg = String(
                         format: MCLocalizer.localized("settings.mcp.skillLinkedFormat", locale: locale),
                         linkURL.path,
                         sourcePath
                     )
+                    await MainActor.run { onStatus(msg) }
                 } catch {
-                    exportMessage = error.localizedDescription
+                    await MainActor.run { onStatus(error.localizedDescription) }
                 }
             }
         }
     }
 
-    private func exportAgentPlugin() {
+    static func exportAgentPlugin(locale: Locale, onStatus: @escaping @MainActor (String) -> Void) {
         guard let sourceDir = Bundle.main.resourceURL?
             .appendingPathComponent("AgentPlugin", isDirectory: true)
             .appendingPathComponent("macover-cover-use", isDirectory: true),
               FileManager.default.fileExists(atPath: sourceDir.path) else {
-            exportMessage = NSLocalizedString(
-                "settings.mcp.exportPluginMissing",
-                value: "Built-in agent plugin directory not found in MacOver.app Resources.",
-                comment: ""
-            )
+            onStatus(MCLocalizer.localized("settings.mcp.exportPluginMissing", locale: locale))
             return
         }
-
-        let executablePath = mcpCliExecutablePath()
-        let panel = NSSavePanel()
-        panel.canCreateDirectories = true
-        panel.nameFieldStringValue = "macover-cover-use"
-        panel.begin { response in
-            guard response == .OK, let destination = panel.url else { return }
-            let bundleURL = Bundle.main.bundleURL
+        let executablePath = cliPath()
+        let bundleURL = Bundle.main.bundleURL
+        let config = MCFilePanels.SaveConfig(nameFieldStringValue: "macover-cover-use")
+        MCFilePanels.save(config) { destination in
             Task {
                 do {
                     try await Task.detached(priority: .userInitiated) {
@@ -345,9 +342,9 @@ struct MCPSettingsView: View {
                             protectedBundleURL: bundleURL
                         )
                     }.value
-                    exportMessage = destination.path
+                    await MainActor.run { onStatus(destination.path) }
                 } catch {
-                    exportMessage = error.localizedDescription
+                    await MainActor.run { onStatus(error.localizedDescription) }
                 }
             }
         }

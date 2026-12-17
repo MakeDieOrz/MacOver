@@ -24,12 +24,7 @@ enum MCPExtensionUIHelper {
         store: MCPExtensionStore,
         onComplete: @escaping (Result<MCPAppExtensionManifest, Error>) -> Void
     ) {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.json]
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
+        MCFilePanels.openSingle(MCFilePanels.OpenConfig(allowedContentTypes: [.json])) { url in
             Task { @MainActor in
                 do {
                     let imported = try store.importPackage(from: url, targetBundleID: bundleID)
@@ -46,12 +41,11 @@ enum MCPExtensionUIHelper {
         store: MCPExtensionStore,
         onComplete: @escaping (Result<URL, Error>) -> Void
     ) {
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.json]
-        panel.canCreateDirectories = true
-        panel.nameFieldStringValue = "\(bundleID).macoverext.json"
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
+        let config = MCFilePanels.SaveConfig(
+            nameFieldStringValue: "\(bundleID).macoverext.json",
+            allowedContentTypes: [.json]
+        )
+        MCFilePanels.save(config) { url in
             Task { @MainActor in
                 do {
                     try store.exportPackage(for: bundleID, to: url)

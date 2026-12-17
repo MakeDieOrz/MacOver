@@ -335,25 +335,15 @@ struct StudioQuickControls: View {
     private var isStrict: Bool { settings.settings.strictEmulationMode }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        MCDividedColumn {
             MCToggleRow(titleKey: "settings.toggle.km", isOn: $settings.settings.keymapping)
-            MCRowDivider()
             MCToggleRow(titleKey: "settings.playChain.enable", isOn: $settings.settings.playChain)
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "settings.toggle.jbBypass",
-                isOn: Binding(
-                    get: { settings.settings.effectiveBypass },
-                    set: { newValue in
-                        guard !isStrict else { return }
-                        settings.settings.bypass = newValue
-                    }
-                ),
+                isOn: settings.lockedBinding(\.bypass, effective: \.effectiveBypass, isLocked: isStrict),
                 isLocked: isStrict
             )
-            MCRowDivider()
             MCToggleRow(titleKey: "settings.network.enable", isOn: $settings.settings.enableNetworkRules)
-            MCRowDivider()
             MCToggleRow(titleKey: "settings.toggle.disableDisplaySleep", isOn: $settings.settings.disableTimeout)
         }
         .disabled(!app.hasPlayToolsCached)

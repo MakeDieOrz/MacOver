@@ -119,10 +119,7 @@ final class RunningAppsMonitor {
                     return false
                 }
             }
-            var pathBuf = [CChar](repeating: 0, count: 4096)
-            let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
-            if pathLen > 0 {
-                let execPath = String(cString: pathBuf)
+            if let execPath = LoopbackPeerIdentity.executablePath(for: pid) {
                 let canonicalPrefix = expectedCanonical.hasSuffix("/") ? expectedCanonical : expectedCanonical + "/"
                 let rawPrefix = expectedBundlePath.hasSuffix("/") ? expectedBundlePath : expectedBundlePath + "/"
                 if !execPath.hasPrefix(canonicalPrefix) && !execPath.hasPrefix(rawPrefix) {
@@ -218,75 +215,24 @@ final class RunningAppsMonitor {
         let wsCenter = NSWorkspace.shared.notificationCenter
         let mainQueue = OperationQueue.main
 
-        workspaceObservers.append(
-            wsCenter.addObserver(
-                forName: NSWorkspace.willLaunchApplicationNotification,
-                object: nil,
-                queue: mainQueue
-            ) { [weak self] notification in
-                let running = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                Task { @MainActor [weak self] in
-                    guard let self, let running else { return }
-                    self.handleWillLaunch(running)
+        let workspaceHandlers: [(Notification.Name, @MainActor (RunningAppsMonitor, NSRunningApplication) -> Void)] = [
+            (NSWorkspace.willLaunchApplicationNotification, { $0.handleWillLaunch($1) }),
+            (NSWorkspace.didLaunchApplicationNotification, { $0.handleDidLaunch($1) }),
+            (NSWorkspace.didActivateApplicationNotification, { $0.handleDidActivate($1) }),
+            (NSWorkspace.didDeactivateApplicationNotification, { $0.handleDidDeactivate($1) }),
+            (NSWorkspace.didTerminateApplicationNotification, { $0.handleDidTerminate($1) })
+        ]
+        for (name, handler) in workspaceHandlers {
+            workspaceObservers.append(
+                wsCenter.addObserver(forName: name, object: nil, queue: mainQueue) { [weak self] notification in
+                    let running = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                    Task { @MainActor [weak self] in
+                        guard let self, let running else { return }
+                        handler(self, running)
+                    }
                 }
-            }
-        )
-
-        workspaceObservers.append(
-            wsCenter.addObserver(
-                forName: NSWorkspace.didLaunchApplicationNotification,
-                object: nil,
-                queue: mainQueue
-            ) { [weak self] notification in
-                let running = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                Task { @MainActor [weak self] in
-                    guard let self, let running else { return }
-                    self.handleDidLaunch(running)
-                }
-            }
-        )
-
-        workspaceObservers.append(
-            wsCenter.addObserver(
-                forName: NSWorkspace.didActivateApplicationNotification,
-                object: nil,
-                queue: mainQueue
-            ) { [weak self] notification in
-                let running = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                Task { @MainActor [weak self] in
-                    guard let self, let running else { return }
-                    self.handleDidActivate(running)
-                }
-            }
-        )
-
-        workspaceObservers.append(
-            wsCenter.addObserver(
-                forName: NSWorkspace.didDeactivateApplicationNotification,
-                object: nil,
-                queue: mainQueue
-            ) { [weak self] notification in
-                let running = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                Task { @MainActor [weak self] in
-                    guard let self, let running else { return }
-                    self.handleDidDeactivate(running)
-                }
-            }
-        )
-
-        workspaceObservers.append(
-            wsCenter.addObserver(
-                forName: NSWorkspace.didTerminateApplicationNotification,
-                object: nil,
-                queue: mainQueue
-            ) { [weak self] notification in
-                let running = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                Task { @MainActor [weak self] in
-                    guard let self, let running else { return }
-                    self.handleDidTerminate(running)
-                }
-            }
-        )
+            )
+        }
 
         appObservers.append(
             NotificationCenter.default.addObserver(

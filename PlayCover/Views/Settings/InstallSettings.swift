@@ -21,17 +21,14 @@ struct InstallSettings: View {
                 .pickerStyle(.menu)
                 .frame(maxWidth: 200)
             }
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "preferences.toggle.showAppStorePopup",
                 isOn: $installPreferences.showAppStorePopup
             )
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "preferences.toggle.showInstallPopup",
                 isOn: $installPreferences.showInstallPopup
             )
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "preferences.toggle.alwaysInstallPlayTools",
                 isOn: $installPreferences.alwaysInstallPlayTools,

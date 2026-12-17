@@ -8,117 +8,6 @@ import Synchronization
 import Testing
 @testable import PlayCover
 
-private final class MockContainerMCPDaemon: MCVPhoneDaemonControlling, @unchecked Sendable {
-    private let lock = Mutex<[(String, [String: MCJSONValue]?)]>([])
-
-    var recordedRPCs: [(String, [String: MCJSONValue]?)] {
-        lock.withLock { $0 }
-    }
-
-    func healthStatus() async throws -> MCVPhoneHealthStatus {
-        MCVPhoneHealthStatus(name: "vphoned", apiVersion: 1, status: "ok")
-    }
-
-    func health() async throws -> Bool { true }
-    func methodsList() async throws -> Set<String> { ["ui.tree", "input.tap", "screen.screenshot"] }
-
-    func rpc(method: String, params: [String: MCJSONValue]?) async throws -> MCJSONValue {
-        lock.withLock { $0.append((method, params)) }
-        switch method {
-        case "device.screen":
-            return .object(["point_width": .number(400), "point_height": .number(800)])
-        case "ui.tree":
-            return .object([
-                "elements": .array([
-                    .object([
-                        "id": .string("play-btn"),
-                        "role": .string("AXButton"),
-                        "label": .string("Play"),
-                        "frame": .object([
-                            "x": .number(100), "y": .number(300),
-                            "width": .number(200), "height": .number(60)
-                        ])
-                    ])
-                ])
-            ])
-        case "screen.screenshot":
-            return .object([
-                "base64": .string("AAAA"),
-                "mime_type": .string("image/jpeg"),
-                "width": .integer(800),
-                "height": .integer(1600),
-                "point_width": .number(400),
-                "point_height": .number(800),
-                "coordinate_scale": .number(2)
-            ])
-        default:
-            return .object(["ok": .bool(true)])
-        }
-    }
-
-    func appsList(filter: String?) async throws -> [MCGuestAppInfo] { [] }
-    func appsRefresh(directory: String?) async throws -> MCJSONValue { .object([:]) }
-    func appInstall(localIPAURL: URL) async throws -> MCJSONValue { .object([:]) }
-    func appLaunch(bundleID: String) async throws {}
-    func appTerminate(bundleID: String) async throws {}
-    func appUninstall(bundleID: String) async throws -> MCJSONValue { .object([:]) }
-    func appInfo(bundleID: String) async throws -> MCJSONValue { .object([:]) }
-    func foregroundApp() async throws -> MCJSONValue { .object(["bundle_id": .string("com.example.vapp")]) }
-    func uploadFile(localURL: URL, guestPath: String, mode: String?) async throws {}
-    func downloadFile(guestPath: String, localURL: URL) async throws {}
-    func spawnProcess(executable: String, arguments: [String], timeoutMs: Int?) async throws -> MCJSONValue {
-        .object([:])
-    }
-    func evalScript(source: String, timeoutMs: Int?) async throws -> MCJSONValue { .object([:]) }
-    func settingGet(domain: String, key: String?) async throws -> MCJSONValue { .object([:]) }
-    func settingSet(domain: String, key: String, value: MCJSONValue, type: String?) async throws -> MCJSONValue {
-        .object([:])
-    }
-    func settingDelete(domain: String, key: String) async throws -> MCJSONValue { .object([:]) }
-    func installCA(pemData: Data, admin: Bool) async throws {}
-    func listCAs() async throws -> MCJSONValue { .array([]) }
-    func removeCA(sha256: String) async throws {}
-    func syslog(seconds: Int) async throws -> String { "com.example.vapp[123]: ready\nother: ignore" }
-    func crashes(bundleID: String?) async throws -> MCJSONValue { .array([.string("crash1.ips")]) }
-    func crashContent(path: String) async throws -> MCJSONValue { .object([:]) }
-}
-
-private final class MockContainerMCPDriver: MCContainerBackendDriver, @unchecked Sendable {
-    let driverName = "mock"
-    let vphoneRootURL: URL
-    let daemon = MockContainerMCPDaemon()
-    let stopDelaySeconds: Double
-
-    init(vphoneRootURL: URL, stopDelaySeconds: Double = 0) {
-        self.vphoneRootURL = vphoneRootURL
-        self.stopDelaySeconds = stopDelaySeconds
-    }
-
-    func socketPath(forVMNamed vmName: String) -> String {
-        vphoneRootURL.appendingPathComponent("machines/\(vmName)/vphone.sock").path
-    }
-    func prepareBaseVM(_ request: MCPrepareBaseVMRequest) async throws {}
-    func cloneVM(sourceVMName: String, targetVMName: String, newIdentity: Bool) async throws {}
-    func launchVM(_ request: MCVMLaunchRequest) async throws {}
-    func stopVM(vmName: String) async throws {
-        if stopDelaySeconds > 0 {
-            try? await Task.sleep(nanoseconds: UInt64(stopDelaySeconds * 1_000_000_000))
-        }
-    }
-    func pauseVM(vmName: String) async throws {}
-    func resumeVM(vmName: String) async throws {}
-    func deleteVM(vmName: String) async throws {}
-    func rebaseVM(vmName: String, ontoBaseVMName: String) async throws {}
-    func snapshotCreate(vmName: String, snapshotName: String) async throws {}
-    func snapshotList(vmName: String) async throws -> [MCContainerSnapshotRecord] { [] }
-    func snapshotRevert(vmName: String, snapshotName: String) async throws {}
-    func snapshotDelete(vmName: String, snapshotName: String) async throws {}
-    func exportVM(vmName: String, outputArchiveURL: URL, maxCompression: Bool) async throws {}
-    func importVM(archiveURL: URL, targetVMName: String) async throws {}
-    func daemonClient(port: UInt16, token: String) throws -> any MCVPhoneDaemonControlling { daemon }
-    func socketClient() -> any MCVPhoneSocketControlling { MCVPhoneSocketClient() }
-}
-
 @Suite
 struct LaunchGuardsTests {
     @Test
@@ -1027,7 +916,7 @@ struct LaunchGuardsTests {
             homeDirectory: tmpDir,
             systemLaunchpadBundlesDirectory: tmpDir.appendingPathComponent("empty", isDirectory: true)
         )
-        let driver = MockContainerMCPDriver(vphoneRootURL: vphoneRoot)
+        let driver = TestVPhoneBackendDriverStub.mockContainerMCP(vphoneRootURL: vphoneRoot)
         let manager = MCContainerManager(
             toolchain: toolchain,
             store: store,
@@ -1319,7 +1208,7 @@ struct LaunchGuardsTests {
             homeDirectory: tmpDir,
             systemLaunchpadBundlesDirectory: tmpDir.appendingPathComponent("empty", isDirectory: true)
         )
-        let driver = MockContainerMCPDriver(vphoneRootURL: vphoneRoot, stopDelaySeconds: 60)
+        let driver = TestVPhoneBackendDriverStub.mockContainerMCP(vphoneRootURL: vphoneRoot, stopDelaySeconds: 60)
         let manager = MCContainerManager(
             toolchain: toolchain,
             store: store,

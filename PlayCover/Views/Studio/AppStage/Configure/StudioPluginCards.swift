@@ -57,7 +57,6 @@ struct StudioPluginCards: View {
             MCSettingRow("settings.info.playTools") {
                 MCStatusPill(hasPlayTools ? "button.Yes" : "button.No", tone: hasPlayTools ? .positive : .caution)
             }
-            MCRowDivider()
             HStack {
                 Spacer(minLength: 0)
                 Button {
@@ -104,7 +103,6 @@ struct StudioPluginCards: View {
                         .accessibilityLabel(Text(verbatim: dylib.lastPathComponent))
                     }
                     .padding(.vertical, MCSpacing.xSmall)
-                    MCRowDivider()
                 }
             }
             HStack {

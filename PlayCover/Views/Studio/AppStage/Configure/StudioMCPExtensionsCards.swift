@@ -41,44 +41,45 @@ struct StudioMCPExtensionsCards: View {
             systemImage: "sparkles.rectangle.stack",
             tone: commands.isEmpty ? .neutral : .info
         ) {
-            MCNoteRow("mcp.ext.guide.body")
+            VStack(alignment: .leading, spacing: 0) {
+                MCNoteRow("mcp.ext.guide.body")
 
-            HStack(spacing: MCSpacing.small) {
-                Button {
-                    MCPExtensionUIHelper.copyAuthoringPrompt(for: app, locale: locale)
-                    statusIsError = false
-                    statusMessage = MCLocalizer.localized("mcp.ext.promptCopiedToast", locale: locale)
-                } label: {
-                    Label("mcp.ext.copyPrompt", systemImage: "wand.and.stars")
-                }
-                .buttonStyle(.mcProminent)
+                HStack(spacing: MCSpacing.small) {
+                    Button {
+                        MCPExtensionUIHelper.copyAuthoringPrompt(for: app, locale: locale)
+                        statusIsError = false
+                        statusMessage = MCLocalizer.localized("mcp.ext.promptCopiedToast", locale: locale)
+                    } label: {
+                        Label("mcp.ext.copyPrompt", systemImage: "wand.and.stars")
+                    }
+                    .buttonStyle(.mcProminent)
 
-                Button {
-                    importManifest()
-                } label: {
-                    Label("mcp.ext.import", systemImage: "square.and.arrow.down")
-                }
-                .buttonStyle(.mcSecondary)
+                    Button {
+                        importManifest()
+                    } label: {
+                        Label("mcp.ext.import", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.mcSecondary)
 
-                Button {
-                    exportManifest()
-                } label: {
-                    Label("mcp.ext.export", systemImage: "square.and.arrow.up")
-                }
-                .buttonStyle(.mcSecondary)
-                .disabled(commands.isEmpty)
+                    Button {
+                        exportManifest()
+                    } label: {
+                        Label("mcp.ext.export", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.mcSecondary)
+                    .disabled(commands.isEmpty)
 
-                Button {
-                    showEditorSheet = true
-                } label: {
-                    Label("mcp.ext.editJSON", systemImage: "curlybraces")
+                    Button {
+                        showEditorSheet = true
+                    } label: {
+                        Label("mcp.ext.editJSON", systemImage: "curlybraces")
+                    }
+                    .buttonStyle(.mcSecondary)
                 }
-                .buttonStyle(.mcSecondary)
+                .padding(.top, MCSpacing.small)
             }
-            .padding(.top, MCSpacing.small)
 
             if let statusMessage, !statusMessage.isEmpty {
-                MCRowDivider()
                 MCNoteRow(verbatim: statusMessage, tone: statusIsError ? .critical : .positive)
             }
         }
@@ -92,10 +93,7 @@ struct StudioMCPExtensionsCards: View {
             if commands.isEmpty {
                 MCNoteRow("mcp.ext.commands.empty")
             } else {
-                ForEach(Array(commands.enumerated()), id: \.element.id) { index, cmd in
-                    if index > 0 {
-                        MCRowDivider()
-                    }
+                ForEach(commands) { cmd in
                     VStack(alignment: .leading, spacing: MCSpacing.xSmall) {
                         HStack(spacing: MCSpacing.small) {
                             Text(verbatim: cmd.title)

@@ -460,55 +460,26 @@ struct GitHubUpdateSheet: View {
 }
 
 private struct GitHubReleaseNotesMarkdownView: View {
-    private enum RenderedBlock {
-        case heading(level: Int, text: AttributedString)
-        case paragraph(AttributedString)
-        case bulletItem(indent: Int, text: AttributedString)
-        case orderedItem(indent: Int, ordinal: String, text: AttributedString)
-        case codeBlock(code: String)
-        case blockquote(AttributedString)
-        case divider
-    }
-
-    private let renderedBlocks: [RenderedBlock]
+    private let blocks: [(block: GitHubReleaseNotesBlock, styled: AttributedString)]
 
     init(markdown: String, releaseTag: String) {
-        let blocks = GitHubReleaseUpdateParser.parseMarkdownBlocks(from: markdown)
-        self.renderedBlocks = blocks.map { block in
+        self.blocks = GitHubReleaseUpdateParser.parseMarkdownBlocks(from: markdown).map { block in
             switch block {
             case let .heading(level, text):
-                return .heading(
-                    level: level,
-                    text: Self.styledInlineText(
-                        text,
-                        releaseTag: releaseTag,
-                        isCodeFontScaledForHeading: level <= 2
-                    )
-                )
-            case let .paragraph(text):
-                return .paragraph(Self.styledInlineText(text, releaseTag: releaseTag))
-            case let .bulletItem(indent, text):
-                return .bulletItem(indent: indent, text: Self.styledInlineText(text, releaseTag: releaseTag))
-            case let .orderedItem(indent, ordinal, text):
-                return .orderedItem(
-                    indent: indent,
-                    ordinal: ordinal,
-                    text: Self.styledInlineText(text, releaseTag: releaseTag)
-                )
-            case let .codeBlock(_, code):
-                return .codeBlock(code: code)
-            case let .blockquote(text):
-                return .blockquote(Self.styledInlineText(text, releaseTag: releaseTag))
-            case .divider:
-                return .divider
+                return (block, Self.styledInlineText(text, releaseTag: releaseTag, isHeading: level <= 2))
+            case let .paragraph(text), let .bulletItem(_, text),
+                 let .orderedItem(_, _, text), let .blockquote(text):
+                return (block, Self.styledInlineText(text, releaseTag: releaseTag))
+            case .codeBlock, .divider:
+                return (block, AttributedString())
             }
         }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: MCSpacing.small) {
-            ForEach(Array(renderedBlocks.enumerated()), id: \.offset) { index, block in
-                blockView(for: block, isFirst: index == 0)
+            ForEach(Array(blocks.enumerated()), id: \.offset) { index, item in
+                blockView(for: item.block, styled: item.styled, isFirst: index == 0)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -517,41 +488,26 @@ private struct GitHubReleaseNotesMarkdownView: View {
     }
 
     @ViewBuilder
-    private func blockView(for block: RenderedBlock, isFirst: Bool) -> some View {
+    private func blockView(for block: GitHubReleaseNotesBlock, styled: AttributedString, isFirst: Bool) -> some View {
         switch block {
-        case let .heading(level, text):
-            Text(text)
-                .font(headingFont(for: level))
+        case let .heading(level, _):
+            let headingFont: Font = level <= 2
+                ? .headline
+                : (level == 3 ? .subheadline.weight(.semibold) : .callout.weight(.semibold))
+            Text(styled)
+                .font(headingFont)
                 .padding(.top, isFirst ? 0 : MCSpacing.xxSmall)
                 .fixedSize(horizontal: false, vertical: true)
-        case let .paragraph(text):
-            Text(text)
+        case .paragraph:
+            Text(styled)
                 .font(.callout)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
-        case let .bulletItem(indent, text):
-            HStack(alignment: .firstTextBaseline, spacing: MCSpacing.xSmall) {
-                Text(verbatim: indent == 0 ? "•" : "◦")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                Text(text)
-                    .font(.callout)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.leading, CGFloat(min(indent, 4)) * 14)
-        case let .orderedItem(indent, ordinal, text):
-            HStack(alignment: .firstTextBaseline, spacing: MCSpacing.xSmall) {
-                Text(verbatim: "\(ordinal).")
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                Text(text)
-                    .font(.callout)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.leading, CGFloat(min(indent, 4)) * 14)
-        case let .codeBlock(code):
+        case let .bulletItem(indent, _):
+            listRow(prefix: indent == 0 ? "•" : "◦", indent: indent, styled: styled, monospaced: false)
+        case let .orderedItem(indent, ordinal, _):
+            listRow(prefix: "\(ordinal).", indent: indent, styled: styled, monospaced: true)
+        case let .codeBlock(_, code):
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(verbatim: code)
                     .font(MCTypography.captionMono)
@@ -559,55 +515,47 @@ private struct GitHubReleaseNotesMarkdownView: View {
             }
             .padding(MCSpacing.small)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                    .fill(Color.primary.opacity(0.06))
-            )
-        case let .blockquote(text):
+            .background(RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                .fill(Color.primary.opacity(0.06)))
+        case .blockquote:
             HStack(alignment: .top, spacing: MCSpacing.small) {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                     .fill(Color.accentColor.opacity(0.6))
                     .frame(width: 3)
-                Text(text)
+                Text(styled)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
         case .divider:
-            Divider()
-                .padding(.vertical, MCSpacing.xxSmall)
+            Divider().padding(.vertical, MCSpacing.xxSmall)
         }
     }
 
-    private func headingFont(for level: Int) -> Font {
-        if level <= 2 {
-            return .headline
+    private func listRow(prefix: String, indent: Int, styled: AttributedString, monospaced: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: MCSpacing.xSmall) {
+            Text(verbatim: prefix)
+                .font(monospaced ? .callout.monospacedDigit() : .callout)
+                .foregroundStyle(.secondary)
+            Text(styled)
+                .font(.callout)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        if level == 3 {
-            return .subheadline.weight(.semibold)
-        }
-        return .callout.weight(.semibold)
+        .padding(.leading, CGFloat(min(indent, 4)) * 14)
     }
 
     private static func styledInlineText(
-        _ raw: String,
-        releaseTag: String,
-        isCodeFontScaledForHeading: Bool = false
+        _ raw: String, releaseTag: String, isHeading: Bool = false
     ) -> AttributedString {
-        var attributed = GitHubReleaseUpdateParser.renderInlineMarkdown(
-            raw,
-            releaseTag: releaseTag
-        )
-        let codeFont = isCodeFontScaledForHeading
+        var attributed = GitHubReleaseUpdateParser.renderInlineMarkdown(raw, releaseTag: releaseTag)
+        let codeFont = isHeading
             ? Font.system(.headline, design: .monospaced)
             : Font.system(.callout, design: .monospaced)
-        let runs = Array(attributed.runs)
-        for run in runs {
-            if let intent = run.inlinePresentationIntent, intent.contains(.code) {
-                attributed[run.range].font = codeFont
-                attributed[run.range].backgroundColor = Color.primary.opacity(0.08)
-            }
+        for run in Array(attributed.runs) where run.inlinePresentationIntent?.contains(.code) == true {
+            attributed[run.range].font = codeFont
+            attributed[run.range].backgroundColor = Color.primary.opacity(0.08)
         }
         return attributed
     }

@@ -444,6 +444,50 @@ nonisolated final class Cacher: @unchecked Sendable {
         return mutableData as Data
     }
 
+    private static func findBestMatchingImage(
+        in rootURL: URL,
+        matching primaryIconName: String,
+        deep: Bool
+    ) -> (url: URL, maxDim: Int)? {
+        guard !primaryIconName.isEmpty else { return nil }
+        let candidates: [URL]
+        if deep {
+            guard let enumerator = FileManager.default.enumerator(
+                at: rootURL,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) else {
+                return nil
+            }
+            candidates = enumerator.compactMap { $0 as? URL }
+        } else {
+            candidates = (try? FileManager.default.contentsOfDirectory(
+                at: rootURL,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            )) ?? []
+        }
+
+        var bestURL: URL?
+        var bestDim = 0
+        for fileURL in candidates where fileURL.lastPathComponent.contains(primaryIconName) {
+            guard (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                continue
+            }
+            let dim = probeImageMaxDimension(at: fileURL)
+            if dim > bestDim {
+                bestDim = dim
+                bestURL = fileURL
+            }
+        }
+        return bestURL.map { ($0, bestDim) }
+    }
+
+    private static func loadDownsampledImage(at url: URL, maxPixelSize: Int = 128) -> CGImage? {
+        guard let rawData = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        return downsampleCGImage(from: rawData, maxPixelSize: maxPixelSize)
+    }
+
     private func resolveLocalIconCGImage(
         at url: URL,
         bundleIdentifier: String,
@@ -479,70 +523,22 @@ nonisolated final class Cacher: @unchecked Sendable {
             return diskCG
         }
 
-        var bestFileURL: URL?
-        var bestFileDim = 0
-        if let topEntries = try? FileManager.default.contentsOfDirectory(
-            at: url,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            for file in topEntries where !primaryIconName.isEmpty && file.lastPathComponent.contains(primaryIconName) {
-                if (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
-                    let dim = Self.probeImageMaxDimension(at: file)
-                    if dim > bestFileDim {
-                        bestFileDim = dim
-                        bestFileURL = file
-                    }
-                }
-            }
-        }
-
+        let topMatch = Self.findBestMatchingImage(in: url, matching: primaryIconName, deep: false)
         var chosenCG: CGImage?
-        if let bestFileURL, bestFileDim >= 128,
-           let rawData = try? Data(contentsOf: bestFileURL, options: .mappedIfSafe) {
-            chosenCG = Self.downsampleCGImage(from: rawData, maxPixelSize: 128)
+        if let topMatch, topMatch.maxDim >= 128 {
+            chosenCG = Self.loadDownsampledImage(at: topMatch.url)
         }
-
         if chosenCG == nil,
            let assetsExtractor = try? AssetsExtractor(appUrl: url),
-           let assetCG = assetsExtractor.extractBestIconCGImage(matching: primaryIconName, maxPixelSize: 128) {
-            let assetDim = max(assetCG.width, assetCG.height)
-            if assetDim >= bestFileDim {
-                chosenCG = assetCG
-            }
+           let assetCG = assetsExtractor.extractBestIconCGImage(matching: primaryIconName, maxPixelSize: 128),
+           max(assetCG.width, assetCG.height) >= (topMatch?.maxDim ?? 0) {
+            chosenCG = assetCG
         }
-
-        if chosenCG == nil, let bestFileURL,
-           let rawData = try? Data(contentsOf: bestFileURL, options: .mappedIfSafe) {
-            chosenCG = Self.downsampleCGImage(from: rawData, maxPixelSize: 128)
+        if chosenCG == nil, let topMatch {
+            chosenCG = Self.loadDownsampledImage(at: topMatch.url)
         }
-
-        if chosenCG == nil, !primaryIconName.isEmpty {
-            var bestDeepURL: URL?
-            var bestDeepDim = 0
-            if let enumerator = FileManager.default.enumerator(
-                at: url,
-                includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) {
-                for case let fileURL as URL in enumerator {
-                    guard fileURL.lastPathComponent.contains(primaryIconName) else {
-                        continue
-                    }
-                    guard (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
-                        continue
-                    }
-                    let dim = Self.probeImageMaxDimension(at: fileURL)
-                    if dim > bestDeepDim {
-                        bestDeepDim = dim
-                        bestDeepURL = fileURL
-                    }
-                }
-            }
-            if let deepURL = bestDeepURL,
-               let rawData = try? Data(contentsOf: deepURL, options: .mappedIfSafe) {
-                chosenCG = Self.downsampleCGImage(from: rawData, maxPixelSize: 128)
-            }
+        if chosenCG == nil, let deepMatch = Self.findBestMatchingImage(in: url, matching: primaryIconName, deep: true) {
+            chosenCG = Self.loadDownsampledImage(at: deepMatch.url)
         }
 
         if let chosenCG {

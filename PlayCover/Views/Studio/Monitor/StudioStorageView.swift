@@ -78,7 +78,12 @@ struct StudioStorageView: View {
 
     private func overviewCard(_ breakdown: AppStorageBreakdown) -> some View {
         let buckets = StudioStorageModel.buckets(breakdown)
-        return MCSettingCard(titleKey: "studio.inspector.storage.title", systemImage: "internaldrive", tone: .info) {
+        return MCSettingCard(
+            titleKey: "studio.inspector.storage.title",
+            systemImage: "internaldrive",
+            tone: .info,
+            showsDividers: false
+        ) {
             HStack(alignment: .firstTextBaseline) {
                 Text(verbatim: MCTelemetryFormatter.fileBytes(breakdown.totalBytes))
                     .font(MCTypography.metricHero)
@@ -112,8 +117,7 @@ struct StudioStorageView: View {
     private func detailCard(_ breakdown: AppStorageBreakdown) -> some View {
         let buckets = StudioStorageModel.buckets(breakdown)
         return MCSettingCard(titleKey: "studio.storage.buckets", systemImage: "chart.pie") {
-            ForEach(Array(buckets.enumerated()), id: \.element.id) { index, bucket in
-                if index > 0 { MCRowDivider() }
+            ForEach(buckets) { bucket in
                 MCSettingRow(bucket.titleKey) {
                     HStack(spacing: MCSpacing.small) {
                         Text(verbatim: String(
@@ -128,7 +132,6 @@ struct StudioStorageView: View {
                     }
                 }
             }
-            MCRowDivider()
             MCSettingRow("studio.storage.metalCache") {
                 Text(verbatim: MCTelemetryFormatter.fileBytes(breakdown.metalShaderCacheBytes))
                     .font(MCTypography.tabularStrong)

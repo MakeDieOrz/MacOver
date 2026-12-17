@@ -107,34 +107,10 @@ struct StudioSourceManagerPopover: View {
                     .font(MCTypography.caption)
                     .foregroundStyle(.secondary)
             }
-        case .valid:
-            MCStatusPill(
-                "preferences.popover.valid",
-                tone: .positive,
-                systemImage: "checkmark.circle.fill",
-                compact: true
-            )
-        case .duplicate:
-            MCStatusPill(
-                "preferences.popover.duplicate",
-                tone: .caution,
-                systemImage: "exclamationmark.triangle.fill",
-                compact: true
-            )
-        case .badurl:
-            MCStatusPill(
-                "preferences.popover.badurl",
-                tone: .critical,
-                systemImage: "xmark.circle.fill",
-                compact: true
-            )
-        case .badjson:
-            MCStatusPill(
-                "preferences.popover.badjson",
-                tone: .critical,
-                systemImage: "xmark.circle.fill",
-                compact: true
-            )
+        default:
+            if let key = validation.titleKey {
+                MCStatusPill(key, tone: validation.tone, systemImage: validation.systemImage, compact: true)
+            }
         }
     }
 
@@ -190,65 +166,23 @@ struct StudioSourceManagerPopover: View {
 
     @ViewBuilder
     private func statusBadge(_ status: SourceValidation) -> some View {
-        switch status {
-        case .valid:
-            MCStatusPill("preferences.popover.valid", tone: .positive, compact: true)
-        case .checking:
-            MCStatusPill("studio.readiness.checking", tone: .neutral, compact: true)
-        case .badurl:
-            MCStatusPill("preferences.popover.badurl", tone: .critical, compact: true)
-        case .badjson:
-            MCStatusPill("preferences.popover.badjson", tone: .critical, compact: true)
-        case .duplicate:
-            MCStatusPill("preferences.popover.duplicate", tone: .caution, compact: true)
-        case .empty:
-            EmptyView()
+        if let key = status.titleKey {
+            MCStatusPill(
+                status == .checking ? "studio.readiness.checking" : key,
+                tone: status.tone,
+                compact: true
+            )
         }
     }
 
     private func validate(_ source: String) {
-        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            validatedURL = nil
-            validation = .empty
-            return
-        }
-        guard let url = StoreVM.normalizeSourceURL(trimmed) else {
-            validatedURL = nil
-            validation = .badurl
-            return
-        }
-        validatedURL = url
-        let normalized = url.absoluteString
-        let exists = storeVM.sourcesList.contains { existing in
-            existing.source == normalized || StoreVM.normalizeSourceURL(existing.source)?.absoluteString == normalized
-        }
-        if exists {
-            validation = .duplicate
-            return
-        }
-        guard !ProcessInfo.isRunningUnitTests else {
-            validation = .valid
-            return
-        }
-        validation = .checking
-        let existingSources = storeVM.sourcesList.map(\.source)
-        checkTask = Task {
-            try? await Task.sleep(for: .milliseconds(200))
-            guard !Task.isCancelled else { return }
-            let (_, result) = await StoreVM.fetchAndValidateSource(url: url)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                if result == .valid {
-                    let duplicate = existingSources.contains { existing in
-                        existing == normalized
-                            || StoreVM.normalizeSourceURL(existing)?.absoluteString == normalized
-                    }
-                    validation = duplicate ? .duplicate : .valid
-                } else {
-                    validation = result
-                }
-            }
+        checkTask = SourceFeedValidator.validate(
+            rawSource: source,
+            storeVM: storeVM,
+            skipNetworkInTests: true
+        ) { url, state in
+            validatedURL = url
+            validation = state
         }
     }
 }

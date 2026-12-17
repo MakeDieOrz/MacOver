@@ -301,7 +301,6 @@ struct MCContainerWorkspaceView: View {
             }
             .padding(.bottom, MCSpacing.small)
 
-            MCRowDivider()
             MCSettingRow("containers.field.image") {
                 Text(verbatim: container.imageReference)
                     .font(MCTypography.captionMono)
@@ -309,14 +308,12 @@ struct MCContainerWorkspaceView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-            MCRowDivider()
             MCSettingRow("containers.field.resources") {
                 Text(verbatim: "\(container.cpu) vCPU, \(container.memoryMB) MB, \(container.diskGB) GB")
                     .font(MCTypography.tabular)
                     .foregroundStyle(.secondary)
             }
             if let port = container.apiPort {
-                MCRowDivider()
                 MCSettingRow("containers.field.apiEndpoint") {
                     Text(verbatim: "127.0.0.1:\(port)")
                         .font(MCTypography.captionMono)
@@ -325,7 +322,6 @@ struct MCContainerWorkspaceView: View {
             }
             let installedApps = runtime.installedApps.filter { $0.containerID == container.id }
             if !installedApps.isEmpty {
-                MCRowDivider()
                 MCSettingRow("containers.detail.apps") {
                     Text(verbatim: "\(installedApps.map(\.name).joined(separator: ", ")) (\(installedApps.count))")
                         .font(.caption)
@@ -334,7 +330,6 @@ struct MCContainerWorkspaceView: View {
                         .truncationMode(.middle)
                 }
             }
-            MCRowDivider()
             containerActionBar(container)
                 .padding(.top, MCSpacing.small)
         }
@@ -460,7 +455,6 @@ struct MCContainerWorkspaceView: View {
             .padding(.bottom, MCSpacing.small)
 
             if let entry = image.entrypointApp, !entry.isEmpty {
-                MCRowDivider()
                 MCSettingRow("containers.field.entrypoint") {
                     Text(verbatim: entry)
                         .font(MCTypography.captionMono)
@@ -468,14 +462,12 @@ struct MCContainerWorkspaceView: View {
                 }
             }
 
-            MCRowDivider()
             MCSettingRow("containers.field.resources") {
                 Text(verbatim: "\(image.defaultCPU) vCPU, \(image.defaultMemoryMB) MB, \(image.defaultDiskGB) GB")
                     .font(MCTypography.tabular)
                     .foregroundStyle(.secondary)
             }
 
-            MCRowDivider()
             HStack(spacing: MCSpacing.small) {
                 Button("containers.action.runContainer") {
                     presetImageForCreate = image.references.first ?? image.shortID
@@ -538,8 +530,6 @@ struct MCContainerWorkspaceView: View {
                         systemImage: "internaldrive"
                     )
                 ])
-                MCRowDivider()
-                    .padding(.top, MCSpacing.small)
                 MCSettingRow("runtime.preflight.vphoneRoot") {
                     Text(verbatim: report?.vphoneRootPath ?? "~/.vphone")
                         .font(MCTypography.captionMono)
@@ -577,7 +567,6 @@ struct MCContainerWorkspaceView: View {
                     .truncationMode(.middle)
                 }
                 if let bundle = runtime.activeBundle {
-                    MCRowDivider()
                     MCSettingRow("containers.toolchain.sha256") {
                         Text(verbatim: String(bundle.cliSHA256.prefix(24)) + "...")
                             .font(MCTypography.captionMono)
@@ -612,7 +601,6 @@ struct MCContainerWorkspaceView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                MCRowDivider()
                 HStack(spacing: MCSpacing.small) {
                     Button("containers.cli.installSymlink") {
                         runtime.installCLISymlink()
@@ -630,12 +618,12 @@ struct MCContainerWorkspaceView: View {
     }
 
     private func chooseBundle() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.bundle, .unixExecutable]
-        if panel.runModal() == .OK, let url = panel.url {
+        let urls = MCFilePanels.openModal(MCFilePanels.OpenConfig(
+            allowedContentTypes: [.bundle, .unixExecutable],
+            canChooseFiles: true,
+            canChooseDirectories: true
+        ))
+        if let url = urls.first {
             Task { await runtime.selectBundle(at: url) }
         }
     }

@@ -171,7 +171,6 @@ private struct GeneralSettingsTab: View {
         MCMasonryLayout(minColumnWidth: 340, spacing: MCSpacing.large) {
             MCSettingCard(titleKey: "settings.general.appearance", systemImage: "macwindow") {
                 MCNoteRow("settings.general.glassNote", tone: .neutral, systemImage: "sparkles")
-                MCRowDivider()
                 MCToggleRow(titleKey: "settings.general.menuBarExtra", isOn: $showMenuBarExtra)
             }
 
@@ -195,7 +194,6 @@ private struct MCRuntimeSettingsTab: View {
                         .fontWeight(.medium)
                         .foregroundStyle(.green)
                 }
-                MCRowDivider()
                 MCSettingRow("runtime.preflight.researchGuests") {
                     if let report {
                         Text(LocalizedStringKey(report.researchGuestsAllowed ? "state.enabled" : "state.disabled"))
@@ -205,7 +203,6 @@ private struct MCRuntimeSettingsTab: View {
                         ProgressView().controlSize(.small)
                     }
                 }
-                MCRowDivider()
                 MCSettingRow("runtime.preflight.vphoneBundle") {
                     if let report {
                         Text(
@@ -220,7 +217,6 @@ private struct MCRuntimeSettingsTab: View {
                         ProgressView().controlSize(.small)
                     }
                 }
-                MCRowDivider()
                 HStack(spacing: MCSpacing.small) {
                     Button("runtime.preflight.openInspector") {
                         showPreflightInspector = true
@@ -258,12 +254,12 @@ private struct MCRuntimeSettingsTab: View {
     }
 
     private func chooseBundle() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.bundle, .unixExecutable]
-        if panel.runModal() == .OK, let url = panel.url {
+        let urls = MCFilePanels.openModal(MCFilePanels.OpenConfig(
+            allowedContentTypes: [.bundle, .unixExecutable],
+            canChooseFiles: true,
+            canChooseDirectories: true
+        ))
+        if let url = urls.first {
             Task {
                 await runtime.selectBundle(at: url)
                 let service = MCHostPreflightService()

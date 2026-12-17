@@ -182,25 +182,7 @@ nonisolated class Uninstaller {
             FileManager.default.delete(at: app.keymapping.baseKeymapURL)
         }
 
-        let savedEnableNet = app.settings.settings.enableNetworkRules
-        let savedMock200 = app.settings.settings.networkBlockMock200
-        let savedPatterns = app.settings.settings.blockedURLPatterns
-        let savedRewriteRules = app.settings.settings.networkRewriteRules
-        let savedProxyMode = app.settings.settings.networkProxyMode
-        let savedExtProto = app.settings.settings.externalProxyProtocol
-        let savedExtHost = app.settings.settings.externalProxyHost
-        let savedExtPort = app.settings.settings.externalProxyPort
-        let savedMitmPort = app.settings.settings.mitmPort
-        let savedCustomCerts = app.settings.settings.enableCustomCertificates
-        let savedMitmAllHosts = app.settings.settings.mitmAllHosts
-        let savedMitmHostPatterns = app.settings.settings.mitmHostPatterns
-        let savedMitmPinningBypass = app.settings.settings.mitmAllowPinningBypass
-        let savedHideProxy = app.settings.settings.hideProxyFromApp
-        let savedMitmCaptureBodies = app.settings.settings.mitmCaptureBodies
-        let hasConfiguredNetRules = savedEnableNet || !savedPatterns.isEmpty ||
-            !savedRewriteRules.isEmpty ||
-            savedProxyMode != "direct" || savedCustomCerts || !savedMitmHostPatterns.isEmpty
-
+        let savedSettings = app.settings.settings
         if removeNetRules {
             let certsStore = PerAppCertificateStore(
                 certificatesBaseURL: PlayTools.playCoverContainer.appendingPathComponent("Certificates"),
@@ -209,52 +191,16 @@ nonisolated class Uninstaller {
             certsStore.removeAllData(for: app.info.bundleIdentifier)
         }
 
-        if removeSettings && removeNetRules {
+        if removeSettings {
             app.settings.discardPendingWrites()
             FileManager.default.delete(at: app.settings.settingsUrl)
-        } else if removeSettings && !removeNetRules {
-            app.settings.discardPendingWrites()
-            FileManager.default.delete(at: app.settings.settingsUrl)
-            if hasConfiguredNetRules {
+            if !removeNetRules && savedSettings.hasConfiguredNetworkRules {
                 app.settings.reset()
-                app.settings.update {
-                    $0.enableNetworkRules = savedEnableNet
-                    $0.networkBlockMock200 = savedMock200
-                    $0.blockedURLPatterns = savedPatterns
-                    $0.networkRewriteRules = savedRewriteRules
-                    $0.networkProxyMode = savedProxyMode
-                    $0.externalProxyProtocol = savedExtProto
-                    $0.externalProxyHost = savedExtHost
-                    $0.externalProxyPort = savedExtPort
-                    $0.mitmPort = savedMitmPort
-                    $0.enableCustomCertificates = savedCustomCerts
-                    $0.mitmAllHosts = savedMitmAllHosts
-                    $0.mitmHostPatterns = savedMitmHostPatterns
-                    $0.mitmAllowPinningBypass = savedMitmPinningBypass
-                    $0.hideProxyFromApp = savedHideProxy
-                    $0.mitmCaptureBodies = savedMitmCaptureBodies
-                }
+                app.settings.update { $0.copyNetworkConfig(from: savedSettings) }
                 _ = app.settings.flush()
             }
-        } else if !removeSettings && removeNetRules {
-            app.settings.update {
-                $0.enableNetworkRules = false
-                $0.networkBlockMock200 = true
-                $0.blockedURLPatterns = []
-                $0.networkRewriteRules = []
-                $0.networkProxyMode = "direct"
-                $0.externalProxyProtocol = "http"
-                $0.externalProxyHost = "127.0.0.1"
-                $0.externalProxyPort = 8888
-                $0.mitmPort = 0
-                $0.mitmRuntimePort = 0
-                $0.enableCustomCertificates = false
-                $0.mitmAllHosts = true
-                $0.mitmHostPatterns = []
-                $0.mitmAllowPinningBypass = false
-                $0.hideProxyFromApp = true
-                $0.mitmCaptureBodies = true
-            }
+        } else if removeNetRules {
+            app.settings.update { $0.resetNetworkConfig() }
             _ = app.settings.flush()
         }
 

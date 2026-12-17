@@ -204,6 +204,95 @@ struct StatusBadgeView: View {
 
 enum SourceValidation: Codable {
     case badjson, badurl, checking, duplicate, valid, empty
+
+    var titleKey: String? {
+        switch self {
+        case .badjson: "preferences.popover.badjson"
+        case .badurl: "preferences.popover.badurl"
+        case .checking: "preferences.popover.checking"
+        case .duplicate: "preferences.popover.duplicate"
+        case .valid: "preferences.popover.valid"
+        case .empty: nil
+        }
+    }
+
+    var systemImage: String? {
+        switch self {
+        case .badjson, .badurl: "xmark.circle.fill"
+        case .duplicate: "exclamationmark.triangle.fill"
+        case .valid: "checkmark.circle.fill"
+        case .checking, .empty: nil
+        }
+    }
+
+    var tone: MCTone {
+        switch self {
+        case .valid: .positive
+        case .duplicate: .caution
+        case .badurl, .badjson: .critical
+        case .checking, .empty: .neutral
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .valid: .green
+        case .duplicate: .orange
+        case .badurl, .badjson: .red
+        case .checking, .empty: .secondary
+        }
+    }
+}
+
+@MainActor
+enum SourceFeedValidator {
+    static func validate(
+        rawSource: String,
+        storeVM: StoreVM,
+        skipNetworkInTests: Bool,
+        onState: @escaping @MainActor (URL?, SourceValidation) -> Void
+    ) -> Task<Void, Never>? {
+        let trimmed = rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            onState(nil, .empty)
+            return nil
+        }
+        guard let url = StoreVM.normalizeSourceURL(trimmed) else {
+            onState(nil, .badurl)
+            return nil
+        }
+        let normalized = url.absoluteString
+        let exists = storeVM.sourcesList.contains { existing in
+            existing.source == normalized || StoreVM.normalizeSourceURL(existing.source)?.absoluteString == normalized
+        }
+        if exists {
+            onState(url, .duplicate)
+            return nil
+        }
+        if skipNetworkInTests && ProcessInfo.isRunningUnitTests {
+            onState(url, .valid)
+            return nil
+        }
+        onState(url, .checking)
+        let existingSources = storeVM.sourcesList.map(\.source)
+        return Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            let (_, result) = await StoreVM.fetchAndValidateSource(url: url)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if result == .valid {
+                    let duplicate = existingSources.contains { existing in
+                        existing == normalized
+                            || StoreVM.normalizeSourceURL(existing)?.absoluteString == normalized
+                    }
+                    onState(url, duplicate ? .duplicate : .valid)
+                } else {
+                    onState(url, result)
+                }
+            }
+        }
+    }
 }
 
 struct AddSourceView: View {
@@ -265,14 +354,8 @@ struct AddSourceView: View {
     @ViewBuilder
     private var validationStatusView: some View {
         switch sourceValidationState {
-        case .badjson:
-            Label("preferences.popover.badjson", systemImage: "xmark.circle.fill")
-                .font(.subheadline)
-                .foregroundStyle(.red)
-        case .badurl:
-            Label("preferences.popover.badurl", systemImage: "xmark.circle.fill")
-                .font(.subheadline)
-                .foregroundStyle(.red)
+        case .empty:
+            EmptyView()
         case .checking:
             HStack(spacing: 6) {
                 ProgressView()
@@ -281,65 +364,23 @@ struct AddSourceView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
-        case .duplicate:
-            Label("preferences.popover.duplicate", systemImage: "exclamationmark.triangle.fill")
-                .font(.subheadline)
-                .foregroundStyle(.orange)
-        case .empty:
-            EmptyView()
-        case .valid:
-            Label("preferences.popover.valid", systemImage: "checkmark.circle.fill")
-                .font(.subheadline)
-                .foregroundStyle(.green)
+        default:
+            if let key = sourceValidationState.titleKey, let icon = sourceValidationState.systemImage {
+                Label(LocalizedStringKey(key), systemImage: icon)
+                    .font(.subheadline)
+                    .foregroundStyle(sourceValidationState.color)
+            }
         }
     }
 
     func validateSource(_ source: String) {
-        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            newSourceURL = nil
-            sourceValidationState = .empty
-            return
-        }
-
-        guard let url = StoreVM.normalizeSourceURL(trimmed) else {
-            newSourceURL = nil
-            sourceValidationState = .badurl
-            return
-        }
-
-        newSourceURL = url
-
-        let normalized = url.absoluteString
-        let isAlreadyAdded = storeVM.sourcesList.contains { existing in
-            existing.source == normalized || StoreVM.normalizeSourceURL(existing.source)?.absoluteString == normalized
-        }
-        if isAlreadyAdded {
-            sourceValidationState = .duplicate
-            return
-        }
-
-        sourceValidationState = .checking
-        let existingSources = storeVM.sourcesList.map(\.source)
-
-        checkTask = Task {
-            try? await Task.sleep(for: .milliseconds(200))
-            guard !Task.isCancelled else { return }
-
-            let (_, validation) = await StoreVM.fetchAndValidateSource(url: url)
-            guard !Task.isCancelled else { return }
-
-            await MainActor.run {
-                if validation == .valid {
-                    let duplicate = existingSources.contains { existing in
-                        existing == normalized
-                            || StoreVM.normalizeSourceURL(existing)?.absoluteString == normalized
-                    }
-                    sourceValidationState = duplicate ? .duplicate : .valid
-                } else {
-                    sourceValidationState = validation
-                }
-            }
+        checkTask = SourceFeedValidator.validate(
+            rawSource: source,
+            storeVM: storeVM,
+            skipNetworkInTests: false
+        ) { url, state in
+            newSourceURL = url
+            sourceValidationState = state
         }
     }
 }

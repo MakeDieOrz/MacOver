@@ -10,82 +10,32 @@ import Testing
 @testable import PlayCover
 
 @MainActor
-private final class StudioTelemetryFixture {
-    private static let suiteName = "app.makedie.MacOverCoreTests.StudioTelemetryViews"
-
-    let defaults: UserDefaults
-    let deps: PlayCoverDependencies
-    let navState = AppNavigationState()
+private final class StudioTelemetryFixture: StudioBaseFixture {
     let app: PlayApp
     let bundleID = "app.makedie.studiotelemetry.demo"
     let trafficEntries: [MITMCaptureEntry]
-    private let tempDir: URL
 
     init() throws {
-        let defaults = try #require(UserDefaults(suiteName: Self.suiteName))
-        defaults.removePersistentDomain(forName: Self.suiteName)
-        self.defaults = defaults
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MacOverStudioTelemetry-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        tempDir = dir
-
-        let deps = PlayCoverDependencies(userDefaults: defaults, loadInitialData: false, configureDiagnostics: false)
-        deps.appIntegrity.integrityOff = false
-        deps.startupAlerts.activeAlert = nil
-        deps.keyCoverObservable.isKeyCoverUnlockingPromptShown = false
-        deps.toastVM.isShown = false
-        self.deps = deps
-
-        let appURL = dir.appendingPathComponent("telemetry.app", isDirectory: true)
-        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
-        let plist: [String: Any] = [
-            "CFBundleDisplayName": "Telemetry Arena",
-            "CFBundleName": "Telemetry Arena",
-            "CFBundleIdentifier": bundleID,
-            "CFBundleShortVersionString": "2.0.0",
-            "CFBundleExecutable": "telemetry",
-            "MinimumOSVersion": "17.0"
-        ]
-        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
-        try data.write(to: appURL.appendingPathComponent("Info.plist"))
-        app = PlayApp(appUrl: appURL, dependencies: deps)
+        let env = try Self.makeEnvironment(
+            suiteName: "app.makedie.MacOverCoreTests.StudioTelemetryViews",
+            tempPrefix: "MacOverStudioTelemetry"
+        )
+        app = try Self.makeApp(StudioAppSpec(
+            slug: "telemetry",
+            name: "Telemetry Arena",
+            bundleID: bundleID,
+            version: "2.0.0"
+        ), in: env.tempDir, deps: env.deps)
+        trafficEntries = Self.makeTraffic(bundleID: bundleID)
+        super.init(suiteName: env.suiteName, defaults: env.defaults, deps: env.deps, tempDir: env.tempDir)
+        trackApps([app])
         app.isRunning = true
         deps.appsVM.updatingApps = false
         deps.appsVM.apps = [app]
         deps.appsVM.applyFilter()
 
-        trafficEntries = Self.makeTraffic(bundleID: bundleID)
         populateTelemetry(into: deps.telemetryStore)
         populateMCP(into: deps.mcpCoordinator)
-    }
-
-    func cleanup() {
-        app.settings.flush()
-        let settingsURL = AppSettings.appSettingsDir
-            .appendingPathComponent(bundleID).appendingPathExtension("plist")
-        try? FileManager.default.removeItem(at: settingsURL)
-        try? FileManager.default.removeItem(at: Keymapping.keymappingDir.appendingPathComponent(bundleID))
-        try? FileManager.default.removeItem(at: tempDir)
-        defaults.removePersistentDomain(forName: Self.suiteName)
-    }
-
-    func inject<Content: View>(_ content: Content) -> some View {
-        content
-            .environment(deps).environment(deps.installVM)
-            .environment(deps.downloadVM).environment(deps.appsVM)
-            .environment(deps.storeVM).environment(deps.toastVM)
-            .environment(deps.appIntegrity).environment(deps.alertPresenter)
-            .environment(deps.startupAlerts).environment(deps.keyCoverObservable)
-            .environment(deps.keyCoverPreferences).environment(deps.installPreferences)
-            .environment(deps.uninstallPreferences).environment(deps.urlObservable)
-            .environment(deps.modifierKeyObserver).environment(deps.mitmCoordinator)
-            .environment(deps.mcpCoordinator)
-            .environment(deps.mcpPreferences)
-            .environment(deps.mcpExtensionStore)
-            .environment(deps.containerRuntime)
-            .environment(navState)
-            .environment(\.locale, Locale(identifier: "en"))
     }
 
     func moduleContext() -> MCWorkspaceModuleContext {
@@ -368,54 +318,6 @@ private final class StudioTelemetryFixture {
     }
 }
 
-@MainActor
-private enum StudioTelemetryRenderer {
-    static func render<Content: View>(
-        _ view: Content,
-        size: NSSize = NSSize(width: 960, height: 680),
-        appearance: NSAppearance.Name = .darkAqua
-    ) -> (width: Int, height: Int, uniqueColors: Int) {
-        let scheme: ColorScheme = appearance == .darkAqua ? .dark : .light
-        let controller = NSHostingController(rootView: view.preferredColorScheme(scheme))
-        let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.titled, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        window.isReleasedWhenClosed = false
-        window.appearance = NSAppearance(named: appearance)
-        window.contentViewController = controller
-        window.setContentSize(size)
-        window.orderBack(nil)
-        defer { window.close() }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
-        window.layoutIfNeeded()
-        window.displayIfNeeded()
-        guard let target = window.contentView?.superview ?? window.contentView,
-              let bitmap = target.bitmapImageRepForCachingDisplay(in: target.bounds) else {
-            return (0, 0, 0)
-        }
-        window.effectiveAppearance.performAsCurrentDrawingAppearance {
-            target.cacheDisplay(in: target.bounds, to: bitmap)
-        }
-        var colors = Set<UInt32>()
-        let stepX = max(1, bitmap.pixelsWide / 32)
-        let stepY = max(1, bitmap.pixelsHigh / 32)
-        for posY in stride(from: 0, to: bitmap.pixelsHigh, by: stepY) {
-            for posX in stride(from: 0, to: bitmap.pixelsWide, by: stepX) {
-                if let color = bitmap.colorAt(x: posX, y: posY)?.usingColorSpace(.sRGB) {
-                    let red = UInt32(min(max(color.redComponent, 0), 1) * 255)
-                    let green = UInt32(min(max(color.greenComponent, 0), 1) * 255)
-                    let blue = UInt32(min(max(color.blueComponent, 0), 1) * 255)
-                    colors.insert((red << 16) | (green << 8) | blue)
-                }
-            }
-        }
-        return (bitmap.pixelsWide, bitmap.pixelsHigh, colors.count)
-    }
-}
-
 extension PlayCoverGlobalHostScope {
 @Suite(.serialized)
 @MainActor
@@ -453,10 +355,9 @@ struct StudioTelemetryViewsTests {
 
         for (index, item) in views.enumerated() {
             let appearance: NSAppearance.Name = index.isMultiple(of: 2) ? .darkAqua : .aqua
-            let result = StudioTelemetryRenderer.render(
+            let result = StudioViewRenderer.render(
                 fixture.inject(item.1),
-                size: item.2,
-                appearance: appearance
+                spec: StudioRenderSpec(name: item.0, size: item.2, appearance: appearance, delay: 0.35)
             )
             #expect(result.width > 0, "Zero width for \(item.0)")
             #expect(result.height > 0, "Zero height for \(item.0)")

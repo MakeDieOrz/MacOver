@@ -25,7 +25,8 @@ struct StudioRunConsoleTab: View {
                 MCSettingCard(
                     titleKey: "studio.inspector.telemetry.title",
                     systemImage: "waveform.path.ecg",
-                    tone: .positive
+                    tone: .positive,
+                    showsDividers: false
                 ) {
                     StudioLiveStrip(app: app)
                     Button {
@@ -39,7 +40,11 @@ struct StudioRunConsoleTab: View {
                 MCSettingCard(titleKey: "inspector.quickControls", systemImage: "switch.2") {
                     StudioQuickControls(app: app, settings: settings)
                 }
-                MCSettingCard(titleKey: "preset.section", systemImage: "sparkles.rectangle.stack") {
+                MCSettingCard(
+                    titleKey: "preset.section",
+                    systemImage: "sparkles.rectangle.stack",
+                    showsDividers: false
+                ) {
                     StudioPresetGrid(settings: settings)
                         .disabled(!context.hasPlayTools.wrappedValue)
                     if settings.settings.strictEmulationMode {
@@ -54,7 +59,6 @@ struct StudioRunConsoleTab: View {
                 }
                 MCSettingCard(titleKey: "playapp.keymap", systemImage: "keyboard") {
                     StudioDefaultKeymapPicker(app: app)
-                    MCRowDivider()
                     Button("action.manageKeymaps") {
                         context.selectTab(StudioStageTabID.configure, StudioConfigureSection.input.rawValue)
                     }
@@ -92,13 +96,11 @@ struct StudioRunConsoleTab: View {
             }
             let snapshot = dependencies.telemetryStore.snapshot(for: app.info.bundleIdentifier)
             if let launchMs = snapshot?.lastLaunchDurationMs {
-                MCRowDivider()
                 MCSettingRow("studio.telemetry.launch") {
                     Text(verbatim: String(format: "%.0f ms", launchMs))
                         .font(MCTypography.tabularStrong)
                 }
             }
-            MCRowDivider()
             HStack(spacing: MCSpacing.small) {
                 Button {
                     Task {
@@ -129,13 +131,11 @@ struct StudioRunConsoleTab: View {
                 "settings.picker.iosDevice",
                 value: DeviceProfileOption.displayName(for: data.effectiveIOSDeviceModel)
             )
-            MCRowDivider()
             summaryRow(
                 "settings.picker.adaptiveRes",
                 value: "\(data.effectiveWindowWidth)×\(data.effectiveWindowHeight) · "
                     + String(format: "%.1f×", data.effectiveCustomScaler)
             )
-            MCRowDivider()
             summaryRow(
                 "display.frameRate.title",
                 value: MCLocalizer.localized(
@@ -143,9 +143,7 @@ struct StudioRunConsoleTab: View {
                     locale: locale
                 )
             )
-            MCRowDivider()
             summaryRow("device.reportedIOS.title", value: MCLocalizer.localized(reportedKey(data), locale: locale))
-            MCRowDivider()
             HStack(spacing: MCSpacing.small) {
                 Button("playapp.openCache") { app.openAppCache() }
                     .buttonStyle(.mcSecondary)

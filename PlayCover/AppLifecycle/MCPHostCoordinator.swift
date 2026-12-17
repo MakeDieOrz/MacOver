@@ -271,58 +271,50 @@ final class MCPHostCoordinator {
         case "macover_cli":
             return await handleCLITool(arguments)
         case "lumine_start":
-            return await handleLumineStartTool(arguments)
+            return await handleLumineTool(op: "start", args: arguments)
         case "lumine_stop":
-            return await handleLumineStopTool(arguments)
+            return await handleLumineTool(op: "stop", args: arguments)
         case "lumine_status":
-            return handleLumineStatusTool()
+            return await handleLumineTool(op: "status", args: arguments)
         default:
             return .text("Unknown tool: \(name)", isError: true)
         }
     }
 
-    private func handleLumineStartTool(_ args: [String: MCPJSONValue]) async -> MCPToolCallResult {
-        guard args.bool("confirmed") == true else {
-            return .text(
-                "Confirmation required: pass confirmed=true to start Lumine 2 autonomous control.",
-                isError: true
-            )
-        }
-        guard let bundleID = args.string("bundleID")?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !bundleID.isEmpty else {
-            return .text("Missing required 'bundleID' parameter.", isError: true)
-        }
-        if LumineAgentCoordinator.isVPhoneBundleIdentifier(bundleID) {
-            return .text(LumineCoordinatorError.vphoneNotSupported(bundleID).localizedDescription, isError: true)
+    private func handleLumineTool(op: String, args: [String: MCPJSONValue]) async -> MCPToolCallResult {
+        var validatedBundleID = ""
+        if op == "start" {
+            guard args.bool("confirmed") == true else {
+                return .text(
+                    "Confirmation required: pass confirmed=true to start Lumine 2 autonomous control.",
+                    isError: true
+                )
+            }
+            guard let bundleID = args.string("bundleID")?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !bundleID.isEmpty else {
+                return .text("Missing required 'bundleID' parameter.", isError: true)
+            }
+            if LumineAgentCoordinator.isVPhoneBundleIdentifier(bundleID) {
+                return .text(LumineCoordinatorError.vphoneNotSupported(bundleID).localizedDescription, isError: true)
+            }
+            validatedBundleID = bundleID
         }
         guard let lumine = dependencies?.lumineCoordinator else {
             return .text("Lumine coordinator is unavailable.", isError: true)
         }
-        do {
-            try await lumine.startSession(
-                bundleID: bundleID,
-                endpointID: args.string("endpointID"),
-                templateID: args.string("templateID"),
-                instruction: args.string("instruction")
-            )
-            return .json(.object(lumine.statusSnapshot()))
-        } catch {
-            return .text(error.localizedDescription, isError: true)
-        }
-    }
-
-    private func handleLumineStopTool(_ args: [String: MCPJSONValue]) async -> MCPToolCallResult {
-        guard let lumine = dependencies?.lumineCoordinator else {
-            return .text("Lumine coordinator is unavailable.", isError: true)
-        }
-        let reason = args.string("reason") ?? "Stopped via MCP"
-        await lumine.stopSession(reason: reason)
-        return .json(.object(lumine.statusSnapshot()))
-    }
-
-    private func handleLumineStatusTool() -> MCPToolCallResult {
-        guard let lumine = dependencies?.lumineCoordinator else {
-            return .text("Lumine coordinator is unavailable.", isError: true)
+        if op == "start" {
+            do {
+                try await lumine.startSession(
+                    bundleID: validatedBundleID,
+                    endpointID: args.string("endpointID"),
+                    templateID: args.string("templateID"),
+                    instruction: args.string("instruction")
+                )
+            } catch {
+                return .text(error.localizedDescription, isError: true)
+            }
+        } else if op == "stop" {
+            await lumine.stopSession(reason: args.string("reason") ?? "Stopped via MCP")
         }
         return .json(.object(lumine.statusSnapshot()))
     }
@@ -413,17 +405,12 @@ final class MCPHostCoordinator {
               let target = await resolveAppTarget(bundleID: rawBundleID, containerID: args.string("containerID")) else {
             return .text("App not found for bundleID: \(args.string("bundleID") ?? "")", isError: true)
         }
-
-        if case let .container(cApp, bundleID, container, revisionKey) = target {
-            return await handleContainerAppsOp(
-                op: op,
-                bundleID: bundleID,
-                target: ContainerTargetContext(app: cApp, container: container, revisionKey: revisionKey)
-            )
-        }
-
-        guard case let .native(app) = target else {
-            return .text("App not found for bundleID: \(rawBundleID)", isError: true)
+        let app: PlayApp
+        switch target {
+        case .container(let ctx):
+            return await handleContainerAppsOp(op: op, target: ctx)
+        case .native(let nativeApp):
+            app = nativeApp
         }
         let bundleID = app.info.bundleIdentifier
 
@@ -499,12 +486,12 @@ final class MCPHostCoordinator {
             return .text("Missing or unknown bundleID", isError: true)
         }
         let defaults = AppSettingsData()
-        guard let defaultDict = encodeSettingsDict(defaults) else {
+        guard let defaultDict = encodeJSONValue(defaults)?.objectValue else {
             return .text("Failed to encode default settings", isError: true)
         }
 
         if op == "get" {
-            guard var dict = encodeSettingsDict(app.settings.settings) else {
+            guard var dict = encodeJSONValue(app.settings.settings)?.objectValue else {
                 return .text("Failed to encode app settings", isError: true)
             }
             if let keys = args.stringArray("keys"), !keys.isEmpty {
@@ -527,7 +514,7 @@ final class MCPHostCoordinator {
             ) {
                 return .text(policyViolation, isError: true)
             }
-            guard var merged = encodeSettingsDict(app.settings.settings) else {
+            guard var merged = encodeJSONValue(app.settings.settings)?.objectValue else {
                 return .text("Failed to encode current settings", isError: true)
             }
             for (key, value) in patch {
@@ -564,29 +551,33 @@ final class MCPHostCoordinator {
     // MARK: - 3. macover_ui_snapshot
 
     private func handleUISnapshotTool(_ args: [String: MCPJSONValue]) async -> MCPToolCallResult {
-        guard let rawBundleID = args.string("bundleID"),
-              let target = await resolveAppTarget(bundleID: rawBundleID, containerID: args.string("containerID")) else {
-            return .text("Unknown bundleID", isError: true)
+        let bundleID: String
+        let pid: pid_t
+        switch await resolveRunningTarget(args) {
+        case .failure(let err):
+            return err
+        case .container(let ctx):
+            return await handleContainerUISnapshotTool(args: args, target: ctx)
+        case .native(_, let resolvedBundleID, let resolvedPID):
+            bundleID = resolvedBundleID
+            pid = resolvedPID
         }
-        if case let .container(cApp, bundleID, container, revisionKey) = target {
-            return await handleContainerUISnapshotTool(
-                args: args,
-                bundleID: bundleID,
-                target: ContainerTargetContext(app: cApp, container: container, revisionKey: revisionKey)
-            )
+        let sourceArg = args.string("source")
+        return await executeUISnapshot(args: args, bundleID: bundleID, revisionKey: bundleID) {
+            try await self.captureRawTree(bundleID: bundleID, pid: pid, sourceArg: sourceArg)
         }
-        guard case let .native(app) = target else {
-            return .text("Unknown bundleID", isError: true)
-        }
-        let bundleID = app.info.bundleIdentifier
-        guard let pid = resolvedPID(for: app), pid > 0 else {
-            return .text("App '\(bundleID)' is not running", isError: true)
-        }
+    }
 
+    private func executeUISnapshot(
+        args: [String: MCPJSONValue],
+        bundleID: String,
+        revisionKey: String,
+        capture: () async throws -> RawUITreeSnapshot
+    ) async -> MCPToolCallResult {
         var scopeRawID: String?
         var scopeSemanticKey: String?
         if let scopeRef = args.string("scopeRef") {
-            guard let scopeNode = revisionStore.scopeNode(forRef: scopeRef, bundleID: bundleID) else {
+            guard let scopeNode = revisionStore.scopeNode(forRef: scopeRef, bundleID: revisionKey) else {
                 return .text("STALE_REF \(scopeRef): unknown scopeRef for \(bundleID)", isError: true)
             }
             scopeRawID = scopeNode.rawID
@@ -607,7 +598,7 @@ final class MCPHostCoordinator {
         )
 
         do {
-            let raw = try await captureRawTree(bundleID: bundleID, pid: pid, sourceArg: args.string("source"))
+            let raw = try await capture()
             let recorded = revisionStore.record(rawSnapshot: raw, query: query)
             if recorded.current.scopeNotFound {
                 let refLabel = args.string("scopeRef") ?? ""
@@ -618,7 +609,7 @@ final class MCPHostCoordinator {
             }
             if args.bool("diff") == true {
                 let baseSnap = args.int("sinceRev").flatMap {
-                    revisionStore.snapshot(for: bundleID, revision: $0)
+                    revisionStore.snapshot(for: revisionKey, revision: $0)
                 } ?? recorded.previous
                 if let baseSnap {
                     return .text(UITreeRevisionStore.formatDiff(from: baseSnap, to: recorded.current))
@@ -632,26 +623,33 @@ final class MCPHostCoordinator {
 
     // MARK: - 4. macover_act
 
-    private func handleActTool(_ args: [String: MCPJSONValue]) async -> MCPToolCallResult {
-        guard let rawBundleID = args.string("bundleID"),
-              let target = await resolveAppTarget(bundleID: rawBundleID, containerID: args.string("containerID")) else {
-            return .text("Unknown bundleID", isError: true)
+    private func normalizeActionName(_ rawAction: String) -> String {
+        switch rawAction {
+        case "press": return "tap"
+        case "set_value": return "input"
+        default: return rawAction
         }
-        if case let .container(cApp, bundleID, container, revisionKey) = target {
-            return await handleContainerActTool(
-                args: args,
-                bundleID: bundleID,
-                target: ContainerTargetContext(app: cApp, container: container, revisionKey: revisionKey)
-            )
-        }
-        guard case let .native(app) = target else {
-            return .text("Unknown bundleID", isError: true)
-        }
-        let bundleID = app.info.bundleIdentifier
-        guard let pid = resolvedPID(for: app), pid > 0 else {
-            return .text("App '\(bundleID)' is not running", isError: true)
-        }
+    }
 
+    private func resolveRefNode(
+        bundleID: String,
+        ref: String,
+        expectedRevision: Int?
+    ) throws -> CompactedUINode {
+        switch revisionStore.resolveRef(bundleID: bundleID, ref: ref, expectedRevision: expectedRevision) {
+        case .found(let node):
+            return node
+        case .stale(let message, let candidates):
+            let hint = candidates.map(\.lineText).joined(separator: "\n")
+            throw AXBridgeError.actionFailed(hint.isEmpty ? message : "\(message)\nCandidates:\n\(hint)")
+        }
+    }
+
+    private func executeActSteps(
+        args: [String: MCPJSONValue],
+        runStep: (Int, [String: MCPJSONValue], Int?) async throws -> String,
+        observeTree: () async throws -> RawUITreeSnapshot
+    ) async -> MCPToolCallResult {
         let stepObjects: [[String: MCPJSONValue]]
         if let steps = args["steps"]?.arrayValue, !steps.isEmpty {
             stepObjects = steps.compactMap(\.objectValue)
@@ -662,18 +660,8 @@ final class MCPHostCoordinator {
         let topLevelRev = args.int("rev")
         var stepLogs: [String] = []
         for (idx, step) in stepObjects.enumerated() {
-            guard let action = step.string("action") else {
-                return .text("Missing 'action' in step \(idx)", isError: true)
-            }
             do {
-                let outcome = try await executeSingleAction(
-                    app: app,
-                    pid: pid,
-                    action: action,
-                    step: step,
-                    defaultRevision: topLevelRev
-                )
-                stepLogs.append(outcome)
+                stepLogs.append(try await runStep(idx, step, topLevelRev))
             } catch {
                 return .text(error.localizedDescription, isError: true)
             }
@@ -686,8 +674,7 @@ final class MCPHostCoordinator {
 
         let observe = args.string("observe") ?? "diff"
         var summary = stepLogs.joined(separator: "; ")
-        if observe != "none",
-           let raw = try? await captureRawTree(bundleID: bundleID, pid: pid, sourceArg: args.string("source")) {
+        if observe != "none", let raw = try? await observeTree() {
             let recorded = revisionStore.record(rawSnapshot: raw, query: UISnapshotQuery())
             if observe == "diff", let prev = recorded.previous {
                 summary += "\n" + UITreeRevisionStore.formatDiff(from: prev, to: recorded.current)
@@ -698,6 +685,102 @@ final class MCPHostCoordinator {
         return .text(summary)
     }
 
+    private func handleActTool(_ args: [String: MCPJSONValue]) async -> MCPToolCallResult {
+        let app: PlayApp
+        let bundleID: String
+        let pid: pid_t
+        switch await resolveRunningTarget(args) {
+        case .failure(let err):
+            return err
+        case .container(let ctx):
+            return await handleContainerActTool(args: args, target: ctx)
+        case .native(let resolvedApp, let resolvedBundleID, let resolvedPID):
+            app = resolvedApp
+            bundleID = resolvedBundleID
+            pid = resolvedPID
+        }
+        let sourceArg = args.string("source")
+        return await executeActSteps(
+            args: args,
+            runStep: { idx, step, topLevelRev in
+                guard let action = step.string("action") else {
+                    throw AXBridgeError.actionFailed("Missing 'action' in step \(idx)")
+                }
+                return try await self.executeSingleAction(
+                    app: app,
+                    pid: pid,
+                    action: action,
+                    step: step,
+                    defaultRevision: topLevelRev
+                )
+            },
+            observeTree: {
+                try await self.captureRawTree(bundleID: bundleID, pid: pid, sourceArg: sourceArg)
+            }
+        )
+    }
+
+    private enum KeyClipboardTarget {
+        case native(PlayApp, pid_t)
+        case container(any MCVPhoneDaemonControlling)
+    }
+
+    private func handleKeyOrClipboardAction(
+        _ action: String,
+        step: [String: MCPJSONValue],
+        target: KeyClipboardTarget
+    ) async throws -> String? {
+        if action == "key" || action == "shortcut" {
+            guard let keyName = step.string("key"), !keyName.isEmpty else {
+                throw AXBridgeError.actionFailed("Missing 'key' parameter")
+            }
+            let modifiers = step.stringArray("modifiers") ?? []
+            switch target {
+            case .native(let app, let pid):
+                try await sendKeyToApp(app: app, pid: pid, key: keyName, modifiers: modifiers)
+            case .container(let daemon):
+                let cmd = ContainerUITreeNormalizer.buildKeyCommand(key: keyName, modifiers: modifiers)
+                _ = try await daemon.rpc(method: cmd.method, params: cmd.params)
+            }
+            let prefix = modifiers.isEmpty ? "" : modifiers.joined(separator: "+") + "+"
+            return "key:\(prefix)\(keyName)"
+        }
+        guard action == "clipboard" else { return nil }
+        let clipOp = step.string("clipboardOp") ?? (step.string("text") != nil ? "set" : "get")
+        if clipOp == "set" {
+            let text = step.string("text") ?? ""
+            switch target {
+            case .native:
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            case .container(let daemon):
+                _ = try await daemon.clipboardSet(text: text)
+            }
+            return "clipboard:set(\(text.count) chars)"
+        }
+        let scopeLabel: String
+        switch target {
+        case .native:
+            scopeLabel = "host"
+        case .container:
+            scopeLabel = "container"
+        }
+        guard preferences.allowSensitiveHeaders else {
+            throw AXBridgeError.actionFailed(
+                "Reading \(scopeLabel) clipboard requires enabling 'Allow Sensitive Headers' in Settings -> MCP."
+            )
+        }
+        let content: String
+        switch target {
+        case .native:
+            content = NSPasteboard.general.string(forType: .string) ?? ""
+        case .container(let daemon):
+            let rawClip = try await daemon.clipboardGet()
+            content = rawClip.objectValue?.string("text") ?? rawClip.stringValue ?? ""
+        }
+        return "clipboard:\(String(content.prefix(4_096)))"
+    }
+
     private func executeSingleAction(
         app: PlayApp,
         pid: pid_t,
@@ -706,38 +789,10 @@ final class MCPHostCoordinator {
         defaultRevision: Int?
     ) async throws -> String {
         let bundleID = app.info.bundleIdentifier
-        let action: String
-        switch rawAction {
-        case "press": action = "tap"
-        case "set_value": action = "input"
-        default: action = rawAction
-        }
+        let action = normalizeActionName(rawAction)
 
-        if action == "key" || action == "shortcut" {
-            guard let keyName = step.string("key"), !keyName.isEmpty else {
-                throw AXBridgeError.actionFailed("Missing 'key' parameter")
-            }
-            let modifiers = step.stringArray("modifiers") ?? []
-            try await sendKeyToApp(app: app, pid: pid, key: keyName, modifiers: modifiers)
-            let prefix = modifiers.isEmpty ? "" : modifiers.joined(separator: "+") + "+"
-            return "key:\(prefix)\(keyName)"
-        }
-        if action == "clipboard" {
-            let clipOp = step.string("clipboardOp") ?? (step.string("text") != nil ? "set" : "get")
-            let pasteboard = NSPasteboard.general
-            if clipOp == "set" {
-                let text = step.string("text") ?? ""
-                pasteboard.clearContents()
-                pasteboard.setString(text, forType: .string)
-                return "clipboard:set(\(text.count) chars)"
-            }
-            guard preferences.allowSensitiveHeaders else {
-                throw AXBridgeError.actionFailed(
-                    "Reading host clipboard requires enabling 'Allow Sensitive Headers' in Settings -> MCP."
-                )
-            }
-            let content = pasteboard.string(forType: .string) ?? ""
-            return "clipboard:\(String(content.prefix(4_096)))"
+        if let handled = try await handleKeyOrClipboardAction(action, step: step, target: .native(app, pid)) {
+            return handled
         }
 
         // Abstract semantic/visual target support
@@ -768,13 +823,7 @@ final class MCPHostCoordinator {
         var targetNode: CompactedUINode?
         if let ref = step.string("ref") {
             let expectedRev = step.int("rev") ?? defaultRevision
-            switch revisionStore.resolveRef(bundleID: bundleID, ref: ref, expectedRevision: expectedRev) {
-            case .found(let node):
-                targetNode = node
-            case .stale(let message, let candidates):
-                let hint = candidates.map(\.lineText).joined(separator: "\n")
-                throw AXBridgeError.actionFailed(hint.isEmpty ? message : "\(message)\nCandidates:\n\(hint)")
-            }
+            targetNode = try resolveRefNode(bundleID: bundleID, ref: ref, expectedRevision: expectedRev)
         }
 
         let viewport = currentLogicalViewport(for: app)
@@ -856,24 +905,108 @@ final class MCPHostCoordinator {
 
     // MARK: - 5. macover_wait
 
-    private func handleWaitTool(_ args: [String: MCPJSONValue]) async -> MCPToolCallResult {
-        guard let rawBundleID = args.string("bundleID"),
-              let condition = args.string("condition"),
-              let target = await resolveAppTarget(bundleID: rawBundleID, containerID: args.string("containerID")) else {
-            return .text("Missing or unknown bundleID/condition", isError: true)
+    private struct WaitStabilityState {
+        var lastStableText: String?
+        var stableSince: Date?
+    }
+
+    private struct WaitConditionSpec {
+        let condition: String
+        let needle: String
+        let refTargetKey: String?
+        let stableMs: Int
+    }
+
+    private func evaluatePolledWaitCondition(
+        _ spec: WaitConditionSpec,
+        polled: CompactedUISnapshot,
+        stability: inout WaitStabilityState
+    ) -> Bool {
+        let bodyText = polled.text
+        switch spec.condition {
+        case "textAppears":
+            return !spec.needle.isEmpty && bodyText.localizedCaseInsensitiveContains(spec.needle)
+        case "textDisappears":
+            return !spec.needle.isEmpty && !bodyText.localizedCaseInsensitiveContains(spec.needle)
+        case "refExists":
+            if let refTargetKey = spec.refTargetKey {
+                return polled.nodes.contains(where: { $0.semanticKey == refTargetKey })
+            }
+            return !spec.needle.isEmpty && polled.nodes.contains(where: {
+                $0.ref == spec.needle || $0.identifier == spec.needle
+            })
+        case "uiStable":
+            let now = Date()
+            if stability.lastStableText == bodyText {
+                return stability.stableSince.map {
+                    now.timeIntervalSince($0) * 1000.0 >= Double(spec.stableMs)
+                } ?? false
+            }
+            stability.lastStableText = bodyText
+            stability.stableSince = now
+            return false
+        default:
+            return false
         }
-        if case let .container(cApp, bundleID, container, revisionKey) = target {
-            return await handleContainerWaitTool(
-                args: args,
-                condition: condition,
-                bundleID: bundleID,
-                target: ContainerTargetContext(app: cApp, container: container, revisionKey: revisionKey)
-            )
+    }
+
+    private func finishSatisfiedWait(
+        condition: String,
+        observe: String,
+        raw: RawUITreeSnapshot,
+        fallbackBridgeRaw: RawUITreeSnapshot? = nil
+    ) -> MCPToolCallResult {
+        if observe == "none" {
+            if let fallbackBridgeRaw {
+                _ = revisionStore.record(rawSnapshot: fallbackBridgeRaw, query: UISnapshotQuery())
+            }
+            return .text("wait satisfied: \(condition)")
         }
-        guard case let .native(app) = target else {
-            return .text("Missing or unknown bundleID/condition", isError: true)
+        let recorded = revisionStore.record(rawSnapshot: raw, query: UISnapshotQuery())
+        if observe == "snapshot" {
+            return .text(recorded.current.text)
         }
-        let bundleID = app.info.bundleIdentifier
+        if observe == "diff", let prev = recorded.previous {
+            return .text(UITreeRevisionStore.formatDiff(from: prev, to: recorded.current))
+        }
+        return .text("wait satisfied: \(condition)")
+    }
+
+    private func evaluateRawTreeWait(
+        raw: RawUITreeSnapshot,
+        spec: WaitConditionSpec,
+        observe: String,
+        stability: inout WaitStabilityState,
+        fallbackBridgeRaw: RawUITreeSnapshot? = nil
+    ) -> MCPToolCallResult? {
+        // Compact transiently for polling without overwriting AX elementCache (H-15 / #29).
+        let polled = AXTreeCompactor.compact(
+            snapshot: raw,
+            query: UISnapshotQuery(interactiveOnly: false),
+            revision: 0
+        )
+        guard evaluatePolledWaitCondition(spec, polled: polled, stability: &stability) else {
+            return nil
+        }
+        return finishSatisfiedWait(
+            condition: spec.condition,
+            observe: observe,
+            raw: raw,
+            fallbackBridgeRaw: fallbackBridgeRaw
+        )
+    }
+
+    private func runWaitLoop(
+        args: [String: MCPJSONValue],
+        condition: String,
+        revisionKey: String,
+        onTimeout: () -> Void = {},
+        pollStep: (
+            _ spec: WaitConditionSpec,
+            _ observe: String,
+            _ stability: inout WaitStabilityState
+        ) async -> MCPToolCallResult?
+    ) async -> MCPToolCallResult {
         let timeoutMs = max(100, min(60_000, args.int("timeoutMs") ?? 5_000))
         let pollMs = max(100, min(2_000, args.int("pollMs") ?? 250))
         let stableMs = max(200, min(10_000, args.int("stableMs") ?? 500))
@@ -881,166 +1014,143 @@ final class MCPHostCoordinator {
         let needle = args.string("value") ?? ""
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
         let refTargetKey = condition == "refExists"
-            ? revisionStore.semanticKey(forScopeRef: needle, bundleID: bundleID)
+            ? revisionStore.semanticKey(forScopeRef: needle, bundleID: revisionKey)
             : nil
-        var lastStableText: String?
-        var stableSince: Date?
-        var lastBridgeRaw: RawUITreeSnapshot?
+        let spec = WaitConditionSpec(
+            condition: condition,
+            needle: needle,
+            refTargetKey: refTargetKey,
+            stableMs: stableMs
+        )
+        var stability = WaitStabilityState()
 
         while true {
             if Task.isCancelled {
                 return .text("Wait cancelled for \(condition)", isError: true)
             }
-            if condition == "networkMatch" {
-                let allowSecrets = preferences.allowSensitiveHeaders
-                let entries = dependencies?.mitmCoordinator.entries(for: bundleID) ?? []
-                let matched = entries.contains { entry in
-                    if let host = args.string("host"), !entry.host.localizedCaseInsensitiveContains(host) {
-                        return false
-                    }
-                    if let path = args.string("path") {
-                        let visiblePath = visiblePathString(entry.path, allowSensitiveHeaders: allowSecrets)
-                        if !visiblePath.localizedCaseInsensitiveContains(path) {
-                            return false
-                        }
-                    }
-                    if let status = args.int("status"), entry.statusCode != status {
-                        return false
-                    }
-                    if !needle.isEmpty {
-                        let visibleURL = HeaderRedactor.redactURL(
-                            entry.urlString,
-                            allowSensitiveHeaders: allowSecrets
-                        )
-                        if !visibleURL.localizedCaseInsensitiveContains(needle) {
-                            return false
-                        }
-                    }
-                    return true
+            if let satisfied = await pollStep(spec, observe, &stability) {
+                return satisfied
+            }
+            let remainingMs = Int((deadline.timeIntervalSinceNow * 1000.0).rounded(.down))
+            if remainingMs <= 0 {
+                onTimeout()
+                return .text("Timed out after \(timeoutMs)ms waiting for \(condition)", isError: true)
+            }
+            let boundedSleepMs = max(1, min(pollMs, remainingMs))
+            try? await Task.sleep(nanoseconds: UInt64(boundedSleepMs) * 1_000_000)
+        }
+    }
+
+    private func handleWaitTool(_ args: [String: MCPJSONValue]) async -> MCPToolCallResult {
+        guard let rawBundleID = args.string("bundleID"),
+              let condition = args.string("condition"),
+              let target = await resolveAppTarget(bundleID: rawBundleID, containerID: args.string("containerID")) else {
+            return .text("Missing or unknown bundleID/condition", isError: true)
+        }
+        let app: PlayApp
+        switch target {
+        case .container(let ctx):
+            return await handleContainerWaitTool(args: args, condition: condition, target: ctx)
+        case .native(let nativeApp):
+            app = nativeApp
+        }
+        let bundleID = app.info.bundleIdentifier
+        let netFilter = NetworkEntryFilter(args: args, needle: args.string("value") ?? "")
+        var lastBridgeRaw: RawUITreeSnapshot?
+        return await runWaitLoop(
+            args: args,
+            condition: condition,
+            revisionKey: bundleID,
+            onTimeout: {
+                if let bridgeRaw = lastBridgeRaw {
+                    _ = self.revisionStore.record(rawSnapshot: bridgeRaw, query: UISnapshotQuery())
                 }
-                if matched {
-                    return .text("wait satisfied: networkMatch")
+            },
+            pollStep: { spec, observe, stability in
+                if condition == "networkMatch" {
+                    let allowSecrets = self.preferences.allowSensitiveHeaders
+                    let entries = self.dependencies?.mitmCoordinator.entries(for: bundleID) ?? []
+                    if entries.contains(where: {
+                        self.matchesNetworkEntry($0, filter: netFilter, allowSecrets: allowSecrets)
+                    }) {
+                        return .text("wait satisfied: networkMatch")
+                    }
+                    return nil
                 }
-            } else if condition == "appReady" {
-                if let pid = resolvedPID(for: app), pid > 0 {
-                    if refreshAXTrustStatus() || bridgeHub.sessionInfo(for: bundleID) != nil {
+                if condition == "appReady" {
+                    if let pid = self.resolvedPID(for: app), pid > 0,
+                       self.refreshAXTrustStatus() || self.bridgeHub.sessionInfo(for: bundleID) != nil {
                         return .text("wait satisfied: appReady pid=\(pid)")
                     }
+                    return nil
                 }
-            } else if let pid = resolvedPID(for: app), pid > 0,
-                      let raw = try? await captureRawTree(
+                guard let pid = self.resolvedPID(for: app), pid > 0,
+                      let raw = try? await self.captureRawTree(
                           bundleID: bundleID,
                           pid: pid,
                           sourceArg: nil,
                           transient: true
-                      ) {
+                      ) else {
+                    return nil
+                }
                 if raw.source == .bridge || raw.source == .hybrid {
                     lastBridgeRaw = raw
                 }
-                // Compact transiently for polling without overwriting AX elementCache (H-15 / #29).
-                let polled = AXTreeCompactor.compact(
-                    snapshot: raw,
-                    query: UISnapshotQuery(interactiveOnly: false),
-                    revision: 0
+                return self.evaluateRawTreeWait(
+                    raw: raw,
+                    spec: spec,
+                    observe: observe,
+                    stability: &stability,
+                    fallbackBridgeRaw: lastBridgeRaw
                 )
-                let bodyText = polled.text
-                let satisfied: Bool
-                switch condition {
-                case "textAppears":
-                    satisfied = !needle.isEmpty && bodyText.localizedCaseInsensitiveContains(needle)
-                case "textDisappears":
-                    satisfied = !needle.isEmpty && !bodyText.localizedCaseInsensitiveContains(needle)
-                case "refExists":
-                    if let refTargetKey {
-                        satisfied = polled.nodes.contains(where: { $0.semanticKey == refTargetKey })
-                    } else {
-                        satisfied = !needle.isEmpty && polled.nodes.contains(where: {
-                            $0.ref == needle || $0.identifier == needle
-                        })
-                    }
-                case "uiStable":
-                    let now = Date()
-                    if lastStableText == bodyText {
-                        if let stableSince, now.timeIntervalSince(stableSince) * 1000.0 >= Double(stableMs) {
-                            satisfied = true
-                        } else {
-                            satisfied = false
-                        }
-                    } else {
-                        lastStableText = bodyText
-                        stableSince = now
-                        satisfied = false
-                    }
-                default:
-                    satisfied = false
-                }
-                if satisfied {
-                    if observe == "none" {
-                        if let bridgeRaw = lastBridgeRaw {
-                            _ = revisionStore.record(rawSnapshot: bridgeRaw, query: UISnapshotQuery())
-                        }
-                        return .text("wait satisfied: \(condition)")
-                    }
-                    let recorded = revisionStore.record(rawSnapshot: raw, query: UISnapshotQuery())
-                    if observe == "snapshot" {
-                        return .text(recorded.current.text)
-                    }
-                    if observe == "diff", let prev = recorded.previous {
-                        return .text(UITreeRevisionStore.formatDiff(from: prev, to: recorded.current))
-                    }
-                    return .text("wait satisfied: \(condition)")
-                }
             }
-
-            if Date() >= deadline {
-                if let bridgeRaw = lastBridgeRaw {
-                    _ = revisionStore.record(rawSnapshot: bridgeRaw, query: UISnapshotQuery())
-                }
-                return .text("Timed out after \(timeoutMs)ms waiting for \(condition)", isError: true)
-            }
-            try? await Task.sleep(nanoseconds: UInt64(pollMs) * 1_000_000)
-        }
+        )
     }
 
     // MARK: - 6. macover_screenshot
 
-    private func handleScreenshotTool(_ args: [String: MCPJSONValue]) async -> MCPToolCallResult {
-        guard let rawBundleID = args.string("bundleID"),
-              let target = await resolveAppTarget(bundleID: rawBundleID, containerID: args.string("containerID")) else {
-            return .text("Unknown bundleID", isError: true)
-        }
-        if case let .container(cApp, bundleID, container, revisionKey) = target {
-            return await handleContainerScreenshotTool(
-                args: args,
-                bundleID: bundleID,
-                target: ContainerTargetContext(app: cApp, container: container, revisionKey: revisionKey)
-            )
-        }
-        guard case let .native(app) = target else {
-            return .text("Unknown bundleID", isError: true)
-        }
-        let bundleID = app.info.bundleIdentifier
-        guard let pid = resolvedPID(for: app), pid > 0 else {
-            return .text("App '\(bundleID)' is not running", isError: true)
-        }
+    private enum ParseOutcome<Value> {
+        case success(Value)
+        case failure(String)
+    }
 
-        let latestSnap = revisionStore.latestSnapshot(for: bundleID)
+    private struct ParsedScreenshotRequest {
+        let format: String
+        let maxDim: Int
+        let quality: Double
+        let overlayNodes: [CompactedUINode]
+        let drawGrid: Bool
+        let clipRect: UITreeRect?
+    }
+
+    private func parseScreenshotRequest(
+        args: [String: MCPJSONValue],
+        revisionKey: String,
+        clampQualityAndValidateFormat: Bool,
+        viewportProvider: () -> LogicalViewport
+    ) -> ParseOutcome<ParsedScreenshotRequest> {
+        let latestSnap = revisionStore.latestSnapshot(for: revisionKey)
         let format = (args.string("format") ?? "jpeg").lowercased()
+        if clampQualityAndValidateFormat, format != "jpeg" && format != "png" {
+            return .failure("Invalid screenshot format '\(format)'; expected 'jpeg' or 'png'.")
+        }
         let maxDim = max(128, min(2048, args.int("maxDim") ?? 768))
-        let quality = args.double("quality") ?? 0.65
+        let rawQuality = args.double("quality") ?? 0.65
+        let quality = clampQualityAndValidateFormat ? min(1.0, max(0.1, rawQuality)) : rawQuality
         let overlayNodes = (args.bool("overlayRefs") == true) ? (latestSnap?.nodes ?? []) : []
+        let drawGrid = args.bool("grid") ?? false
 
-        var resolvedClipRect: UITreeRect?
+        var requestedClip: UITreeRect?
         if let clipRef = args.string("clipRef") {
             switch revisionStore.resolveRef(
-                bundleID: bundleID,
+                bundleID: revisionKey,
                 ref: clipRef,
                 expectedRevision: args.int("rev")
             ) {
             case .found(let node):
-                resolvedClipRect = node.frame
+                requestedClip = node.frame
             case .stale(let message, _):
-                return .text("\(message) for clipRef", isError: true)
+                return .failure("\(message) for clipRef")
             }
         } else if let rawClipNorm = args["clipNorm"] {
             guard let clipNorm = rawClipNorm.objectValue,
@@ -1048,34 +1158,75 @@ final class MCPHostCoordinator {
                   let ny = clipNorm.double("y"),
                   let nw = clipNorm.double("w"),
                   let nh = clipNorm.double("h") else {
-                return .text("Invalid clipNorm: expected object with numeric x, y, w, h in 0...1", isError: true)
+                return .failure("Invalid clipNorm: expected object with numeric x, y, w, h in 0...1")
             }
-            let viewport = resolvedViewport(for: app, bridgeSession: bridgeHub.sessionInfo(for: bundleID))
             do {
-                resolvedClipRect = try CoordinateMapper.normalizedRectToLogical(
+                requestedClip = try CoordinateMapper.normalizedRectToLogical(
                     nx: nx, ny: ny, nw: nw, nh: nh,
-                    viewport: viewport
+                    viewport: viewportProvider()
                 )
             } catch {
-                return .text(error.localizedDescription, isError: true)
+                return .failure(error.localizedDescription)
             }
         }
 
+        return .success(ParsedScreenshotRequest(
+            format: format,
+            maxDim: maxDim,
+            quality: quality,
+            overlayNodes: overlayNodes,
+            drawGrid: drawGrid,
+            clipRect: requestedClip
+        ))
+    }
+
+    private func screenshotResult(meta: String, base64Data: String, mimeType: String) -> MCPToolCallResult {
+        MCPToolCallResult(content: [.text(meta), .image(data: base64Data, mimeType: mimeType)])
+    }
+
+    private func handleScreenshotTool(_ args: [String: MCPJSONValue]) async -> MCPToolCallResult {
+        let app: PlayApp
+        let bundleID: String
+        let pid: pid_t
+        switch await resolveRunningTarget(args) {
+        case .failure(let err):
+            return err
+        case .container(let ctx):
+            return await handleContainerScreenshotTool(args: args, target: ctx)
+        case .native(let resolvedApp, let resolvedBundleID, let resolvedPID):
+            app = resolvedApp
+            bundleID = resolvedBundleID
+            pid = resolvedPID
+        }
+
+        let latestSnap = revisionStore.latestSnapshot(for: bundleID)
+        let parsedRequest: ParsedScreenshotRequest
+        switch parseScreenshotRequest(
+            args: args,
+            revisionKey: bundleID,
+            clampQualityAndValidateFormat: false,
+            viewportProvider: { resolvedViewport(for: app, bridgeSession: bridgeHub.sessionInfo(for: bundleID)) }
+        ) {
+        case .success(let req):
+            parsedRequest = req
+        case .failure(let message):
+            return .text(message, isError: true)
+        }
+
         let requestedSource = args.string("source") ?? "auto"
-        let drawGrid = args.bool("grid") ?? false
         let preferWindowCapture = requestedSource == "window"
-            || drawGrid
-            || !overlayNodes.isEmpty
+            || parsedRequest.drawGrid
+            || !parsedRequest.overlayNodes.isEmpty
             || latestSnap?.isCanvasOnlyHint == true
             || latestSnap?.source == .ocr
             || latestSnap?.source == .hybrid
         if !preferWindowCapture, bridgeHub.sessionInfo(for: bundleID) != nil {
             var bridgeParams: [String: MCPJSONValue] = [
-                "maxDim": .int(maxDim),
-                "format": .string(format),
-                "quality": .double(quality)
+                "maxDim": .int(parsedRequest.maxDim),
+                "format": .string(parsedRequest.format),
+                "quality": .double(parsedRequest.quality)
             ]
-            if let resolvedClipRect {
+            if let resolvedClipRect = parsedRequest.clipRect {
                 bridgeParams["clipRect"] = .object([
                     "x": .double(resolvedClipRect.x),
                     "y": .double(resolvedClipRect.y),
@@ -1093,7 +1244,7 @@ final class MCPHostCoordinator {
                    let b64 = obj.string("data"),
                    let mime = obj.string("mimeType") {
                     let meta = "screenshot size=\(obj.int("width") ?? 0)x\(obj.int("height") ?? 0)"
-                    return MCPToolCallResult(content: [.text(meta), .image(data: b64, mimeType: mime)])
+                    return screenshotResult(meta: meta, base64Data: b64, mimeType: mime)
                 }
                 if requestedSource == "bridge" {
                     return .text("Failed to capture view screenshot", isError: true)
@@ -1108,20 +1259,17 @@ final class MCPHostCoordinator {
         let targetViewport = resolvedViewport(for: app, bridgeSession: bridgeHub.sessionInfo(for: bundleID))
         do {
             let options = ScreenshotCaptureOptions(
-                clipRect: resolvedClipRect,
-                maxDim: maxDim,
-                format: format,
-                quality: quality,
-                overlayNodes: overlayNodes,
-                drawGrid: drawGrid,
+                clipRect: parsedRequest.clipRect,
+                maxDim: parsedRequest.maxDim,
+                format: parsedRequest.format,
+                quality: parsedRequest.quality,
+                overlayNodes: parsedRequest.overlayNodes,
+                drawGrid: parsedRequest.drawGrid,
                 targetViewport: CGSize(width: targetViewport.width, height: targetViewport.height)
             )
             let shot = try await axEngine.captureWindowScreenshot(pid: pid, options: options)
             let meta = "screenshot px=\(shot.pixelWidth)x\(shot.pixelHeight)"
-            return MCPToolCallResult(content: [
-                .text(meta),
-                .image(data: shot.base64Data, mimeType: shot.mimeType)
-            ])
+            return screenshotResult(meta: meta, base64Data: shot.base64Data, mimeType: shot.mimeType)
         } catch {
             return .text(error.localizedDescription, isError: true)
         }
@@ -1147,36 +1295,9 @@ final class MCPHostCoordinator {
 
         case "list":
             let limit = max(1, min(200, args.int("limit") ?? 40))
-            let rewrittenOnly = args.bool("rewrittenOnly") ?? false
-            let filtered = mitm.entries(for: bundleID).filter { entry in
-                if let host = args.string("host"), !entry.host.localizedCaseInsensitiveContains(host) {
-                    return false
-                }
-                if let path = args.string("path") {
-                    let visiblePath = visiblePathString(entry.path, allowSensitiveHeaders: allowSecrets)
-                    if !visiblePath.localizedCaseInsensitiveContains(path) {
-                        return false
-                    }
-                }
-                if let method = args.string("method"), entry.method.caseInsensitiveCompare(method) != .orderedSame {
-                    return false
-                }
-                if let status = args.int("status"), entry.statusCode != status {
-                    return false
-                }
-                if let disp = args.string("disposition"), entry.disposition.rawValue != disp {
-                    return false
-                }
-                if rewrittenOnly {
-                    let hasMutation = !entry.appliedMutations.isEmpty
-                        || entry.disposition == .rewritten
-                        || entry.disposition == .mocked
-                        || entry.disposition == .redirected
-                    if !hasMutation {
-                        return false
-                    }
-                }
-                return true
+            let filter = NetworkEntryFilter(args: args, includeListFlags: true)
+            let filtered = mitm.entries(for: bundleID).filter {
+                matchesNetworkEntry($0, filter: filter, allowSecrets: allowSecrets)
             }
             let recent = filtered.suffix(limit)
             var lines = ["# total=\(filtered.count) shown=\(recent.count)"]
@@ -1199,21 +1320,23 @@ final class MCPHostCoordinator {
             }
             return .text(lines.joined(separator: "\n"))
 
-        case "detail":
-            guard let idStr = args.string("id"),
-                  let targetID = UUID(uuidString: idStr),
-                  let entry = mitm.entry(id: targetID, for: bundleID) else {
-                return .text("MITM entry not found for id: \(args.string("id") ?? "")", isError: true)
+        case "detail", "curl":
+            let entry: MITMCaptureEntry
+            switch resolveMITMEntry(args: args, mitm: mitm, bundleID: bundleID) {
+            case .success(let resolved):
+                entry = resolved
+            case .failure(let msg):
+                return .text(msg, isError: true)
             }
-            let maxBytes = args.int("maxBodyBytes") ?? BodyExtractor.defaultMaxBodyBytes
-            let jsonPath = args.string("jsonPath")
-            let grep = args.string("grep")
+            if op == "curl" {
+                return .text(MITMCurlExporter.cURLCommand(for: makeSafeCurlEntry(entry, allowSecrets: allowSecrets)))
+            }
             let detailObj = await Self.buildNetworkDetailPayload(
                 entry: entry,
                 allowSecrets: allowSecrets,
-                maxBodyBytes: maxBytes,
-                jsonPath: jsonPath,
-                grep: grep
+                maxBodyBytes: args.int("maxBodyBytes") ?? BodyExtractor.defaultMaxBodyBytes,
+                jsonPath: args.string("jsonPath"),
+                grep: args.string("grep")
             )
             return .json(.object(detailObj))
 
@@ -1245,15 +1368,6 @@ final class MCPHostCoordinator {
                 return .text("Replay failed: \(error.localizedDescription)", isError: true)
             }
 
-        case "curl":
-            guard let idStr = args.string("id"),
-                  let targetID = UUID(uuidString: idStr),
-                  let entry = mitm.entry(id: targetID, for: bundleID) else {
-                return .text("MITM entry not found for id: \(args.string("id") ?? "")", isError: true)
-            }
-            let safeEntry = makeSafeCurlEntry(entry, allowSecrets: allowSecrets)
-            return .text(MITMCurlExporter.cURLCommand(for: safeEntry))
-
         case "export_har":
             do {
                 let captureStore = mitm.existingCaptureStore(for: bundleID)
@@ -1263,6 +1377,8 @@ final class MCPHostCoordinator {
                     fallbackEntries: fallbackEntries,
                     redactSensitive: !allowSecrets
                 )
+                let exportRoot = Self.harExportRootDirectory()
+                let targetURL: URL
                 if let rawPath = args.string("exportPath"), !rawPath.isEmpty {
                     guard let destURL = validateExportPath(rawPath) else {
                         return .text(
@@ -1270,28 +1386,17 @@ final class MCPHostCoordinator {
                             isError: true
                         )
                     }
-                    try await Self.writeExclusiveHARFile(
-                        harData,
-                        to: destURL,
-                        rootURL: Self.harExportRootDirectory()
-                    )
-                    return .json(.object([
-                        "bundleID": .string(bundleID),
-                        "path": .string(destURL.path),
-                        "bytes": .int(harData.count),
-                        "sensitiveRedacted": .bool(!allowSecrets)
-                    ]))
-                }
-                if harData.count <= 262_144, let text = String(data: harData, encoding: .utf8) {
+                    targetURL = destURL
+                } else if harData.count <= 262_144, let text = String(data: harData, encoding: .utf8) {
                     return .text(text)
+                } else {
+                    let stamp = "\(bundleID)-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).har"
+                    targetURL = exportRoot.appendingPathComponent(stamp)
                 }
-                let stamp = "\(bundleID)-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).har"
-                let exportRoot = Self.harExportRootDirectory()
-                let fallbackURL = exportRoot.appendingPathComponent(stamp)
-                try await Self.writeExclusiveHARFile(harData, to: fallbackURL, rootURL: exportRoot)
+                try await Self.writeExclusiveHARFile(harData, to: targetURL, rootURL: exportRoot)
                 return .json(.object([
                     "bundleID": .string(bundleID),
-                    "path": .string(fallbackURL.path),
+                    "path": .string(targetURL.path),
                     "bytes": .int(harData.count),
                     "sensitiveRedacted": .bool(!allowSecrets)
                 ]))
@@ -1432,7 +1537,33 @@ final class MCPHostCoordinator {
         )
     }
 
+    private func resolveMITMEntry(
+        args: [String: MCPJSONValue],
+        mitm: MITMProxyCoordinator,
+        bundleID: String
+    ) -> ParseOutcome<MITMCaptureEntry> {
+        guard let idStr = args.string("id"),
+              let targetID = UUID(uuidString: idStr),
+              let entry = mitm.entry(id: targetID, for: bundleID) else {
+            return .failure("MITM entry not found for id: \(args.string("id") ?? "")")
+        }
+        return .success(entry)
+    }
+
     private func validateRewriteRules(_ rules: [NetworkRewriteRule]) async -> String? {
+        func validateHeaderMap(_ headers: [String: String], kind: String, ruleName: String) -> String? {
+            for (name, value) in headers {
+                let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard NetworkRewriteEngine.isValidHeaderName(trimmedName) else {
+                    return "Rewrite rule '\(ruleName)' contains invalid \(kind) name '\(name)'."
+                }
+                guard !NetworkRewriteEngine.containsControlNewlineOrNull(value) else {
+                    return "Rewrite rule '\(ruleName)' contains illegal CR/LF/NUL characters in \(kind)."
+                }
+            }
+            return nil
+        }
+
         for rule in rules {
             let trimmedPattern = rule.matcher.urlPattern.trimmingCharacters(in: .whitespacesAndNewlines)
             switch rule.action {
@@ -1472,24 +1603,12 @@ final class MCPHostCoordinator {
                     return "Rewrite rule '\(rule.name)' redirect target '\(host)' is blocked by SSRF policy."
                 }
             case let .modifyHeaders(_, set, _):
-                for (name, value) in set {
-                    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard NetworkRewriteEngine.isValidHeaderName(trimmedName) else {
-                        return "Rewrite rule '\(rule.name)' contains invalid HTTP header name '\(name)'."
-                    }
-                    guard !NetworkRewriteEngine.containsControlNewlineOrNull(value) else {
-                        return "Rewrite rule '\(rule.name)' contains illegal CR/LF/NUL characters in header value."
-                    }
+                if let err = validateHeaderMap(set, kind: "HTTP header", ruleName: rule.name) {
+                    return err
                 }
             case let .mockResponse(_, headers, _, _, _):
-                for (name, value) in headers {
-                    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard NetworkRewriteEngine.isValidHeaderName(trimmedName) else {
-                        return "Rewrite rule '\(rule.name)' contains invalid mock header name '\(name)'."
-                    }
-                    guard !NetworkRewriteEngine.containsControlNewlineOrNull(value) else {
-                        return "Rewrite rule '\(rule.name)' contains illegal CR/LF/NUL characters in mock header."
-                    }
+                if let err = validateHeaderMap(headers, kind: "mock header", ruleName: rule.name) {
+                    return err
                 }
             case let .replaceBody(_, find, _, isRegex):
                 if isRegex && !find.isEmpty {
@@ -1527,7 +1646,7 @@ final class MCPHostCoordinator {
             candidateURL = canonicalRoot.appendingPathComponent(trimmed)
         }
 
-        if candidateURL.pathComponents.contains("..") {
+        if trimmed.split(separator: "/").contains("..") || candidateURL.pathComponents.contains("..") {
             return nil
         }
 
@@ -1608,28 +1727,14 @@ final class MCPHostCoordinator {
         }
         defer { Darwin.close(fileFD) }
 
-        var writeErr: Int32 = 0
-        let wroteAll = data.withUnsafeBytes { rawBuf -> Bool in
-            guard let base = rawBuf.baseAddress else { return true }
-            var offset = 0
-            while offset < rawBuf.count {
-                let n = Darwin.write(fileFD, base.advanced(by: offset), rawBuf.count - offset)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    writeErr = errno
-                    return false
-                }
-                if n == 0 {
-                    writeErr = EIO
-                    return false
-                }
-                offset += n
-            }
-            return true
-        }
-        if !wroteAll {
+        do {
+            try POSIXFileIO.writeAll(fd: fileFD, data: data)
+        } catch let error as POSIXError {
             Darwin.unlinkat(currentFD, fileName, 0)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(writeErr))
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(error.code.rawValue))
+        } catch {
+            Darwin.unlinkat(currentFD, fileName, 0)
+            throw error
         }
         _ = Darwin.fsync(fileFD)
     }
@@ -1662,18 +1767,7 @@ final class MCPHostCoordinator {
         }
 
         if op == "get" {
-            let s = app.settings.settings
-            return .json(.object([
-                "bundleID": .string(bundleID),
-                "enableNetworkRules": .bool(s.enableNetworkRules),
-                "networkBlockMock200": .bool(s.networkBlockMock200),
-                "networkProxyMode": .string(s.networkProxyMode),
-                "mitmAllHosts": .bool(s.mitmAllHosts),
-                "mitmHostPatterns": .array(s.mitmHostPatterns.map { .string($0) }),
-                "blockedURLPatterns": .array(s.blockedURLPatterns.map { .string($0) }),
-                "rewriteRulesCount": .int(s.networkRewriteRules.count),
-                "restartRequiredChanges": .array(app.restartRequiredChanges.map { .string($0.rawValue) })
-            ]))
+            return .json(networkRulesSummaryPayload(bundleID: bundleID, app: app, includeProxyMode: true))
         }
 
         if op == "test" {
@@ -1704,12 +1798,7 @@ final class MCPHostCoordinator {
         }
 
         if op == "rewrites_get" {
-            let rules = app.settings.settings.networkRewriteRules
-            return .json(.object([
-                "bundleID": .string(bundleID),
-                "count": .int(rules.count),
-                "rewrites": encodeJSONValue(rules) ?? .array([])
-            ]))
+            return .json(rewritesPayload(bundleID: bundleID, rules: app.settings.settings.networkRewriteRules))
         }
 
         if op == "rewrites_add" || op == "rewrites_set" {
@@ -1720,7 +1809,7 @@ final class MCPHostCoordinator {
             if let ruleError = await validateRewriteRules(decodedRules) {
                 return .text(ruleError, isError: true)
             }
-            app.settings.update { s in
+            let snapshot = await persistAndSyncNetworkSettings(for: app, bundleID: bundleID) { s in
                 if op == "rewrites_set" {
                     s.networkRewriteRules = decodedRules
                 } else {
@@ -1733,35 +1822,17 @@ final class MCPHostCoordinator {
                     }
                 }
             }
-            _ = app.settings.flush()
-            let snapshot = app.settings.settings
-            if let mitm = dependencies?.mitmCoordinator {
-                await mitm.updateLiveConfiguration(for: bundleID, settings: snapshot)
-            }
-            return .json(.object([
-                "bundleID": .string(bundleID),
-                "count": .int(snapshot.networkRewriteRules.count),
-                "rewrites": encodeJSONValue(snapshot.networkRewriteRules) ?? .array([])
-            ]))
+            return .json(rewritesPayload(bundleID: bundleID, rules: snapshot.networkRewriteRules))
         }
 
         if op == "rewrites_remove" {
             guard let ruleIDStr = args.string("ruleID"), let ruleID = UUID(uuidString: ruleIDStr) else {
                 return .text("Missing or invalid 'ruleID' UUID", isError: true)
             }
-            app.settings.update { s in
+            let snapshot = await persistAndSyncNetworkSettings(for: app, bundleID: bundleID) { s in
                 s.networkRewriteRules.removeAll { $0.id == ruleID }
             }
-            _ = app.settings.flush()
-            let snapshot = app.settings.settings
-            if let mitm = dependencies?.mitmCoordinator {
-                await mitm.updateLiveConfiguration(for: bundleID, settings: snapshot)
-            }
-            return .json(.object([
-                "bundleID": .string(bundleID),
-                "count": .int(snapshot.networkRewriteRules.count),
-                "rewrites": encodeJSONValue(snapshot.networkRewriteRules) ?? .array([])
-            ]))
+            return .json(rewritesPayload(bundleID: bundleID, rules: snapshot.networkRewriteRules))
         }
 
         guard op == "add" || op == "remove" || op == "set" else {
@@ -1769,7 +1840,7 @@ final class MCPHostCoordinator {
         }
 
         let patterns = args.stringArray("patterns") ?? []
-        app.settings.update { s in
+        _ = await persistAndSyncNetworkSettings(for: app, bundleID: bundleID) { s in
             if let enable = args.bool("enableNetworkRules") { s.enableNetworkRules = enable }
             if let mock200 = args.bool("networkBlockMock200") { s.networkBlockMock200 = mock200 }
             if let mitmAll = args.bool("mitmAllHosts") { s.mitmAllHosts = mitmAll }
@@ -1788,21 +1859,51 @@ final class MCPHostCoordinator {
                 break
             }
         }
+        return .json(networkRulesSummaryPayload(bundleID: bundleID, app: app, includeProxyMode: false))
+    }
+
+    private func persistAndSyncNetworkSettings(
+        for app: PlayApp,
+        bundleID: String,
+        mutate: (inout AppSettingsData) -> Void
+    ) async -> AppSettingsData {
+        app.settings.update(mutate)
         _ = app.settings.flush()
         let snapshot = app.settings.settings
         if let mitm = dependencies?.mitmCoordinator {
             await mitm.updateLiveConfiguration(for: bundleID, settings: snapshot)
         }
-        return .json(.object([
+        return snapshot
+    }
+
+    private func rewritesPayload(bundleID: String, rules: [NetworkRewriteRule]) -> MCPJSONValue {
+        .object([
             "bundleID": .string(bundleID),
-            "enableNetworkRules": .bool(snapshot.enableNetworkRules),
-            "networkBlockMock200": .bool(snapshot.networkBlockMock200),
-            "mitmAllHosts": .bool(snapshot.mitmAllHosts),
-            "mitmHostPatterns": .array(snapshot.mitmHostPatterns.map { .string($0) }),
-            "blockedURLPatterns": .array(snapshot.blockedURLPatterns.map { .string($0) }),
-            "rewriteRulesCount": .int(snapshot.networkRewriteRules.count),
+            "count": .int(rules.count),
+            "rewrites": encodeJSONValue(rules) ?? .array([])
+        ])
+    }
+
+    private func networkRulesSummaryPayload(
+        bundleID: String,
+        app: PlayApp,
+        includeProxyMode: Bool
+    ) -> MCPJSONValue {
+        let s = app.settings.settings
+        var obj: [String: MCPJSONValue] = [
+            "bundleID": .string(bundleID),
+            "enableNetworkRules": .bool(s.enableNetworkRules),
+            "networkBlockMock200": .bool(s.networkBlockMock200),
+            "mitmAllHosts": .bool(s.mitmAllHosts),
+            "mitmHostPatterns": .array(s.mitmHostPatterns.map { .string($0) }),
+            "blockedURLPatterns": .array(s.blockedURLPatterns.map { .string($0) }),
+            "rewriteRulesCount": .int(s.networkRewriteRules.count),
             "restartRequiredChanges": .array(app.restartRequiredChanges.map { .string($0.rawValue) })
-        ]))
+        ]
+        if includeProxyMode {
+            obj["networkProxyMode"] = .string(s.networkProxyMode)
+        }
+        return .object(obj)
     }
 
     private func encodeJSONValue<T: Encodable>(_ value: T) -> MCPJSONValue? {
@@ -1827,15 +1928,12 @@ final class MCPHostCoordinator {
               let target = await resolveAppTarget(bundleID: rawBundleID, containerID: args.string("containerID")) else {
             return .text("Unknown bundleID", isError: true)
         }
-        if case let .container(cApp, bundleID, container, revisionKey) = target {
-            return await handleContainerDiagnosticsTool(
-                args: args,
-                bundleID: bundleID,
-                target: ContainerTargetContext(app: cApp, container: container, revisionKey: revisionKey)
-            )
-        }
-        guard case let .native(app) = target else {
-            return .text("Unknown bundleID", isError: true)
+        let app: PlayApp
+        switch target {
+        case .container(let ctx):
+            return await handleContainerDiagnosticsTool(args: args, target: ctx)
+        case .native(let nativeApp):
+            app = nativeApp
         }
         let bundleID = app.info.bundleIdentifier
         let requested = Set(args.stringArray("sections") ?? ["runtime", "safemode"])
@@ -1926,12 +2024,7 @@ final class MCPHostCoordinator {
             .appendingPathComponent("Data/Library/Caches/app.makedie.PlayTools/.launching_in_progress")
         let breadcrumbPresent = FileManager.default.fileExists(atPath: breadcrumb.path)
 
-        let store = dependencies?.telemetryStore
-        var snap = store?.snapshot(for: bundleID)
-        if snap == nil, let engine = dependencies?.telemetryEngine {
-            snap = (await engine.pollOnce())[bundleID]
-        }
-        let gpu = store?.hostGPU ?? IOAcceleratorGPUSampler.sample()
+        let (snap, gpu) = await resolveTelemetrySnapshot(for: bundleID)
         let mitm = dependencies?.mitmCoordinator
         let entries = mitm?.entries(for: bundleID) ?? []
         let statsSnap = mitm?.statsSnapshot(for: bundleID)
@@ -2028,13 +2121,20 @@ final class MCPHostCoordinator {
         ])
     }
 
-    private func diagnosticsTelemetrySection(for bundleID: String) async -> MCPJSONValue {
+    private func resolveTelemetrySnapshot(
+        for bundleID: String
+    ) async -> (AppTelemetrySnapshot?, HostGPUMetrics) {
         let store = dependencies?.telemetryStore
         var snap = store?.snapshot(for: bundleID)
         if snap == nil, let engine = dependencies?.telemetryEngine {
             snap = (await engine.pollOnce())[bundleID]
         }
         let gpu = store?.hostGPU ?? IOAcceleratorGPUSampler.sample()
+        return (snap, gpu)
+    }
+
+    private func diagnosticsTelemetrySection(for bundleID: String) async -> MCPJSONValue {
+        let (snap, gpu) = await resolveTelemetrySnapshot(for: bundleID)
         var obj: [String: MCPJSONValue] = [
             "hostGPU": .object([
                 "acceleratorName": .string(gpu.acceleratorName),
@@ -2096,14 +2196,7 @@ final class MCPHostCoordinator {
                 "deltaPerSec": .double(dom.deltaPerSec)
             ])
         }
-        let topSvc = (snap?.tier1?.topSvc ?? []).map { entry -> MCPJSONValue in
-            .object([
-                "keyID": .int(Int(entry.keyID)),
-                "name": .string(entry.name),
-                "hits": .double(Double(entry.hits))
-            ])
-        }
-        let topSysctl = (snap?.tier1?.topSysctl ?? []).map { entry -> MCPJSONValue in
+        func mapHotEntry(_ entry: TelemetryHotEntry) -> MCPJSONValue {
             .object([
                 "keyID": .int(Int(entry.keyID)),
                 "name": .string(entry.name),
@@ -2116,8 +2209,8 @@ final class MCPHostCoordinator {
             "probeIntensity": .string((snap?.probeIntensity ?? .quiet).rawValue),
             "svcPatchedSitesCount": .int(Int(snap?.tier1?.svcPatchedSitesCount ?? 0)),
             "domains": .array(domains),
-            "topSvc": .array(topSvc),
-            "topSysctl": .array(topSysctl),
+            "topSvc": .array((snap?.tier1?.topSvc ?? []).map(mapHotEntry)),
+            "topSysctl": .array((snap?.tier1?.topSysctl ?? []).map(mapHotEntry)),
             "recentEventsCount": .int(snap?.tier1?.recentEvents.count ?? 0),
             "droppedEvents": .double(Double(snap?.tier1?.droppedEvents ?? 0))
         ])
@@ -2225,8 +2318,9 @@ final class MCPHostCoordinator {
         case "get":
             do {
                 let km = try app.keymapping.readKeymap(name: name)
-                let data = try JSONEncoder().encode(km)
-                let value = try JSONDecoder().decode(MCPJSONValue.self, from: data)
+                guard let value = encodeJSONValue(km) else {
+                    return .text("Failed to encode keymap '\(name)'", isError: true)
+                }
                 return .json(.object(["name": .string(name), "keymap": value]))
             } catch {
                 return .text("Failed to read keymap '\(name)': \(error.localizedDescription)", isError: true)
@@ -2544,6 +2638,42 @@ final class MCPHostCoordinator {
         _ = try await bridgeHub.sendRequestAsync(bundleID: bundleID, method: "touch", params: touchParams)
     }
 
+    private func tryDispatchSemanticNode(
+        bundleID: String,
+        node: CompactedUINode,
+        axAction: (name: String, text: String?, clear: Bool),
+        bridge: (method: String, params: [String: MCPJSONValue])
+    ) async throws -> Bool {
+        if node.source == .ax {
+            do {
+                try await axEngine.performAction(
+                    bundleID: bundleID,
+                    nodeID: node.rawID,
+                    action: axAction.name,
+                    text: axAction.text,
+                    clear: axAction.clear
+                )
+                return true
+            } catch {
+                if bridgeHub.sessionInfo(for: bundleID) == nil {
+                    throw error
+                }
+            }
+        } else if node.source == .bridge {
+            do {
+                _ = try await bridgeHub.sendRequestAsync(
+                    bundleID: bundleID,
+                    method: bridge.method,
+                    params: bridge.params
+                )
+                return true
+            } catch {
+                // Fall through to coordinate fallback
+            }
+        }
+        return false
+    }
+
     func performResolvedTouchOrSemantic(
         app: PlayApp,
         pid: pid_t,
@@ -2555,33 +2685,13 @@ final class MCPHostCoordinator {
         let isLongPress = (action == "long_press")
 
         if !isLongPress, let node = resolved.node {
-            if node.source == .ax {
-                do {
-                    try await axEngine.performAction(
-                        bundleID: bundleID,
-                        nodeID: node.rawID,
-                        action: "press",
-                        text: nil,
-                        clear: true
-                    )
-                    return
-                } catch {
-                    if bridgeHub.sessionInfo(for: bundleID) == nil {
-                        throw error
-                    }
-                }
-            } else if node.source == .bridge {
-                do {
-                    _ = try await bridgeHub.sendRequestAsync(
-                        bundleID: bundleID,
-                        method: "activate_node",
-                        params: ["nodeID": .string(node.rawID)]
-                    )
-                    return
-                } catch {
-                    // Fall through to coordinate touch
-                }
-            }
+            let handled = try await tryDispatchSemanticNode(
+                bundleID: bundleID,
+                node: node,
+                axAction: ("press", nil, true),
+                bridge: ("activate_node", ["nodeID": .string(node.rawID)])
+            )
+            if handled { return }
         }
 
         try await performBridgeTouchGesture(
@@ -2602,37 +2712,17 @@ final class MCPHostCoordinator {
     ) async throws {
         let bundleID = app.info.bundleIdentifier
         if let node = resolved.node {
-            if node.source == .ax {
-                do {
-                    try await axEngine.performAction(
-                        bundleID: bundleID,
-                        nodeID: node.rawID,
-                        action: "input",
-                        text: text,
-                        clear: clear
-                    )
-                    return
-                } catch {
-                    if bridgeHub.sessionInfo(for: bundleID) == nil {
-                        throw error
-                    }
-                }
-            } else if node.source == .bridge {
-                do {
-                    _ = try await bridgeHub.sendRequestAsync(
-                        bundleID: bundleID,
-                        method: "set_text",
-                        params: [
-                            "nodeID": .string(node.rawID),
-                            "text": .string(text),
-                            "clear": .bool(clear)
-                        ]
-                    )
-                    return
-                } catch {
-                    // Fall through to tap + clipboard paste / keyboard input
-                }
-            }
+            let handled = try await tryDispatchSemanticNode(
+                bundleID: bundleID,
+                node: node,
+                axAction: ("input", text, clear),
+                bridge: ("set_text", [
+                    "nodeID": .string(node.rawID),
+                    "text": .string(text),
+                    "clear": .bool(clear)
+                ])
+            )
+            if handled { return }
         }
 
         try await performBridgeTouchGesture(bundleID: bundleID, pid: pid, gesture: "tap", start: resolved.point)
@@ -2719,6 +2809,79 @@ final class MCPHostCoordinator {
         return formatNetworkExtract(replayed, filter: filter, args: args)
     }
 
+    private struct NetworkEntryFilter {
+        let host: String?
+        let path: String?
+        let method: String?
+        let status: Int?
+        let needle: String?
+        let disposition: String?
+        let rewrittenOnly: Bool
+
+        init(args: [String: MCPJSONValue], needle: String? = nil, includeListFlags: Bool = false) {
+            self.host = args.string("host")
+            self.path = args.string("path")
+            self.method = args.string("method")
+            self.status = args.int("status")
+            self.needle = needle
+            self.disposition = includeListFlags ? args.string("disposition") : nil
+            self.rewrittenOnly = includeListFlags ? (args.bool("rewrittenOnly") ?? false) : false
+        }
+
+        init(host: String?, path: String?, method: String?, status: Int?) {
+            self.host = host
+            self.path = path
+            self.method = method
+            self.status = status
+            self.needle = nil
+            self.disposition = nil
+            self.rewrittenOnly = false
+        }
+    }
+
+    private func matchesNetworkEntry(
+        _ entry: MITMCaptureEntry,
+        filter: NetworkEntryFilter,
+        allowSecrets: Bool
+    ) -> Bool {
+        if let host = filter.host, !host.isEmpty,
+           !entry.host.localizedCaseInsensitiveContains(host) {
+            return false
+        }
+        if let path = filter.path, !path.isEmpty {
+            let visiblePath = visiblePathString(entry.path, allowSensitiveHeaders: allowSecrets)
+            if !visiblePath.localizedCaseInsensitiveContains(path) {
+                return false
+            }
+        }
+        if let method = filter.method, !method.isEmpty,
+           entry.method.caseInsensitiveCompare(method) != .orderedSame {
+            return false
+        }
+        if let status = filter.status, entry.statusCode != status {
+            return false
+        }
+        if let needle = filter.needle, !needle.isEmpty {
+            let visibleURL = HeaderRedactor.redactURL(entry.urlString, allowSensitiveHeaders: allowSecrets)
+            if !visibleURL.localizedCaseInsensitiveContains(needle) {
+                return false
+            }
+        }
+        if let disp = filter.disposition, entry.disposition.rawValue != disp {
+            return false
+        }
+        if filter.rewrittenOnly {
+            let hasMutation = !entry.appliedMutations.isEmpty
+                || entry.disposition == .rewritten
+                || entry.disposition == .mocked
+                || entry.disposition == .redirected
+            if !hasMutation {
+                return false
+            }
+        }
+        return true
+    }
+
     private func latestMatchingNetworkEntry(
         bundleID: String,
         filter: MCPExtensionNetworkFilter,
@@ -2726,28 +2889,14 @@ final class MCPHostCoordinator {
     ) -> MITMCaptureEntry? {
         guard let mitm = dependencies?.mitmCoordinator else { return nil }
         let allowSecrets = preferences.allowSensitiveHeaders
-        let hostNeedle = filter.host.map { MCPExtensionValidator.interpolate($0, args: args) }
-        let pathNeedle = filter.path.map { MCPExtensionValidator.interpolate($0, args: args) }
-        let methodNeedle = filter.method.map { MCPExtensionValidator.interpolate($0, args: args) }
-        return mitm.entries(for: bundleID).last { entry in
-            if let hostNeedle, !hostNeedle.isEmpty,
-               !entry.host.localizedCaseInsensitiveContains(hostNeedle) {
-                return false
-            }
-            if let pathNeedle, !pathNeedle.isEmpty {
-                let visiblePath = visiblePathString(entry.path, allowSensitiveHeaders: allowSecrets)
-                if !visiblePath.localizedCaseInsensitiveContains(pathNeedle) {
-                    return false
-                }
-            }
-            if let methodNeedle, !methodNeedle.isEmpty,
-               entry.method.caseInsensitiveCompare(methodNeedle) != .orderedSame {
-                return false
-            }
-            if let status = filter.status, entry.statusCode != status {
-                return false
-            }
-            return true
+        let netFilter = NetworkEntryFilter(
+            host: filter.host.map { MCPExtensionValidator.interpolate($0, args: args) },
+            path: filter.path.map { MCPExtensionValidator.interpolate($0, args: args) },
+            method: filter.method.map { MCPExtensionValidator.interpolate($0, args: args) },
+            status: filter.status
+        )
+        return mitm.entries(for: bundleID).last {
+            matchesNetworkEntry($0, filter: netFilter, allowSecrets: allowSecrets)
         }
     }
 
@@ -2834,17 +2983,20 @@ final class MCPHostCoordinator {
         }()
         let axReady = refreshAXTrustStatus(prompt: false)
 
+        func captureAX(viewport: CGSize?) async throws -> RawUITreeSnapshot {
+            try await axEngine.captureTree(
+                pid: pid,
+                bundleID: bundleID,
+                targetViewport: viewport,
+                cacheElements: !transient
+            )
+        }
+
         if preferred == "bridge" {
             return (try await fetchBridgeTreeWithWebDOM(bundleID: bundleID), true)
         }
         if preferred == "ax" {
-            let snap = try await axEngine.captureTree(
-                pid: pid,
-                bundleID: bundleID,
-                targetViewport: targetVP,
-                cacheElements: !transient
-            )
-            return (snap, false)
+            return (try await captureAX(viewport: targetVP), false)
         }
 
         // Transparent multi-engine cascade for preferred == "auto":
@@ -2863,13 +3015,7 @@ final class MCPHostCoordinator {
         }
 
         // 2. Host AX if granted and rich enough
-        if axReady,
-           let axSnap = try? await axEngine.captureTree(
-               pid: pid,
-               bundleID: bundleID,
-               targetViewport: targetVP,
-               cacheElements: !transient
-           ) {
+        if axReady, let axSnap = try? await captureAX(viewport: targetVP) {
             let axCount = AXTreeCompactor.meaningfulInteractiveCount(in: axSnap.root)
             if axCount >= 2 && !axSnap.isCanvasOnlyHint {
                 return (axSnap, mutatedBridgeCache)
@@ -2893,61 +3039,26 @@ final class MCPHostCoordinator {
            !ocrNodes.isEmpty {
             let vpW = bestNativeSnap?.width ?? Double(captured.logicalSize.width)
             let vpH = bestNativeSnap?.height ?? Double(captured.logicalSize.height)
-            if let native = bestNativeSnap,
-               AXTreeCompactor.meaningfulInteractiveCount(in: native.root) > 0 {
-                let mergedChildren = native.root.children + ocrNodes
-                let mergedRoot = UITreeNode(
-                    id: native.root.id,
-                    role: native.root.role,
-                    subrole: native.root.subrole,
-                    label: native.root.label,
-                    value: native.root.value,
-                    hint: native.root.hint,
-                    identifier: native.root.identifier,
-                    enabled: native.root.enabled,
-                    selected: native.root.selected,
-                    focused: native.root.focused,
-                    hidden: native.root.hidden,
-                    alpha: native.root.alpha,
-                    frame: native.root.frame,
-                    actions: native.root.actions,
-                    isInteractive: native.root.isInteractive,
-                    isListContainer: native.root.isListContainer,
-                    isCanvas: native.root.isCanvas,
-                    children: mergedChildren
-                )
-                return (
-                    RawUITreeSnapshot(
-                        bundleID: bundleID,
-                        pid: pid,
-                        width: vpW,
-                        height: vpH,
-                        source: .hybrid,
-                        isCanvasOnlyHint: native.isCanvasOnlyHint,
-                        root: mergedRoot
-                    ),
-                    mutatedBridgeCache || bestFromBridge
-                )
+            let native = bestNativeSnap.flatMap {
+                AXTreeCompactor.meaningfulInteractiveCount(in: $0.root) > 0 ? $0 : nil
             }
-            let ocrRoot = UITreeNode(
+            let rootNode = native.map { $0.root.replacingChildren($0.root.children + ocrNodes) } ?? UITreeNode(
                 id: "ocr-root",
                 role: "win",
                 label: bundleID,
                 frame: UITreeRect(x: 0, y: 0, width: vpW, height: vpH),
                 children: ocrNodes
             )
-            return (
-                RawUITreeSnapshot(
-                    bundleID: bundleID,
-                    pid: pid,
-                    width: vpW,
-                    height: vpH,
-                    source: .ocr,
-                    isCanvasOnlyHint: false,
-                    root: ocrRoot
-                ),
-                mutatedBridgeCache
+            let snap = RawUITreeSnapshot(
+                bundleID: bundleID,
+                pid: pid,
+                width: vpW,
+                height: vpH,
+                source: native != nil ? .hybrid : .ocr,
+                isCanvasOnlyHint: native?.isCanvasOnlyHint ?? false,
+                root: rootNode
             )
+            return (snap, mutatedBridgeCache || (native != nil && bestFromBridge))
         }
 
         if let bestNativeSnap {
@@ -2957,12 +3068,7 @@ final class MCPHostCoordinator {
             return (try await fetchBridgeTreeWithWebDOM(bundleID: bundleID), true)
         }
         if axReady {
-            let snap = try await axEngine.captureTree(
-                pid: pid,
-                bundleID: bundleID,
-                cacheElements: !transient
-            )
-            return (snap, false)
+            return (try await captureAX(viewport: nil), false)
         }
         throw AXBridgeError.permissionDenied
     }
@@ -3008,47 +3114,9 @@ final class MCPHostCoordinator {
     private static func splicingWebNodes(_ webNodes: [UITreeNode], into node: UITreeNode) -> UITreeNode {
         if AXTreeCompactor.normalizeRole(node.role) == "web"
             && AXTreeCompactor.meaningfulInteractiveCount(in: node) <= 1 {
-            return UITreeNode(
-                id: node.id,
-                role: node.role,
-                subrole: node.subrole,
-                label: node.label,
-                value: node.value,
-                hint: node.hint,
-                identifier: node.identifier,
-                enabled: node.enabled,
-                selected: node.selected,
-                focused: node.focused,
-                hidden: node.hidden,
-                alpha: node.alpha,
-                frame: node.frame,
-                actions: node.actions,
-                isInteractive: node.isInteractive,
-                isListContainer: node.isListContainer,
-                isCanvas: node.isCanvas,
-                children: node.children + webNodes
-            )
+            return node.replacingChildren(node.children + webNodes)
         }
-        return UITreeNode(
-            id: node.id,
-            role: node.role,
-            subrole: node.subrole,
-            label: node.label,
-            value: node.value,
-            hint: node.hint,
-            identifier: node.identifier,
-            enabled: node.enabled,
-            selected: node.selected,
-            focused: node.focused,
-            hidden: node.hidden,
-            alpha: node.alpha,
-            frame: node.frame,
-            actions: node.actions,
-            isInteractive: node.isInteractive,
-            isListContainer: node.isListContainer,
-            isCanvas: node.isCanvas,
-            children: node.children.map { splicingWebNodes(webNodes, into: $0) }
-        )
+        return node.replacingChildren(node.children.map { splicingWebNodes(webNodes, into: $0) })
     }
 
     private func resolvedViewport(
@@ -3162,14 +3230,6 @@ final class MCPHostCoordinator {
         return running.processIdentifier
     }
 
-    private func encodeSettingsDict(_ settings: AppSettingsData) -> [String: MCPJSONValue]? {
-        guard let data = try? JSONEncoder().encode(settings),
-              let val = try? JSONDecoder().decode(MCPJSONValue.self, from: data) else {
-            return nil
-        }
-        return val.objectValue
-    }
-
     private func validateKeymapCoordinates(_ keymap: Keymap) -> [String] {
         var issues: [String] = []
         func check(_ label: String, transform: KeyModelTransform) {
@@ -3180,18 +3240,15 @@ final class MCPHostCoordinator {
                 issues.append("\(label): size \(transform.size) outside 1...100")
             }
         }
-        for (idx, item) in keymap.buttonModels.enumerated() {
-            check("buttonModels[\(idx)]", transform: item.transform)
+        func checkList<T>(_ prefix: String, items: [T], transform: (T) -> KeyModelTransform) {
+            for (idx, item) in items.enumerated() {
+                check("\(prefix)[\(idx)]", transform: transform(item))
+            }
         }
-        for (idx, item) in keymap.draggableButtonModels.enumerated() {
-            check("draggableButtonModels[\(idx)]", transform: item.transform)
-        }
-        for (idx, item) in keymap.joystickModel.enumerated() {
-            check("joystickModel[\(idx)]", transform: item.transform)
-        }
-        for (idx, item) in keymap.mouseAreaModel.enumerated() {
-            check("mouseAreaModel[\(idx)]", transform: item.transform)
-        }
+        checkList("buttonModels", items: keymap.buttonModels, transform: \.transform)
+        checkList("draggableButtonModels", items: keymap.draggableButtonModels, transform: \.transform)
+        checkList("joystickModel", items: keymap.joystickModel, transform: \.transform)
+        checkList("mouseAreaModel", items: keymap.mouseAreaModel, transform: \.transform)
         return issues
     }
 
@@ -3199,18 +3256,51 @@ final class MCPHostCoordinator {
 
     private struct ContainerTargetContext {
         let app: MCInstalledContainerAppRecord?
+        let bundleID: String
         let container: MCContainerRecord
         let revisionKey: String
     }
 
     private enum MCPResolvedAppTarget {
         case native(PlayApp)
-        case container(
-            app: MCInstalledContainerAppRecord?,
-            bundleID: String,
-            container: MCContainerRecord,
-            revisionKey: String
-        )
+        case container(ContainerTargetContext)
+    }
+
+    private enum RunningAppTarget {
+        case container(ContainerTargetContext)
+        case native(app: PlayApp, bundleID: String, pid: pid_t)
+        case failure(MCPToolCallResult)
+    }
+
+    private func resolveRunningTarget(_ args: [String: MCPJSONValue]) async -> RunningAppTarget {
+        guard let rawBundleID = args.string("bundleID"),
+              let target = await resolveAppTarget(bundleID: rawBundleID, containerID: args.string("containerID")) else {
+            return .failure(.text("Unknown bundleID", isError: true))
+        }
+        switch target {
+        case .container(let ctx):
+            return .container(ctx)
+        case .native(let app):
+            let bundleID = app.info.bundleIdentifier
+            guard let pid = resolvedPID(for: app), pid > 0 else {
+                return .failure(.text("App '\(bundleID)' is not running", isError: true))
+            }
+            return .native(app: app, bundleID: bundleID, pid: pid)
+        }
+    }
+
+    private func containerAppResult(
+        _ bundleID: String,
+        _ containerID: String,
+        _ statusKey: String,
+        _ value: Bool
+    ) -> MCPToolCallResult {
+        .json(.object([
+            "bundleID": .string(bundleID),
+            "runtime": .string("container"),
+            "containerID": .string(containerID),
+            statusKey: .bool(value)
+        ]))
     }
 
     private func resolveAppTarget(
@@ -3236,12 +3326,12 @@ final class MCPHostCoordinator {
             let appRecord = runtime.installedApps.first(where: {
                 $0.bundleIdentifier == bundleID && $0.containerID == container.id
             })
-            return .container(
+            return .container(ContainerTargetContext(
                 app: appRecord,
                 bundleID: bundleID,
                 container: container,
                 revisionKey: "\(bundleID)@\(container.id)"
-            )
+            ))
         }
 
         if let nativeApp = findApp(bundleID: bundleID) {
@@ -3261,22 +3351,22 @@ final class MCPHostCoordinator {
             ?? ranked.first(where: { $0.1.state == .booting || $0.1.state == .paused })
             ?? ranked.first
         guard let chosen else { return nil }
-        return .container(
+        return .container(ContainerTargetContext(
             app: chosen.0,
             bundleID: bundleID,
             container: chosen.1,
             revisionKey: "\(bundleID)@\(chosen.1.id)"
-        )
+        ))
     }
 
     private func handleContainerAppsOp(
         op: String,
-        bundleID: String,
         target: ContainerTargetContext
     ) async -> MCPToolCallResult {
         guard let runtime = dependencies?.containerRuntime else {
             return .text("Container runtime unavailable", isError: true)
         }
+        let bundleID = target.bundleID
         switch op {
         case "launch", "restart":
             do {
@@ -3298,36 +3388,20 @@ final class MCPHostCoordinator {
                 runtime.reloadStoreSnapshots(reconcile: false)
                 return .text(error.localizedDescription, isError: true)
             }
-            return .json(.object([
-                "bundleID": .string(bundleID),
-                "runtime": .string("container"),
-                "containerID": .string(target.container.id),
-                "running": .bool(true)
-            ]))
+            return containerAppResult(bundleID, target.container.id, "running", true)
 
         case "stop":
             do {
                 try await runtime.manager.appTerminate(containerRef: target.container.id, bundleID: bundleID)
                 revisionStore.clear(bundleID: target.revisionKey)
                 runtime.reloadStoreSnapshots(reconcile: false)
-                return .json(.object([
-                    "bundleID": .string(bundleID),
-                    "runtime": .string("container"),
-                    "containerID": .string(target.container.id),
-                    "stopped": .bool(true)
-                ]))
+                return containerAppResult(bundleID, target.container.id, "stopped", true)
             } catch {
                 return .text(error.localizedDescription, isError: true)
             }
 
         case "focus":
-            let focused = activateVPhoneHostWindow()
-            return .json(.object([
-                "bundleID": .string(bundleID),
-                "runtime": .string("container"),
-                "containerID": .string(target.container.id),
-                "focused": .bool(focused)
-            ]))
+            return containerAppResult(bundleID, target.container.id, "focused", activateVPhoneHostWindow())
 
         default:
             return .text("Unsupported op '\(op)'", isError: true)
@@ -3356,11 +3430,9 @@ final class MCPHostCoordinator {
     private func resolveContainerScreenSize(
         daemon: any MCVPhoneDaemonControlling
     ) async -> (width: Double, height: Double) {
-        if let rawScreen = try? await daemon.deviceScreen() {
-            let mcpScreen = Self.toMCPJSON(rawScreen)
-            if let size = ContainerUITreeNormalizer.parseScreenPointSize(from: mcpScreen) {
-                return size
-            }
+        if let rawScreen = try? await daemon.deviceScreen(),
+           let size = ContainerUITreeNormalizer.parseScreenPointSize(from: rawScreen) {
+            return size
         }
         return (402, 874)
     }
@@ -3373,7 +3445,7 @@ final class MCPHostCoordinator {
         let treeValue = try await daemon.uiTree(nested: true, maxElements: 500)
         let normalized = ContainerUITreeNormalizer.normalizeUITree(
             bundleID: revisionKey,
-            treePayload: Self.toMCPJSON(treeValue),
+            treePayload: treeValue,
             screenWidth: size.width,
             screenHeight: size.height
         )
@@ -3383,7 +3455,7 @@ final class MCPHostCoordinator {
         if let ocrValue = try? await daemon.uiOCR() {
             let ocrSnap = ContainerUITreeNormalizer.normalizeOCR(
                 bundleID: revisionKey,
-                ocrPayload: Self.toMCPJSON(ocrValue),
+                ocrPayload: ocrValue,
                 screenWidth: size.width,
                 screenHeight: size.height
             )
@@ -3396,7 +3468,6 @@ final class MCPHostCoordinator {
 
     private func handleContainerUISnapshotTool(
         args: [String: MCPJSONValue],
-        bundleID: String,
         target: ContainerTargetContext
     ) async -> MCPToolCallResult {
         let daemon: any MCVPhoneDaemonControlling
@@ -3405,57 +3476,13 @@ final class MCPHostCoordinator {
         } catch {
             return .text(error.localizedDescription, isError: true)
         }
-
-        var scopeRawID: String?
-        var scopeSemanticKey: String?
-        if let scopeRef = args.string("scopeRef") {
-            guard let scopeNode = revisionStore.scopeNode(forRef: scopeRef, bundleID: target.revisionKey) else {
-                return .text("STALE_REF \(scopeRef): unknown scopeRef for \(bundleID)", isError: true)
-            }
-            scopeRawID = scopeNode.rawID
-            scopeSemanticKey = scopeNode.semanticKey
-        }
-
-        let boundsMode = UITreeBoundsMode(rawValue: args.string("bounds") ?? "none") ?? .none
-        let query = UISnapshotQuery(
-            interactiveOnly: args.bool("interactiveOnly") ?? true,
-            viewportOnly: args.bool("viewportOnly") ?? true,
-            query: args.string("query"),
-            roles: args.stringArray("roles") ?? [],
-            scopeRef: scopeRawID,
-            scopeSemanticKey: scopeSemanticKey,
-            maxNodes: args.int("maxNodes") ?? 80,
-            maxDepth: args.int("maxDepth") ?? 8,
-            bounds: boundsMode
-        )
-
-        do {
-            let raw = try await captureContainerRawTree(revisionKey: target.revisionKey, daemon: daemon)
-            let recorded = revisionStore.record(rawSnapshot: raw, query: query)
-            if recorded.current.scopeNotFound {
-                let refLabel = args.string("scopeRef") ?? ""
-                return .text(
-                    "STALE_REF \(refLabel): scoped element is no longer present in live UI tree",
-                    isError: true
-                )
-            }
-            if args.bool("diff") == true {
-                let baseSnap = args.int("sinceRev").flatMap {
-                    revisionStore.snapshot(for: target.revisionKey, revision: $0)
-                } ?? recorded.previous
-                if let baseSnap {
-                    return .text(UITreeRevisionStore.formatDiff(from: baseSnap, to: recorded.current))
-                }
-            }
-            return .text(recorded.current.text)
-        } catch {
-            return .text(error.localizedDescription, isError: true)
+        return await executeUISnapshot(args: args, bundleID: target.bundleID, revisionKey: target.revisionKey) {
+            try await self.captureContainerRawTree(revisionKey: target.revisionKey, daemon: daemon)
         }
     }
 
     private func handleContainerActTool(
         args: [String: MCPJSONValue],
-        bundleID: String,
         target: ContainerTargetContext
     ) async -> MCPToolCallResult {
         let daemon: any MCVPhoneDaemonControlling
@@ -3464,51 +3491,23 @@ final class MCPHostCoordinator {
         } catch {
             return .text(error.localizedDescription, isError: true)
         }
-
-        let stepObjects: [[String: MCPJSONValue]]
-        if let steps = args["steps"]?.arrayValue, !steps.isEmpty {
-            stepObjects = steps.compactMap(\.objectValue)
-        } else {
-            stepObjects = [args]
-        }
-
         let screenSize = await resolveContainerScreenSize(daemon: daemon)
         let viewport = LogicalViewport(width: screenSize.width, height: screenSize.height)
-        let topLevelRev = args.int("rev")
-        var stepLogs: [String] = []
-
-        for step in stepObjects {
-            do {
-                let outcome = try await executeContainerStep(
+        return await executeActSteps(
+            args: args,
+            runStep: { _, step, topLevelRev in
+                try await self.executeContainerStep(
                     daemon: daemon,
                     revisionKey: target.revisionKey,
                     viewport: viewport,
                     step: step,
                     defaultRevision: topLevelRev
                 )
-                stepLogs.append(outcome)
-            } catch {
-                return .text(error.localizedDescription, isError: true)
+            },
+            observeTree: {
+                try await self.captureContainerRawTree(revisionKey: target.revisionKey, daemon: daemon)
             }
-        }
-
-        let settleMs = max(0, min(5_000, args.int("settleMs") ?? 250))
-        if settleMs > 0 {
-            try? await Task.sleep(nanoseconds: UInt64(settleMs) * 1_000_000)
-        }
-
-        let observe = args.string("observe") ?? "diff"
-        var summary = stepLogs.joined(separator: "; ")
-        if observe != "none",
-           let raw = try? await captureContainerRawTree(revisionKey: target.revisionKey, daemon: daemon) {
-            let recorded = revisionStore.record(rawSnapshot: raw, query: UISnapshotQuery())
-            if observe == "diff", let prev = recorded.previous {
-                summary += "\n" + UITreeRevisionStore.formatDiff(from: prev, to: recorded.current)
-            } else {
-                summary += "\n" + recorded.current.text
-            }
-        }
-        return .text(summary)
+        )
     }
 
     private func resolveContainerSemanticTarget(
@@ -3570,14 +3569,9 @@ final class MCPHostCoordinator {
         }
         if let ref = step.string("ref") {
             let expectedRev = step.int("rev") ?? defaultRevision
-            switch revisionStore.resolveRef(bundleID: revisionKey, ref: ref, expectedRevision: expectedRev) {
-            case .found(let node):
-                let pt = try CoordinateMapper.centerPoint(of: node.frame, viewport: viewport)
-                return (pt, node.ref, node.label)
-            case .stale(let message, let candidates):
-                let hint = candidates.map(\.lineText).joined(separator: "\n")
-                throw AXBridgeError.actionFailed(hint.isEmpty ? message : "\(message)\nCandidates:\n\(hint)")
-            }
+            let node = try resolveRefNode(bundleID: revisionKey, ref: ref, expectedRevision: expectedRev)
+            let pt = try CoordinateMapper.centerPoint(of: node.frame, viewport: viewport)
+            return (pt, node.ref, node.label)
         }
         let pt = try CoordinateMapper.resolvePoint(
             x: step.double("x"),
@@ -3599,40 +3593,10 @@ final class MCPHostCoordinator {
         guard let rawAction = step.string("action") else {
             throw AXBridgeError.actionFailed("Missing 'action' in container step")
         }
-        let action: String
-        switch rawAction {
-        case "press": action = "tap"
-        case "set_value": action = "input"
-        default: action = rawAction
-        }
+        let action = normalizeActionName(rawAction)
 
-        if action == "key" || action == "shortcut" {
-            guard let keyName = step.string("key"), !keyName.isEmpty else {
-                throw AXBridgeError.actionFailed("Missing 'key' parameter")
-            }
-            let modifiers = step.stringArray("modifiers") ?? []
-            let cmd = ContainerUITreeNormalizer.buildKeyCommand(key: keyName, modifiers: modifiers)
-            let mcParams = cmd.params.mapValues { Self.toMCJSON($0) }
-            _ = try await daemon.rpc(method: cmd.method, params: mcParams)
-            let prefix = modifiers.isEmpty ? "" : modifiers.joined(separator: "+") + "+"
-            return "key:\(prefix)\(keyName)"
-        }
-
-        if action == "clipboard" {
-            let clipOp = step.string("clipboardOp") ?? (step.string("text") != nil ? "set" : "get")
-            if clipOp == "set" {
-                let text = step.string("text") ?? ""
-                _ = try await daemon.clipboardSet(text: text)
-                return "clipboard:set(\(text.count) chars)"
-            }
-            guard preferences.allowSensitiveHeaders else {
-                throw AXBridgeError.actionFailed(
-                    "Reading container clipboard requires enabling 'Allow Sensitive Headers' in Settings -> MCP."
-                )
-            }
-            let rawClip = Self.toMCPJSON(try await daemon.clipboardGet())
-            let clipText = rawClip.objectValue?.string("text") ?? rawClip.stringValue ?? ""
-            return "clipboard:\(String(clipText.prefix(4_096)))"
+        if let handled = try await handleKeyOrClipboardAction(action, step: step, target: .container(daemon)) {
+            return handled
         }
 
         let hasExplicitLocation = step.string("ref") != nil
@@ -3675,15 +3639,9 @@ final class MCPHostCoordinator {
             }
             if step.bool("clear") == true {
                 let selectAll = ContainerUITreeNormalizer.buildKeyCommand(key: "a", modifiers: ["cmd"])
-                _ = try await daemon.rpc(
-                    method: selectAll.method,
-                    params: selectAll.params.mapValues { Self.toMCJSON($0) }
-                )
+                _ = try await daemon.rpc(method: selectAll.method, params: selectAll.params)
                 let delKey = ContainerUITreeNormalizer.buildKeyCommand(key: "backspace", modifiers: [])
-                _ = try await daemon.rpc(
-                    method: delKey.method,
-                    params: delKey.params.mapValues { Self.toMCJSON($0) }
-                )
+                _ = try await daemon.rpc(method: delKey.method, params: delKey.params)
             }
             let text = step.string("text") ?? ""
             if !text.isEmpty {
@@ -3723,107 +3681,45 @@ final class MCPHostCoordinator {
     private func handleContainerWaitTool(
         args: [String: MCPJSONValue],
         condition: String,
-        bundleID: String,
         target: ContainerTargetContext
     ) async -> MCPToolCallResult {
         if condition == "networkMatch" {
             return .text("networkMatch is currently supported only for native apps.", isError: true)
         }
-        let timeoutMs = max(100, min(60_000, args.int("timeoutMs") ?? 5_000))
-        let pollMs = max(100, min(2_000, args.int("pollMs") ?? 250))
-        let stableMs = max(200, min(10_000, args.int("stableMs") ?? 500))
-        let observe = args.string("observe") ?? "diff"
-        let needle = args.string("value") ?? ""
-        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
-        let refTargetKey = condition == "refExists"
-            ? revisionStore.semanticKey(forScopeRef: needle, bundleID: target.revisionKey)
-            : nil
-        var lastStableText: String?
-        var stableSince: Date?
-
-        while true {
-            if Task.isCancelled {
-                return .text("Wait cancelled for \(condition)", isError: true)
-            }
-            let freshContainer = (try? dependencies?.containerRuntime.manager.store
+        return await runWaitLoop(
+            args: args,
+            condition: condition,
+            revisionKey: target.revisionKey
+        ) { spec, observe, stability in
+            let freshContainer = (try? self.dependencies?.containerRuntime.manager.store
                 .resolveContainer(target.container.id)) ?? target.container
-            if let daemon = try? containerDaemon(for: freshContainer) {
-                if condition == "appReady" {
-                    let healthy = (try? await daemon.health()) ?? false
-                    if healthy {
-                        let fg = try? await daemon.foregroundApp()
-                        let fgObj = fg.flatMap { Self.toMCPJSON($0).objectValue }
-                        let fgBid = fgObj?.string("bundle_id") ?? fgObj?.string("bundleIdentifier")
-                        if fgBid == bundleID {
-                            return .text("wait satisfied: appReady container=\(freshContainer.shortID)")
-                        }
-                    }
-                } else if let raw = try? await captureContainerRawTree(
-                    revisionKey: target.revisionKey,
-                    daemon: daemon
-                ) {
-                    let polled = AXTreeCompactor.compact(
-                        snapshot: raw,
-                        query: UISnapshotQuery(interactiveOnly: false),
-                        revision: 0
-                    )
-                    let bodyText = polled.text
-                    let satisfied: Bool
-                    switch condition {
-                    case "textAppears":
-                        satisfied = !needle.isEmpty && bodyText.localizedCaseInsensitiveContains(needle)
-                    case "textDisappears":
-                        satisfied = !needle.isEmpty && !bodyText.localizedCaseInsensitiveContains(needle)
-                    case "refExists":
-                        if let refTargetKey {
-                            satisfied = polled.nodes.contains(where: { $0.semanticKey == refTargetKey })
-                        } else {
-                            satisfied = !needle.isEmpty && polled.nodes.contains(where: {
-                                $0.ref == needle || $0.identifier == needle
-                            })
-                        }
-                    case "uiStable":
-                        let now = Date()
-                        if lastStableText == bodyText {
-                            satisfied = stableSince.map {
-                                now.timeIntervalSince($0) * 1000.0 >= Double(stableMs)
-                            } ?? false
-                        } else {
-                            lastStableText = bodyText
-                            stableSince = now
-                            satisfied = false
-                        }
-                    default:
-                        satisfied = false
-                    }
-                    if satisfied {
-                        if observe == "none" {
-                            return .text("wait satisfied: \(condition)")
-                        }
-                        let recorded = revisionStore.record(rawSnapshot: raw, query: UISnapshotQuery())
-                        if observe == "snapshot" {
-                            return .text(recorded.current.text)
-                        }
-                        if observe == "diff", let prev = recorded.previous {
-                            return .text(UITreeRevisionStore.formatDiff(from: prev, to: recorded.current))
-                        }
-                        return .text("wait satisfied: \(condition)")
+            guard let daemon = try? self.containerDaemon(for: freshContainer) else {
+                return nil
+            }
+            if condition == "appReady" {
+                let healthy = (try? await daemon.health()) ?? false
+                if healthy {
+                    let fg = try? await daemon.foregroundApp()
+                    let fgObj = fg?.objectValue
+                    let fgBid = fgObj?.string("bundle_id") ?? fgObj?.string("bundleIdentifier")
+                    if fgBid == target.bundleID {
+                        return .text("wait satisfied: appReady container=\(freshContainer.shortID)")
                     }
                 }
+                return nil
             }
-
-            let remainingMs = Int((deadline.timeIntervalSinceNow * 1000.0).rounded(.down))
-            if remainingMs <= 0 {
-                return .text("Timed out after \(timeoutMs)ms waiting for \(condition)", isError: true)
+            guard let raw = try? await self.captureContainerRawTree(
+                revisionKey: target.revisionKey,
+                daemon: daemon
+            ) else {
+                return nil
             }
-            let boundedSleepMs = max(1, min(pollMs, remainingMs))
-            try? await Task.sleep(nanoseconds: UInt64(boundedSleepMs) * 1_000_000)
+            return self.evaluateRawTreeWait(raw: raw, spec: spec, observe: observe, stability: &stability)
         }
     }
 
     private func handleContainerScreenshotTool(
         args: [String: MCPJSONValue],
-        bundleID: String,
         target: ContainerTargetContext
     ) async -> MCPToolCallResult {
         let daemon: any MCVPhoneDaemonControlling
@@ -3833,75 +3729,45 @@ final class MCPHostCoordinator {
             return .text(error.localizedDescription, isError: true)
         }
 
-        let latestSnap = revisionStore.latestSnapshot(for: target.revisionKey)
-        let format = (args.string("format") ?? "jpeg").lowercased()
-        guard format == "jpeg" || format == "png" else {
-            return .text("Invalid screenshot format '\(format)'; expected 'jpeg' or 'png'.", isError: true)
-        }
-        let maxDim = max(128, min(2048, args.int("maxDim") ?? 768))
-        let quality = min(1.0, max(0.1, args.double("quality") ?? 0.65))
-        let overlayNodes = (args.bool("overlayRefs") == true) ? (latestSnap?.nodes ?? []) : []
-        let drawGrid = args.bool("grid") ?? false
         let screenSize = await resolveContainerScreenSize(daemon: daemon)
         let viewport = LogicalViewport(width: screenSize.width, height: screenSize.height)
-
-        var requestedClip: UITreeRect?
-        if let clipRef = args.string("clipRef") {
-            switch revisionStore.resolveRef(
-                bundleID: target.revisionKey,
-                ref: clipRef,
-                expectedRevision: args.int("rev")
-            ) {
-            case .found(let node):
-                requestedClip = node.frame
-            case .stale(let message, _):
-                return .text("\(message) for clipRef", isError: true)
-            }
-        } else if let rawClipNorm = args["clipNorm"] {
-            guard let clipNorm = rawClipNorm.objectValue,
-                  let nx = clipNorm.double("x"),
-                  let ny = clipNorm.double("y"),
-                  let nw = clipNorm.double("w"),
-                  let nh = clipNorm.double("h") else {
-                return .text("Invalid clipNorm: expected object with numeric x, y, w, h in 0...1", isError: true)
-            }
-            do {
-                requestedClip = try CoordinateMapper.normalizedRectToLogical(
-                    nx: nx, ny: ny, nw: nw, nh: nh,
-                    viewport: viewport
-                )
-            } catch {
-                return .text(error.localizedDescription, isError: true)
-            }
+        let parsedRequest: ParsedScreenshotRequest
+        switch parseScreenshotRequest(
+            args: args,
+            revisionKey: target.revisionKey,
+            clampQualityAndValidateFormat: true,
+            viewportProvider: { viewport }
+        ) {
+        case .success(let req):
+            parsedRequest = req
+        case .failure(let msg):
+            return .text(msg, isError: true)
         }
 
-        let guestRegion: MCGuestScreenRegion? = requestedClip.flatMap { rect in
+        let guestRegion: MCGuestScreenRegion? = parsedRequest.clipRect.flatMap { rect in
             ContainerUITreeNormalizer.clampRegion(rect, screenWidth: screenSize.width, screenHeight: screenSize.height)
                 .map { MCGuestScreenRegion(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
         }
 
         do {
-            let rawShot = try await daemon.screenScreenshot(
-                maxDimension: maxDim,
-                quality: quality,
+            let mcpShot = try await daemon.screenScreenshot(
+                maxDimension: parsedRequest.maxDim,
+                quality: parsedRequest.quality,
                 region: guestRegion
             )
-            let mcpShot = Self.toMCPJSON(rawShot)
             guard let parsed = ContainerUITreeNormalizer.parseScreenshotPayload(mcpShot) else {
                 return .text("Invalid container screenshot response", isError: true)
             }
 
-            let scopedOverlays = Self.prepareContainerOverlayNodes(overlayNodes, region: guestRegion)
+            let scopedOverlays = Self.prepareContainerOverlayNodes(parsedRequest.overlayNodes, region: guestRegion)
             let guestIsPNG = parsed.mimeType.lowercased().contains("png")
-            let formatMismatch = (format == "png" && !guestIsPNG) || (format == "jpeg" && guestIsPNG)
-            let needsHostProcessing = drawGrid || !scopedOverlays.isEmpty || formatMismatch
+            let formatMismatch = (parsedRequest.format == "png" && !guestIsPNG)
+                || (parsedRequest.format == "jpeg" && guestIsPNG)
+            let needsHostProcessing = parsedRequest.drawGrid || !scopedOverlays.isEmpty || formatMismatch
             if !needsHostProcessing {
                 let meta = "screenshot container=\(target.container.shortID) "
                     + "px=\(parsed.pixelWidth)x\(parsed.pixelHeight)"
-                return MCPToolCallResult(content: [
-                    .text(meta),
-                    .image(data: parsed.base64Data, mimeType: parsed.mimeType)
-                ])
+                return screenshotResult(meta: meta, base64Data: parsed.base64Data, mimeType: parsed.mimeType)
             }
 
             guard let rawData = Data(base64Encoded: parsed.base64Data) else {
@@ -3918,11 +3784,11 @@ final class MCPHostCoordinator {
             }
             let options = ScreenshotCaptureOptions(
                 clipRect: nil,
-                maxDim: maxDim,
-                format: format,
-                quality: quality,
+                maxDim: parsedRequest.maxDim,
+                format: parsedRequest.format,
+                quality: parsedRequest.quality,
                 overlayNodes: scopedOverlays,
-                drawGrid: drawGrid,
+                drawGrid: parsedRequest.drawGrid,
                 targetViewport: CGSize(width: logicalW, height: logicalH)
             )
             let encoded = try await AXAccessibilityEngine.annotateImageData(
@@ -3932,10 +3798,7 @@ final class MCPHostCoordinator {
             )
             let meta = "screenshot container=\(target.container.shortID) "
                 + "px=\(encoded.pixelWidth)x\(encoded.pixelHeight)"
-            return MCPToolCallResult(content: [
-                .text(meta),
-                .image(data: encoded.base64Data, mimeType: encoded.mimeType)
-            ])
+            return screenshotResult(meta: meta, base64Data: encoded.base64Data, mimeType: encoded.mimeType)
         } catch {
             return .text(error.localizedDescription, isError: true)
         }
@@ -3984,9 +3847,9 @@ final class MCPHostCoordinator {
 
     private func handleContainerDiagnosticsTool(
         args: [String: MCPJSONValue],
-        bundleID: String,
         target: ContainerTargetContext
     ) async -> MCPToolCallResult {
+        let bundleID = target.bundleID
         let requested = Set(args.stringArray("sections") ?? ["runtime", "logs", "crash"])
         let freshContainer = (try? dependencies?.containerRuntime.manager.store
             .resolveContainer(target.container.id)) ?? target.container
@@ -4006,7 +3869,7 @@ final class MCPHostCoordinator {
             }
             let foregroundApp: MCPJSONValue
             if let daemon, let fg = try? await daemon.foregroundApp() {
-                foregroundApp = Self.toMCPJSON(fg)
+                foregroundApp = fg
             } else {
                 foregroundApp = .null
             }
@@ -4038,13 +3901,24 @@ final class MCPHostCoordinator {
         if requested.contains("crash"), let daemon {
             if let crashes = try? await daemon.crashes(bundleID: bundleID) {
                 payload["crash"] = Self.redactAndBoundContainerCrashes(
-                    Self.toMCPJSON(crashes),
+                    crashes,
                     allowSensitiveHeaders: preferences.allowSensitiveHeaders
                 )
             }
         }
 
         return .json(.object(payload))
+    }
+
+    private nonisolated static func sanitizeLogLine(
+        _ line: String,
+        allowSensitiveHeaders: Bool,
+        placeholder: String
+    ) -> String {
+        let safeLine = (!allowSensitiveHeaders && MCPDiagnosticsFilter.isRedactedLogLine(line))
+            ? placeholder
+            : line
+        return safeLine.count <= 1_024 ? safeLine : String(safeLine.prefix(1_024))
     }
 
     private nonisolated static func filterAndRedactContainerSyslog(
@@ -4060,13 +3934,13 @@ final class MCPHostCoordinator {
             userFilter: userFilter.isEmpty ? nil : userFilter,
             limit: options.limit
         )
-        let lines = matched.map { line -> String in
-            let safeLine = (!options.allowSensitiveHeaders && MCPDiagnosticsFilter.isRedactedLogLine(line))
-                ? "[redacted sensitive log line]"
-                : line
-            return safeLine.count <= 1_024 ? safeLine : String(safeLine.prefix(1_024))
+        return matched.map {
+            sanitizeLogLine(
+                $0,
+                allowSensitiveHeaders: options.allowSensitiveHeaders,
+                placeholder: "[redacted sensitive log line]"
+            )
         }
-        return lines
     }
 
     private nonisolated static func redactAndBoundContainerCrashes(
@@ -4076,12 +3950,12 @@ final class MCPHostCoordinator {
         func sanitizeValue(_ value: MCPJSONValue) -> MCPJSONValue {
             switch value {
             case let .string(text):
-                let safeLines = text.split(separator: "\n", omittingEmptySubsequences: false).map { rawLine -> String in
-                    let line = String(rawLine)
-                    if !allowSensitiveHeaders && MCPDiagnosticsFilter.isRedactedLogLine(line) {
-                        return "[redacted sensitive line]"
-                    }
-                    return line.count <= 1_024 ? line : String(line.prefix(1_024))
+                let safeLines = text.split(separator: "\n", omittingEmptySubsequences: false).map {
+                    sanitizeLogLine(
+                        String($0),
+                        allowSensitiveHeaders: allowSensitiveHeaders,
+                        placeholder: "[redacted sensitive line]"
+                    )
                 }
                 let joined = safeLines.joined(separator: "\n")
                 return .string(joined.count <= 8_192 ? joined : String(joined.prefix(8_192)))
@@ -4112,44 +3986,6 @@ final class MCPHostCoordinator {
             return .object(["truncated": .bool(true), "reason": .string("Crash payload exceeded 64 KiB budget")])
         }
         return sanitized
-    }
-
-    private static func toMCPJSON(_ value: MCJSONValue) -> MCPJSONValue {
-        switch value {
-        case .null:
-            return .null
-        case let .bool(flag):
-            return .bool(flag)
-        case let .integer(number):
-            return .int(Int(clamping: number))
-        case let .number(decimal):
-            return .double(decimal)
-        case let .string(text):
-            return .string(text)
-        case let .array(items):
-            return .array(items.map { toMCPJSON($0) })
-        case let .object(dict):
-            return .object(dict.mapValues { toMCPJSON($0) })
-        }
-    }
-
-    private static func toMCJSON(_ value: MCPJSONValue) -> MCJSONValue {
-        switch value {
-        case .null:
-            return .null
-        case let .bool(flag):
-            return .bool(flag)
-        case let .int(number):
-            return .integer(Int64(number))
-        case let .double(decimal):
-            return .number(decimal)
-        case let .string(text):
-            return .string(text)
-        case let .array(items):
-            return .array(items.map { toMCJSON($0) })
-        case let .object(dict):
-            return .object(dict.mapValues { toMCJSON($0) })
-        }
     }
 
     @concurrent
@@ -4233,5 +4069,30 @@ final class MCPHostCoordinator {
             "responseBody": respBody.map { .string($0.text) } ?? .null,
             "error": entry.errorDescription.map { .string($0) } ?? .null
         ]
+    }
+}
+
+private extension UITreeNode {
+    func replacingChildren(_ newChildren: [UITreeNode]) -> UITreeNode {
+        UITreeNode(
+            id: id,
+            role: role,
+            subrole: subrole,
+            label: label,
+            value: value,
+            hint: hint,
+            identifier: identifier,
+            enabled: enabled,
+            selected: selected,
+            focused: focused,
+            hidden: hidden,
+            alpha: alpha,
+            frame: frame,
+            actions: actions,
+            isInteractive: isInteractive,
+            isListContainer: isListContainer,
+            isCanvas: isCanvas,
+            children: newChildren
+        )
     }
 }

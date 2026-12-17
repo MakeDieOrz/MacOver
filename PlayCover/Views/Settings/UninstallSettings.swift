@@ -20,25 +20,18 @@ struct UninstallSettings: View {
             tone: .caution
         ) {
             MCToggleRow(titleKey: "preferences.toggle.showUninstall", isOn: $uninstallPreferences.showUninstallPopup)
-            MCRowDivider()
             MCToggleRow(titleKey: "preferences.toggle.clearAppData", isOn: $uninstallPreferences.clearAppData)
-            MCRowDivider()
             MCToggleRow(titleKey: "preferences.toggle.removeKeymap", isOn: $uninstallPreferences.removeAppKeymap)
-            MCRowDivider()
             MCToggleRow(titleKey: "preferences.toggle.removeSetting", isOn: $uninstallPreferences.removeAppSettings)
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "preferences.toggle.removeNetworkRules",
                 isOn: $uninstallPreferences.removeAppNetworkRules
             )
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "preferences.toggle.removeEntitlements",
                 isOn: $uninstallPreferences.removeAppEntitlements
             )
-            MCRowDivider()
             MCToggleRow(titleKey: "preferences.toggle.removePlayChain", isOn: $uninstallPreferences.removePlayChain)
-            MCRowDivider()
             HStack {
                 Spacer(minLength: 0)
                 Button("preferences.button.pruneFiles", role: .destructive) {

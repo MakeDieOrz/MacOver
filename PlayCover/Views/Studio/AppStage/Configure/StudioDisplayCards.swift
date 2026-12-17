@@ -84,11 +84,11 @@ struct StudioDisplayCards: View {
                 strictNote("strict.banner.displayNote")
             }
             MCSettingRow(title: Text(verbatim: MCLocalizer.clean("settings.picker.adaptiveRes", locale: locale))) {
-                Picker("settings.picker.adaptiveRes", selection: Binding(
-                    get: { settings.settings.effectiveResolution },
-                    set: { newValue in
-                        guard !isStrict else { return }
-                        settings.settings.resolution = newValue
+                Picker("settings.picker.adaptiveRes", selection: settings.binding(
+                    get: { $0.effectiveResolution },
+                    set: { data, newValue in
+                        guard !data.strictEmulationMode else { return }
+                        data.resolution = newValue
                     }
                 )) {
                     ForEach(StudioDisplayController.resolutionOptions, id: \.tag) { option in
@@ -110,22 +110,18 @@ struct StudioDisplayCards: View {
         if isStrict {
             let spec = data.strictDeviceDisplaySpec
             let pixels = spec.pixelSize(orientation: data.strictViewportOrientation)
-            MCRowDivider()
             valueRow(
                 "strict.display.logicalPoints",
                 value: "\(data.effectiveWindowWidth) × \(data.effectiveWindowHeight) pt"
             )
-            MCRowDivider()
             valueRow(
                 "strict.display.nativePixels",
                 value: "\(pixels.width) × \(pixels.height) px · \(spec.maxFrameRateHz) Hz"
             )
         } else if data.resolution == 1 {
             let autoRes = AppSettings.autoResolution()
-            MCRowDivider()
             valueRow("settings.text.detectedResolution", value: "\(autoRes.width) × \(autoRes.height)")
         } else if (2...4).contains(data.resolution) {
-            MCRowDivider()
             MCSettingRow(title: Text(verbatim: MCLocalizer.clean("settings.picker.aspectRatio", locale: locale))) {
                 Picker("settings.picker.aspectRatio", selection: $settings.settings.aspectRatio) {
                     Text(verbatim: "4:3").tag(0)
@@ -137,12 +133,9 @@ struct StudioDisplayCards: View {
                 .fixedSize()
             }
         } else if data.resolution == 5 {
-            MCRowDivider()
             numberRow("settings.text.customWidth", value: $customWidth, range: 320...7680)
-            MCRowDivider()
             numberRow("settings.text.customHeight", value: $customHeight, range: 240...4320)
         } else if data.resolution == 6 {
-            MCRowDivider()
             MCSettingRow(title: Text(verbatim: MCLocalizer.clean("settings.picker.aspectRatio", locale: locale))) {
                 Picker("settings.picker.aspectRatio", selection: $settings.settings.resizableAspectRatioType) {
                     Text("settings.picker.aspectRatio.free").tag(0)
@@ -155,7 +148,6 @@ struct StudioDisplayCards: View {
                 .fixedSize()
             }
             if data.resizableAspectRatioType == 1 {
-                MCRowDivider()
                 MCSettingRow(title: Text(verbatim: MCLocalizer.clean(
                     "settings.picker.aspectRatio.custom",
                     locale: locale
@@ -171,11 +163,12 @@ struct StudioDisplayCards: View {
     }
 
     private var scaleCard: some View {
-        let scaler = Binding<Double>(
-            get: { settings.settings.effectiveCustomScaler },
-            set: { newValue in
-                guard !isStrict, let clamped = StudioDisplayController.clampedScaler(newValue) else { return }
-                settings.settings.customScaler = clamped
+        let scaler = settings.binding(
+            get: { $0.effectiveCustomScaler },
+            set: { data, newValue in
+                guard !data.strictEmulationMode,
+                      let clamped = StudioDisplayController.clampedScaler(newValue) else { return }
+                data.customScaler = clamped
             }
         )
         return MCSettingCard(titleKey: "studio.display.scale", systemImage: "arrow.up.left.and.arrow.down.right") {
@@ -192,14 +185,15 @@ struct StudioDisplayCards: View {
                 }
             }
             .disabled(isStrict)
-            MCRowDivider()
-            MCBudgetMeter(
-                budget: settings.settings.pixelBudget,
-                onFitToBudget: isStrict ? nil : { fitted in settings.update { $0.customScaler = fitted } }
-            )
-            .padding(.vertical, MCSpacing.small)
-            if settings.settings.pixelBudget.exceedsMaxTextureEdge {
-                MCNoteRow("budget.textureEdgeWarning.help", tone: .caution)
+            VStack(alignment: .leading, spacing: 0) {
+                MCBudgetMeter(
+                    budget: settings.settings.pixelBudget,
+                    onFitToBudget: isStrict ? nil : { fitted in settings.update { $0.customScaler = fitted } }
+                )
+                .padding(.vertical, MCSpacing.small)
+                if settings.settings.pixelBudget.exceedsMaxTextureEdge {
+                    MCNoteRow("budget.textureEdgeWarning.help", tone: .caution)
+                }
             }
         }
     }
@@ -217,16 +211,15 @@ struct StudioDisplayCards: View {
                 .fixedSize()
                 .help("display.frameRate.help")
             }
-            MCRowDivider()
             MCSettingRow(
                 title: Text(verbatim: MCLocalizer.clean("display.windowCompat.title", locale: locale)),
                 isLocked: isStrict
             ) {
-                Picker("display.windowCompat.title", selection: Binding(
-                    get: { settings.settings.effectiveWindowCompatibility },
-                    set: { newValue in
-                        guard !isStrict else { return }
-                        settings.settings.windowCompatibility = newValue
+                Picker("display.windowCompat.title", selection: settings.binding(
+                    get: { $0.effectiveWindowCompatibility },
+                    set: { data, newValue in
+                        guard !data.strictEmulationMode else { return }
+                        data.windowCompatibility = newValue
                     }
                 )) {
                     Text("display.windowCompat.standard").tag(WindowCompatibilityMode.standard)
@@ -238,16 +231,15 @@ struct StudioDisplayCards: View {
                 .help("display.windowCompat.help")
             }
             .disabled(isStrict)
-            MCRowDivider()
             MCSettingRow(
                 title: Text(verbatim: MCLocalizer.clean("settings.settings.displayRotation", locale: locale)),
                 isLocked: isStrict
             ) {
-                Picker("settings.settings.displayRotation", selection: Binding(
-                    get: { settings.settings.effectiveDisplayRotation },
-                    set: { newValue in
-                        guard !isStrict else { return }
-                        settings.settings.displayRotation = newValue
+                Picker("settings.settings.displayRotation", selection: settings.binding(
+                    get: { $0.effectiveDisplayRotation },
+                    set: { data, newValue in
+                        guard !data.strictEmulationMode else { return }
+                        data.displayRotation = newValue
                     }
                 )) {
                     Text("settings.settings.displayRotation.default").tag(0)
@@ -270,15 +262,12 @@ struct StudioDisplayCards: View {
                 isOn: $settings.settings.disableTimeout,
                 detailKey: "settings.toggle.disableDisplaySleep.help"
             )
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "settings.toggle.quitOnWindowClose",
                 isOn: $settings.settings.quitOnWindowClose,
                 detailKey: "settings.toggle.quitOnWindowClose.help"
             )
-            MCRowDivider()
             MCToggleRow(titleKey: "settings.toggle.hideTitleBar", isOn: $settings.settings.hideTitleBar)
-            MCRowDivider()
             MCToggleRow(titleKey: "settings.toggle.floatingWindow", isOn: $settings.settings.floatingWindow)
         }
     }
@@ -380,7 +369,7 @@ struct StudioDisplayPreviewCard: View {
         let data = settings.settings
         let aspect = min(max(StudioDisplayController.previewAspectRatio(for: data), 0.45), 2.5)
         let isPhone = DeviceProfileOption.isIPhone(data.effectiveIOSDeviceModel)
-        MCSettingCard(titleKey: "inspector.previewTitle", systemImage: "eye", tone: .info) {
+        MCSettingCard(titleKey: "inspector.previewTitle", systemImage: "eye", tone: .info, showsDividers: false) {
             ZStack {
                 RoundedRectangle(cornerRadius: MCRadius.tile, style: .continuous)
                     .fill(Color.primary.opacity(0.05))
@@ -400,18 +389,21 @@ struct StudioDisplayPreviewCard: View {
             }
             .frame(height: 140)
             .accessibilityHidden(true)
-            row("settings.picker.iosDevice", value: DeviceProfileOption.displayName(for: data.effectiveIOSDeviceModel))
-            MCRowDivider()
-            row(
-                "settings.picker.adaptiveRes",
-                value: "\(data.effectiveWindowWidth)×\(data.effectiveWindowHeight) @ "
-                    + String(format: "%.1f×", data.effectiveCustomScaler)
-            )
-            MCRowDivider()
-            row("device.layoutTitle", value: MCLocalizer.localized(
-                isPhone ? "device.layout.compact" : "device.layout.regular",
-                locale: locale
-            ))
+            MCDividedColumn {
+                row(
+                    "settings.picker.iosDevice",
+                    value: DeviceProfileOption.displayName(for: data.effectiveIOSDeviceModel)
+                )
+                row(
+                    "settings.picker.adaptiveRes",
+                    value: "\(data.effectiveWindowWidth)×\(data.effectiveWindowHeight) @ "
+                        + String(format: "%.1f×", data.effectiveCustomScaler)
+                )
+                row("device.layoutTitle", value: MCLocalizer.localized(
+                    isPhone ? "device.layout.compact" : "device.layout.regular",
+                    locale: locale
+                ))
+            }
         }
     }
 

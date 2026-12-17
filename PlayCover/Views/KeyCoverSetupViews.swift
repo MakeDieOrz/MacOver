@@ -8,6 +8,85 @@
 import Foundation
 import SwiftUI
 
+private struct KeyCoverDialogShell<Fields: View>: View {
+    let titleKey: String
+    @Binding var isPresented: Bool
+    let isWorking: Bool
+    let errorKeys: [(Bool, String)]
+    @ViewBuilder let fields: Fields
+    let onSubmit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(LocalizedStringKey(titleKey))
+                .font(.headline)
+                .fixedSize(horizontal: false, vertical: true)
+            fields
+            ForEach(Array(errorKeys.enumerated()), id: \.offset) { _, entry in
+                if entry.0 {
+                    Text(LocalizedStringKey(entry.1))
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Divider()
+            HStack(spacing: 10) {
+                if isWorking {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Spacer()
+                Button("button.Cancel") { isPresented = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("button.OK", action: onSubmit)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .disabled(isWorking)
+        .padding(20)
+        .frame(width: 440)
+    }
+}
+
+private struct KeyCoverKeyModeFields: View {
+    @Binding var keyOption: KeyCoverStatus
+    @Binding var password: String
+    @Binding var confirmation: String
+    let passwordStore: KeyCoverPassword
+    let onClearErrors: () -> Void
+
+    var body: some View {
+        Picker("keycover.setup.encryptionKey", selection: $keyOption) {
+            Text("keycover.setup.useGeneratedKey").tag(KeyCoverStatus.selfGeneratedPassword)
+            Text("keycover.setup.useUserKey").tag(KeyCoverStatus.userProvidedPassword)
+        }
+        .pickerStyle(.radioGroup)
+        .onChange(of: keyOption) { _, newValue in
+            onClearErrors()
+            switch newValue {
+            case .selfGeneratedPassword:
+                password = passwordStore.generateVerySecurePassword()
+                confirmation = password
+            case .userProvidedPassword:
+                password = ""
+                confirmation = ""
+            case .disabled:
+                break
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+            SecureField("keycover.masterPassword", text: $password)
+                .textFieldStyle(.roundedBorder)
+            SecureField("keycover.confirmMasterPassword", text: $confirmation)
+                .textFieldStyle(.roundedBorder)
+        }
+        .disabled(keyOption != .userProvidedPassword)
+    }
+}
+
 struct KeyCoverInitialSetupView: View {
     @Environment(PlayCoverDependencies.self) var dependencies
     @Binding var isPresented: Bool
@@ -15,133 +94,71 @@ struct KeyCoverInitialSetupView: View {
     @State private var keyCoverPassword = ""
     @State private var keyCoverPasswordConfirmed = ""
     @State private var isEncrypting = false
-
     @State private var keyCoverPasswordError = false
     @State private var keyCoverConfirmError = false
     @State private var saveFailedError = false
-
     @State private var keyOption = KeyCoverStatus.selfGeneratedPassword
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("keycover.setupPrompt.title")
-                .font(.headline)
-
-            Picker("keycover.setup.encryptionKey", selection: $keyOption) {
-                Text("keycover.setup.useGeneratedKey")
-                    .tag(KeyCoverStatus.selfGeneratedPassword)
-                Text("keycover.setup.useUserKey")
-                    .tag(KeyCoverStatus.userProvidedPassword)
-            }
-            .pickerStyle(.radioGroup)
-            .onChange(of: keyOption) { _, newValue in
+        KeyCoverDialogShell(
+            titleKey: "keycover.setupPrompt.title",
+            isPresented: $isPresented,
+            isWorking: isEncrypting,
+            errorKeys: [
+                (keyCoverPasswordError, "keycover.error.blankPassword"),
+                (keyCoverConfirmError, "keycover.error.notMatch"),
+                (saveFailedError, "keycover.error.saveFailed")
+            ]
+        ) {
+            KeyCoverKeyModeFields(
+                keyOption: $keyOption,
+                password: $keyCoverPassword,
+                confirmation: $keyCoverPasswordConfirmed,
+                passwordStore: dependencies.keyCoverPassword
+            ) {
                 keyCoverPasswordError = false
                 keyCoverConfirmError = false
                 saveFailedError = false
-                switch newValue {
-                case .selfGeneratedPassword:
-                    keyCoverPassword = dependencies.keyCoverPassword.generateVerySecurePassword()
-                    keyCoverPasswordConfirmed = keyCoverPassword
-                case .userProvidedPassword:
-                    keyCoverPassword = ""
-                    keyCoverPasswordConfirmed = ""
-                case .disabled:
-                    break
-                }
             }
-
-            VStack(alignment: .leading, spacing: 8) {
-                SecureField("keycover.masterPassword", text: $keyCoverPassword)
-                    .textFieldStyle(.roundedBorder)
-                SecureField("keycover.confirmMasterPassword", text: $keyCoverPasswordConfirmed)
-                    .textFieldStyle(.roundedBorder)
-                if keyCoverPasswordError {
-                    Text("keycover.error.blankPassword")
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                }
-                if keyCoverConfirmError {
-                    Text("keycover.error.notMatch")
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                }
-            }
-            .disabled(keyOption != .userProvidedPassword)
-
-            if saveFailedError {
-                Text("keycover.error.saveFailed")
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Divider()
-
-            HStack(spacing: 10) {
-                if isEncrypting {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Spacer()
-                Button("button.Cancel") {
-                    isPresented = false
-                }
-                .keyboardShortcut(.cancelAction)
-
-                Button("button.OK") {
-                    keyCoverPasswordError = false
-                    keyCoverConfirmError = false
-                    saveFailedError = false
-                    if keyCoverPassword.isEmpty {
-                        keyCoverPasswordError = true
-                        return
-                    }
-                    if keyCoverPassword != keyCoverPasswordConfirmed {
-                        keyCoverConfirmError = true
-                        return
-                    }
-
-                    let selectedOption = keyOption
-                    let newPassword = keyCoverPassword
-                    let passwordStore = dependencies.keyCoverPassword
-                    let preferences = dependencies.keyCoverPreferences
-                    let log = dependencies.log
-                    Task { @MainActor in
-                        isEncrypting = true
-                        defer { isEncrypting = false }
-
-                        let succeeded = await Task.detached(priority: .userInitiated) {
-                            passwordStore.setKeyCoverPassword(newPassword, mode: selectedOption)
-                        }.value
-
-                        if succeeded {
-                            switch selectedOption {
-                            case .userProvidedPassword:
-                                preferences.keyCoverEnabled = .userProvidedPassword
-                            case .selfGeneratedPassword:
-                                preferences.keyCoverEnabled = .selfGeneratedPassword
-                            case .disabled:
-                                break
-                            }
-                            dependencies.keyCoverObservable.update()
-                            isPresented = false
-                        } else {
-                            saveFailedError = true
-                            log.error("Failed to store KeyCover password configuration.")
-                        }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-            }
+        } onSubmit: {
+            submit()
         }
-        .disabled(isEncrypting)
-        .padding(20)
-        .frame(width: 440)
         .onAppear {
             if keyOption == .selfGeneratedPassword && keyCoverPassword.isEmpty {
                 keyCoverPassword = dependencies.keyCoverPassword.generateVerySecurePassword()
                 keyCoverPasswordConfirmed = keyCoverPassword
+            }
+        }
+    }
+
+    private func submit() {
+        keyCoverPasswordError = false
+        keyCoverConfirmError = false
+        saveFailedError = false
+        if keyCoverPassword.isEmpty { keyCoverPasswordError = true; return }
+        if keyCoverPassword != keyCoverPasswordConfirmed { keyCoverConfirmError = true; return }
+
+        let selectedOption = keyOption
+        let newPassword = keyCoverPassword
+        let passwordStore = dependencies.keyCoverPassword
+        let preferences = dependencies.keyCoverPreferences
+        let log = dependencies.log
+        Task { @MainActor in
+            isEncrypting = true
+            defer { isEncrypting = false }
+
+            let succeeded = await Task.detached(priority: .userInitiated) {
+                passwordStore.setKeyCoverPassword(newPassword, mode: selectedOption)
+            }.value
+            if succeeded {
+                if selectedOption == .userProvidedPassword || selectedOption == .selfGeneratedPassword {
+                    preferences.keyCoverEnabled = selectedOption
+                }
+                dependencies.keyCoverObservable.update()
+                isPresented = false
+            } else {
+                saveFailedError = true
+                log.error("Failed to store KeyCover password configuration.")
             }
         }
     }
@@ -155,188 +172,119 @@ struct KeyCoverUpdatePasswordView: View {
     @State private var keyCoverPassword = ""
     @State private var keyCoverPasswordConfirm = ""
     @State private var isWorking = false
-
     @State private var oldKeyCoverPasswordError = false
     @State private var keyCoverPasswordError = false
     @State private var keyCoverPasswordConfirmError = false
     @State private var saveFailedError = false
-
     @State private var keyOption = KeyCoverStatus.userProvidedPassword
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("keycover.changePasswordPrompt.title")
-                .font(.headline)
-                .fixedSize(horizontal: false, vertical: true)
-
+        KeyCoverDialogShell(
+            titleKey: "keycover.changePasswordPrompt.title",
+            isPresented: $isPresented,
+            isWorking: isWorking,
+            errorKeys: [
+                (oldKeyCoverPasswordError, "keycover.error.incorrectPassword"),
+                (keyCoverPasswordError, "keycover.error.blankPassword"),
+                (keyCoverPasswordConfirmError, "keycover.error.notMatch"),
+                (saveFailedError, "keycover.error.saveFailed")
+            ]
+        ) {
             SecureField("keycover.oldMasterPassword", text: $oldKeyCoverPassword)
                 .textFieldStyle(.roundedBorder)
                 .disabled(dependencies.keyCoverPreferences.keyCoverEnabled == .selfGeneratedPassword)
-
-            Picker("keycover.setup.encryptionKey", selection: $keyOption) {
-                Text("keycover.setup.useGeneratedKey")
-                    .tag(KeyCoverStatus.selfGeneratedPassword)
-                Text("keycover.setup.useUserKey")
-                    .tag(KeyCoverStatus.userProvidedPassword)
-            }
-            .pickerStyle(.radioGroup)
-            .onChange(of: keyOption) { _, newValue in
+            KeyCoverKeyModeFields(
+                keyOption: $keyOption,
+                password: $keyCoverPassword,
+                confirmation: $keyCoverPasswordConfirm,
+                passwordStore: dependencies.keyCoverPassword
+            ) {
                 keyCoverPasswordError = false
                 keyCoverPasswordConfirmError = false
                 saveFailedError = false
-                switch newValue {
-                case .selfGeneratedPassword:
-                    keyCoverPassword = dependencies.keyCoverPassword.generateVerySecurePassword()
-                    keyCoverPasswordConfirm = keyCoverPassword
-                case .userProvidedPassword:
-                    keyCoverPassword = ""
-                    keyCoverPasswordConfirm = ""
-                case .disabled:
-                    break
-                }
             }
-
-            VStack(alignment: .leading, spacing: 8) {
-                SecureField("keycover.masterPassword", text: $keyCoverPassword)
-                    .textFieldStyle(.roundedBorder)
-                SecureField("keycover.confirmMasterPassword", text: $keyCoverPasswordConfirm)
-                    .textFieldStyle(.roundedBorder)
-            }
-            .disabled(keyOption != .userProvidedPassword)
-
-            if oldKeyCoverPasswordError {
-                Text("keycover.error.incorrectPassword")
-                    .font(.callout)
-                    .foregroundStyle(.red)
-            }
-            if keyCoverPasswordError {
-                Text("keycover.error.blankPassword")
-                    .font(.callout)
-                    .foregroundStyle(.red)
-            }
-            if keyCoverPasswordConfirmError {
-                Text("keycover.error.notMatch")
-                    .font(.callout)
-                    .foregroundStyle(.red)
-            }
-            if saveFailedError {
-                Text("keycover.error.saveFailed")
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Divider()
-
-            HStack(spacing: 10) {
-                if isWorking {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Spacer()
-                Button("button.Cancel") {
-                    isPresented = false
-                }
-                .keyboardShortcut(.cancelAction)
-
-                Button("button.OK") {
-                    oldKeyCoverPasswordError = false
-                    keyCoverPasswordError = false
-                    keyCoverPasswordConfirmError = false
-                    saveFailedError = false
-
-                    let oldPassword = oldKeyCoverPassword
-                    let newPassword = keyCoverPassword
-                    let confirmPassword = keyCoverPasswordConfirm
-                    let selectedOption = keyOption
-                    let passwordStore = dependencies.keyCoverPassword
-                    let preferences = dependencies.keyCoverPreferences
-                    let log = dependencies.log
-
-                    Task { @MainActor in
-                        isWorking = true
-                        defer { isWorking = false }
-
-                        let currentMode = preferences.keyCoverEnabled
-                        let resolvedOld: String?
-                        if currentMode == .selfGeneratedPassword {
-                            resolvedOld = await Task.detached(priority: .userInitiated) {
-                                oldPassword.isEmpty
-                                    ? passwordStore.resolveSelfGeneratedPassword(allowLegacyKeychainMigration: true)
-                                    : oldPassword
-                            }.value
-                            let requiresOld = await Task.detached(priority: .userInitiated) {
-                                passwordStore.hasLocalRecord()
-                                    || passwordStore.hasEncryptedChains()
-                            }.value
-                            if requiresOld {
-                                guard let resolvedOld, !resolvedOld.isEmpty else {
-                                    oldKeyCoverPasswordError = true
-                                    return
-                                }
-                                let validManaged = await Task.detached(priority: .userInitiated) {
-                                    passwordStore.hasLocalRecord() ? passwordStore.validatePassword(resolvedOld) : true
-                                }.value
-                                if !validManaged {
-                                    oldKeyCoverPasswordError = true
-                                    return
-                                }
-                            }
-                        } else {
-                            let validOld = await Task.detached(priority: .userInitiated) {
-                                passwordStore.validatePassword(oldPassword)
-                            }.value
-                            if !validOld {
-                                oldKeyCoverPasswordError = true
-                                return
-                            }
-                            resolvedOld = oldPassword
-                        }
-
-                        if newPassword.isEmpty {
-                            keyCoverPasswordError = true
-                            return
-                        }
-                        if newPassword != confirmPassword {
-                            keyCoverPasswordConfirmError = true
-                            return
-                        }
-
-                        let succeeded = await Task.detached(priority: .userInitiated) {
-                            passwordStore.setKeyCoverPassword(
-                                newPassword,
-                                mode: selectedOption,
-                                currentPassword: resolvedOld
-                            )
-                        }.value
-
-                        if succeeded {
-                            switch selectedOption {
-                            case .userProvidedPassword:
-                                preferences.keyCoverEnabled = .userProvidedPassword
-                            case .selfGeneratedPassword:
-                                preferences.keyCoverEnabled = .selfGeneratedPassword
-                            case .disabled:
-                                break
-                            }
-                            dependencies.keyCoverObservable.update()
-                            isPresented = false
-                        } else {
-                            saveFailedError = true
-                            log.error("Failed to update KeyCover password configuration.")
-                        }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-            }
+        } onSubmit: {
+            submit()
         }
-        .disabled(isWorking)
-        .padding(20)
-        .frame(width: 440)
         .onAppear {
             if dependencies.keyCoverPreferences.keyCoverEnabled == .selfGeneratedPassword {
                 oldKeyCoverPassword = dependencies.keyCover.keyCoverPlainTextKey ?? ""
+            }
+        }
+    }
+
+    private func submit() {
+        oldKeyCoverPasswordError = false
+        keyCoverPasswordError = false
+        keyCoverPasswordConfirmError = false
+        saveFailedError = false
+
+        let oldPassword = oldKeyCoverPassword
+        let newPassword = keyCoverPassword
+        let confirmPassword = keyCoverPasswordConfirm
+        let selectedOption = keyOption
+        let passwordStore = dependencies.keyCoverPassword
+        let preferences = dependencies.keyCoverPreferences
+        let log = dependencies.log
+
+        Task { @MainActor in
+            isWorking = true
+            defer { isWorking = false }
+
+            let currentMode = preferences.keyCoverEnabled
+            let resolvedOld: String?
+            if currentMode == .selfGeneratedPassword {
+                resolvedOld = await Task.detached(priority: .userInitiated) {
+                    oldPassword.isEmpty
+                        ? passwordStore.resolveSelfGeneratedPassword(allowLegacyKeychainMigration: true)
+                        : oldPassword
+                }.value
+                let requiresOld = await Task.detached(priority: .userInitiated) {
+                    passwordStore.hasLocalRecord() || passwordStore.hasEncryptedChains()
+                }.value
+                if requiresOld {
+                    guard let resolvedOld, !resolvedOld.isEmpty else {
+                        oldKeyCoverPasswordError = true
+                        return
+                    }
+                    let validManaged = await Task.detached(priority: .userInitiated) {
+                        passwordStore.hasLocalRecord() ? passwordStore.validatePassword(resolvedOld) : true
+                    }.value
+                    if !validManaged {
+                        oldKeyCoverPasswordError = true
+                        return
+                    }
+                }
+            } else {
+                let validOld = await Task.detached(priority: .userInitiated) {
+                    passwordStore.validatePassword(oldPassword)
+                }.value
+                if !validOld {
+                    oldKeyCoverPasswordError = true
+                    return
+                }
+                resolvedOld = oldPassword
+            }
+
+            if newPassword.isEmpty { keyCoverPasswordError = true; return }
+            if newPassword != confirmPassword { keyCoverPasswordConfirmError = true; return }
+
+            let succeeded = await Task.detached(priority: .userInitiated) {
+                passwordStore.setKeyCoverPassword(
+                    newPassword,
+                    mode: selectedOption,
+                    currentPassword: resolvedOld
+                )
+            }.value
+            if succeeded {
+                if selectedOption == .userProvidedPassword || selectedOption == .selfGeneratedPassword {
+                    preferences.keyCoverEnabled = selectedOption
+                }
+                dependencies.keyCoverObservable.update()
+                isPresented = false
+            } else {
+                saveFailedError = true
+                log.error("Failed to update KeyCover password configuration.")
             }
         }
     }
@@ -348,93 +296,59 @@ struct KeyCoverRemovalView: View {
 
     @State private var keyCoverPassword = ""
     @State private var isWorking = false
-
     @State private var keyCoverPasswordError = false
-
     @State private var keyOption = KeyCoverStatus.disabled
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("keycover.removePrompt.title")
-                .font(.headline)
-                .fixedSize(horizontal: false, vertical: true)
-
+        KeyCoverDialogShell(
+            titleKey: "keycover.removePrompt.title",
+            isPresented: $isPresented,
+            isWorking: isWorking,
+            errorKeys: [(keyCoverPasswordError, "keycover.error.incorrectPassword")]
+        ) {
             SecureField("keycover.masterPassword", text: $keyCoverPassword)
                 .textFieldStyle(.roundedBorder)
                 .disabled(keyOption == .selfGeneratedPassword)
-
-            if keyCoverPasswordError {
-                Text("keycover.error.incorrectPassword")
-                    .font(.callout)
-                    .foregroundStyle(.red)
-            }
-
-            Divider()
-
-            HStack(spacing: 10) {
-                if isWorking {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Spacer()
-                Button("button.Cancel") {
-                    isPresented = false
-                }
-                .keyboardShortcut(.cancelAction)
-
-                Button("button.OK") {
-                    keyCoverPasswordError = false
-                    let password = keyCoverPassword
-                    let currentOption = keyOption
-                    let passwordStore = dependencies.keyCoverPassword
-                    Task { @MainActor in
-                        isWorking = true
-                        defer { isWorking = false }
-
-                        if currentOption == .selfGeneratedPassword {
-                            let removed = await Task.detached(priority: .userInitiated) {
-                                passwordStore.removeKeyCoverPassword(
-                                    currentPassword: password.isEmpty ? nil : password
-                                )
-                            }.value
-                            if removed {
-                                isPresented = false
-                            } else {
-                                keyCoverPasswordError = true
-                            }
-                            return
-                        }
-
-                        let valid = await Task.detached(priority: .userInitiated) {
-                            passwordStore.validatePassword(password)
-                        }.value
-                        if !valid {
-                            keyCoverPasswordError = true
-                            return
-                        }
-
-                        let removed = await Task.detached(priority: .userInitiated) {
-                            passwordStore.removeKeyCoverPassword(currentPassword: password)
-                        }.value
-                        if removed {
-                            isPresented = false
-                        } else {
-                            keyCoverPasswordError = true
-                        }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-            }
+        } onSubmit: {
+            submit()
         }
-        .disabled(isWorking)
-        .padding(20)
-        .frame(width: 440)
         .onAppear {
             keyOption = dependencies.keyCoverPreferences.keyCoverEnabled
             if keyOption == .selfGeneratedPassword {
                 keyCoverPassword = dependencies.keyCover.keyCoverPlainTextKey ?? ""
             }
+        }
+    }
+
+    private func submit() {
+        keyCoverPasswordError = false
+        let password = keyCoverPassword
+        let currentOption = keyOption
+        let passwordStore = dependencies.keyCoverPassword
+        Task { @MainActor in
+            isWorking = true
+            defer { isWorking = false }
+
+            if currentOption == .selfGeneratedPassword {
+                let removed = await Task.detached(priority: .userInitiated) {
+                    passwordStore.removeKeyCoverPassword(currentPassword: password.isEmpty ? nil : password)
+                }.value
+                if removed { isPresented = false } else { keyCoverPasswordError = true }
+                return
+            }
+
+            let valid = await Task.detached(priority: .userInitiated) {
+                passwordStore.validatePassword(password)
+            }.value
+            guard valid else {
+                keyCoverPasswordError = true
+                return
+            }
+
+            let removed = await Task.detached(priority: .userInitiated) {
+                passwordStore.removeKeyCoverPassword(currentPassword: password)
+            }.value
+            if removed { isPresented = false } else { keyCoverPasswordError = true }
         }
     }
 }

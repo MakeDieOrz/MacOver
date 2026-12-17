@@ -11,10 +11,11 @@ import Observation
 import Security
 import Synchronization
 
+private nonisolated struct WeakBox<T: AnyObject>: @unchecked Sendable {
+    weak var value: T?
+}
+
 nonisolated final class KeyCover: Sendable {
-    private struct WeakObservableBox: Sendable {
-        weak var value: KeyCoverObservable?
-    }
 
     static var playChainPath: URL {
         let playChainDir = PlayTools.playCoverContainer.appendingPathComponent("PlayChain")
@@ -35,7 +36,7 @@ nonisolated final class KeyCover: Sendable {
     private let preferences: KeyCoverPreferences
     private let passwordStore: KeyCoverPassword
     private let playChainDirectory: URL
-    private let observableBox: Mutex<WeakObservableBox>
+    private let observableBox: Mutex<WeakBox<KeyCoverObservable>>
 
     private var observable: KeyCoverObservable? {
         observableBox.withLock { $0.value }
@@ -82,7 +83,7 @@ nonisolated final class KeyCover: Sendable {
     ) {
         self.preferences = preferences
         self.passwordStore = passwordStore
-        self.observableBox = Mutex(WeakObservableBox(value: observable))
+        self.observableBox = Mutex(WeakBox(value: observable))
         self.playChainDirectory = playChainDirectory
 
         let initialKey: String?
@@ -154,12 +155,20 @@ nonisolated final class KeyCover: Sendable {
         }
     }
 
-    func lockChain(_ keychain: KeyCoverKey) throws {
-        if keyCoverPlainTextKey == nil && preferences.keyCoverEnabled == .selfGeneratedPassword,
-           let resolved = passwordStore.resolveSelfGeneratedPassword(allowLegacyKeychainMigration: true) {
-            keyCoverPlainTextKey = resolved
+    private func ensureSelfGeneratedKey() -> String? {
+        if let existing = keyCoverPlainTextKey {
+            return existing
         }
-        guard let key = keyCoverPlainTextKey else {
+        guard preferences.keyCoverEnabled == .selfGeneratedPassword,
+              let resolved = passwordStore.resolveSelfGeneratedPassword(allowLegacyKeychainMigration: true) else {
+            return nil
+        }
+        keyCoverPlainTextKey = resolved
+        return resolved
+    }
+
+    func lockChain(_ keychain: KeyCoverKey) throws {
+        guard let key = ensureSelfGeneratedKey() else {
             return
         }
         let obs = observable
@@ -175,16 +184,8 @@ nonisolated final class KeyCover: Sendable {
     }
 
     func lockAllChainsSynchronously(excluding runningBundleIDs: Set<String> = []) {
-        guard isKeyCoverEnabled() else { return }
-        if keyCoverPlainTextKey == nil && preferences.keyCoverEnabled == .selfGeneratedPassword,
-           let resolved = passwordStore.resolveSelfGeneratedPassword(allowLegacyKeychainMigration: true) {
-            keyCoverPlainTextKey = resolved
-        }
-        guard let key = keyCoverPlainTextKey else { return }
-        for keychain in listKeychains() {
-            if runningBundleIDs.contains(keychain.appBundleID) {
-                continue
-            }
+        guard isKeyCoverEnabled(), let key = ensureSelfGeneratedKey() else { return }
+        for keychain in listKeychains() where !runningBundleIDs.contains(keychain.appBundleID) {
             try? withChainLock(for: keychain.appBundleID) {
                 guard !keychain.chainEncryptionStatus else { return }
                 try keychain.encryptKeyDB(plainTextKey: key)
@@ -199,14 +200,8 @@ nonisolated final class KeyCover: Sendable {
                 Self.liveWorkspaceRunningBundleIDs()
             }
             let excluded = (runningBundleIDs ?? []).union(workspaceRunning)
-            if keyCoverPlainTextKey == nil && preferences.keyCoverEnabled == .selfGeneratedPassword,
-               let resolved = passwordStore.resolveSelfGeneratedPassword(allowLegacyKeychainMigration: true) {
-                keyCoverPlainTextKey = resolved
-            }
-            for keychain in listKeychains() {
-                if excluded.contains(keychain.appBundleID) {
-                    continue
-                }
+            guard ensureSelfGeneratedKey() != nil else { return }
+            for keychain in listKeychains() where !excluded.contains(keychain.appBundleID) {
                 try? lockChain(keychain)
             }
         }
@@ -327,14 +322,6 @@ final class KeyCoverObservable {
 }
 
 nonisolated final class KeyCoverPassword: Sendable {
-    private struct WeakKeyCoverBox: Sendable {
-        weak var value: KeyCover?
-    }
-
-    private struct WeakObservableBox: Sendable {
-        weak var value: KeyCoverObservable?
-    }
-
     static let tag = "app.makedie.masterkey"
 
     static var defaultStoreDirectory: URL {
@@ -346,8 +333,8 @@ nonisolated final class KeyCoverPassword: Sendable {
     private let playChainDirectory: URL
     private let legacyKeychainReader: @Sendable () -> String?
     private let legacyKeychainDeleter: @Sendable () -> Void
-    private let keyCoverBox: Mutex<WeakKeyCoverBox>
-    private let observableBox: Mutex<WeakObservableBox>
+    private let keyCoverBox: Mutex<WeakBox<KeyCover>>
+    private let observableBox: Mutex<WeakBox<KeyCoverObservable>>
 
     private var keyCover: KeyCover? {
         keyCoverBox.withLock { $0.value }
@@ -367,8 +354,8 @@ nonisolated final class KeyCoverPassword: Sendable {
         legacyKeychainDeleter: (@Sendable () -> Void)? = nil
     ) {
         self.preferences = preferences
-        self.keyCoverBox = Mutex(WeakKeyCoverBox(value: keyCover))
-        self.observableBox = Mutex(WeakObservableBox(value: observable))
+        self.keyCoverBox = Mutex(WeakBox(value: keyCover))
+        self.observableBox = Mutex(WeakBox(value: observable))
         self.vaultStore = KeyCoverVaultStore(storeDirectory: storeDirectory)
         self.playChainDirectory = playChainDirectory
         self.legacyKeychainReader = legacyKeychainReader ?? Self.defaultLegacyKeychainReader
@@ -420,6 +407,30 @@ nonisolated final class KeyCoverPassword: Sendable {
         return legacyKey
     }
 
+    private func withOptionalChainLock<T>(for bundleID: String, _ body: () throws -> T) rethrows -> T {
+        if let keyCover {
+            return try keyCover.withChainLock(for: bundleID, body)
+        }
+        return try body()
+    }
+
+    private static func currentRunningBundleIDs() -> Set<String> {
+        if ProcessInfo.isRunningUnitTests { return [] }
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { KeyCover.liveWorkspaceRunningBundleIDs() }
+        }
+        return DispatchQueue.main.sync {
+            MainActor.assumeIsolated { KeyCover.liveWorkspaceRunningBundleIDs() }
+        }
+    }
+
+    private func notifyObservableUpdate() {
+        let obs = observable
+        Task { @MainActor [weak obs] in
+            obs?.update()
+        }
+    }
+
     @discardableResult
     func setKeyCoverPassword(_ key: String, mode: KeyCoverStatus? = nil, currentPassword: String? = nil) -> Bool {
         let targetMode = mode
@@ -429,15 +440,7 @@ nonisolated final class KeyCoverPassword: Sendable {
 
         let allChains = KeyCover.listKeychains(in: playChainDirectory)
         let encryptedChains = allChains.filter(\.chainEncryptionStatus)
-        let runningBundleIDs: Set<String> = {
-            if ProcessInfo.isRunningUnitTests { return [] }
-            if Thread.isMainThread {
-                return MainActor.assumeIsolated { KeyCover.liveWorkspaceRunningBundleIDs() }
-            }
-            return DispatchQueue.main.sync {
-                MainActor.assumeIsolated { KeyCover.liveWorkspaceRunningBundleIDs() }
-            }
-        }()
+        let runningBundleIDs = Self.currentRunningBundleIDs()
         let existingRecord = readRecord()
 
         let resolvedOldKey: String?
@@ -474,11 +477,7 @@ nonisolated final class KeyCoverPassword: Sendable {
                     return false
                 }
                 do {
-                    if let keyCover {
-                        try keyCover.withChainLock(for: chain.appBundleID) {
-                            try chain.decryptKeyDB(plainTextKey: oldKey)
-                        }
-                    } else {
+                    try withOptionalChainLock(for: chain.appBundleID) {
                         try chain.decryptKeyDB(plainTextKey: oldKey)
                     }
                     decryptedForRotation.append(chain)
@@ -511,16 +510,10 @@ nonisolated final class KeyCoverPassword: Sendable {
         keyCover?.keyCoverPlainTextKey = key
 
         var hadEncryptionError = false
-        for keychain in KeyCover.listKeychains(in: playChainDirectory) where !keychain.chainEncryptionStatus {
-            if runningBundleIDs.contains(keychain.appBundleID) {
-                continue
-            }
+        for keychain in KeyCover.listKeychains(in: playChainDirectory)
+        where !keychain.chainEncryptionStatus && !runningBundleIDs.contains(keychain.appBundleID) {
             do {
-                if let keyCover {
-                    try keyCover.withChainLock(for: keychain.appBundleID) {
-                        try keychain.encryptKeyDB(plainTextKey: key)
-                    }
-                } else {
+                try withOptionalChainLock(for: keychain.appBundleID) {
                     try keychain.encryptKeyDB(plainTextKey: key)
                 }
             } catch {
@@ -529,10 +522,7 @@ nonisolated final class KeyCoverPassword: Sendable {
             }
         }
 
-        let obs = observable
-        Task { @MainActor [weak obs] in
-            obs?.update()
-        }
+        notifyObservableUpdate()
         return !hadEncryptionError
     }
 
@@ -588,10 +578,7 @@ nonisolated final class KeyCoverPassword: Sendable {
         preferences.keyCoverEnabled = .disabled
         keyCover?.keyCoverPlainTextKey = nil
 
-        let obs = observable
-        Task { @MainActor [weak obs] in
-            obs?.update()
-        }
+        notifyObservableUpdate()
         return true
     }
 

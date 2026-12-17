@@ -136,65 +136,23 @@ nonisolated final class Keymapping: @unchecked Sendable {
 
     private func readRegularFileNoFollowLocked(at url: URL) throws -> Data {
         try verifyBaseDirectoryLocked()
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else {
-            let err = errno
-            if err == ELOOP {
+        do {
+            return try POSIXFileIO.readRegularFileNoFollow(at: url)
+        } catch let err as POSIXError {
+            if err.code == .ELOOP || err.code == .EFTYPE {
                 throw KeymappingError.unsafePath(url.lastPathComponent)
             }
-            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .ENOENT)
+            throw err
         }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? handle.close() }
-
-        var st = Darwin.stat()
-        guard Darwin.fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG else {
-            throw KeymappingError.unsafePath(url.lastPathComponent)
-        }
-        return try handle.readToEnd() ?? Data()
     }
 
     private func writeRegularFileAtomicallyNoFollowLocked(_ data: Data, to url: URL) throws {
         try verifyBaseDirectoryLocked()
-        var existingStat = Darwin.stat()
-        if Darwin.lstat(url.path, &existingStat) == 0,
-           (existingStat.st_mode & S_IFMT) != S_IFREG {
+        do {
+            try POSIXFileIO.writeFileAtomicallyNoFollow(data: data, to: url, permissions: 0o600)
+        } catch let err as POSIXError where err.code == .ELOOP || err.code == .EFTYPE {
             throw KeymappingError.unsafePath(url.lastPathComponent)
         }
-
-        let tempURL = baseKeymapURL.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
-        let fd = Darwin.open(
-            tempURL.path,
-            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-            0o600
-        )
-        guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
-        }
-        var committed = false
-        defer {
-            _ = Darwin.close(fd)
-            if !committed {
-                _ = Darwin.unlink(tempURL.path)
-            }
-        }
-        try data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
-            var written = 0
-            while written < rawBuf.count {
-                let rc = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
-                if rc < 0 {
-                    if errno == EINTR { continue }
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-                written += rc
-            }
-        }
-        guard Darwin.rename(tempURL.path, url.path) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        committed = true
     }
 
     private func validatedKeymapPath(name: String) throws -> URL {

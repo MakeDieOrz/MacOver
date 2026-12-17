@@ -150,7 +150,6 @@ final class LumineAgentCoordinator {
     @ObservationIgnored private let consentStore: LuminePrivacyConsentStore
     @ObservationIgnored private let runtimeManager: LumineExternalRuntimeManager
     @ObservationIgnored private let weightManager: LumineModelWeightManager
-    @ObservationIgnored private let restartTracker = LumineRestartBackoffTracker()
     @ObservationIgnored private let capture = LumineSCStreamCapture()
     @ObservationIgnored private let takeoverMonitor = LumineHumanTakeoverMonitor()
     @ObservationIgnored private let abortGate = LumineAbortGate()
@@ -976,15 +975,6 @@ final class LumineAgentCoordinator {
         }
     }
 
-    private struct ControlLoopConfig {
-        let wireClient: LumineWireClient
-        let shmClient: LuminePlayToolsSHMClient
-        let renderedPrompt: String
-        let modelName: String
-        let framePreset: LumineFramePreset
-        let promptSession: LumineSystemPromptSession
-    }
-
     private func applyTurnMetrics(_ update: LumineTurnMetricsUpdate, expectedGeneration: UInt64? = nil) {
         if let expectedGeneration, expectedGeneration != sessionGeneration {
             return
@@ -1283,7 +1273,6 @@ final class LumineAgentCoordinator {
                 _ = proc.stopGracefully(waitSeconds: 2.0)
             }.value
         }
-        restartTracker.reset()
         guestMode = .off
         activeSessionPromptSHA256 = nil
         activeSessionInstruction = nil

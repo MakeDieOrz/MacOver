@@ -74,31 +74,26 @@ struct StudioInputCards: View {
                 isOn: $settings.settings.keymapping,
                 detailKey: "settings.toggle.km.help"
             )
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "settings.toggle.autoKM",
                 isOn: $settings.settings.noKMOnInput,
                 detailKey: "settings.toggle.autoKM.help"
             )
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "settings.toggle.enableScrollWheel",
                 isOn: $settings.settings.enableScrollWheel,
                 detailKey: "settings.toggle.enableScrollWheel.help"
             )
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "settings.toggle.rightClickLongPress",
                 isOn: $settings.settings.rightClickLongPress,
                 detailKey: "settings.toggle.rightClickLongPress.help"
             )
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "settings.toggle.disableBuiltinMouse",
                 isOn: $settings.settings.disableBuiltinMouse,
                 detailKey: "settings.toggle.disableBuiltinMouse.help"
             )
-            MCRowDivider()
             MCSettingRow(title: Text(verbatim: MCLocalizer.format(
                 "settings.slider.mouseSensitivity",
                 locale: locale,
@@ -118,7 +113,6 @@ struct StudioInputCards: View {
                 isOn: $settings.settings.controllerFrameAlignedInput,
                 detailKey: "settings.controller.frameAligned.help"
             )
-            MCRowDivider()
             MCSettingRow(title: Text("settings.controller.responseCurve")) {
                 Picker("", selection: $settings.settings.controllerResponseCurve) {
                     ForEach(ControllerResponseCurve.allCases, id: \.self) { curve in
@@ -129,35 +123,29 @@ struct StudioInputCards: View {
                 .pickerStyle(.menu)
                 .frame(maxWidth: 180)
             }
-            MCRowDivider()
             controllerPercentSlider(
                 "settings.controller.leftDeadzone",
                 value: $settings.settings.controllerLeftDeadzone,
                 range: 0.0...0.45
             )
-            MCRowDivider()
             controllerPercentSlider(
                 "settings.controller.rightDeadzone",
                 value: $settings.settings.controllerRightDeadzone,
                 range: 0.0...0.45
             )
-            MCRowDivider()
             controllerPercentSlider(
                 "settings.controller.triggerThreshold",
                 value: $settings.settings.controllerTriggerThreshold,
                 range: 0.05...0.95
             )
-            MCRowDivider()
             controllerScalarSlider(
                 "settings.controller.cameraSensitivityX",
                 value: $settings.settings.controllerCameraSensitivityX
             )
-            MCRowDivider()
             controllerScalarSlider(
                 "settings.controller.cameraSensitivityY",
                 value: $settings.settings.controllerCameraSensitivityY
             )
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "settings.controller.invertCameraY",
                 isOn: $settings.settings.controllerInvertCameraY
@@ -204,7 +192,6 @@ struct StudioInputCards: View {
             .controlSize(.small)
             .padding(.bottom, MCSpacing.small)
             ForEach(keymapVM.keymapURLS, id: \.self) { url in
-                MCRowDivider()
                 keymapRow(url)
             }
         }
@@ -581,55 +568,39 @@ struct StudioKeymapSemanticsSheet: View {
     }
 
     private func bindingForSemantics(_ kind: KeymapControlKind) -> Binding<String> {
+        Binding(
+            get: { semanticsValue(for: kind) ?? "" },
+            set: { setSemanticsValue($0, for: kind) }
+        )
+    }
+
+    private func semanticsValue(for kind: KeymapControlKind) -> String? {
         switch kind {
-        case .button(let idx):
-            return Binding(
-                get: {
-                    editedKeymap.buttonModels.indices.contains(idx)
-                        ? (editedKeymap.buttonModels[idx].semanticDescription ?? "")
-                        : ""
-                },
-                set: { val in
-                    guard editedKeymap.buttonModels.indices.contains(idx) else { return }
-                    editedKeymap.buttonModels[idx].semanticDescription = val
-                }
-            )
-        case .draggable(let idx):
-            return Binding(
-                get: {
-                    editedKeymap.draggableButtonModels.indices.contains(idx)
-                        ? (editedKeymap.draggableButtonModels[idx].semanticDescription ?? "")
-                        : ""
-                },
-                set: { val in
-                    guard editedKeymap.draggableButtonModels.indices.contains(idx) else { return }
-                    editedKeymap.draggableButtonModels[idx].semanticDescription = val
-                }
-            )
-        case .joystick(let idx):
-            return Binding(
-                get: {
-                    editedKeymap.joystickModel.indices.contains(idx)
-                        ? (editedKeymap.joystickModel[idx].semanticDescription ?? "")
-                        : ""
-                },
-                set: { val in
-                    guard editedKeymap.joystickModel.indices.contains(idx) else { return }
-                    editedKeymap.joystickModel[idx].semanticDescription = val
-                }
-            )
-        case .mouseArea(let idx):
-            return Binding(
-                get: {
-                    editedKeymap.mouseAreaModel.indices.contains(idx)
-                        ? (editedKeymap.mouseAreaModel[idx].semanticDescription ?? "")
-                        : ""
-                },
-                set: { val in
-                    guard editedKeymap.mouseAreaModel.indices.contains(idx) else { return }
-                    editedKeymap.mouseAreaModel[idx].semanticDescription = val
-                }
-            )
+        case .button(let idx) where editedKeymap.buttonModels.indices.contains(idx):
+            editedKeymap.buttonModels[idx].semanticDescription
+        case .draggable(let idx) where editedKeymap.draggableButtonModels.indices.contains(idx):
+            editedKeymap.draggableButtonModels[idx].semanticDescription
+        case .joystick(let idx) where editedKeymap.joystickModel.indices.contains(idx):
+            editedKeymap.joystickModel[idx].semanticDescription
+        case .mouseArea(let idx) where editedKeymap.mouseAreaModel.indices.contains(idx):
+            editedKeymap.mouseAreaModel[idx].semanticDescription
+        default:
+            nil
+        }
+    }
+
+    private func setSemanticsValue(_ val: String, for kind: KeymapControlKind) {
+        switch kind {
+        case .button(let idx) where editedKeymap.buttonModels.indices.contains(idx):
+            editedKeymap.buttonModels[idx].semanticDescription = val
+        case .draggable(let idx) where editedKeymap.draggableButtonModels.indices.contains(idx):
+            editedKeymap.draggableButtonModels[idx].semanticDescription = val
+        case .joystick(let idx) where editedKeymap.joystickModel.indices.contains(idx):
+            editedKeymap.joystickModel[idx].semanticDescription = val
+        case .mouseArea(let idx) where editedKeymap.mouseAreaModel.indices.contains(idx):
+            editedKeymap.mouseAreaModel[idx].semanticDescription = val
+        default:
+            break
         }
     }
 
@@ -668,11 +639,8 @@ struct StudioKeymapSemanticsSheet: View {
     }
 
     private func loadScreenshotFromFile() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.png, .jpeg, .heic]
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        guard panel.runModal() == .OK, let url = panel.url, let loaded = NSImage(contentsOf: url) else {
+        let urls = MCFilePanels.openModal(MCFilePanels.OpenConfig(allowedContentTypes: [.png, .jpeg, .heic]))
+        guard let url = urls.first, let loaded = NSImage(contentsOf: url) else {
             return
         }
         statusMessage = nil

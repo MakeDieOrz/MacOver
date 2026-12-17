@@ -86,6 +86,73 @@ enum StudioContainerAppStatus {
     }
 }
 
+private struct StudioCardHeader<Icon: View>: View {
+    let title: String
+    let bundleID: String
+    let versionText: String
+    @ViewBuilder let icon: Icon
+
+    var body: some View {
+        HStack(spacing: MCSpacing.medium) {
+            icon
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.headline)
+                    .lineLimit(1)
+                Text(verbatim: bundleID)
+                    .font(MCTypography.tabular)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(verbatim: versionText)
+                    .font(MCTypography.tabular)
+                    .foregroundStyle(.tertiary)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+private struct StudioCardFooter<Actions: View>: View {
+    let status: (titleKey: String, tone: MCTone, systemImage: String)
+    let showActions: Bool
+    @ViewBuilder let actions: Actions
+
+    var body: some View {
+        HStack(spacing: MCSpacing.xSmall) {
+            MCStatusPill(status.titleKey, tone: status.tone, systemImage: status.systemImage, compact: true)
+            Spacer(minLength: MCSpacing.xxSmall)
+            if showActions {
+                actions
+            }
+        }
+        .frame(minHeight: 24)
+    }
+}
+
+private struct StudioCardCircleButton: View {
+    let systemImage: String
+    let helpKey: String
+    let tint: Color
+    var disabled = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 24, height: 24)
+                .mcInteractiveGlass(in: Circle(), fallbackFill: Color.primary.opacity(0.10))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(LocalizedStringKey(helpKey))
+        .accessibilityLabel(Text(LocalizedStringKey(helpKey)))
+    }
+}
+
 struct StudioAppCard: View {
     @Environment(\.appearsActive) private var appearsActive
     @Environment(AppNavigationState.self) private var navState
@@ -106,14 +173,12 @@ struct StudioAppCard: View {
             identityRow
             deviceRow
             loadRow
-            HStack(spacing: MCSpacing.xSmall) {
-                MCStatusPill(status.titleKey, tone: status.tone, systemImage: status.systemImage, compact: true)
-                Spacer(minLength: MCSpacing.xxSmall)
-                if isHovered || isSelected || app.isBusy {
-                    actionButtons
-                }
+            StudioCardFooter(
+                status: (status.titleKey, status.tone, status.systemImage),
+                showActions: isHovered || isSelected || app.isBusy
+            ) {
+                actionButtons
             }
-            .frame(minHeight: 24)
         }
         .padding(MCSpacing.medium)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -165,22 +230,12 @@ struct StudioAppCard: View {
     }
 
     private var identityRow: some View {
-        HStack(spacing: MCSpacing.medium) {
+        StudioCardHeader(
+            title: app.name,
+            bundleID: app.info.bundleIdentifier,
+            versionText: "v\(app.info.bundleVersion)"
+        ) {
             AppIconView(app: app, size: 52, cornerRadius: 12)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(app.name)
-                    .font(.headline)
-                    .lineLimit(1)
-                Text(verbatim: app.info.bundleIdentifier)
-                    .font(MCTypography.tabular)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(verbatim: "v\(app.info.bundleVersion)")
-                    .font(MCTypography.tabular)
-                    .foregroundStyle(.tertiary)
-            }
-            Spacer(minLength: 0)
         }
     }
 
@@ -224,35 +279,22 @@ struct StudioAppCard: View {
             if app.isBusy {
                 ProgressView().controlSize(.mini).frame(width: 24, height: 24)
             } else {
-                cardButton(app.isRunning ? "stop.fill" : "play.fill",
-                           help: app.isRunning ? "action.quit" : "action.launch",
-                           tint: app.isRunning ? .red : .accentColor) {
+                StudioCardCircleButton(
+                    systemImage: app.isRunning ? "stop.fill" : "play.fill",
+                    helpKey: app.isRunning ? "action.quit" : "action.launch",
+                    tint: app.isRunning ? .red : .accentColor
+                ) {
                     toggleRun()
                 }
             }
-            cardButton("slider.horizontal.3", help: "action.configure", tint: .primary) {
+            StudioCardCircleButton(
+                systemImage: "slider.horizontal.3",
+                helpKey: "action.configure",
+                tint: .primary
+            ) {
                 shell.openWorkbench(for: app, tabID: ConfigPane.overview.rawValue, navState: navState)
             }
         }
-    }
-
-    private func cardButton(
-        _ systemImage: String,
-        help: String,
-        tint: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 24, height: 24)
-                .mcInteractiveGlass(in: Circle(), fallbackFill: Color.primary.opacity(0.10))
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .help(LocalizedStringKey(help))
-        .accessibilityLabel(Text(LocalizedStringKey(help)))
     }
 
     private func toggleRun() {
@@ -308,14 +350,9 @@ struct StudioContainerAppCard: View {
             identityRow
             containerRow
             runtimeRow
-            HStack(spacing: MCSpacing.xSmall) {
-                MCStatusPill(status.titleKey, tone: status.tone, systemImage: status.systemImage, compact: true)
-                Spacer(minLength: MCSpacing.xxSmall)
-                if isHovered || isAppBusy {
-                    actionButtons
-                }
+            StudioCardFooter(status: status, showActions: isHovered || isAppBusy) {
+                actionButtons
             }
-            .frame(minHeight: 24)
         }
         .padding(MCSpacing.medium)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -375,22 +412,12 @@ struct StudioContainerAppCard: View {
     }
 
     private var identityRow: some View {
-        HStack(spacing: MCSpacing.medium) {
+        StudioCardHeader(
+            title: app.name,
+            bundleID: app.bundleIdentifier,
+            versionText: "v\(app.version ?? "-")"
+        ) {
             iconBadge
-            VStack(alignment: .leading, spacing: 2) {
-                Text(app.name)
-                    .font(.headline)
-                    .lineLimit(1)
-                Text(verbatim: app.bundleIdentifier)
-                    .font(MCTypography.tabular)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(verbatim: "v\(app.version ?? "-")")
-                    .font(MCTypography.tabular)
-                    .foregroundStyle(.tertiary)
-            }
-            Spacer(minLength: 0)
         }
     }
 
@@ -455,33 +482,23 @@ struct StudioContainerAppCard: View {
             if isAppBusy {
                 ProgressView().controlSize(.mini).frame(width: 24, height: 24)
             } else {
-                Button {
+                StudioCardCircleButton(
+                    systemImage: "play.fill",
+                    helpKey: "action.launch",
+                    tint: Color.accentColor,
+                    disabled: !runtime.isVPhoneInstalled || runtime.isBusy
+                ) {
                     launchApp()
-                } label: {
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .frame(width: 24, height: 24)
-                        .mcInteractiveGlass(in: Circle(), fallbackFill: Color.primary.opacity(0.10))
-                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .disabled(!runtime.isVPhoneInstalled || runtime.isBusy)
-                .help("action.launch")
             }
 
-            Button {
+            StudioCardCircleButton(
+                systemImage: "slider.horizontal.3",
+                helpKey: "containers.action.detail",
+                tint: .primary
+            ) {
                 openContainerConsole()
-            } label: {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 24, height: 24)
-                    .mcInteractiveGlass(in: Circle(), fallbackFill: Color.primary.opacity(0.10))
-                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
-            .help("containers.action.detail")
         }
     }
 

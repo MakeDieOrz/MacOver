@@ -16,9 +16,7 @@ nonisolated class Entitlements {
 
     private struct RulesCacheKey: Equatable, Sendable {
         let path: String
-        let mtimeSec: Int
-        let mtimeNSec: Int
-        let fileSize: UInt64
+        let stamp: FileStatStamp
     }
 
     private struct CompositeRulesCacheKey: Equatable, Sendable {
@@ -40,14 +38,8 @@ nonisolated class Entitlements {
     private static let cachedBundleRulesState = Mutex<[String: CachedBundleRulesEntry]>([:])
 
     private static func fileCacheKey(at url: URL) -> RulesCacheKey? {
-        var st = stat()
-        guard stat(url.path, &st) == 0 else { return nil }
-        return RulesCacheKey(
-            path: url.path,
-            mtimeSec: st.st_mtimespec.tv_sec,
-            mtimeNSec: st.st_mtimespec.tv_nsec,
-            fileSize: UInt64(max(0, st.st_size))
-        )
+        guard let stamp = FileStatStamp(url: url) else { return nil }
+        return RulesCacheKey(path: url.path, stamp: stamp)
     }
 
     static var playCoverEntitlementsDir: URL {
@@ -69,21 +61,8 @@ nonisolated class Entitlements {
     }
 
     static func dumpEntitlements(exec: URL) throws -> [String: Any] {
-        var staticCode: SecStaticCode?
-        if SecStaticCodeCreateWithPath(exec as CFURL, [], &staticCode) == errSecSuccess,
-           let code = staticCode {
-            var infoCF: CFDictionary?
-            let status = SecCodeCopySigningInformation(
-                code,
-                SecCSFlags(rawValue: kSecCSSigningInformation),
-                &infoCF
-            )
-            if status == errSecCSUnsigned {
-                return [:]
-            }
-            if status == errSecSuccess, let info = infoCF as? [String: Any] {
-                return info[kSecCodeInfoEntitlementsDict as String] as? [String: Any] ?? [:]
-            }
+        if let entitlements = SecCodeHelper.entitlementsDictionary(for: exec) {
+            return entitlements
         }
         let result = try [String: Any].read(try copyEntitlements(exec: exec))
         return result ?? [:]
@@ -157,17 +136,6 @@ nonisolated class Entitlements {
         }
     }
 
-    private static func cacheKey(for url: URL) -> RulesCacheKey? {
-        var st = stat()
-        guard stat(url.path, &st) == 0 else { return nil }
-        return RulesCacheKey(
-            path: url.path,
-            mtimeSec: Int(st.st_mtimespec.tv_sec),
-            mtimeNSec: Int(st.st_mtimespec.tv_nsec),
-            fileSize: UInt64(st.st_size)
-        )
-    }
-
     private static func decodeRulesFile(at url: URL) throws -> PlayRules {
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         return try YAMLDecoder().decode(PlayRules.self, from: data)
@@ -188,8 +156,8 @@ nonisolated class Entitlements {
         }
 
         let compositeKey = CompositeRulesCacheKey(
-            bundled: bundledURL.flatMap { cacheKey(for: $0) },
-            custom: customExists ? cacheKey(for: customURL) : nil
+            bundled: bundledURL.flatMap { fileCacheKey(at: $0) },
+            custom: customExists ? fileCacheKey(at: customURL) : nil
         )
         let cached = cachedDefaultRulesState.withLock { state -> PlayRules? in
             (state.key == compositeKey) ? state.rules : nil
@@ -198,33 +166,27 @@ nonisolated class Entitlements {
             return cached
         }
 
+        func loadDefaultRules(at url: URL) throws -> PlayRules {
+            do {
+                return try decodeRulesFile(at: url)
+            } catch {
+                print("failed to get default rules at \(url): \(error)")
+                throw PlayCoverError.entitlementsError("failed to get default rules at \(url): \(error)")
+            }
+        }
+
         var merged: PlayRules
         if let bundledURL {
-            do {
-                merged = try decodeRulesFile(at: bundledURL)
-            } catch {
-                print("failed to get default rules at \(bundledURL): \(error)")
-                throw PlayCoverError.entitlementsError("failed to get default rules at \(bundledURL): \(error)")
-            }
+            merged = try loadDefaultRules(at: bundledURL)
             if customExists {
-                do {
-                    let custom = try decodeRulesFile(at: customURL)
-                    merged.allow = EntitlementsComposer.mergeRuleLists(merged.allow, custom.allow)
-                    merged.bypass = EntitlementsComposer.mergeRuleLists(merged.bypass, custom.bypass)
-                    merged.greenlist = EntitlementsComposer.mergeRuleLists(merged.greenlist, custom.greenlist)
-                    merged.blocklist = EntitlementsComposer.mergeRuleLists(merged.blocklist, custom.blocklist)
-                } catch {
-                    print("failed to get default rules at \(customURL): \(error)")
-                    throw PlayCoverError.entitlementsError("failed to get default rules at \(customURL): \(error)")
-                }
+                let custom = try loadDefaultRules(at: customURL)
+                merged.allow = EntitlementsComposer.mergeRuleLists(merged.allow, custom.allow)
+                merged.bypass = EntitlementsComposer.mergeRuleLists(merged.bypass, custom.bypass)
+                merged.greenlist = EntitlementsComposer.mergeRuleLists(merged.greenlist, custom.greenlist)
+                merged.blocklist = EntitlementsComposer.mergeRuleLists(merged.blocklist, custom.blocklist)
             }
         } else {
-            do {
-                merged = try decodeRulesFile(at: customURL)
-            } catch {
-                print("failed to get default rules at \(customURL): \(error)")
-                throw PlayCoverError.entitlementsError("failed to get default rules at \(customURL): \(error)")
-            }
+            merged = try loadDefaultRules(at: customURL)
         }
 
         cachedDefaultRulesState.withLock { state in
@@ -264,9 +226,7 @@ nonisolated class Entitlements {
         }
 
         do {
-            let data = try Data(contentsOf: path, options: .mappedIfSafe)
-            let decoder = YAMLDecoder()
-            let decoded: PlayRules = try decoder.decode(PlayRules.self, from: data)
+            let decoded = try decodeRulesFile(at: path)
             cachedBundleRulesState.withLock {
                 $0[bundleID] = CachedBundleRulesEntry(key: currentKey, rules: decoded)
             }
@@ -275,10 +235,6 @@ nonisolated class Entitlements {
             print("failed to get bundle rules at \(path): \(error)")
             throw error
         }
-    }
-
-    public static func isAppRequireUnsandbox(_ app: BaseApp) -> Bool {
-        false
     }
 
     static let entitlements_template = """
@@ -301,25 +257,21 @@ nonisolated extension Dictionary {
         try data.write(to: toUrl, options: .atomic)
     }
 
-    static func read(_ from: URL) throws -> Dictionary? {
+    private static func readPlistDictionary(from data: Data?) throws -> Dictionary? {
+        guard let data else { return nil }
         var format = PropertyListSerialization.PropertyListFormat.xml
-        if let data = FileManager.default.contents(atPath: from.path) {
-            return try PropertyListSerialization.propertyList(
-                from: data,
-                options: .mutableContainersAndLeaves,
-                format: &format) as? Dictionary
-        }
-        return nil
+        return try PropertyListSerialization.propertyList(
+            from: data,
+            options: .mutableContainersAndLeaves,
+            format: &format
+        ) as? Dictionary
+    }
+
+    static func read(_ from: URL) throws -> Dictionary? {
+        try readPlistDictionary(from: FileManager.default.contents(atPath: from.path))
     }
 
     static func read(_ from: String) throws -> Dictionary? {
-        var format = PropertyListSerialization.PropertyListFormat.xml
-        if let data = from.data(using: .utf8) {
-            return try PropertyListSerialization.propertyList(
-                from: data,
-                options: .mutableContainersAndLeaves,
-                format: &format) as? Dictionary
-        }
-        return nil
+        try readPlistDictionary(from: from.data(using: .utf8))
     }
 }

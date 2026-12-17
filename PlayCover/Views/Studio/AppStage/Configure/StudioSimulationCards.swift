@@ -65,46 +65,42 @@ struct StudioVirtualLocationCards: View {
             systemImage: "location.fill.viewfinder",
             tone: .info
         ) {
-            HStack {
-                MCStatusPill("sim.liveApplyBadge", tone: .positive, systemImage: "bolt.fill", compact: true)
-                Spacer(minLength: 0)
-            }
-            .padding(.bottom, MCSpacing.xSmall)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    MCStatusPill("sim.liveApplyBadge", tone: .positive, systemImage: "bolt.fill", compact: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.bottom, MCSpacing.xSmall)
 
-            MCToggleRow(
-                titleKey: "sim.location.enable",
-                isOn: Binding(
-                    get: { settings.settings.virtualLocationEnabled },
-                    set: { newValue in
-                        settings.update { $0.virtualLocationEnabled = newValue }
-                        _ = settings.flush()
-                    }
+                MCToggleRow(
+                    titleKey: "sim.location.enable",
+                    isOn: settings.binding(\.virtualLocationEnabled, flush: true)
                 )
-            )
-            MCRowDivider()
-
-            mapSearchRow
-            mapCanvas
-                .padding(.vertical, MCSpacing.small)
-
-            MCRowDivider()
-            MCSettingRow("sim.location.coordSystem") {
-                Picker("sim.location.coordSystem", selection: $coordSystem) {
-                    Text(verbatim: "WGS-84").tag(VirtualLocationCoordSystem.wgs84)
-                    Text(verbatim: "GCJ-02").tag(VirtualLocationCoordSystem.gcj02)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .fixedSize()
-                .onChange(of: coordSystem) { _, newValue in
-                    if settings.settings.virtualLocationCoordSystem != newValue.rawValue {
-                        settings.update { $0.virtualLocationCoordSystem = newValue.rawValue }
-                        _ = settings.flush()
-                    }
-                    syncCoordinateFields()
-                }
             }
-            coordinateEntryGrid
+            VStack(alignment: .leading, spacing: 0) {
+                mapSearchRow
+                mapCanvas
+                    .padding(.vertical, MCSpacing.small)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                MCSettingRow("sim.location.coordSystem") {
+                    Picker("sim.location.coordSystem", selection: $coordSystem) {
+                        Text(verbatim: "WGS-84").tag(VirtualLocationCoordSystem.wgs84)
+                        Text(verbatim: "GCJ-02").tag(VirtualLocationCoordSystem.gcj02)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                    .onChange(of: coordSystem) { _, newValue in
+                        if settings.settings.virtualLocationCoordSystem != newValue.rawValue {
+                            settings.update { $0.virtualLocationCoordSystem = newValue.rawValue }
+                            _ = settings.flush()
+                        }
+                        syncCoordinateFields()
+                    }
+                }
+                coordinateEntryGrid
+            }
         }
     }
 
@@ -116,41 +112,19 @@ struct StudioVirtualLocationCards: View {
             tone: .neutral
         ) {
             presetsAndFavoritesStrip
-            MCRowDivider()
             MCSettingRow("sim.location.altitude") {
                 HStack(spacing: 6) {
-                    Slider(
-                        value: Binding(
-                            get: { settings.settings.virtualLocationAltitude },
-                            set: { val in settings.update { $0.virtualLocationAltitude = val } }
-                        ),
-                        in: -50...1500,
-                        step: 1
-                    )
-                    .frame(width: 120)
-                    .onChange(of: settings.settings.virtualLocationAltitude) { _, _ in
-                        _ = settings.flush()
-                    }
+                    Slider(value: settings.binding(\.virtualLocationAltitude, flush: true), in: -50...1500, step: 1)
+                        .frame(width: 120)
                     Text(verbatim: String(format: "%.0f m", settings.settings.virtualLocationAltitude))
                         .font(MCTypography.captionMono)
                         .frame(width: 54, alignment: .trailing)
                 }
             }
-            MCRowDivider()
             MCSettingRow("sim.location.jitter") {
                 HStack(spacing: 6) {
-                    Slider(
-                        value: Binding(
-                            get: { settings.settings.virtualLocationJitterMeters },
-                            set: { val in settings.update { $0.virtualLocationJitterMeters = val } }
-                        ),
-                        in: 0...15,
-                        step: 0.5
-                    )
-                    .frame(width: 120)
-                    .onChange(of: settings.settings.virtualLocationJitterMeters) { _, _ in
-                        _ = settings.flush()
-                    }
+                    Slider(value: settings.binding(\.virtualLocationJitterMeters, flush: true), in: 0...15, step: 0.5)
+                        .frame(width: 120)
                     Text(verbatim: String(format: "±%.1f m", settings.settings.virtualLocationJitterMeters))
                         .font(MCTypography.captionMono)
                         .frame(width: 54, alignment: .trailing)
@@ -454,23 +428,15 @@ struct StudioVirtualCameraCards: View {
     private var bundleID: String { app.info.bundleIdentifier }
 
     private var sourceTypeBinding: Binding<VirtualCameraSourceType> {
-        Binding(
-            get: { VirtualCameraSourceType(rawSetting: settings.settings.virtualCameraSourceType) },
-            set: { newVal in
-                settings.update { $0.virtualCameraSourceType = newVal.rawValue }
-                _ = settings.flush()
-            }
-        )
+        settings.binding(flush: true) {
+            VirtualCameraSourceType(rawSetting: $0.virtualCameraSourceType)
+        } set: { $0.virtualCameraSourceType = $1.rawValue }
     }
 
     private var positionScopeBinding: Binding<VirtualCameraPositionScope> {
-        Binding(
-            get: { VirtualCameraPositionScope(rawSetting: settings.settings.virtualCameraPosition) },
-            set: { newVal in
-                settings.update { $0.virtualCameraPosition = newVal.rawValue }
-                _ = settings.flush()
-            }
-        )
+        settings.binding(flush: true) {
+            VirtualCameraPositionScope(rawSetting: $0.virtualCameraPosition)
+        } set: { $0.virtualCameraPosition = $1.rawValue }
     }
 
     var body: some View {
@@ -499,42 +465,38 @@ struct StudioVirtualCameraCards: View {
             systemImage: "camera.viewfinder",
             tone: .accent
         ) {
-            HStack {
-                MCStatusPill("sim.liveApplyBadge", tone: .positive, systemImage: "bolt.fill", compact: true)
-                Spacer(minLength: 0)
-            }
-            .padding(.bottom, MCSpacing.xSmall)
-
-            MCToggleRow(
-                titleKey: "sim.camera.enable",
-                isOn: Binding(
-                    get: { settings.settings.virtualCameraEnabled },
-                    set: { newValue in
-                        settings.update { $0.virtualCameraEnabled = newValue }
-                        _ = settings.flush()
-                    }
-                )
-            )
-            MCRowDivider()
-
-            MCSettingRow("sim.camera.sourceType") {
-                Picker("sim.camera.sourceType", selection: sourceTypeBinding) {
-                    Text("sim.camera.source.image").tag(VirtualCameraSourceType.image)
-                    Text("sim.camera.source.qrText").tag(VirtualCameraSourceType.qrText)
-                    Text("sim.camera.source.video").tag(VirtualCameraSourceType.video)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    MCStatusPill("sim.liveApplyBadge", tone: .positive, systemImage: "bolt.fill", compact: true)
+                    Spacer(minLength: 0)
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .fixedSize()
-            }
+                .padding(.bottom, MCSpacing.xSmall)
 
-            cameraPreviewBox
-                .padding(.vertical, MCSpacing.small)
-
-            if let mediaError {
-                MCNoteRow(verbatim: mediaError, tone: .critical)
+                MCToggleRow(
+                    titleKey: "sim.camera.enable",
+                    isOn: settings.binding(\.virtualCameraEnabled, flush: true)
+                )
             }
-            cameraSourceActions
+            VStack(alignment: .leading, spacing: 0) {
+                MCSettingRow("sim.camera.sourceType") {
+                    Picker("sim.camera.sourceType", selection: sourceTypeBinding) {
+                        Text("sim.camera.source.image").tag(VirtualCameraSourceType.image)
+                        Text("sim.camera.source.qrText").tag(VirtualCameraSourceType.qrText)
+                        Text("sim.camera.source.video").tag(VirtualCameraSourceType.video)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                }
+
+                cameraPreviewBox
+                    .padding(.vertical, MCSpacing.small)
+
+                if let mediaError {
+                    MCNoteRow(verbatim: mediaError, tone: .critical)
+                }
+                cameraSourceActions
+            }
         }
     }
 
@@ -555,18 +517,8 @@ struct StudioVirtualCameraCards: View {
                 .pickerStyle(.segmented)
                 .fixedSize()
             }
-            MCRowDivider()
             MCSettingRow("sim.camera.fps") {
-                Picker(
-                    "sim.camera.fps",
-                    selection: Binding(
-                        get: { settings.settings.virtualCameraFPS },
-                        set: { fps in
-                            settings.update { $0.virtualCameraFPS = fps }
-                            _ = settings.flush()
-                        }
-                    )
-                ) {
+                Picker("sim.camera.fps", selection: settings.binding(\.virtualCameraFPS, flush: true)) {
                     ForEach([5, 10, 15, 24, 30], id: \.self) { fps in
                         Text(verbatim: "\(fps) fps").tag(fps)
                     }
@@ -574,20 +526,13 @@ struct StudioVirtualCameraCards: View {
                 .labelsHidden()
                 .fixedSize()
             }
-            MCRowDivider()
             MCSettingRow("sim.camera.rotation") {
                 Picker(
                     "sim.camera.rotation",
-                    selection: Binding(
-                        get: { settings.settings.virtualCameraRotation },
-                        set: { deg in
-                            settings.update {
-                                $0.virtualCameraRotation = deg
-                                $0.virtualCameraMediaRevision += 1
-                            }
-                            _ = settings.flush()
-                        }
-                    )
+                    selection: settings.binding(flush: true, get: { $0.virtualCameraRotation }, set: {
+                        $0.virtualCameraRotation = $1
+                        $0.virtualCameraMediaRevision += 1
+                    })
                 ) {
                     ForEach([0, 90, 180, 270], id: \.self) { deg in
                         Text(verbatim: "\(deg)°").tag(deg)
@@ -597,19 +542,12 @@ struct StudioVirtualCameraCards: View {
                 .pickerStyle(.segmented)
                 .fixedSize()
             }
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "sim.camera.mirror",
-                isOn: Binding(
-                    get: { settings.settings.virtualCameraMirror },
-                    set: { mirrored in
-                        settings.update {
-                            $0.virtualCameraMirror = mirrored
-                            $0.virtualCameraMediaRevision += 1
-                        }
-                        _ = settings.flush()
-                    }
-                )
+                isOn: settings.binding(flush: true, get: { $0.virtualCameraMirror }, set: {
+                    $0.virtualCameraMirror = $1
+                    $0.virtualCameraMediaRevision += 1
+                })
             )
         }
     }

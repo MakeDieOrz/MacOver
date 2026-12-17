@@ -9,6 +9,7 @@ import AppKit
 import Foundation
 import Observation
 import PlayCoverCore
+import SwiftUI
 import Synchronization
 import UniformTypeIdentifiers
 
@@ -503,5 +504,49 @@ nonisolated final class AppSettings: @unchecked Sendable {
 nonisolated extension NSScreen {
     public static func hasNotch() -> Bool {
         AppSettings.currentScreenMetricsSnapshot().hasNotch
+    }
+}
+
+@MainActor
+extension AppSettings {
+    func binding<T: Sendable>(
+        _ keyPath: WritableKeyPath<AppSettingsData, T> & Sendable,
+        flush: Bool = false
+    ) -> Binding<T> {
+        Binding(
+            get: { self.settings[keyPath: keyPath] },
+            set: { newValue in
+                self.update { $0[keyPath: keyPath] = newValue }
+                if flush { _ = self.flush() }
+            }
+        )
+    }
+
+    func lockedBinding(
+        _ keyPath: WritableKeyPath<AppSettingsData, Bool> & Sendable,
+        effective: KeyPath<AppSettingsData, Bool> & Sendable,
+        isLocked: Bool
+    ) -> Binding<Bool> {
+        Binding(
+            get: { self.settings[keyPath: effective] },
+            set: { newValue in
+                guard !isLocked else { return }
+                self.update { $0[keyPath: keyPath] = newValue }
+            }
+        )
+    }
+
+    func binding<T: Sendable>(
+        flush: Bool = false,
+        get: @escaping @Sendable (AppSettingsData) -> T,
+        set: @escaping @Sendable (inout AppSettingsData, T) -> Void
+    ) -> Binding<T> {
+        Binding(
+            get: { get(self.settings) },
+            set: { newValue in
+                self.update { set(&$0, newValue) }
+                if flush { _ = self.flush() }
+            }
+        )
     }
 }

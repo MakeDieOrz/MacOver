@@ -51,7 +51,6 @@ struct KeyCoverSettings: View {
                         }
                     }
                 }
-                MCRowDivider()
                 MCSettingRow("keycover.status.chainCount") {
                     HStack(spacing: MCSpacing.small) {
                         Text(String(
@@ -78,7 +77,6 @@ struct KeyCoverSettings: View {
                     isOn: $keyCoverPreferences.promptForKeyCoverPasswordAtLaunch
                 )
                 .help("keycover.toggle.startupPrompt.help")
-                MCRowDivider()
                 HStack(spacing: MCSpacing.small) {
                     Button("keycover.button.changePassword") {
                         keyCoverUpdatePasswordShown = true

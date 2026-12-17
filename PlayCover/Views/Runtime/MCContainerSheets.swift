@@ -89,11 +89,8 @@ struct MCContainerCreateSheet: View {
     }
 
     private func pickIPA() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [UTType(filenameExtension: "ipa") ?? .item]
-        if panel.runModal() == .OK, let url = panel.url {
+        let ipaType = UTType(filenameExtension: "ipa") ?? .item
+        if let url = MCFilePanels.openModal(MCFilePanels.OpenConfig(allowedContentTypes: [ipaType])).first {
             ipaPath = url.path
         }
     }
@@ -264,10 +261,8 @@ struct MCCoverfileBuildSheet: View {
     }
 
     private func pickContext() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
+        let cfg = MCFilePanels.OpenConfig(canChooseFiles: false, canChooseDirectories: true)
+        if let url = MCFilePanels.openModal(cfg).first {
             contextPath = url.path
             let candidate = url.appendingPathComponent("Coverfile")
             if coverfilePath.isEmpty && FileManager.default.fileExists(atPath: candidate.path) {
@@ -277,10 +272,7 @@ struct MCCoverfileBuildSheet: View {
     }
 
     private func pickCoverfile() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = MCFilePanels.openModal().first {
             coverfilePath = url.path
             if contextPath.isEmpty {
                 contextPath = url.deletingLastPathComponent().path
@@ -534,11 +526,8 @@ struct MCContainerDetailSheet: View {
     }
 
     private func pickIPAForInstall() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [UTType(filenameExtension: "ipa") ?? .item]
-        if panel.runModal() == .OK, let url = panel.url {
+        let ipaType = UTType(filenameExtension: "ipa") ?? .item
+        if let url = MCFilePanels.openModal(MCFilePanels.OpenConfig(allowedContentTypes: [ipaType])).first {
             Task { await runtime.installGuestIPA(containerID: container.id, ipaURL: url) }
         }
     }
@@ -790,11 +779,8 @@ struct MCInstallToContainerSheet: View {
     }
 
     private func pickIPA() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [UTType(filenameExtension: "ipa") ?? .item]
-        if panel.runModal() == .OK, let url = panel.url {
+        let ipaType = UTType(filenameExtension: "ipa") ?? .item
+        if let url = MCFilePanels.openModal(MCFilePanels.OpenConfig(allowedContentTypes: [ipaType])).first {
             ipaPath = url.path
             inspectSelectedIPA(at: url.path)
             installError = nil

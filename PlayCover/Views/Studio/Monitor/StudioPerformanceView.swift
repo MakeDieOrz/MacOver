@@ -89,34 +89,34 @@ struct StudioPerformanceView: View {
             systemImage: "speedometer",
             tone: StudioPerformanceModel.fpsTone(fps, target: target)
         ) {
-            MCLineChart(values: history.map(\.fps), tone: .positive, references: references)
-            HStack(spacing: MCSpacing.large) {
-                StudioMetricCell(
-                    titleKey: "studio.telemetry.fps",
-                    value: fps > 0 ? String(format: "%.1f", fps) : nil
-                )
-                StudioMetricCell(
-                    titleKey: "studio.telemetry.frameP95",
-                    value: tier1.flatMap {
-                        $0.frameTimeP95Us > 0
-                            ? MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.frameTimeP95Us)
-                            : nil
-                    }
-                )
-                StudioMetricCell(
-                    titleKey: "studio.perf.frameP99",
-                    value: tier1.flatMap {
-                        $0.frameTimeP99Us > 0
-                            ? MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.frameTimeP99Us)
-                            : nil
-                    }
-                )
-                StudioMetricCell(titleKey: "studio.perf.hitches", value: tier1.map { "\($0.hitchesTotal)" })
+            VStack(alignment: .leading, spacing: 0) {
+                MCLineChart(values: history.map(\.fps), tone: .positive, references: references)
+                HStack(spacing: MCSpacing.large) {
+                    StudioMetricCell(
+                        titleKey: "studio.telemetry.fps",
+                        value: fps > 0 ? String(format: "%.1f", fps) : nil
+                    )
+                    StudioMetricCell(
+                        titleKey: "studio.telemetry.frameP95",
+                        value: tier1.flatMap {
+                            $0.frameTimeP95Us > 0
+                                ? MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.frameTimeP95Us)
+                                : nil
+                        }
+                    )
+                    StudioMetricCell(
+                        titleKey: "studio.perf.frameP99",
+                        value: tier1.flatMap {
+                            $0.frameTimeP99Us > 0
+                                ? MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.frameTimeP99Us)
+                                : nil
+                        }
+                    )
+                    StudioMetricCell(titleKey: "studio.perf.hitches", value: tier1.map { "\($0.hitchesTotal)" })
+                }
+                .padding(.top, MCSpacing.small)
             }
-            .padding(.top, MCSpacing.small)
             if tier1 != nil && fps <= 0 {
-                MCRowDivider()
-                    .padding(.top, MCSpacing.small)
                 MCNoteRow("studio.perf.nonMetalNote")
             }
         }
@@ -139,21 +139,22 @@ struct StudioPerformanceView: View {
     ) -> some View {
         let tier1 = snapshot.tier1
         return MCSettingCard(titleKey: "studio.perf.gpu", systemImage: "cpu.fill", tone: .accent) {
-            MCLineChart(values: history.map(\.gpuFrameMs), tone: .accent, height: 110)
-            HStack(spacing: MCSpacing.large) {
-                StudioMetricCell(titleKey: "studio.perf.gpuFrame", value: tier1.map {
-                    MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.gpuFrameUs)
-                })
-                StudioMetricCell(titleKey: "studio.perf.kernelWait", value: tier1.map {
-                    MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.kernelWaitUs)
-                })
-                StudioMetricCell(titleKey: "studio.perf.shaders", value: tier1.map { "\($0.shaderCompileCount)" })
-                StudioMetricCell(titleKey: "studio.perf.maxCompile", value: tier1.map {
-                    MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.maxSingleCompileUs)
-                })
+            VStack(alignment: .leading, spacing: 0) {
+                MCLineChart(values: history.map(\.gpuFrameMs), tone: .accent, height: 110)
+                HStack(spacing: MCSpacing.large) {
+                    StudioMetricCell(titleKey: "studio.perf.gpuFrame", value: tier1.map {
+                        MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.gpuFrameUs)
+                    })
+                    StudioMetricCell(titleKey: "studio.perf.kernelWait", value: tier1.map {
+                        MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.kernelWaitUs)
+                    })
+                    StudioMetricCell(titleKey: "studio.perf.shaders", value: tier1.map { "\($0.shaderCompileCount)" })
+                    StudioMetricCell(titleKey: "studio.perf.maxCompile", value: tier1.map {
+                        MCTelemetryFormatter.milliseconds(fromMicroseconds: $0.maxSingleCompileUs)
+                    })
+                }
+                .padding(.top, MCSpacing.small)
             }
-            .padding(.top, MCSpacing.small)
-            MCRowDivider()
             HStack(spacing: MCSpacing.large) {
                 StudioMetricCell(titleKey: "studio.telemetry.hostGPU", value: "\(gpu.deviceUtilizationPercent)%")
                 StudioMetricCell(titleKey: "studio.perf.renderer", value: "\(gpu.rendererUtilizationPercent)%")
@@ -167,7 +168,12 @@ struct StudioPerformanceView: View {
     private func memoryCard(_ snapshot: AppTelemetrySnapshot, history: [TelemetryHistoryPoint]) -> some View {
         let tier0 = snapshot.tier0
         let tone = tier0.map { StudioLiveStrip.jetsamTone($0.jetsamPressure) } ?? .neutral
-        return MCSettingCard(titleKey: "studio.perf.memory", systemImage: "memorychip", tone: tone) {
+        return MCSettingCard(
+            titleKey: "studio.perf.memory",
+            systemImage: "memorychip",
+            tone: tone,
+            showsDividers: false
+        ) {
             MCLineChart(values: history.map(\.memoryMB), tone: .info, height: 110)
             if let tier0, tier0.spoofedRamBytes > 0 {
                 HStack(spacing: MCSpacing.small) {
@@ -202,7 +208,11 @@ struct StudioPerformanceView: View {
 
     private func cpuCard(_ snapshot: AppTelemetrySnapshot, history: [TelemetryHistoryPoint]) -> some View {
         let tier0 = snapshot.tier0
-        return MCSettingCard(titleKey: "studio.perf.cpu", systemImage: "gauge.with.dots.needle.33percent") {
+        return MCSettingCard(
+            titleKey: "studio.perf.cpu",
+            systemImage: "gauge.with.dots.needle.33percent",
+            showsDividers: false
+        ) {
             MCLineChart(values: history.map(\.cpuPercent), tone: .accent, height: 110)
             HStack(spacing: MCSpacing.large) {
                 StudioMetricCell(
@@ -247,7 +257,6 @@ struct StudioPerformanceView: View {
                 StudioMetricCell(titleKey: "studio.perf.inputRate", value: tier1.map { "\($0.inputEventsPerSec)/s" })
                 StudioMetricCell(titleKey: "studio.perf.targetFps", value: tier1.map { "\($0.targetFps)" })
             }
-            MCRowDivider()
             if let tier1 {
                 if tier1.drawableWidth > 0 || tier1.drawableHeight > 0 {
                     MCSettingRow("studio.perf.drawable") {
@@ -255,14 +264,12 @@ struct StudioPerformanceView: View {
                         Text(verbatim: "\(tier1.drawableWidth)×\(tier1.drawableHeight) @\(scaleText)×")
                             .font(MCTypography.captionMono)
                     }
-                    MCRowDivider()
                 }
                 if tier1.logicalWidth > 0 || tier1.logicalHeight > 0 {
                     MCSettingRow("studio.perf.logical") {
                         Text(verbatim: "\(tier1.logicalWidth)×\(tier1.logicalHeight) pt")
                             .font(MCTypography.captionMono)
                     }
-                    MCRowDivider()
                 }
                 MCSettingRow("studio.perf.coercedDevice") {
                     Text(verbatim: "\(tier1.coercedMachine) · iOS \(tier1.coercedIOSVersion)")

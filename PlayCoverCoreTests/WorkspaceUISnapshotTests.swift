@@ -13,19 +13,50 @@ private struct DemoAppSpec {
     let endColor: NSColor
 }
 
-private struct CaptureSpec {
-    let name: String
-    let windowTitle: String
-    let size: NSSize
-    let appearance: NSAppearance.Name
-    let toolbarStyle: NSWindow.ToolbarStyle
-    let delay: TimeInterval
-}
+@MainActor
+private final class SnapshotFixture: StudioBaseFixture {
+    private let settingsDir: URL
 
-private struct CaptureResult {
-    let width, height, uniqueColors: Int
-    let windowWidth, backingScale: CGFloat
-    let pngData: Data?
+    init() throws {
+        let env = try Self.makeEnvironment(
+            suiteName: "app.makedie.MacOverCoreTests.WorkspaceUISnapshots",
+            tempPrefix: "MacOverWorkspaceUISnapshots"
+        )
+        let settings = env.tempDir.appendingPathComponent("AppSettings", isDirectory: true)
+        try FileManager.default.createDirectory(at: settings, withIntermediateDirectories: true)
+        settingsDir = settings
+        super.init(suiteName: env.suiteName, defaults: env.defaults, deps: env.deps, tempDir: env.tempDir)
+    }
+
+    func cleanup() {
+        super.cleanup(discardPendingWrites: true, clearMetalHUDPrefs: true)
+    }
+
+    func makeDemoContext() throws -> DemoContext {
+        let apps = try SnapshotSupport.demoSpecs().map { spec in
+            try Self.makeApp(StudioAppSpec(
+                slug: spec.slug,
+                name: spec.displayName,
+                bundleID: spec.bundleID,
+                version: spec.version,
+                iconData: try SnapshotSupport.makeAppIconPNG(
+                    symbol: spec.symbol,
+                    startColor: spec.startColor,
+                    endColor: spec.endColor
+                ),
+                settingsURL: settingsDir.appendingPathComponent("\(spec.bundleID).plist")
+            ), in: tempDir, deps: deps)
+        }
+        trackApps(apps)
+        SnapshotSupport.configureDemoApps(apps)
+        deps.appsVM.updatingApps = false
+        deps.appsVM.apps = apps
+        deps.appsVM.applyFilter()
+        return DemoContext(
+            deps: deps, navState: navState, updaterVM: UpdaterViewModel(startUpdater: false),
+            starlight: apps[0], chrono: apps[1], aether: apps[2], retro: apps[3]
+        )
+    }
 }
 
 private struct ConfigTarget {
@@ -41,74 +72,6 @@ private struct DemoContext {
     let starlight, chrono, aether, retro: PlayApp
 
     var apps: [PlayApp] { [starlight, chrono, aether, retro] }
-}
-
-@MainActor
-private final class SnapshotFixture {
-    private static let suiteName = "app.makedie.MacOverCoreTests.WorkspaceUISnapshots"
-
-    private let tempDir: URL
-    private let settingsDir: URL
-    private var createdApps: [PlayApp] = []
-    private var createdBundleIDs: [String] = []
-    private let isolatedDefaults: UserDefaults?
-
-    init() throws {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MacOverWorkspaceUISnapshots-\(UUID().uuidString)", isDirectory: true)
-        let settings = dir.appendingPathComponent("AppSettings", isDirectory: true)
-        try FileManager.default.createDirectory(at: settings, withIntermediateDirectories: true)
-        tempDir = dir
-        settingsDir = settings
-        let defaults = UserDefaults(suiteName: Self.suiteName)
-        defaults?.removePersistentDomain(forName: Self.suiteName)
-        isolatedDefaults = defaults
-    }
-
-    func cleanup() {
-        for app in createdApps {
-            app.settings.discardPendingWrites()
-        }
-        createdApps.removeAll()
-        for bundleID in createdBundleIDs {
-            let settingsURL = AppSettings.appSettingsDir
-                .appendingPathComponent(bundleID).appendingPathExtension("plist")
-            try? FileManager.default.removeItem(at: settingsURL)
-            try? FileManager.default.removeItem(at: Keymapping.keymappingDir.appendingPathComponent(bundleID))
-            CFPreferencesSetAppValue("MetalForceHudEnabled" as CFString, nil, bundleID as CFString)
-            CFPreferencesAppSynchronize(bundleID as CFString)
-        }
-        createdBundleIDs.removeAll()
-        try? FileManager.default.removeItem(at: tempDir)
-        isolatedDefaults?.removePersistentDomain(forName: Self.suiteName)
-    }
-
-    func makeDemoContext() throws -> DemoContext {
-        let defaults = try #require(isolatedDefaults)
-        let deps = PlayCoverDependencies(userDefaults: defaults, loadInitialData: false, configureDiagnostics: false)
-        deps.appIntegrity.integrityOff = false
-        deps.startupAlerts.activeAlert = nil
-        deps.keyCoverObservable.isKeyCoverUnlockingPromptShown = false
-        deps.toastVM.isShown = false
-        let apps = try SnapshotSupport.demoSpecs().map { spec in
-            createdBundleIDs.append(spec.bundleID)
-            return try SnapshotSupport.makeDemoApp(
-                spec: spec,
-                in: tempDir,
-                settingsDir: settingsDir,
-                deps: deps
-            )
-        }
-        createdApps = apps
-        SnapshotSupport.configureDemoApps(apps)
-        deps.appsVM.updatingApps = false
-        deps.appsVM.apps = apps
-        deps.appsVM.applyFilter()
-        return DemoContext(
-            deps: deps, navState: AppNavigationState(), updaterVM: UpdaterViewModel(startUpdater: false),
-            starlight: apps[0], chrono: apps[1], aether: apps[2], retro: apps[3]
-        )
-    }
 }
 
 @Suite(.serialized)
@@ -154,7 +117,7 @@ struct WorkspaceUISnapshotTests {
                 context: context
             )
             .environment(\.locale, Locale(identifier: "en"))
-            let spec = CaptureSpec(
+            let spec = StudioRenderSpec(
                 name: "narrow_1024_\(pane.rawValue)",
                 windowTitle: "\(app.name) — \(label)",
                 size: NSSize(width: 1024, height: 677),
@@ -223,7 +186,7 @@ struct WorkspaceUISnapshotTests {
     private func captureAuxiliaryScreens(context: DemoContext) {
         captureWindow(
             MCHostPreflightView(isPresented: .constant(true)),
-            spec: CaptureSpec(
+            spec: StudioRenderSpec(
                 name: "08_runtime_preflight_sheet", windowTitle: "Dual-Engine Runtime Preflight",
                 size: NSSize(width: 640, height: 540), appearance: .aqua, toolbarStyle: .unified, delay: 0.25
             )
@@ -231,21 +194,21 @@ struct WorkspaceUISnapshotTests {
         let settingsRoot = PlayCoverSettingsView(updaterViewModel: context.updaterVM)
         captureWindow(
             withDependencies(settingsRoot, context: context),
-            spec: CaptureSpec(
+            spec: StudioRenderSpec(
                 name: "10_settings_window", windowTitle: "MacOver Settings",
                 size: NSSize(width: 680, height: 420), appearance: .aqua, toolbarStyle: .preference, delay: 0.25
             )
         )
         captureWindow(
             withDependencies(MCPSettingsView(), context: context),
-            spec: CaptureSpec(
+            spec: StudioRenderSpec(
                 name: "11_settings_mcp", windowTitle: "MacOver — MCP",
                 size: NSSize(width: 680, height: 500), appearance: .aqua, toolbarStyle: .preference, delay: 0.25
             )
         )
         captureWindow(
             withDependencies(UpdateSettings(updaterViewModel: context.updaterVM), context: context),
-            spec: CaptureSpec(
+            spec: StudioRenderSpec(
                 name: "13_settings_updates", windowTitle: "MacOver — Updates",
                 size: NSSize(width: 520, height: 240), appearance: .aqua, toolbarStyle: .preference, delay: 0.2
             )
@@ -325,7 +288,7 @@ struct WorkspaceUISnapshotTests {
     ) {
         let rootView = withDependencies(content, context: context)
             .environment(\.locale, Locale(identifier: "en"))
-        let spec = CaptureSpec(
+        let spec = StudioRenderSpec(
             name: fileName, windowTitle: title, size: NSSize(width: 1280, height: 800),
             appearance: appearance, toolbarStyle: .unified, delay: delay
         )
@@ -394,7 +357,7 @@ struct WorkspaceUISnapshotTests {
         delay: TimeInterval
     ) {
         let rootView = withDependencies(content, context: context)
-        let spec = CaptureSpec(
+        let spec = StudioRenderSpec(
             name: name, windowTitle: title, size: NSSize(width: 1280, height: 800),
             appearance: appearance, toolbarStyle: .unified, delay: delay
         )
@@ -402,25 +365,11 @@ struct WorkspaceUISnapshotTests {
     }
 
     private func withDependencies<Content: View>(_ content: Content, context: DemoContext) -> some View {
-        let deps = context.deps
-        return content
-            .environment(deps).environment(deps.installVM)
-            .environment(deps.downloadVM).environment(deps.appsVM)
-            .environment(deps.storeVM).environment(deps.toastVM)
-            .environment(deps.appIntegrity).environment(deps.alertPresenter)
-            .environment(deps.startupAlerts).environment(deps.keyCoverObservable)
-            .environment(deps.keyCoverPreferences).environment(deps.installPreferences)
-            .environment(deps.uninstallPreferences).environment(deps.urlObservable)
-            .environment(deps.modifierKeyObserver).environment(deps.mitmCoordinator)
-            .environment(deps.mcpCoordinator)
-            .environment(deps.mcpPreferences)
-            .environment(deps.mcpExtensionStore)
-            .environment(deps.containerRuntime)
-            .environment(context.navState)
+        StudioViewRenderer.inject(content, deps: context.deps, navState: context.navState, locale: nil)
     }
 
     @discardableResult
-    private func captureWindow<Content: View>(_ rootView: Content, spec: CaptureSpec) -> CaptureResult {
+    private func captureWindow<Content: View>(_ rootView: Content, spec: StudioRenderSpec) -> StudioRenderResult {
         let result = SnapshotSupport.renderAndSave(rootView: rootView, spec: spec)
         #expect(result.width > 0, "Zero width bitmap for \(spec.name)")
         #expect(result.height > 0, "Zero height bitmap for \(spec.name)")
@@ -433,12 +382,6 @@ struct WorkspaceUISnapshotTests {
         return result
     }
 }
-}
-
-private final class UnconstrainedSnapshotWindow: NSWindow {
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
-        frameRect
-    }
 }
 
 private enum SnapshotSupport {
@@ -498,27 +441,12 @@ private enum SnapshotSupport {
     }
 
     @MainActor
-    static func renderAndSave<Content: View>(rootView: Content, spec: CaptureSpec) -> CaptureResult {
-        let colorScheme: ColorScheme = spec.appearance == .darkAqua ? .dark : .light
-        let controller = NSHostingController(rootView: rootView.preferredColorScheme(colorScheme))
-        let window = UnconstrainedSnapshotWindow(
-            contentRect: NSRect(origin: .zero, size: spec.size),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        window.isReleasedWhenClosed = false
-        window.title = spec.windowTitle
-        window.toolbarStyle = spec.toolbarStyle
-        window.appearance = NSAppearance(named: spec.appearance)
-        window.backgroundColor = .windowBackgroundColor
-        window.contentViewController = controller
-        window.setContentSize(spec.size)
-        window.orderBack(nil)
+    static func renderAndSave<Content: View>(rootView: Content, spec: StudioRenderSpec) -> StudioRenderResult {
+        let window = StudioViewRenderer.makeWindow(rootView: rootView, spec: spec)
         defer { window.close() }
         pumpLayoutUntilSettled(window: window, expectedSize: spec.size, maxWait: spec.delay)
         guard let captureTarget = window.contentView?.superview ?? window.contentView else {
-            return CaptureResult(
+            return StudioRenderResult(
                 width: 0,
                 height: 0,
                 uniqueColors: 0,
@@ -538,7 +466,7 @@ private enum SnapshotSupport {
             frame = captureCurrentFrame(captureTarget: captureTarget, window: window)
         }
         guard let frame, let pngData = frame.bitmap.representation(using: .png, properties: [:]) else {
-            return CaptureResult(
+            return StudioRenderResult(
                 width: frame?.bitmap.pixelsWide ?? 0,
                 height: frame?.bitmap.pixelsHigh ?? 0,
                 uniqueColors: 0,
@@ -547,12 +475,8 @@ private enum SnapshotSupport {
                 pngData: nil
             )
         }
-        if let outputPath = ProcessInfo.processInfo.environment["PLAYCOVER_UI_SNAPSHOT_DIR"], !outputPath.isEmpty {
-            let outputDir = URL(fileURLWithPath: outputPath, isDirectory: true)
-            try? FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
-            try? pngData.write(to: outputDir.appendingPathComponent("\(spec.name).png"), options: .atomic)
-        }
-        return CaptureResult(
+        StudioViewRenderer.writeSnapshotIfRequested(pngData, name: spec.name)
+        return StudioRenderResult(
             width: frame.bitmap.pixelsWide,
             height: frame.bitmap.pixelsHigh,
             uniqueColors: frame.uniqueColors,
@@ -583,7 +507,7 @@ private enum SnapshotSupport {
             mainBitmap: bitmap,
             window: window
         )
-        return (bitmap: finalBitmap, uniqueColors: sampledColorCount(in: finalBitmap))
+        return (bitmap: finalBitmap, uniqueColors: StudioViewRenderer.sampledColors(finalBitmap))
     }
 
     @MainActor
@@ -693,23 +617,6 @@ private enum SnapshotSupport {
         }
     }
 
-    private static func sampledColorCount(in bitmap: NSBitmapImageRep) -> Int {
-        var colors = Set<UInt32>()
-        let stepX = max(1, bitmap.pixelsWide / 40)
-        let stepY = max(1, bitmap.pixelsHigh / 40)
-        for posY in stride(from: 0, to: bitmap.pixelsHigh, by: stepY) {
-            for posX in stride(from: 0, to: bitmap.pixelsWide, by: stepX) {
-                if let color = bitmap.colorAt(x: posX, y: posY)?.usingColorSpace(.sRGB) {
-                    let red = UInt32(min(max(color.redComponent, 0), 1) * 255)
-                    let green = UInt32(min(max(color.greenComponent, 0), 1) * 255)
-                    let blue = UInt32(min(max(color.blueComponent, 0), 1) * 255)
-                    colors.insert((red << 16) | (green << 8) | blue)
-                }
-            }
-        }
-        return colors.count
-    }
-
     @MainActor
     private static func pumpLayoutUntilSettled(
         window: NSWindow,
@@ -742,34 +649,7 @@ private enum SnapshotSupport {
         window.displayIfNeeded()
     }
 
-    static func makeDemoApp(
-        spec: DemoAppSpec,
-        in dir: URL,
-        settingsDir: URL,
-        deps: PlayCoverDependencies
-    ) throws -> PlayApp {
-        let appURL = dir.appendingPathComponent("\(spec.slug).app", isDirectory: true)
-        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
-        let infoPlist: [String: Any] = [
-            "CFBundleDisplayName": spec.displayName, "CFBundleName": spec.displayName,
-            "CFBundleIdentifier": spec.bundleID, "CFBundleShortVersionString": spec.version,
-            "CFBundleExecutable": spec.slug, "MinimumOSVersion": "17.0", "CFBundleIconName": "AppIcon"
-        ]
-        let plistData = try PropertyListSerialization.data(fromPropertyList: infoPlist, format: .binary, options: 0)
-        try plistData.write(to: appURL.appendingPathComponent("Info.plist"))
-        let iconData = try makeAppIconPNG(symbol: spec.symbol, startColor: spec.startColor, endColor: spec.endColor)
-        try iconData.write(to: appURL.appendingPathComponent("AppIcon.png"))
-        let info = AppInfo(contentsOf: appURL.appendingPathComponent("Info.plist"))
-        let isolatedSettings = AppSettings(
-            settingsUrl: settingsDir.appendingPathComponent("\(spec.bundleID).plist"),
-            info: info,
-            debounceInterval: 0.5,
-            metalHUDExecutor: { _, _ in }
-        )
-        return PlayApp(appUrl: appURL, info: info, dependencies: deps, settings: isolatedSettings)
-    }
-
-    private static func makeAppIconPNG(symbol: String, startColor: NSColor, endColor: NSColor) throws -> Data {
+    static func makeAppIconPNG(symbol: String, startColor: NSColor, endColor: NSColor) throws -> Data {
         guard let bitmap = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: 256, pixelsHigh: 256, bitsPerSample: 8, samplesPerPixel: 4,
             hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0

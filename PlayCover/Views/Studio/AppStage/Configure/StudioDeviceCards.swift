@@ -47,7 +47,6 @@ struct StudioDeviceCards: View {
                     Button("device.upgradeToM1") { settings.update { $0.iosDeviceModel = "iPad13,8" } }
                         .buttonStyle(.mcProminent(tint: .orange, height: 26))
                 }
-                MCRowDivider()
             }
             MCSettingRow(title: Text(verbatim: MCLocalizer.clean("settings.picker.iosDevice", locale: locale))) {
                 Picker("settings.picker.iosDevice", selection: $settings.settings.iosDeviceModel) {
@@ -76,7 +75,6 @@ struct StudioDeviceCards: View {
                 .labelsHidden()
                 .frame(maxWidth: 240)
             }
-            MCRowDivider()
             MCSettingRow(title: Text(verbatim: MCLocalizer.clean("device.layoutTitle", locale: locale))) {
                 let isPhone = DeviceProfileOption.isIPhone(effectiveModel)
                 Label(
@@ -135,16 +133,9 @@ struct StudioDeviceCards: View {
                     }
                 }
             }
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "restart.field.notch",
-                isOn: Binding(
-                    get: { settings.settings.effectiveNotch },
-                    set: { newValue in
-                        guard !isStrict else { return }
-                        settings.settings.notch = newValue
-                    }
-                ),
+                isOn: settings.lockedBinding(\.notch, effective: \.effectiveNotch, isLocked: isStrict),
                 isLocked: isStrict
             )
             if isStrict {

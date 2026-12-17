@@ -105,11 +105,9 @@ struct StudioStoreItemQuickLook: View {
 
     private var metadata: some View {
         let checksum = entry.checksum?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return VStack(alignment: .leading, spacing: 0) {
+        return MCDividedColumn {
             copyRow("settings.info.bundleIdentifier", value: entry.bundleID)
-            MCRowDivider()
             copyRow("ipaLibrary.info.checksum", value: checksum.isEmpty ? nil : checksum)
-            MCRowDivider()
             HStack(spacing: MCSpacing.medium) {
                 if let lookupURL = URL(string: entry.itunesLookup) {
                     Link(destination: lookupURL) {

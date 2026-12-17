@@ -60,7 +60,6 @@ struct StudioProxySettingsCard: View {
                 mitmRows
             }
             if interceptActive {
-                MCRowDivider()
                 MCToggleRow(
                     titleKey: "settings.network.mitmAllHosts",
                     isOn: Binding(
@@ -76,7 +75,6 @@ struct StudioProxySettingsCard: View {
                 }
             }
             if current != .direct {
-                MCRowDivider()
                 MCToggleRow(
                     titleKey: "settings.network.hideProxy",
                     isOn: $settings.settings.hideProxyFromApp,
@@ -85,7 +83,6 @@ struct StudioProxySettingsCard: View {
                 )
             }
             if interceptActive {
-                MCRowDivider()
                 MCToggleRow(
                     titleKey: "settings.network.allowPinningBypass",
                     isOn: $settings.settings.mitmAllowPinningBypass,
@@ -101,7 +98,6 @@ struct StudioProxySettingsCard: View {
 
     @ViewBuilder
     private var externalRows: some View {
-        MCRowDivider()
         MCSettingRow("settings.network.externalProtocol") {
             Picker("settings.network.externalProtocol", selection: Binding(
                 get: { ExternalProxyProtocol(rawValue: settings.settings.externalProxyProtocol) ?? .http },
@@ -113,14 +109,12 @@ struct StudioProxySettingsCard: View {
             .labelsHidden()
             .fixedSize()
         }
-        MCRowDivider()
         MCSettingRow("settings.network.proxyHost") {
             TextField("", text: $settings.settings.externalProxyHost)
                 .labelsHidden()
                 .textFieldStyle(.roundedBorder)
                 .frame(maxWidth: 200)
         }
-        MCRowDivider()
         MCSettingRow("settings.network.proxyPort") {
             TextField("", value: $settings.settings.externalProxyPort, formatter: Self.portFormatter)
                 .labelsHidden()
@@ -132,7 +126,6 @@ struct StudioProxySettingsCard: View {
 
     @ViewBuilder
     private var mitmRows: some View {
-        MCRowDivider()
         MCSettingRow("settings.network.mitmPort", detailKey: "settings.network.mitmPortAutoHint") {
             TextField("", value: $settings.settings.mitmPort, formatter: Self.portFormatter)
                 .labelsHidden()
@@ -140,7 +133,6 @@ struct StudioProxySettingsCard: View {
                 .frame(width: 80)
                 .monospacedDigit()
         }
-        MCRowDivider()
         MCSettingRow("settings.network.mitmStatus") {
             if let port = mitm.activePorts[bundleID] {
                 MCStatusPill(
@@ -152,7 +144,6 @@ struct StudioProxySettingsCard: View {
                 MCStatusPill("settings.network.mitmIdle", tone: .neutral)
             }
         }
-        MCRowDivider()
         MCToggleRow(
             titleKey: "settings.network.captureBodies",
             isOn: Binding(
@@ -248,7 +239,6 @@ struct StudioCertificateShelf: View {
                 requiresRestart: true,
                 isLocked: isMITM
             )
-            MCRowDivider()
             HStack(spacing: MCSpacing.small) {
                 Button("settings.network.importCert", action: importCertificates)
                 Button(hasBuiltIn ? "settings.network.regenerateCA" : "settings.network.generateCA") {
@@ -267,7 +257,6 @@ struct StudioCertificateShelf: View {
                 MCNoteRow("settings.network.noCerts")
             } else {
                 ForEach(certificates) { certificate in
-                    MCRowDivider()
                     row(certificate)
                 }
             }
@@ -345,18 +334,9 @@ struct StudioCertificateShelf: View {
     }
 
     private func importCertificates() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = true
-        var types: [UTType] = [.x509Certificate, .data]
-        for ext in ["pem", "cer", "crt", "der"] {
-            if let type = UTType(filenameExtension: ext) { types.append(type) }
-        }
-        panel.allowedContentTypes = types
-        panel.begin { response in
-            guard response == .OK else { return }
-            let urls = panel.urls
+        let types: [UTType] = [.x509Certificate, .data]
+            + ["pem", "cer", "crt", "der"].compactMap { UTType(filenameExtension: $0) }
+        MCFilePanels.open(MCFilePanels.OpenConfig(allowedContentTypes: types, allowsMultipleSelection: true)) { urls in
             Task { @MainActor in
                 perform {
                     for url in urls {
@@ -379,11 +359,11 @@ struct StudioCertificateShelf: View {
             return
         }
         let pem = X509CertificateInspector.exportPEM(der: der)
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "\(bundleID)-\(certificate.id.prefix(8)).pem"
-        panel.allowedContentTypes = [UTType(filenameExtension: "pem") ?? .plainText, .plainText]
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
+        let config = MCFilePanels.SaveConfig(
+            nameFieldStringValue: "\(bundleID)-\(certificate.id.prefix(8)).pem",
+            allowedContentTypes: [UTType(filenameExtension: "pem") ?? .plainText, .plainText]
+        )
+        MCFilePanels.save(config) { url in
             do {
                 try pem.write(to: url, atomically: true, encoding: .utf8)
             } catch {

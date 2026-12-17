@@ -36,13 +36,11 @@ struct RuleStudio: View {
                 isOn: $settings.settings.enableNetworkRules,
                 requiresRestart: true
             )
-            MCRowDivider()
             MCToggleRow(
                 titleKey: "settings.network.mock200",
                 isOn: $settings.settings.networkBlockMock200,
                 isLocked: !settings.settings.enableNetworkRules
             )
-            MCRowDivider()
             MCSettingRow("config.pane.network") {
                 HStack(spacing: MCSpacing.xSmall) {
                     Text(verbatim: MCLocalizer.format(
@@ -59,12 +57,12 @@ struct RuleStudio: View {
                     }
                 }
             }
-            MCRowDivider()
-            addBar
-            searchBar
-            dryRunSection
+            VStack(alignment: .leading, spacing: 0) {
+                addBar
+                searchBar
+                dryRunSection
+            }
             ForEach(StudioRuleListController.filtered(rules, query: query), id: \.offset) { item in
-                MCRowDivider()
                 ruleRow(index: item.offset, rule: item.element)
             }
         }
@@ -355,16 +353,9 @@ struct RuleStudio: View {
     }
 
     private func importFile() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        var types: [UTType] = [.plainText, .text, .data]
-        for ext in ["conf", "list"] {
-            if let type = UTType(filenameExtension: ext) { types.append(type) }
-        }
-        panel.allowedContentTypes = types
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
+        let types: [UTType] = [.plainText, .text, .data]
+            + ["conf", "list"].compactMap { UTType(filenameExtension: $0) }
+        MCFilePanels.openSingle(MCFilePanels.OpenConfig(allowedContentTypes: types)) { url in
             Task { @MainActor in
                 do {
                     let content = try String(contentsOf: url, encoding: .utf8)
@@ -379,11 +370,11 @@ struct RuleStudio: View {
     private func exportFile() {
         let bundleID = settings.info.bundleIdentifier
         let content = StudioRuleListController.exportContent(bundleID: bundleID, rules: rules)
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "\(bundleID)-network-rules.conf"
-        panel.allowedContentTypes = [UTType(filenameExtension: "conf") ?? .plainText, .plainText]
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
+        let config = MCFilePanels.SaveConfig(
+            nameFieldStringValue: "\(bundleID)-network-rules.conf",
+            allowedContentTypes: [UTType(filenameExtension: "conf") ?? .plainText, .plainText]
+        )
+        MCFilePanels.save(config) { url in
             do {
                 try content.write(to: url, atomically: true, encoding: .utf8)
             } catch {

@@ -75,158 +75,39 @@ nonisolated struct ScreenshotCaptureOptions: Sendable {
     }
 }
 
-nonisolated private final class PooledWindowStream: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+nonisolated private final class PooledWindowStream: @unchecked Sendable {
     let pid: pid_t
     let windowID: CGWindowID
     let windowFrame: CGRect
-
-    private static let sharedCIContext: CIContext = {
-        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        return CIContext(options: [
-            .workingColorSpace: srgb,
-            .outputColorSpace: srgb,
-            .useSoftwareRenderer: false
-        ])
-    }()
-    private static let sharedColorSpace: CGColorSpace = {
-        CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-    }()
-
-    private let lock = NSLock()
-    private let sampleQueue: DispatchQueue
-    private var stream: SCStream?
-    private var latestBuffer: CVPixelBuffer?
-    private var latestTimestampNs: UInt64 = 0
-    private var cachedCGImage: (timestampNs: UInt64, image: CGImage)?
-    private var closed = false
+    private let buffer: SCWindowFrameBuffer
 
     init(pid: pid_t, windowID: CGWindowID, windowFrame: CGRect) {
         self.pid = pid
         self.windowID = windowID
         self.windowFrame = windowFrame
-        self.sampleQueue = DispatchQueue(
-            label: "app.makedie.MacOver.AXStreamPool.\(pid)",
+        self.buffer = SCWindowFrameBuffer(
+            queueLabel: "app.makedie.MacOver.AXStreamPool.\(pid)",
             qos: .userInitiated
         )
-        super.init()
     }
 
     func start(window: SCWindow) async throws {
-        let filter = SCContentFilter(desktopIndependentWindow: window)
-        let config = SCStreamConfiguration()
-        config.scalesToFit = true
-        config.width = max(1, Int(window.frame.width.rounded()))
-        config.height = max(1, Int(window.frame.height.rounded()))
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 15)
-        config.showsCursor = false
-        config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.colorSpaceName = CGColorSpace.sRGB
-        config.queueDepth = 2
-        config.capturesAudio = false
-
-        let created = SCStream(filter: filter, configuration: config, delegate: self)
-        try created.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
-        let shouldAbort: Bool = lock.withLock {
-            if closed { return true }
-            stream = created
-            return false
-        }
-        if shouldAbort { return }
-        try await created.startCapture()
+        try await buffer.start(
+            window: window,
+            pixelWidth: max(1, Int(window.frame.width.rounded())),
+            pixelHeight: max(1, Int(window.frame.height.rounded())),
+            fps: 15,
+            queueDepth: 2,
+            respectPermanentClose: true
+        )
     }
 
     func freshCGImage(maxAgeNs: UInt64 = 250_000_000) -> CGImage? {
-        enum State {
-            case unavailable
-            case cached(CGImage)
-            case raw(CVPixelBuffer, UInt64)
-        }
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        let state: State = lock.withLock {
-            guard !closed, latestTimestampNs > 0, nowNs &- latestTimestampNs <= maxAgeNs else {
-                return .unavailable
-            }
-            if let cached = cachedCGImage, cached.timestampNs == latestTimestampNs {
-                return .cached(cached.image)
-            }
-            if let buf = latestBuffer {
-                return .raw(buf, latestTimestampNs)
-            }
-            return .unavailable
-        }
-        switch state {
-        case .unavailable:
-            return nil
-        case .cached(let img):
-            return img
-        case .raw(let buf, let ts):
-            let ciImg = CIImage(cvImageBuffer: buf)
-            let extent = ciImg.extent
-            guard !extent.isEmpty,
-                  let rendered = Self.sharedCIContext.createCGImage(
-                      ciImg,
-                      from: extent,
-                      format: .BGRA8,
-                      colorSpace: Self.sharedColorSpace
-                  ) else {
-                return nil
-            }
-            lock.withLock {
-                if latestTimestampNs == ts {
-                    cachedCGImage = (ts, rendered)
-                }
-            }
-            return rendered
-        }
+        buffer.renderLatest(maxAgeNs: maxAgeNs)?.image
     }
 
     func stop() async {
-        let active: SCStream? = lock.withLock {
-            closed = true
-            let s = stream
-            stream = nil
-            latestBuffer = nil
-            cachedCGImage = nil
-            return s
-        }
-        if let active {
-            try? await active.stopCapture()
-        }
-    }
-
-    func stream(
-        _ stream: SCStream,
-        didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
-        of type: SCStreamOutputType
-    ) {
-        guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(
-            sampleBuffer,
-            createIfNecessary: false
-        ) as? [[SCStreamFrameInfo: Any]],
-           let statusRaw = attachments.first?[.status] as? Int,
-           let status = SCFrameStatus(rawValue: statusRaw),
-           status != .complete {
-            return
-        }
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        lock.withLock {
-            guard !closed, self.stream === stream else { return }
-            latestBuffer = pixelBuffer
-            latestTimestampNs = nowNs
-            cachedCGImage = nil
-        }
-    }
-
-    func stream(_ stream: SCStream, didStopWithError _: Error) {
-        lock.withLock {
-            if self.stream === stream {
-                self.stream = nil
-                latestBuffer = nil
-                cachedCGImage = nil
-            }
-        }
+        await buffer.stop(permanently: true)
     }
 }
 

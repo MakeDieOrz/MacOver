@@ -72,7 +72,8 @@ struct StudioLumineAgentView: View {
     }
 
     private var sessionCard: some View {
-        MCSettingCard(
+        @Bindable var coordinator = coordinator
+        return MCSettingCard(
             titleKey: "lumine.session.section",
             subtitleKey: "lumine.session.subtitle",
             systemImage: "sparkles.rectangle.stack",
@@ -81,7 +82,6 @@ struct StudioLumineAgentView: View {
             MCSettingRow("lumine.session.status") {
                 MCStatusPill(verbatim: coordinator.sessionState.slug, tone: sessionTone)
             }
-            MCRowDivider()
             MCSettingRow("lumine.session.targetApp", detailKey: "lumine.session.nativeOnlyNote") {
                 Picker("", selection: $selectedBundleID) {
                     ForEach(nativeApps, id: \.info.bundleIdentifier) { app in
@@ -91,12 +91,8 @@ struct StudioLumineAgentView: View {
                 .labelsHidden()
                 .frame(maxWidth: 220)
             }
-            MCRowDivider()
             MCSettingRow("lumine.session.template") {
-                Picker("", selection: Binding(
-                    get: { coordinator.selectedTemplateID },
-                    set: { coordinator.selectedTemplateID = $0 }
-                )) {
+                Picker("", selection: $coordinator.selectedTemplateID) {
                     ForEach(coordinator.availablePromptTemplates) { tmpl in
                         Text(verbatim: tmpl.displayName).tag(tmpl.id)
                     }
@@ -104,19 +100,11 @@ struct StudioLumineAgentView: View {
                 .labelsHidden()
                 .frame(maxWidth: 220)
             }
-            MCRowDivider()
             MCSettingRow("lumine.session.instruction") {
-                TextField(
-                    "",
-                    text: Binding(
-                        get: { coordinator.currentInstruction },
-                        set: { coordinator.currentInstruction = $0 }
-                    )
-                )
-                .textFieldStyle(.roundedBorder)
-                .frame(maxWidth: 220)
+                TextField("", text: $coordinator.currentInstruction)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 220)
             }
-            MCRowDivider()
             HStack(spacing: MCSpacing.small) {
                 Button {
                     showKeymapAnnotator = true
@@ -136,7 +124,6 @@ struct StudioLumineAgentView: View {
             .padding(.vertical, 2)
 
             if coordinator.hasPendingPromptChangeWhileRunning {
-                MCRowDivider()
                 HStack(spacing: MCSpacing.small) {
                     MCNoteRow("lumine.prompt.resetRequiredNote", tone: .caution)
                     Spacer(minLength: 0)
@@ -146,7 +133,6 @@ struct StudioLumineAgentView: View {
                     .controlSize(.small)
                 }
             }
-            MCRowDivider()
             HStack(spacing: MCSpacing.small) {
                 if coordinator.isRunning {
                     Button {
@@ -172,28 +158,24 @@ struct StudioLumineAgentView: View {
             .padding(.top, MCSpacing.small)
 
             if let alert = coordinator.paymentGuardAlert, !alert.isEmpty {
-                MCRowDivider()
                 MCNoteRow(verbatim: alert, tone: .critical)
             }
             if let uiErrorMessage, !uiErrorMessage.isEmpty {
-                MCRowDivider()
                 MCNoteRow(verbatim: uiErrorMessage, tone: .critical)
             }
         }
     }
 
     private var endpointCard: some View {
-        MCSettingCard(
+        @Bindable var coordinator = coordinator
+        return MCSettingCard(
             titleKey: "lumine.endpoint.section",
             subtitleKey: "lumine.endpoint.subtitle",
             systemImage: "network.badge.shield.half.filled",
             tone: .info
         ) {
             MCSettingRow("lumine.endpoint.active") {
-                Picker("", selection: Binding(
-                    get: { coordinator.selectedEndpointID },
-                    set: { coordinator.selectedEndpointID = $0 }
-                )) {
+                Picker("", selection: $coordinator.selectedEndpointID) {
                     ForEach(coordinator.endpoints) { endpoint in
                         Text(verbatim: endpoint.displayName).tag(endpoint.id)
                     }
@@ -202,7 +184,6 @@ struct StudioLumineAgentView: View {
                 .frame(maxWidth: 220)
             }
             if let current = coordinator.selectedEndpoint, current.isRemoteNetworkEndpoint {
-                MCRowDivider()
                 MCToggleRow(
                     titleKey: "lumine.endpoint.remoteConsent",
                     isOn: Binding(
@@ -212,7 +193,6 @@ struct StudioLumineAgentView: View {
                     detailKey: "lumine.endpoint.remoteConsentNote"
                 )
             }
-            MCRowDivider()
             VStack(alignment: .leading, spacing: MCSpacing.xSmall) {
                 Text("lumine.endpoint.addHeader")
                     .font(MCTypography.caption)
@@ -253,7 +233,8 @@ struct StudioLumineAgentView: View {
     }
 
     private var runtimePermissionsCard: some View {
-        MCSettingCard(
+        @Bindable var coordinator = coordinator
+        return MCSettingCard(
             titleKey: "lumine.permissions.section",
             subtitleKey: "lumine.permissions.subtitle",
             systemImage: "lock.shield",
@@ -276,7 +257,6 @@ struct StudioLumineAgentView: View {
                     }
                 }
             }
-            MCRowDivider()
             MCSettingRow("lumine.permissions.inputMonitoring") {
                 HStack(spacing: MCSpacing.xSmall) {
                     MCStatusPill(
@@ -294,7 +274,6 @@ struct StudioLumineAgentView: View {
                     }
                 }
             }
-            MCRowDivider()
             MCSettingRow("lumine.runtime.localStatus", detailKey: "lumine.runtime.memoryNote") {
                 HStack(spacing: MCSpacing.xSmall) {
                     if let info = coordinator.runtimeInstallInfo {
@@ -322,12 +301,8 @@ struct StudioLumineAgentView: View {
                     .disabled(coordinator.isInstallingRuntime)
                 }
             }
-            MCRowDivider()
             MCSettingRow("lumine.runtime.channel") {
-                Picker("", selection: Binding(
-                    get: { coordinator.selectedRuntimeChannel },
-                    set: { coordinator.selectedRuntimeChannel = $0 }
-                )) {
+                Picker("", selection: $coordinator.selectedRuntimeChannel) {
                     Text("lumine.runtime.channel.stable").tag(LumineRuntimeChannel.stable)
                     Text("lumine.runtime.channel.beta").tag(LumineRuntimeChannel.beta)
                     Text("lumine.runtime.channel.preview").tag(LumineRuntimeChannel.preview)
@@ -336,21 +311,19 @@ struct StudioLumineAgentView: View {
                 .frame(maxWidth: 180)
             }
             if let message = coordinator.runtimeInstallMessage, !message.isEmpty {
-                MCRowDivider()
                 MCNoteRow(
                     verbatim: message,
                     tone: coordinator.runtimeInstallInfo != nil ? .positive : .critical
                 )
             }
-            MCRowDivider()
             MCNoteRow("lumine.takeover.shortcutNote", tone: .info, systemImage: "hand.raised")
-            MCRowDivider()
             MCNoteRow("lumine.runtime.backgroundWindowNote", tone: .caution, systemImage: "macwindow")
         }
     }
 
     private var localModelsCard: some View {
-        MCSettingCard(
+        @Bindable var coordinator = coordinator
+        return MCSettingCard(
             titleKey: "lumine.models.section",
             subtitleKey: "lumine.models.subtitle",
             systemImage: "cpu",
@@ -391,12 +364,8 @@ struct StudioLumineAgentView: View {
                     }
                 }
             }
-            MCRowDivider()
             MCSettingRow("lumine.models.quantProfile") {
-                Picker("", selection: Binding(
-                    get: { coordinator.selectedQuantProfile },
-                    set: { coordinator.selectedQuantProfile = $0 }
-                )) {
+                Picker("", selection: $coordinator.selectedQuantProfile) {
                     Text(verbatim: autoQuantPickerLabel).tag(LumineQuantProfile.auto)
                     Text(verbatim: "q8 (64 GB)").tag(LumineQuantProfile.q8)
                     Text(verbatim: "q6 (32 GB+)").tag(LumineQuantProfile.q6)
@@ -407,20 +376,12 @@ struct StudioLumineAgentView: View {
                 .frame(maxWidth: 220)
                 .disabled(coordinator.isPreparingModel)
             }
-            MCRowDivider()
             MCSettingRow("lumine.models.hfEndpoint") {
-                TextField(
-                    "https://huggingface.co",
-                    text: Binding(
-                        get: { coordinator.hfEndpointOverride },
-                        set: { coordinator.hfEndpointOverride = $0 }
-                    )
-                )
-                .textFieldStyle(.roundedBorder)
-                .frame(maxWidth: 220)
-                .disabled(coordinator.isPreparingModel)
+                TextField("https://huggingface.co", text: $coordinator.hfEndpointOverride)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 220)
+                    .disabled(coordinator.isPreparingModel)
             }
-            MCRowDivider()
             VStack(alignment: .leading, spacing: MCSpacing.xSmall) {
                 HStack {
                     Text("lumine.models.catalogHeader")
@@ -471,7 +432,6 @@ struct StudioLumineAgentView: View {
 
             if let progress = coordinator.modelPreparationProgress,
                coordinator.isPreparingModel || progress.phase == .converting || progress.phase == .cancelled {
-                MCRowDivider()
                 VStack(alignment: .leading, spacing: MCSpacing.xSmall) {
                     HStack {
                         Text(verbatim: "\(progress.modelId) (\(progress.phase.rawValue))")
@@ -507,11 +467,9 @@ struct StudioLumineAgentView: View {
             }
 
             if let prepMsg = coordinator.modelPreparationMessage, !prepMsg.isEmpty {
-                MCRowDivider()
                 MCNoteRow(verbatim: prepMsg, tone: .positive)
             }
             if let prepErr = coordinator.modelPreparationError, !prepErr.isEmpty {
-                MCRowDivider()
                 MCNoteRow(verbatim: prepErr, tone: .critical)
             }
         }
@@ -525,7 +483,8 @@ struct StudioLumineAgentView: View {
     }
 
     private var telemetryCard: some View {
-        MCSettingCard(
+        @Bindable var coordinator = coordinator
+        return MCSettingCard(
             titleKey: "lumine.telemetry.section",
             subtitleKey: "lumine.telemetry.subtitle",
             systemImage: "waveform.path.ecg",
@@ -535,36 +494,24 @@ struct StudioLumineAgentView: View {
                 Text(verbatim: "\(coordinator.turnCount)")
                     .font(MCTypography.tabularStrong)
             }
-            MCRowDivider()
             MCSettingRow("lumine.telemetry.guestMode") {
                 MCStatusPill(verbatim: coordinator.guestMode.label, tone: .info)
             }
-            MCRowDivider()
             MCSettingRow("lumine.telemetry.frameDelta") {
                 Text(verbatim: String(format: "%.4f", coordinator.lastFrameDelta))
                     .font(MCTypography.tabularStrong)
             }
             if let latency = coordinator.lastLatencyMs {
-                MCRowDivider()
                 MCSettingRow("lumine.telemetry.latency") {
                     Text(verbatim: String(format: "%.0f ms", latency))
                         .font(MCTypography.tabularStrong)
                 }
             }
-            MCRowDivider()
-            MCToggleRow(
-                titleKey: "lumine.eval.recordToggle",
-                isOn: Binding(
-                    get: { coordinator.evalRecordingEnabled },
-                    set: { coordinator.evalRecordingEnabled = $0 }
-                )
-            )
+            MCToggleRow(titleKey: "lumine.eval.recordToggle", isOn: $coordinator.evalRecordingEnabled)
             if !coordinator.lastSlicesSummary.isEmpty {
-                MCRowDivider()
                 MCNoteRow(verbatim: coordinator.lastSlicesSummary, tone: .neutral)
             }
             if let thought = coordinator.lastThought, !thought.isEmpty {
-                MCRowDivider()
                 MCNoteRow(verbatim: thought, tone: .info)
             }
         }
@@ -603,11 +550,8 @@ struct StudioLumineAgentView: View {
 
     private func importSchemaPromptTemplate() {
         uiErrorMessage = nil
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.json]
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        guard panel.runModal() == .OK, let url = panel.url else {
+        let urls = MCFilePanels.openModal(MCFilePanels.OpenConfig(allowedContentTypes: [.json]))
+        guard let url = urls.first else {
             return
         }
         do {

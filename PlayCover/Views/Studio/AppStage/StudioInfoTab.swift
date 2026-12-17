@@ -75,17 +75,11 @@ struct StudioInfoTab: View {
     private var factsCard: some View {
         MCSettingCard(titleKey: "settings.tab.info", systemImage: "info.circle") {
             fact("settings.info.displayName", app.info.displayName)
-            MCRowDivider()
             fact("settings.info.bundleName", app.info.bundleName)
-            MCRowDivider()
             fact("settings.info.bundleIdentifier", app.info.bundleIdentifier, mono: true)
-            MCRowDivider()
             fact("settings.info.bundleVersion", app.info.bundleVersion, mono: true)
-            MCRowDivider()
             fact("settings.info.executableName", app.info.executableName, mono: true)
-            MCRowDivider()
             fact("settings.info.minimumOSVersion", app.info.minimumOSVersion, mono: true)
-            MCRowDivider()
             MCSettingRow(title: Text(verbatim: MCLocalizer.clean("settings.info.playTools", locale: locale))) {
                 MCStatusPill(
                     app.hasPlayToolsCached ? "button.Yes" : "button.No",
@@ -93,9 +87,7 @@ struct StudioInfoTab: View {
                     compact: true
                 )
             }
-            MCRowDivider()
             fact("settings.info.url", app.info.url.relativePath, mono: true)
-            MCRowDivider()
             fact(
                 "settings.info.alias",
                 PlayApp.aliasDirectory.appendingPathComponent(app.info.bundleIdentifier).path,
@@ -140,7 +132,6 @@ struct StudioInfoTab: View {
             }
             .buttonStyle(.mcSecondary)
             .padding(.vertical, MCSpacing.small)
-            MCRowDivider()
             VStack(alignment: .leading, spacing: MCSpacing.small) {
                 Button("playapp.clearCache") {
                     Task { await Uninstaller.clearCachePopup(app, dependencies: dependencies) }

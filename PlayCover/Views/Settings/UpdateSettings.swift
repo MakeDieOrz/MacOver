@@ -26,7 +26,6 @@ struct UpdateSettings: View {
                         isOn: $updaterViewModel.automaticallyCheckGitHubReleases
                     )
                 }
-                MCRowDivider()
                 MCSettingRow("updates.channel.label") {
                     Picker("", selection: $updaterViewModel.releaseChannel) {
                         Text("updates.channel.stable").tag(MacOverReleaseChannel.stable)
@@ -40,7 +39,6 @@ struct UpdateSettings: View {
                 if updaterViewModel.releaseChannel == .prerelease {
                     MCNoteRow("updates.channel.prereleaseNote", tone: .info)
                 }
-                MCRowDivider()
                 HStack(spacing: MCSpacing.small) {
                     Button("preferences.button.checkForUpdates") {
                         updaterViewModel.checkForUpdates(presentationTarget: .mainWindow)
@@ -70,7 +68,6 @@ struct UpdateSettings: View {
                 .padding(.vertical, MCSpacing.xSmall)
 
                 if let release = updaterViewModel.availableGitHubRelease {
-                    MCRowDivider()
                     HStack(spacing: MCSpacing.small) {
                         Label(
                             String(
@@ -89,7 +86,6 @@ struct UpdateSettings: View {
                     }
                     .padding(.vertical, MCSpacing.xSmall)
                 } else if let status = updaterViewModel.githubUpdateStatusMessage {
-                    MCRowDivider()
                     MCNoteRow(
                         verbatim: status,
                         tone: updaterViewModel.githubUpdateStatusIsError ? .caution : .neutral,
@@ -99,7 +95,6 @@ struct UpdateSettings: View {
                     )
                 }
 
-                MCRowDivider()
                 if updaterViewModel.isUpdateVerificationConfigured {
                     MCNoteRow(
                         "updates.sparkle.eddsaVerified",
@@ -116,14 +111,12 @@ struct UpdateSettings: View {
 
                 switch updaterViewModel.homebrewEnvironment.status {
                 case .managedByHomebrew:
-                    MCRowDivider()
                     MCNoteRow(
                         "updates.homebrew.settingsManagedNote",
                         tone: .neutral,
                         systemImage: "shippingbox.fill"
                     )
                 case .brewAvailableNotManaged:
-                    MCRowDivider()
                     MCNoteRow(
                         "updates.homebrew.settingsAvailableNote",
                         tone: .neutral,
@@ -172,7 +165,6 @@ struct UpdateSettings: View {
                         }
                     }
                 }
-                MCRowDivider()
                 HStack(spacing: MCSpacing.small) {
                     switch updaterViewModel.localSigningStatus.state {
                     case .notConfigured:
@@ -203,7 +195,6 @@ struct UpdateSettings: View {
                 .padding(.vertical, MCSpacing.xSmall)
 
                 if let msg = updaterViewModel.localSigningMessage, !msg.isEmpty {
-                    MCRowDivider()
                     MCNoteRow(
                         verbatim: msg,
                         tone: updaterViewModel.localSigningMessageIsError ? .caution : .neutral,
@@ -214,7 +205,6 @@ struct UpdateSettings: View {
                 }
 
                 if updaterViewModel.localSigningRequiresRelaunch {
-                    MCRowDivider()
                     MCNoteRow("updates.localSigning.relaunchHint", tone: .accent)
                 }
             }

@@ -36,40 +36,22 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
     }
 
     private struct VerifiedBundleStamp: Equatable {
-        let execMTimeSec: Int
-        let execMTimeNSec: Int
-        let execIno: UInt64
-        let codeResMTimeSec: Int
-        let codeResMTimeNSec: Int
-        let playToolsMTimeSec: Int
-        let playToolsMTimeNSec: Int
+        let exec: FileStatStamp?
+        let codeRes: FileStatStamp?
+        let playTools: FileStatStamp?
         let userPluginsDigest: String?
     }
 
     private static let verifiedBundleStamps = Mutex<[String: VerifiedBundleStamp]>([:])
 
-    private static func fileStamp(for url: URL) -> (sec: Int, nsec: Int, ino: UInt64) {
-        var st = stat()
-        guard stat(url.path, &st) == 0 else { return (0, 0, 0) }
-        return (Int(st.st_mtimespec.tv_sec), Int(st.st_mtimespec.tv_nsec), UInt64(st.st_ino))
-    }
-
     private static func currentBundleStamp(bundleURL: URL, executableURL: URL) -> VerifiedBundleStamp {
-        let exec = fileStamp(for: executableURL)
-        let codeRes = fileStamp(for: bundleURL.appendingPathComponent("_CodeSignature/CodeResources"))
-        let playTools = fileStamp(for: PlayTools.playToolsPath)
-        let userPluginsDigest = PlayTools.directoryTreeDigest(
-            at: bundleURL.appendingPathComponent("Frameworks/UserPlugins", isDirectory: true)
-        )
-        return VerifiedBundleStamp(
-            execMTimeSec: exec.sec,
-            execMTimeNSec: exec.nsec,
-            execIno: exec.ino,
-            codeResMTimeSec: codeRes.sec,
-            codeResMTimeNSec: codeRes.nsec,
-            playToolsMTimeSec: playTools.sec,
-            playToolsMTimeNSec: playTools.nsec,
-            userPluginsDigest: userPluginsDigest
+        VerifiedBundleStamp(
+            exec: FileStatStamp(url: executableURL),
+            codeRes: FileStatStamp(url: bundleURL.appendingPathComponent("_CodeSignature/CodeResources")),
+            playTools: FileStatStamp(url: PlayTools.playToolsPath),
+            userPluginsDigest: PlayTools.directoryTreeDigest(
+                at: bundleURL.appendingPathComponent("Frameworks/UserPlugins", isDirectory: true)
+            )
         )
     }
 
@@ -454,37 +436,13 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                 )
 
                 var didSignBundle = false
-                if entitlementsInvalid {
-                    Self.invalidateVerifiedBundleStamp(for: url)
-                    do {
-                        try signThrowing(allowBuiltInAutomationBridge: wantsBuiltInBridge, deep: false)
-                        try Shell.verifyAppSignature(url, validateResources: false)
-                    } catch {
-                        try signThrowing(allowBuiltInAutomationBridge: wantsBuiltInBridge, deep: true)
-                        try Shell.verifyAppSignature(url, validateResources: false)
-                    }
+                if entitlementsInvalid || binaryModified || pluginsModified || svcResult.modified
+                    || introspectionModified || !isBundleSignatureStrictlyValid() {
+                    try signAndVerifyBundle(
+                        entitlementsInvalid: entitlementsInvalid,
+                        allowBuiltInAutomationBridge: wantsBuiltInBridge
+                    )
                     didSignBundle = true
-                    Self.recordVerifiedBundleStamp(for: url, executableURL: executable)
-                } else if binaryModified
-                            || pluginsModified
-                            || svcResult.modified
-                            || introspectionModified
-                            || !isBundleSignatureStrictlyValid() {
-                    Self.invalidateVerifiedBundleStamp(for: url)
-                    do {
-                        try Shell.signApp(executable, deep: false)
-                        try Shell.verifyAppSignature(url, validateResources: false)
-                    } catch {
-                        do {
-                            try Shell.signApp(executable, deep: true)
-                            try Shell.verifyAppSignature(url, validateResources: false)
-                        } catch {
-                            try signThrowing(allowBuiltInAutomationBridge: wantsBuiltInBridge, deep: true)
-                            try Shell.verifyAppSignature(url, validateResources: false)
-                        }
-                    }
-                    didSignBundle = true
-                    Self.recordVerifiedBundleStamp(for: url, executableURL: executable)
                 }
 
                 if didSignBundle, shouldInterceptSVC, !safeModeOneShot, !svcBundleID.isEmpty {
@@ -636,36 +594,14 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
                         }
                         throw error
                     }
-                    let dur = launchClockStart.duration(to: .now)
-                    let elapsedMs = Double(dur.components.seconds) * 1000.0
-                        + Double(dur.components.attoseconds) / 1e15
-                    if let engine = dependencies?.telemetryEngine {
-                        Task {
-                            await engine.recordLaunchMetric(
-                                bundleID: svcBundleID,
-                                durationMs: elapsedMs,
-                                usedFastPath: fastPathHit
-                            )
-                        }
-                    }
+                    recordLaunchMetric(since: launchClockStart, bundleID: svcBundleID, usedFastPath: fastPathHit)
                 } else {
                     try await runAppExec(
                         discordAlreadyLinked: hadContainer && settings.settings.discordActivity.enable,
                         safeModeOneShot: safeModeOneShot,
                         extraEnvironment: mergedExtraEnv
                     )
-                    let dur = launchClockStart.duration(to: .now)
-                    let elapsedMs = Double(dur.components.seconds) * 1000.0
-                        + Double(dur.components.attoseconds) / 1e15
-                    if let engine = dependencies?.telemetryEngine {
-                        Task {
-                            await engine.recordLaunchMetric(
-                                bundleID: svcBundleID,
-                                durationMs: elapsedMs,
-                                usedFastPath: fastPathHit
-                            )
-                        }
-                    }
+                    recordLaunchMetric(since: launchClockStart, bundleID: svcBundleID, usedFastPath: fastPathHit)
                 }
             } catch {
                 self.releaseDiscordIPC()
@@ -674,6 +610,52 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
             }
         } catch {
             PlayCoverDiagnostics.reportError(error)
+        }
+    }
+
+    private func signAndVerifyBundle(entitlementsInvalid: Bool, allowBuiltInAutomationBridge: Bool) throws {
+        Self.invalidateVerifiedBundleStamp(for: url)
+        if entitlementsInvalid {
+            do {
+                try signThrowing(allowBuiltInAutomationBridge: allowBuiltInAutomationBridge, deep: false)
+                try Shell.verifyAppSignature(url, validateResources: false)
+            } catch {
+                try signThrowing(allowBuiltInAutomationBridge: allowBuiltInAutomationBridge, deep: true)
+                try Shell.verifyAppSignature(url, validateResources: false)
+            }
+        } else {
+            do {
+                try Shell.signApp(executable, deep: false)
+                try Shell.verifyAppSignature(url, validateResources: false)
+            } catch {
+                do {
+                    try Shell.signApp(executable, deep: true)
+                    try Shell.verifyAppSignature(url, validateResources: false)
+                } catch {
+                    try signThrowing(allowBuiltInAutomationBridge: allowBuiltInAutomationBridge, deep: true)
+                    try Shell.verifyAppSignature(url, validateResources: false)
+                }
+            }
+        }
+        Self.recordVerifiedBundleStamp(for: url, executableURL: executable)
+    }
+
+    private func recordLaunchMetric(
+        since start: ContinuousClock.Instant,
+        bundleID: String,
+        usedFastPath: Bool
+    ) {
+        let dur = start.duration(to: .now)
+        let elapsedMs = Double(dur.components.seconds) * 1000.0
+            + Double(dur.components.attoseconds) / 1e15
+        if let engine = dependencies?.telemetryEngine {
+            Task {
+                await engine.recordLaunchMetric(
+                    bundleID: bundleID,
+                    durationMs: elapsedMs,
+                    usedFastPath: usedFastPath
+                )
+            }
         }
     }
 }
@@ -1309,8 +1291,8 @@ nonisolated extension PlayApp {
         _ = Darwin.unlink(tmpPath)
     }
 
-    private static func prepareTelemetryShmFile(bundleID: String, in telemetryRoot: URL) {
-        let shmURL = telemetryRoot.appendingPathComponent("\(bundleID).shm")
+    private static func prepareShmFile(bundleID: String, in root: URL, fileSize: off_t, zeroCount: Int) {
+        let shmURL = root.appendingPathComponent("\(bundleID).shm")
         var st = Darwin.stat()
         if Darwin.lstat(shmURL.path, &st) == 0, (st.st_mode & S_IFMT) != S_IFREG {
             _ = Darwin.unlink(shmURL.path)
@@ -1319,26 +1301,18 @@ nonisolated extension PlayApp {
         guard fd >= 0 else { return }
         defer { Darwin.close(fd) }
         _ = Darwin.fchmod(fd, mode_t(0o600))
-        if Darwin.ftruncate(fd, 16384) == 0 {
-            var zeroHeader = [UInt8](repeating: 0, count: 1088)
+        if Darwin.ftruncate(fd, fileSize) == 0 {
+            var zeroHeader = [UInt8](repeating: 0, count: zeroCount)
             _ = Darwin.pwrite(fd, &zeroHeader, zeroHeader.count, 0)
         }
     }
 
+    private static func prepareTelemetryShmFile(bundleID: String, in telemetryRoot: URL) {
+        prepareShmFile(bundleID: bundleID, in: telemetryRoot, fileSize: 16384, zeroCount: 1088)
+    }
+
     static func prepareSyntheticInputShmFile(bundleID: String, in syntheticRoot: URL) {
-        let shmURL = syntheticRoot.appendingPathComponent("\(bundleID).shm")
-        var st = Darwin.stat()
-        if Darwin.lstat(shmURL.path, &st) == 0, (st.st_mode & S_IFMT) != S_IFREG {
-            _ = Darwin.unlink(shmURL.path)
-        }
-        let fd = Darwin.open(shmURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
-        guard fd >= 0 else { return }
-        defer { Darwin.close(fd) }
-        _ = Darwin.fchmod(fd, mode_t(0o600))
-        if Darwin.ftruncate(fd, 8192) == 0 {
-            var zeroHostPage = [UInt8](repeating: 0, count: 4096)
-            _ = Darwin.pwrite(fd, &zeroHostPage, zeroHostPage.count, 0)
-        }
+        prepareShmFile(bundleID: bundleID, in: syntheticRoot, fileSize: 8192, zeroCount: 4096)
     }
 
     private static func cleanupLegacyPlayChainBackups(bundleID: String, in playChainRoot: URL) {

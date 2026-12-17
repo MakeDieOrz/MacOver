@@ -13,6 +13,24 @@ final class MCPExtensionRunner {
         let node: CompactedUINode?
         let label: String?
         let frame: UITreeRect
+
+        static func pointBox(_ point: LogicalPoint, label: String? = nil) -> ResolvedTarget {
+            ResolvedTarget(
+                point: point,
+                node: nil,
+                label: label,
+                frame: UITreeRect(x: point.x - 12, y: point.y - 12, width: 24, height: 24)
+            )
+        }
+
+        static func fromNode(_ node: CompactedUINode) -> ResolvedTarget {
+            ResolvedTarget(
+                point: LogicalPoint(x: node.frame.centerX, y: node.frame.centerY),
+                node: node,
+                label: node.value ?? node.label,
+                frame: node.frame
+            )
+        }
     }
 
     private unowned let coordinator: MCPHostCoordinator
@@ -43,12 +61,7 @@ final class MCPExtensionRunner {
                     let pt = try CoordinateMapper.resolvePoint(
                         x: nil, y: nil, nx: fallbackPt.x, ny: fallbackPt.y, viewport: viewport
                     )
-                    return ResolvedTarget(
-                        point: pt,
-                        node: nil,
-                        label: nil,
-                        frame: UITreeRect(x: pt.x - 12, y: pt.y - 12, width: 24, height: 24)
-                    )
+                    return .pointBox(pt)
                 }
                 throw AXBridgeError.actionFailed("Extension asset '\(assetName)' not found for \(bundleID)")
             }
@@ -140,12 +153,7 @@ final class MCPExtensionRunner {
             let resolved = try CoordinateMapper.resolvePoint(
                 x: nil, y: nil, nx: point.x, ny: point.y, viewport: viewport
             )
-            return ResolvedTarget(
-                point: resolved,
-                node: nil,
-                label: resolvedText,
-                frame: UITreeRect(x: resolved.x - 12, y: resolved.y - 12, width: 24, height: 24)
-            )
+            return .pointBox(resolved, label: resolvedText)
         }
 
         let summary = resolvedText ?? resolvedNear ?? target.asset ?? target.role ?? "target"
@@ -201,15 +209,13 @@ final class MCPExtensionRunner {
 
         for (idx, step) in command.steps.enumerated() {
             if Task.isCancelled {
-                return .json(.object([
-                    "ok": .bool(false),
-                    "command": .string(command.name),
-                    "failedStep": .int(idx),
-                    "action": .string(step.action.rawValue),
-                    "error": .string("Extension execution cancelled"),
-                    "cancelled": .bool(true),
-                    "data": .object(variables)
-                ]), isError: true)
+                return stepFailureResult(
+                    commandName: command.name,
+                    stepIndex: idx,
+                    action: step.action.rawValue,
+                    detail: ("Extension execution cancelled", true),
+                    variables: variables
+                )
             }
             do {
                 try await executeStep(
@@ -221,39 +227,34 @@ final class MCPExtensionRunner {
                 )
                 executedCount += 1
             } catch is CancellationError {
-                return .json(.object([
-                    "ok": .bool(false),
-                    "command": .string(command.name),
-                    "failedStep": .int(idx),
-                    "action": .string(step.action.rawValue),
-                    "error": .string("Extension execution cancelled"),
-                    "cancelled": .bool(true),
-                    "data": .object(variables)
-                ]), isError: true)
+                return stepFailureResult(
+                    commandName: command.name,
+                    stepIndex: idx,
+                    action: step.action.rawValue,
+                    detail: ("Extension execution cancelled", true),
+                    variables: variables
+                )
             } catch {
                 if Task.isCancelled {
-                    return .json(.object([
-                        "ok": .bool(false),
-                        "command": .string(command.name),
-                        "failedStep": .int(idx),
-                        "action": .string(step.action.rawValue),
-                        "error": .string("Extension execution cancelled"),
-                        "cancelled": .bool(true),
-                        "data": .object(variables)
-                    ]), isError: true)
+                    return stepFailureResult(
+                        commandName: command.name,
+                        stepIndex: idx,
+                        action: step.action.rawValue,
+                        detail: ("Extension execution cancelled", true),
+                        variables: variables
+                    )
                 }
                 if step.optional == true {
                     skippedOptionalCount += 1
                     continue
                 }
-                return .json(.object([
-                    "ok": .bool(false),
-                    "command": .string(command.name),
-                    "failedStep": .int(idx),
-                    "action": .string(step.action.rawValue),
-                    "error": .string(error.localizedDescription),
-                    "data": .object(variables)
-                ]), isError: true)
+                return stepFailureResult(
+                    commandName: command.name,
+                    stepIndex: idx,
+                    action: step.action.rawValue,
+                    detail: (error.localizedDescription, false),
+                    variables: variables
+                )
             }
         }
 
@@ -383,21 +384,41 @@ final class MCPExtensionRunner {
         }
     }
 
+    private func stepFailureResult(
+        commandName: String,
+        stepIndex: Int,
+        action: String,
+        detail: (error: String, cancelled: Bool),
+        variables: [String: MCPJSONValue]
+    ) -> MCPToolCallResult {
+        var payload: [String: MCPJSONValue] = [
+            "ok": .bool(false),
+            "command": .string(commandName),
+            "failedStep": .int(stepIndex),
+            "action": .string(action),
+            "error": .string(detail.error),
+            "data": .object(variables)
+        ]
+        if detail.cancelled {
+            payload["cancelled"] = .bool(true)
+        }
+        return .json(.object(payload), isError: true)
+    }
+
     private func resolveSwipePoints(
         step: MCPExtensionStep,
         viewport: LogicalViewport
     ) throws -> (LogicalPoint, LogicalPoint) {
+        let (fnx, fny, tnx, tny): (Double, Double, Double, Double)
         if let from = step.from, let to = step.to {
-            let p1 = try CoordinateMapper.resolvePoint(x: nil, y: nil, nx: from.x, ny: from.y, viewport: viewport)
-            let p2 = try CoordinateMapper.resolvePoint(x: nil, y: nil, nx: to.x, ny: to.y, viewport: viewport)
-            return (p1, p2)
-        }
-        let dir = (step.direction ?? "up").lowercased()
-        let (fnx, fny, tnx, tny): (Double, Double, Double, Double) = switch dir {
-        case "down": (0.5, 0.25, 0.5, 0.75)
-        case "left": (0.75, 0.5, 0.25, 0.5)
-        case "right": (0.25, 0.5, 0.75, 0.5)
-        default: (0.5, 0.75, 0.5, 0.25) // "up"
+            (fnx, fny, tnx, tny) = (from.x, from.y, to.x, to.y)
+        } else {
+            switch (step.direction ?? "up").lowercased() {
+            case "down": (fnx, fny, tnx, tny) = (0.5, 0.25, 0.5, 0.75)
+            case "left": (fnx, fny, tnx, tny) = (0.75, 0.5, 0.25, 0.5)
+            case "right": (fnx, fny, tnx, tny) = (0.25, 0.5, 0.75, 0.5)
+            default: (fnx, fny, tnx, tny) = (0.5, 0.75, 0.5, 0.25)
+            }
         }
         let p1 = try CoordinateMapper.resolvePoint(x: nil, y: nil, nx: fnx, ny: fny, viewport: viewport)
         let p2 = try CoordinateMapper.resolvePoint(x: nil, y: nil, nx: tnx, ny: tny, viewport: viewport)
@@ -437,22 +458,12 @@ final class MCPExtensionRunner {
                     lastStableText = snap.text
                     stableSince = now
                 }
-            } else if let target = step.target {
+            } else if let waitTarget = step.target ?? step.until?.text.map({
+                MCPExtensionTarget(text: MCPExtensionValidator.interpolate($0, args: args))
+            }) {
                 do {
-                    let useFastOCR = Self.canUseFastOCR(for: target, args: args)
-                    _ = try await resolveTarget(target, app: app, pid: pid, args: args, fastOCR: useFastOCR)
-                    return
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    try Task.checkCancellation()
-                }
-            } else if let waitTextRaw = step.until?.text {
-                let needle = MCPExtensionValidator.interpolate(waitTextRaw, args: args)
-                let target = MCPExtensionTarget(text: needle)
-                do {
-                    let useFastOCR = Self.canUseFastOCR(for: target, args: args)
-                    _ = try await resolveTarget(target, app: app, pid: pid, args: args, fastOCR: useFastOCR)
+                    let useFastOCR = Self.canUseFastOCR(for: waitTarget, args: args)
+                    _ = try await resolveTarget(waitTarget, app: app, pid: pid, args: args, fastOCR: useFastOCR)
                     return
                 } catch is CancellationError {
                     throw CancellationError()
@@ -538,23 +549,12 @@ final class MCPExtensionRunner {
                     frameDistance($0.frame, anchor.frame) < frameDistance($1.frame, anchor.frame)
                 }
                 if sorted.indices.contains(index) {
-                    let chosen = sorted[index]
-                    return ResolvedTarget(
-                        point: LogicalPoint(x: chosen.frame.centerX, y: chosen.frame.centerY),
-                        node: chosen,
-                        label: chosen.value ?? chosen.label,
-                        frame: chosen.frame
-                    )
+                    return .fromNode(sorted[index])
                 }
                 // Relative spatial offset fallback if user specified side without text/role match
                 if text == nil && role == nil, let side {
                     let pt = offsetPoint(from: anchor.frame, side: side, viewport: viewport)
-                    return ResolvedTarget(
-                        point: pt,
-                        node: nil,
-                        label: anchor.label,
-                        frame: UITreeRect(x: pt.x - 12, y: pt.y - 12, width: 24, height: 24)
-                    )
+                    return .pointBox(pt, label: anchor.label)
                 }
             }
             return nil
@@ -562,13 +562,7 @@ final class MCPExtensionRunner {
 
         let ranked = rankNodes(visible, text: text, exact: exact, role: role)
         guard ranked.indices.contains(index) else { return nil }
-        let chosen = ranked[index]
-        return ResolvedTarget(
-            point: LogicalPoint(x: chosen.frame.centerX, y: chosen.frame.centerY),
-            node: chosen,
-            label: chosen.value ?? chosen.label,
-            frame: chosen.frame
-        )
+        return .fromNode(ranked[index])
     }
 
     private func rankNodes(

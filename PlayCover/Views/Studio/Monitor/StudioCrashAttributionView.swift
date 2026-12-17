@@ -137,44 +137,42 @@ struct StudioCrashAttributionView: View {
                 tone: StudioCrashModel.tone(crash.category)
             ) {
                 row("studio.crash.process", crash.processName)
-                MCRowDivider()
                 row("studio.crash.exception", "\(crash.exceptionType) · \(crash.signal)")
-                MCRowDivider()
                 row("studio.crash.termination", "\(crash.terminationNamespace) · \(crash.terminationReason)")
-                MCRowDivider()
                 row("studio.crash.blamed", crash.blamedBinary)
-                MCRowDivider()
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("studio.crash.frames")
-                        .font(MCTypography.eyebrow)
-                        .textCase(.uppercase)
-                        .foregroundStyle(.secondary)
-                    ForEach(Array(crash.topFrames.prefix(12).enumerated()), id: \.offset) { index, frame in
-                        Text(verbatim: "\(index)  \(frame)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("studio.crash.frames")
+                            .font(MCTypography.eyebrow)
+                            .textCase(.uppercase)
+                            .foregroundStyle(.secondary)
+                        ForEach(Array(crash.topFrames.prefix(12).enumerated()), id: \.offset) { index, frame in
+                            Text(verbatim: "\(index)  \(frame)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
                     }
+                    .padding(.vertical, MCSpacing.small)
+                    HStack(spacing: MCSpacing.small) {
+                        Button {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: crash.filePath)])
+                        } label: {
+                            Label("playapp.showInFinder", systemImage: "folder")
+                        }
+                        Button {
+                            StudioCrashModel.summary(crash).copyToClipBoard()
+                            dependencies.toastVM.showToast(
+                                toastType: .notice,
+                                toastDetails: NSLocalizedString("studio.crash.copied", comment: "")
+                            )
+                        } label: {
+                            Label("studio.crash.copySummary", systemImage: "doc.on.doc")
+                        }
+                    }
+                    .buttonStyle(.mcSecondary)
                 }
-                .padding(.vertical, MCSpacing.small)
-                HStack(spacing: MCSpacing.small) {
-                    Button {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: crash.filePath)])
-                    } label: {
-                        Label("playapp.showInFinder", systemImage: "folder")
-                    }
-                    Button {
-                        StudioCrashModel.summary(crash).copyToClipBoard()
-                        dependencies.toastVM.showToast(
-                            toastType: .notice,
-                            toastDetails: NSLocalizedString("studio.crash.copied", comment: "")
-                        )
-                    } label: {
-                        Label("studio.crash.copySummary", systemImage: "doc.on.doc")
-                    }
-                }
-                .buttonStyle(.mcSecondary)
             }
         }
     }
