@@ -10,17 +10,8 @@ import Foundation
 // Mouse events handler when in editor mode
 
 public class EditorMouseEventAdapter: MouseEventAdapter {
-    private static let buttonName: [String] = [
-//        "InvalidMouseButton",
-        KeyCodeNames.leftMouseButton,
-        KeyCodeNames.rightMouseButton,
-        KeyCodeNames.middleMouseButton
-    ]
-
     public static func getMouseButtonName(_ id: Int) -> String {
-        return id >= 0 && id < EditorMouseEventAdapter.buttonName.count ?
-        EditorMouseEventAdapter.buttonName[id] :
-        "MBtn\(id)"
+        return KeyCodeNames.mouseButtonName(for: id)
     }
 
     public func handleOtherButton(id: Int, pressed: Bool) -> Bool {

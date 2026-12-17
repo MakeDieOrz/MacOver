@@ -162,6 +162,18 @@ public final class LumineSafetyGuard: @unchecked Sendable {
         map["THREE"] = 32
         map["FOUR"] = 33
         map["FIVE"] = 34
+        map["CAPSLOCK"] = 57
+        map["CAPS_LOCK"] = 57
+        map["L_SHIFT"] = 225
+        map["R_SHIFT"] = 229
+        map["UPARROW"] = 82
+        map["DOWNARROW"] = 81
+        map["LEFTARROW"] = 80
+        map["RIGHTARROW"] = 79
+        map["GRAVE"] = 53
+        map["TILDE"] = 53
+        map["MINUS"] = 45
+        map["EQUALS"] = 46
         return map
     }()
 

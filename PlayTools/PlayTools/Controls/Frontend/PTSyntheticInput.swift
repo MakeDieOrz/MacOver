@@ -36,6 +36,14 @@ public final class PTSyntheticInput: @unchecked Sendable {
     private static let flagEndCameraSwipe: UInt32 = 1 << 4
     private static let maxKeysPerSlice = 16
 
+    public static let leftMouseButtonID = 0
+    public static let rightMouseButtonID = 1
+    public static let middleMouseButtonID = 2
+
+    public static func translateHIDKeyCodeToVirtualKeyCode(_ hidCode: UInt16) -> UInt16? {
+        KeyCodeNames.mapGCKeyCodeRawValueToNSEventVirtualCode[hidCode]
+    }
+
     private let stateLock = PTUnfairLock()
     private var timer: DispatchSourceTimer?
     private var started = false
@@ -189,9 +197,14 @@ public final class PTSyntheticInput: @unchecked Sendable {
         let clampedCount = min(Int(keyCount), Self.maxKeysPerSlice)
         slotBytes.withUnsafeBytes { raw in
             for idx in 0..<clampedCount {
-                let code = raw.loadUnaligned(fromByteOffset: 48 + idx * 2, as: UInt16.self)
-                if code > 0 && !newKeysBuffer.contains(code) {
-                    newKeysBuffer.append(code)
+                let hidCode = raw.loadUnaligned(fromByteOffset: 48 + idx * 2, as: UInt16.self)
+                guard hidCode > 0,
+                      let virtualCode = Self.translateHIDKeyCodeToVirtualKeyCode(hidCode) else {
+                    continue
+                }
+                // Carbon virtual keycode 0 ('A') is valid, so deduplicate after translation.
+                if !newKeysBuffer.contains(virtualCode) {
+                    newKeysBuffer.append(virtualCode)
                 }
             }
         }
@@ -207,7 +220,8 @@ public final class PTSyntheticInput: @unchecked Sendable {
             mode.setSyntheticMode(desiredMode)
         }
 
-        stateLock.withLock {
+        let (previousCursorPoint, updatedCursorPoint) = stateLock.withLock { () -> (CGPoint?, CGPoint?) in
+            let prevCursor = virtualCursorPoint
             attached = true
             consumedSeq = seq
             if (flags & Self.flagHasCursorPos) != 0 {
@@ -217,6 +231,7 @@ public final class PTSyntheticInput: @unchecked Sendable {
             } else if desiredMode != .arbitraryClick {
                 virtualCursorPoint = nil
             }
+            return (prevCursor, virtualCursorPoint)
         }
 
         let oldKeysSnapshot = stateLock.withLock { () -> [UInt16] in
@@ -238,9 +253,32 @@ public final class PTSyntheticInput: @unchecked Sendable {
             heldMouseButtons = mouseButtons
             return prev
         }
-        syncMouseButton(bit: 1 << 0, buttonID: -1, previous: previousButtons, current: mouseButtons)
-        syncMouseButton(bit: 1 << 1, buttonID: -2, previous: previousButtons, current: mouseButtons)
-        syncMouseButton(bit: 1 << 2, buttonID: -3, previous: previousButtons, current: mouseButtons)
+        syncMouseButton(
+            bit: 1 << 0,
+            buttonID: Self.leftMouseButtonID,
+            previous: previousButtons,
+            current: mouseButtons
+        )
+        syncMouseButton(
+            bit: 1 << 1,
+            buttonID: Self.rightMouseButtonID,
+            previous: previousButtons,
+            current: mouseButtons
+        )
+        syncMouseButton(
+            bit: 1 << 2,
+            buttonID: Self.middleMouseButtonID,
+            previous: previousButtons,
+            current: mouseButtons
+        )
+
+        if (flags & Self.flagHasCursorPos) != 0,
+           (mouseButtons & ((1 << 0) | (1 << 1))) != 0,
+           let prevPt = previousCursorPoint,
+           let curPt = updatedCursorPoint,
+           abs(curPt.x - prevPt.x) > 0.01 || abs(curPt.y - prevPt.y) > 0.01 {
+            mode.dispatchSyntheticMouseMove(deltaX: curPt.x - prevPt.x, deltaY: curPt.y - prevPt.y)
+        }
 
         if abs(wheel) > 0.0001 {
             mode.dispatchSyntheticScrollWheel(deltaY: CGFloat(wheel))
@@ -260,7 +298,7 @@ public final class PTSyntheticInput: @unchecked Sendable {
         let wasDown = (previous & bit) != 0
         let isDown = (current & bit) != 0
         guard wasDown != isDown else { return }
-        if buttonID == -1 {
+        if buttonID == Self.leftMouseButtonID {
             mode.dispatchSyntheticLeftButton(pressed: isDown)
         } else {
             mode.dispatchSyntheticOtherButton(id: buttonID, pressed: isDown)
@@ -303,10 +341,10 @@ public final class PTSyntheticInput: @unchecked Sendable {
             mode.dispatchSyntheticLeftButton(pressed: false)
         }
         if (buttonsToRelease & (1 << 1)) != 0 {
-            mode.dispatchSyntheticOtherButton(id: -2, pressed: false)
+            mode.dispatchSyntheticOtherButton(id: Self.rightMouseButtonID, pressed: false)
         }
         if (buttonsToRelease & (1 << 2)) != 0 {
-            mode.dispatchSyntheticOtherButton(id: -3, pressed: false)
+            mode.dispatchSyntheticOtherButton(id: Self.middleMouseButtonID, pressed: false)
         }
         linearCameraSwipe.end()
         EventAdapters.sharedKeyboardState.releaseHeldKeys()

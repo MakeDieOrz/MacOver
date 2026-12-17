@@ -177,6 +177,13 @@ __attribute__((visibility("hidden"))) bool pt_synthetic_input_poll_slot(pt_synth
         uint32_t tripped_gen = atomic_load_explicit(&s_guard_tripped_generation, memory_order_relaxed);
         if (candidate.generation != tripped_gen && (candidate.flags & PT_SYNTH_CMD_FLAG_ACTIVE) != 0U) {
             atomic_store_explicit(&s_payment_guard_tripped, false, memory_order_release);
+            uint64_t next_even = atomic_fetch_add_explicit(&s_status_seq, 2ULL, memory_order_acq_rel) + 2ULL;
+            base->guest.status_seq = next_even - 1ULL;
+            atomic_thread_fence(memory_order_release);
+            base->guest.guard_trip_reason = PT_SYNTH_GUARD_NONE;
+            memset(base->guest.guard_trip_detail, 0, sizeof(base->guest.guard_trip_detail));
+            atomic_thread_fence(memory_order_release);
+            base->guest.status_seq = next_even;
         }
     }
 

@@ -1100,24 +1100,27 @@ public struct PTLinearAgentCameraSwipeState: Sendable {
         let scaledDX = deltaX * effectiveScale
         let scaledDY = deltaY * effectiveScale
         guard scaledDX != 0 || scaledDY != 0 else { return [] }
+        // Match PTCoordinateMath.scaledCameraDelta: applySwipeDelta subtracts deltaY,
+        // so positive screen-down Lumine deltaY must be negated to move touch +Y downward.
+        let swipeDY = -scaledDY
 
         var events: [TouchStep] = []
         if !isActive {
             location = anchor
             isActive = true
             events.append(TouchStep(phase: .began, point: anchor))
-            let next = PTCoordinateMath.applySwipeDelta(anchor, deltaX: scaledDX, deltaY: scaledDY)
+            let next = PTCoordinateMath.applySwipeDelta(anchor, deltaX: scaledDX, deltaY: swipeDY)
             location = clampedPoint(next, boundsSize: boundsSize)
             events.append(TouchStep(phase: .moved, point: location))
             return events
         }
 
-        let candidate = PTCoordinateMath.applySwipeDelta(location, deltaX: scaledDX, deltaY: scaledDY)
+        let candidate = PTCoordinateMath.applySwipeDelta(location, deltaX: scaledDX, deltaY: swipeDY)
         if PTCoordinateMath.isPointOutOfBounds(candidate, boundsSize: boundsSize) {
             // Instant zero-cooldown edge re-anchor.
             events.append(TouchStep(phase: .ended, point: location))
             events.append(TouchStep(phase: .began, point: anchor))
-            let fresh = PTCoordinateMath.applySwipeDelta(anchor, deltaX: scaledDX, deltaY: scaledDY)
+            let fresh = PTCoordinateMath.applySwipeDelta(anchor, deltaX: scaledDX, deltaY: swipeDY)
             location = clampedPoint(fresh, boundsSize: boundsSize)
             events.append(TouchStep(phase: .moved, point: location))
             return events

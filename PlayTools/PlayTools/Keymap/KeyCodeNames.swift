@@ -7,6 +7,17 @@ class KeyCodeNames {
     public static let rightMouseButton = "RMB"
     public static let middleMouseButton = "MMB"
     public static let mouseMove = "Mouse"
+    public static let mouseButtonNames = [
+        leftMouseButton,
+        rightMouseButton,
+        middleMouseButton
+    ]
+
+    public static func mouseButtonName(for buttonNumber: Int) -> String {
+        return buttonNumber >= 0 && buttonNumber < mouseButtonNames.count
+            ? mouseButtonNames[buttonNumber]
+            : "MBtn\(buttonNumber)"
+    }
 
     // Internal used names, not stored to keymap
     public static let scrollWheelScale = "ScrollWheelScale"
@@ -162,6 +173,15 @@ extension KeyCodeNames {
             (virtualCode, keyCodes[gcCode]!)
         })
     )
+    public static let mapGCKeyCodeRawValueToNSEventVirtualCode: [UInt16: UInt16] = {
+        var reverse: [UInt16: UInt16] = [:]
+        reverse.reserveCapacity(mapNSEventVirtualCodeToGCKeyCodeRawValue.count)
+        for (virtualCode, gcCode) in mapNSEventVirtualCodeToGCKeyCodeRawValue
+            where gcCode > 0 && gcCode <= Int(UInt16.max) {
+            reverse[UInt16(gcCode)] = virtualCode
+        }
+        return reverse
+    }()
     private static let mapVirtualToGcLiteral: [UInt16: Int] = [
     0: 4,
     1: 22,

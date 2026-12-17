@@ -40,6 +40,7 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
     private var mapped: UnsafeMutablePointer<pt_synth_shm_v1_t>?
     private var seq: UInt64 = 0
     private var generation: UInt32 = 1
+    private var hostInitialized = false
 
     public init(bundleID: String, baseDirectoryURL: URL? = nil) {
         self.bundleID = bundleID
@@ -84,11 +85,15 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
                 throw LumineSHMError.invalidBundleID(bundleID)
             }
             try ensureOpenLocked()
-            generation &+= 1
-            guard let ptr = try ensureMappedLocked(initializeIfUndersized: true),
-                  pc_lumine_shm_init_mapped(ptr, getpid(), generation) else {
+            guard let ptr = try ensureMappedLocked(initializeIfUndersized: true) else {
                 throw LumineSHMError.shmInitFailed(shmFileURL.path)
             }
+            generation = nextMonotonicGenerationLocked(ptr: ptr)
+            seq = 0
+            guard pc_lumine_shm_init_mapped(ptr, getpid(), generation) else {
+                throw LumineSHMError.shmInitFailed(shmFileURL.path)
+            }
+            hostInitialized = true
         }
     }
 
@@ -138,11 +143,13 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
             guard let ptr = try ensureMappedLocked(initializeIfUndersized: true) else {
                 throw LumineSHMError.shmInitFailed(shmFileURL.path)
             }
-            if seq == 0 {
-                generation &+= 1
+            if !hostInitialized {
+                generation = nextMonotonicGenerationLocked(ptr: ptr)
+                seq = 0
                 guard pc_lumine_shm_init_mapped(ptr, getpid(), generation) else {
                     throw LumineSHMError.shmInitFailed(shmFileURL.path)
                 }
+                hostInitialized = true
             }
             seq &+= 1
             var rawSlot = Self.makeRawSlot(
@@ -231,6 +238,7 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
 
     public func closeDescriptor() {
         lock.withLock {
+            hostInitialized = false
             if let mapped {
                 pc_lumine_shm_unmap(mapped)
                 self.mapped = nil
@@ -240,6 +248,22 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
                 fd = -1
             }
         }
+    }
+
+    private func nextMonotonicGenerationLocked(ptr: UnsafeMutablePointer<pt_synth_shm_v1_t>) -> UInt32 {
+        var existingMax = generation
+        if ptr.pointee.host.magic == PT_SYNTH_SHM_MAGIC,
+           ptr.pointee.host.version == PT_SYNTH_SHM_VERSION {
+            existingMax = max(existingMax, ptr.pointee.host.generation)
+        }
+        var existingGuest = pt_synth_guest_page_t()
+        if pc_lumine_shm_read_guest_status_mapped(ptr, &existingGuest, 16),
+           existingGuest.guard_trip_generation > 0 {
+            let clampedGuestGen = UInt32(min(existingGuest.guard_trip_generation, UInt64(UInt32.max - 1)))
+            existingMax = max(existingMax, clampedGuestGen)
+        }
+        let nextGen = existingMax &+ 1
+        return (nextGen == 0) ? 1 : nextGen
     }
 
     private func ensureMappedLocked(initializeIfUndersized: Bool) throws -> UnsafeMutablePointer<pt_synth_shm_v1_t>? {

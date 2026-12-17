@@ -463,6 +463,11 @@ public final class ControlMode: Equatable, @unchecked Sendable {
         _ = adapter?.handleScrollWheel(deltaX: 0, deltaY: deltaY)
     }
 
+    func dispatchSyntheticMouseMove(deltaX: CGFloat, deltaY: CGFloat) {
+        let adapter = stateLock.withLock { mouseAdapter }
+        _ = adapter?.handleMove(deltaX: deltaX, deltaY: deltaY)
+    }
+
     public static func == (lhs: ControlModeLiteral, rhs: ControlMode) -> Bool {
         lhs == rhs.currentMode
     }
