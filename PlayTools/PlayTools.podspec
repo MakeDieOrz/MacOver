@@ -8,7 +8,7 @@
 
 Pod::Spec.new do |s|
     s.name             = 'PlayTools'
-    s.version          = '1.3.0-beta4'
+    s.version          = '1.3.0-rc1'
     s.summary          = 'PlayTools from PlayCover'
     s.swift_versions   = '6'
   # This description is used to generate tags and improve search results.
