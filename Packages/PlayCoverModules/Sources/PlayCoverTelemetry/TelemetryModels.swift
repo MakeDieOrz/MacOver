@@ -1,4 +1,5 @@
 import Foundation
+import PlayCoverCore
 import PlayCoverNetwork
 
 public enum JetsamPressureBand: String, Codable, Sendable, Equatable {
@@ -528,39 +529,7 @@ public struct TelemetryHistoryPoint: Codable, Equatable, Sendable {
     }
 }
 
-public struct TelemetryRingBuffer<Element: Sendable>: Sendable {
-    private var storage: [Element?]
-    private var head: Int = 0
-    public private(set) var count: Int = 0
-    public let capacity: Int
-
-    public init(capacity: Int = 60) {
-        self.capacity = max(1, capacity)
-        self.storage = Array(repeating: nil, count: max(1, capacity))
-    }
-
-    public mutating func append(_ element: Element) {
-        storage[head] = element
-        head = (head + 1) % capacity
-        if count < capacity {
-            count += 1
-        }
-    }
-
-    public func orderedElements() -> [Element] {
-        guard count > 0 else { return [] }
-        var result: [Element] = []
-        result.reserveCapacity(count)
-        let start = (head - count + capacity) % capacity
-        for idx in 0..<count {
-            let slot = (start + idx) % capacity
-            if let item = storage[slot] {
-                result.append(item)
-            }
-        }
-        return result
-    }
-}
+public typealias TelemetryRingBuffer<Element: Sendable> = RingBuffer<Element>
 
 public struct TelemetryHealthAlert: Codable, Equatable, Sendable, Identifiable {
     public let id: String

@@ -10,6 +10,14 @@ import Testing
 
 @Suite(.serialized)
 struct PlayCoverMachOSPMTests {
+    private func withMachOTempDir(_ prefix: String = "PlayCoverMachOSPMTests", _ body: (URL) throws -> Void) throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try body(dir)
+    }
+
     private func makeSyntheticArm64MachO(
         dylibPath: String = "/System/Library/Frameworks/Foundation.framework/Foundation",
         platform: UInt32 = UInt32(PLATFORM_MACCATALYST)
@@ -67,88 +75,82 @@ struct PlayCoverMachOSPMTests {
 
     @Test
     func inspectAndValidationOnSyntheticArm64Binary() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("PlayCoverMachOSPMTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try withMachOTempDir("PlayCoverMachOSPMTests") { tmpDir in
+            let binURL = tmpDir.appendingPathComponent("SyntheticBin")
+            try makeSyntheticArm64MachO().write(to: binURL)
 
-        let binURL = tmpDir.appendingPathComponent("SyntheticBin")
-        try makeSyntheticArm64MachO().write(to: binURL)
+            #expect(try Macho.isMachoValidArch(binURL))
+            #expect(try !Macho.isMachoEncrypted(atURL: binURL))
 
-        #expect(try Macho.isMachoValidArch(binURL))
-        #expect(try !Macho.isMachoEncrypted(atURL: binURL))
+            let mockPath =
+                "/Users/test/Library/Containers/app.makedie.MacOver/" +
+                "Frameworks/PlayTools.framework/PlayTools"
+            let inspected = try Macho.inspectBinary(
+                atURL: binURL,
+                playToolsPath: mockPath
+            )
+            #expect(!inspected.hasPlayTools)
+            #expect(inspected.isCatalyst)
 
-        let mockPath =
-            "/Users/test/Library/Containers/app.makedie.MacOver/" +
-            "Frameworks/PlayTools.framework/PlayTools"
-        let inspected = try Macho.inspectBinary(
-            atURL: binURL,
-            playToolsPath: mockPath
-        )
-        #expect(!inspected.hasPlayTools)
-        #expect(inspected.isCatalyst)
+            let iosBinURL = tmpDir.appendingPathComponent("SyntheticIOSBin")
+            try makeSyntheticArm64MachO(platform: UInt32(PLATFORM_IOS)).write(to: iosBinURL)
+            #expect(try !Macho.isMachoValidArch(iosBinURL))
 
-        let iosBinURL = tmpDir.appendingPathComponent("SyntheticIOSBin")
-        try makeSyntheticArm64MachO(platform: UInt32(PLATFORM_IOS)).write(to: iosBinURL)
-        #expect(try !Macho.isMachoValidArch(iosBinURL))
-
-        let invalidURL = tmpDir.appendingPathComponent("Invalid")
-        try Data("not-macho".utf8).write(to: invalidURL)
-        #expect(throws: (any Error).self) {
-            try Macho.isMachoValidArch(invalidURL)
+            let invalidURL = tmpDir.appendingPathComponent("Invalid")
+            try Data("not-macho".utf8).write(to: invalidURL)
+            #expect(throws: (any Error).self) {
+                try Macho.isMachoValidArch(invalidURL)
+            }
         }
     }
 
     @Test
     func syncUserPluginsWithStubbedSigner() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("PlayCoverMachOPlugins-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try withMachOTempDir("PlayCoverMachOPlugins") { tmpDir in
+            let storeDir = tmpDir.appendingPathComponent("Store", isDirectory: true)
+            let targetDir = tmpDir.appendingPathComponent("Target", isDirectory: true)
+            try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
 
-        let storeDir = tmpDir.appendingPathComponent("Store", isDirectory: true)
-        let targetDir = tmpDir.appendingPathComponent("Target", isDirectory: true)
-        try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+            try Data([0xCF, 0xFA, 0xED, 0xFE]).write(to: storeDir.appendingPathComponent("Plugin.dylib"))
+            try Data("{\"identifier\":\"com.example.p\"}".utf8)
+                .write(to: storeDir.appendingPathComponent("Plugin.manifest.json"))
 
-        try Data([0xCF, 0xFA, 0xED, 0xFE]).write(to: storeDir.appendingPathComponent("Plugin.dylib"))
-        try Data("{\"identifier\":\"com.example.p\"}".utf8)
-            .write(to: storeDir.appendingPathComponent("Plugin.manifest.json"))
+            let signed = Mutex<[String]>([])
+            let changed1 = try PlayTools.syncUserPlugins(from: storeDir, into: targetDir) { url in
+                signed.withLock { $0.append(url.lastPathComponent) }
+            }
+            #expect(changed1)
+            #expect(signed.withLock { $0 } == ["Plugin.dylib"])
+            #expect(FileManager.default.fileExists(atPath: targetDir.appendingPathComponent("Plugin.dylib").path))
+            let manifestTarget = targetDir.appendingPathComponent("Plugin.manifest.json")
+            #expect(FileManager.default.fileExists(atPath: manifestTarget.path))
 
-        let signed = Mutex<[String]>([])
-        let changed1 = try PlayTools.syncUserPlugins(from: storeDir, into: targetDir) { url in
-            signed.withLock { $0.append(url.lastPathComponent) }
+            // Extra built-in plugin dir must sync cleanly without touching user store
+            let extraDir = tmpDir.appendingPathComponent("CoverUseBridge", isDirectory: true)
+            try FileManager.default.createDirectory(at: extraDir, withIntermediateDirectories: true)
+            try Data([0xCF, 0xFA, 0xED, 0xFE, 0x01]).write(to: extraDir.appendingPathComponent("CoverUseBridge.dylib"))
+            try Data("{\"identifier\":\"app.makedie.macover.plugin.cover-use-bridge\"}".utf8)
+                .write(to: extraDir.appendingPathComponent("PluginManifest.json"))
+
+            let changed2 = try PlayTools.syncUserPlugins(
+                from: storeDir,
+                into: targetDir,
+                extraPluginDirectories: [extraDir]
+            ) { url in
+                signed.withLock { $0.append(url.lastPathComponent) }
+            }
+            #expect(changed2)
+            #expect(FileManager.default.fileExists(
+                atPath: targetDir.appendingPathComponent("CoverUseBridge/CoverUseBridge.dylib").path
+            ))
+            #expect(!FileManager.default.fileExists(
+                atPath: storeDir.appendingPathComponent("CoverUseBridge").path
+            ))
+
+            let changed3 = try PlayTools.syncUserPlugins(from: storeDir, into: targetDir) { _ in }
+            #expect(changed3)
+            #expect(!FileManager.default.fileExists(atPath: targetDir.appendingPathComponent("CoverUseBridge").path))
         }
-        #expect(changed1)
-        #expect(signed.withLock { $0 } == ["Plugin.dylib"])
-        #expect(FileManager.default.fileExists(atPath: targetDir.appendingPathComponent("Plugin.dylib").path))
-        let manifestTarget = targetDir.appendingPathComponent("Plugin.manifest.json")
-        #expect(FileManager.default.fileExists(atPath: manifestTarget.path))
-
-        // Extra built-in plugin dir must sync cleanly without touching user store
-        let extraDir = tmpDir.appendingPathComponent("CoverUseBridge", isDirectory: true)
-        try FileManager.default.createDirectory(at: extraDir, withIntermediateDirectories: true)
-        try Data([0xCF, 0xFA, 0xED, 0xFE, 0x01]).write(to: extraDir.appendingPathComponent("CoverUseBridge.dylib"))
-        try Data("{\"identifier\":\"app.makedie.macover.plugin.cover-use-bridge\"}".utf8)
-            .write(to: extraDir.appendingPathComponent("PluginManifest.json"))
-
-        let changed2 = try PlayTools.syncUserPlugins(
-            from: storeDir,
-            into: targetDir,
-            extraPluginDirectories: [extraDir]
-        ) { url in
-            signed.withLock { $0.append(url.lastPathComponent) }
-        }
-        #expect(changed2)
-        #expect(FileManager.default.fileExists(
-            atPath: targetDir.appendingPathComponent("CoverUseBridge/CoverUseBridge.dylib").path
-        ))
-        #expect(!FileManager.default.fileExists(
-            atPath: storeDir.appendingPathComponent("CoverUseBridge").path
-        ))
-
-        let changed3 = try PlayTools.syncUserPlugins(from: storeDir, into: targetDir) { _ in }
-        #expect(changed3)
-        #expect(!FileManager.default.fileExists(atPath: targetDir.appendingPathComponent("CoverUseBridge").path))
     }
 
     @Test
@@ -189,39 +191,16 @@ struct PlayCoverMachOSPMTests {
         )
     }
 
-    private func buildSyntheticArm64BinaryWithSVC(
+    private func buildSyntheticArm64Image(
+        codeWords: [UInt32],
+        dicRelOffset: Int,
         filetype: UInt32 = UInt32(MH_EXECUTE),
-        textSegmentVMAddr: UInt64 = 0x1_0000_0000,
-        codeSvcCount: Int = 2
-    ) -> SyntheticSVCBinary {
+        textSegmentVMAddr: UInt64 = 0x1_0000_0000
+    ) -> (data: Data, textFileStart: Int, dataConstFileOffset: Int, linkeditFileOffset: Int) {
         let textFileStart = 0x1000
-        let textSectionVMAddr = textSegmentVMAddr + UInt64(textFileStart)
-        let svcWord = InlineSyscallPatcher.svcInstruction
-        let nopWord: UInt32 = 0xD503_201F
-        let retWord: UInt32 = 0xD65F_03C0
-
-        var codeWords: [UInt32] = [nopWord]
-        var codeSvcRelOffsets: [Int] = []
-        codeWords.append(svcWord)
-        codeSvcRelOffsets.append(textFileStart + (codeWords.count - 1) * 4)
-
-        let dicRelOffset = textFileStart + codeWords.count * 4
-        codeWords.append(svcWord)
-
-        if codeSvcCount >= 2 {
-            codeWords.append(retWord)
-            codeWords.append(svcWord)
-            codeSvcRelOffsets.append(textFileStart + (codeWords.count - 1) * 4)
-        }
-        codeWords.append(retWord)
-
-        let codeSize = codeWords.count * 4
         let dataConstFileOffset = 0x2000
         let linkeditFileOffset = 0x3000
-        let dicTableOffset = linkeditFileOffset
-        let dicTableSize = MemoryLayout<data_in_code_entry>.size
-        let linkeditDummyOffset = linkeditFileOffset + 0x40
-        let totalSize = 0x4000
+        let svcWord = InlineSyscallPatcher.svcInstruction
 
         var textSeg = segment_command_64(
             cmd: UInt32(LC_SEGMENT_64),
@@ -239,8 +218,8 @@ struct PlayCoverMachOSPMTests {
         var textSect = section_64(
             sectname: appendFixed16String("__text"),
             segname: appendFixed16String("__TEXT"),
-            addr: textSectionVMAddr,
-            size: UInt64(codeSize),
+            addr: textSegmentVMAddr + UInt64(textFileStart),
+            size: UInt64(codeWords.count * 4),
             offset: UInt32(textFileStart),
             align: 2,
             reloff: 0,
@@ -250,7 +229,6 @@ struct PlayCoverMachOSPMTests {
             reserved2: 0,
             reserved3: 0
         )
-
         var dataSeg = segment_command_64(
             cmd: UInt32(LC_SEGMENT_64),
             cmdsize: UInt32(MemoryLayout<segment_command_64>.size + MemoryLayout<section_64>.size),
@@ -278,119 +256,128 @@ struct PlayCoverMachOSPMTests {
             reserved2: 0,
             reserved3: 0
         )
-
         var dicCmd = linkedit_data_command(
             cmd: UInt32(LC_DATA_IN_CODE),
             cmdsize: UInt32(MemoryLayout<linkedit_data_command>.size),
-            dataoff: UInt32(dicTableOffset),
-            datasize: UInt32(dicTableSize)
+            dataoff: UInt32(linkeditFileOffset),
+            datasize: UInt32(MemoryLayout<data_in_code_entry>.size)
         )
         var dicEntry = data_in_code_entry(
             offset: UInt32(dicRelOffset),
             length: 4,
             kind: UInt16(DICE_KIND_DATA)
         )
-
-        let sizeofcmds = Int(textSeg.cmdsize + dataSeg.cmdsize + dicCmd.cmdsize)
         var mh = mach_header_64(
             magic: MH_MAGIC_64,
             cputype: CPU_TYPE_ARM64,
             cpusubtype: CPU_SUBTYPE_ARM64_ALL,
             filetype: filetype,
             ncmds: 3,
-            sizeofcmds: UInt32(sizeofcmds),
+            sizeofcmds: textSeg.cmdsize + dataSeg.cmdsize + dicCmd.cmdsize,
             flags: 0,
             reserved: 0
         )
 
-        var data = Data(count: totalSize)
+        var data = Data(count: 0x4000)
         var cursor = 0
-        withUnsafeBytes(of: &mh) {
-            data.replaceSubrange(cursor..<(cursor + $0.count), with: $0)
-            cursor += $0.count
+        for item in [
+            withUnsafeBytes(of: &mh) { Data($0) },
+            withUnsafeBytes(of: &textSeg) { Data($0) },
+            withUnsafeBytes(of: &textSect) { Data($0) },
+            withUnsafeBytes(of: &dataSeg) { Data($0) },
+            withUnsafeBytes(of: &dataSect) { Data($0) },
+            withUnsafeBytes(of: &dicCmd) { Data($0) }
+        ] {
+            data.replaceSubrange(cursor..<(cursor + item.count), with: item)
+            cursor += item.count
         }
-        withUnsafeBytes(of: &textSeg) {
-            data.replaceSubrange(cursor..<(cursor + $0.count), with: $0)
-            cursor += $0.count
-        }
-        withUnsafeBytes(of: &textSect) {
-            data.replaceSubrange(cursor..<(cursor + $0.count), with: $0)
-            cursor += $0.count
-        }
-        withUnsafeBytes(of: &dataSeg) {
-            data.replaceSubrange(cursor..<(cursor + $0.count), with: $0)
-            cursor += $0.count
-        }
-        withUnsafeBytes(of: &dataSect) {
-            data.replaceSubrange(cursor..<(cursor + $0.count), with: $0)
-            cursor += $0.count
-        }
-        withUnsafeBytes(of: &dicCmd) {
-            data.replaceSubrange(cursor..<(cursor + $0.count), with: $0)
-            cursor += $0.count
-        }
-
         for (idx, word) in codeWords.enumerated() {
             var le = word.littleEndian
             let off = textFileStart + idx * 4
-            withUnsafeBytes(of: &le) {
-                data.replaceSubrange(off..<(off + 4), with: $0)
-            }
+            withUnsafeBytes(of: &le) { data.replaceSubrange(off..<(off + 4), with: $0) }
         }
-
         var dataConstWord = svcWord.littleEndian
         withUnsafeBytes(of: &dataConstWord) {
             data.replaceSubrange(dataConstFileOffset..<(dataConstFileOffset + 4), with: $0)
         }
         withUnsafeBytes(of: &dicEntry) {
-            data.replaceSubrange(dicTableOffset..<(dicTableOffset + $0.count), with: $0)
+            data.replaceSubrange(linkeditFileOffset..<(linkeditFileOffset + $0.count), with: $0)
         }
+        return (data, textFileStart, dataConstFileOffset, linkeditFileOffset)
+    }
 
+    private func buildSyntheticArm64BinaryWithSVC(
+        filetype: UInt32 = UInt32(MH_EXECUTE),
+        textSegmentVMAddr: UInt64 = 0x1_0000_0000,
+        codeSvcCount: Int = 2
+    ) -> SyntheticSVCBinary {
+        let textFileStart = 0x1000
+        let svcWord = InlineSyscallPatcher.svcInstruction
+        let nopWord: UInt32 = 0xD503_201F
+        let retWord: UInt32 = 0xD65F_03C0
+
+        var codeWords: [UInt32] = [nopWord, svcWord]
+        var codeSvcRelOffsets: [Int] = [textFileStart + 4]
+        let dicRelOffset = textFileStart + codeWords.count * 4
+        codeWords.append(svcWord)
+
+        if codeSvcCount >= 2 {
+            codeWords.append(retWord)
+            codeWords.append(svcWord)
+            codeSvcRelOffsets.append(textFileStart + (codeWords.count - 1) * 4)
+        }
+        codeWords.append(retWord)
+
+        let built = buildSyntheticArm64Image(
+            codeWords: codeWords,
+            dicRelOffset: dicRelOffset,
+            filetype: filetype,
+            textSegmentVMAddr: textSegmentVMAddr
+        )
         return SyntheticSVCBinary(
-            data: data,
+            data: built.data,
             codeSvcFileOffsets: codeSvcRelOffsets,
             codeSvcVMOffsets: codeSvcRelOffsets.map { UInt64($0) },
             dataInCodeSvcFileOffset: dicRelOffset,
-            dataConstSvcFileOffset: dataConstFileOffset,
-            linkeditDummyOffset: linkeditDummyOffset
+            dataConstSvcFileOffset: built.dataConstFileOffset,
+            linkeditDummyOffset: built.linkeditFileOffset + 0x40
         )
     }
 
-    private func buildFatBinaryWithDummyX86AndArm64(_ arm64Slice: Data) -> (data: Data, arm64SliceOffset: Int) {
-        let x86Offset = 0x1000
-        let x86Size = 0x1000
-        let armOffset = 0x4000
-        var fat = Data(count: armOffset + arm64Slice.count)
-        var header = fat_header(magic: FAT_MAGIC.bigEndian, nfat_arch: UInt32(2).bigEndian)
-        var x86Arch = fat_arch(
-            cputype: Int32(bitPattern: UInt32(bitPattern: CPU_TYPE_X86_64).bigEndian),
-            cpusubtype: Int32(bitPattern: UInt32(3).bigEndian),
-            offset: UInt32(x86Offset).bigEndian,
-            size: UInt32(x86Size).bigEndian,
-            align: UInt32(12).bigEndian
-        )
-        var armArch = fat_arch(
-            cputype: Int32(bitPattern: UInt32(bitPattern: CPU_TYPE_ARM64).bigEndian),
-            cpusubtype: Int32(bitPattern: UInt32(bitPattern: CPU_SUBTYPE_ARM64_ALL).bigEndian),
-            offset: UInt32(armOffset).bigEndian,
-            size: UInt32(arm64Slice.count).bigEndian,
-            align: UInt32(14).bigEndian
-        )
-
+    private func buildFatBinary(
+        slices: [(cputype: cpu_type_t, cpusubtype: UInt32, offset: Int, align: UInt32, data: Data)]
+    ) -> Data {
+        let totalSize = slices.map { $0.offset + $0.data.count }.max() ?? 0
+        var fat = Data(count: totalSize)
+        var header = fat_header(magic: FAT_MAGIC.bigEndian, nfat_arch: UInt32(slices.count).bigEndian)
         var cursor = 0
         withUnsafeBytes(of: &header) {
             fat.replaceSubrange(cursor..<(cursor + $0.count), with: $0)
             cursor += $0.count
         }
-        withUnsafeBytes(of: &x86Arch) {
-            fat.replaceSubrange(cursor..<(cursor + $0.count), with: $0)
-            cursor += $0.count
+        for slice in slices {
+            var arch = fat_arch(
+                cputype: Int32(bitPattern: UInt32(bitPattern: slice.cputype).bigEndian),
+                cpusubtype: Int32(bitPattern: slice.cpusubtype.bigEndian),
+                offset: UInt32(slice.offset).bigEndian,
+                size: UInt32(slice.data.count).bigEndian,
+                align: slice.align.bigEndian
+            )
+            withUnsafeBytes(of: &arch) {
+                fat.replaceSubrange(cursor..<(cursor + $0.count), with: $0)
+                cursor += $0.count
+            }
+            fat.replaceSubrange(slice.offset..<(slice.offset + slice.data.count), with: slice.data)
         }
-        withUnsafeBytes(of: &armArch) {
-            fat.replaceSubrange(cursor..<(cursor + $0.count), with: $0)
-            cursor += $0.count
-        }
-        fat.replaceSubrange(armOffset..<(armOffset + arm64Slice.count), with: arm64Slice)
+        return fat
+    }
+
+    private func buildFatBinaryWithDummyX86AndArm64(_ arm64Slice: Data) -> (data: Data, arm64SliceOffset: Int) {
+        let armOffset = 0x4000
+        let fat = buildFatBinary(slices: [
+            (CPU_TYPE_X86_64, 3, 0x1000, 12, Data(count: 0x1000)),
+            (CPU_TYPE_ARM64, UInt32(bitPattern: CPU_SUBTYPE_ARM64_ALL), armOffset, 14, arm64Slice)
+        ])
         return (fat, armOffset)
     }
 
@@ -408,8 +395,6 @@ struct PlayCoverMachOSPMTests {
         filetype: UInt32 = UInt32(MH_EXECUTE),
         textSegmentVMAddr: UInt64 = 0x1_0000_0000
     ) -> (data: Data, textFileStart: Int, dicOffset: Int) {
-        let textFileStart = 0x1000
-        let textSectionVMAddr = textSegmentVMAddr + UInt64(textFileStart)
         let svcWord = InlineSyscallPatcher.svcInstruction
         let nopWord: UInt32 = 0xD503_201F
         var words = codeWords
@@ -418,120 +403,14 @@ struct PlayCoverMachOSPMTests {
             words.append(svcWord)
         }
         words.append(nopWord)
-
-        let codeSize = words.count * 4
-        let dataConstFileOffset = 0x2000
-        let linkeditFileOffset = 0x3000
-        let dicTableOffset = linkeditFileOffset
-        let dicTableSize = MemoryLayout<data_in_code_entry>.size
-        let totalSize = 0x4000
-
-        var textSeg = segment_command_64(
-            cmd: UInt32(LC_SEGMENT_64),
-            cmdsize: UInt32(MemoryLayout<segment_command_64>.size + MemoryLayout<section_64>.size),
-            segname: appendFixed16String("__TEXT"),
-            vmaddr: textSegmentVMAddr,
-            vmsize: 0x2000,
-            fileoff: 0,
-            filesize: 0x2000,
-            maxprot: VM_PROT_READ | VM_PROT_EXECUTE,
-            initprot: VM_PROT_READ | VM_PROT_EXECUTE,
-            nsects: 1,
-            flags: 0
-        )
-        var textSect = section_64(
-            sectname: appendFixed16String("__text"),
-            segname: appendFixed16String("__TEXT"),
-            addr: textSectionVMAddr,
-            size: UInt64(codeSize),
-            offset: UInt32(textFileStart),
-            align: 2,
-            reloff: 0,
-            nreloc: 0,
-            flags: UInt32(S_ATTR_PURE_INSTRUCTIONS) | UInt32(S_ATTR_SOME_INSTRUCTIONS),
-            reserved1: 0,
-            reserved2: 0,
-            reserved3: 0
-        )
-
-        var dataSeg = segment_command_64(
-            cmd: UInt32(LC_SEGMENT_64),
-            cmdsize: UInt32(MemoryLayout<segment_command_64>.size + MemoryLayout<section_64>.size),
-            segname: appendFixed16String("__DATA"),
-            vmaddr: textSegmentVMAddr + 0x2000,
-            vmsize: 0x1000,
-            fileoff: UInt64(dataConstFileOffset),
-            filesize: 0x1000,
-            maxprot: VM_PROT_READ | VM_PROT_WRITE,
-            initprot: VM_PROT_READ | VM_PROT_WRITE,
-            nsects: 1,
-            flags: 0
-        )
-        var dataSect = section_64(
-            sectname: appendFixed16String("__const"),
-            segname: appendFixed16String("__DATA"),
-            addr: textSegmentVMAddr + 0x2000,
-            size: 4,
-            offset: UInt32(dataConstFileOffset),
-            align: 2,
-            reloff: 0,
-            nreloc: 0,
-            flags: 0,
-            reserved1: 0,
-            reserved2: 0,
-            reserved3: 0
-        )
-
-        let dicRelOffset = textFileStart + dicIdx * 4
-        var dicCmd = linkedit_data_command(
-            cmd: UInt32(LC_DATA_IN_CODE),
-            cmdsize: UInt32(MemoryLayout<linkedit_data_command>.size),
-            dataoff: UInt32(dicTableOffset),
-            datasize: UInt32(dicTableSize)
-        )
-        var dicEntry = data_in_code_entry(
-            offset: UInt32(dicRelOffset),
-            length: 4,
-            kind: UInt16(DICE_KIND_DATA)
-        )
-        let sizeofCmds = textSeg.cmdsize + dataSeg.cmdsize + dicCmd.cmdsize
-        var mh = mach_header_64(
-            magic: MH_MAGIC_64,
-            cputype: CPU_TYPE_ARM64,
-            cpusubtype: CPU_SUBTYPE_ARM64_ALL,
+        let dicRelOffset = 0x1000 + dicIdx * 4
+        let built = buildSyntheticArm64Image(
+            codeWords: words,
+            dicRelOffset: dicRelOffset,
             filetype: filetype,
-            ncmds: 3,
-            sizeofcmds: sizeofCmds,
-            flags: 0,
-            reserved: 0
+            textSegmentVMAddr: textSegmentVMAddr
         )
-
-        var data = Data(count: totalSize)
-        var cursor = 0
-        for item in [
-            withUnsafeBytes(of: &mh) { Data($0) },
-            withUnsafeBytes(of: &textSeg) { Data($0) },
-            withUnsafeBytes(of: &textSect) { Data($0) },
-            withUnsafeBytes(of: &dataSeg) { Data($0) },
-            withUnsafeBytes(of: &dataSect) { Data($0) },
-            withUnsafeBytes(of: &dicCmd) { Data($0) }
-        ] {
-            data.replaceSubrange(cursor..<(cursor + item.count), with: item)
-            cursor += item.count
-        }
-        for (idx, word) in words.enumerated() {
-            var le = word.littleEndian
-            let off = textFileStart + idx * 4
-            withUnsafeBytes(of: &le) { data.replaceSubrange(off..<(off + 4), with: $0) }
-        }
-        var dataConstWord = svcWord.littleEndian
-        withUnsafeBytes(of: &dataConstWord) {
-            data.replaceSubrange(dataConstFileOffset..<(dataConstFileOffset + 4), with: $0)
-        }
-        withUnsafeBytes(of: &dicEntry) {
-            data.replaceSubrange(dicTableOffset..<(dicTableOffset + $0.count), with: $0)
-        }
-        return (data, textFileStart, dicRelOffset)
+        return (built.data, built.textFileStart, dicRelOffset)
     }
 
     @Test
@@ -783,39 +662,11 @@ struct PlayCoverMachOSPMTests {
     ) -> (data: Data, arm64eOffset: Int, arm64Offset: Int) {
         let arm64eOffset = 0x4000
         let arm64Offset = 0x8000
-        var fat = Data(count: arm64Offset + arm64Slice.count)
-        var header = fat_header(magic: FAT_MAGIC.bigEndian, nfat_arch: UInt32(2).bigEndian)
         let arm64eSubtype = UInt32(bitPattern: CPU_SUBTYPE_ARM64E) | 0x8000_0000
-        var arm64eArch = fat_arch(
-            cputype: Int32(bitPattern: UInt32(bitPattern: CPU_TYPE_ARM64).bigEndian),
-            cpusubtype: Int32(bitPattern: arm64eSubtype.bigEndian),
-            offset: UInt32(arm64eOffset).bigEndian,
-            size: UInt32(arm64eSlice.count).bigEndian,
-            align: UInt32(14).bigEndian
-        )
-        var arm64Arch = fat_arch(
-            cputype: Int32(bitPattern: UInt32(bitPattern: CPU_TYPE_ARM64).bigEndian),
-            cpusubtype: Int32(bitPattern: UInt32(bitPattern: CPU_SUBTYPE_ARM64_ALL).bigEndian),
-            offset: UInt32(arm64Offset).bigEndian,
-            size: UInt32(arm64Slice.count).bigEndian,
-            align: UInt32(14).bigEndian
-        )
-
-        var cursor = 0
-        withUnsafeBytes(of: &header) {
-            fat.replaceSubrange(cursor..<(cursor + $0.count), with: $0)
-            cursor += $0.count
-        }
-        withUnsafeBytes(of: &arm64eArch) {
-            fat.replaceSubrange(cursor..<(cursor + $0.count), with: $0)
-            cursor += $0.count
-        }
-        withUnsafeBytes(of: &arm64Arch) {
-            fat.replaceSubrange(cursor..<(cursor + $0.count), with: $0)
-            cursor += $0.count
-        }
-        fat.replaceSubrange(arm64eOffset..<(arm64eOffset + arm64eSlice.count), with: arm64eSlice)
-        fat.replaceSubrange(arm64Offset..<(arm64Offset + arm64Slice.count), with: arm64Slice)
+        let fat = buildFatBinary(slices: [
+            (CPU_TYPE_ARM64, arm64eSubtype, arm64eOffset, 14, arm64eSlice),
+            (CPU_TYPE_ARM64, UInt32(bitPattern: CPU_SUBTYPE_ARM64_ALL), arm64Offset, 14, arm64Slice)
+        ])
         return (fat, arm64eOffset, arm64Offset)
     }
 
@@ -1476,99 +1327,90 @@ struct PlayCoverMachOSPMTests {
 
     @Test
     func machoPrefersArm64SliceOverPrecedingArm64EInFatBinary() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MachOArm64Pref-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try withMachOTempDir("MachOArm64Pref") { tmpDir in
+            let arm64eIOS = makeSyntheticArm64MachO(platform: UInt32(PLATFORM_IOS))
+            let arm64Catalyst = makeSyntheticArm64MachO(platform: UInt32(PLATFORM_MACCATALYST))
+            let fat = buildFatBinaryWithArm64EAndArm64(arm64eSlice: arm64eIOS, arm64Slice: arm64Catalyst)
+            let fatURL = tmpDir.appendingPathComponent("UniversalBin")
+            try fat.data.write(to: fatURL)
 
-        let arm64eIOS = makeSyntheticArm64MachO(platform: UInt32(PLATFORM_IOS))
-        let arm64Catalyst = makeSyntheticArm64MachO(platform: UInt32(PLATFORM_MACCATALYST))
-        let fat = buildFatBinaryWithArm64EAndArm64(arm64eSlice: arm64eIOS, arm64Slice: arm64Catalyst)
-        let fatURL = tmpDir.appendingPathComponent("UniversalBin")
-        try fat.data.write(to: fatURL)
+            let inspected = try Macho.inspectBinary(atURL: fatURL, playToolsPath: PlayTools.playToolsPath.path)
+            #expect(inspected.isCatalyst)
 
-        let inspected = try Macho.inspectBinary(atURL: fatURL, playToolsPath: PlayTools.playToolsPath.path)
-        #expect(inspected.isCatalyst)
-
-        var strippedData = fat.data
-        try Macho.stripBinary(&strippedData)
-        #expect(strippedData == arm64Catalyst)
-        let strippedURL = tmpDir.appendingPathComponent("StrippedBin")
-        try strippedData.write(to: strippedURL)
-        #expect(try Macho.isMachoValidArch(strippedURL))
+            var strippedData = fat.data
+            try Macho.stripBinary(&strippedData)
+            #expect(strippedData == arm64Catalyst)
+            let strippedURL = tmpDir.appendingPathComponent("StrippedBin")
+            try strippedData.write(to: strippedURL)
+            #expect(try Macho.isMachoValidArch(strippedURL))
+        }
     }
 
     @Test
     func ensureBuiltInCoverUseBridgeInstalledStagesAndCaches() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("BridgeInstall-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try withMachOTempDir("BridgeInstall") { tmpDir in
+            let bundled = tmpDir.appendingPathComponent("Bundled/CoverUseBridge", isDirectory: true)
+            let installed = tmpDir.appendingPathComponent("Installed/BuiltInPlugins/CoverUseBridge", isDirectory: true)
+            try FileManager.default.createDirectory(at: bundled, withIntermediateDirectories: true)
+            try Data("{\"identifier\":\"cover-use-bridge\"}".utf8)
+                .write(to: bundled.appendingPathComponent("PluginManifest.json"))
+            try Data([0xCF, 0xFA, 0xED, 0xFE, 0x01]).write(to: bundled.appendingPathComponent("CoverUseBridge.dylib"))
 
-        let bundled = tmpDir.appendingPathComponent("Bundled/CoverUseBridge", isDirectory: true)
-        let installed = tmpDir.appendingPathComponent("Installed/BuiltInPlugins/CoverUseBridge", isDirectory: true)
-        try FileManager.default.createDirectory(at: bundled, withIntermediateDirectories: true)
-        try Data("{\"identifier\":\"cover-use-bridge\"}".utf8)
-            .write(to: bundled.appendingPathComponent("PluginManifest.json"))
-        try Data([0xCF, 0xFA, 0xED, 0xFE, 0x01]).write(to: bundled.appendingPathComponent("CoverUseBridge.dylib"))
+            let signCount = Mutex(0)
+            let first = try PlayTools.ensureBuiltInCoverUseBridgeInstalled(
+                bundledBridgeDirectory: bundled,
+                installedBridgeDirectory: installed,
+                signMacho: { _ in signCount.withLock { $0 += 1 } }
+            )
+            #expect(first == installed)
+            #expect(signCount.withLock { $0 } == 1)
 
-        let signCount = Mutex(0)
-        let first = try PlayTools.ensureBuiltInCoverUseBridgeInstalled(
-            bundledBridgeDirectory: bundled,
-            installedBridgeDirectory: installed,
-            signMacho: { _ in signCount.withLock { $0 += 1 } }
-        )
-        #expect(first == installed)
-        #expect(signCount.withLock { $0 } == 1)
+            let second = try PlayTools.ensureBuiltInCoverUseBridgeInstalled(
+                bundledBridgeDirectory: bundled,
+                installedBridgeDirectory: installed,
+                signMacho: { _ in signCount.withLock { $0 += 1 } }
+            )
+            #expect(second == installed)
+            #expect(signCount.withLock { $0 } == 1)
 
-        let second = try PlayTools.ensureBuiltInCoverUseBridgeInstalled(
-            bundledBridgeDirectory: bundled,
-            installedBridgeDirectory: installed,
-            signMacho: { _ in signCount.withLock { $0 += 1 } }
-        )
-        #expect(second == installed)
-        #expect(signCount.withLock { $0 } == 1)
-
-        try Data([0xCF, 0xFA, 0xED, 0xFE, 0x02]).write(to: bundled.appendingPathComponent("CoverUseBridge.dylib"))
-        _ = try PlayTools.ensureBuiltInCoverUseBridgeInstalled(
-            bundledBridgeDirectory: bundled,
-            installedBridgeDirectory: installed,
-            signMacho: { _ in signCount.withLock { $0 += 1 } }
-        )
-        #expect(signCount.withLock { $0 } == 2)
+            try Data([0xCF, 0xFA, 0xED, 0xFE, 0x02]).write(to: bundled.appendingPathComponent("CoverUseBridge.dylib"))
+            _ = try PlayTools.ensureBuiltInCoverUseBridgeInstalled(
+                bundledBridgeDirectory: bundled,
+                installedBridgeDirectory: installed,
+                signMacho: { _ in signCount.withLock { $0 += 1 } }
+            )
+            #expect(signCount.withLock { $0 } == 2)
+        }
     }
 
     @Test
     func writePatchedHeaderAtomicallySucceedsOnReadOnlyMachO() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MachOReadOnly-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try withMachOTempDir("MachOReadOnly") { tmpDir in
+            let thinURL = tmpDir.appendingPathComponent("ReadOnlyThin.dylib")
+            let thinData = makeSyntheticArm64MachO(platform: UInt32(PLATFORM_IOS))
+            try thinData.write(to: thinURL)
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: thinURL.path)
 
-        let thinURL = tmpDir.appendingPathComponent("ReadOnlyThin.dylib")
-        let thinData = makeSyntheticArm64MachO(platform: UInt32(PLATFORM_IOS))
-        try thinData.write(to: thinURL)
-        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: thinURL.path)
+            let thinSlice = try Macho.inspectArm64Slice(at: thinURL)
+            var patchedThin = thinSlice.headerWindow
+            try Macho.replaceVersionCommand(&patchedThin, totalSize: Int(thinSlice.sliceSize))
+            try Macho.writePatchedHeaderAtomically(patchedHeader: patchedThin, sliceContext: thinSlice, to: thinURL)
+            #expect(try Macho.isMachoValidArch(thinURL))
 
-        let thinSlice = try Macho.inspectArm64Slice(at: thinURL)
-        var patchedThin = thinSlice.headerWindow
-        try Macho.replaceVersionCommand(&patchedThin, totalSize: Int(thinSlice.sliceSize))
-        try Macho.writePatchedHeaderAtomically(patchedHeader: patchedThin, sliceContext: thinSlice, to: thinURL)
-        #expect(try Macho.isMachoValidArch(thinURL))
+            let fatURL = tmpDir.appendingPathComponent("ReadOnlyFat.dylib")
+            let fat = buildFatBinaryWithArm64EAndArm64(
+                arm64eSlice: makeSyntheticArm64MachO(platform: UInt32(PLATFORM_IOS)),
+                arm64Slice: makeSyntheticArm64MachO(platform: UInt32(PLATFORM_IOS))
+            )
+            try fat.data.write(to: fatURL)
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: fatURL.path)
 
-        let fatURL = tmpDir.appendingPathComponent("ReadOnlyFat.dylib")
-        let fat = buildFatBinaryWithArm64EAndArm64(
-            arm64eSlice: makeSyntheticArm64MachO(platform: UInt32(PLATFORM_IOS)),
-            arm64Slice: makeSyntheticArm64MachO(platform: UInt32(PLATFORM_IOS))
-        )
-        try fat.data.write(to: fatURL)
-        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: fatURL.path)
-
-        let fatSlice = try Macho.inspectArm64Slice(at: fatURL)
-        var patchedFat = fatSlice.headerWindow
-        try Macho.replaceVersionCommand(&patchedFat, totalSize: Int(fatSlice.sliceSize))
-        try Macho.writePatchedHeaderAtomically(patchedHeader: patchedFat, sliceContext: fatSlice, to: fatURL)
-        #expect(try Macho.isMachoValidArch(fatURL))
+            let fatSlice = try Macho.inspectArm64Slice(at: fatURL)
+            var patchedFat = fatSlice.headerWindow
+            try Macho.replaceVersionCommand(&patchedFat, totalSize: Int(fatSlice.sliceSize))
+            try Macho.writePatchedHeaderAtomically(patchedHeader: patchedFat, sliceContext: fatSlice, to: fatURL)
+            #expect(try Macho.isMachoValidArch(fatURL))
+        }
     }
 
     @Test
@@ -1842,54 +1684,51 @@ struct PlayCoverMachOSPMTests {
 
     @Test
     func nativeAdHocDylibSignerPassesStrictCodesignAndDlopen() throws {
-        let fm = FileManager.default
-        let tmpDir = fm.temporaryDirectory.appendingPathComponent("NativeDylibSign-\(UUID().uuidString)")
-        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tmpDir) }
+        try withMachOTempDir("NativeDylibSign") { tmpDir in
+            let srcURL = tmpDir.appendingPathComponent("probe.c")
+            let dylibURL = tmpDir.appendingPathComponent("libprobe.dylib")
+            try "int macover_wave6_probe(void) { return 42; }\n".write(
+                to: srcURL,
+                atomically: true,
+                encoding: .utf8
+            )
 
-        let srcURL = tmpDir.appendingPathComponent("probe.c")
-        let dylibURL = tmpDir.appendingPathComponent("libprobe.dylib")
-        try "int macover_wave6_probe(void) { return 42; }\n".write(
-            to: srcURL,
-            atomically: true,
-            encoding: .utf8
-        )
+            let clangProc = Process()
+            clangProc.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+            clangProc.arguments = ["-arch", "arm64", "-dynamiclib", srcURL.path, "-o", dylibURL.path]
+            try clangProc.run()
+            clangProc.waitUntilExit()
+            #expect(clangProc.terminationStatus == 0)
 
-        let clangProc = Process()
-        clangProc.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
-        clangProc.arguments = ["-arch", "arm64", "-dynamiclib", srcURL.path, "-o", dylibURL.path]
-        try clangProc.run()
-        clangProc.waitUntilExit()
-        #expect(clangProc.terminationStatus == 0)
+            // Remove any linker signature first so we exercise signing from an unsigned dylib, then re-sign.
+            try Shell.run("/usr/bin/codesign", "--remove-signature", dylibURL.path)
+            try Shell.signMacho(dylibURL)
+            try Shell.signMacho(dylibURL)
 
-        // Remove any linker signature first so we exercise signing from an unsigned dylib, then re-sign.
-        try Shell.run("/usr/bin/codesign", "--remove-signature", dylibURL.path)
-        try Shell.signMacho(dylibURL)
-        try Shell.signMacho(dylibURL)
+            let verifyProc = Process()
+            verifyProc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            verifyProc.arguments = ["--verify", "--strict", "--verbose=2", dylibURL.path]
+            try verifyProc.run()
+            verifyProc.waitUntilExit()
+            #expect(verifyProc.terminationStatus == 0)
 
-        let verifyProc = Process()
-        verifyProc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        verifyProc.arguments = ["--verify", "--strict", "--verbose=2", dylibURL.path]
-        try verifyProc.run()
-        verifyProc.waitUntilExit()
-        #expect(verifyProc.terminationStatus == 0)
+            var staticCode: SecStaticCode?
+            let createStatus = SecStaticCodeCreateWithPath(dylibURL as CFURL, SecCSFlags(), &staticCode)
+            #expect(createStatus == errSecSuccess)
+            let code = try #require(staticCode)
+            let checkStatus = SecStaticCodeCheckValidityWithErrors(
+                code,
+                SecCSFlags(rawValue: kSecCSStrictValidate),
+                nil,
+                nil
+            )
+            #expect(checkStatus == errSecSuccess)
 
-        var staticCode: SecStaticCode?
-        let createStatus = SecStaticCodeCreateWithPath(dylibURL as CFURL, SecCSFlags(), &staticCode)
-        #expect(createStatus == errSecSuccess)
-        let code = try #require(staticCode)
-        let checkStatus = SecStaticCodeCheckValidityWithErrors(
-            code,
-            SecCSFlags(rawValue: kSecCSStrictValidate),
-            nil,
-            nil
-        )
-        #expect(checkStatus == errSecSuccess)
-
-        let handle = dlopen(dylibURL.path, RTLD_NOW)
-        #expect(handle != nil)
-        if let handle {
-            dlclose(handle)
+            let handle = dlopen(dylibURL.path, RTLD_NOW)
+            #expect(handle != nil)
+            if let handle {
+                dlclose(handle)
+            }
         }
     }
 

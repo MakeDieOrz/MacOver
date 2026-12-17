@@ -77,12 +77,8 @@ let package = Package(
             swiftSettings: approachableConcurrencySettings
         ),
         .target(
-            name: "CPlayCoverTelemetryShm"
-        ),
-        .target(
             name: "PlayCoverTelemetry",
             dependencies: [
-                "CPlayCoverTelemetryShm",
                 "PlayCoverCore",
                 "PlayCoverNetwork"
             ],

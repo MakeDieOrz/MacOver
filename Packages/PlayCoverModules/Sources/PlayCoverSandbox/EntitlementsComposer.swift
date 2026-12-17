@@ -8,50 +8,41 @@ import PlayCoverCore
 import Security
 
 public enum EntitlementsComposer {
-    public static let criticalDenyPaths: [String] = [
-        "/Developer",
-        "/Library/Application Support/MacOver",
-        "/Library/Application Support/PlayCover",
-        "/Library/Frameworks/PlayTools.framework",
-        "/bin/bash",
-        "/usr/sbin/sshd",
-        "/usr/libexec/ssh-keysign",
-        "/bin/sh",
-        "/etc/ssh/sshd_config",
-        "/usr/libexec/sftp-server",
-        "/usr/bin/ssh",
-        "/Applications/MacOver.app",
-        "/System/Volumes/Data/Applications/MacOver.app",
-        "/Applications/PlayCover.app",
-        "/System/Volumes/Data/Applications/PlayCover.app",
-        "${HomeDirectory}/Library/Application Support/MacOver",
-        "${HomeDirectory}/Library/Preferences/app.makedie.MacOver.plist",
-        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/CACHE",
-        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/VERSION",
-        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Sources.plist",
-        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/KeyCover",
-        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Certificates",
-        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/PlayChain",
-        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Telemetry",
-        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/SyntheticInput",
-        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Modules",
-        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/VPhoneRuntime",
-        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/VirtualMedia",
-        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Frameworks/BuiltInPlugins",
-        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/PlayTools/UserPlugins",
-        "${HomeDirectory}/Library/Containers/app.makedie.MacOver/Data",
-        "${HomeDirectory}/Library/Application Support/PlayCover",
-        "${HomeDirectory}/Library/Frameworks/PlayTools.framework",
-        "${HomeDirectory}/Library/Preferences/io.playcover.PlayCover.plist",
-        "${HomeDirectory}/Library/Containers/io.playcover.PlayCover/CACHE",
-        "${HomeDirectory}/Library/Containers/io.playcover.PlayCover/VERSION",
-        "${HomeDirectory}/Library/Containers/io.playcover.PlayCover/Sources.plist",
-        "${HomeDirectory}/Library/Containers/io.playcover.PlayCover/KeyCover",
-        "${HomeDirectory}/Library/Containers/io.playcover.PlayCover/Certificates",
-        "${HomeDirectory}/Library/Containers/io.playcover.PlayCover/PlayChain",
-        "${HomeDirectory}/Library/Containers/io.playcover.PlayCover/PlayTools/UserPlugins",
-        "${HomeDirectory}/Library/Containers/io.playcover.PlayCover/Data"
-    ]
+    public static let criticalDenyPaths: [String] = {
+        let base: [String] = [
+            "/Developer",
+            "/Library/Application Support/MacOver",
+            "/Library/Application Support/PlayCover",
+            "/Library/Frameworks/PlayTools.framework",
+            "/bin/bash",
+            "/usr/sbin/sshd",
+            "/usr/libexec/ssh-keysign",
+            "/bin/sh",
+            "/etc/ssh/sshd_config",
+            "/usr/libexec/sftp-server",
+            "/usr/bin/ssh",
+            "/Applications/MacOver.app",
+            "/System/Volumes/Data/Applications/MacOver.app",
+            "/Applications/PlayCover.app",
+            "/System/Volumes/Data/Applications/PlayCover.app",
+            "${HomeDirectory}/Library/Application Support/MacOver",
+            "${HomeDirectory}/Library/Preferences/app.makedie.MacOver.plist"
+        ]
+        let common = ["CACHE", "VERSION", "Sources.plist", "KeyCover", "Certificates", "PlayChain"]
+        let macOverTail = [
+            "Telemetry", "SyntheticInput", "Modules", "VPhoneRuntime", "VirtualMedia",
+            "Frameworks/BuiltInPlugins", "PlayTools/UserPlugins", "Data"
+        ]
+        let playCoverTail = ["PlayTools/UserPlugins", "Data"]
+        return base
+            + (common + macOverTail).map { "${HomeDirectory}/Library/Containers/app.makedie.MacOver/\($0)" }
+            + [
+                "${HomeDirectory}/Library/Application Support/PlayCover",
+                "${HomeDirectory}/Library/Frameworks/PlayTools.framework",
+                "${HomeDirectory}/Library/Preferences/io.playcover.PlayCover.plist"
+            ]
+            + (common + playCoverTail).map { "${HomeDirectory}/Library/Containers/io.playcover.PlayCover/\($0)" }
+    }()
 
     public static let protectedAncestorRoots: Set<String> = [
         "/",
@@ -268,25 +259,7 @@ public enum EntitlementsComposer {
     }
 
     public static func signingInfo(for url: URL) -> (isSigned: Bool, infoPlistSealed: Bool)? {
-        var staticCode: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode) == errSecSuccess,
-              let code = staticCode else {
-            return nil
-        }
-        var infoCF: CFDictionary?
-        let status = SecCodeCopySigningInformation(
-            code,
-            SecCSFlags(rawValue: kSecCSSigningInformation),
-            &infoCF
-        )
-        if status == errSecCSUnsigned {
-            return (false, false)
-        }
-        guard status == errSecSuccess, let info = infoCF as? [String: Any] else {
-            return nil
-        }
-        let hasPlist = info[kSecCodeInfoPList as String] != nil
-        return (true, hasPlist)
+        SecCodeHelper.signingInfo(for: url).map { ($0.isSigned, $0.infoPlistSealed) }
     }
 
     public static func isSafeDeclaredGroupIdentifier(_ rawGroupID: String) -> Bool {
@@ -501,47 +474,34 @@ public enum EntitlementsComposer {
                 sandboxProfile.append("(allow \(roOps) \(roFilters))")
             }
 
-            let playChainFilters = expandedLiterals(for: [
-                "\(macOverBase)/PlayChain/${BundleID}.db",
-                "\(macOverBase)/PlayChain/${BundleID}.db-wal",
-                "\(macOverBase)/PlayChain/${BundleID}.db-shm",
-                "\(macOverBase)/PlayChain/${BundleID}.db-journal"
-            ])
-            if !playChainFilters.isEmpty {
-                let chainOps = "file* file-read* file-write* file-write-data " +
-                    "file-read-metadata file-test-existence file-ioctl"
-                sandboxProfile.append("(allow \(chainOps) \(playChainFilters))")
-                // Issue #14: block symlink creation on PlayChain DB / WAL / SHM / journal paths
+            func appendAllowAndDenySymlink(_ ops: String, _ templates: [String]) {
+                let filters = expandedLiterals(for: templates)
+                guard !filters.isEmpty else { return }
+                sandboxProfile.append("(allow \(ops) \(filters))")
                 sandboxProfile.append(
-                    "(deny file-write-create (require-all (vnode-type SYMLINK) (require-any \(playChainFilters))))"
+                    "(deny file-write-create (require-all (vnode-type SYMLINK) (require-any \(filters))))"
                 )
             }
 
+            appendAllowAndDenySymlink(
+                "file* file-read* file-write* file-write-data file-read-metadata file-test-existence file-ioctl",
+                [
+                    "\(macOverBase)/PlayChain/${BundleID}.db",
+                    "\(macOverBase)/PlayChain/${BundleID}.db-wal",
+                    "\(macOverBase)/PlayChain/${BundleID}.db-shm",
+                    "\(macOverBase)/PlayChain/${BundleID}.db-journal"
+                ]
+            )
             if allowTelemetryShm {
-                let telemetryFilters = expandedLiterals(for: [
-                    "\(macOverBase)/Telemetry/${BundleID}.shm"
-                ])
-                if !telemetryFilters.isEmpty {
-                    let telemetryOps = "file-read* file-write* file-write-data " +
-                        "file-read-metadata file-test-existence"
-                    sandboxProfile.append("(allow \(telemetryOps) \(telemetryFilters))")
-                    sandboxProfile.append(
-                        "(deny file-write-create (require-all (vnode-type SYMLINK) (require-any \(telemetryFilters))))"
-                    )
-                }
-            }
-
-            let syntheticInputFilters = expandedLiterals(for: [
-                "\(macOverBase)/SyntheticInput/${BundleID}.shm"
-            ])
-            if !syntheticInputFilters.isEmpty {
-                let synthOps = "file-read* file-write* file-write-data " +
-                    "file-read-metadata file-test-existence"
-                sandboxProfile.append("(allow \(synthOps) \(syntheticInputFilters))")
-                sandboxProfile.append(
-                    "(deny file-write-create (require-all (vnode-type SYMLINK) (require-any \(syntheticInputFilters))))"
+                appendAllowAndDenySymlink(
+                    "file-read* file-write* file-write-data file-read-metadata file-test-existence",
+                    ["\(macOverBase)/Telemetry/${BundleID}.shm"]
                 )
             }
+            appendAllowAndDenySymlink(
+                "file-read* file-write* file-write-data file-read-metadata file-test-existence",
+                ["\(macOverBase)/SyntheticInput/${BundleID}.shm"]
+            )
 
             if allowBuiltInAutomationBridge,
                let builtInPath = PlayRules.buildRules(

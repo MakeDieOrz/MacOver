@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import PlayCoverCore
 
 public struct LumineRecordedTurn: Codable, Sendable, Equatable {
     public let frameIndex: Int
@@ -131,7 +132,7 @@ public final class LumineEvalRecorder: @unchecked Sendable {
                 }
                 turnsFD = reopened
             }
-            try Self.writeAll(fd: turnsFD, data: lineData)
+            try POSIXFileIO.writeAll(fd: turnsFD, data: lineData)
 
             recordedCount += 1
             return true
@@ -144,29 +145,10 @@ public final class LumineEvalRecorder: @unchecked Sendable {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         defer { _ = Darwin.close(fd) }
-        try writeAll(fd: fd, data: data)
-    }
-
-    private static func writeAll(fd: Int32, data: Data) throws {
-        try data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            var offset = 0
-            while offset < raw.count {
-                let written = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-                offset += written
-            }
-        }
+        try POSIXFileIO.writeAll(fd: fd, data: data)
     }
 
     public var frameCount: Int {
         lock.withLock { recordedCount }
-    }
-
-    public var isFull: Bool {
-        lock.withLock { recordedCount >= maxFrames }
     }
 }

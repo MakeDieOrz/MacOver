@@ -140,56 +140,13 @@ public struct StrictDeviceDisplaySpec: Equatable, Sendable {
         }
     }
 
-    public static let knownProfiles: [String: StrictDeviceDisplaySpec] = [
-        "iPad6,7": StrictDeviceDisplaySpec(
-            model: "iPad6,7", portraitPixelWidth: 2048, portraitPixelHeight: 2732,
-            nativeScale: 2.0, maxFrameRateHz: 60, isIPad: true
-        ),
-        "iPad8,6": StrictDeviceDisplaySpec(
-            model: "iPad8,6", portraitPixelWidth: 2048, portraitPixelHeight: 2732,
-            nativeScale: 2.0, maxFrameRateHz: 120, isIPad: true
-        ),
-        "iPad13,8": StrictDeviceDisplaySpec(
-            model: "iPad13,8", portraitPixelWidth: 2048, portraitPixelHeight: 2732,
-            nativeScale: 2.0, maxFrameRateHz: 120, isIPad: true
-        ),
-        "iPad14,5": StrictDeviceDisplaySpec(
-            model: "iPad14,5", portraitPixelWidth: 2048, portraitPixelHeight: 2732,
-            nativeScale: 2.0, maxFrameRateHz: 120, isIPad: true
-        ),
-        "iPad16,6": StrictDeviceDisplaySpec(
-            model: "iPad16,6", portraitPixelWidth: 2064, portraitPixelHeight: 2752,
-            nativeScale: 2.0, maxFrameRateHz: 120, isIPad: true
-        ),
-        "iPad17,3": StrictDeviceDisplaySpec(
-            model: "iPad17,3", portraitPixelWidth: 2064, portraitPixelHeight: 2752,
-            nativeScale: 2.0, maxFrameRateHz: 120, isIPad: true
-        ),
-        "iPhone12,5": StrictDeviceDisplaySpec(
-            model: "iPhone12,5", portraitPixelWidth: 1242, portraitPixelHeight: 2688,
-            nativeScale: 3.0, maxFrameRateHz: 60, isIPad: false
-        ),
-        "iPhone14,3": StrictDeviceDisplaySpec(
-            model: "iPhone14,3", portraitPixelWidth: 1284, portraitPixelHeight: 2778,
-            nativeScale: 3.0, maxFrameRateHz: 120, isIPad: false
-        ),
-        "iPhone15,3": StrictDeviceDisplaySpec(
-            model: "iPhone15,3", portraitPixelWidth: 1290, portraitPixelHeight: 2796,
-            nativeScale: 3.0, maxFrameRateHz: 120, isIPad: false
-        ),
-        "iPhone16,2": StrictDeviceDisplaySpec(
-            model: "iPhone16,2", portraitPixelWidth: 1290, portraitPixelHeight: 2796,
-            nativeScale: 3.0, maxFrameRateHz: 120, isIPad: false
-        ),
-        "iPhone17,2": StrictDeviceDisplaySpec(
-            model: "iPhone17,2", portraitPixelWidth: 1320, portraitPixelHeight: 2868,
-            nativeScale: 3.0, maxFrameRateHz: 120, isIPad: false
-        ),
-        "iPhone18,2": StrictDeviceDisplaySpec(
-            model: "iPhone18,2", portraitPixelWidth: 1320, portraitPixelHeight: 2868,
-            nativeScale: 3.0, maxFrameRateHz: 120, isIPad: false
-        )
-    ]
+    public static let knownProfiles: [String: StrictDeviceDisplaySpec] = Dictionary(
+        uniqueKeysWithValues: canonicalDeviceProfiles.map { ($0.spec.model, $0.spec) }
+    )
+
+    private static let oemIDs: [String: String] = Dictionary(
+        uniqueKeysWithValues: canonicalDeviceProfiles.map { ($0.spec.model, $0.oemID) }
+    )
 
     public static func resolve(for deviceModel: String) -> StrictDeviceDisplaySpec {
         let normalized = deviceModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -217,36 +174,104 @@ public struct StrictDeviceDisplaySpec: Equatable, Sendable {
     }
 
     public static func oemID(for iosDeviceModel: String) -> String {
-        switch iosDeviceModel.trimmingCharacters(in: .whitespacesAndNewlines) {
-        case "iPad6,7":
-            return "J98aAP"
-        case "iPad8,6":
-            return "J320xAP"
-        case "iPad13,8":
-            return "J522AP"
-        case "iPad14,5":
-            return "J620AP"
-        case "iPad16,6":
-            return "J720AP"
-        case "iPad17,3":
-            return "J820AP"
-        case "iPhone12,5":
-            return "D431AP"
-        case "iPhone14,3":
-            return "D64AP"
-        case "iPhone15,3":
-            return "D74AP"
-        case "iPhone16,2":
-            return "D84AP"
-        case "iPhone17,2":
-            return "D94AP"
-        case "iPhone18,2":
-            return "D94xAP"
-        default:
-            return "J522AP"
-        }
+        oemIDs[iosDeviceModel.trimmingCharacters(in: .whitespacesAndNewlines)] ?? "J522AP"
     }
 }
+
+private struct CanonicalDeviceProfile: Sendable {
+    let spec: StrictDeviceDisplaySpec
+    let oemID: String
+    let minIOSMajor: Int
+    let maxIOSMajor: Int
+}
+
+// Keep ordered table and min/max bounds in exact parity with PTSystemSpoofer.m (kDeviceProfiles).
+private let canonicalDeviceProfiles: [CanonicalDeviceProfile] = [
+    CanonicalDeviceProfile(
+        spec: StrictDeviceDisplaySpec(
+            model: "iPad6,7", portraitPixelWidth: 2048, portraitPixelHeight: 2732,
+            nativeScale: 2.0, maxFrameRateHz: 60, isIPad: true
+        ),
+        oemID: "J98aAP", minIOSMajor: 9, maxIOSMajor: 16
+    ),
+    CanonicalDeviceProfile(
+        spec: StrictDeviceDisplaySpec(
+            model: "iPad8,6", portraitPixelWidth: 2048, portraitPixelHeight: 2732,
+            nativeScale: 2.0, maxFrameRateHz: 120, isIPad: true
+        ),
+        oemID: "J320xAP", minIOSMajor: 12, maxIOSMajor: 18
+    ),
+    CanonicalDeviceProfile(
+        spec: StrictDeviceDisplaySpec(
+            model: "iPad13,8", portraitPixelWidth: 2048, portraitPixelHeight: 2732,
+            nativeScale: 2.0, maxFrameRateHz: 120, isIPad: true
+        ),
+        oemID: "J522AP", minIOSMajor: 14, maxIOSMajor: 99
+    ),
+    CanonicalDeviceProfile(
+        spec: StrictDeviceDisplaySpec(
+            model: "iPad14,5", portraitPixelWidth: 2048, portraitPixelHeight: 2732,
+            nativeScale: 2.0, maxFrameRateHz: 120, isIPad: true
+        ),
+        oemID: "J620AP", minIOSMajor: 16, maxIOSMajor: 99
+    ),
+    CanonicalDeviceProfile(
+        spec: StrictDeviceDisplaySpec(
+            model: "iPad16,6", portraitPixelWidth: 2064, portraitPixelHeight: 2752,
+            nativeScale: 2.0, maxFrameRateHz: 120, isIPad: true
+        ),
+        oemID: "J720AP", minIOSMajor: 17, maxIOSMajor: 99
+    ),
+    CanonicalDeviceProfile(
+        spec: StrictDeviceDisplaySpec(
+            model: "iPad17,3", portraitPixelWidth: 2064, portraitPixelHeight: 2752,
+            nativeScale: 2.0, maxFrameRateHz: 120, isIPad: true
+        ),
+        oemID: "J820AP", minIOSMajor: 26, maxIOSMajor: 99
+    ),
+    CanonicalDeviceProfile(
+        spec: StrictDeviceDisplaySpec(
+            model: "iPhone12,5", portraitPixelWidth: 1242, portraitPixelHeight: 2688,
+            nativeScale: 3.0, maxFrameRateHz: 60, isIPad: false
+        ),
+        oemID: "D431AP", minIOSMajor: 13, maxIOSMajor: 99
+    ),
+    CanonicalDeviceProfile(
+        spec: StrictDeviceDisplaySpec(
+            model: "iPhone14,3", portraitPixelWidth: 1284, portraitPixelHeight: 2778,
+            nativeScale: 3.0, maxFrameRateHz: 120, isIPad: false
+        ),
+        oemID: "D64AP", minIOSMajor: 15, maxIOSMajor: 99
+    ),
+    CanonicalDeviceProfile(
+        spec: StrictDeviceDisplaySpec(
+            model: "iPhone15,3", portraitPixelWidth: 1290, portraitPixelHeight: 2796,
+            nativeScale: 3.0, maxFrameRateHz: 120, isIPad: false
+        ),
+        oemID: "D74AP", minIOSMajor: 16, maxIOSMajor: 99
+    ),
+    CanonicalDeviceProfile(
+        spec: StrictDeviceDisplaySpec(
+            model: "iPhone16,2", portraitPixelWidth: 1290, portraitPixelHeight: 2796,
+            nativeScale: 3.0, maxFrameRateHz: 120, isIPad: false
+        ),
+        oemID: "D84AP", minIOSMajor: 17, maxIOSMajor: 99
+    ),
+    CanonicalDeviceProfile(
+        spec: StrictDeviceDisplaySpec(
+            model: "iPhone17,2", portraitPixelWidth: 1320, portraitPixelHeight: 2868,
+            nativeScale: 3.0, maxFrameRateHz: 120, isIPad: false
+        ),
+        oemID: "D94AP", minIOSMajor: 18, maxIOSMajor: 99
+    ),
+    CanonicalDeviceProfile(
+        spec: StrictDeviceDisplaySpec(
+            model: "iPhone18,2", portraitPixelWidth: 1320, portraitPixelHeight: 2868,
+            nativeScale: 3.0, maxFrameRateHz: 120, isIPad: false
+        ),
+        oemID: "D94xAP", minIOSMajor: 26, maxIOSMajor: 99
+    )
+]
 
 public enum ControllerResponseCurve: Int, Codable, CaseIterable, Equatable, Hashable, Sendable {
     case linear = 0
@@ -464,48 +489,14 @@ public enum ReportedIOSVersionMode: String, Codable, CaseIterable, Equatable, Se
     public static let compat13_7KernelRelease = "19.6.0"
     public static let ios13CompatibleModels: Set<String> = ["iPad6,7", "iPad8,6", "iPhone12,5"]
 
-    private struct DeviceIOSProfile: Sendable {
-        let model: String
-        let isIPad: Bool
-        let minIOSMajor: Int
-        let maxIOSMajor: Int
-    }
-
-    // Keep ordered table and min/max bounds in exact parity with PTSystemSpoofer.m (kDeviceProfiles).
-    private static let orderedDeviceIOSProfiles: [DeviceIOSProfile] = [
-        DeviceIOSProfile(model: "iPad6,7", isIPad: true, minIOSMajor: 9, maxIOSMajor: 16),
-        DeviceIOSProfile(model: "iPad8,6", isIPad: true, minIOSMajor: 12, maxIOSMajor: 18),
-        DeviceIOSProfile(model: "iPad13,8", isIPad: true, minIOSMajor: 14, maxIOSMajor: 99),
-        DeviceIOSProfile(model: "iPad14,5", isIPad: true, minIOSMajor: 16, maxIOSMajor: 99),
-        DeviceIOSProfile(model: "iPad16,6", isIPad: true, minIOSMajor: 17, maxIOSMajor: 99),
-        DeviceIOSProfile(model: "iPad17,3", isIPad: true, minIOSMajor: 26, maxIOSMajor: 99),
-        DeviceIOSProfile(model: "iPhone12,5", isIPad: false, minIOSMajor: 13, maxIOSMajor: 99),
-        DeviceIOSProfile(model: "iPhone14,3", isIPad: false, minIOSMajor: 15, maxIOSMajor: 99),
-        DeviceIOSProfile(model: "iPhone15,3", isIPad: false, minIOSMajor: 16, maxIOSMajor: 99),
-        DeviceIOSProfile(model: "iPhone16,2", isIPad: false, minIOSMajor: 17, maxIOSMajor: 99),
-        DeviceIOSProfile(model: "iPhone17,2", isIPad: false, minIOSMajor: 18, maxIOSMajor: 99),
-        DeviceIOSProfile(model: "iPhone18,2", isIPad: false, minIOSMajor: 26, maxIOSMajor: 99)
-    ]
-
-    public static let deviceIOSMajorBounds: [String: (min: Int, max: Int)] = [
-        "iPad6,7": (9, 16),
-        "iPad8,6": (12, 18),
-        "iPad13,8": (14, 99),
-        "iPad14,5": (16, 99),
-        "iPad16,6": (17, 99),
-        "iPad17,3": (26, 99),
-        "iPhone12,5": (13, 99),
-        "iPhone14,3": (15, 99),
-        "iPhone15,3": (16, 99),
-        "iPhone16,2": (17, 99),
-        "iPhone17,2": (18, 99),
-        "iPhone18,2": (26, 99)
-    ]
+    public static let deviceIOSMajorBounds: [String: (min: Int, max: Int)] = Dictionary(
+        uniqueKeysWithValues: canonicalDeviceProfiles.map { ($0.spec.model, ($0.minIOSMajor, $0.maxIOSMajor)) }
+    )
 
     private static func newestCompatibleModel(isIPhone: Bool, iosMajor: Int) -> String {
-        for profile in orderedDeviceIOSProfiles.reversed() where profile.isIPad == !isIPhone {
+        for profile in canonicalDeviceProfiles.reversed() where profile.spec.isIPad == !isIPhone {
             if iosMajor >= profile.minIOSMajor && iosMajor <= profile.maxIOSMajor {
-                return profile.model
+                return profile.spec.model
             }
         }
         return recommendedIOS13Model(isIPhone: isIPhone)

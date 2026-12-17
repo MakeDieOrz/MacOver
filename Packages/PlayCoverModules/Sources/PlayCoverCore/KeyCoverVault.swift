@@ -18,69 +18,12 @@ public enum SecureFileWriter {
         directoryPermissions: mode_t = 0o700,
         filePermissions: mode_t = 0o600
     ) throws {
-        let fm = FileManager.default
-        let dir = destinationURL.deletingLastPathComponent()
-        if !fm.fileExists(atPath: dir.path) {
-            try fm.createDirectory(
-                at: dir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: NSNumber(value: directoryPermissions)]
-            )
-        } else {
-            var dirStat = Darwin.stat()
-            if Darwin.lstat(dir.path, &dirStat) == 0,
-               (dirStat.st_mode & S_IFMT) == S_IFDIR,
-               dirStat.st_uid == Darwin.geteuid() {
-                _ = Darwin.chmod(dir.path, directoryPermissions)
-            }
-        }
-
-        let tmpURL = dir.appendingPathComponent(".\(destinationURL.lastPathComponent).tmp-\(UUID().uuidString)")
-        let fd = Darwin.open(
-            tmpURL.path,
-            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-            filePermissions
+        try POSIXFileIO.writeFileAtomicallyNoFollow(
+            data: data,
+            to: destinationURL,
+            permissions: filePermissions,
+            directoryPermissions: directoryPermissions
         )
-        guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
-        }
-
-        var moved = false
-        var fdClosed = false
-        defer {
-            if !fdClosed {
-                _ = Darwin.close(fd)
-            }
-            if !moved {
-                _ = Darwin.unlink(tmpURL.path)
-            }
-        }
-
-        try data.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return }
-            var offset = 0
-            while offset < rawBuffer.count {
-                let written = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-                offset += written
-            }
-        }
-        if Darwin.fchmod(fd, filePermissions) != 0 {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
-        }
-        _ = Darwin.fsync(fd)
-        fdClosed = true
-        if Darwin.close(fd) != 0 {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-
-        if Darwin.rename(tmpURL.path, destinationURL.path) != 0 {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        moved = true
     }
 }
 

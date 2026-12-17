@@ -21,6 +21,7 @@ private final class ReplayTrustDelegate: NSObject, URLSessionDataDelegate, @unch
     private var capturedResponse: URLResponse?
     private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
     private var hasCompleted = false
+    private var cancelledByHost = false
 
     var blockedRedirectReason: String? {
         blockedRedirectError.withLock { $0 }
@@ -42,7 +43,9 @@ private final class ReplayTrustDelegate: NSObject, URLSessionDataDelegate, @unch
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 stateLock.lock()
-                if hasCompleted {
+                if cancelledByHost || hasCompleted || Task.isCancelled {
+                    cancelledByHost = true
+                    hasCompleted = true
                     stateLock.unlock()
                     cont.resume(throwing: CancellationError())
                     return
@@ -52,7 +55,14 @@ private final class ReplayTrustDelegate: NSObject, URLSessionDataDelegate, @unch
                 task.resume()
             }
         } onCancel: {
+            stateLock.lock()
+            cancelledByHost = true
+            hasCompleted = true
+            let cont = continuation
+            continuation = nil
+            stateLock.unlock()
             task.cancel()
+            cont?.resume(throwing: CancellationError())
         }
     }
 
@@ -238,16 +248,24 @@ public enum NetworkReplayClient {
     static func normalizedOrigin(of url: URL) -> ReplayOrigin? {
         guard let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
-              var host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !host.isEmpty else {
+              let cleanHost = cleanNormalizedHost(url.host) else {
             return nil
+        }
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        return ReplayOrigin(scheme: scheme, host: cleanHost.lowercased(), port: port)
+    }
+
+    private static func cleanNormalizedHost(_ rawHost: String?) -> String? {
+        guard var host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty else {
+            return nil
+        }
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
         }
         while host.hasSuffix(".") {
             host.removeLast()
         }
-        guard !host.isEmpty else { return nil }
-        let port = url.port ?? (scheme == "https" ? 443 : 80)
-        return ReplayOrigin(scheme: scheme, host: host, port: port)
+        return host.isEmpty ? nil : host
     }
 
     public static func isSensitiveHeaderName(_ name: String) -> Bool {
@@ -359,47 +377,41 @@ public enum NetworkReplayClient {
         var cursor: UnsafeMutablePointer<addrinfo>? = first
         while let entry = cursor {
             defer { cursor = entry.pointee.ai_next }
-            guard let addr = entry.pointee.ai_addr else { continue }
-            if addr.pointee.sa_family == sa_family_t(AF_INET) {
-                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                var sin = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in.self).pointee
-                if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil,
-                   let ip = String(
-                       bytes: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) },
-                       encoding: .utf8
-                   ) {
-                    resolved.append(ip)
-                }
-            } else if addr.pointee.sa_family == sa_family_t(AF_INET6) {
-                var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-                var sin6 = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in6.self).pointee
-                if inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil,
-                   let ip = String(
-                       bytes: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) },
-                       encoding: .utf8
-                   ) {
-                    resolved.append(ip)
-                }
+            if let addr = entry.pointee.ai_addr, let ip = formatSockaddrIP(addr) {
+                resolved.append(ip)
             }
         }
         return resolved
     }
 
+    private static func formatSockaddrIP(_ addr: UnsafePointer<sockaddr>) -> String? {
+        let family = addr.pointee.sa_family
+        if family == sa_family_t(AF_INET) {
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var sin = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in.self).pointee
+            guard inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
+            return String(bytes: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, encoding: .utf8)
+        }
+        if family == sa_family_t(AF_INET6) {
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            var sin6 = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in6.self).pointee
+            guard inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil else { return nil }
+            return String(bytes: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, encoding: .utf8)
+        }
+        return nil
+    }
+
+    private static func resolutionTarget(for host: String) -> (cleanHost: String, cacheKey: String, isLiteral: Bool)? {
+        guard let cleanHost = cleanNormalizedHost(host) else { return nil }
+        return (cleanHost, cleanHost.lowercased(), LocalMITMProxyServer.isIPLiteral(cleanHost))
+    }
+
     public static func resolveHostAddressesSync(_ host: String) -> [String] {
-        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
-            cleanHost = String(cleanHost.dropFirst().dropLast())
-        }
-        guard !cleanHost.isEmpty else { return [] }
-        if LocalMITMProxyServer.isIPLiteral(cleanHost) {
-            return [cleanHost]
-        }
-        let cacheKey = cleanHost.lowercased()
-        if let cached = lookupCachedDNS(for: cacheKey) {
-            return cached
-        }
-        let resolved = uncachedResolveHostAddressesSync(cleanHost)
-        storeCachedDNS(resolved, for: cacheKey)
+        guard let target = resolutionTarget(for: host) else { return [] }
+        if target.isLiteral { return [target.cleanHost] }
+        if let cached = lookupCachedDNS(for: target.cacheKey) { return cached }
+        let resolved = uncachedResolveHostAddressesSync(target.cleanHost)
+        storeCachedDNS(resolved, for: target.cacheKey)
         return resolved
     }
 
@@ -408,20 +420,12 @@ public enum NetworkReplayClient {
         _ host: String,
         timeoutSeconds: Double = 3.0
     ) async -> [String] {
-        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
-            cleanHost = String(cleanHost.dropFirst().dropLast())
-        }
-        guard !cleanHost.isEmpty else { return [] }
-        if LocalMITMProxyServer.isIPLiteral(cleanHost) {
-            return [cleanHost]
-        }
-        let cacheKey = cleanHost.lowercased()
-        if let cached = lookupCachedDNS(for: cacheKey) {
-            return cached
-        }
+        guard let target = resolutionTarget(for: host) else { return [] }
+        if target.isLiteral { return [target.cleanHost] }
+        let cacheKey = target.cacheKey
+        if let cached = lookupCachedDNS(for: cacheKey) { return cached }
 
-        let hostToResolve = cleanHost
+        let hostToResolve = target.cleanHost
         return await withCheckedContinuation { continuation in
             let settled = Mutex(false)
             let waiterID = UUID()
@@ -605,6 +609,33 @@ public enum NetworkReplayClient {
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: delegateQueue)
         defer { session.finishTasksAndInvalidate() }
 
+        func makeCapture(
+            statusCode: Int,
+            respHeaders: [String: String],
+            respBody: Data?,
+            disposition: TrafficDisposition,
+            errDesc: String? = nil
+        ) -> MITMCaptureEntry {
+            MITMCaptureEntry(
+                bundleID: entry.bundleID,
+                method: method,
+                scheme: scheme,
+                host: host,
+                port: port,
+                path: path,
+                urlString: targetURLString,
+                requestHeaders: mergedHeaders,
+                requestBody: effectiveReqBody,
+                statusCode: statusCode,
+                responseHeaders: respHeaders,
+                responseBody: respBody,
+                durationMs: LocalMITMProxyServer.elapsedMs(since: clockStart),
+                disposition: disposition,
+                errorDescription: errDesc,
+                isReplayed: true
+            )
+        }
+
         do {
             let task = session.dataTask(with: request)
             let (data, urlResponse) = try await delegate.execute(task)
@@ -615,57 +646,25 @@ public enum NetworkReplayClient {
             for (k, v) in httpResp.allHeaderFields {
                 respHeaders[String(describing: k)] = String(describing: v)
             }
-            let replayed = MITMCaptureEntry(
-                bundleID: entry.bundleID,
-                method: method,
-                scheme: scheme,
-                host: host,
-                port: port,
-                path: path,
-                urlString: targetURLString,
-                requestHeaders: mergedHeaders,
-                requestBody: effectiveReqBody,
+            let replayed = makeCapture(
                 statusCode: httpResp.statusCode,
-                responseHeaders: respHeaders,
-                responseBody: data,
-                durationMs: elapsedMs(since: clockStart),
-                disposition: scheme == "https" ? .decrypted : .forwarded,
-                isReplayed: true
+                respHeaders: respHeaders,
+                respBody: data,
+                disposition: scheme == "https" ? .decrypted : .forwarded
             )
             captureStore?.append(replayed)
             return replayed
         } catch {
-            let effectiveError: Error
-            if let redirectReason = delegate.blockedRedirectReason {
-                effectiveError = NetworkReplayError.blockedTarget(redirectReason)
-            } else {
-                effectiveError = error
-            }
-            let failed = MITMCaptureEntry(
-                bundleID: entry.bundleID,
-                method: method,
-                scheme: scheme,
-                host: host,
-                port: port,
-                path: path,
-                urlString: targetURLString,
-                requestHeaders: mergedHeaders,
-                requestBody: effectiveReqBody,
+            let effectiveError: Error = delegate.blockedRedirectReason.map(NetworkReplayError.blockedTarget) ?? error
+            let failed = makeCapture(
                 statusCode: 502,
-                responseHeaders: ["Content-Type": "text/plain"],
-                responseBody: Data(effectiveError.localizedDescription.utf8),
-                durationMs: elapsedMs(since: clockStart),
+                respHeaders: ["Content-Type": "text/plain"],
+                respBody: Data(effectiveError.localizedDescription.utf8),
                 disposition: .error,
-                errorDescription: effectiveError.localizedDescription,
-                isReplayed: true
+                errDesc: effectiveError.localizedDescription
             )
             captureStore?.append(failed)
             throw effectiveError
         }
-    }
-
-    private static func elapsedMs(since start: ContinuousClock.Instant) -> Double {
-        let dur = start.duration(to: .now)
-        return Double(dur.components.seconds) * 1000.0 + Double(dur.components.attoseconds) / 1e15
     }
 }

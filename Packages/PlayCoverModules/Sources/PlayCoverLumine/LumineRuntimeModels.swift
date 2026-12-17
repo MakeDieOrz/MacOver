@@ -150,10 +150,6 @@ public enum LumineQuantProfile: String, Codable, Sendable, CaseIterable, Identif
     case bf16
 
     public var id: String { rawValue }
-
-    public static var concreteProfiles: [LumineQuantProfile] {
-        [.q8, .q6, .mixed46, .bf16]
-    }
 }
 
 public struct LumineQuantRecommendation: Codable, Sendable, Equatable {

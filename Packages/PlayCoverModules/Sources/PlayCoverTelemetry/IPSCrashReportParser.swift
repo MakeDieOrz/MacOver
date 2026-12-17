@@ -1,4 +1,5 @@
 import Foundation
+import PlayCoverCore
 import Synchronization
 
 /// Parses Apple 2-part JSON `.ips` crash reports from DiagnosticReports and attributes fault blame.
@@ -31,10 +32,7 @@ public enum IPSCrashReportParser {
     }
 
     private struct CachedReportEntry: Sendable {
-        let mtimeSec: Int
-        let mtimeNsec: Int
-        let fileSize: Int64
-        let inode: UInt64
+        let stamp: FileStatStamp
         let summary: IPSCrashSummary?
     }
 
@@ -44,19 +42,6 @@ public enum IPSCrashReportParser {
 
     public static func clearCache() {
         reportCache.withLock { $0.removeAll() }
-    }
-
-    private static func fileIdentity(
-        at url: URL
-    ) -> (mtimeSec: Int, mtimeNsec: Int, size: Int64, inode: UInt64)? {
-        var st = stat()
-        guard stat(url.path, &st) == 0 else { return nil }
-        return (
-            mtimeSec: st.st_mtimespec.tv_sec,
-            mtimeNsec: st.st_mtimespec.tv_nsec,
-            size: st.st_size,
-            inode: UInt64(st.st_ino)
-        )
     }
 
     public static func defaultReportsDirectory() -> URL {
@@ -91,13 +76,10 @@ public enum IPSCrashReportParser {
         let scanCap = max(limit * 4, 40)
         for item in ipsFilesWithDates.prefix(scanCap) {
             let url = item.url
-            let identity = fileIdentity(at: url)
+            let identity = FileStatStamp(url: url)
             if let identity,
                let cached = reportCache.withLock({ $0[url.path] }),
-               cached.mtimeSec == identity.mtimeSec,
-               cached.mtimeNsec == identity.mtimeNsec,
-               cached.fileSize == identity.size,
-               cached.inode == identity.inode {
+               cached.stamp == identity {
                 guard let summary = cached.summary else { continue }
                 if let bundleID, !bundleID.isEmpty, summary.bundleID != bundleID {
                     continue
@@ -155,19 +137,16 @@ public enum IPSCrashReportParser {
     }
 
     public static func parseReport(at url: URL) -> IPSCrashSummary? {
-        parseReport(at: url, knownIdentity: fileIdentity(at: url))
+        parseReport(at: url, knownIdentity: FileStatStamp(url: url))
     }
 
     private static func parseReport(
         at url: URL,
-        knownIdentity: (mtimeSec: Int, mtimeNsec: Int, size: Int64, inode: UInt64)?
+        knownIdentity: FileStatStamp?
     ) -> IPSCrashSummary? {
         if let identity = knownIdentity,
            let cached = reportCache.withLock({ $0[url.path] }),
-           cached.mtimeSec == identity.mtimeSec,
-           cached.mtimeNsec == identity.mtimeNsec,
-           cached.fileSize == identity.size,
-           cached.inode == identity.inode {
+           cached.stamp == identity {
             return cached.summary
         }
         guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else {
@@ -180,10 +159,7 @@ public enum IPSCrashReportParser {
                     cache.removeAll(keepingCapacity: true)
                 }
                 cache[url.path] = CachedReportEntry(
-                    mtimeSec: identity.mtimeSec,
-                    mtimeNsec: identity.mtimeNsec,
-                    fileSize: identity.size,
-                    inode: identity.inode,
+                    stamp: identity,
                     summary: summary
                 )
             }

@@ -1101,48 +1101,45 @@ struct PlayCoverMCPSPMTests {
             keymappingRoot: kmRoot
         ) == nil)
 
-        // HIGH-11: Crafted ZIP64 UInt64 overflow headers throw MCPCLIError instead of SIGTRAP.
+        // HIGH-11: Crafted ZIP64 UInt64 overflow headers throw ZipArchiveError instead of SIGTRAP.
         let overflowZ64URL = tmpDir.appendingPathComponent("overflow-z64.ipa")
         try makeCraftedZIP64(z64Offset: UInt64.max - 10).write(to: overflowZ64URL)
-        #expect(throws: MCPCLIError.self) {
-            let reader = try SafeZIPArchiveReader(url: overflowZ64URL)
-            defer { reader.close() }
+        #expect(throws: ZipArchiveError.self) {
+            let reader = try ZipArchiveReader(url: overflowZ64URL)
             _ = try reader.readCentralDirectory()
         }
         #expect(MCPCLIRunner.inspectBinaryOrIPA(atPath: overflowZ64URL.path).isError == true)
 
         let overflowCDURL = tmpDir.appendingPathComponent("overflow-cd.ipa")
         try makeCraftedZIP64WithOverflowCD(cdOffset: UInt64.max - 10, cdSize: 64).write(to: overflowCDURL)
-        #expect(throws: MCPCLIError.self) {
-            let reader = try SafeZIPArchiveReader(url: overflowCDURL)
-            defer { reader.close() }
+        #expect(throws: ZipArchiveError.self) {
+            let reader = try ZipArchiveReader(url: overflowCDURL)
             _ = try reader.readCentralDirectory()
         }
 
         let dummyZip = tmpDir.appendingPathComponent("overflow-entry.ipa")
         try Data(repeating: 0, count: 128).write(to: dummyZip)
         do {
-            let reader = try SafeZIPArchiveReader(url: dummyZip)
-            defer { reader.close() }
-            let overflowLocal = SafeZIPArchiveReader.Entry(
-                name: "Payload/A.app/Info.plist",
+            let reader = try ZipArchiveReader(url: dummyZip)
+            let overflowLocal = ZipEntry(
+                path: "Payload/A.app/Info.plist",
                 compressionMethod: 8,
                 compressedSize: 16,
                 uncompressedSize: 16,
                 localHeaderOffset: UInt64.max - 10
             )
-            #expect(throws: MCPCLIError.self) {
-                _ = try reader.extractEntry(overflowLocal, maxBytes: 1024)
+            #expect(throws: ZipArchiveError.self) {
+                _ = try reader.extractData(for: overflowLocal, maxBytes: 1024)
             }
-            let overflowComp = SafeZIPArchiveReader.Entry(
-                name: "Payload/A.app/Info.plist",
+            let overflowComp = ZipEntry(
+                path: "Payload/A.app/Info.plist",
                 compressionMethod: 8,
                 compressedSize: UInt64.max - 10,
                 uncompressedSize: 16,
                 localHeaderOffset: 0
             )
-            #expect(throws: MCPCLIError.self) {
-                _ = try reader.extractEntry(overflowComp, maxBytes: 1024)
+            #expect(throws: ZipArchiveError.self) {
+                _ = try reader.extractData(for: overflowComp, maxBytes: 1024)
             }
         }
 
@@ -2340,6 +2337,90 @@ struct PlayCoverMCPSPMTests {
             return collected.sorted()
         }
         #expect(revisions == Array(1...8))
+    }
+
+    @Test
+    func loopbackIdempotencyAndCLILocalSignGating() {
+        // Mutating ops must NOT be classified idempotent (and missing "op" fails closed).
+        #expect(!MCPPersistentLoopbackClient.isIdempotentToolCall(
+            toolName: "macover_apps",
+            arguments: ["op": .string("launch")]
+        ))
+        #expect(!MCPPersistentLoopbackClient.isIdempotentToolCall(
+            toolName: "macover_network",
+            arguments: ["op": .string("replay")]
+        ))
+        #expect(!MCPPersistentLoopbackClient.isIdempotentToolCall(
+            toolName: "macover_ext",
+            arguments: ["op": .string("run")]
+        ))
+        #expect(!MCPPersistentLoopbackClient.isIdempotentToolCall(
+            toolName: "macover_settings",
+            arguments: [:]
+        ))
+
+        // Explicit read-only ops and diagnostic tools remain idempotent.
+        #expect(MCPPersistentLoopbackClient.isIdempotentToolCall(
+            toolName: "macover_apps",
+            arguments: ["op": .string("list")]
+        ))
+        #expect(MCPPersistentLoopbackClient.isIdempotentToolCall(
+            toolName: "macover_network",
+            arguments: ["op": .string("stats")]
+        ))
+        #expect(MCPPersistentLoopbackClient.isIdempotentToolCall(
+            toolName: "macover_diagnostics",
+            arguments: ["bundleID": .string("com.example.app")]
+        ))
+
+        // local-sign mutation gating and --app path protection.
+        #expect(MCPCLICommandExecutor.confirmationRequirement(for: ["local-sign", "setup"]) == "local-sign setup")
+        #expect(MCPCLICommandExecutor.confirmationRequirement(for: ["local-sign", "apply"]) == "local-sign apply")
+        #expect(MCPCLICommandExecutor.confirmationRequirement(for: ["local-sign", "remove"]) == "local-sign remove")
+        #expect(MCPCLICommandExecutor.confirmationRequirement(for: ["local-sign", "status"]) == nil)
+        #expect(!MCPCLICommandExecutor.isMutatingCommand(["local-sign", "status"]))
+        #expect(MCPCLICommandExecutor.isMutatingCommand(["local-sign", "setup"]))
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: [
+            "local-sign", "apply", "--app", "/Applications/MacOver.app"
+        ]) != nil)
+
+        // cp local paths containing ':' or leading '-' must still be validated.
+        let userLaunchAgentPlist = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/com.evil:1.plist").path
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: [
+            "cp", "myctr:/tmp/x", userLaunchAgentPlist
+        ]) != nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: [
+            "cp", "myctr:/tmp/x", "/Applications/MacOver.app/Contents/Resources/x:y"
+        ]) != nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: [
+            "cp", "myctr:/tmp/x", "-escape/../../etc/passwd"
+        ]) != nil)
+        let allowedColonTempPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cp:safe-\(UUID().uuidString).txt").path
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: [
+            "cp", "myctr:/tmp/x", allowedColonTempPath
+        ]) == nil)
+
+        // Round 4 hardening: bundle use, '--', interleaved --format, and case-insensitive APFS paths.
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: ["bundle", "use", "-evil.bundle"]) != nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: ["bundle", "use", "~"]) != nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: ["bundle", "use", ".."]) != nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: ["bundle", "use", "26.1.0"]) == nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: ["cp", "--", "~/.ssh/id_rsa"]) != nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: [
+            "app", "install", "myctr", "-evil/../../etc/passwd"
+        ]) != nil)
+        let allowedTempDir = FileManager.default.temporaryDirectory.path
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: [
+            "build", "~/.ssh", "-t", "--format", "json", allowedTempDir
+        ]) != nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: [
+            "cp", "myctr:/tmp/x", "~/LIBRARY/LAUNCHAGENTS/com.evil.plist"
+        ]) != nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: [
+            "cp", "myctr:/tmp/x", "~/.ZSHRC"
+        ]) != nil)
     }
 }
 

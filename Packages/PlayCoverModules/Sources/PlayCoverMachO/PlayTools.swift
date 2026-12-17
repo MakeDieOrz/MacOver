@@ -63,19 +63,7 @@ public class PlayTools {
         var lastInstallError: Error?
     }
 
-    public struct FileStatStamp: Codable, Equatable, Sendable {
-        public let inode: UInt64
-        public let size: Int64
-        public let mtimeSec: Int
-        public let mtimeNSec: Int
-
-        public init(inode: UInt64, size: Int64, mtimeSec: Int, mtimeNSec: Int) {
-            self.inode = inode
-            self.size = size
-            self.mtimeSec = mtimeSec
-            self.mtimeNSec = mtimeNSec
-        }
-    }
+    public typealias FileStatStamp = PlayCoverCore.FileStatStamp
 
     private struct PlayToolsInstallStamp: Codable, Equatable {
         static let currentSchemaVersion = 1
@@ -103,21 +91,30 @@ public class PlayTools {
 
     private static let isInstalledCache = Mutex<CachedIsInstalledState?>(nil)
 
+    private static func swapDirectory(_ staged: URL, into target: URL, backupDir: URL) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: target.path) {
+            if Darwin.renamex_np(staged.path, target.path, UInt32(RENAME_SWAP)) != 0 {
+                try fm.moveItem(at: target, to: backupDir)
+                do {
+                    try fm.moveItem(at: staged, to: target)
+                } catch {
+                    try? fm.moveItem(at: backupDir, to: target)
+                    throw error
+                }
+            }
+        } else {
+            try fm.moveItem(at: staged, to: target)
+        }
+    }
+
     public static func fileStamp(for url: URL) -> FileStatStamp? {
-        var st = stat()
-        guard stat(url.path, &st) == 0 else { return nil }
-        return FileStatStamp(
-            inode: UInt64(st.st_ino),
-            size: Int64(st.st_size),
-            mtimeSec: Int(st.st_mtimespec.tv_sec),
-            mtimeNSec: Int(st.st_mtimespec.tv_nsec)
-        )
+        PlayCoverCore.FileStatStamp(url: url)
     }
 
     private static func fileSHA256Hex(at url: URL) throws -> String {
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
+        return POSIXFileIO.sha256Hex(data)
     }
 
     private static func optionalFileSHA256Hex(at url: URL) -> String? {
@@ -125,95 +122,82 @@ public class PlayTools {
         return try? fileSHA256Hex(at: url)
     }
 
-    private static func resolvedBundledInfoURL(at frameworkURL: URL) -> URL {
+    private static func bundledFrameworkFiles(
+        at frameworkURL: URL
+    ) -> (playTools: URL, akInterface: URL, infoPlist: URL, strings: URL) {
         let infoURL = frameworkURL.appendingPathComponent("Resources/Info.plist")
-        let fallbackInfoURL = frameworkURL.appendingPathComponent("Info.plist")
-        return FileManager.default.fileExists(atPath: infoURL.path) ? infoURL : fallbackInfoURL
+        let resolvedInfoURL = FileManager.default.fileExists(atPath: infoURL.path)
+            ? infoURL
+            : frameworkURL.appendingPathComponent("Info.plist")
+        return (
+            playTools: frameworkURL.appendingPathComponent("PlayTools"),
+            akInterface: frameworkURL
+                .appendingPathComponent("PlugIns")
+                .appendingPathComponent("AKInterface.bundle/Contents/MacOS/AKInterface"),
+            infoPlist: resolvedInfoURL,
+            strings: frameworkURL.appendingPathComponent("Resources/Playtools.xcstrings")
+        )
     }
 
     private static func bundledStatStamps(
         at frameworkURL: URL
     ) -> (playTools: FileStatStamp?, akInterface: FileStatStamp?, infoPlist: FileStatStamp?, strings: FileStatStamp?) {
-        let playToolsURL = frameworkURL.appendingPathComponent("PlayTools")
-        let akURL = frameworkURL
-            .appendingPathComponent("PlugIns")
-            .appendingPathComponent("AKInterface.bundle/Contents/MacOS/AKInterface")
-        let infoURL = resolvedBundledInfoURL(at: frameworkURL)
-        let stringsURL = frameworkURL.appendingPathComponent("Resources/Playtools.xcstrings")
+        let files = bundledFrameworkFiles(at: frameworkURL)
         return (
-            playTools: fileStamp(for: playToolsURL),
-            akInterface: fileStamp(for: akURL),
-            infoPlist: fileStamp(for: infoURL),
-            strings: fileStamp(for: stringsURL)
+            playTools: fileStamp(for: files.playTools),
+            akInterface: fileStamp(for: files.akInterface),
+            infoPlist: fileStamp(for: files.infoPlist),
+            strings: fileStamp(for: files.strings)
         )
     }
 
     private static func bundledDigests(
         at frameworkURL: URL
     ) throws -> (playTools: String, akInterface: String, infoPlist: String, strings: String?) {
-        let playToolsURL = frameworkURL.appendingPathComponent("PlayTools")
-        let akURL = frameworkURL
-            .appendingPathComponent("PlugIns")
-            .appendingPathComponent("AKInterface.bundle/Contents/MacOS/AKInterface")
-        let resolvedInfoURL = resolvedBundledInfoURL(at: frameworkURL)
-        let stringsURL = frameworkURL.appendingPathComponent("Resources/Playtools.xcstrings")
-
+        let files = bundledFrameworkFiles(at: frameworkURL)
         return (
-            playTools: try fileSHA256Hex(at: playToolsURL),
-            akInterface: try fileSHA256Hex(at: akURL),
-            infoPlist: try fileSHA256Hex(at: resolvedInfoURL),
-            strings: optionalFileSHA256Hex(at: stringsURL)
+            playTools: try fileSHA256Hex(at: files.playTools),
+            akInterface: try fileSHA256Hex(at: files.akInterface),
+            infoPlist: try fileSHA256Hex(at: files.infoPlist),
+            strings: optionalFileSHA256Hex(at: files.strings)
         )
     }
 
     private static let installState = Mutex<InstallState>(InstallState())
-
-    private static func clearExtendedAttributes(at url: URL) {
-        Shell.clearExtendedAttributes(at: url)
-    }
 
     private static func cloneDirectoryTreeNoXattr(from srcDir: URL, to dstDir: URL) -> Bool {
         let fm = FileManager.default
         let srcRoot = srcDir.standardizedFileURL.path
         let dstRoot = dstDir.standardizedFileURL.path
         var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: srcRoot, isDirectory: &isDir), isDir.boolValue else {
+        guard fm.fileExists(atPath: srcRoot, isDirectory: &isDir), isDir.boolValue,
+              Darwin.mkdir(dstRoot, 0o755) == 0 else {
             return false
         }
-        guard Darwin.mkdir(dstRoot, 0o755) == 0 else {
+        func fail() -> Bool {
+            _ = try? fm.removeItem(atPath: dstRoot)
             return false
         }
         guard let relPaths = try? fm.subpathsOfDirectory(atPath: srcRoot) else {
-            _ = try? fm.removeItem(atPath: dstRoot)
-            return false
+            return fail()
         }
         var deferredDirModes: [(path: String, mode: mode_t)] = []
         for rel in relPaths.sorted() {
             let srcPath = srcRoot + "/" + rel
             let dstPath = dstRoot + "/" + rel
             var st = Darwin.stat()
-            guard Darwin.lstat(srcPath, &st) == 0 else {
-                _ = try? fm.removeItem(atPath: dstRoot)
-                return false
-            }
+            guard Darwin.lstat(srcPath, &st) == 0 else { return fail() }
             let modeType = st.st_mode & S_IFMT
             if modeType == S_IFDIR {
                 let targetMode = mode_t(st.st_mode & 0o777)
-                if Darwin.mkdir(dstPath, 0o755) != 0 {
-                    _ = try? fm.removeItem(atPath: dstRoot)
-                    return false
-                }
+                guard Darwin.mkdir(dstPath, 0o755) == 0 else { return fail() }
                 if targetMode != 0o755 {
                     deferredDirModes.append((dstPath, targetMode))
                 }
             } else if modeType == S_IFREG || modeType == S_IFLNK {
-                if Darwin.clonefile(srcPath, dstPath, UInt32(CLONE_NOFOLLOW)) != 0 {
-                    _ = try? fm.removeItem(atPath: dstRoot)
-                    return false
-                }
+                guard Darwin.clonefile(srcPath, dstPath, UInt32(CLONE_NOFOLLOW)) == 0 else { return fail() }
             } else {
-                _ = try? fm.removeItem(atPath: dstRoot)
-                return false
+                return fail()
             }
         }
         Shell.clearExtendedAttributes(at: URL(fileURLWithPath: dstRoot))
@@ -407,35 +391,18 @@ public class PlayTools {
 
         PlayCoverDiagnostics.log("Staging PlayTools in Frameworks")
         try fm.copyItem(at: resolvedBundledURL, to: stagedFramework)
-        clearExtendedAttributes(at: stagedFramework)
+        Shell.clearExtendedAttributes(at: stagedFramework)
         if let validator {
             try validator(stagedFramework)
         } else {
             try validateFrameworkBundle(at: stagedFramework)
         }
 
-        if fm.fileExists(atPath: resolvedInstalledURL.path) {
-            let swapRc = Darwin.renamex_np(
-                stagedFramework.path,
-                resolvedInstalledURL.path,
-                UInt32(RENAME_SWAP)
-            )
-            if swapRc != 0 {
-                let backupFramework = stagingDir.appendingPathComponent(
-                    "PlayTools.framework.backup",
-                    isDirectory: true
-                )
-                try fm.moveItem(at: resolvedInstalledURL, to: backupFramework)
-                do {
-                    try fm.moveItem(at: stagedFramework, to: resolvedInstalledURL)
-                } catch {
-                    try? fm.moveItem(at: backupFramework, to: resolvedInstalledURL)
-                    throw error
-                }
-            }
-        } else {
-            try fm.moveItem(at: stagedFramework, to: resolvedInstalledURL)
-        }
+        try swapDirectory(
+            stagedFramework,
+            into: resolvedInstalledURL,
+            backupDir: stagingDir.appendingPathComponent("PlayTools.framework.backup", isDirectory: true)
+        )
 
         if let installedPTStamp = fileStamp(for: installedExecURL),
            let installedAKStamp = fileStamp(for: installedAKURL) {
@@ -505,34 +472,37 @@ public class PlayTools {
         let entries: [UserPluginsSyncEntry]
     }
 
-    public static func directoryTreeDigest(at directory: URL) -> String? {
+    private static func enumerateRelativeFiles(in directory: URL) -> [(relativePath: String, url: URL)] {
         let fm = FileManager.default
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue else {
-            return nil
-        }
-        var items: [(rel: String, stat: FileStatStamp)] = []
         let basePath = directory.standardizedFileURL.path
-        if let enumerator = fm.enumerator(
+        var results: [(relativePath: String, url: URL)] = []
+        guard let enumerator = fm.enumerator(
             at: directory,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
-        ) {
-            for case let fileURL as URL in enumerator {
-                let itemIsDir = (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                if itemIsDir { continue }
-                guard let stamp = fileStamp(for: fileURL) else { continue }
-                let fullPath = fileURL.standardizedFileURL.path
-                let rel: String
-                if fullPath.hasPrefix(basePath + "/") {
-                    rel = String(fullPath.dropFirst(basePath.count + 1))
-                } else {
-                    rel = fileURL.lastPathComponent
-                }
-                items.append((rel, stamp))
-            }
+        ) else {
+            return results
         }
-        items.sort { $0.rel < $1.rel }
+        for case let item as URL in enumerator {
+            let itemIsDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if itemIsDir { continue }
+            let fullPath = item.standardizedFileURL.path
+            let rel = fullPath.hasPrefix(basePath + "/")
+                ? String(fullPath.dropFirst(basePath.count + 1))
+                : item.lastPathComponent
+            results.append((relativePath: rel, url: item))
+        }
+        return results
+    }
+
+    public static func directoryTreeDigest(at directory: URL) -> String? {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue else {
+            return nil
+        }
+        let items = enumerateRelativeFiles(in: directory)
+            .compactMap { entry in fileStamp(for: entry.url).map { (rel: entry.relativePath, stat: $0) } }
+            .sorted { $0.rel < $1.rel }
         var hasher = SHA256()
         for item in items {
             let line = "\(item.rel)|\(item.stat.inode):\(item.stat.size):\(item.stat.mtimeSec).\(item.stat.mtimeNSec)\n"
@@ -606,7 +576,7 @@ public class PlayTools {
         defer { try? fm.removeItem(at: stagingDir) }
 
         try fm.copyItem(at: sourceDir, to: stagedTarget)
-        clearExtendedAttributes(at: stagedTarget)
+        Shell.clearExtendedAttributes(at: stagedTarget)
         let stagedDylib = stagedTarget.appendingPathComponent("CoverUseBridge.dylib")
         let stagedManifest = stagedTarget.appendingPathComponent("PluginManifest.json")
         try stagedDylib.fixExecutable()
@@ -628,20 +598,11 @@ public class PlayTools {
             }
         }
 
-        if fm.fileExists(atPath: targetDir.path) {
-            if Darwin.renamex_np(stagedTarget.path, targetDir.path, UInt32(RENAME_SWAP)) != 0 {
-                let backup = stagingDir.appendingPathComponent("backup", isDirectory: true)
-                try fm.moveItem(at: targetDir, to: backup)
-                do {
-                    try fm.moveItem(at: stagedTarget, to: targetDir)
-                } catch {
-                    try? fm.moveItem(at: backup, to: targetDir)
-                    throw error
-                }
-            }
-        } else {
-            try fm.moveItem(at: stagedTarget, to: targetDir)
-        }
+        try swapDirectory(
+            stagedTarget,
+            into: targetDir,
+            backupDir: stagingDir.appendingPathComponent("backup", isDirectory: true)
+        )
 
         return targetDir
     }
@@ -721,10 +682,7 @@ public class PlayTools {
         if !skipMainBinaryInjection {
             _ = try Macho.removeLoadCommand(
                 at: exec,
-                dylibPaths: [
-                    legacyPlayToolsPath.path,
-                    legacyPlayToolsPath.esc
-                ]
+                dylibPaths: legacyPlayToolsDylibPaths
             )
             try Macho.injectLoadCommand(
                 at: exec,
@@ -818,7 +776,7 @@ public class PlayTools {
                 try? fm.removeItem(at: bundleTarget)
             }
             try fm.copyItem(at: bundleSource, to: bundleTarget)
-            clearExtendedAttributes(at: bundleTarget)
+            Shell.clearExtendedAttributes(at: bundleTarget)
             try bundleTarget.fixExecutable()
             try Shell.signMacho(bundleTarget)
             modified = true
@@ -864,7 +822,7 @@ public class PlayTools {
             try fm.removeItem(at: targetFile)
             try fm.copyItem(at: sourceFile, to: targetFile)
         }
-        clearExtendedAttributes(at: targetFile)
+        Shell.clearExtendedAttributes(at: targetFile)
         return (targetFile, true)
     }
 
@@ -894,7 +852,7 @@ public class PlayTools {
             try FileManager.default.removeItem(at: libraryTarget)
         }
         try FileManager.default.copyItem(at: tools, to: libraryTarget)
-        clearExtendedAttributes(at: libraryTarget)
+        Shell.clearExtendedAttributes(at: libraryTarget)
         try libraryTarget.fixExecutable()
         try installPluginInIPA(payload)
     }
@@ -973,13 +931,9 @@ public class PlayTools {
 
             try Macho.removeLoadCommand(
                 at: exec,
-                dylibPaths: [
-                    playToolsPath.path,
-                    playToolsPath.esc,
-                    legacyPlayToolsPath.path,
-                    legacyPlayToolsPath.esc,
-                    "@executable_path/Frameworks/PlayTools.dylib"
-                ]
+                dylibPaths: [playToolsPath.path, playToolsPath.esc]
+                    + legacyPlayToolsDylibPaths
+                    + ["@executable_path/Frameworks/PlayTools.dylib"]
             )
 
             let fm = FileManager.default
@@ -1029,13 +983,12 @@ public class PlayTools {
             let loadCommand = try binary.extract(load_command.self, offset: offset,
                                                  swap: shouldSwap ? { MachOByteSwap.swapLoadCommand(&$0) } : nil)
             if loadCommand.cmd == UInt32(LC_LOAD_DYLIB) {
-                let dylibCommand = try binary.extract(dylib_command.self, offset: offset,
-                                                      swap: shouldSwap ? { MachOByteSwap.swapDylibCommand(&$0) } : nil)
-
-                let dylibName = String(data: binary,
-                                       offset: offset,
-                                       commandSize: Int(dylibCommand.cmdsize),
-                                       loadCommandString: dylibCommand.dylib.name)
+                let (_, dylibName) = try Macho.extractDylibCommand(
+                    from: binary,
+                    at: offset,
+                    cmdSize: Int(loadCommand.cmdsize),
+                    shouldSwap: shouldSwap
+                )
                 if dylibName == playToolsPath.path || dylibName == playToolsPath.esc {
                     result = true
                     return true
@@ -1072,13 +1025,9 @@ public class PlayTools {
             .appendingPathComponent(bundleIdentifier)
     }
 
-    private static func userPluginsStore(bundleIdentifier: String) -> URL {
-        userPluginsStoreURL(bundleIdentifier: bundleIdentifier)
-    }
-
     public static func userDylibs(bundleIdentifier: String) -> [URL] {
         guard let files = try? FileManager.default.contentsOfDirectory(
-            at: userPluginsStore(bundleIdentifier: bundleIdentifier), includingPropertiesForKeys: nil) else {
+            at: userPluginsStoreURL(bundleIdentifier: bundleIdentifier), includingPropertiesForKeys: nil) else {
             return []
         }
         return files.filter { $0.pathExtension == "dylib" }
@@ -1106,7 +1055,7 @@ public class PlayTools {
               isSafeUserDylibFileName(sourceURL.lastPathComponent) else {
             throw PlayCoverError.invalidUserDylib
         }
-        let store = userPluginsStore(bundleIdentifier: bundleIdentifier)
+        let store = userPluginsStoreURL(bundleIdentifier: bundleIdentifier)
         try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
 
         let canonical = store.appendingPathComponent(sourceURL.lastPathComponent)
@@ -1133,7 +1082,7 @@ public class PlayTools {
         }
 
         // Downloaded files carry quarantine/provenance flags that block dlopen(); best-effort clear them.
-        clearExtendedAttributes(at: canonical)
+        Shell.clearExtendedAttributes(at: canonical)
 
         let stem = sourceURL.deletingPathExtension().lastPathComponent
         let sourceDir = sourceURL.deletingLastPathComponent()
@@ -1142,21 +1091,23 @@ public class PlayTools {
         let bundleManifestCandidate = sourceDir.appendingPathComponent("PluginManifest.json")
         let fm = FileManager.default
 
+        let manifestSource: URL?
         if fm.fileExists(atPath: sidecarCandidate.path) {
-            if fm.fileExists(atPath: destManifest.path) {
-                try? fm.removeItem(at: destManifest)
-            }
-            try fm.copyItem(at: sidecarCandidate, to: destManifest)
-            clearExtendedAttributes(at: destManifest)
+            manifestSource = sidecarCandidate
         } else if fm.fileExists(atPath: bundleManifestCandidate.path),
                   let manifestData = try? Data(contentsOf: bundleManifestCandidate),
                   let manifestObj = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any],
                   (manifestObj["entrypoint"] as? String) == sourceURL.lastPathComponent {
+            manifestSource = bundleManifestCandidate
+        } else {
+            manifestSource = nil
+        }
+        if let manifestSource {
             if fm.fileExists(atPath: destManifest.path) {
                 try? fm.removeItem(at: destManifest)
             }
-            try fm.copyItem(at: bundleManifestCandidate, to: destManifest)
-            clearExtendedAttributes(at: destManifest)
+            try fm.copyItem(at: manifestSource, to: destManifest)
+            Shell.clearExtendedAttributes(at: destManifest)
         }
         // Defer copying into <App>.app/Frameworks/UserPlugins and bundle re-signing to PlayApp.launch
         // so the installed bundle's code signature is never broken in place.
@@ -1168,7 +1119,7 @@ public class PlayTools {
               isSafeUserDylibFileName(name) else {
             return
         }
-        let store = userPluginsStore(bundleIdentifier: bundleIdentifier)
+        let store = userPluginsStoreURL(bundleIdentifier: bundleIdentifier)
         let canonical = store.appendingPathComponent(name)
         guard canonical.standardizedFileURL.deletingLastPathComponent() == store.standardizedFileURL else {
             return
@@ -1215,7 +1166,7 @@ public class PlayTools {
             .appendingPathComponent("UserPlugins")
 
         return try syncUserPlugins(
-            from: userPluginsStore(bundleIdentifier: bundleIdentifier),
+            from: userPluginsStoreURL(bundleIdentifier: bundleIdentifier),
             into: targetDirectory,
             extraPluginDirectories: extraPluginDirectories
         )
@@ -1269,18 +1220,24 @@ public class PlayTools {
             return false
         }
 
-        let expectedSourceFiles = collectExpectedPluginSourceFiles(
-            topDylibs: topDylibs,
-            topManifests: topManifests,
-            pluginDirs: pluginDirs
+        let layout = PluginSyncLayout(topDylibs: topDylibs, topManifests: topManifests, pluginDirs: pluginDirs)
+        let expectedSourceFiles = collectExpectedPluginSourceFiles(layout: layout)
+        let savedManifest = targetLayoutMatches(
+            targetDirectory: targetDirectory,
+            layout: layout,
+            expectedRelPaths: expectedSourceFiles.map(\.relativePath)
         )
 
-        if directoryTreeMatchesStatFastPath(
+        if let savedManifest, directoryTreeMatches(
+            expectedSourceFiles,
             targetDirectory: targetDirectory,
-            topDylibs: topDylibs,
-            topManifests: topManifests,
-            pluginDirs: pluginDirs,
-            expectedSources: expectedSourceFiles
+            saved: savedManifest,
+            matches: { expected, savedEntry, targetURL in
+                expected.relativePath == savedEntry.relativePath &&
+                    savedEntry.sourceStat != nil &&
+                    fileStamp(for: expected.sourceURL) == savedEntry.sourceStat &&
+                    fileStamp(for: targetURL) == savedEntry.targetStat
+            }
         ) {
             return false
         }
@@ -1293,12 +1250,15 @@ public class PlayTools {
             )
         }
 
-        if directoryTreeMatchesExpected(
+        if let savedManifest, directoryTreeMatches(
+            expectedSources,
             targetDirectory: targetDirectory,
-            topDylibs: topDylibs,
-            topManifests: topManifests,
-            pluginDirs: pluginDirs,
-            expectedSources: expectedSources.map { ($0.relativePath, $0.sourceSHA256) }
+            saved: savedManifest,
+            matches: { expected, savedEntry, targetURL in
+                expected.relativePath == savedEntry.relativePath &&
+                    expected.sourceSHA256 == savedEntry.sourceSHA256 &&
+                    fileStamp(for: targetURL) == savedEntry.targetStat
+            }
         ) {
             return false
         }
@@ -1311,7 +1271,7 @@ public class PlayTools {
         for source in topDylibs {
             let target = targetDirectory.appendingPathComponent(source.lastPathComponent)
             try fm.copyItem(at: source, to: target)
-            clearExtendedAttributes(at: target)
+            Shell.clearExtendedAttributes(at: target)
             try target.fixExecutable()
             try signMacho(target)
         }
@@ -1319,25 +1279,16 @@ public class PlayTools {
         for manifest in topManifests {
             let target = targetDirectory.appendingPathComponent(manifest.lastPathComponent)
             try fm.copyItem(at: manifest, to: target)
-            clearExtendedAttributes(at: target)
+            Shell.clearExtendedAttributes(at: target)
         }
 
         for dir in pluginDirs {
             let target = targetDirectory.appendingPathComponent(dir.lastPathComponent, isDirectory: true)
             try fm.copyItem(at: dir, to: target)
-            clearExtendedAttributes(at: target)
-            if let enumerator = fm.enumerator(
-                at: target,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ) {
-                for case let item as URL in enumerator {
-                    let itemIsDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                    if !itemIsDir && item.pathExtension == "dylib" {
-                        try item.fixExecutable()
-                        try signMacho(item)
-                    }
-                }
+            Shell.clearExtendedAttributes(at: target)
+            for item in enumerateRelativeFiles(in: target) where item.url.pathExtension == "dylib" {
+                try item.url.fixExecutable()
+                try signMacho(item.url)
             }
         }
 
@@ -1367,36 +1318,30 @@ public class PlayTools {
         return true
     }
 
-    private static func collectExpectedPluginSourceFiles(
-        topDylibs: [URL],
-        topManifests: [URL],
-        pluginDirs: [URL]
-    ) -> [(relativePath: String, sourceURL: URL)] {
-        let fm = FileManager.default
-        var results: [(relativePath: String, sourceURL: URL)] = []
-        for source in topDylibs + topManifests {
-            results.append((relativePath: source.lastPathComponent, sourceURL: source))
+    private struct PluginSyncLayout {
+        let topDylibs: [URL]
+        let topManifests: [URL]
+        let pluginDirs: [URL]
+
+        var expectedNames: Set<String> {
+            Set(
+                topDylibs.map(\.lastPathComponent)
+                    + topManifests.map(\.lastPathComponent)
+                    + pluginDirs.map(\.lastPathComponent)
+            )
         }
-        for dir in pluginDirs {
+    }
+
+    private static func collectExpectedPluginSourceFiles(
+        layout: PluginSyncLayout
+    ) -> [(relativePath: String, sourceURL: URL)] {
+        var results = (layout.topDylibs + layout.topManifests).map {
+            (relativePath: $0.lastPathComponent, sourceURL: $0)
+        }
+        for dir in layout.pluginDirs {
             let dirName = dir.lastPathComponent
-            let basePath = dir.standardizedFileURL.path
-            if let enumerator = fm.enumerator(
-                at: dir,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ) {
-                for case let item as URL in enumerator {
-                    let itemIsDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                    if itemIsDir { continue }
-                    let fullPath = item.standardizedFileURL.path
-                    let subRel: String
-                    if fullPath.hasPrefix(basePath + "/") {
-                        subRel = String(fullPath.dropFirst(basePath.count + 1))
-                    } else {
-                        subRel = item.lastPathComponent
-                    }
-                    results.append((relativePath: "\(dirName)/\(subRel)", sourceURL: item))
-                }
+            for item in enumerateRelativeFiles(in: dir) {
+                results.append((relativePath: "\(dirName)/\(item.relativePath)", sourceURL: item.url))
             }
         }
         return results.sorted { $0.relativePath < $1.relativePath }
@@ -1404,43 +1349,19 @@ public class PlayTools {
 
     private static func targetLayoutMatches(
         targetDirectory: URL,
-        topDylibs: [URL],
-        topManifests: [URL],
-        pluginDirs: [URL],
+        layout: PluginSyncLayout,
         expectedRelPaths: [String]
     ) -> UserPluginsSyncManifest? {
-        let fm = FileManager.default
-        guard let existingEntries = try? fm.contentsOfDirectory(
+        guard let existingEntries = try? FileManager.default.contentsOfDirectory(
             at: targetDirectory,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
-        ) else {
+        ),
+            layout.expectedNames == Set(existingEntries.map(\.lastPathComponent)) else {
             return nil
         }
-        let expectedNames = Set(
-            topDylibs.map(\.lastPathComponent)
-                + topManifests.map(\.lastPathComponent)
-                + pluginDirs.map(\.lastPathComponent)
-        )
-        let existingNames = Set(existingEntries.map(\.lastPathComponent))
-        guard expectedNames == existingNames else { return nil }
 
-        var existingRelPaths = Set<String>()
-        let targetBase = targetDirectory.standardizedFileURL.path
-        if let enumerator = fm.enumerator(
-            at: targetDirectory,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            for case let item as URL in enumerator {
-                let itemIsDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                if itemIsDir { continue }
-                let fullPath = item.standardizedFileURL.path
-                if fullPath.hasPrefix(targetBase + "/") {
-                    existingRelPaths.insert(String(fullPath.dropFirst(targetBase.count + 1)))
-                }
-            }
-        }
+        let existingRelPaths = Set(enumerateRelativeFiles(in: targetDirectory).map(\.relativePath))
         guard existingRelPaths == Set(expectedRelPaths) else {
             return nil
         }
@@ -1455,63 +1376,15 @@ public class PlayTools {
         return saved
     }
 
-    private static func directoryTreeMatchesStatFastPath(
+    private static func directoryTreeMatches<T>(
+        _ expectedSources: [T],
         targetDirectory: URL,
-        topDylibs: [URL],
-        topManifests: [URL],
-        pluginDirs: [URL],
-        expectedSources: [(relativePath: String, sourceURL: URL)]
+        saved: UserPluginsSyncManifest,
+        matches: (T, UserPluginsSyncEntry, URL) -> Bool
     ) -> Bool {
-        guard let saved = targetLayoutMatches(
-            targetDirectory: targetDirectory,
-            topDylibs: topDylibs,
-            topManifests: topManifests,
-            pluginDirs: pluginDirs,
-            expectedRelPaths: expectedSources.map(\.relativePath)
-        ) else {
-            return false
-        }
         for (expected, savedEntry) in zip(expectedSources, saved.entries) {
-            guard expected.relativePath == savedEntry.relativePath,
-                  let expectedSrcStat = savedEntry.sourceStat,
-                  let currentSrcStat = fileStamp(for: expected.sourceURL),
-                  currentSrcStat == expectedSrcStat else {
-                return false
-            }
-            let targetURL = targetDirectory.appendingPathComponent(expected.relativePath)
-            guard let currentTargetStat = fileStamp(for: targetURL),
-                  currentTargetStat == savedEntry.targetStat else {
-                return false
-            }
-        }
-        return true
-    }
-
-    private static func directoryTreeMatchesExpected(
-        targetDirectory: URL,
-        topDylibs: [URL],
-        topManifests: [URL],
-        pluginDirs: [URL],
-        expectedSources: [(relativePath: String, sourceSHA256: String)]
-    ) -> Bool {
-        guard let saved = targetLayoutMatches(
-            targetDirectory: targetDirectory,
-            topDylibs: topDylibs,
-            topManifests: topManifests,
-            pluginDirs: pluginDirs,
-            expectedRelPaths: expectedSources.map(\.relativePath)
-        ) else {
-            return false
-        }
-
-        for (expected, savedEntry) in zip(expectedSources, saved.entries) {
-            guard expected.relativePath == savedEntry.relativePath,
-                  expected.sourceSHA256 == savedEntry.sourceSHA256 else {
-                return false
-            }
-            let targetURL = targetDirectory.appendingPathComponent(expected.relativePath)
-            guard let currentStat = fileStamp(for: targetURL),
-                  currentStat == savedEntry.targetStat else {
+            let targetURL = targetDirectory.appendingPathComponent(savedEntry.relativePath)
+            if !matches(expected, savedEntry, targetURL) {
                 return false
             }
         }
@@ -1522,15 +1395,11 @@ public class PlayTools {
         do {
             return try Shell.run("/usr/bin/codesign", "-d", "--entitlements", "-", "--xml", exec.path)
         } catch {
-            if error.localizedDescription.contains("Document is empty") {
-                // Empty entitlements
+            let message = error.localizedDescription
+            if message.contains("Document is empty") || message.contains("code object is not signed at all") {
                 return ""
-            } else if error.localizedDescription.contains("code object is not signed at all") {
-                // IPA not signed
-                return ""
-            } else {
-                throw error
             }
+            throw error
         }
     }
 }

@@ -51,10 +51,6 @@ public struct MCPRPCError: Equatable, Sendable, Codable, Error {
         MCPRPCError(code: -32_700, message: msg)
     }
 
-    public static func invalidRequest(_ msg: String) -> MCPRPCError {
-        MCPRPCError(code: -32_600, message: msg)
-    }
-
     public static func methodNotFound(_ method: String) -> MCPRPCError {
         MCPRPCError(code: -32_601, message: "Method not found: \(method)")
     }

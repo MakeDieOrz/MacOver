@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import PlayCoverCore
 
 public enum LumineWireError: Error, LocalizedError, Equatable, Sendable {
     case securityPolicy(LumineSecurityError)
@@ -82,12 +83,6 @@ public actor LumineWireClient {
         self.secretStore = secretStore
         self.consentStore = consentStore
         self.overrideBearerToken = overrideBearerToken
-    }
-
-    public func setBearerToken(_ token: String?) {
-        self.overrideBearerToken = token
-        self.cachedSecretToken = nil
-        self.didLoadSecretToken = false
     }
 
     public func health() async throws -> LumineHealthResponse {
@@ -178,13 +173,8 @@ public actor LumineWireClient {
         pinnedSystemPromptSHA256 = nil
     }
 
-    public var currentPinnedPromptSHA256: String? {
-        pinnedSystemPromptSHA256
-    }
-
     public static func sha256Hex(_ string: String) -> String {
-        let digest = SHA256.hash(data: Data(string.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        POSIXFileIO.sha256Hex(string)
     }
 
     private func resolvedBearerToken() -> String? {
@@ -317,6 +307,14 @@ public actor LumineWireClient {
             throw LumineWireError.transportError("socket(AF_UNIX) failed: errno=\(errno)")
         }
         defer { _ = Darwin.close(fd) }
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_NOSIGPIPE,
+            &noSigPipe,
+            socklen_t(MemoryLayout<Int32>.size)
+        )
 
         var timeout = timeval(tv_sec: 15, tv_usec: 0)
         _ = withUnsafePointer(to: &timeout) { ptr in
@@ -365,7 +363,11 @@ public actor LumineWireClient {
         }
         let headerData = Data((headers.joined(separator: "\r\n") + "\r\n\r\n").utf8)
 
-        try writeAllParts(fd: fd, header: headerData, body: body)
+        do {
+            try POSIXFileIO.writevAll(fd: fd, header: headerData, body: body)
+        } catch {
+            throw LumineWireError.transportError("writev() failed: \(error.localizedDescription)")
+        }
 
         var responseData = Data()
         responseData.reserveCapacity(16_384)
@@ -388,74 +390,6 @@ public actor LumineWireClient {
         }
 
         return try parseRawHTTPResponse(responseData)
-    }
-
-    private static func writeAllParts(fd: Int32, header: Data, body: Data) throws {
-        if body.isEmpty {
-            try writeAll(fd: fd, data: header)
-            return
-        }
-        try header.withUnsafeBytes { hRaw in
-            try body.withUnsafeBytes { bRaw in
-                guard let hBase = hRaw.baseAddress, let bBase = bRaw.baseAddress else { return }
-                var hOffset = 0
-                var bOffset = 0
-                while hOffset < header.count || bOffset < body.count {
-                    var vectors: (iovec, iovec) = (iovec(), iovec())
-                    var iovCount: Int32 = 0
-                    if hOffset < header.count {
-                        vectors.0 = iovec(
-                            iov_base: UnsafeMutableRawPointer(mutating: hBase.advanced(by: hOffset)),
-                            iov_len: header.count - hOffset
-                        )
-                        vectors.1 = iovec(
-                            iov_base: UnsafeMutableRawPointer(mutating: bBase.advanced(by: bOffset)),
-                            iov_len: body.count - bOffset
-                        )
-                        iovCount = 2
-                    } else {
-                        vectors.0 = iovec(
-                            iov_base: UnsafeMutableRawPointer(mutating: bBase.advanced(by: bOffset)),
-                            iov_len: body.count - bOffset
-                        )
-                        iovCount = 1
-                    }
-                    let written = withUnsafeMutablePointer(to: &vectors) { tuplePtr in
-                        tuplePtr.withMemoryRebound(to: iovec.self, capacity: 2) { iovPtr in
-                            Darwin.writev(fd, iovPtr, iovCount)
-                        }
-                    }
-                    if written < 0 {
-                        if errno == EINTR { continue }
-                        throw LumineWireError.transportError("writev() failed: errno=\(errno)")
-                    }
-                    var remaining = written
-                    if hOffset < header.count {
-                        let hTake = min(remaining, header.count - hOffset)
-                        hOffset += hTake
-                        remaining -= hTake
-                    }
-                    if remaining > 0 {
-                        bOffset += remaining
-                    }
-                }
-            }
-        }
-    }
-
-    private static func writeAll(fd: Int32, data: Data) throws {
-        var written = 0
-        try data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            while written < data.count {
-                let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    throw LumineWireError.transportError("write() failed: errno=\(errno)")
-                }
-                written += Int(n)
-            }
-        }
     }
 
     private static func parseRawHTTPResponse(_ data: Data) throws -> (Int, Data) {
@@ -492,7 +426,7 @@ public actor LumineWireClient {
         return (statusCode, bodySlice)
     }
 
-    private static func decodeChunkedBody(_ data: Data) throws -> Data {
+    static func decodeChunkedBody(_ data: Data) throws -> Data {
         var result = Data()
         var index = data.startIndex
         let crlf = Data("\r\n".utf8)
@@ -502,9 +436,12 @@ public actor LumineWireClient {
                 throw LumineWireError.invalidResponse("Truncated HTTP chunked header")
             }
             let sizeLine = String(data: data[index..<lineRange.lowerBound], encoding: .utf8)?
-                .split(separator: ";").first?
+                .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard let chunkSize = Int(sizeLine, radix: 16) else {
+            guard !sizeLine.isEmpty,
+                  sizeLine.allSatisfy(\.isHexDigit),
+                  let chunkSize = Int(sizeLine, radix: 16),
+                  chunkSize >= 0 else {
                 throw LumineWireError.invalidResponse("Invalid chunk size: \(sizeLine)")
             }
             index = lineRange.upperBound

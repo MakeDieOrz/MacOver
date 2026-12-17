@@ -204,6 +204,20 @@ public struct NetworkRewriteEngine: Sendable {
         return matched
     }
 
+    private static func makeMutation(
+        rule: NetworkRewriteRule,
+        phase: String,
+        summary: String
+    ) -> MITMMutationRecord {
+        MITMMutationRecord(
+            ruleID: rule.id,
+            ruleName: rule.name,
+            phase: phase,
+            actionType: rule.action.actionTypeTag,
+            summary: summary
+        )
+    }
+
     // swiftlint:disable:next function_parameter_count
     public func planRequest(
         method: String,
@@ -214,31 +228,24 @@ public struct NetworkRewriteEngine: Sendable {
         headers: [(name: String, value: String)],
         existingHeaderMap: [String: String]? = nil
     ) -> RewriteRequestPlan {
-        guard !requestCompiledRules.isEmpty else {
-            return RewriteRequestPlan(
-                requestHeaders: headers,
-                requestHeaderMap: existingHeaderMap ?? Self.headerMap(from: headers)
+        let matches = requestCompiledRules.isEmpty
+            ? []
+            : matchingRules(
+                in: requestCompiledRules,
+                method: method,
+                host: host,
+                urlString: urlString,
+                statusCode: nil
             )
-        }
-        let matches = matchingRules(
-            in: requestCompiledRules,
-            method: method,
-            host: host,
-            urlString: urlString,
-            statusCode: nil
-        )
-        guard !matches.isEmpty else {
-            return RewriteRequestPlan(
-                requestHeaders: headers,
-                requestHeaderMap: existingHeaderMap ?? Self.headerMap(from: headers)
-            )
-        }
         let initialHeaderMap = existingHeaderMap ?? Self.headerMap(from: headers)
-        var workingHeaders = headers
         var plan = RewriteRequestPlan(
             requestHeaders: headers,
             requestHeaderMap: initialHeaderMap
         )
+        guard !matches.isEmpty else {
+            return plan
+        }
+        var workingHeaders = headers
 
         for rule in matches {
             switch rule.action {
@@ -246,13 +253,9 @@ public struct NetworkRewriteEngine: Sendable {
                 let clamped = max(0, min(milliseconds, 30_000))
                 if clamped > 0 {
                     plan.totalDelayMs = min(30_000, plan.totalDelayMs + clamped)
-                    plan.mutations.append(MITMMutationRecord(
-                        ruleID: rule.id,
-                        ruleName: rule.name,
-                        phase: "request",
-                        actionType: rule.action.actionTypeTag,
-                        summary: "Delay +\(clamped) ms"
-                    ))
+                    plan.mutations.append(
+                        Self.makeMutation(rule: rule, phase: "request", summary: "Delay +\(clamped) ms")
+                    )
                 }
             case let .fault(kind):
                 if plan.fault == nil {
@@ -262,13 +265,7 @@ public struct NetworkRewriteEngine: Sendable {
                     case .dropConnection: label = "Drop connection"
                     case let .httpStatus(code): label = "Fault HTTP \(code)"
                     }
-                    plan.mutations.append(MITMMutationRecord(
-                        ruleID: rule.id,
-                        ruleName: rule.name,
-                        phase: "request",
-                        actionType: rule.action.actionTypeTag,
-                        summary: label
-                    ))
+                    plan.mutations.append(Self.makeMutation(rule: rule, phase: "request", summary: label))
                 }
             case let .mockResponse(statusCode, respHeaders, body, bodyIsBase64, delayMs):
                 if plan.mockResponse == nil {
@@ -289,13 +286,13 @@ public struct NetworkRewriteEngine: Sendable {
                         safeHeaders[trimmedKey] = Self.sanitizeHeaderValue(v)
                     }
                     plan.mockResponse = (statusCode, safeHeaders, bodyData, rule.id, rule.name)
-                    plan.mutations.append(MITMMutationRecord(
-                        ruleID: rule.id,
-                        ruleName: rule.name,
-                        phase: "request",
-                        actionType: rule.action.actionTypeTag,
-                        summary: "Mock HTTP \(statusCode) (\(bodyData.count) B)"
-                    ))
+                    plan.mutations.append(
+                        Self.makeMutation(
+                            rule: rule,
+                            phase: "request",
+                            summary: "Mock HTTP \(statusCode) (\(bodyData.count) B)"
+                        )
+                    )
                 }
             case let .redirect(targetURL, statusCode):
                 if plan.redirect == nil {
@@ -304,13 +301,9 @@ public struct NetworkRewriteEngine: Sendable {
                         continue
                     }
                     plan.redirect = (safeURL, statusCode, rule.id, rule.name)
-                    plan.mutations.append(MITMMutationRecord(
-                        ruleID: rule.id,
-                        ruleName: rule.name,
-                        phase: "request",
-                        actionType: rule.action.actionTypeTag,
-                        summary: "Redirect \(statusCode) -> \(safeURL)"
-                    ))
+                    plan.mutations.append(
+                        Self.makeMutation(rule: rule, phase: "request", summary: "Redirect \(statusCode) -> \(safeURL)")
+                    )
                 }
             case let .mapRemote(targetScheme, targetHost, targetPort, targetPathPrefix):
                 let rawScheme = targetScheme ?? scheme
@@ -321,33 +314,26 @@ public struct NetworkRewriteEngine: Sendable {
                 }
                 let cleanHost = targetHost.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cleanHost.isEmpty else { continue }
-                let nextScheme = !rawScheme.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? rawScheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    : scheme
+                let trimmedScheme = rawScheme.trimmingCharacters(in: .whitespacesAndNewlines)
+                let nextScheme = !trimmedScheme.isEmpty ? trimmedScheme.lowercased() : scheme
                 let nextPort = targetPort ?? (nextScheme == "https" ? 443 : 80)
                 let cleanPrefix = targetPathPrefix.map { Self.sanitizeHeaderValue($0) }
                 plan.mapRemoteTarget = (nextScheme, cleanHost, nextPort, cleanPrefix, rule.id, rule.name)
-                plan.mutations.append(MITMMutationRecord(
-                    ruleID: rule.id,
-                    ruleName: rule.name,
-                    phase: "request",
-                    actionType: rule.action.actionTypeTag,
-                    summary: "Map remote -> \(nextScheme)://\(cleanHost):\(nextPort)"
-                ))
+                plan.mutations.append(
+                    Self.makeMutation(
+                        rule: rule,
+                        phase: "request",
+                        summary: "Map remote -> \(nextScheme)://\(cleanHost):\(nextPort)"
+                    )
+                )
             case let .modifyHeaders(phase, set, remove) where phase == .request:
                 workingHeaders = Self.applyHeaderMutations(workingHeaders, set: set, remove: remove)
                 plan.headersModified = true
-                plan.mutations.append(MITMMutationRecord(
-                    ruleID: rule.id,
-                    ruleName: rule.name,
-                    phase: "request",
-                    actionType: rule.action.actionTypeTag,
-                    summary: "Headers +\(set.count)/-\(remove.count)"
-                ))
-            case let .replaceBody(phase, _, _, _) where phase == .request:
-                plan.needsRequestBodyBuffering = true
-                plan.requestBodyRules.append(rule)
-            case let .jsonPatchBody(phase, _) where phase == .request:
+                plan.mutations.append(
+                    Self.makeMutation(rule: rule, phase: "request", summary: "Headers +\(set.count)/-\(remove.count)")
+                )
+            case let .replaceBody(phase, _, _, _) where phase == .request,
+                 let .jsonPatchBody(phase, _) where phase == .request:
                 plan.needsRequestBodyBuffering = true
                 plan.requestBodyRules.append(rule)
             default:
@@ -432,16 +418,11 @@ public struct NetworkRewriteEngine: Sendable {
             case let .modifyHeaders(phase, set, remove) where phase == .response:
                 workingHeaders = Self.applyHeaderMutations(workingHeaders, set: set, remove: remove)
                 headersModified = true
-                mutations.append(MITMMutationRecord(
-                    ruleID: rule.id,
-                    ruleName: rule.name,
-                    phase: "response",
-                    actionType: rule.action.actionTypeTag,
-                    summary: "Headers +\(set.count)/-\(remove.count)"
-                ))
-            case let .replaceBody(phase, _, _, _) where phase == .response:
-                bodyRules.append(rule)
-            case let .jsonPatchBody(phase, _) where phase == .response:
+                mutations.append(
+                    Self.makeMutation(rule: rule, phase: "response", summary: "Headers +\(set.count)/-\(remove.count)")
+                )
+            case let .replaceBody(phase, _, _, _) where phase == .response,
+                 let .jsonPatchBody(phase, _) where phase == .response:
                 bodyRules.append(rule)
             default:
                 break
@@ -501,25 +482,17 @@ public struct NetworkRewriteEngine: Sendable {
                     text = updated
                     currentData = Data(text.utf8)
                     modified = true
-                    mutations.append(MITMMutationRecord(
-                        ruleID: rule.id,
-                        ruleName: rule.name,
-                        phase: phase.rawValue,
-                        actionType: rule.action.actionTypeTag,
-                        summary: "Body replace '\(find)'"
-                    ))
+                    mutations.append(
+                        Self.makeMutation(rule: rule, phase: phase.rawValue, summary: "Body replace '\(find)'")
+                    )
                 }
             case let .jsonPatchBody(rPhase, ops) where rPhase == phase:
                 if let patched = Self.applyJSONPatch(operations: ops, to: currentData), patched != currentData {
                     currentData = patched
                     modified = true
-                    mutations.append(MITMMutationRecord(
-                        ruleID: rule.id,
-                        ruleName: rule.name,
-                        phase: phase.rawValue,
-                        actionType: rule.action.actionTypeTag,
-                        summary: "JSON patch (\(ops.count) ops)"
-                    ))
+                    mutations.append(
+                        Self.makeMutation(rule: rule, phase: phase.rawValue, summary: "JSON patch (\(ops.count) ops)")
+                    )
                 }
             default:
                 break
@@ -572,13 +545,12 @@ public struct NetworkRewriteEngine: Sendable {
 
         func isQuantifierAt(_ idx: Int) -> Int? {
             guard idx < chars.count else { return nil }
+            func consumeModifier(at pos: Int) -> Int {
+                (pos < chars.count && (chars[pos] == "?" || chars[pos] == "+")) ? (pos + 1) : pos
+            }
             let ch = chars[idx]
             if ch == "*" || ch == "+" || ch == "?" {
-                var end = idx + 1
-                if end < chars.count && (chars[end] == "?" || chars[end] == "+") {
-                    end += 1
-                }
-                return end
+                return consumeModifier(at: idx + 1)
             }
             if ch == "{" {
                 var j = idx + 1
@@ -595,22 +567,22 @@ public struct NetworkRewriteEngine: Sendable {
                     }
                 }
                 guard j < chars.count, chars[j] == "}" else { return nil }
-                var end = j + 1
-                if end < chars.count && (chars[end] == "?" || chars[end] == "+") {
-                    end += 1
-                }
-                return end
+                return consumeModifier(at: j + 1)
             }
             return nil
+        }
+
+        func setAtom(quantifiable: Bool) {
+            lastTokenWasQuantifiable = quantifiable
+            lastTokenWasGroup = false
+            poppedGroupFrame = nil
         }
 
         while i < chars.count {
             let ch = chars[i]
             if ch == "\\" {
                 i += 2
-                lastTokenWasQuantifiable = true
-                lastTokenWasGroup = false
-                poppedGroupFrame = nil
+                setAtom(quantifiable: true)
                 continue
             }
             if ch == "[" {
@@ -618,17 +590,11 @@ public struct NetworkRewriteEngine: Sendable {
                 if i < chars.count && chars[i] == "^" { i += 1 }
                 if i < chars.count && chars[i] == "]" { i += 1 }
                 while i < chars.count && chars[i] != "]" {
-                    if chars[i] == "\\" {
-                        i += 2
-                    } else {
-                        i += 1
-                    }
+                    i += (chars[i] == "\\") ? 2 : 1
                 }
                 guard i < chars.count else { return false }
                 i += 1
-                lastTokenWasQuantifiable = true
-                lastTokenWasGroup = false
-                poppedGroupFrame = nil
+                setAtom(quantifiable: true)
                 continue
             }
             if ch == "(" {
@@ -637,9 +603,7 @@ public struct NetworkRewriteEngine: Sendable {
                 }
                 stack.append(GroupFrame())
                 i += 1
-                lastTokenWasQuantifiable = false
-                lastTokenWasGroup = false
-                poppedGroupFrame = nil
+                setAtom(quantifiable: false)
                 continue
             }
             if ch == ")" {
@@ -656,9 +620,7 @@ public struct NetworkRewriteEngine: Sendable {
             }
             if ch == "|" {
                 stack[stack.count - 1].hasAlternation = true
-                lastTokenWasQuantifiable = false
-                lastTokenWasGroup = false
-                poppedGroupFrame = nil
+                setAtom(quantifiable: false)
                 i += 1
                 continue
             }
@@ -674,15 +636,11 @@ public struct NetworkRewriteEngine: Sendable {
                     stack[stack.count - 1].hasQuantifier = true
                     stack[stack.count - 1].hasRepeatingSubexpr = true
                 }
-                lastTokenWasQuantifiable = false
-                lastTokenWasGroup = false
-                poppedGroupFrame = nil
+                setAtom(quantifiable: false)
                 i = quantEnd
                 continue
             }
-            lastTokenWasQuantifiable = ch != "^" && ch != "$"
-            lastTokenWasGroup = false
-            poppedGroupFrame = nil
+            setAtom(quantifiable: ch != "^" && ch != "$")
             i += 1
         }
         return stack.count == 1
@@ -803,11 +761,11 @@ public struct NetworkRewriteEngine: Sendable {
             switch op.op {
             case .set:
                 let replacementValue = parsePatchValue(op.valueJSON)
-                if setJSONValue(replacementValue, at: segments[...], in: &root) {
+                if mutateJSONValue(.set(replacementValue), at: segments[...], in: &root) {
                     changed = true
                 }
             case .remove:
-                if removeJSONValue(at: segments[...], in: &root) {
+                if mutateJSONValue(.remove, at: segments[...], in: &root) {
                     changed = true
                 }
             }
@@ -858,76 +816,70 @@ public struct NetworkRewriteEngine: Sendable {
         return segments
     }
 
-    private static func setJSONValue(
-        _ value: Any,
+    private enum JSONPatchAction {
+        case set(Any)
+        case remove
+    }
+
+    private static func mutateJSONValue(
+        _ action: JSONPatchAction,
         at path: ArraySlice<JSONPathSegment>,
         in current: inout Any
     ) -> Bool {
         guard let head = path.first else {
-            current = value
-            return true
+            if case let .set(value) = action {
+                current = value
+                return true
+            }
+            return false
         }
         let tail = path.dropFirst()
         switch head {
         case let .key(k):
             guard var dict = current as? [String: Any] else { return false }
             if tail.isEmpty {
-                dict[k] = value
-                current = dict
-                return true
+                switch action {
+                case let .set(value):
+                    dict[k] = value
+                    current = dict
+                    return true
+                case .remove:
+                    let removed = dict.removeValue(forKey: k) != nil
+                    current = dict
+                    return removed
+                }
             }
-            var child = dict[k] ?? (isNextIndex(tail.first) ? [Any]() : [String: Any]())
-            guard setJSONValue(value, at: tail, in: &child) else { return false }
+            var child: Any
+            if let existing = dict[k] {
+                child = existing
+            } else if case .set = action {
+                if case .index? = tail.first {
+                    child = [Any]()
+                } else {
+                    child = [String: Any]()
+                }
+            } else {
+                return false
+            }
+            guard mutateJSONValue(action, at: tail, in: &child) else { return false }
             dict[k] = child
             current = dict
             return true
         case let .index(idx):
             guard var arr = current as? [Any], idx >= 0, idx < arr.count else { return false }
             if tail.isEmpty {
-                arr[idx] = value
+                switch action {
+                case let .set(value): arr[idx] = value
+                case .remove: arr.remove(at: idx)
+                }
                 current = arr
                 return true
             }
             var child = arr[idx]
-            guard setJSONValue(value, at: tail, in: &child) else { return false }
+            guard mutateJSONValue(action, at: tail, in: &child) else { return false }
             arr[idx] = child
             current = arr
             return true
         }
-    }
-
-    private static func removeJSONValue(at path: ArraySlice<JSONPathSegment>, in current: inout Any) -> Bool {
-        guard let head = path.first else { return false }
-        let tail = path.dropFirst()
-        switch head {
-        case let .key(k):
-            guard var dict = current as? [String: Any] else { return false }
-            if tail.isEmpty {
-                let removed = dict.removeValue(forKey: k) != nil
-                current = dict
-                return removed
-            }
-            guard var child = dict[k], removeJSONValue(at: tail, in: &child) else { return false }
-            dict[k] = child
-            current = dict
-            return true
-        case let .index(idx):
-            guard var arr = current as? [Any], idx >= 0, idx < arr.count else { return false }
-            if tail.isEmpty {
-                arr.remove(at: idx)
-                current = arr
-                return true
-            }
-            var child = arr[idx]
-            guard removeJSONValue(at: tail, in: &child) else { return false }
-            arr[idx] = child
-            current = arr
-            return true
-        }
-    }
-
-    private static func isNextIndex(_ segment: JSONPathSegment?) -> Bool {
-        if case .index = segment { return true }
-        return false
     }
 }

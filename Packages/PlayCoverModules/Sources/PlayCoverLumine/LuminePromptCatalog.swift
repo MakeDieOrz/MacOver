@@ -67,10 +67,6 @@ public struct LumineGamePromptTemplate: Identifiable, Codable, Sendable, Equatab
     public let bundleIDPrefixes: [String]
     public let canonicalBody: String
 
-    public var canonicalSHA256: String {
-        LumineSystemPromptSession.sha256Hex(canonicalBody)
-    }
-
     public init(
         id: String,
         displayName: String,

@@ -750,10 +750,6 @@ public final class UITreeRevisionStore: Sendable {
         }.first
     }
 
-    public func rawNodeID(forScopeRef ref: String, bundleID: String) -> String? {
-        scopeNode(forRef: ref, bundleID: bundleID)?.rawID
-    }
-
     public func semanticKey(forScopeRef ref: String, bundleID: String) -> String? {
         scopeNode(forRef: ref, bundleID: bundleID)?.semanticKey
     }

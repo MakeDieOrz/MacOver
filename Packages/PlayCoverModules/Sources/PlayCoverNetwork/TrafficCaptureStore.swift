@@ -1,4 +1,5 @@
 import Foundation
+import PlayCoverCore
 import Synchronization
 
 public struct NetworkTrafficCountersSnapshot: Codable, Equatable, Sendable {
@@ -57,36 +58,6 @@ public final class TrafficCaptureStore: Sendable {
     public let maxBodyBytes: Int
     public let maxTotalBodyBytes: Int
 
-    private struct WebSocketFrameRing {
-        private var frames: [MITMWebSocketFrame] = []
-        private var writeIndex: Int = 0
-        private let capacity: Int
-
-        init(capacity: Int) {
-            self.capacity = max(1, capacity)
-        }
-
-        mutating func append(_ frame: MITMWebSocketFrame) {
-            if frames.count < capacity {
-                frames.append(frame)
-            } else {
-                frames[writeIndex] = frame
-                writeIndex = (writeIndex + 1) % capacity
-            }
-        }
-
-        func chronologicalFrames() -> [MITMWebSocketFrame] {
-            guard frames.count == capacity, writeIndex > 0 else {
-                return frames
-            }
-            var result: [MITMWebSocketFrame] = []
-            result.reserveCapacity(frames.count)
-            result.append(contentsOf: frames[writeIndex...])
-            result.append(contentsOf: frames[..<writeIndex])
-            return result
-        }
-    }
-
     private struct Storage {
         var entries: [MITMCaptureEntry] = []
         var headIndex: Int = 0
@@ -94,7 +65,8 @@ public final class TrafficCaptureStore: Sendable {
         var totalBodyBytes: Int = 0
         var entryByID: [UUID: MITMCaptureEntry] = [:]
         var hostCounts: [String: Int] = [:]
-        var webSocketFrames: [UUID: WebSocketFrameRing] = [:]
+        var webSocketFrames: [UUID: RingBuffer<MITMWebSocketFrame>] = [:]
+        var webSocketOrder: [UUID] = []
         var observers: [UUID: @Sendable (MITMCaptureSnapshot) -> Void] = [:]
         var observerOrder: [UUID] = []
         var pendingDebounceItem: DispatchWorkItem?
@@ -277,7 +249,9 @@ public final class TrafficCaptureStore: Sendable {
                 state.headIndex += 1
                 state.bodyEvictIndex = max(state.headIndex, state.bodyEvictIndex)
                 state.totalBodyBytes = max(0, state.totalBodyBytes - Self.entryBodyBytes(evicted))
-                state.webSocketFrames.removeValue(forKey: evicted.id)
+                if state.webSocketFrames.removeValue(forKey: evicted.id) != nil {
+                    state.webSocketOrder.removeAll { $0 == evicted.id }
+                }
                 state.entryByID.removeValue(forKey: evicted.id)
                 if !evicted.host.isEmpty, let prev = state.hostCounts[evicted.host] {
                     if prev <= 1 {
@@ -323,14 +297,23 @@ public final class TrafficCaptureStore: Sendable {
     public func appendWebSocketFrame(_ frame: MITMWebSocketFrame, for entryID: UUID) {
         _ = wsFrameCountAtomic.add(1, ordering: .relaxed)
         storage.withLock { state in
-            var ring = state.webSocketFrames[entryID] ?? WebSocketFrameRing(capacity: Self.maxFramesPerSocket)
+            if state.webSocketFrames[entryID] == nil {
+                let socketCap = max(maxEntries, 64)
+                while state.webSocketFrames.count >= socketCap, !state.webSocketOrder.isEmpty {
+                    let evictedID = state.webSocketOrder.removeFirst()
+                    state.webSocketFrames.removeValue(forKey: evictedID)
+                }
+                state.webSocketOrder.append(entryID)
+            }
+            var ring = state.webSocketFrames[entryID]
+                ?? RingBuffer<MITMWebSocketFrame>(capacity: Self.maxFramesPerSocket)
             ring.append(frame)
             state.webSocketFrames[entryID] = ring
         }
     }
 
     public func webSocketFrames(for entryID: UUID) -> [MITMWebSocketFrame] {
-        storage.withLock { $0.webSocketFrames[entryID]?.chronologicalFrames() ?? [] }
+        storage.withLock { $0.webSocketFrames[entryID]?.orderedElements() ?? [] }
     }
 
     private func scheduleFlushLocked(_ state: inout Storage) {
@@ -388,6 +371,7 @@ public final class TrafficCaptureStore: Sendable {
             state.entryByID.removeAll(keepingCapacity: true)
             state.hostCounts.removeAll(keepingCapacity: true)
             state.webSocketFrames.removeAll(keepingCapacity: true)
+            state.webSocketOrder.removeAll(keepingCapacity: true)
             let rev = revisionAtomic.add(1, ordering: .relaxed).newValue
             return (MITMCaptureSnapshot(entries: [], revision: rev), Array(state.observers.values))
         }

@@ -57,6 +57,11 @@ public protocol MCVPhoneDaemonControlling: Sendable {
     func healthStatus() async throws -> MCVPhoneHealthStatus
     func health() async throws -> Bool
     func methodsList() async throws -> Set<String>
+    func rpc(
+        method: String,
+        params: [String: MCJSONValue]?,
+        timeoutInterval: TimeInterval?
+    ) async throws -> MCJSONValue
     func rpc(method: String, params: [String: MCJSONValue]?) async throws -> MCJSONValue
     func appsList(filter: String?) async throws -> [MCGuestAppInfo]
     func appsRefresh(directory: String?) async throws -> MCJSONValue
@@ -82,8 +87,128 @@ public protocol MCVPhoneDaemonControlling: Sendable {
 }
 
 public extension MCVPhoneDaemonControlling {
+    func rpc(method: String, params: [String: MCJSONValue]? = nil) async throws -> MCJSONValue {
+        try await rpc(method: method, params: params, timeoutInterval: nil)
+    }
+
+    func health() async throws -> Bool {
+        try await healthStatus().status.lowercased() == "ok"
+    }
+
+    func methodsList() async throws -> Set<String> {
+        let result = try await rpc(method: "methods.list", params: nil, timeoutInterval: 15)
+        let items = result.arrayValue
+            ?? result.objectValue?["methods"]?.arrayValue
+            ?? []
+        var names = Set<String>()
+        for item in items {
+            if let methodName = item.stringValue {
+                names.insert(methodName)
+            } else if let objName = item.objectValue?["name"]?.stringValue {
+                names.insert(objName)
+            }
+        }
+        return names
+    }
+
     func appsList() async throws -> [MCGuestAppInfo] {
         try await appsList(filter: nil)
+    }
+
+    func appsList(filter: String? = nil) async throws -> [MCGuestAppInfo] {
+        var params: [String: MCJSONValue]?
+        if let filter, !filter.isEmpty {
+            params = ["filter": .string(filter)]
+        }
+        let result = try await rpc(method: "apps.list", params: params)
+        let items = result.arrayValue
+            ?? result.objectValue?["apps"]?.arrayValue
+            ?? []
+        return items.compactMap { item -> MCGuestAppInfo? in
+            guard let object = item.objectValue else { return nil }
+            let bundleID = object["bundle_id"]?.stringValue
+                ?? object["bundleIdentifier"]?.stringValue
+                ?? object["identifier"]?.stringValue
+            guard let bundleID, !bundleID.isEmpty else { return nil }
+            let name = object["name"]?.stringValue
+                ?? object["displayName"]?.stringValue
+                ?? bundleID
+            let version = object["version"]?.stringValue
+            let appType = object["type"]?.stringValue ?? object["appType"]?.stringValue
+            return MCGuestAppInfo(
+                bundleIdentifier: bundleID,
+                name: name,
+                version: version,
+                appType: appType
+            )
+        }
+    }
+
+    func appsRefresh(directory: String? = nil) async throws -> MCJSONValue {
+        if let directory, !directory.isEmpty {
+            return try await rpc(
+                method: "apps.refresh",
+                params: ["directory": .string(directory)],
+                timeoutInterval: 180
+            )
+        }
+        do {
+            return try await rpc(method: "apps.refresh", params: nil, timeoutInterval: 180)
+        } catch let MCRuntimeError.daemonUnavailable(reason)
+            where reason.contains("No bootstrap environment was found") {
+            return try await rpc(
+                method: "apps.refresh",
+                params: ["directory": .string("/Applications")],
+                timeoutInterval: 180
+            )
+        }
+    }
+
+    func appInstall(localIPAURL: URL) async throws -> MCJSONValue {
+        let sanitizedName = MCHTTPVPhoneDaemonClient.sanitizeGuestIPAFilename(localIPAURL.lastPathComponent)
+        let guestTempPath = "/private/var/tmp/macover-\(UUID().uuidString)-\(sanitizedName)"
+        try await uploadFile(localURL: localIPAURL, guestPath: guestTempPath, mode: nil)
+        do {
+            return try await rpc(
+                method: "apps.install",
+                params: ["path": .string(guestTempPath)],
+                timeoutInterval: 600
+            )
+        } catch {
+            _ = try? await rpc(
+                method: "files.delete",
+                params: ["path": .string(guestTempPath)],
+                timeoutInterval: 10
+            )
+            throw error
+        }
+    }
+
+    func appLaunch(bundleID: String) async throws {
+        _ = try await rpc(method: "apps.launch", params: ["bundle_id": .string(bundleID)])
+    }
+
+    func appTerminate(bundleID: String) async throws {
+        _ = try await rpc(method: "apps.terminate", params: ["bundle_id": .string(bundleID)])
+    }
+
+    func appUninstall(bundleID: String) async throws -> MCJSONValue {
+        try await rpc(
+            method: "apps.uninstall",
+            params: [
+                "bundle_id": .string(bundleID),
+                "force": .bool(true)
+            ],
+            timeoutInterval: 120
+        )
+    }
+
+    func appInfo(bundleID: String) async throws -> MCJSONValue {
+        try await rpc(method: "apps.info", params: ["bundle_id": .string(bundleID)])
+    }
+
+    func foregroundApp() async throws -> MCJSONValue {
+        try await rpc(method: "apps.foreground", params: nil)
     }
 
     func uploadFile(localURL: URL, guestPath: String) async throws {
@@ -101,8 +226,134 @@ public extension MCVPhoneDaemonControlling {
         )
     }
 
+    func spawnProcess(
+        executable: String,
+        arguments: [String],
+        timeoutMs: Int? = nil
+    ) async throws -> MCJSONValue {
+        let normalizedExec = URL(fileURLWithPath: executable).lastPathComponent
+        guard MCHTTPVPhoneDaemonClient.allowedSpawnExecutables.contains(normalizedExec) else {
+            let allowed = MCHTTPVPhoneDaemonClient.allowedSpawnExecutables.sorted().joined(separator: ", ")
+            throw MCRuntimeError.invalidArguments(
+                "vphoned processes.spawn only allows [\(allowed)], not '\(executable)'."
+            )
+        }
+        var params: [String: MCJSONValue] = [
+            "executable": .string(normalizedExec),
+            "arguments": .array(arguments.map { .string($0) })
+        ]
+        if let timeoutMs {
+            let clamped = max(100, min(timeoutMs, 10_000))
+            params["timeout_ms"] = .integer(Int64(clamped))
+        }
+        return try await rpc(method: "processes.spawn", params: params)
+    }
+
+    func evalScript(source: String, timeoutMs: Int? = nil) async throws -> MCJSONValue {
+        var params: [String: MCJSONValue] = ["source": .string(source)]
+        var rpcTimeout: TimeInterval?
+        if let timeoutMs {
+            let clamped = max(1_000, min(timeoutMs, 600_000))
+            params["timeout_ms"] = .integer(Int64(clamped))
+            rpcTimeout = TimeInterval(clamped) / 1000.0 + 30
+        }
+        return try await rpc(method: "script.eval", params: params, timeoutInterval: rpcTimeout)
+    }
+
+    func settingGet(domain: String, key: String? = nil) async throws -> MCJSONValue {
+        var params: [String: MCJSONValue] = ["domain": .string(domain)]
+        if let key, !key.isEmpty {
+            params["key"] = .string(key)
+        }
+        return try await rpc(method: "settings.get", params: params)
+    }
+
+    func settingSet(
+        domain: String,
+        key: String,
+        value: MCJSONValue,
+        type: String? = nil
+    ) async throws -> MCJSONValue {
+        var params: [String: MCJSONValue] = [
+            "domain": .string(domain),
+            "key": .string(key),
+            "value": value
+        ]
+        if let type, !type.isEmpty {
+            params["type"] = .string(type)
+        }
+        return try await rpc(method: "settings.set", params: params)
+    }
+
+    func settingDelete(domain: String, key: String) async throws -> MCJSONValue {
+        try await rpc(method: "settings.delete", params: [
+            "domain": .string(domain),
+            "key": .string(key)
+        ])
+    }
+
+    func installCA(pemData: Data, admin: Bool = false) async throws {
+        guard pemData.count <= MCHTTPVPhoneDaemonClient.maxCAPEMBytes else {
+            throw MCRuntimeError.invalidArguments(
+                "CA PEM exceeds vphoned 64 KiB single-certificate limit."
+            )
+        }
+        guard let pem = String(data: pemData, encoding: .utf8), !pem.isEmpty else {
+            throw MCRuntimeError.invalidArguments("Invalid PEM certificate data.")
+        }
+        _ = try await rpc(method: "security.ca_install", params: [
+            "pem": .string(pem),
+            "admin": .bool(admin),
+            "force": .bool(true)
+        ])
+    }
+
+    func listCAs() async throws -> MCJSONValue {
+        try await rpc(method: "security.ca_list", params: nil)
+    }
+
+    func removeCA(sha256: String) async throws {
+        _ = try await rpc(method: "security.ca_remove", params: [
+            "sha256": .string(sha256),
+            "force": .bool(true)
+        ])
+    }
+
+    func syslog(seconds: Int = 5) async throws -> String {
+        let clamped = max(1, min(seconds, 60))
+        let result = try await rpc(method: "logs.syslog", params: [
+            "seconds": .number(Double(clamped))
+        ])
+        if let text = result.stringValue {
+            return text
+        }
+        if let entries = result.objectValue?["entries"]?.arrayValue {
+            return entries.map(MCHTTPVPhoneDaemonClient.formatSyslogEntry).joined(separator: "\n")
+        }
+        if let lines = result.objectValue?["lines"]?.arrayValue {
+            return lines.compactMap(\.stringValue).joined(separator: "\n")
+        }
+        if let text = result.objectValue?["output"]?.stringValue {
+            return text
+        }
+        let encoded = try JSONEncoder().encode(result)
+        return String(data: encoded, encoding: .utf8) ?? ""
+    }
+
     func crashes() async throws -> MCJSONValue {
         try await crashes(bundleID: nil)
+    }
+
+    func crashes(bundleID: String? = nil) async throws -> MCJSONValue {
+        var params: [String: MCJSONValue]?
+        if let bundleID, !bundleID.isEmpty {
+            params = ["bundle_id": .string(bundleID)]
+        }
+        return try await rpc(method: "logs.crashes", params: params)
+    }
+
+    func crashContent(path: String) async throws -> MCJSONValue {
+        try await rpc(method: "logs.crash", params: ["path": .string(path)])
     }
 
     func deviceScreen() async throws -> MCJSONValue {
@@ -231,7 +482,9 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
     public func healthStatus() async throws -> MCVPhoneHealthStatus {
         var request = try makeRequest(path: "/v1/health", method: "GET")
         request.timeoutInterval = 5
-        let (data, response) = try await performDataRequest(request, operation: "health", timeoutSeconds: 5)
+        let (data, response) = try await performTransport(operation: "health", timeoutSeconds: 5) {
+            try await session.data(for: request)
+        }
         guard let http = response as? HTTPURLResponse else {
             throw MCRuntimeError.daemonUnavailable("Non-HTTP response from vphoned /v1/health")
         }
@@ -245,35 +498,10 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
         return try JSONDecoder().decode(MCVPhoneHealthStatus.self, from: data)
     }
 
-    public func health() async throws -> Bool {
-        let status = try await healthStatus()
-        return status.status.lowercased() == "ok"
-    }
-
-    public func methodsList() async throws -> Set<String> {
-        let result = try await rpc(method: "methods.list", params: nil, timeoutInterval: 15)
-        let items = result.arrayValue
-            ?? result.objectValue?["methods"]?.arrayValue
-            ?? []
-        var names = Set<String>()
-        for item in items {
-            if let methodName = item.stringValue {
-                names.insert(methodName)
-            } else if let objName = item.objectValue?["name"]?.stringValue {
-                names.insert(objName)
-            }
-        }
-        return names
-    }
-
-    public func rpc(method: String, params: [String: MCJSONValue]? = nil) async throws -> MCJSONValue {
-        try await rpc(method: method, params: params, timeoutInterval: nil)
-    }
-
     public func rpc(
         method: String,
         params: [String: MCJSONValue]? = nil,
-        timeoutInterval: TimeInterval?
+        timeoutInterval: TimeInterval? = nil
     ) async throws -> MCJSONValue {
         var payload: [String: MCJSONValue] = [
             "id": .string(UUID().uuidString),
@@ -294,25 +522,27 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
             request.timeoutInterval = timeoutInterval
         }
 
-        let maxAttempts = 6
-        for attempt in 1...maxAttempts {
-            let (data, response) = try await performDataRequest(
-                request,
-                operation: "RPC \(method)",
-                timeoutSeconds: effectiveTimeout
-            )
-            guard let http = response as? HTTPURLResponse else {
-                throw MCRuntimeError.daemonUnavailable("Non-HTTP response from vphoned")
+        return try await retryOnTransientGuestDisconnect(
+            maxAttempts: 6,
+            exhaustedError: { $0.isEmpty ? "vphoned RPC \(method) failed after guest connection retries." : $0 },
+            work: {
+                let (data, response) = try await performTransport(
+                    operation: "RPC \(method)",
+                    timeoutSeconds: effectiveTimeout
+                ) {
+                    try await session.data(for: request)
+                }
+                guard let http = response as? HTTPURLResponse else {
+                    throw MCRuntimeError.daemonUnavailable("Non-HTTP response from vphoned")
+                }
+                do {
+                    return .done(try decodeRPCReply(data: data, statusCode: http.statusCode, method: method))
+                } catch let MCRuntimeError.daemonUnavailable(reason)
+                    where Self.isTransientGuestNotConnected(reason) {
+                    return .retry(reason)
+                }
             }
-
-            do {
-                return try decodeRPCReply(data: data, statusCode: http.statusCode, method: method)
-            } catch let MCRuntimeError.daemonUnavailable(reason)
-                where attempt < maxAttempts && Self.isTransientGuestNotConnected(reason) {
-                try await Task.sleep(nanoseconds: 1_000_000_000)
-            }
-        }
-        throw MCRuntimeError.daemonUnavailable("vphoned RPC \(method) failed after guest connection retries.")
+        )
     }
 
     private func decodeRPCReply(data: Data, statusCode: Int, method: String) throws -> MCJSONValue {
@@ -322,10 +552,7 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
                 throw MCRuntimeError.daemonUnavailable(formatRPCError(errorValue, method: method))
             }
             if (200..<300).contains(statusCode) {
-                if let result = object["result"] {
-                    return result
-                }
-                return decoded
+                return object["result"] ?? decoded
             }
         }
 
@@ -334,102 +561,6 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
             throw MCRuntimeError.daemonUnavailable("HTTP \(statusCode): \(text)")
         }
         return try JSONDecoder().decode(MCJSONValue.self, from: data)
-    }
-
-    public func appsList(filter: String? = nil) async throws -> [MCGuestAppInfo] {
-        var params: [String: MCJSONValue]?
-        if let filter, !filter.isEmpty {
-            params = ["filter": .string(filter)]
-        }
-        let result = try await rpc(method: "apps.list", params: params)
-        let items = result.arrayValue
-            ?? result.objectValue?["apps"]?.arrayValue
-            ?? []
-        return items.compactMap { item -> MCGuestAppInfo? in
-            guard let object = item.objectValue else { return nil }
-            let bundleID = object["bundle_id"]?.stringValue
-                ?? object["bundleIdentifier"]?.stringValue
-                ?? object["identifier"]?.stringValue
-            guard let bundleID, !bundleID.isEmpty else { return nil }
-            let name = object["name"]?.stringValue
-                ?? object["displayName"]?.stringValue
-                ?? bundleID
-            let version = object["version"]?.stringValue
-            let appType = object["type"]?.stringValue ?? object["appType"]?.stringValue
-            return MCGuestAppInfo(
-                bundleIdentifier: bundleID,
-                name: name,
-                version: version,
-                appType: appType
-            )
-        }
-    }
-
-    public func appsRefresh(directory: String? = nil) async throws -> MCJSONValue {
-        if let directory, !directory.isEmpty {
-            return try await rpc(
-                method: "apps.refresh",
-                params: ["directory": .string(directory)],
-                timeoutInterval: 180
-            )
-        }
-        do {
-            return try await rpc(method: "apps.refresh", params: nil, timeoutInterval: 180)
-        } catch let MCRuntimeError.daemonUnavailable(reason)
-            where reason.contains("No bootstrap environment was found") {
-            return try await rpc(
-                method: "apps.refresh",
-                params: ["directory": .string("/Applications")],
-                timeoutInterval: 180
-            )
-        }
-    }
-
-    public func appInstall(localIPAURL: URL) async throws -> MCJSONValue {
-        let sanitizedName = Self.sanitizeGuestIPAFilename(localIPAURL.lastPathComponent)
-        let guestTempPath = "/private/var/tmp/macover-\(UUID().uuidString)-\(sanitizedName)"
-        try await uploadFile(localURL: localIPAURL, guestPath: guestTempPath, mode: nil)
-        do {
-            return try await rpc(
-                method: "apps.install",
-                params: ["path": .string(guestTempPath)],
-                timeoutInterval: 600
-            )
-        } catch {
-            _ = try? await rpc(
-                method: "files.delete",
-                params: ["path": .string(guestTempPath)],
-                timeoutInterval: 10
-            )
-            throw error
-        }
-    }
-
-    public func appLaunch(bundleID: String) async throws {
-        _ = try await rpc(method: "apps.launch", params: ["bundle_id": .string(bundleID)])
-    }
-
-    public func appTerminate(bundleID: String) async throws {
-        _ = try await rpc(method: "apps.terminate", params: ["bundle_id": .string(bundleID)])
-    }
-
-    public func appUninstall(bundleID: String) async throws -> MCJSONValue {
-        try await rpc(
-            method: "apps.uninstall",
-            params: [
-                "bundle_id": .string(bundleID),
-                "force": .bool(true)
-            ],
-            timeoutInterval: 120
-        )
-    }
-
-    public func appInfo(bundleID: String) async throws -> MCJSONValue {
-        try await rpc(method: "apps.info", params: ["bundle_id": .string(bundleID)])
-    }
-
-    public func foregroundApp() async throws -> MCJSONValue {
-        try await rpc(method: "apps.foreground", params: nil)
     }
 
     public func uploadFile(localURL: URL, guestPath: String, mode: String? = nil) async throws {
@@ -451,27 +582,31 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
         let uploadTimeout: TimeInterval = 600
         request.timeoutInterval = uploadTimeout
 
-        let maxAttempts = 6
-        for attempt in 1...maxAttempts {
-            let (data, response) = try await performUploadRequest(
-                request,
-                fromFile: localURL,
-                operation: "upload to \(guestPath)",
-                timeoutSeconds: uploadTimeout
-            )
-            guard let http = response as? HTTPURLResponse else {
-                throw MCRuntimeError.daemonUnavailable("Non-HTTP response uploading to \(guestPath)")
+        _ = try await retryOnTransientGuestDisconnect(
+            maxAttempts: 6,
+            exhaustedError: { "Upload to \(guestPath) failed \($0)" },
+            work: {
+                let (data, response) = try await performTransport(
+                    operation: "upload to \(guestPath)",
+                    timeoutSeconds: uploadTimeout
+                ) {
+                    try await session.upload(for: request, fromFile: localURL)
+                }
+                guard let http = response as? HTTPURLResponse else {
+                    throw MCRuntimeError.daemonUnavailable("Non-HTTP response uploading to \(guestPath)")
+                }
+                if (200..<300).contains(http.statusCode) {
+                    return .done(())
+                }
+                let text = String(data: data, encoding: .utf8) ?? ""
+                if Self.isTransientGuestNotConnected(text) {
+                    return .retry("(HTTP \(http.statusCode)): \(text)")
+                }
+                throw MCRuntimeError.daemonUnavailable(
+                    "Upload to \(guestPath) failed (HTTP \(http.statusCode)): \(text)"
+                )
             }
-            if (200..<300).contains(http.statusCode) {
-                return
-            }
-            let text = String(data: data, encoding: .utf8) ?? ""
-            if attempt < maxAttempts && Self.isTransientGuestNotConnected(text) {
-                try await Task.sleep(nanoseconds: 1_000_000_000)
-                continue
-            }
-            throw MCRuntimeError.daemonUnavailable("Upload to \(guestPath) failed (HTTP \(http.statusCode)): \(text)")
-        }
+        )
     }
 
     public func downloadFile(guestPath: String, localURL: URL) async throws {
@@ -483,182 +618,81 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
         let downloadTimeout: TimeInterval = 600
         request.timeoutInterval = downloadTimeout
 
-        let maxAttempts = 4
-        var lastTransientText = ""
-        for attempt in 1...maxAttempts {
-            let (tempFileURL, response) = try await performDownloadRequest(
-                request,
-                operation: "download from \(guestPath)",
-                timeoutSeconds: downloadTimeout
-            )
-            defer { try? FileManager.default.removeItem(at: tempFileURL) }
-            guard let http = response as? HTTPURLResponse else {
-                throw MCRuntimeError.daemonUnavailable("Non-HTTP response downloading from \(guestPath)")
-            }
-            guard (200..<300).contains(http.statusCode) else {
-                let errData = (try? Data(contentsOf: tempFileURL)) ?? Data()
-                let text = String(data: errData.prefix(4096), encoding: .utf8) ?? ""
-                lastTransientText = text
-                if attempt < maxAttempts && Self.isTransientGuestNotConnected(text) {
-                    try await Task.sleep(nanoseconds: 1_000_000_000)
-                    continue
+        let _: Void = try await retryOnTransientGuestDisconnect(
+            maxAttempts: 4,
+            exhaustedError: { "Download from \(guestPath) failed \($0)" },
+            work: { () async throws -> TransientRetryOutcome<Void> in
+                let (tempFileURL, response) = try await performTransport(
+                    operation: "download from \(guestPath)",
+                    timeoutSeconds: downloadTimeout
+                ) {
+                    try await session.download(for: request)
                 }
-                throw MCRuntimeError.daemonUnavailable(
-                    "Download from \(guestPath) failed (HTTP \(http.statusCode)): \(text)"
+                defer { try? FileManager.default.removeItem(at: tempFileURL) }
+                guard let http = response as? HTTPURLResponse else {
+                    throw MCRuntimeError.daemonUnavailable("Non-HTTP response downloading from \(guestPath)")
+                }
+                guard (200..<300).contains(http.statusCode) else {
+                    let errData = (try? Data(contentsOf: tempFileURL)) ?? Data()
+                    let text = String(data: errData.prefix(4096), encoding: .utf8) ?? ""
+                    if Self.isTransientGuestNotConnected(text) {
+                        return .retry("(HTTP \(http.statusCode)): \(text)")
+                    }
+                    throw MCRuntimeError.daemonUnavailable(
+                        "Download from \(guestPath) failed (HTTP \(http.statusCode)): \(text)"
+                    )
+                }
+
+                let fm = FileManager.default
+                var isDir: ObjCBool = false
+                let destinationURL: URL
+                if fm.fileExists(atPath: localURL.path, isDirectory: &isDir), isDir.boolValue {
+                    let remoteName = URL(fileURLWithPath: guestPath).lastPathComponent
+                    let safeName = remoteName.isEmpty || remoteName == "/" ? "downloaded-file" : remoteName
+                    destinationURL = localURL.appendingPathComponent(safeName)
+                } else {
+                    destinationURL = localURL
+                }
+                try fm.createDirectory(
+                    at: destinationURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
                 )
+                if fm.fileExists(atPath: destinationURL.path) {
+                    _ = try fm.replaceItemAt(destinationURL, withItemAt: tempFileURL)
+                } else {
+                    try fm.moveItem(at: tempFileURL, to: destinationURL)
+                }
+                return .done(())
             }
+        )
+    }
 
-            let fm = FileManager.default
-            var isDir: ObjCBool = false
-            let destinationURL: URL
-            if fm.fileExists(atPath: localURL.path, isDirectory: &isDir), isDir.boolValue {
-                let remoteName = URL(fileURLWithPath: guestPath).lastPathComponent
-                let safeName = remoteName.isEmpty || remoteName == "/" ? "downloaded-file" : remoteName
-                destinationURL = localURL.appendingPathComponent(safeName)
-            } else {
-                destinationURL = localURL
+    private enum TransientRetryOutcome<T> {
+        case done(T)
+        case retry(String)
+    }
+
+    private func retryOnTransientGuestDisconnect<T>(
+        maxAttempts: Int,
+        exhaustedError: (String) -> String,
+        work: () async throws -> TransientRetryOutcome<T>
+    ) async throws -> T {
+        var lastTransientMessage = ""
+        for attempt in 1...maxAttempts {
+            switch try await work() {
+            case let .done(value):
+                return value
+            case let .retry(message):
+                lastTransientMessage = message
+                if attempt < maxAttempts {
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                }
             }
-            try fm.createDirectory(
-                at: destinationURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            if fm.fileExists(atPath: destinationURL.path) {
-                _ = try fm.replaceItemAt(destinationURL, withItemAt: tempFileURL)
-            } else {
-                try fm.moveItem(at: tempFileURL, to: destinationURL)
-            }
-            return
         }
-        throw MCRuntimeError.daemonUnavailable("Download from \(guestPath) failed: \(lastTransientText)")
+        throw MCRuntimeError.daemonUnavailable(exhaustedError(lastTransientMessage))
     }
 
-    public func spawnProcess(
-        executable: String,
-        arguments: [String],
-        timeoutMs: Int? = nil
-    ) async throws -> MCJSONValue {
-        let normalizedExec = URL(fileURLWithPath: executable).lastPathComponent
-        guard Self.allowedSpawnExecutables.contains(normalizedExec) else {
-            let allowed = Self.allowedSpawnExecutables.sorted().joined(separator: ", ")
-            throw MCRuntimeError.invalidArguments(
-                "vphoned processes.spawn only allows [\(allowed)], not '\(executable)'."
-            )
-        }
-        var params: [String: MCJSONValue] = [
-            "executable": .string(normalizedExec),
-            "arguments": .array(arguments.map { .string($0) })
-        ]
-        if let timeoutMs {
-            let clamped = max(100, min(timeoutMs, 10_000))
-            params["timeout_ms"] = .integer(Int64(clamped))
-        }
-        return try await rpc(method: "processes.spawn", params: params)
-    }
-
-    public func evalScript(source: String, timeoutMs: Int? = nil) async throws -> MCJSONValue {
-        var params: [String: MCJSONValue] = ["source": .string(source)]
-        var rpcTimeout: TimeInterval?
-        if let timeoutMs {
-            let clamped = max(1_000, min(timeoutMs, 600_000))
-            params["timeout_ms"] = .integer(Int64(clamped))
-            rpcTimeout = TimeInterval(clamped) / 1000.0 + 30
-        }
-        return try await rpc(method: "script.eval", params: params, timeoutInterval: rpcTimeout)
-    }
-
-    public func settingGet(domain: String, key: String? = nil) async throws -> MCJSONValue {
-        var params: [String: MCJSONValue] = ["domain": .string(domain)]
-        if let key, !key.isEmpty {
-            params["key"] = .string(key)
-        }
-        return try await rpc(method: "settings.get", params: params)
-    }
-
-    public func settingSet(
-        domain: String,
-        key: String,
-        value: MCJSONValue,
-        type: String? = nil
-    ) async throws -> MCJSONValue {
-        var params: [String: MCJSONValue] = [
-            "domain": .string(domain),
-            "key": .string(key),
-            "value": value
-        ]
-        if let type, !type.isEmpty {
-            params["type"] = .string(type)
-        }
-        return try await rpc(method: "settings.set", params: params)
-    }
-
-    public func settingDelete(domain: String, key: String) async throws -> MCJSONValue {
-        try await rpc(method: "settings.delete", params: [
-            "domain": .string(domain),
-            "key": .string(key)
-        ])
-    }
-
-    public func installCA(pemData: Data, admin: Bool = false) async throws {
-        guard pemData.count <= Self.maxCAPEMBytes else {
-            throw MCRuntimeError.invalidArguments(
-                "CA PEM exceeds vphoned 64 KiB single-certificate limit."
-            )
-        }
-        guard let pem = String(data: pemData, encoding: .utf8), !pem.isEmpty else {
-            throw MCRuntimeError.invalidArguments("Invalid PEM certificate data.")
-        }
-        _ = try await rpc(method: "security.ca_install", params: [
-            "pem": .string(pem),
-            "admin": .bool(admin),
-            "force": .bool(true)
-        ])
-    }
-
-    public func listCAs() async throws -> MCJSONValue {
-        try await rpc(method: "security.ca_list", params: nil)
-    }
-
-    public func removeCA(sha256: String) async throws {
-        _ = try await rpc(method: "security.ca_remove", params: [
-            "sha256": .string(sha256),
-            "force": .bool(true)
-        ])
-    }
-
-    public func syslog(seconds: Int = 5) async throws -> String {
-        let clamped = max(1, min(seconds, 60))
-        let result = try await rpc(method: "logs.syslog", params: [
-            "seconds": .number(Double(clamped))
-        ])
-        if let text = result.stringValue {
-            return text
-        }
-        if let entries = result.objectValue?["entries"]?.arrayValue {
-            return entries.map(Self.formatSyslogEntry).joined(separator: "\n")
-        }
-        if let lines = result.objectValue?["lines"]?.arrayValue {
-            return lines.compactMap(\.stringValue).joined(separator: "\n")
-        }
-        if let text = result.objectValue?["output"]?.stringValue {
-            return text
-        }
-        let encoded = try JSONEncoder().encode(result)
-        return String(data: encoded, encoding: .utf8) ?? ""
-    }
-
-    public func crashes(bundleID: String? = nil) async throws -> MCJSONValue {
-        var params: [String: MCJSONValue]?
-        if let bundleID, !bundleID.isEmpty {
-            params = ["bundle_id": .string(bundleID)]
-        }
-        return try await rpc(method: "logs.crashes", params: params)
-    }
-
-    public func crashContent(path: String) async throws -> MCJSONValue {
-        try await rpc(method: "logs.crash", params: ["path": .string(path)])
-    }
-
-    private static func formatSyslogEntry(_ entry: MCJSONValue) -> String {
+    fileprivate static func formatSyslogEntry(_ entry: MCJSONValue) -> String {
         if let text = entry.stringValue {
             return text
         }
@@ -690,38 +724,13 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
         return errorValue.stringValue ?? "RPC \(method) failed"
     }
 
-    private func performDataRequest(
-        _ request: URLRequest,
+    private func performTransport<T>(
         operation: String,
-        timeoutSeconds: TimeInterval?
-    ) async throws -> (Data, URLResponse) {
+        timeoutSeconds: TimeInterval?,
+        _ work: () async throws -> T
+    ) async throws -> T {
         do {
-            return try await session.data(for: request)
-        } catch {
-            throw Self.mapTransportError(error, operation: operation, timeoutSeconds: timeoutSeconds)
-        }
-    }
-
-    private func performUploadRequest(
-        _ request: URLRequest,
-        fromFile fileURL: URL,
-        operation: String,
-        timeoutSeconds: TimeInterval?
-    ) async throws -> (Data, URLResponse) {
-        do {
-            return try await session.upload(for: request, fromFile: fileURL)
-        } catch {
-            throw Self.mapTransportError(error, operation: operation, timeoutSeconds: timeoutSeconds)
-        }
-    }
-
-    private func performDownloadRequest(
-        _ request: URLRequest,
-        operation: String,
-        timeoutSeconds: TimeInterval?
-    ) async throws -> (URL, URLResponse) {
-        do {
-            return try await session.download(for: request)
+            return try await work()
         } catch {
             throw Self.mapTransportError(error, operation: operation, timeoutSeconds: timeoutSeconds)
         }
@@ -761,7 +770,7 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
         }
     }
 
-    private static func sanitizeGuestIPAFilename(_ rawName: String) -> String {
+    fileprivate static func sanitizeGuestIPAFilename(_ rawName: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_"))
         let cleaned = String(rawName.unicodeScalars.map {
             allowed.contains($0) ? Character($0) : "-"

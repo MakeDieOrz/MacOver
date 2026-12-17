@@ -6,18 +6,11 @@ import Synchronization
 
 private let certificateStoreLocks = Mutex<[String: NSLock]>([:])
 
-private struct CertFileStatKey: Equatable, Sendable {
-    let inode: UInt64
-    let size: Int64
-    let mtimeSec: Int
-    let mtimeNSec: Int
-}
-
 private struct CachedAppCertState: Sendable {
-    var indexStat: CertFileStatKey?
+    var indexStat: FileStatStamp?
     var records: [AppCertificateRecord]?
     var customAnchors: [Data]?
-    var keyStat: CertFileStatKey?
+    var keyStat: FileStatStamp?
     var builtInMaterial: (record: AppCertificateRecord, certificateDER: Data, privateKeyDER: Data)?
 }
 
@@ -113,17 +106,6 @@ public struct PerAppCertificateStore: Sendable {
         return appSettingsBaseURL.appendingPathComponent("\(sanitized).plist.certs")
     }
 
-    private static func fileStatKey(for url: URL) -> CertFileStatKey? {
-        var st = stat()
-        guard stat(url.path, &st) == 0 else { return nil }
-        return CertFileStatKey(
-            inode: UInt64(st.st_ino),
-            size: Int64(st.st_size),
-            mtimeSec: Int(st.st_mtimespec.tv_sec),
-            mtimeNSec: Int(st.st_mtimespec.tv_nsec)
-        )
-    }
-
     private func invalidateCache(for dir: URL) {
         let key = dir.standardizedFileURL.path
         certificateStoreCache.withLock { _ = $0.removeValue(forKey: key) }
@@ -136,8 +118,8 @@ public struct PerAppCertificateStore: Sendable {
         let dirKey = dir.standardizedFileURL.path
         let indexURL = dir.appendingPathComponent("index.json")
         let keyURL = dir.appendingPathComponent("mitm-root-key.der")
-        let idxStat = Self.fileStatKey(for: indexURL)
-        let keyStat = Self.fileStatKey(for: keyURL)
+        let idxStat = FileStatStamp(url: indexURL)
+        let keyStat = FileStatStamp(url: keyURL)
 
         if let idxStat, let keyStat,
            let cached = certificateStoreCache.withLock({ state -> (
@@ -180,7 +162,7 @@ public struct PerAppCertificateStore: Sendable {
         guard let dir = try? appDirectoryURL(for: bundleID) else { return [] }
         let dirKey = dir.standardizedFileURL.path
         let indexURL = dir.appendingPathComponent("index.json")
-        let idxStat = Self.fileStatKey(for: indexURL)
+        let idxStat = FileStatStamp(url: indexURL)
 
         if let idxStat,
            let cached = certificateStoreCache.withLock({ state -> [Data]? in
@@ -218,7 +200,7 @@ public struct PerAppCertificateStore: Sendable {
         guard let dir = try? appDirectoryURL(for: bundleID) else { return [] }
         let dirKey = dir.standardizedFileURL.path
         let indexURL = dir.appendingPathComponent("index.json")
-        guard let idxStat = Self.fileStatKey(for: indexURL) else {
+        guard let idxStat = FileStatStamp(url: indexURL) else {
             invalidateCache(for: dir)
             return []
         }
@@ -481,7 +463,7 @@ public struct PerAppCertificateStore: Sendable {
         let data = try encoder.encode(records)
         try data.write(to: dir.appendingPathComponent("index.json"), options: .atomic)
         let indexURL = dir.appendingPathComponent("index.json")
-        if let idxStat = Self.fileStatKey(for: indexURL) {
+        if let idxStat = FileStatStamp(url: indexURL) {
             let dirKey = dir.standardizedFileURL.path
             certificateStoreCache.withLock { state in
                 state[dirKey] = CachedAppCertState(indexStat: idxStat, records: records)

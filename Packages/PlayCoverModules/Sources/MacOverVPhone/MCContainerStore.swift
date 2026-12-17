@@ -5,6 +5,7 @@
 
 import Darwin
 import Foundation
+import PlayCoverCore
 import Synchronization
 
 public final class MCContainerStore: Sendable {
@@ -14,20 +15,12 @@ public final class MCContainerStore: Sendable {
 
     private let stateLock = Mutex<CachedStoreState>(CachedStoreState())
 
-    private struct FileStatStamp: Equatable {
-        var exists = false
-        var inode: UInt64 = 0
-        var size: Int64 = 0
-        var mtimeSec: Int = 0
-        var mtimeNSec: Int = 0
-    }
-
     private struct CachedStoreState {
         var snapshot = StoreSnapshot()
-        var imagesStamp = FileStatStamp()
-        var containersStamp = FileStatStamp()
-        var containerAppsStamp = FileStatStamp()
-        var buildCacheStamp = FileStatStamp()
+        var imagesStamp: FileStatStamp?
+        var containersStamp: FileStatStamp?
+        var containerAppsStamp: FileStatStamp?
+        var buildCacheStamp: FileStatStamp?
     }
 
     private struct StoreSnapshot: Codable, Equatable {
@@ -68,33 +61,32 @@ public final class MCContainerStore: Sendable {
         storeDirectoryURL.appendingPathComponent("build-cache.json")
     }
 
-    private static func fileStamp(at url: URL) -> FileStatStamp {
+    private func ensurePrivateDirectory(_ directoryURL: URL) throws {
         var st = stat()
-        guard stat(url.path, &st) == 0 else {
-            return FileStatStamp()
-        }
-        return FileStatStamp(
-            exists: true,
-            inode: UInt64(st.st_ino),
-            size: Int64(st.st_size),
-            mtimeSec: Int(st.st_mtimespec.tv_sec),
-            mtimeNSec: Int(st.st_mtimespec.tv_nsec)
-        )
-    }
-
-    private func ensureStoreDirectoryPrepared() throws {
-        var st = stat()
-        if stat(storeDirectoryURL.path, &st) == 0 {
+        if stat(directoryURL.path, &st) == 0 {
             if (st.st_mode & S_IFMT) == S_IFDIR, (st.st_mode & 0o777) == 0o700 {
                 return
             }
         } else {
-            try FileManager.default.createDirectory(at: storeDirectoryURL, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         }
         try FileManager.default.setAttributes(
             [.posixPermissions: NSNumber(value: 0o700)],
-            ofItemAtPath: storeDirectoryURL.path
+            ofItemAtPath: directoryURL.path
         )
+    }
+
+    private func reloadTableIfChanged<Value: Decodable>(
+        at url: URL,
+        initialLoad: Bool,
+        stamp: inout FileStatStamp?,
+        decoder: JSONDecoder,
+        assign: (Value?) -> Void
+    ) throws {
+        let current = FileStatStamp(url: url)
+        guard initialLoad || current != stamp else { return }
+        assign(try current.map { _ in try decoder.decode(Value.self, from: Data(contentsOf: url)) })
+        stamp = current
     }
 
     private func reloadChangedTablesIfNeeded(into state: inout CachedStoreState) throws {
@@ -102,37 +94,27 @@ public final class MCContainerStore: Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
-        let imgStamp = Self.fileStamp(at: imagesURL)
-        if initialLoad || imgStamp != state.imagesStamp {
-            state.snapshot.images = imgStamp.exists
-                ? try decoder.decode([MCImageRecord].self, from: Data(contentsOf: imagesURL))
-                : []
-            state.imagesStamp = imgStamp
+        try reloadTableIfChanged(at: imagesURL, initialLoad: initialLoad, stamp: &state.imagesStamp, decoder: decoder) {
+            state.snapshot.images = $0 ?? []
         }
-
-        let contStamp = Self.fileStamp(at: containersURL)
-        if initialLoad || contStamp != state.containersStamp {
-            state.snapshot.containers = contStamp.exists
-                ? try decoder.decode([MCContainerRecord].self, from: Data(contentsOf: containersURL))
-                : []
-            state.containersStamp = contStamp
-        }
-
-        let appStamp = Self.fileStamp(at: containerAppsURL)
-        if initialLoad || appStamp != state.containerAppsStamp {
-            state.snapshot.containerApps = appStamp.exists
-                ? try decoder.decode([MCInstalledContainerAppRecord].self, from: Data(contentsOf: containerAppsURL))
-                : []
-            state.containerAppsStamp = appStamp
-        }
-
-        let cacheStamp = Self.fileStamp(at: buildCacheURL)
-        if initialLoad || cacheStamp != state.buildCacheStamp {
-            state.snapshot.buildCache = cacheStamp.exists
-                ? try decoder.decode([String: String].self, from: Data(contentsOf: buildCacheURL))
-                : [:]
-            state.buildCacheStamp = cacheStamp
-        }
+        try reloadTableIfChanged(
+            at: containersURL,
+            initialLoad: initialLoad,
+            stamp: &state.containersStamp,
+            decoder: decoder
+        ) { state.snapshot.containers = $0 ?? [] }
+        try reloadTableIfChanged(
+            at: containerAppsURL,
+            initialLoad: initialLoad,
+            stamp: &state.containerAppsStamp,
+            decoder: decoder
+        ) { state.snapshot.containerApps = $0 ?? [] }
+        try reloadTableIfChanged(
+            at: buildCacheURL,
+            initialLoad: initialLoad,
+            stamp: &state.buildCacheStamp,
+            decoder: decoder
+        ) { state.snapshot.buildCache = $0 ?? [:] }
 
         state.snapshot.loaded = true
     }
@@ -141,7 +123,7 @@ public final class MCContainerStore: Sendable {
         mutating: Bool = false,
         _ body: (inout StoreSnapshot) throws -> T
     ) throws -> T {
-        try ensureStoreDirectoryPrepared()
+        try ensurePrivateDirectory(storeDirectoryURL)
 
         let lockFD = Darwin.open(
             lockFileURL.path,
@@ -175,21 +157,24 @@ public final class MCContainerStore: Sendable {
         }
     }
 
+    private func persistTableIfChanged<Value: Encodable & Equatable>(
+        previous: Value,
+        updated: Value,
+        at url: URL,
+        stamp: inout FileStatStamp?,
+        encoder: JSONEncoder
+    ) throws {
+        guard stamp == nil || updated != previous else { return }
+        try ensurePrivateDirectory(storeDirectoryURL)
+        try writeAtomically(encoder.encode(updated), to: url, mode: 0o600)
+        stamp = FileStatStamp(url: url)
+    }
+
     private func persistChangedLocked(
         previous: StoreSnapshot,
         updated: StoreSnapshot,
         state: inout CachedStoreState
     ) throws {
-        let imagesChanged = !state.imagesStamp.exists || updated.images != previous.images
-        let containersChanged = !state.containersStamp.exists || updated.containers != previous.containers
-        let appsChanged = !state.containerAppsStamp.exists || updated.containerApps != previous.containerApps
-        let cacheChanged = !state.buildCacheStamp.exists || updated.buildCache != previous.buildCache
-
-        guard imagesChanged || containersChanged || appsChanged || cacheChanged else {
-            return
-        }
-
-        try ensureStoreDirectoryPrepared()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
@@ -199,22 +184,34 @@ public final class MCContainerStore: Sendable {
         var nextAppsStamp = state.containerAppsStamp
         var nextCacheStamp = state.buildCacheStamp
 
-        if imagesChanged {
-            try writeAtomically(encoder.encode(updated.images), to: imagesURL, mode: 0o600)
-            nextImagesStamp = Self.fileStamp(at: imagesURL)
-        }
-        if containersChanged {
-            try writeAtomically(encoder.encode(updated.containers), to: containersURL, mode: 0o600)
-            nextContainersStamp = Self.fileStamp(at: containersURL)
-        }
-        if appsChanged {
-            try writeAtomically(encoder.encode(updated.containerApps), to: containerAppsURL, mode: 0o600)
-            nextAppsStamp = Self.fileStamp(at: containerAppsURL)
-        }
-        if cacheChanged {
-            try writeAtomically(encoder.encode(updated.buildCache), to: buildCacheURL, mode: 0o600)
-            nextCacheStamp = Self.fileStamp(at: buildCacheURL)
-        }
+        try persistTableIfChanged(
+            previous: previous.images,
+            updated: updated.images,
+            at: imagesURL,
+            stamp: &nextImagesStamp,
+            encoder: encoder
+        )
+        try persistTableIfChanged(
+            previous: previous.containers,
+            updated: updated.containers,
+            at: containersURL,
+            stamp: &nextContainersStamp,
+            encoder: encoder
+        )
+        try persistTableIfChanged(
+            previous: previous.containerApps,
+            updated: updated.containerApps,
+            at: containerAppsURL,
+            stamp: &nextAppsStamp,
+            encoder: encoder
+        )
+        try persistTableIfChanged(
+            previous: previous.buildCache,
+            updated: updated.buildCache,
+            at: buildCacheURL,
+            stamp: &nextCacheStamp,
+            encoder: encoder
+        )
 
         state.imagesStamp = nextImagesStamp
         state.containersStamp = nextContainersStamp
@@ -244,18 +241,7 @@ public final class MCContainerStore: Sendable {
                 _ = Darwin.unlink(tempURL.path)
             }
         }
-        try data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
-            var offset = 0
-            while offset < rawBuf.count {
-                let written = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-                offset += written
-            }
-        }
+        try POSIXFileIO.writeAll(fd: fd, data: data)
         _ = Darwin.fchmod(fd, fileMode)
         _ = Darwin.fsync(fd)
         if Darwin.close(fd) != 0 {
@@ -296,29 +282,45 @@ public final class MCContainerStore: Sendable {
         }
     }
 
-    public func resolveImage(_ reference: String) throws -> MCImageRecord {
+    private func resolveRecord<Record>(
+        _ reference: String,
+        in records: [Record],
+        id: (Record) -> String,
+        primaryMatch: (Record) -> Bool,
+        notFound: (String) -> MCRuntimeError
+    ) throws -> Record {
         let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            throw MCRuntimeError.imageNotFound(reference)
+            throw notFound(reference)
         }
+        if let primary = records.first(where: primaryMatch) {
+            return primary
+        }
+        if let exactID = records.first(where: { id($0) == trimmed }) {
+            return exactID
+        }
+        let lowerPrefix = trimmed.lowercased()
+        let prefixMatches = records.filter { id($0).hasPrefix(lowerPrefix) }
+        if prefixMatches.count == 1, let only = prefixMatches.first {
+            return only
+        }
+        if prefixMatches.count > 1 {
+            throw MCRuntimeError.ambiguousReference(reference)
+        }
+        throw notFound(reference)
+    }
+
+    public func resolveImage(_ reference: String) throws -> MCImageRecord {
+        let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedRef = Self.normalizedImageReference(trimmed)
         return try withStoreTransaction { snapshot in
-            if let exactRef = snapshot.images.first(where: {
-                $0.references.contains(trimmed) || $0.references.contains(normalizedRef)
-            }) {
-                return exactRef
-            }
-            if let exactID = snapshot.images.first(where: { $0.id == trimmed }) {
-                return exactID
-            }
-            let prefixMatches = snapshot.images.filter { $0.id.hasPrefix(trimmed.lowercased()) }
-            if prefixMatches.count == 1, let only = prefixMatches.first {
-                return only
-            }
-            if prefixMatches.count > 1 {
-                throw MCRuntimeError.ambiguousReference(reference)
-            }
-            throw MCRuntimeError.imageNotFound(reference)
+            try resolveRecord(
+                reference,
+                in: snapshot.images,
+                id: \.id,
+                primaryMatch: { $0.references.contains(trimmed) || $0.references.contains(normalizedRef) },
+                notFound: MCRuntimeError.imageNotFound
+            )
         }
     }
 
@@ -391,24 +393,14 @@ public final class MCContainerStore: Sendable {
 
     public func resolveContainer(_ reference: String) throws -> MCContainerRecord {
         let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw MCRuntimeError.containerNotFound(reference)
-        }
         return try withStoreTransaction { snapshot in
-            if let exactName = snapshot.containers.first(where: { $0.name == trimmed }) {
-                return exactName
-            }
-            if let exactID = snapshot.containers.first(where: { $0.id == trimmed }) {
-                return exactID
-            }
-            let prefixMatches = snapshot.containers.filter { $0.id.hasPrefix(trimmed.lowercased()) }
-            if prefixMatches.count == 1, let only = prefixMatches.first {
-                return only
-            }
-            if prefixMatches.count > 1 {
-                throw MCRuntimeError.ambiguousReference(reference)
-            }
-            throw MCRuntimeError.containerNotFound(reference)
+            try resolveRecord(
+                reference,
+                in: snapshot.containers,
+                id: \.id,
+                primaryMatch: { $0.name == trimmed },
+                notFound: MCRuntimeError.containerNotFound
+            )
         }
     }
 
@@ -534,9 +526,7 @@ public final class MCContainerStore: Sendable {
     }
 
     public func saveAppIcon(_ pngData: Data, forBundleID bundleID: String) throws -> String {
-        let fm = FileManager.default
-        try fm.createDirectory(at: iconsDirectoryURL, withIntermediateDirectories: true)
-        try fm.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: iconsDirectoryURL.path)
+        try ensurePrivateDirectory(iconsDirectoryURL)
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_"))
         let sanitized = String(bundleID.unicodeScalars.map {
             allowed.contains($0) ? Character($0) : "-"
@@ -554,9 +544,7 @@ public final class MCContainerStore: Sendable {
     // MARK: - Ephemeral Runtime Tokens (0600, never stored in containers.json)
 
     public func writeRuntimeToken(_ token: String, forContainerID id: String) throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: runDirectoryURL, withIntermediateDirectories: true)
-        try fm.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: runDirectoryURL.path)
+        try ensurePrivateDirectory(runDirectoryURL)
         let tokenURL = runDirectoryURL.appendingPathComponent("\(id).token")
         let data = Data(token.utf8)
         try writeAtomically(data, to: tokenURL, mode: 0o600)

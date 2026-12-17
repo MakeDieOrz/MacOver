@@ -425,113 +425,62 @@ public enum GitHubReleaseUpdateParser {
     }
 
     public static func parseMarkdownBlocks(from markdown: String) -> [GitHubReleaseNotesBlock] {
-        let normalized = normalizeNewlines(markdown)
-        let lines = normalized.components(separatedBy: "\n")
+        let lines = normalizeNewlines(markdown).components(separatedBy: "\n")
         var blocks: [GitHubReleaseNotesBlock] = []
         var idx = 0
+
+        func collectParagraph(initial: String) -> String {
+            var parts = [initial]
+            idx += 1
+            while idx < lines.count {
+                let nextRaw = lines[idx]
+                let nextTrimmed = nextRaw.trimmingCharacters(in: .whitespaces)
+                if nextTrimmed.isEmpty || startsDistinctBlock(nextRaw, trimmed: nextTrimmed) { break }
+                parts.append(nextTrimmed)
+                idx += 1
+            }
+            return parts.joined(separator: " ")
+        }
 
         while idx < lines.count {
             let rawLine = lines[idx]
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty {
-                idx += 1
-                continue
-            }
+            if trimmed.isEmpty { idx += 1; continue }
 
             if let fence = parseFenceOpening(trimmed) {
                 var codeLines: [String] = []
                 idx += 1
                 while idx < lines.count {
                     let candidate = lines[idx]
-                    if isClosingFence(candidate.trimmingCharacters(in: .whitespaces), matching: fence.fence) {
-                        idx += 1
-                        break
-                    }
-                    codeLines.append(candidate)
                     idx += 1
+                    if isClosingFence(candidate.trimmingCharacters(in: .whitespaces), matching: fence.fence) { break }
+                    codeLines.append(candidate)
                 }
                 blocks.append(.codeBlock(language: fence.language, code: codeLines.joined(separator: "\n")))
-                continue
-            }
-
-            if isHorizontalRuleLine(trimmed) {
-                blocks.append(.divider)
-                idx += 1
-                continue
-            }
-
-            if let heading = parseATXHeading(trimmed) {
-                blocks.append(.heading(level: heading.level, text: heading.title))
-                idx += 1
-                continue
-            }
-
-            if trimmed.hasPrefix(">") {
+            } else if isHorizontalRuleLine(trimmed) {
+                blocks.append(.divider); idx += 1
+            } else if let heading = parseATXHeading(trimmed) {
+                blocks.append(.heading(level: heading.level, text: heading.title)); idx += 1
+            } else if trimmed.hasPrefix(">") {
                 var quoteLines: [String] = []
                 while idx < lines.count {
                     let qTrimmed = lines[idx].trimmingCharacters(in: .whitespaces)
                     guard qTrimmed.hasPrefix(">") else { break }
-                    var content = String(qTrimmed.dropFirst())
-                    if content.hasPrefix(" ") {
-                        content.removeFirst()
-                    }
-                    quoteLines.append(content)
+                    let rest = qTrimmed.dropFirst()
+                    quoteLines.append(String(rest.first == " " ? rest.dropFirst() : rest))
                     idx += 1
                 }
                 blocks.append(.blockquote(quoteLines.joined(separator: "\n")))
-                continue
-            }
-
-            if let bullet = parseBulletItemLine(rawLine) {
-                var parts = [bullet.text]
-                idx += 1
-                while idx < lines.count {
-                    let nextRaw = lines[idx]
-                    let nextTrimmed = nextRaw.trimmingCharacters(in: .whitespaces)
-                    if nextTrimmed.isEmpty || startsDistinctBlock(nextRaw, trimmed: nextTrimmed) {
-                        break
-                    }
-                    parts.append(nextTrimmed)
-                    idx += 1
-                }
-                blocks.append(.bulletItem(indent: bullet.indent, text: parts.joined(separator: " ")))
-                continue
-            }
-
-            if let ordered = parseOrderedItemLine(rawLine) {
-                var parts = [ordered.text]
-                idx += 1
-                while idx < lines.count {
-                    let nextRaw = lines[idx]
-                    let nextTrimmed = nextRaw.trimmingCharacters(in: .whitespaces)
-                    if nextTrimmed.isEmpty || startsDistinctBlock(nextRaw, trimmed: nextTrimmed) {
-                        break
-                    }
-                    parts.append(nextTrimmed)
-                    idx += 1
-                }
+            } else if let bullet = parseBulletItemLine(rawLine) {
+                blocks.append(.bulletItem(indent: bullet.indent, text: collectParagraph(initial: bullet.text)))
+            } else if let ordered = parseOrderedItemLine(rawLine) {
                 blocks.append(.orderedItem(
-                    indent: ordered.indent,
-                    ordinal: ordered.ordinal,
-                    text: parts.joined(separator: " ")
+                    indent: ordered.indent, ordinal: ordered.ordinal, text: collectParagraph(initial: ordered.text)
                 ))
-                continue
+            } else {
+                blocks.append(.paragraph(collectParagraph(initial: trimmed)))
             }
-
-            var paragraphParts: [String] = [trimmed]
-            idx += 1
-            while idx < lines.count {
-                let nextRaw = lines[idx]
-                let nextTrimmed = nextRaw.trimmingCharacters(in: .whitespaces)
-                if nextTrimmed.isEmpty || startsDistinctBlock(nextRaw, trimmed: nextTrimmed) {
-                    break
-                }
-                paragraphParts.append(nextTrimmed)
-                idx += 1
-            }
-            blocks.append(.paragraph(paragraphParts.joined(separator: " ")))
         }
-
         return blocks
     }
 
@@ -547,17 +496,8 @@ public enum GitHubReleaseUpdateParser {
             self.chars = chars
             self.releaseTag = releaseTag
             self.repositoryWebBaseURL = repositoryWebBaseURL
-            var lastBracket = -1
-            var lastParen = -1
-            for (idx, ch) in chars.enumerated() {
-                if ch == "]" {
-                    lastBracket = idx
-                } else if ch == ")" {
-                    lastParen = idx
-                }
-            }
-            self.lastCloseBracket = lastBracket
-            self.lastCloseParen = lastParen
+            self.lastCloseBracket = chars.lastIndex(of: "]") ?? -1
+            self.lastCloseParen = chars.lastIndex(of: ")") ?? -1
         }
     }
 
@@ -568,153 +508,100 @@ public enum GitHubReleaseUpdateParser {
     ) -> AttributedString {
         guard !text.isEmpty else { return AttributedString("") }
         let context = InlineRenderContext(
-            chars: Array(text),
-            releaseTag: releaseTag,
-            repositoryWebBaseURL: repositoryWebBaseURL
+            chars: Array(text), releaseTag: releaseTag, repositoryWebBaseURL: repositoryWebBaseURL
         )
         var result = AttributedString()
-        appendInlineRange(
-            context: context,
-            range: 0..<context.chars.count,
-            intent: [],
-            link: nil,
-            into: &result
-        )
+        appendInlineRange(context: context, range: 0..<context.chars.count, intent: [], link: nil, into: &result)
         return result
     }
 
     // MARK: - Section Extraction & Safe Truncation
 
     private static func normalizeNewlines(_ input: String) -> String {
-        input.replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
+        input.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     }
 
     private static func splitSectionsOutsideCodeFences(_ text: String) -> [String] {
-        let lines = text.components(separatedBy: "\n")
         var sections: [String] = []
         var current: [String] = []
         var activeFence: FenceState?
-
-        for line in lines {
+        for line in text.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if let fence = activeFence {
-                if isClosingFence(trimmed, matching: fence) {
-                    activeFence = nil
-                }
-                current.append(line)
-                continue
-            }
-
-            if let opening = parseFenceOpening(trimmed) {
+                if isClosingFence(trimmed, matching: fence) { activeFence = nil }
+            } else if let opening = parseFenceOpening(trimmed) {
                 activeFence = opening.fence
-                current.append(line)
-                continue
-            }
-
-            if isHorizontalRuleLine(trimmed) {
+            } else if isHorizontalRuleLine(trimmed) {
                 sections.append(current.joined(separator: "\n"))
                 current.removeAll(keepingCapacity: true)
                 continue
             }
-
             current.append(line)
         }
         sections.append(current.joined(separator: "\n"))
         return sections
     }
 
-    private static func sectionHasHeading(_ section: String, matchingAny keywords: [String]) -> Bool {
-        let lines = section.components(separatedBy: "\n")
+    private static func firstHeadingLineIndex(
+        in lines: [String], maxLevel: Int, matching: (String) -> Bool
+    ) -> Int? {
         var activeFence: FenceState?
-        for line in lines {
+        for (index, line) in lines.enumerated() {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if let fence = activeFence {
-                if isClosingFence(trimmed, matching: fence) {
-                    activeFence = nil
-                }
+                if isClosingFence(trimmed, matching: fence) { activeFence = nil }
                 continue
             }
-            if let opening = parseFenceOpening(trimmed) {
-                activeFence = opening.fence
-                continue
-            }
-            if let heading = parseATXHeading(trimmed), heading.level <= 3 {
-                for keyword in keywords where heading.title.contains(keyword) {
-                    return true
-                }
+            if let opening = parseFenceOpening(trimmed) { activeFence = opening.fence; continue }
+            if let heading = parseATXHeading(trimmed), heading.level <= maxLevel, matching(heading.title) {
+                return index
             }
         }
-        return false
+        return nil
+    }
+
+    private static func sectionHasHeading(_ section: String, matchingAny keywords: [String]) -> Bool {
+        firstHeadingLineIndex(in: section.components(separatedBy: "\n"), maxLevel: 3) { title in
+            keywords.contains { title.contains($0) }
+        } != nil
     }
 
     private static func stripTrailingReleaseSections(_ section: String) -> String {
         let lines = section.components(separatedBy: "\n")
-        var activeFence: FenceState?
-        var cutoffLineIndex: Int?
-
-        for (index, line) in lines.enumerated() {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if let fence = activeFence {
-                if isClosingFence(trimmed, matching: fence) {
-                    activeFence = nil
-                }
-                continue
-            }
-            if let opening = parseFenceOpening(trimmed) {
-                activeFence = opening.fence
-                continue
-            }
-            if let heading = parseATXHeading(trimmed), heading.level <= 4 {
-                let lowerTitle = heading.title.lowercased()
-                if trailingStripHeadingPrefixes.contains(where: { lowerTitle.hasPrefix($0) }) {
-                    cutoffLineIndex = index
-                    break
-                }
-            }
-        }
-
-        if let cutoffLineIndex {
-            return lines[..<cutoffLineIndex].joined(separator: "\n")
+        if let cutoff = firstHeadingLineIndex(in: lines, maxLevel: 4, matching: { title in
+            let lower = title.lowercased()
+            return trailingStripHeadingPrefixes.contains { lower.hasPrefix($0) }
+        }) {
+            return lines[..<cutoff].joined(separator: "\n")
         }
         return section
     }
 
     private static func truncateSafelyAtLineBoundary(_ text: String, maxChars: Int) -> String {
         guard text.count > maxChars else { return text }
-        let lines = text.components(separatedBy: "\n")
         var kept: [String] = []
         var totalChars = 0
         var activeFence: FenceState?
-        var fenceOpenLineIndex: Int?
-
-        for line in lines {
+        var fenceOpenIdx: Int?
+        for line in text.components(separatedBy: "\n") {
             let addition = kept.isEmpty ? line.count : line.count + 1
-            if totalChars + addition > maxChars {
-                break
-            }
+            if totalChars + addition > maxChars { break }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if let fence = activeFence {
-                if isClosingFence(trimmed, matching: fence) {
-                    activeFence = nil
-                    fenceOpenLineIndex = nil
-                }
+                if isClosingFence(trimmed, matching: fence) { activeFence = nil; fenceOpenIdx = nil }
             } else if let opening = parseFenceOpening(trimmed) {
-                activeFence = opening.fence
-                fenceOpenLineIndex = kept.count
+                activeFence = opening.fence; fenceOpenIdx = kept.count
             }
             kept.append(line)
             totalChars += addition
         }
-
-        if let fenceOpenLineIndex, let openFence = activeFence {
-            if fenceOpenLineIndex > 0 {
-                kept = Array(kept[..<fenceOpenLineIndex])
+        if let fenceOpenIdx, let openFence = activeFence {
+            if fenceOpenIdx > 0 {
+                kept = Array(kept[..<fenceOpenIdx])
             } else {
                 kept.append(String(repeating: String(openFence.character), count: openFence.length))
             }
         }
-
         let joined = kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         if joined.isEmpty {
             let endIdx = text.index(text.startIndex, offsetBy: min(maxChars, text.count))
@@ -727,65 +614,36 @@ public enum GitHubReleaseUpdateParser {
 
     private static func parseFenceOpening(_ trimmedLine: String) -> (fence: FenceState, language: String?)? {
         guard let first = trimmedLine.first, first == "`" || first == "~" else { return nil }
-        var count = 0
-        for ch in trimmedLine {
-            if ch == first {
-                count += 1
-            } else {
-                break
-            }
-        }
+        let count = trimmedLine.prefix { $0 == first }.count
         guard count >= 3 else { return nil }
         let info = String(trimmedLine.dropFirst(count)).trimmingCharacters(in: .whitespaces)
-        if first == "`" && info.contains("`") {
-            return nil
-        }
-        let lang = info.isEmpty ? nil : info
-        return (FenceState(character: first, length: count), lang)
+        if first == "`" && info.contains("`") { return nil }
+        return (FenceState(character: first, length: count), info.isEmpty ? nil : info)
     }
 
     private static func isClosingFence(_ trimmedLine: String, matching fence: FenceState) -> Bool {
-        guard !trimmedLine.isEmpty else { return false }
-        var count = 0
-        for ch in trimmedLine {
-            guard ch == fence.character else { return false }
-            count += 1
-        }
-        return count >= fence.length
+        !trimmedLine.isEmpty && trimmedLine.count >= fence.length && trimmedLine.allSatisfy { $0 == fence.character }
     }
 
     private static func isHorizontalRuleLine(_ trimmedLine: String) -> Bool {
         let compact = trimmedLine.filter { $0 != " " && $0 != "\t" }
         guard compact.count >= 3, let marker = compact.first,
-              marker == "-" || marker == "*" || marker == "_" else {
-            return false
-        }
+              marker == "-" || marker == "*" || marker == "_" else { return false }
         return compact.allSatisfy { $0 == marker }
     }
 
     private static func parseATXHeading(_ trimmedLine: String) -> (level: Int, title: String)? {
         guard trimmedLine.hasPrefix("#") else { return nil }
-        var level = 0
-        for ch in trimmedLine {
-            if ch == "#" {
-                level += 1
-            } else {
-                break
-            }
-        }
+        let level = trimmedLine.prefix { $0 == "#" }.count
         guard (1...6).contains(level) else { return nil }
         let afterHashes = trimmedLine.dropFirst(level)
         guard let sep = afterHashes.first, sep == " " || sep == "\t" else { return nil }
         var title = String(afterHashes.dropFirst()).trimmingCharacters(in: .whitespaces)
-        var withoutTrailingHashes = title
-        while withoutTrailingHashes.hasSuffix("#") {
-            withoutTrailingHashes.removeLast()
-        }
-        if withoutTrailingHashes.count < title.count,
-           withoutTrailingHashes.isEmpty
-            || withoutTrailingHashes.hasSuffix(" ")
-            || withoutTrailingHashes.hasSuffix("\t") {
-            title = withoutTrailingHashes.trimmingCharacters(in: .whitespaces)
+        var stripped = title
+        while stripped.hasSuffix("#") { stripped.removeLast() }
+        if stripped.count < title.count,
+           stripped.isEmpty || stripped.hasSuffix(" ") || stripped.hasSuffix("\t") {
+            title = stripped.trimmingCharacters(in: .whitespaces)
         }
         return (level, title)
     }
@@ -795,101 +653,56 @@ public enum GitHubReleaseUpdateParser {
         var idx = rawLine.startIndex
         while idx < rawLine.endIndex {
             let ch = rawLine[idx]
-            if ch == " " {
-                spaces += 1
-                idx = rawLine.index(after: idx)
-            } else if ch == "\t" {
-                spaces += 2
-                idx = rawLine.index(after: idx)
-            } else {
-                break
-            }
+            if ch == " " { spaces += 1 } else if ch == "\t" { spaces += 2 } else { break }
+            idx = rawLine.index(after: idx)
         }
         return (spaces, idx)
     }
 
     private static func parseBulletItemLine(_ rawLine: String) -> (indent: Int, text: String)? {
-        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-        if isHorizontalRuleLine(trimmed) {
-            return nil
-        }
+        if isHorizontalRuleLine(rawLine.trimmingCharacters(in: .whitespaces)) { return nil }
         let (spaces, startIdx) = leadingIndentWidth(rawLine)
         let rest = rawLine[startIdx...]
-        guard let marker = rest.first, marker == "*" || marker == "-" || marker == "+" else {
-            return nil
-        }
-        let afterMarker = rest.dropFirst()
-        guard let sep = afterMarker.first, sep == " " || sep == "\t" else {
-            return nil
-        }
-        let text = String(afterMarker.dropFirst()).trimmingCharacters(in: .whitespaces)
-        return (spaces / 2, text)
+        guard let marker = rest.first, marker == "*" || marker == "-" || marker == "+",
+              let sep = rest.dropFirst().first, sep == " " || sep == "\t" else { return nil }
+        return (spaces / 2, String(rest.dropFirst(2)).trimmingCharacters(in: .whitespaces))
     }
 
     private static func parseOrderedItemLine(_ rawLine: String) -> (indent: Int, ordinal: String, text: String)? {
         let (spaces, startIdx) = leadingIndentWidth(rawLine)
         let rest = rawLine[startIdx...]
-        var idx = rest.startIndex
-        var digitCount = 0
-        while idx < rest.endIndex, rest[idx].isASCII, rest[idx].isNumber, digitCount < 9 {
-            digitCount += 1
-            idx = rest.index(after: idx)
-        }
-        guard digitCount > 0, idx < rest.endIndex else { return nil }
-        let delimiter = rest[idx]
-        guard delimiter == "." || delimiter == ")" else { return nil }
-        let afterDelimiter = rest.index(after: idx)
-        guard afterDelimiter < rest.endIndex else { return nil }
-        let sep = rest[afterDelimiter]
-        guard sep == " " || sep == "\t" else { return nil }
-        let ordinal = String(rest[rest.startIndex..<idx])
-        let textStart = rest.index(after: afterDelimiter)
-        let text = String(rest[textStart...]).trimmingCharacters(in: .whitespaces)
-        return (spaces / 2, ordinal, text)
+        let digits = rest.prefix(9).prefix { $0.isASCII && $0.isNumber }
+        guard !digits.isEmpty, digits.endIndex < rest.endIndex else { return nil }
+        let delimiter = rest[digits.endIndex]
+        let afterDelim = rest.index(after: digits.endIndex)
+        guard delimiter == "." || delimiter == ")", afterDelim < rest.endIndex,
+              rest[afterDelim] == " " || rest[afterDelim] == "\t" else { return nil }
+        let text = String(rest[rest.index(after: afterDelim)...]).trimmingCharacters(in: .whitespaces)
+        return (spaces / 2, String(digits), text)
     }
 
     private static func startsDistinctBlock(_ rawLine: String, trimmed: String) -> Bool {
-        if parseFenceOpening(trimmed) != nil
-            || isHorizontalRuleLine(trimmed)
-            || parseATXHeading(trimmed) != nil
-            || trimmed.hasPrefix(">")
-            || parseBulletItemLine(rawLine) != nil
-            || parseOrderedItemLine(rawLine) != nil {
-            return true
-        }
-        return false
+        parseFenceOpening(trimmed) != nil || isHorizontalRuleLine(trimmed) || parseATXHeading(trimmed) != nil
+            || trimmed.hasPrefix(">") || parseBulletItemLine(rawLine) != nil || parseOrderedItemLine(rawLine) != nil
     }
 
     // MARK: - Inline Markdown Parser
 
     private static func isEscapableMarkdownChar(_ ch: Character) -> Bool {
-        switch ch {
-        case "\\", "`", "*", "_", "{", "}", "[", "]", "(", ")", "#", "+", "-", ".", "!", "~", ">":
-            return true
-        default:
-            return false
-        }
+        "\\`*_ {}[]()#+-.!~>".contains(ch) && ch != " "
     }
 
     private static func isASCIIWordChar(_ ch: Character) -> Bool {
-        guard ch.isASCII else { return false }
-        return ch.isLetter || ch.isNumber
+        ch.isASCII && (ch.isLetter || ch.isNumber)
     }
 
     private static func appendSegment(
-        _ str: String,
-        intent: InlinePresentationIntent,
-        link: URL?,
-        into output: inout AttributedString
+        _ str: String, intent: InlinePresentationIntent, link: URL?, into output: inout AttributedString
     ) {
         guard !str.isEmpty else { return }
         var segment = AttributedString(str)
-        if !intent.isEmpty {
-            segment.inlinePresentationIntent = intent
-        }
-        if let link {
-            segment.link = link
-        }
+        if !intent.isEmpty { segment.inlinePresentationIntent = intent }
+        if let link { segment.link = link }
         output.append(segment)
     }
 
@@ -913,249 +726,110 @@ public enum GitHubReleaseUpdateParser {
             }
         }
 
+        let delimiterRules: [(ch: Character, dbl: Bool, wordBoundary: Bool, add: InlinePresentationIntent)] = [
+            ("~", true, false, .strikethrough),
+            ("*", true, false, .stronglyEmphasized),
+            ("_", true, true, .stronglyEmphasized),
+            ("*", false, false, .emphasized),
+            ("_", false, true, .emphasized)
+        ]
+
         while i < end {
             let ch = chars[i]
 
-            // 1. Backslash escape
             if ch == "\\", i + 1 < end, isEscapableMarkdownChar(chars[i + 1]) {
                 plainBuffer.append(chars[i + 1])
                 i += 2
                 continue
             }
 
-            // 2. Inline code span
             if ch == "`" {
                 if let match = matchCodeSpan(context: context, start: i, end: end) {
                     flushPlain()
-                    appendSegment(
-                        match.content,
-                        intent: intent.union(.code),
-                        link: link,
-                        into: &output
-                    )
+                    appendSegment(match.content, intent: intent.union(.code), link: link, into: &output)
                     i = match.nextIndex
                 } else {
-                    var btEnd = i
-                    while btEnd < end && chars[btEnd] == "`" {
-                        plainBuffer.append("`")
-                        btEnd += 1
-                    }
-                    i = btEnd
+                    while i < end && chars[i] == "`" { plainBuffer.append("`"); i += 1 }
                 }
                 continue
             }
 
-            // 3. Inline image ![alt](target)
-            if ch == "!", i + 1 < end, chars[i + 1] == "[",
-               let parsedImage = matchMarkdownLink(context: context, start: i + 1, end: end) {
+            let isImage = ch == "!" && i + 1 < end && chars[i + 1] == "["
+            if isImage || ch == "[",
+               let parsed = matchMarkdownLink(context: context, start: isImage ? i + 1 : i, end: end) {
                 flushPlain()
                 let resolvedURL = link ?? resolveSafeLinkURL(
-                    parsedImage.target,
-                    releaseTag: context.releaseTag,
-                    repositoryWebBaseURL: context.repositoryWebBaseURL
+                    parsed.target, releaseTag: context.releaseTag, repositoryWebBaseURL: context.repositoryWebBaseURL
                 )
-                if parsedImage.labelStart < parsedImage.labelEnd {
+                if parsed.labelStart < parsed.labelEnd {
                     appendInlineRange(
-                        context: context,
-                        range: parsedImage.labelStart..<parsedImage.labelEnd,
-                        intent: intent,
-                        link: resolvedURL,
-                        into: &output
+                        context: context, range: parsed.labelStart..<parsed.labelEnd,
+                        intent: intent, link: resolvedURL, into: &output
                     )
-                } else if resolvedURL != nil {
+                } else if isImage, resolvedURL != nil {
                     appendSegment("Image", intent: intent, link: resolvedURL, into: &output)
                 }
-                i = parsedImage.nextIndex
+                i = parsed.nextIndex
                 continue
             }
 
-            // 4. Markdown link [label](target)
-            if ch == "[", let parsedLink = matchMarkdownLink(context: context, start: i, end: end) {
-                flushPlain()
-                let resolvedURL = link ?? resolveSafeLinkURL(
-                    parsedLink.target,
-                    releaseTag: context.releaseTag,
-                    repositoryWebBaseURL: context.repositoryWebBaseURL
-                )
-                appendInlineRange(
-                    context: context,
-                    range: parsedLink.labelStart..<parsedLink.labelEnd,
-                    intent: intent,
-                    link: resolvedURL,
-                    into: &output
-                )
-                i = parsedLink.nextIndex
-                continue
-            }
-
-            // 5. Strikethrough ~~...~~
-            if ch == "~", i + 1 < end, chars[i + 1] == "~",
-               let close = findClosingDoubleDelimiter(
-                   context: context,
-                   start: i + 2,
-                   end: end,
-                   delimiter: "~",
-                   requireWordBoundary: false
-               ) {
-                flushPlain()
-                appendInlineRange(
-                    context: context,
-                    range: (i + 2)..<close,
-                    intent: intent.union(.strikethrough),
-                    link: link,
-                    into: &output
-                )
-                i = close + 2
-                continue
-            }
-
-            // 6. Bold **...** or __...__
-            if ch == "*", i + 1 < end, chars[i + 1] == "*",
-               let close = findClosingDoubleDelimiter(
-                   context: context,
-                   start: i + 2,
-                   end: end,
-                   delimiter: "*",
-                   requireWordBoundary: false
-               ) {
-                flushPlain()
-                appendInlineRange(
-                    context: context,
-                    range: (i + 2)..<close,
-                    intent: intent.union(.stronglyEmphasized),
-                    link: link,
-                    into: &output
-                )
-                i = close + 2
-                continue
-            }
-
-            if ch == "_", i + 1 < end, chars[i + 1] == "_" {
-                let startsAtBoundary = i == start || !isASCIIWordChar(chars[i - 1])
-                if startsAtBoundary,
-                   let close = findClosingDoubleDelimiter(
-                       context: context,
-                       start: i + 2,
-                       end: end,
-                       delimiter: "_",
-                       requireWordBoundary: true
-                   ) {
+            var matchedDelimiter = false
+            for rule in delimiterRules where ch == rule.ch {
+                let nextIsSame = i + 1 < end && chars[i + 1] == rule.ch
+                guard rule.dbl ? nextIsSame : !nextIsSame else { continue }
+                let delimWidth = rule.dbl ? 2 : 1
+                let boundaryOK = !rule.wordBoundary || i == start || !isASCIIWordChar(chars[i - 1])
+                if boundaryOK, let close = findClosingDelimiter(
+                    context: context, range: (i + delimWidth)..<end,
+                    delimiter: rule.ch, isDouble: rule.dbl, requireWordBoundary: rule.wordBoundary
+                ) {
                     flushPlain()
                     appendInlineRange(
-                        context: context,
-                        range: (i + 2)..<close,
-                        intent: intent.union(.stronglyEmphasized),
-                        link: link,
-                        into: &output
+                        context: context, range: (i + delimWidth)..<close,
+                        intent: intent.union(rule.add), link: link, into: &output
                     )
-                    i = close + 2
-                    continue
+                    i = close + delimWidth
+                    matchedDelimiter = true
+                    break
                 }
             }
+            if matchedDelimiter { continue }
 
-            // 7. Italic *...* or _..._
-            if ch == "*",
-               i + 1 >= end || chars[i + 1] != "*",
-               let close = findClosingSingleDelimiter(
-                   context: context,
-                   start: i + 1,
-                   end: end,
-                   delimiter: "*",
-                   requireWordBoundary: false
-               ) {
+            if link == nil, ch == "h",
+               i == start || (!isASCIIWordChar(chars[i - 1]) && chars[i - 1] != "`"),
+               let autolink = matchBareAutolink(chars: chars, start: i, end: end) {
                 flushPlain()
-                appendInlineRange(
-                    context: context,
-                    range: (i + 1)..<close,
-                    intent: intent.union(.emphasized),
-                    link: link,
-                    into: &output
-                )
-                i = close + 1
+                appendSegment(autolink.text, intent: intent, link: autolink.url, into: &output)
+                i = autolink.nextIndex
                 continue
-            }
-
-            if ch == "_", i + 1 >= end || chars[i + 1] != "_" {
-                let startsAtBoundary = i == start || !isASCIIWordChar(chars[i - 1])
-                if startsAtBoundary,
-                   let close = findClosingSingleDelimiter(
-                       context: context,
-                       start: i + 1,
-                       end: end,
-                       delimiter: "_",
-                       requireWordBoundary: true
-                   ) {
-                    flushPlain()
-                    appendInlineRange(
-                        context: context,
-                        range: (i + 1)..<close,
-                        intent: intent.union(.emphasized),
-                        link: link,
-                        into: &output
-                    )
-                    i = close + 1
-                    continue
-                }
-            }
-
-            // 7. Bare http(s):// autolink
-            if link == nil, ch == "h" {
-                let validPrefixBoundary = i == start || (!isASCIIWordChar(chars[i - 1]) && chars[i - 1] != "`")
-                if validPrefixBoundary,
-                   let autolink = matchBareAutolink(chars: chars, start: i, end: end) {
-                    flushPlain()
-                    appendSegment(
-                        autolink.text,
-                        intent: intent,
-                        link: autolink.url,
-                        into: &output
-                    )
-                    i = autolink.nextIndex
-                    continue
-                }
             }
 
             plainBuffer.append(ch)
             i += 1
         }
-
         flushPlain()
     }
 
     private static func matchCodeSpan(
-        context: InlineRenderContext,
-        start: Int,
-        end: Int
+        context: InlineRenderContext, start: Int, end: Int
     ) -> (content: String, nextIndex: Int)? {
         let chars = context.chars
-        var openCount = 0
         var idx = start
-        while idx < end && chars[idx] == "`" {
-            openCount += 1
-            idx += 1
-        }
+        while idx < end && chars[idx] == "`" { idx += 1 }
+        let openCount = idx - start
         guard openCount > 0 else { return nil }
 
         let memoKey = "bt_\(openCount)_\(end)"
-        if let floor = context.noMatchFloor[memoKey], start >= floor {
-            return nil
-        }
+        if let floor = context.noMatchFloor[memoKey], start >= floor { return nil }
 
         var scan = idx
         while scan < end {
             if chars[scan] == "`" {
-                var closeCount = 0
                 var closeEnd = scan
-                while closeEnd < end && chars[closeEnd] == "`" {
-                    closeCount += 1
-                    closeEnd += 1
-                }
-                if closeCount == openCount {
-                    var content = String(chars[idx..<scan])
-                        .replacingOccurrences(of: "\n", with: " ")
-                    if content.count >= 2,
-                       content.first == " ",
-                       content.last == " ",
+                while closeEnd < end && chars[closeEnd] == "`" { closeEnd += 1 }
+                if closeEnd - scan == openCount {
+                    var content = String(chars[idx..<scan]).replacingOccurrences(of: "\n", with: " ")
+                    if content.count >= 2, content.first == " ", content.last == " ",
                        content.contains(where: { $0 != " " }) {
                         content.removeFirst()
                         content.removeLast()
@@ -1167,352 +841,176 @@ public enum GitHubReleaseUpdateParser {
                 scan += 1
             }
         }
-        let existing = context.noMatchFloor[memoKey] ?? Int.max
-        if start < existing {
-            context.noMatchFloor[memoKey] = start
-        }
+        context.noMatchFloor[memoKey] = min(start, context.noMatchFloor[memoKey] ?? Int.max)
         return nil
     }
 
-    private static func findClosingDoubleDelimiter(
+    private static func findClosingDelimiter(
         context: InlineRenderContext,
-        start: Int,
-        end: Int,
+        range: Range<Int>,
         delimiter: Character,
+        isDouble: Bool,
         requireWordBoundary: Bool
     ) -> Int? {
+        let (start, end) = (range.lowerBound, range.upperBound)
         let chars = context.chars
-        guard start < end, !chars[start].isWhitespace else { return nil }
-        let memoKey = "dbl_\(delimiter)_\(requireWordBoundary ? 1 : 0)_\(end)"
-        if let floor = context.noMatchFloor[memoKey], start >= floor {
-            return nil
-        }
+        let limit = isDouble ? end - 1 : end
+        guard start < limit, !chars[start].isWhitespace else { return nil }
+        let memoKey = "\(isDouble ? "dbl" : "sgl")_\(delimiter)_\(requireWordBoundary ? 1 : 0)_\(end)"
+        if let floor = context.noMatchFloor[memoKey], start >= floor { return nil }
 
         var idx = start
         var sawUnmatchedSingle = false
         var skippedInner = false
-        while idx + 1 < end {
+        while idx < limit {
             if chars[idx] == "\\", idx + 1 < end, isEscapableMarkdownChar(chars[idx + 1]) {
                 idx += 2
                 continue
             }
             if chars[idx] == "`", let span = matchCodeSpan(context: context, start: idx, end: end) {
-                skippedInner = true
-                idx = span.nextIndex
-                continue
+                skippedInner = true; idx = span.nextIndex; continue
             }
             if chars[idx] == "[", let parsedLink = matchMarkdownLink(context: context, start: idx, end: end) {
-                skippedInner = true
-                idx = parsedLink.nextIndex
-                continue
+                skippedInner = true; idx = parsedLink.nextIndex; continue
             }
             if chars[idx] == delimiter {
-                if chars[idx + 1] == delimiter {
-                    let isTripleOrLonger = idx + 2 < end && chars[idx + 2] == delimiter
-                    if isTripleOrLonger && sawUnmatchedSingle {
-                        idx += 1
-                        sawUnmatchedSingle = false
-                        continue
+                let hasPair = idx + 1 < end && chars[idx + 1] == delimiter
+                if isDouble {
+                    if hasPair {
+                        let isTripleOrLonger = idx + 2 < end && chars[idx + 2] == delimiter
+                        if isTripleOrLonger && sawUnmatchedSingle {
+                            idx += 1; sawUnmatchedSingle = false; continue
+                        }
+                        let boundaryOK = !requireWordBoundary || idx + 2 == end || !isASCIIWordChar(chars[idx + 2])
+                        if idx > start && !chars[idx - 1].isWhitespace && boundaryOK { return idx }
+                        if isTripleOrLonger { idx += 1; continue }
+                    } else {
+                        sawUnmatchedSingle.toggle()
                     }
-                    let boundaryOK = !requireWordBoundary
-                        || idx + 2 == end
-                        || !isASCIIWordChar(chars[idx + 2])
-                    if idx > start && !chars[idx - 1].isWhitespace && boundaryOK {
-                        return idx
-                    }
-                    if isTripleOrLonger {
-                        idx += 1
-                        continue
-                    }
-                } else {
-                    sawUnmatchedSingle.toggle()
-                }
-            }
-            idx += 1
-        }
-        if !skippedInner {
-            let existing = context.noMatchFloor[memoKey] ?? Int.max
-            if start < existing {
-                context.noMatchFloor[memoKey] = start
-            }
-        }
-        return nil
-    }
-
-    private static func findClosingSingleDelimiter(
-        context: InlineRenderContext,
-        start: Int,
-        end: Int,
-        delimiter: Character,
-        requireWordBoundary: Bool
-    ) -> Int? {
-        let chars = context.chars
-        guard start < end, !chars[start].isWhitespace else { return nil }
-        let memoKey = "sgl_\(delimiter)_\(requireWordBoundary ? 1 : 0)_\(end)"
-        if let floor = context.noMatchFloor[memoKey], start >= floor {
-            return nil
-        }
-
-        var idx = start
-        var skippedInner = false
-        while idx < end {
-            if chars[idx] == "\\", idx + 1 < end, isEscapableMarkdownChar(chars[idx + 1]) {
-                idx += 2
-                continue
-            }
-            if chars[idx] == "`", let span = matchCodeSpan(context: context, start: idx, end: end) {
-                skippedInner = true
-                idx = span.nextIndex
-                continue
-            }
-            if chars[idx] == "[", let parsedLink = matchMarkdownLink(context: context, start: idx, end: end) {
-                skippedInner = true
-                idx = parsedLink.nextIndex
-                continue
-            }
-            if chars[idx] == delimiter {
-                if idx + 1 < end && chars[idx + 1] == delimiter {
-                    if let innerClose = findClosingDoubleDelimiter(
-                        context: context,
-                        start: idx + 2,
-                        end: end,
-                        delimiter: delimiter,
-                        requireWordBoundary: requireWordBoundary
+                } else if hasPair {
+                    if let innerClose = findClosingDelimiter(
+                        context: context, range: (idx + 2)..<end,
+                        delimiter: delimiter, isDouble: true, requireWordBoundary: requireWordBoundary
                     ) {
-                        skippedInner = true
-                        idx = innerClose + 2
-                        continue
+                        skippedInner = true; idx = innerClose + 2; continue
                     }
-                    idx += 2
-                    continue
-                }
-                let boundaryOK = !requireWordBoundary
-                    || idx + 1 == end
-                    || !isASCIIWordChar(chars[idx + 1])
-                if idx > start && !chars[idx - 1].isWhitespace && boundaryOK {
-                    return idx
+                    idx += 2; continue
+                } else {
+                    let boundaryOK = !requireWordBoundary || idx + 1 == end || !isASCIIWordChar(chars[idx + 1])
+                    if idx > start && !chars[idx - 1].isWhitespace && boundaryOK { return idx }
                 }
             }
             idx += 1
         }
         if !skippedInner {
-            let existing = context.noMatchFloor[memoKey] ?? Int.max
-            if start < existing {
-                context.noMatchFloor[memoKey] = start
-            }
+            context.noMatchFloor[memoKey] = min(start, context.noMatchFloor[memoKey] ?? Int.max)
         }
         return nil
-    }
-
-    private static func unescapeMarkdownTarget(_ raw: String) -> String {
-        var result = ""
-        let chars = Array(raw)
-        var idx = 0
-        while idx < chars.count {
-            if chars[idx] == "\\", idx + 1 < chars.count, isEscapableMarkdownChar(chars[idx + 1]) {
-                result.append(chars[idx + 1])
-                idx += 2
-            } else {
-                result.append(chars[idx])
-                idx += 1
-            }
-        }
-        return result
     }
 
     private static func matchMarkdownLink(
-        context: InlineRenderContext,
-        start: Int,
-        end: Int
+        context: InlineRenderContext, start: Int, end: Int
     ) -> (labelStart: Int, labelEnd: Int, target: String, nextIndex: Int)? {
-        if start > context.lastCloseBracket || start > context.lastCloseParen {
-            return nil
-        }
-        let memoKey = "lnk_\(end)"
-        if let floor = context.noMatchFloor[memoKey], start >= floor {
-            return nil
-        }
-
+        if start > context.lastCloseBracket || start > context.lastCloseParen { return nil }
         let chars = context.chars
-        var idx = start + 1
-        var bracketDepth = 1
-        var labelEnd: Int?
 
-        while idx < end {
-            if chars[idx] == "\\", idx + 1 < end, isEscapableMarkdownChar(chars[idx + 1]) {
-                idx += 2
-                continue
-            }
-            if chars[idx] == "`", let span = matchCodeSpan(context: context, start: idx, end: end) {
-                idx = span.nextIndex
-                continue
-            }
-            if chars[idx] == "[" {
-                bracketDepth += 1
-            } else if chars[idx] == "]" {
-                bracketDepth -= 1
-                if bracketDepth == 0 {
-                    labelEnd = idx
-                    break
+        func scanBalanced(from pos: Int, open: Character, close: Character, allowCodeSpan: Bool) -> Int? {
+            var idx = pos
+            var depth = 1
+            while idx < end {
+                if chars[idx] == "\\", idx + 1 < end, isEscapableMarkdownChar(chars[idx + 1]) { idx += 2; continue }
+                if allowCodeSpan, chars[idx] == "`", let span = matchCodeSpan(context: context, start: idx, end: end) {
+                    idx = span.nextIndex; continue
                 }
-            }
-            idx += 1
-        }
-
-        guard let closeBracket = labelEnd else {
-            if context.lastCloseBracket < end {
-                let existing = context.noMatchFloor[memoKey] ?? Int.max
-                if start < existing && bracketDepth > 0 {
-                    // Only safe to memoize if no `]` existed at or beyond `start` inside this range
+                if chars[idx] == open { depth += 1 } else if chars[idx] == close {
+                    depth -= 1; if depth == 0 { return idx }
                 }
+                idx += 1
             }
             return nil
         }
-        guard closeBracket > start + 1,
-              closeBracket + 1 < end,
-              chars[closeBracket + 1] == "(" else {
+
+        guard let closeBracket = scanBalanced(from: start + 1, open: "[", close: "]", allowCodeSpan: true),
+              closeBracket > start + 1, closeBracket + 1 < end, chars[closeBracket + 1] == "(",
+              let endParen = scanBalanced(from: closeBracket + 2, open: "(", close: ")", allowCodeSpan: false) else {
             return nil
         }
-
-        var urlIdx = closeBracket + 2
-        var parenDepth = 1
-        var closeParen: Int?
-        while urlIdx < end {
-            if chars[urlIdx] == "\\", urlIdx + 1 < end, isEscapableMarkdownChar(chars[urlIdx + 1]) {
-                urlIdx += 2
-                continue
-            }
-            if chars[urlIdx] == "(" {
-                parenDepth += 1
-            } else if chars[urlIdx] == ")" {
-                parenDepth -= 1
-                if parenDepth == 0 {
-                    closeParen = urlIdx
-                    break
-                }
-            }
-            urlIdx += 1
-        }
-
-        guard let endParen = closeParen else { return nil }
-        var rawTarget = String(chars[(closeBracket + 2)..<endParen])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var rawTarget = String(chars[(closeBracket + 2)..<endParen]).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawTarget.isEmpty else { return nil }
-
         if rawTarget.hasPrefix("<"), let angleEnd = rawTarget.firstIndex(of: ">") {
             rawTarget = String(rawTarget[rawTarget.index(after: rawTarget.startIndex)..<angleEnd])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         } else if let spaceIdx = rawTarget.firstIndex(where: \.isWhitespace) {
-            let remainder = rawTarget[spaceIdx...].trimmingCharacters(in: .whitespaces)
-            guard remainder.hasPrefix("\"") || remainder.hasPrefix("'") else {
-                return nil
-            }
+            let rem = rawTarget[spaceIdx...].trimmingCharacters(in: .whitespaces)
+            guard rem.hasPrefix("\"") || rem.hasPrefix("'") else { return nil }
             rawTarget = String(rawTarget[..<spaceIdx])
         }
-
-        rawTarget = unescapeMarkdownTarget(rawTarget)
-        guard !rawTarget.isEmpty, !rawTarget.contains(where: \.isWhitespace) else {
-            return nil
+        var unescaped = ""
+        let targetChars = Array(rawTarget)
+        var tIdx = 0
+        while tIdx < targetChars.count {
+            if targetChars[tIdx] == "\\", tIdx + 1 < targetChars.count, isEscapableMarkdownChar(targetChars[tIdx + 1]) {
+                unescaped.append(targetChars[tIdx + 1]); tIdx += 2
+            } else {
+                unescaped.append(targetChars[tIdx]); tIdx += 1
+            }
         }
-
-        return (start + 1, closeBracket, rawTarget, endParen + 1)
+        guard !unescaped.isEmpty, !unescaped.contains(where: \.isWhitespace) else { return nil }
+        return (start + 1, closeBracket, unescaped, endParen + 1)
     }
 
     private static func matchBareAutolink(
-        chars: [Character],
-        start: Int,
-        end: Int
+        chars: [Character], start: Int, end: Int
     ) -> (text: String, url: URL, nextIndex: Int)? {
-        let remainingCount = end - start
-        guard remainingCount >= 8 else { return nil }
+        guard end - start >= 8 else { return nil }
         let prefix = String(chars[start..<min(end, start + 8)])
-        guard prefix.hasPrefix("https://") || prefix.hasPrefix("http://") else {
-            return nil
-        }
-
+        guard prefix.hasPrefix("https://") || prefix.hasPrefix("http://") else { return nil }
         var urlEnd = start
         while urlEnd < end {
             let ch = chars[urlEnd]
-            if !ch.isASCII || ch.isWhitespace || ch == "<" || ch == ">" || ch == "\"" || ch == "'" {
-                break
-            }
+            if !ch.isASCII || ch.isWhitespace || "<>\"'".contains(ch) { break }
             urlEnd += 1
         }
-
-        let trailingPunctuation: Set<Character> = [
-            ".", ",", ";", ":", "!", "?"
-        ]
         var candidate = Array(chars[start..<urlEnd])
         while let last = candidate.last {
-            if trailingPunctuation.contains(last) {
-                candidate.removeLast()
-                urlEnd -= 1
-                continue
+            if ".,;:!?".contains(last) {
+                candidate.removeLast(); urlEnd -= 1; continue
             }
             if last == ")" || last == "]" {
                 let opener: Character = (last == ")") ? "(" : "["
-                let openCount = candidate.filter { $0 == opener }.count
-                let closeCount = candidate.filter { $0 == last }.count
-                if closeCount > openCount {
-                    candidate.removeLast()
-                    urlEnd -= 1
-                    continue
+                if candidate.count(where: { $0 == last }) > candidate.count(where: { $0 == opener }) {
+                    candidate.removeLast(); urlEnd -= 1; continue
                 }
             }
             break
         }
-
-        let rawURLString = String(candidate)
-        guard let url = URL(string: rawURLString),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http",
-              let host = url.host,
-              !host.isEmpty else {
-            return nil
-        }
-
-        return (rawURLString, url, urlEnd)
-    }
-
-    private static func isRFC3986SchemeName(_ candidate: String) -> Bool {
-        guard let first = candidate.first, first.isASCII, first.isLetter else {
-            return false
-        }
-        return candidate.allSatisfy { ch in
-            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "+" || ch == "." || ch == "-")
-        }
+        let raw = String(candidate)
+        guard let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = url.host, !host.isEmpty else { return nil }
+        return (raw, url, urlEnd)
     }
 
     private static func resolveSafeLinkURL(
-        _ rawTarget: String,
-        releaseTag: String?,
-        repositoryWebBaseURL: URL?
+        _ rawTarget: String, releaseTag: String?, repositoryWebBaseURL: URL?
     ) -> URL? {
         let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-
         if let colonIndex = trimmed.firstIndex(of: ":") {
-            let beforeColon = String(trimmed[..<colonIndex])
-            if isRFC3986SchemeName(beforeColon) {
+            let schemePrefix = trimmed[..<colonIndex]
+            let isRFC3986 = schemePrefix.first.map { $0.isASCII && $0.isLetter } == true
+                && schemePrefix.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "+.-".contains($0)) }
+            if isRFC3986 {
                 guard let url = URL(string: trimmed),
                       let scheme = url.scheme?.lowercased(),
-                      scheme == "https" || scheme == "http" || scheme == "mailto" else {
-                    return nil
-                }
+                      scheme == "https" || scheme == "http" || scheme == "mailto" else { return nil }
                 return url
             }
         }
-
-        if trimmed.hasPrefix("#") || trimmed.hasPrefix("//") {
-            return nil
-        }
-
+        if trimmed.hasPrefix("#") || trimmed.hasPrefix("//") { return nil }
         guard let baseURL = repositoryWebBaseURL,
-              let releaseTag = releaseTag?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !releaseTag.isEmpty,
-              releaseTag != "." && releaseTag != ".." && !releaseTag.contains("/") else {
-            return nil
-        }
+              let tag = releaseTag?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !tag.isEmpty, tag != ".", tag != "..", !tag.contains("/") else { return nil }
 
         var pathPart = trimmed
         var fragmentPart: String?
@@ -1525,31 +1023,18 @@ public enum GitHubReleaseUpdateParser {
             queryPart = String(pathPart[pathPart.index(after: queryIdx)...])
             pathPart = String(pathPart[..<queryIdx])
         }
-
-        var relative = pathPart
-        while relative.hasPrefix("./") {
-            relative = String(relative.dropFirst(2))
-        }
-        while relative.hasPrefix("/") {
-            relative = String(relative.dropFirst())
-        }
-        guard !relative.isEmpty else { return nil }
-
-        let segments = relative.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-        guard !segments.isEmpty,
-              segments.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
-            return nil
-        }
+        while pathPart.hasPrefix("./") { pathPart = String(pathPart.dropFirst(2)) }
+        while pathPart.hasPrefix("/") { pathPart = String(pathPart.dropFirst()) }
+        let segments = pathPart.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !pathPart.isEmpty, !segments.isEmpty,
+              segments.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
 
         var resolved = baseURL.appendingPathComponent("blob", isDirectory: true)
-            .appendingPathComponent(releaseTag, isDirectory: true)
-        for (index, segment) in segments.enumerated() {
-            let isDirectory = index < segments.count - 1
-            resolved.appendPathComponent(segment, isDirectory: isDirectory)
+            .appendingPathComponent(tag, isDirectory: true)
+        for (idx, seg) in segments.enumerated() {
+            resolved.appendPathComponent(seg, isDirectory: idx < segments.count - 1)
         }
-        if queryPart == nil && fragmentPart == nil {
-            return resolved
-        }
+        guard queryPart != nil || fragmentPart != nil else { return resolved }
         var components = URLComponents(url: resolved, resolvingAgainstBaseURL: false)
         components?.percentEncodedQuery = queryPart
         components?.percentEncodedFragment = fragmentPart

@@ -47,22 +47,6 @@ public struct AppBackupManifest: Codable, Equatable, Sendable {
         self.bundleVersion = appInfo[string: "CFBundleVersion"] ?? ""
         self.installGeneration = generation
     }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.bundleIdentifier = try container.decode(String.self, forKey: .bundleIdentifier)
-        self.shortVersionString = try container.decode(String.self, forKey: .shortVersionString)
-        self.bundleVersion = try container.decode(String.self, forKey: .bundleVersion)
-        self.installGeneration = try container.decode(String.self, forKey: .installGeneration)
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(bundleIdentifier, forKey: .bundleIdentifier)
-        try container.encode(shortVersionString, forKey: .shortVersionString)
-        try container.encode(bundleVersion, forKey: .bundleVersion)
-        try container.encode(installGeneration, forKey: .installGeneration)
-    }
 }
 
 public enum AppBackupStagingResult: Equatable, Sendable {
@@ -199,19 +183,22 @@ public enum BackupTransactionStore {
             try? fm.removeItem(at: stagingDir)
         }
 
-        let provisionURL = bundleURL.appendingPathComponent("embedded.mobileprovision")
-        let hasProvision = checkBackupSourceRegularFile(at: provisionURL, label: "embedded.mobileprovision")
-
-        let infoPlistURL = bundleURL.appendingPathComponent("Info.plist")
-        let hasInfoPlist = checkBackupSourceRegularFile(at: infoPlistURL, label: "Info.plist")
-
-        let codeResourcesURL = bundleURL
-            .appendingPathComponent("_CodeSignature")
-            .appendingPathComponent("CodeResources")
-        let hasCodeResources = checkBackupSourceRegularFile(
-            at: codeResourcesURL,
-            label: "_CodeSignature/CodeResources"
-        )
+        let metadataSources: [(src: URL, dstName: String, label: String)] = [
+            (
+                bundleURL.appendingPathComponent("_CodeSignature").appendingPathComponent("CodeResources"),
+                "CodeResources",
+                "_CodeSignature/CodeResources"
+            ),
+            (bundleURL.appendingPathComponent("Info.plist"), "Info.plist", "Info.plist"),
+            (
+                bundleURL.appendingPathComponent("embedded.mobileprovision"),
+                "embedded.mobileprovision",
+                "embedded.mobileprovision"
+            )
+        ]
+        let presentMetadata = metadataSources.filter {
+            checkBackupSourceRegularFile(at: $0.src, label: $0.label)
+        }
 
         let executableSliceContext: Macho.SliceContext?
         if checkBackupSourceRegularFile(at: executableURL, label: "executable") {
@@ -228,7 +215,7 @@ public enum BackupTransactionStore {
             executableSliceContext = nil
         }
 
-        guard hasProvision || executableSliceContext != nil || hasInfoPlist || hasCodeResources else {
+        guard !presentMetadata.isEmpty || executableSliceContext != nil else {
             return .noneApplicable
         }
 
@@ -239,40 +226,14 @@ public enum BackupTransactionStore {
             return .failed
         }
 
-        if hasCodeResources {
+        for item in presentMetadata {
             do {
                 try cloneOrCopyRegularFileNoFollow(
-                    from: codeResourcesURL,
-                    to: stagingDir.appendingPathComponent("CodeResources")
+                    from: item.src,
+                    to: stagingDir.appendingPathComponent(item.dstName)
                 )
             } catch {
-                PlayCoverDiagnostics.log("Failed to stage CodeResources backup: \(error)", isError: true)
-                try? fm.removeItem(at: stagingDir)
-                return .failed
-            }
-        }
-
-        if hasInfoPlist {
-            do {
-                try cloneOrCopyRegularFileNoFollow(
-                    from: infoPlistURL,
-                    to: stagingDir.appendingPathComponent("Info.plist")
-                )
-            } catch {
-                PlayCoverDiagnostics.log("Failed to stage Info.plist backup: \(error)", isError: true)
-                try? fm.removeItem(at: stagingDir)
-                return .failed
-            }
-        }
-
-        if hasProvision {
-            do {
-                try cloneOrCopyRegularFileNoFollow(
-                    from: provisionURL,
-                    to: stagingDir.appendingPathComponent("embedded.mobileprovision")
-                )
-            } catch {
-                PlayCoverDiagnostics.log("Failed to stage embedded.mobileprovision backup: \(error)", isError: true)
+                PlayCoverDiagnostics.log("Failed to stage \(item.dstName) backup: \(error)", isError: true)
                 try? fm.removeItem(at: stagingDir)
                 return .failed
             }
@@ -356,17 +317,16 @@ public enum BackupTransactionStore {
         url.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
+    private static func hasDirectoryPrefix(_ path: String, of dirPath: String) -> Bool {
+        let prefix = dirPath.hasSuffix("/") ? dirPath : (dirPath + "/")
+        return path.hasPrefix(prefix)
+    }
+
     public static func isSubpath(_ candidate: URL, of directory: URL) -> Bool {
-        let stdDir = directory.standardizedFileURL.path
-        let stdCand = candidate.standardizedFileURL.path
-        let stdPrefix = stdDir.hasSuffix("/") ? stdDir : (stdDir + "/")
-        if stdCand.hasPrefix(stdPrefix) {
+        if hasDirectoryPrefix(candidate.standardizedFileURL.path, of: directory.standardizedFileURL.path) {
             return true
         }
-        let realDir = canonicalFilePath(directory)
-        let realCand = canonicalFilePath(candidate)
-        let realPrefix = realDir.hasSuffix("/") ? realDir : (realDir + "/")
-        return realCand.hasPrefix(realPrefix)
+        return hasDirectoryPrefix(canonicalFilePath(candidate), of: canonicalFilePath(directory))
     }
 
     public static func probePathPresence(at targetURL: URL) -> PathPresence {
@@ -411,6 +371,29 @@ public enum BackupTransactionStore {
         ".\(directoryName).invalidated-"
     }
 
+    private static func errnoSummary(_ err: Int32) -> String {
+        "\(String(cString: strerror(err))) (errno=\(err))"
+    }
+
+    private static func invalidatedBackupURL(for targetDir: URL) -> URL {
+        targetDir.deletingLastPathComponent().appendingPathComponent(
+            "\(invalidatedBackupPrefix(for: targetDir.lastPathComponent))\(UUID().uuidString)"
+        )
+    }
+
+    private static func renameOrMove(
+        from src: URL,
+        to dst: URL,
+        onRenameFailure: ((Int32) -> Void)? = nil
+    ) throws {
+        if Darwin.rename(src.path, dst.path) == 0 {
+            return
+        }
+        let renameErr = errno
+        onRenameFailure?(renameErr)
+        try FileManager.default.moveItem(at: src, to: dst)
+    }
+
     public static func quarantineAppBackups(at targetDir: URL, bundleIdentifier: String) throws -> URL? {
         guard isValidatedBackupTarget(targetDir, bundleIdentifier: bundleIdentifier) else {
             throw PlayCoverError.playToolsError(
@@ -421,30 +404,25 @@ public enum BackupTransactionStore {
         case .absent:
             return nil
         case .queryFailed(let err):
-            let msg = String(cString: strerror(err))
+            let detail = errnoSummary(err)
             PlayCoverDiagnostics.log(
-                "Failed to query AppBackups before quarantine for \(bundleIdentifier): \(msg) (errno=\(err))",
+                "Failed to query AppBackups before quarantine for \(bundleIdentifier): \(detail)",
                 isError: true
             )
             throw PlayCoverError.playToolsError(
-                "Failed to query AppBackups for \(bundleIdentifier): \(msg) (errno=\(err))"
+                "Failed to query AppBackups for \(bundleIdentifier): \(detail)"
             )
         case .present:
             break
         }
-        let invalidatedDir = targetDir.deletingLastPathComponent().appendingPathComponent(
-            "\(invalidatedBackupPrefix(for: targetDir.lastPathComponent))\(UUID().uuidString)"
-        )
-        if Darwin.rename(targetDir.path, invalidatedDir.path) == 0 {
-            return invalidatedDir
+        let invalidatedDir = invalidatedBackupURL(for: targetDir)
+        try renameOrMove(from: targetDir, to: invalidatedDir) { renameErr in
+            PlayCoverDiagnostics.log(
+                "Atomic rename failed quarantining AppBackups for \(bundleIdentifier): " +
+                    "\(String(cString: strerror(renameErr)))",
+                isError: true
+            )
         }
-        let renameErr = errno
-        PlayCoverDiagnostics.log(
-            "Atomic rename failed quarantining AppBackups for \(bundleIdentifier): " +
-                "\(String(cString: strerror(renameErr)))",
-            isError: true
-        )
-        try FileManager.default.moveItem(at: targetDir, to: invalidatedDir)
         return invalidatedDir
     }
 
@@ -472,8 +450,7 @@ public enum BackupTransactionStore {
             return false
         case .queryFailed(let err):
             PlayCoverDiagnostics.log(
-                "Failed to query quarantined AppBackups for \(bundleIdentifier): " +
-                    "\(String(cString: strerror(err))) (errno=\(err))",
+                "Failed to query quarantined AppBackups for \(bundleIdentifier): \(errnoSummary(err))",
                 isError: true
             )
             return false
@@ -491,22 +468,19 @@ public enum BackupTransactionStore {
         case .queryFailed(let err):
             PlayCoverDiagnostics.log(
                 "Cannot restore quarantined AppBackups for \(bundleIdentifier): " +
-                    "failed to query active path \(targetDir.path): \(String(cString: strerror(err))) (errno=\(err))",
+                    "failed to query active path \(targetDir.path): \(errnoSummary(err))",
                 isError: true
             )
             return false
         }
-        if Darwin.rename(quarantinedDir.path, targetDir.path) == 0 {
-            return true
-        }
-        let renameErr = errno
+        var lastRenameErr: Int32 = 0
         do {
-            try FileManager.default.moveItem(at: quarantinedDir, to: targetDir)
+            try renameOrMove(from: quarantinedDir, to: targetDir) { lastRenameErr = $0 }
             return true
         } catch {
             PlayCoverDiagnostics.log(
                 "Failed to restore quarantined AppBackups for \(bundleIdentifier) " +
-                    "(rename errno=\(renameErr)): \(error)",
+                    "(rename errno=\(lastRenameErr)): \(error)",
                 isError: true
             )
             return false
@@ -588,32 +562,35 @@ public enum BackupTransactionStore {
             return true
         case .queryFailed(let err):
             PlayCoverDiagnostics.log(
-                "Failed to query AppBackups for invalidation at \(targetDir.path) (\(bundleIdentifier)): " +
-                    "\(String(cString: strerror(err))) (errno=\(err))",
+                "Failed to query AppBackups for invalidation at \(targetDir.path) " +
+                    "(\(bundleIdentifier)): \(errnoSummary(err))",
                 isError: true
             )
             return false
         case .present:
             break
         }
-        let invalidatedDir = targetDir.deletingLastPathComponent().appendingPathComponent(
-            "\(invalidatedBackupPrefix(for: targetDir.lastPathComponent))\(UUID().uuidString)"
-        )
-        if Darwin.rename(targetDir.path, invalidatedDir.path) == 0 {
+        let invalidatedDir = invalidatedBackupURL(for: targetDir)
+        func tryEvictAndRemove(failureLabel: String) -> Bool {
+            guard Darwin.rename(targetDir.path, invalidatedDir.path) == 0 else {
+                return false
+            }
             do {
                 try fm.removeItem(at: invalidatedDir)
             } catch {
                 PlayCoverDiagnostics.log(
-                    "Evicted stale AppBackups for \(bundleIdentifier) to \(invalidatedDir.lastPathComponent), " +
-                        "but removal failed: \(error)",
+                    "\(failureLabel) \(invalidatedDir.lastPathComponent) for \(bundleIdentifier): \(error)",
                     isError: true
                 )
             }
             return true
         }
 
-        let renameErr = errno
-        let renameMessage = String(cString: strerror(renameErr))
+        if tryEvictAndRemove(failureLabel: "Evicted stale AppBackups, removal failed at") {
+            return true
+        }
+
+        let renameMessage = String(cString: strerror(errno))
         do {
             try fm.removeItem(at: targetDir)
             return true
@@ -648,19 +625,8 @@ public enum BackupTransactionStore {
                     }
                 }
             }
-            if Darwin.rmdir(targetDir.path) == 0 {
-                return true
-            }
-            if Darwin.rename(targetDir.path, invalidatedDir.path) == 0 {
-                do {
-                    try fm.removeItem(at: invalidatedDir)
-                } catch {
-                    PlayCoverDiagnostics.log(
-                        "Failed to remove evicted AppBackups \(invalidatedDir.lastPathComponent) " +
-                            "for \(bundleIdentifier): \(error)",
-                        isError: true
-                    )
-                }
+            if Darwin.rmdir(targetDir.path) == 0 ||
+                tryEvictAndRemove(failureLabel: "Failed to remove evicted AppBackups") {
                 return true
             }
             PlayCoverDiagnostics.log(
@@ -695,13 +661,13 @@ public enum BackupTransactionStore {
         case .absent:
             return
         case .queryFailed(let err):
-            let msg = String(cString: strerror(err))
+            let detail = errnoSummary(err)
             PlayCoverDiagnostics.log(
-                "Failed to query AppBackups before launch for \(bundleID): \(msg) (errno=\(err))",
+                "Failed to query AppBackups before launch for \(bundleID): \(detail)",
                 isError: true
             )
             throw PlayCoverError.playToolsError(
-                "Failed to inspect AppBackups for \(bundleID): \(msg) (errno=\(err))"
+                "Failed to inspect AppBackups for \(bundleID): \(detail)"
             )
         case .present:
             if !verifyAppBackupManifest(in: backupDir, for: appInfo) {
@@ -782,25 +748,22 @@ public enum BackupTransactionStore {
                 try fm.moveItem(at: incomingDir, to: targetDir)
                 try? fm.removeItem(at: previousDir)
             } catch {
-                if Darwin.rename(previousDir.path, targetDir.path) != 0 {
-                    do {
-                        try fm.moveItem(at: previousDir, to: targetDir)
-                    } catch let restoreError {
-                        PlayCoverDiagnostics.log(
-                            "Critical: failed to restore previous AppBackups for \(bundleIdentifier) " +
-                                "from \(previousDir.path) to \(targetDir.path): \(restoreError)",
-                            isError: true
-                        )
-                    }
+                do {
+                    try renameOrMove(from: previousDir, to: targetDir)
+                } catch let restoreError {
+                    PlayCoverDiagnostics.log(
+                        "Critical: failed to restore previous AppBackups for \(bundleIdentifier) " +
+                            "from \(previousDir.path) to \(targetDir.path): \(restoreError)",
+                        isError: true
+                    )
                 }
                 throw error
             }
         case .absent:
             try fm.moveItem(at: incomingDir, to: targetDir)
         case .queryFailed(let err):
-            let msg = String(cString: strerror(err))
             throw PlayCoverError.playToolsError(
-                "Failed to query target AppBackups for \(bundleIdentifier): \(msg) (errno=\(err))"
+                "Failed to query target AppBackups for \(bundleIdentifier): \(errnoSummary(err))"
             )
         }
     }
@@ -818,24 +781,23 @@ public enum BackupTransactionStore {
             )
         }
         let fm = FileManager.default
+        func requireInvalidated(_ label: String = "stale") throws {
+            guard invalidateAppBackups(at: targetDir, bundleIdentifier: bundleIdentifier) else {
+                throw PlayCoverError.playToolsError(
+                    "Failed to evict \(label) AppBackups for \(bundleIdentifier)"
+                )
+            }
+        }
 
         let stagingDir: URL
         switch stagingResult {
         case .staged(let url):
             stagingDir = url
         case .noneApplicable:
-            guard invalidateAppBackups(at: targetDir, bundleIdentifier: bundleIdentifier) else {
-                throw PlayCoverError.playToolsError(
-                    "Failed to evict stale AppBackups for \(bundleIdentifier)"
-                )
-            }
+            try requireInvalidated()
             return .noneApplicable
         case .failed:
-            guard invalidateAppBackups(at: targetDir, bundleIdentifier: bundleIdentifier) else {
-                throw PlayCoverError.playToolsError(
-                    "Failed to evict stale AppBackups for \(bundleIdentifier)"
-                )
-            }
+            try requireInvalidated()
             return .degradedWithoutBackups
         }
 
@@ -848,11 +810,7 @@ public enum BackupTransactionStore {
             if fm.fileExists(atPath: stagingDir.path) {
                 try? fm.removeItem(at: stagingDir)
             }
-            guard invalidateAppBackups(at: targetDir, bundleIdentifier: bundleIdentifier) else {
-                throw PlayCoverError.playToolsError(
-                    "Failed to evict unbound AppBackups for \(bundleIdentifier)"
-                )
-            }
+            try requireInvalidated("unbound")
             return .degradedWithoutBackups
         }
 

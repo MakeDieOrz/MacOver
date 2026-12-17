@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import PlayCoverCore
 import Security
 import Synchronization
 
@@ -38,14 +39,7 @@ public enum MCPTokenAuth {
     }
 
     public static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
-        let a = Array(lhs.utf8)
-        let b = Array(rhs.utf8)
-        guard a.count == b.count else { return false }
-        var diff: UInt8 = 0
-        for idx in a.indices {
-            diff |= a[idx] ^ b[idx]
-        }
-        return diff == 0
+        LoopbackPeerIdentity.constantTimeEquals(lhs, rhs)
     }
 }
 
@@ -80,73 +74,16 @@ public enum MCPProcessIdentity {
         ownsLocalTCPPort port: UInt16,
         connectedToPort remotePort: UInt16
     ) -> Bool {
-        guard pid > 0, port > 0 else { return false }
-        let estimatedSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        guard estimatedSize > 0 else { return false }
-        let fdInfoSize = MemoryLayout<proc_fdinfo>.stride
-        let count = Int(estimatedSize) / fdInfoSize + 16
-        var fdInfos = [proc_fdinfo](repeating: proc_fdinfo(), count: count)
-        let actualSize = fdInfos.withUnsafeMutableBytes { raw -> Int32 in
-            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, raw.baseAddress, Int32(raw.count))
-        }
-        guard actualSize > 0 else { return false }
-        let fdCount = Int(actualSize) / fdInfoSize
-        let targetNetPort = Int32(port.bigEndian)
-        let expectedRemoteNetPort = Int32(remotePort.bigEndian)
-        for idx in 0..<fdCount {
-            let info = fdInfos[idx]
-            guard info.proc_fdtype == PROX_FDTYPE_SOCKET else { continue }
-            var sockInfo = socket_fdinfo()
-            let sockSize = proc_pidfdinfo(
-                pid,
-                info.proc_fd,
-                PROC_PIDFDSOCKETINFO,
-                &sockInfo,
-                Int32(MemoryLayout<socket_fdinfo>.size)
-            )
-            guard sockSize == Int32(MemoryLayout<socket_fdinfo>.size) else { continue }
-            let family = sockInfo.psi.soi_family
-            guard family == AF_INET || family == AF_INET6 else { continue }
-            guard sockInfo.psi.soi_kind == SOCKINFO_TCP else { continue }
-            let ini = sockInfo.psi.soi_proto.pri_tcp.tcpsi_ini
-            if ini.insi_lport == targetNetPort {
-                if remotePort == 0 || ini.insi_fport == expectedRemoteNetPort {
-                    return true
-                }
-            }
-        }
-        return false
+        LoopbackPeerIdentity.process(pid, ownsLocalTCPPort: port, connectedToPort: remotePort)
     }
 
     public static func findSameUIDPeerPID(forAcceptedFD fd: Int32) -> Int32? {
         guard let (peerPort, listenPort) = socketPeerPort(fd: fd) else { return nil }
-        let uid = Darwin.getuid()
-        let estimatedBytes = proc_listpids(UInt32(PROC_UID_ONLY), uid, nil, 0)
-        guard estimatedBytes > 0 else { return nil }
-        let count = Int(estimatedBytes) / MemoryLayout<pid_t>.stride + 32
-        var pids = [pid_t](repeating: 0, count: count)
-        let actualBytes = pids.withUnsafeMutableBytes { raw -> Int32 in
-            proc_listpids(UInt32(PROC_UID_ONLY), uid, raw.baseAddress, Int32(raw.count))
-        }
-        guard actualBytes > 0 else { return nil }
-        let pidCount = Int(actualBytes) / MemoryLayout<pid_t>.stride
-        for idx in 0..<pidCount {
-            let pid = pids[idx]
-            guard pid > 0 else { continue }
-            if process(pid, ownsLocalTCPPort: peerPort, connectedToPort: listenPort) {
-                return pid
-            }
-        }
-        return nil
+        return LoopbackPeerIdentity.findSameUIDPeerPID(peerPort: peerPort, listenPort: listenPort)
     }
 
     public static func bsdInfo(for pid: Int32) -> proc_bsdinfo? {
-        guard pid > 0 else { return nil }
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        let copied = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
-        guard copied >= size else { return nil }
-        return info
+        LoopbackPeerIdentity.bsdInfo(for: pid)
     }
 
     public static func startTimeSec(for pid: Int32) -> UInt64? {
@@ -154,15 +91,7 @@ public enum MCPProcessIdentity {
     }
 
     public static func executablePath(for pid: Int32) -> String? {
-        guard pid > 0 else { return nil }
-        var buffer = [CChar](repeating: 0, count: 4096)
-        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
-        guard length > 0 else { return nil }
-        let bytes = buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }
-        guard let rawPath = String(bytes: bytes, encoding: .utf8), !rawPath.isEmpty else {
-            return nil
-        }
-        return URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().path
+        LoopbackPeerIdentity.executablePath(for: pid, resolvingSymlinks: true)
     }
 
     public static func enclosingAppBundleIdentifier(forExecutablePath path: String) -> String? {
@@ -290,32 +219,47 @@ public enum MCPDaemonSessionFile {
             .appendingPathComponent("daemon.json")
     }
 
-    public static func write(_ session: MCPDaemonSession, to url: URL = defaultURL()) throws {
+    private static func openOwnedSessionDir(
+        for url: URL,
+        forWrite: Bool
+    ) throws -> (dirFD: Int32, fileName: String) {
+        let makeIOError: (String) -> MCPDaemonSessionFileError = forWrite
+            ? { .writeFailed($0) }
+            : { .readFailed($0) }
         let dir = url.deletingLastPathComponent()
         let fileName = url.lastPathComponent
         guard !fileName.isEmpty, !fileName.contains("/"), fileName != ".", fileName != ".." else {
-            throw MCPDaemonSessionFileError.writeFailed("invalid session filename")
+            throw makeIOError("invalid session filename")
         }
-
-        try FileManager.default.createDirectory(
-            at: dir,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
+        if forWrite {
+            try FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
 
         // Pin parent directory descriptor with O_DIRECTORY | O_NOFOLLOW to avoid lstat->chmod TOCTOU.
         let dirFD = Darwin.open(dir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         if dirFD < 0 {
             if errno == ELOOP || errno == ENOTDIR {
-                throw MCPDaemonSessionFileError.insecurePermissions("session directory is a symlink or not a directory")
+                throw MCPDaemonSessionFileError.insecurePermissions(
+                    "session directory is a symlink or not a directory"
+                )
             }
-            throw MCPDaemonSessionFileError.writeFailed(String(cString: strerror(errno)))
+            let message = forWrite
+                ? String(cString: strerror(errno))
+                : "session directory missing or unreadable"
+            throw makeIOError(message)
         }
-        defer { Darwin.close(dirFD) }
+        var transferred = false
+        defer {
+            if !transferred { Darwin.close(dirFD) }
+        }
 
         var dirStat = stat()
         guard Darwin.fstat(dirFD, &dirStat) == 0 else {
-            throw MCPDaemonSessionFileError.writeFailed(String(cString: strerror(errno)))
+            throw makeIOError(String(cString: strerror(errno)))
         }
         guard (dirStat.st_mode & S_IFMT) == S_IFDIR else {
             throw MCPDaemonSessionFileError.insecurePermissions("session directory is not a real directory")
@@ -323,9 +267,27 @@ public enum MCPDaemonSessionFile {
         guard dirStat.st_uid == getuid() else {
             throw MCPDaemonSessionFileError.insecurePermissions("session directory owner mismatch")
         }
-        guard Darwin.fchmod(dirFD, 0o700) == 0 else {
-            throw MCPDaemonSessionFileError.writeFailed("fchmod 0700 failed: \(String(cString: strerror(errno)))")
+        if forWrite {
+            guard Darwin.fchmod(dirFD, 0o700) == 0 else {
+                throw MCPDaemonSessionFileError.writeFailed(
+                    "fchmod 0700 failed: \(String(cString: strerror(errno)))"
+                )
+            }
+        } else {
+            let dirPerms = dirStat.st_mode & 0o777
+            guard (dirPerms & 0o077) == 0 else {
+                throw MCPDaemonSessionFileError.insecurePermissions(
+                    String(format: "session directory mode %o too permissive", dirPerms)
+                )
+            }
         }
+        transferred = true
+        return (dirFD, fileName)
+    }
+
+    public static func write(_ session: MCPDaemonSession, to url: URL = defaultURL()) throws {
+        let (dirFD, fileName) = try openOwnedSessionDir(for: url, forWrite: true)
+        defer { Darwin.close(dirFD) }
 
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -368,20 +330,10 @@ public enum MCPDaemonSessionFile {
         }
 
         var writeOK = true
-        data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
-            var offset = 0
-            while offset < rawBuf.count {
-                let n = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
-                if n < 0 && errno == EINTR {
-                    continue
-                }
-                if n <= 0 {
-                    writeOK = false
-                    break
-                }
-                offset += n
-            }
+        do {
+            try POSIXFileIO.writeAll(fd: fd, data: data)
+        } catch {
+            writeOK = false
         }
         let chmodOK = Darwin.fchmod(fd, 0o600) == 0
         _ = Darwin.fsync(fd)
@@ -398,37 +350,8 @@ public enum MCPDaemonSessionFile {
     }
 
     public static func read(from url: URL = defaultURL()) throws -> MCPDaemonSession {
-        let dir = url.deletingLastPathComponent()
-        let fileName = url.lastPathComponent
-        guard !fileName.isEmpty, !fileName.contains("/"), fileName != ".", fileName != ".." else {
-            throw MCPDaemonSessionFileError.readFailed("invalid session filename")
-        }
-
-        let dirFD = Darwin.open(dir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        if dirFD < 0 {
-            if errno == ELOOP || errno == ENOTDIR {
-                throw MCPDaemonSessionFileError.insecurePermissions("session directory is a symlink or not a directory")
-            }
-            throw MCPDaemonSessionFileError.readFailed("session directory missing or unreadable")
-        }
+        let (dirFD, fileName) = try openOwnedSessionDir(for: url, forWrite: false)
         defer { Darwin.close(dirFD) }
-
-        var dirStat = stat()
-        guard Darwin.fstat(dirFD, &dirStat) == 0 else {
-            throw MCPDaemonSessionFileError.readFailed(String(cString: strerror(errno)))
-        }
-        guard (dirStat.st_mode & S_IFMT) == S_IFDIR else {
-            throw MCPDaemonSessionFileError.insecurePermissions("session directory is not a real directory")
-        }
-        guard dirStat.st_uid == getuid() else {
-            throw MCPDaemonSessionFileError.insecurePermissions("session directory owner mismatch")
-        }
-        let dirPerms = dirStat.st_mode & 0o777
-        guard (dirPerms & 0o077) == 0 else {
-            throw MCPDaemonSessionFileError.insecurePermissions(
-                String(format: "session directory mode %o too permissive", dirPerms)
-            )
-        }
 
         let fd = Darwin.openat(dirFD, fileName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         if fd < 0 {
@@ -545,53 +468,11 @@ public enum MCPFramedSocketIO {
             throw MCPSocketError.protocolError("Frame too large: \(data.count)")
         }
         var lenBE = UInt32(data.count).bigEndian
-        let wrote = withUnsafeBytes(of: &lenBE) { hdrBuf -> Bool in
-            data.withUnsafeBytes { bodyBuf -> Bool in
-                guard let hdrPtr = hdrBuf.baseAddress else { return false }
-                let hdrLen = hdrBuf.count
-                let bodyLen = bodyBuf.count
-                if bodyLen == 0 {
-                    return writeAll(fd: fd, base: hdrPtr, count: hdrLen)
-                }
-                guard let bodyPtr = bodyBuf.baseAddress else { return false }
-                var hdrOff = 0
-                var bodyOff = 0
-                while hdrOff < hdrLen || bodyOff < bodyLen {
-                    var iovs: [iovec] = []
-                    if hdrOff < hdrLen {
-                        iovs.append(iovec(
-                            iov_base: UnsafeMutableRawPointer(mutating: hdrPtr.advanced(by: hdrOff)),
-                            iov_len: hdrLen - hdrOff
-                        ))
-                    }
-                    if bodyOff < bodyLen {
-                        iovs.append(iovec(
-                            iov_base: UnsafeMutableRawPointer(mutating: bodyPtr.advanced(by: bodyOff)),
-                            iov_len: bodyLen - bodyOff
-                        ))
-                    }
-                    let n = iovs.withUnsafeMutableBufferPointer { buf in
-                        Darwin.writev(fd, buf.baseAddress, Int32(buf.count))
-                    }
-                    if n <= 0 {
-                        if n < 0 && errno == EINTR { continue }
-                        return false
-                    }
-                    var remaining = n
-                    if hdrOff < hdrLen {
-                        let advanceHdr = min(remaining, hdrLen - hdrOff)
-                        hdrOff += advanceHdr
-                        remaining -= advanceHdr
-                    }
-                    if remaining > 0 {
-                        bodyOff += remaining
-                    }
-                }
-                return true
-            }
-        }
-        guard wrote else {
-            throw MCPSocketError.socketFailed(String(cString: strerror(errno)))
+        let header = withUnsafeBytes(of: &lenBE) { Data($0) }
+        do {
+            try POSIXFileIO.writevAll(fd: fd, header: header, body: data)
+        } catch {
+            throw MCPSocketError.socketFailed(error.localizedDescription)
         }
     }
 
@@ -723,20 +604,6 @@ public enum MCPFramedSocketIO {
         return fd
     }
 
-    private static func writeAll(fd: Int32, base: UnsafeRawPointer?, count: Int) -> Bool {
-        guard count > 0, let base else { return count == 0 }
-        var sent = 0
-        while sent < count {
-            let n = Darwin.write(fd, base.advanced(by: sent), count - sent)
-            if n <= 0 {
-                if n < 0 && errno == EINTR { continue }
-                return false
-            }
-            sent += n
-        }
-        return true
-    }
-
     private static func readExact(fd: Int32, base: UnsafeMutableRawPointer?, count: Int) -> Int {
         guard count > 0, let base else { return 0 }
         var total = 0
@@ -779,6 +646,61 @@ public struct MCPIPCResponseEnvelope: Codable, Sendable {
     }
 }
 
+private enum LoopbackAcceptSupport {
+    static func acceptLoop(
+        listenFD: Int32,
+        isStopped: () -> Bool,
+        admit: (Int32, Date) -> Bool,
+        onAccepted: (Int32) -> Void
+    ) {
+        while !isStopped() {
+            var addr = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.accept(listenFD, saPtr, &len)
+                }
+            }
+            if clientFD < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            guard admit(clientFD, Date()) else {
+                Darwin.close(clientFD)
+                continue
+            }
+            onAccepted(clientFD)
+        }
+    }
+
+    static func admitPendingFD(
+        _ clientFD: Int32,
+        now: Date,
+        pending: inout [Int32: Date],
+        maxPending: Int,
+        timeoutSeconds: TimeInterval
+    ) -> Bool {
+        if pending.count >= maxPending {
+            let cutoff = now.addingTimeInterval(-timeoutSeconds)
+            for pendingFD in pending.filter({ $0.value <= cutoff }).map(\.key) {
+                // Shutdown inside caller's state lock so cleanup cannot recycle FD before shutdown (R3-LOW-05a).
+                Darwin.shutdown(pendingFD, SHUT_RDWR)
+                pending.removeValue(forKey: pendingFD)
+            }
+        }
+        guard pending.count < maxPending else { return false }
+        pending[clientFD] = now
+        return true
+    }
+
+    static func shutdownAndClear(_ fds: inout [Int32: Date]) {
+        for fd in fds.keys {
+            Darwin.shutdown(fd, SHUT_RDWR)
+        }
+        fds.removeAll()
+    }
+}
+
 public final class MCPLoopbackServer: Sendable {
     public typealias ToolHandler = @Sendable (String, [String: MCPJSONValue]) async -> MCPToolCallResult
     public static let maxPreAuthClients = 32
@@ -791,6 +713,7 @@ public final class MCPLoopbackServer: Sendable {
         var port: UInt16 = 0
         var token: String = ""
         var stopped: Bool = true
+        var generation: UInt64 = 0
         var preAuthClientFDs: [Int32: Date] = [:]
         var authenticatedClientFDs: Set<Int32> = []
         var clientTasks: [Int32: Task<Void, Never>] = [:]
@@ -813,35 +736,33 @@ public final class MCPLoopbackServer: Sendable {
         stop()
         let token = try MCPTokenAuth.generateSecureHexToken()
         let (fd, port) = try MCPFramedSocketIO.createLoopbackListener()
-        state.withLock {
-            $0.listenFD = fd
-            $0.port = port
-            $0.token = token
-            $0.stopped = false
+        let gen = state.withLock { current -> UInt64 in
+            current.generation &+= 1
+            current.listenFD = fd
+            current.port = port
+            current.token = token
+            current.stopped = false
+            return current.generation
         }
 
         acceptQueue.async { [weak self] in
-            self?.runAcceptLoop(listenFD: fd, token: token)
+            self?.runAcceptLoop(listenFD: fd, token: token, generation: gen)
         }
         return (port, token)
     }
 
     public func stop() {
         let (fd, tasks) = state.withLock { current -> (Int32, [Task<Void, Never>]) in
+            current.generation &+= 1
             current.stopped = true
             let old = current.listenFD
             current.listenFD = -1
             current.port = 0
             current.token = ""
-            // Shutdown active client FDs while holding state lock so handleClient's defer
-            // cannot close and recycle an FD before shutdown completes (R3-LOW-05a).
-            for clientFD in current.preAuthClientFDs.keys {
-                Darwin.shutdown(clientFD, SHUT_RDWR)
-            }
+            LoopbackAcceptSupport.shutdownAndClear(&current.preAuthClientFDs)
             for clientFD in current.authenticatedClientFDs {
                 Darwin.shutdown(clientFD, SHUT_RDWR)
             }
-            current.preAuthClientFDs.removeAll()
             current.authenticatedClientFDs.removeAll()
             let pendingTasks = Array(current.clientTasks.values)
             current.clientTasks.removeAll()
@@ -856,61 +777,45 @@ public final class MCPLoopbackServer: Sendable {
         }
     }
 
-    private func runAcceptLoop(listenFD: Int32, token: String) {
-        while !state.withLock({ $0.stopped }) {
-            var addr = sockaddr_in()
-            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let clientFD = withUnsafeMutablePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                    Darwin.accept(listenFD, saPtr, &len)
+    private func runAcceptLoop(listenFD: Int32, token: String, generation: UInt64) {
+        LoopbackAcceptSupport.acceptLoop(
+            listenFD: listenFD,
+            isStopped: { state.withLock { $0.stopped || $0.generation != generation } },
+            admit: { clientFD, now in
+                state.withLock { current -> Bool in
+                    guard !current.stopped, current.generation == generation else { return false }
+                    return LoopbackAcceptSupport.admitPendingFD(
+                        clientFD,
+                        now: now,
+                        pending: &current.preAuthClientFDs,
+                        maxPending: Self.maxPreAuthClients,
+                        timeoutSeconds: Self.preAuthTimeoutSeconds
+                    )
                 }
-            }
-            if clientFD < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            let now = Date()
-            let admitted = state.withLock { current -> Bool in
-                guard !current.stopped else { return false }
-                if current.preAuthClientFDs.count >= Self.maxPreAuthClients {
-                    let cutoff = now.addingTimeInterval(-Self.preAuthTimeoutSeconds)
-                    let toEvict = current.preAuthClientFDs
-                        .filter { $0.value <= cutoff }
-                        .map(\.key)
-                    for pendingFD in toEvict {
-                        // Shutdown inside state.withLock before removal so handleClient cannot
-                        // close and recycle pendingFD before shutdown (R3-LOW-05a).
-                        Darwin.shutdown(pendingFD, SHUT_RDWR)
-                        current.preAuthClientFDs.removeValue(forKey: pendingFD)
+            },
+            onAccepted: { clientFD in
+                let task = Task<Void, Never>.detached(priority: .userInitiated) { [weak self] in
+                    guard let self else {
+                        Darwin.close(clientFD)
+                        return
+                    }
+                    await self.handleClient(fd: clientFD, expectedToken: token, generation: generation)
+                }
+                state.withLock { current in
+                    if !current.stopped
+                        && current.generation == generation
+                        && (current.preAuthClientFDs[clientFD] != nil
+                            || current.authenticatedClientFDs.contains(clientFD)) {
+                        current.clientTasks[clientFD] = task
+                    } else {
+                        task.cancel()
                     }
                 }
-                guard current.preAuthClientFDs.count < Self.maxPreAuthClients else {
-                    return false
-                }
-                current.preAuthClientFDs[clientFD] = now
-                return true
             }
-            guard admitted else {
-                Darwin.close(clientFD)
-                continue
-            }
-            let task = Task<Void, Never>.detached(priority: .userInitiated) { [weak self] in
-                guard let self else { return }
-                await self.handleClient(fd: clientFD, expectedToken: token)
-            }
-            state.withLock { current in
-                if !current.stopped
-                    && (current.preAuthClientFDs[clientFD] != nil
-                        || current.authenticatedClientFDs.contains(clientFD)) {
-                    current.clientTasks[clientFD] = task
-                } else {
-                    task.cancel()
-                }
-            }
-        }
+        )
     }
 
-    private func handleClient(fd: Int32, expectedToken: String) async {
+    private func handleClient(fd: Int32, expectedToken: String, generation: UInt64) async {
         defer {
             state.withLock { current in
                 _ = current.preAuthClientFDs.removeValue(forKey: fd)
@@ -940,6 +845,7 @@ public final class MCPLoopbackServer: Sendable {
                     let promoted = state.withLock { current -> Bool in
                         _ = current.preAuthClientFDs.removeValue(forKey: fd)
                         guard !current.stopped,
+                              current.generation == generation,
                               current.authenticatedClientFDs.count < Self.maxAuthenticatedClients else {
                             return false
                         }
@@ -956,6 +862,10 @@ public final class MCPLoopbackServer: Sendable {
                     authenticated = true
                     MCPFramedSocketIO.configureSocket(fd, timeoutSeconds: Self.postAuthTimeoutSeconds)
                 }
+                guard !Task.isCancelled,
+                      state.withLock({ !$0.stopped && $0.generation == generation }) else {
+                    return
+                }
                 let result = await handler(envelope.toolName, envelope.arguments)
                 let reply = MCPIPCResponseEnvelope(ok: true, result: result)
                 let encoded = try JSONEncoder().encode(reply)
@@ -971,12 +881,11 @@ public final class MCPLoopbackServer: Sendable {
         }
     }
 
-    private func readFrameAsync(from fd: Int32, maxBytes: Int) async throws -> Data? {
+    private func performClientIO<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             clientIOQueue.async {
                 do {
-                    let payload = try MCPFramedSocketIO.readFrame(from: fd, maxBytes: maxBytes)
-                    continuation.resume(returning: payload)
+                    continuation.resume(returning: try work())
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -984,16 +893,15 @@ public final class MCPLoopbackServer: Sendable {
         }
     }
 
+    private func readFrameAsync(from fd: Int32, maxBytes: Int) async throws -> Data? {
+        try await performClientIO {
+            try MCPFramedSocketIO.readFrame(from: fd, maxBytes: maxBytes)
+        }
+    }
+
     private func writeFrameAsync(_ data: Data, to fd: Int32) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            clientIOQueue.async {
-                do {
-                    try MCPFramedSocketIO.writeFrame(data, to: fd)
-                    continuation.resume()
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
+        try await performClientIO {
+            try MCPFramedSocketIO.writeFrame(data, to: fd)
         }
     }
 }
@@ -1131,26 +1039,35 @@ public final class MCPPersistentLoopbackClient: Sendable {
         return true
     }
 
-    private static func isIdempotentToolCall(
+    static func isIdempotentToolCall(
         toolName: String,
         arguments: [String: MCPJSONValue]
     ) -> Bool {
         switch toolName {
-        case "macover_ui_snapshot", "macover_screenshot", "macover_wait":
+        case "macover_ui_snapshot", "macover_screenshot", "macover_wait", "macover_diagnostics":
             return true
         case "macover_apps", "macover_settings", "macover_network",
-             "macover_network_rules", "macover_diagnostics", "macover_keymap", "macover_ext":
-            guard let actionVal = arguments["action"] else {
-                return true
-            }
-            guard case .string(let action) = actionVal else {
+             "macover_network_rules", "macover_keymap", "macover_ext":
+            guard case .string(let rawOp) = arguments["op"] else {
                 return false
             }
-            let readOnlyActions: Set<String> = [
-                "list", "get", "status", "inspect", "summary",
-                "read", "ping", "health", "info", "search", "tail", "version"
-            ]
-            return readOnlyActions.contains(action.lowercased())
+            let op = rawOp.lowercased()
+            switch toolName {
+            case "macover_apps":
+                return op == "list" || op == "inspect_ipa"
+            case "macover_settings":
+                return op == "get"
+            case "macover_network":
+                return ["list", "detail", "curl", "ws_frames", "stats"].contains(op)
+            case "macover_network_rules":
+                return op == "get" || op == "test" || op == "rewrites_get"
+            case "macover_keymap":
+                return op == "list" || op == "get" || op == "validate"
+            case "macover_ext":
+                return ["list", "get", "validate", "guide"].contains(op)
+            default:
+                return false
+            }
         default:
             return false
         }
@@ -1431,6 +1348,7 @@ public final class MCPBridgeHub: Sendable {
         var listenFD: Int32 = -1
         var port: UInt16 = 0
         var stopped: Bool = true
+        var generation: UInt64 = 0
         var activeHandshakeFDs: [Int32: Date] = [:]
         var pendingTokens: [String: MCPBridgePendingToken] = [:]
         var connections: [String: BridgeConnection] = [:]
@@ -1502,30 +1420,28 @@ public final class MCPBridgeHub: Sendable {
     public func start() throws -> UInt16 {
         stop()
         let (fd, port) = try MCPFramedSocketIO.createLoopbackListener()
-        state.withLock {
-            $0.listenFD = fd
-            $0.port = port
-            $0.stopped = false
+        let gen = state.withLock { current -> UInt64 in
+            current.generation &+= 1
+            current.listenFD = fd
+            current.port = port
+            current.stopped = false
+            return current.generation
         }
         acceptQueue.async { [weak self] in
-            self?.runAcceptLoop(listenFD: fd)
+            self?.runAcceptLoop(listenFD: fd, generation: gen)
         }
         return port
     }
 
     public func stop() {
         let (fd, conns) = state.withLock { current -> (Int32, [BridgeConnection]) in
+            current.generation &+= 1
             current.stopped = true
             let oldFD = current.listenFD
             current.listenFD = -1
             current.port = 0
             current.pendingTokens.removeAll()
-            // Shutdown active handshake FDs while holding state lock so performHandshake's defer
-            // cannot close and recycle an FD before shutdown completes (R3-LOW-05a).
-            for hsFD in current.activeHandshakeFDs.keys {
-                Darwin.shutdown(hsFD, SHUT_RDWR)
-            }
-            current.activeHandshakeFDs.removeAll()
+            LoopbackAcceptSupport.shutdownAndClear(&current.activeHandshakeFDs)
             let existing = Array(current.connections.values)
             current.connections.removeAll()
             return (oldFD, existing)
@@ -1582,17 +1498,15 @@ public final class MCPBridgeHub: Sendable {
         removed?.close()
     }
 
-    public func sendRequest(
+    private func withConnection<T>(
         bundleID: String,
-        method: String,
-        params: [String: MCPJSONValue] = [:],
-        timeoutSeconds: Double = 15.0
-    ) throws -> MCPJSONValue {
+        _ work: (BridgeConnection) throws -> T
+    ) throws -> T {
         guard let conn = state.withLock({ $0.connections[bundleID] }) else {
             throw MCPSocketError.connectFailed("CoverUseBridge is not connected for \(bundleID)")
         }
         do {
-            return try conn.request(method: method, params: params, timeoutSeconds: timeoutSeconds)
+            return try work(conn)
         } catch let cmdError as MCPBridgeCommandError {
             throw cmdError
         } catch {
@@ -1605,6 +1519,31 @@ public final class MCPBridgeHub: Sendable {
         }
     }
 
+    private func runOnRPCQueue<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            rpcQueue.async {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    public func sendRequest(
+        bundleID: String,
+        method: String,
+        params: [String: MCPJSONValue] = [:],
+        timeoutSeconds: Double = 15.0
+    ) throws -> MCPJSONValue {
+        try withConnection(bundleID: bundleID) { conn in
+            try conn.request(method: method, params: params, timeoutSeconds: timeoutSeconds)
+        }
+    }
+
     public func sendRequestDecodableAsync<T: Decodable & Sendable>(
         bundleID: String,
         method: String,
@@ -1612,37 +1551,15 @@ public final class MCPBridgeHub: Sendable {
         as type: T.Type,
         timeoutSeconds: Double = 15.0
     ) async throws -> T {
-        try await withCheckedThrowingContinuation { continuation in
-            rpcQueue.async { [weak self] in
-                guard let self else {
-                    continuation.resume(throwing: MCPSocketError.connectFailed("MCPBridgeHub deallocated"))
-                    return
-                }
-                do {
-                    guard let conn = self.state.withLock({ $0.connections[bundleID] }) else {
-                        throw MCPSocketError.connectFailed("CoverUseBridge is not connected for \(bundleID)")
-                    }
-                    do {
-                        let result = try conn.requestDecodable(
-                            method: method,
-                            params: params,
-                            as: type,
-                            timeoutSeconds: timeoutSeconds
-                        )
-                        continuation.resume(returning: result)
-                    } catch let cmdError as MCPBridgeCommandError {
-                        throw cmdError
-                    } catch {
-                        let staleConn = self.state.withLock { current -> BridgeConnection? in
-                            guard current.connections[bundleID] === conn else { return nil }
-                            return current.connections.removeValue(forKey: bundleID)
-                        }
-                        staleConn?.close()
-                        throw error
-                    }
-                } catch {
-                    continuation.resume(throwing: error)
-                }
+        let rawParams = params
+        return try await runOnRPCQueue {
+            try self.withConnection(bundleID: bundleID) { conn in
+                try conn.requestDecodable(
+                    method: method,
+                    params: rawParams,
+                    as: type,
+                    timeoutSeconds: timeoutSeconds
+                )
             }
         }
     }
@@ -1653,72 +1570,46 @@ public final class MCPBridgeHub: Sendable {
         params: [String: MCPJSONValue] = [:],
         timeoutSeconds: Double = 15.0
     ) async throws -> MCPJSONValue {
-        try await withCheckedThrowingContinuation { continuation in
-            rpcQueue.async { [weak self] in
-                guard let self else {
-                    continuation.resume(throwing: MCPSocketError.connectFailed("MCPBridgeHub deallocated"))
-                    return
-                }
-                do {
-                    let result = try self.sendRequest(
-                        bundleID: bundleID,
-                        method: method,
-                        params: params,
-                        timeoutSeconds: timeoutSeconds
+        let rawParams = params
+        return try await runOnRPCQueue {
+            try self.sendRequest(
+                bundleID: bundleID,
+                method: method,
+                params: rawParams,
+                timeoutSeconds: timeoutSeconds
+            )
+        }
+    }
+
+    private func runAcceptLoop(listenFD: Int32, generation: UInt64) {
+        LoopbackAcceptSupport.acceptLoop(
+            listenFD: listenFD,
+            isStopped: { state.withLock { $0.stopped || $0.generation != generation } },
+            admit: { clientFD, now in
+                state.withLock { current -> Bool in
+                    guard !current.stopped, current.generation == generation else { return false }
+                    return LoopbackAcceptSupport.admitPendingFD(
+                        clientFD,
+                        now: now,
+                        pending: &current.activeHandshakeFDs,
+                        maxPending: Self.maxConcurrentHandshakes,
+                        timeoutSeconds: Self.preAuthTimeoutSeconds
                     )
-                    continuation.resume(returning: result)
-                } catch {
-                    continuation.resume(throwing: error)
                 }
-            }
-        }
-    }
-
-    private func runAcceptLoop(listenFD: Int32) {
-        while !state.withLock({ $0.stopped }) {
-            var addr = sockaddr_in()
-            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let clientFD = withUnsafeMutablePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                    Darwin.accept(listenFD, saPtr, &len)
-                }
-            }
-            if clientFD < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            let now = Date()
-            let admitted = state.withLock { current -> Bool in
-                guard !current.stopped else { return false }
-                if current.activeHandshakeFDs.count >= Self.maxConcurrentHandshakes {
-                    let cutoff = now.addingTimeInterval(-Self.preAuthTimeoutSeconds)
-                    let toEvict = current.activeHandshakeFDs
-                        .filter { $0.value <= cutoff }
-                        .map(\.key)
-                    for hsFD in toEvict {
-                        // Shutdown inside state.withLock before removal so performHandshake cannot
-                        // close and recycle hsFD before shutdown (R3-LOW-05a).
-                        Darwin.shutdown(hsFD, SHUT_RDWR)
-                        current.activeHandshakeFDs.removeValue(forKey: hsFD)
+            },
+            onAccepted: { clientFD in
+                handshakeQueue.async { [weak self] in
+                    guard let self else {
+                        Darwin.close(clientFD)
+                        return
                     }
+                    self.performHandshake(clientFD: clientFD, generation: generation)
                 }
-                guard current.activeHandshakeFDs.count < Self.maxConcurrentHandshakes else {
-                    return false
-                }
-                current.activeHandshakeFDs[clientFD] = now
-                return true
             }
-            guard admitted else {
-                Darwin.close(clientFD)
-                continue
-            }
-            handshakeQueue.async { [weak self] in
-                self?.performHandshake(clientFD: clientFD)
-            }
-        }
+        )
     }
 
-    private func performHandshake(clientFD: Int32) {
+    private func performHandshake(clientFD: Int32, generation: UInt64) {
         var ownershipTransferred = false
         defer {
             state.withLock { current in
@@ -1830,7 +1721,7 @@ public final class MCPBridgeHub: Sendable {
             )
             let (published, previous) = state.withLock { current -> (Bool, BridgeConnection?) in
                 _ = current.activeHandshakeFDs.removeValue(forKey: clientFD)
-                guard !current.stopped else {
+                guard !current.stopped, current.generation == generation else {
                     return (false, nil)
                 }
                 let old = current.connections.removeValue(forKey: bundleID)

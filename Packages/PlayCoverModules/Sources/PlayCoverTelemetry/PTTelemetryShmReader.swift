@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import PlayCoverCore
 
 /// Reads PlayTools Tier 1 telemetry from zero-FD Seqlock-protected 16 KB shared memory pages.
 public enum PTTelemetryShmReader {
@@ -98,7 +99,7 @@ public enum PTTelemetryShmReader {
 
             let readFull = snapshotBytes.withUnsafeMutableBytes { outBuf -> Bool in
                 guard let baseAddress = outBuf.baseAddress else { return false }
-                return preadExact(fd: fd, buffer: baseAddress, count: shmSize, offset: 0)
+                return POSIXFileIO.preadExact(fd: fd, buffer: baseAddress, count: shmSize, offset: 0)
             }
             guard readFull else {
                 return nil
@@ -129,38 +130,11 @@ public enum PTTelemetryShmReader {
         return decode(snapshotBytes, expectedPID: expectedPID, continuousNowNs: continuousNowNs)
     }
 
-    private static func preadExact(
-        fd: Int32,
-        buffer: UnsafeMutableRawPointer,
-        count: Int,
-        offset: off_t
-    ) -> Bool {
-        var totalRead = 0
-        while totalRead < count {
-            let n = Darwin.pread(
-                fd,
-                buffer.advanced(by: totalRead),
-                count - totalRead,
-                offset + off_t(totalRead)
-            )
-            if n > 0 {
-                totalRead += n
-            } else if n == 0 {
-                return false
-            } else if errno == EINTR {
-                continue
-            } else {
-                return false
-            }
-        }
-        return true
-    }
-
     private static func preadUInt64LE(fd: Int32, offset: off_t) -> UInt64? {
         var raw = UInt64(0)
         let ok = withUnsafeMutableBytes(of: &raw) { buf -> Bool in
             guard let base = buf.baseAddress else { return false }
-            return preadExact(fd: fd, buffer: base, count: MemoryLayout<UInt64>.size, offset: offset)
+            return POSIXFileIO.preadExact(fd: fd, buffer: base, count: MemoryLayout<UInt64>.size, offset: offset)
         }
         return ok ? UInt64(littleEndian: raw) : nil
     }

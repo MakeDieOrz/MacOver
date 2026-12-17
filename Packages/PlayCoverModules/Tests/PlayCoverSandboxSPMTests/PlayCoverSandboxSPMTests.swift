@@ -3,6 +3,49 @@ import Testing
 @testable import PlayCoverCore
 @testable import PlayCoverSandbox
 
+private func sbplFilter(_ kind: String, _ paths: [String]) -> String {
+    paths.flatMap { EntitlementsComposer.expandSandboxDenyAliases($0) }
+        .compactMap { EntitlementsComposer.escapeSBPLPath($0).map { "(\(kind) \"\($0)\")" } }
+        .joined(separator: " ")
+}
+
+private func sbplLiterals(_ paths: [String]) -> String {
+    sbplFilter("literal", paths)
+}
+
+private func composeSBPLLines(
+    bundleID: String,
+    bundlePath: String = "/Applications/Test.app",
+    settings: AppSettingsData = AppSettingsData(),
+    rules: PlayRules = PlayRules(),
+    declaredGroups: [String] = [],
+    temporaryDirectoryPath: String = "/tmp",
+    allowBuiltInAutomationBridge: Bool = false
+) -> [String] {
+    let composed = EntitlementsComposer.compose(
+        bundleID: bundleID,
+        bundleURL: URL(fileURLWithPath: bundlePath),
+        settings: settings,
+        rules: rules,
+        declaredGroups: declaredGroups,
+        temporaryDirectoryPath: temporaryDirectoryPath,
+        allowBuiltInAutomationBridge: allowBuiltInAutomationBridge
+    )
+    return (composed["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? []
+}
+
+private func runSandboxExec(profile: String, command: [String]) throws -> (status: Int32, stderr: String) {
+    let proc = Process()
+    let errPipe = Pipe()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+    proc.arguments = ["-p", profile] + command
+    proc.standardError = errPipe
+    try proc.run()
+    proc.waitUntilExit()
+    let stderr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    return (proc.terminationStatus, stderr)
+}
+
 @Suite(.serialized)
 struct PlayCoverSandboxSPMTests {
     @Test
@@ -432,19 +475,17 @@ struct PlayCoverSandboxSPMTests {
         var strictDefault = AppSettingsData()
         strictDefault.strictEmulationMode = true
         strictDefault.allowStealthTelemetryInStrictMode = false
-        let strictComposed = EntitlementsComposer.compose(
+        let strictSBPL = composeSBPLLines(
             bundleID: "com.example.game",
-            bundleURL: URL(fileURLWithPath: "/Applications/Game.app"),
+            bundlePath: "/Applications/Game.app",
             settings: strictDefault,
             rules: PlayRules(
                 blocklist: ["${HomeDirectory}/Library/Containers/app.makedie.MacOver/Telemetry"],
                 greenlist: nil,
                 allow: nil,
                 bypass: nil
-            ),
-            temporaryDirectoryPath: "/tmp"
+            )
         )
-        let strictSBPL = strictComposed["com.apple.security.temporary-exception.sbpl"] as? [String] ?? []
         let strictTelemetryDenyIdx = try #require(strictSBPL.firstIndex {
             $0.hasPrefix("(deny file*") && $0.contains("/Telemetry\"")
         })
@@ -486,27 +527,19 @@ struct PlayCoverSandboxSPMTests {
         let regularFinal = tempKeymapDir.appendingPathComponent("keymap.plist").path
         let symlinkTarget = tempKeymapDir.appendingPathComponent("escape.plist").path
 
-        let regProc = Process()
-        regProc.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-        regProc.arguments = [
-            "-p", profile, "/bin/sh", "-c",
-            "printf ok > \"$1\" && mv \"$1\" \"$2\"", "_", regularTmp, regularFinal
-        ]
-        try regProc.run()
-        regProc.waitUntilExit()
-        #expect(regProc.terminationStatus == 0)
+        let regRes = try runSandboxExec(
+            profile: profile,
+            command: ["/bin/sh", "-c", "printf ok > \"$1\" && mv \"$1\" \"$2\"", "_", regularTmp, regularFinal]
+        )
+        #expect(regRes.status == 0)
         #expect(fm.fileExists(atPath: regularFinal))
 
-        let symProc = Process()
-        let errPipe = Pipe()
-        symProc.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-        symProc.arguments = ["-p", profile, "/bin/ln", "-s", "/etc/hosts", symlinkTarget]
-        symProc.standardError = errPipe
-        try symProc.run()
-        symProc.waitUntilExit()
-        let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        #expect(symProc.terminationStatus != 0)
-        #expect(errText.localizedCaseInsensitiveContains("Operation not permitted"))
+        let symRes = try runSandboxExec(
+            profile: profile,
+            command: ["/bin/ln", "-s", "/etc/hosts", symlinkTarget]
+        )
+        #expect(symRes.status != 0)
+        #expect(symRes.stderr.localizedCaseInsensitiveContains("Operation not permitted"))
         var symStat = Darwin.stat()
         #expect(Darwin.lstat(symlinkTarget, &symStat) != 0)
     }
@@ -522,16 +555,13 @@ struct PlayCoverSandboxSPMTests {
             bypass: nil
         )
         let settings = AppSettingsData()
-        let appURL = URL(fileURLWithPath: "/Users/tester/Applications/Game.app")
-
-        let defaultComposed = EntitlementsComposer.compose(
+        let appPath = "/Users/tester/Applications/Game.app"
+        let defaultSBPL = composeSBPLLines(
             bundleID: "com.example.game",
-            bundleURL: appURL,
+            bundlePath: appPath,
             settings: settings,
-            rules: rules,
-            temporaryDirectoryPath: "/tmp"
+            rules: rules
         )
-        let defaultSBPL = defaultComposed["com.apple.security.temporary-exception.sbpl"] as? [String] ?? []
         #expect(defaultSBPL.contains { $0.hasPrefix("(deny file*") && $0.contains(builtInFragment) })
         let defaultDenyIdx = defaultSBPL.lastIndex {
             $0.hasPrefix("(deny file*") && $0.contains(builtInFragment)
@@ -543,15 +573,13 @@ struct PlayCoverSandboxSPMTests {
         }
         #expect(!defaultAllowAfterDeny)
 
-        let bridgeComposed = EntitlementsComposer.compose(
+        let bridgeSBPL = composeSBPLLines(
             bundleID: "com.example.game",
-            bundleURL: appURL,
+            bundlePath: appPath,
             settings: settings,
             rules: rules,
-            temporaryDirectoryPath: "/tmp",
             allowBuiltInAutomationBridge: true
         )
-        let bridgeSBPL = bridgeComposed["com.apple.security.temporary-exception.sbpl"] as? [String] ?? []
         let bridgeDenyIdx = bridgeSBPL.lastIndex {
             $0.hasPrefix("(deny file*") && $0.contains(builtInFragment)
         } ?? -1
@@ -584,15 +612,9 @@ struct PlayCoverSandboxSPMTests {
 
         let realDirPath = telemetryDir.resolvingSymlinksInPath().standardizedFileURL.path
         let realShmPath = shmURL.resolvingSymlinksInPath().standardizedFileURL.path
-        let dirSubpathFilters = EntitlementsComposer.expandSandboxDenyAliases(realDirPath)
-            .compactMap { EntitlementsComposer.escapeSBPLPath($0).map { "(subpath \"\($0)\")" } }
-            .joined(separator: " ")
-        let dirMetaFilters = EntitlementsComposer.expandSandboxDenyAliases(realDirPath)
-            .compactMap { EntitlementsComposer.escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
-            .joined(separator: " ")
-        let shmLiteralFilters = EntitlementsComposer.expandSandboxDenyAliases(realShmPath)
-            .compactMap { EntitlementsComposer.escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
-            .joined(separator: " ")
+        let dirSubpathFilters = sbplFilter("subpath", [realDirPath])
+        let dirMetaFilters = sbplLiterals([realDirPath])
+        let shmLiteralFilters = sbplLiterals([realShmPath])
 
         let denyOps = "file* file-read* file-test-existence process-exec"
         let profile = """
@@ -604,35 +626,30 @@ struct PlayCoverSandboxSPMTests {
         """
 
         // 1. Opening and writing via mmap(MAP_SHARED) on the literal .shm file must succeed.
-        let writeProc = Process()
-        writeProc.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-        writeProc.arguments = [
-            "-p", profile, "/usr/bin/python3", "-c",
-            """
-            import mmap, os, sys
-            fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
-            mm = mmap.mmap(fd, 16384, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
-            mm[0:4] = b'MTCM'
-            mm.flush()
-            mm.close()
-            os.close(fd)
-            """,
-            shmURL.path
-        ]
-        try writeProc.run()
-        writeProc.waitUntilExit()
-        #expect(writeProc.terminationStatus == 0)
+        let writeRes = try runSandboxExec(
+            profile: profile,
+            command: [
+                "/usr/bin/python3", "-c",
+                """
+                import mmap, os, sys
+                fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+                mm = mmap.mmap(fd, 16384, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+                mm[0:4] = b'MTCM'
+                mm.flush()
+                mm.close()
+                os.close(fd)
+                """,
+                shmURL.path
+            ]
+        )
+        #expect(writeRes.status == 0)
 
         let written = try Data(contentsOf: shmURL)
         #expect(written.prefix(4) == Data("MTCM".utf8))
 
         // 2. Probing parent Telemetry directory existence must still fail with ENOENT.
-        let probeProc = Process()
-        probeProc.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-        probeProc.arguments = ["-p", profile, "/bin/test", "-e", telemetryDir.path]
-        try probeProc.run()
-        probeProc.waitUntilExit()
-        #expect(probeProc.terminationStatus != 0)
+        let probeRes = try runSandboxExec(profile: profile, command: ["/bin/test", "-e", telemetryDir.path])
+        #expect(probeRes.status != 0)
     }
 
     @Test func playChainDirectoryAllowsSQLiteWALWhileKeepingListingAndSiblingFilesDenied() throws {
@@ -682,15 +699,7 @@ struct PlayCoverSandboxSPMTests {
         let realShmPath = "\(realDBPath)-shm"
         let realJournalPath = "\(realDBPath)-journal"
 
-        func sbplLiterals(_ paths: [String]) -> String {
-            paths.flatMap { EntitlementsComposer.expandSandboxDenyAliases($0) }
-                .compactMap { EntitlementsComposer.escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
-                .joined(separator: " ")
-        }
-
-        let dirSubpaths = EntitlementsComposer.expandSandboxDenyAliases(realDirPath)
-            .compactMap { EntitlementsComposer.escapeSBPLPath($0).map { "(subpath \"\($0)\")" } }
-            .joined(separator: " ")
+        let dirSubpaths = sbplFilter("subpath", [realDirPath])
         let dirLiterals = sbplLiterals([realDirPath])
         let roLiterals = sbplLiterals([realKeyPath])
         let chainLiterals = sbplLiterals([realDBPath, realWalPath, realShmPath, realJournalPath])
@@ -752,18 +761,14 @@ struct PlayCoverSandboxSPMTests {
                 assert e.errno == errno.ENOENT, e.errno
         """
 
-        let proc = Process()
-        let errPipe = Pipe()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-        proc.arguments = [
-            "-p", profile, "/usr/bin/python3", "-c", pyScript,
-            playChainDir.path, keyURL.path, dbURL.path, siblingKeyURL.path, siblingDBURL.path
-        ]
-        proc.standardError = errPipe
-        try proc.run()
-        proc.waitUntilExit()
-        let errOut = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        #expect(proc.terminationStatus == 0, "sandbox-exec failed: \(errOut)")
+        let res = try runSandboxExec(
+            profile: profile,
+            command: [
+                "/usr/bin/python3", "-c", pyScript,
+                playChainDir.path, keyURL.path, dbURL.path, siblingKeyURL.path, siblingDBURL.path
+            ]
+        )
+        #expect(res.status == 0, "sandbox-exec failed: \(res.stderr)")
     }
 
     @Test
@@ -773,14 +778,11 @@ struct PlayCoverSandboxSPMTests {
             settings.bundleIdentifier = "com.example.sim"
             settings.enableRuntimeTelemetry = telemetryOn
 
-            let composed = EntitlementsComposer.compose(
+            let sbpl = composeSBPLLines(
                 bundleID: "com.example.sim",
-                bundleURL: URL(fileURLWithPath: "/Applications/Sim.app"),
-                settings: settings,
-                rules: PlayRules()
-            )
-            let sbpl = ((composed["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? [])
-                .joined(separator: "\n")
+                bundlePath: "/Applications/Sim.app",
+                settings: settings
+            ).joined(separator: "\n")
 
             #expect(sbpl.contains("VirtualMedia"))
             #expect(sbpl.contains("VirtualMedia/com.example.sim/camera.png"))
@@ -799,14 +801,11 @@ struct PlayCoverSandboxSPMTests {
         var settings = AppSettingsData()
         settings.bundleIdentifier = "com.example.symchain"
 
-        let composed = EntitlementsComposer.compose(
+        let sbpl = composeSBPLLines(
             bundleID: "com.example.symchain",
-            bundleURL: URL(fileURLWithPath: "/Applications/SymChain.app"),
-            settings: settings,
-            rules: PlayRules()
-        )
-        let sbpl = ((composed["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? [])
-            .joined(separator: "\n")
+            bundlePath: "/Applications/SymChain.app",
+            settings: settings
+        ).joined(separator: "\n")
 
         #expect(sbpl.contains("(deny file-write-create (require-all (vnode-type SYMLINK)"))
         #expect(sbpl.contains("PlayChain/com.example.symchain.db"))
@@ -825,12 +824,6 @@ struct PlayCoverSandboxSPMTests {
         let realJournalPath = realDirPath + "/com.example.symchain.db-journal"
         let decoyPath = realDirPath + "/decoy.txt"
         try Data("decoy".utf8).write(to: URL(fileURLWithPath: decoyPath))
-
-        func sbplLiterals(_ paths: [String]) -> String {
-            paths.flatMap { EntitlementsComposer.expandSandboxDenyAliases($0) }
-                .compactMap { EntitlementsComposer.escapeSBPLPath($0).map { "(literal \"\($0)\")" } }
-                .joined(separator: " ")
-        }
 
         let chainLiterals = sbplLiterals([realDBPath, realWalPath, realShmPath, realJournalPath])
         let dirLiterals = sbplLiterals([realDirPath])
@@ -856,18 +849,11 @@ struct PlayCoverSandboxSPMTests {
             f.write(b"ok")
         """
 
-        let proc = Process()
-        let errPipe = Pipe()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-        proc.arguments = [
-            "-p", profile, "/usr/bin/python3", "-c", pyScript,
-            decoyPath, realDBPath, realWalPath
-        ]
-        proc.standardError = errPipe
-        try proc.run()
-        proc.waitUntilExit()
-        let errOut = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        #expect(proc.terminationStatus == 0, "sandbox-exec symlink test failed: \(errOut)")
+        let symRes = try runSandboxExec(
+            profile: profile,
+            command: ["/usr/bin/python3", "-c", pyScript, decoyPath, realDBPath, realWalPath]
+        )
+        #expect(symRes.status == 0, "sandbox-exec symlink test failed: \(symRes.stderr)")
     }
 
     @Test
@@ -1083,15 +1069,10 @@ struct PlayCoverSandboxSPMTests {
 
     @Test
     func sandboxDeniesModulesAndVPhoneAndAllowsScopedSyntheticInput() {
-        let settings = AppSettingsData()
-        let composed = EntitlementsComposer.compose(
+        let sbpl = composeSBPLLines(
             bundleID: "com.example.lumine",
-            bundleURL: URL(fileURLWithPath: "/Applications/LumineTest.app"),
-            settings: settings,
-            rules: PlayRules()
-        )
-        let sbpl = ((composed["com.apple.security.temporary-exception.sbpl"] as? [String]) ?? [])
-            .joined(separator: "\n")
+            bundlePath: "/Applications/LumineTest.app"
+        ).joined(separator: "\n")
 
         #expect(sbpl.contains("app.makedie.MacOver/VPhoneRuntime"))
         #expect(sbpl.contains("app.makedie.MacOver/Modules"))

@@ -12,8 +12,398 @@ import MachO
 import Security
 import Synchronization
 
+private func decodeLossyUTF8(_ data: Data) -> String {
+    if let utf8 = String(data: data, encoding: .utf8) {
+        return utf8
+    }
+    var decoder = UTF8()
+    var iter = data.makeIterator()
+    var scalars = String.UnicodeScalarView()
+    scalars.reserveCapacity(data.count)
+    loop: while true {
+        switch decoder.decode(&iter) {
+        case .scalarValue(let scalar):
+            scalars.append(scalar)
+        case .emptyInput:
+            break loop
+        case .error:
+            scalars.append("\u{FFFD}")
+        }
+    }
+    return String(scalars)
+}
+
 public class Shell {
     public init() {}
+
+    public struct BoundedCommandResult: Sendable {
+        public let exitCode: Int32
+        public let stdout: String
+        public let stderr: String
+        public let timedOut: Bool
+
+        public init(exitCode: Int32, stdout: String, stderr: String, timedOut: Bool = false) {
+            self.exitCode = exitCode
+            self.stdout = stdout
+            self.stderr = stderr
+            self.timedOut = timedOut
+        }
+    }
+
+    public static func runBounded(
+        executableURL: URL,
+        arguments: [String],
+        environment: [String: String] = [:],
+        workingDirectory: URL? = nil,
+        timeoutSeconds: TimeInterval? = 120,
+        maxStreamBytes: Int = 4 * 1024 * 1024
+    ) async throws -> BoundedCommandResult {
+        try Task.checkCancellation()
+        let process = Process()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.executableURL = executableURL
+        process.arguments = arguments
+        process.currentDirectoryURL = workingDirectory
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        if !environment.isEmpty {
+            var merged = ProcessInfo.processInfo.environment
+            for (k, v) in environment { merged[k] = v }
+            process.environment = merged
+        }
+        struct ExecState {
+            var resumed = false, launched = false, terminated = false, timedOut = false, cancelled = false
+        }
+        let state = Mutex(ExecState())
+
+        @Sendable
+        func terminateTree() {
+            if process.isRunning {
+                process.terminate()
+                let pid = process.processIdentifier
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.2) {
+                    if process.isRunning && pid > 0 { _ = Darwin.kill(pid, SIGKILL) }
+                }
+            }
+        }
+
+        @Sendable
+        func readBounded(_ handle: FileHandle) -> Data {
+            var collected = Data()
+            while let chunk = try? handle.read(upToCount: 65_536), !chunk.isEmpty {
+                let remaining = maxStreamBytes - collected.count
+                if remaining > 0 { collected.append(chunk.prefix(remaining)) }
+            }
+            return collected
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                @Sendable
+                func finishOnce(_ result: Result<BoundedCommandResult, Error>) {
+                    let ok = state.withLock { s -> Bool in
+                        guard !s.resumed else { return false }
+                        s.resumed = true
+                        return true
+                    }
+                    if ok { continuation.resume(with: result) }
+                }
+
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let aborted = state.withLock { s -> Bool in
+                        if s.cancelled || Task.isCancelled { s.cancelled = true; return true }
+                        return false
+                    }
+                    if aborted {
+                        try? stdoutPipe.fileHandleForReading.close()
+                        try? stdoutPipe.fileHandleForWriting.close()
+                        try? stderrPipe.fileHandleForReading.close()
+                        try? stderrPipe.fileHandleForWriting.close()
+                        finishOnce(.failure(CancellationError()))
+                        return
+                    }
+                    do {
+                        try process.run()
+                    } catch {
+                        try? stdoutPipe.fileHandleForReading.close()
+                        try? stdoutPipe.fileHandleForWriting.close()
+                        try? stderrPipe.fileHandleForReading.close()
+                        try? stderrPipe.fileHandleForWriting.close()
+                        finishOnce(.failure(error))
+                        return
+                    }
+                    let cancelledDuringLaunch = state.withLock { s -> Bool in
+                        s.launched = true
+                        return s.cancelled
+                    }
+                    try? stdoutPipe.fileHandleForWriting.close()
+                    try? stderrPipe.fileHandleForWriting.close()
+
+                    let outAcc = Mutex(Data())
+                    let errAcc = Mutex(Data())
+                    let grp = DispatchGroup()
+                    grp.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        let d = readBounded(stdoutPipe.fileHandleForReading)
+                        try? stdoutPipe.fileHandleForReading.close()
+                        outAcc.withLock { $0 = d }
+                        grp.leave()
+                    }
+                    grp.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        let d = readBounded(stderrPipe.fileHandleForReading)
+                        try? stderrPipe.fileHandleForReading.close()
+                        errAcc.withLock { $0 = d }
+                        grp.leave()
+                    }
+                    var timeoutItem: DispatchWorkItem?
+                    if cancelledDuringLaunch {
+                        terminateTree()
+                    } else if let timeoutSeconds, timeoutSeconds > 0 {
+                        let item = DispatchWorkItem {
+                            let shouldKill = state.withLock { s -> Bool in
+                                guard !s.terminated, !s.cancelled else { return false }
+                                s.timedOut = true
+                                return true
+                            }
+                            if shouldKill { terminateTree() }
+                        }
+                        timeoutItem = item
+                        DispatchQueue.global(qos: .utility).asyncAfter(
+                            deadline: .now() + timeoutSeconds, execute: item
+                        )
+                    }
+                    process.waitUntilExit()
+                    timeoutItem?.cancel()
+                    let didAbort = state.withLock { s -> Bool in
+                        s.terminated = true
+                        return s.timedOut || s.cancelled
+                    }
+                    _ = grp.wait(timeout: .now() + (didAbort ? 0.5 : 2.0))
+                    let snap = state.withLock { $0 }
+                    if snap.cancelled {
+                        finishOnce(.failure(CancellationError()))
+                        return
+                    }
+                    let out = decodeLossyUTF8(outAcc.withLock { $0 })
+                    let err = decodeLossyUTF8(errAcc.withLock { $0 })
+                    finishOnce(.success(BoundedCommandResult(
+                        exitCode: process.terminationStatus,
+                        stdout: out,
+                        stderr: err,
+                        timedOut: snap.timedOut
+                    )))
+                }
+            }
+        } onCancel: {
+            let shouldKill = state.withLock { s -> Bool in
+                s.cancelled = true
+                return s.launched && !s.terminated
+            }
+            if shouldKill { terminateTree() }
+        }
+    }
+
+    public static func runStreaming(
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String],
+        onOutputLine: @escaping @Sendable (String) -> Void
+    ) async throws -> (exitCode: Int32, output: String) {
+        try Task.checkCancellation()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        let readHandle = pipe.fileHandleForReading
+
+        enum StreamCancelAction {
+            case terminateLaunched(Int32), deferToLauncher, cancelImmediately
+        }
+        struct StreamState {
+            var lineBuffer = Data()
+            var collectedLines: [String] = []
+            var pipeClosed = false
+            var processTerminated = false
+            var terminationStatus: Int32 = -1
+            var wasCancelled = false
+            var launching = false
+            var launched = false
+            var continuation: CheckedContinuation<(exitCode: Int32, output: String), Error>?
+        }
+        let stateMutex = Mutex(StreamState())
+
+        @Sendable
+        func emitCompletedLines(from data: Data, flushRemainder: Bool) {
+            let lines = stateMutex.withLock { state -> [String] in
+                if !data.isEmpty { state.lineBuffer.append(data) }
+                var out: [String] = []
+                while let nl = state.lineBuffer.firstIndex(of: 0x0A) {
+                    var slice = Data(state.lineBuffer[..<nl])
+                    if slice.last == 0x0D { slice.removeLast() }
+                    state.lineBuffer.removeSubrange(...nl)
+                    if let decoded = String(data: slice, encoding: .utf8) {
+                        out.append(decoded)
+                        state.collectedLines.append(decoded)
+                    }
+                }
+                if flushRemainder && !state.lineBuffer.isEmpty {
+                    var rem = state.lineBuffer
+                    if rem.last == 0x0D { rem.removeLast() }
+                    state.lineBuffer.removeAll()
+                    if let decoded = String(data: rem, encoding: .utf8) {
+                        out.append(decoded)
+                        state.collectedLines.append(decoded)
+                    }
+                }
+                return out
+            }
+            for line in lines { onOutputLine(line) }
+        }
+
+        @Sendable
+        func completeIfReady() {
+            let res = stateMutex.withLock { state
+                -> (CheckedContinuation<(exitCode: Int32, output: String), Error>,
+                    Result<(exitCode: Int32, output: String), Error>)? in
+                guard state.pipeClosed, state.processTerminated, let cont = state.continuation else { return nil }
+                state.continuation = nil
+                if state.wasCancelled { return (cont, .failure(CancellationError())) }
+                return (cont, .success((state.terminationStatus, state.collectedLines.joined(separator: "\n"))))
+            }
+            if let (cont, result) = res { cont.resume(with: result) }
+        }
+
+        @Sendable
+        func cancelPendingContinuation(closeReadHandle: Bool) {
+            readHandle.readabilityHandler = nil
+            if closeReadHandle {
+                try? readHandle.close()
+            }
+            let cont = stateMutex.withLock { state -> CheckedContinuation<(exitCode: Int32, output: String), Error>? in
+                let c = state.continuation
+                state.continuation = nil
+                return c
+            }
+            cont?.resume(throwing: CancellationError())
+        }
+
+        @Sendable
+        func terminateLaunchedProcess(pid: Int32) {
+            if process.isRunning { process.terminate() }
+            if pid > 0 {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4) {
+                    let check = stateMutex.withLock { state -> (needsKill: Bool, needsCancel: Bool) in
+                        (!state.processTerminated, !state.processTerminated || !state.pipeClosed)
+                    }
+                    if check.needsKill && process.isRunning {
+                        _ = Darwin.kill(pid, SIGKILL)
+                    }
+                    if check.needsCancel {
+                        cancelPendingContinuation(closeReadHandle: false)
+                    }
+                }
+            } else {
+                cancelPendingContinuation(closeReadHandle: false)
+            }
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let abortEarly = stateMutex.withLock { state -> Bool in
+                    state.continuation = continuation
+                    if state.wasCancelled || Task.isCancelled {
+                        state.wasCancelled = true
+                        return true
+                    }
+                    state.launching = true
+                    return false
+                }
+                if abortEarly {
+                    try? pipe.fileHandleForWriting.close()
+                    cancelPendingContinuation(closeReadHandle: true)
+                    return
+                }
+                readHandle.readabilityHandler = { handle in
+                    let chunk = (try? handle.read(upToCount: 65_536)) ?? Data()
+                    if chunk.isEmpty {
+                        handle.readabilityHandler = nil
+                        try? handle.close()
+                        emitCompletedLines(from: Data(), flushRemainder: true)
+                        stateMutex.withLock { $0.pipeClosed = true }
+                        completeIfReady()
+                    } else {
+                        emitCompletedLines(from: chunk, flushRemainder: false)
+                    }
+                }
+                process.terminationHandler = { finished in
+                    stateMutex.withLock {
+                        $0.processTerminated = true
+                        $0.terminationStatus = finished.terminationStatus
+                    }
+                    completeIfReady()
+                }
+                let abortLaunch = stateMutex.withLock { state -> Bool in
+                    if state.wasCancelled || Task.isCancelled {
+                        state.wasCancelled = true
+                        state.launching = false
+                        return true
+                    }
+                    return false
+                }
+                if abortLaunch {
+                    try? pipe.fileHandleForWriting.close()
+                    cancelPendingContinuation(closeReadHandle: true)
+                    return
+                }
+                do {
+                    try process.run()
+                    try? pipe.fileHandleForWriting.close()
+                    let cancelPID = stateMutex.withLock { state -> Int32? in
+                        state.launching = false
+                        state.launched = true
+                        return state.wasCancelled ? process.processIdentifier : nil
+                    }
+                    if let pid = cancelPID {
+                        terminateLaunchedProcess(pid: pid)
+                    }
+                } catch {
+                    readHandle.readabilityHandler = nil
+                    try? readHandle.close()
+                    try? pipe.fileHandleForWriting.close()
+                    let cont = stateMutex.withLock { state
+                        -> CheckedContinuation<(exitCode: Int32, output: String), Error>? in
+                        state.launching = false
+                        let c = state.continuation
+                        state.continuation = nil
+                        return c
+                    }
+                    cont?.resume(throwing: error)
+                }
+            }
+        } onCancel: {
+            let action = stateMutex.withLock { state -> StreamCancelAction in
+                state.wasCancelled = true
+                if state.launched { return .terminateLaunched(process.processIdentifier) }
+                if state.launching { return .deferToLauncher }
+                return .cancelImmediately
+            }
+            switch action {
+            case .terminateLaunched(let pid):
+                terminateLaunchedProcess(pid: pid)
+            case .deferToLauncher:
+                break
+            case .cancelImmediately:
+                cancelPendingContinuation(closeReadHandle: true)
+            }
+        }
+    }
 
     @discardableResult
     public static func run(print: Bool = true, _ binary: String, _ args: String...) throws -> String {
@@ -95,36 +485,6 @@ public class Shell {
         }
     }
 
-    private static func clearXattrsViaReaddir(dirFD: Int32, dirPath: String, attrBuf: inout [CChar]) -> [String] {
-        guard let dir = Darwin.fdopendir(dirFD) else {
-            _ = Darwin.close(dirFD)
-            return []
-        }
-        defer { _ = Darwin.closedir(dir) }
-        var subdirs: [String] = []
-        while let entry = Darwin.readdir(dir) {
-            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
-            }
-            if name == "." || name == ".." {
-                continue
-            }
-            let childPath = dirPath + "/" + name
-            childPath.withCString { cPath in
-                stripXattrsOnPath(cPath, attrBuf: &attrBuf)
-            }
-            if entry.pointee.d_type == DT_DIR {
-                subdirs.append(childPath)
-            } else if entry.pointee.d_type == DT_UNKNOWN {
-                var st = stat()
-                if Darwin.lstat(childPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR {
-                    subdirs.append(childPath)
-                }
-            }
-        }
-        return subdirs
-    }
-
     private static func scanDirectoryForXattrs(
         dirPath: String,
         bulkBuf: inout [UInt8],
@@ -132,88 +492,29 @@ public class Shell {
     ) -> [String] {
         let dirFD = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard dirFD >= 0 else { return [] }
+        defer { _ = Darwin.close(dirFD) }
 
-        var al = attrlist()
-        al.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
-        al.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS | UInt32(ATTR_CMN_NAME) | UInt32(ATTR_CMN_OBJTYPE))
-        al.forkattr = attrgroup_t(ATTR_CMNEXT_EXT_FLAGS)
-        let options = UInt64(FSOPT_ATTR_CMN_EXTENDED | FSOPT_NOFOLLOW)
         var subdirs: [String] = []
-        var usedFallback = false
-
-        while true {
-            let count = bulkBuf.withUnsafeMutableBytes { raw -> Int32 in
-                guard let base = raw.baseAddress else { return -1 }
-                return getattrlistbulk(dirFD, &al, base, raw.count, options)
-            }
-            if count == 0 {
-                break
-            }
-            if count < 0 {
-                let err = errno
-                if err == EINTR { continue }
-                if err == ENOTSUP || err == EOPNOTSUPP || err == EINVAL {
-                    subdirs.append(contentsOf: clearXattrsViaReaddir(dirFD: dirFD, dirPath: dirPath, attrBuf: &attrBuf))
-                    usedFallback = true
+        bulkBuf.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            POSIXDirWalker.walkEntries(
+                dirFD: dirFD,
+                includeExtFlags: true,
+                bulkBuf: base,
+                bulkBufSize: raw.count
+            ) { entry in
+                let name = String(cString: entry.namePtr)
+                let childPath = dirPath + "/" + name
+                let noXattrs = (entry.extFlags & UInt64(EF_NO_XATTRS)) != 0
+                if !noXattrs {
+                    childPath.withCString { cPath in
+                        stripXattrsOnPath(cPath, attrBuf: &attrBuf)
+                    }
                 }
-                break
-            }
-            bulkBuf.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                var offset = 0
-                for _ in 0..<count {
-                    guard offset + 4 + MemoryLayout<attribute_set_t>.size <= raw.count else { break }
-                    let entryLen = Int(base.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
-                    if entryLen <= 0 || offset + entryLen > raw.count { break }
-                    let ret = base.loadUnaligned(fromByteOffset: offset + 4, as: attribute_set_t.self)
-                    var cursor = offset + 4 + MemoryLayout<attribute_set_t>.size
-                    var entryName: String?
-                    var objType: fsobj_type_t = 0
-                    var hasObjType = false
-                    var extFlags: UInt64 = 0
-                    var hasExtFlags = false
-                    if (ret.commonattr & UInt32(ATTR_CMN_NAME)) != 0 {
-                        let ref = base.loadUnaligned(fromByteOffset: cursor, as: attrreference_t.self)
-                        let namePtr = base.advanced(by: cursor + Int(ref.attr_dataoffset))
-                            .assumingMemoryBound(to: CChar.self)
-                        entryName = String(cString: namePtr)
-                        cursor += MemoryLayout<attrreference_t>.size
-                    }
-                    if (ret.commonattr & UInt32(ATTR_CMN_OBJTYPE)) != 0 {
-                        objType = base.loadUnaligned(fromByteOffset: cursor, as: fsobj_type_t.self)
-                        hasObjType = true
-                        cursor += MemoryLayout<fsobj_type_t>.size
-                    }
-                    if (ret.forkattr & UInt32(ATTR_CMNEXT_EXT_FLAGS)) != 0 {
-                        extFlags = base.loadUnaligned(fromByteOffset: cursor, as: UInt64.self)
-                        hasExtFlags = true
-                    }
-                    if let name = entryName, name != ".", name != ".." {
-                        let childPath = dirPath + "/" + name
-                        let noXattrs = hasExtFlags && (extFlags & UInt64(EF_NO_XATTRS)) != 0
-                        if !noXattrs {
-                            childPath.withCString { cPath in
-                                stripXattrsOnPath(cPath, attrBuf: &attrBuf)
-                            }
-                        }
-                        let isDirectory: Bool
-                        if hasObjType {
-                            isDirectory = objType == UInt32(VDIR.rawValue)
-                        } else {
-                            var childSt = stat()
-                            isDirectory = Darwin.lstat(childPath, &childSt) == 0
-                                && (childSt.st_mode & S_IFMT) == S_IFDIR
-                        }
-                        if isDirectory {
-                            subdirs.append(childPath)
-                        }
-                    }
-                    offset += entryLen
+                if entry.objType == UInt32(VDIR.rawValue) {
+                    subdirs.append(childPath)
                 }
             }
-        }
-        if !usedFallback {
-            _ = Darwin.close(dirFD)
         }
         return subdirs
     }

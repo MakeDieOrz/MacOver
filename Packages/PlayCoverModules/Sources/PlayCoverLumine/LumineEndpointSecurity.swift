@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import PlayCoverCore
 import Security
 
 public enum LumineEndpointKind: String, Codable, Sendable, CaseIterable {
@@ -126,63 +127,16 @@ public enum LumineEndpointSecurityPolicy {
     }
 
     public static func isLoopbackHost(_ rawHost: String) -> Bool {
-        let host = normalizedHost(rawHost)
-        if host == "localhost" || host == "::1" || host == "127.0.0.1" {
-            return true
-        }
-        var addr4 = in_addr()
-        if inet_pton(AF_INET, host, &addr4) == 1 {
-            let ip = UInt32(bigEndian: addr4.s_addr)
-            return (ip & 0xFF00_0000) == 0x7F00_0000
-        }
-        var addr6 = in6_addr()
-        if inet_pton(AF_INET6, host, &addr6) == 1 {
-            let bytes = withUnsafeBytes(of: addr6) { Array($0) }
-            let prefixZero = bytes.prefix(15).allSatisfy { $0 == 0 }
-            return prefixZero && bytes.last == 1
-        }
-        return false
+        HostIPClassifier.classify(rawHost, allowInetAton: false) == .loopback
     }
 
     public static func isPrivateLANIP(_ rawHost: String) -> Bool {
-        let host = normalizedHost(rawHost)
-        var addr4 = in_addr()
-        if inet_pton(AF_INET, host, &addr4) == 1 {
-            let ip = UInt32(bigEndian: addr4.s_addr)
-            // 10.0.0.0/8
-            if (ip & 0xFF00_0000) == 0x0A00_0000 { return true }
-            // 172.16.0.0/12
-            if (ip & 0xFFF0_0000) == 0xAC10_0000 { return true }
-            // 192.168.0.0/16
-            if (ip & 0xFFFF_0000) == 0xC0A8_0000 { return true }
-            // 169.254.0.0/16 link-local
-            if (ip & 0xFFFF_0000) == 0xA9FE_0000 { return true }
-            // 100.64.0.0/10 CGNAT / Tailscale-style private overlay
-            if (ip & 0xFFC0_0000) == 0x6440_0000 { return true }
+        switch HostIPClassifier.classify(rawHost, allowInetAton: false) {
+        case .privateLAN, .linkLocal, .cgnat:
+            return true
+        default:
             return false
         }
-        var addr6 = in6_addr()
-        if inet_pton(AF_INET6, host, &addr6) == 1 {
-            let bytes = withUnsafeBytes(of: addr6) { Array($0) }
-            if bytes.count == 16 {
-                // ULA fc00::/7
-                if (bytes[0] & 0xFE) == 0xFC { return true }
-                // Link-local fe80::/10
-                if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true }
-            }
-        }
-        return false
-    }
-
-    private static func normalizedHost(_ rawHost: String) -> String {
-        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if host.hasPrefix("[") && host.hasSuffix("]") {
-            host = String(host.dropFirst().dropLast())
-        }
-        if let zoneIdx = host.firstIndex(of: "%") {
-            host = String(host[..<zoneIdx])
-        }
-        return host
     }
 }
 
@@ -360,12 +314,6 @@ public final class LuminePrivacyConsentStore: @unchecked Sendable {
             var stored = userDefaults.stringArray(forKey: Self.defaultsKey) ?? []
             stored.removeAll { $0 == target }
             userDefaults.set(stored, forKey: Self.defaultsKey)
-        }
-    }
-
-    public func revokeAll() {
-        lock.withLock {
-            userDefaults.removeObject(forKey: Self.defaultsKey)
         }
     }
 }

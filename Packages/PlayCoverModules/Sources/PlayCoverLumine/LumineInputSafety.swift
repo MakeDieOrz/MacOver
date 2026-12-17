@@ -296,11 +296,6 @@ public final class LumineSafetyGuard: @unchecked Sendable {
         movementKeyTokens.contains(token.uppercased())
     }
 
-    public static func hidCode(forMovementToken token: String) -> UInt16? {
-        guard isPureMovementKey(token) else { return nil }
-        return tokenToHIDCode[token.uppercased()]
-    }
-
     private static func firstBurstDigit(in tokens: [String]) -> UInt16? {
         for tok in tokens {
             if let code = burstDigitMap[tok.uppercased()] {
@@ -410,36 +405,6 @@ public enum LumineSliceScheduler {
             return (ns / numer) * denom
         }
         return product / numer
-    }
-
-    public static func executeSlices(
-        _ slices: [LuminePreparedSlice],
-        executor: any LumineInputExecutor,
-        shouldAbort: @escaping @Sendable () -> Bool
-    ) async throws -> Int {
-        guard !slices.isEmpty else { return 0 }
-        let intervalTicks = nanosecondsToMachTicks(sliceIntervalNs)
-        var nextDeadline = mach_absolute_time()
-        var executed = 0
-
-        for slice in slices {
-            if Task.isCancelled || shouldAbort() {
-                await executor.releaseAllInputs()
-                return executed
-            }
-
-            try await executor.applySlice(slice)
-            executed += 1
-
-            nextDeadline &+= intervalTicks
-            if Task.isCancelled || shouldAbort() {
-                await executor.releaseAllInputs()
-                return executed
-            }
-
-            await waitUntilMachTicks(nextDeadline, shouldAbort: shouldAbort)
-        }
-        return executed
     }
 
     static func waitUntilMachTicks(_ deadline: UInt64, shouldAbort: @escaping @Sendable () -> Bool) async {

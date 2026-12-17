@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
-import Security
+import PlayCoverCore
+import Synchronization
 
 public enum LumineLaunchError: Error, LocalizedError, Equatable, Sendable {
     case spawnFailed(Int32)
@@ -28,34 +29,14 @@ public enum LumineLaunchError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
-public final class LumineRestartBackoffTracker: @unchecked Sendable {
-    public let maxRestartsInWindow: Int
-    public let windowSeconds: TimeInterval
-    private var restartTimestamps: [Date] = []
-    private let lock = NSLock()
-
-    public init(maxRestartsInWindow: Int = 3, windowSeconds: TimeInterval = 300) {
-        self.maxRestartsInWindow = max(1, maxRestartsInWindow)
-        self.windowSeconds = max(1, windowSeconds)
+private final class OfflineProcessBox: Sendable {
+    struct State {
+        var reaped = false
+        var cancelRequested = false
+        var sigtermSent = false
     }
 
-    public func nextRestartDelay(for exitCode: LumineExitCode, now: Date = Date()) -> TimeInterval? {
-        guard exitCode.isRetryable else { return nil }
-        return lock.withLock {
-            restartTimestamps.removeAll { now.timeIntervalSince($0) > windowSeconds }
-            guard restartTimestamps.count < maxRestartsInWindow else {
-                return nil
-            }
-            let attempt = restartTimestamps.count
-            restartTimestamps.append(now)
-            // Exponential backoff: 0.5s, 1.5s, 4.5s
-            return 0.5 * pow(3.0, Double(attempt))
-        }
-    }
-
-    public func reset() {
-        lock.withLock { restartTimestamps.removeAll() }
-    }
+    let state = Mutex(State())
 }
 
 public final class LumineManagedProcess: @unchecked Sendable {
@@ -63,8 +44,7 @@ public final class LumineManagedProcess: @unchecked Sendable {
     public let endpoint: LumineEndpoint
     public let bearerToken: String
     public let handshake: LumineHandshakeReady
-    private let stdinWriteFD: Int32
-    private let stderrReadFD: Int32
+    private var stdinWriteFD: Int32
     private let stderrTask: Task<Void, Never>
     private let lock = NSLock()
     private var terminated = false
@@ -86,7 +66,6 @@ public final class LumineManagedProcess: @unchecked Sendable {
         self.bearerToken = bearerToken
         self.handshake = handshake
         self.stdinWriteFD = stdinWriteFD
-        self.stderrReadFD = stderrReadFD
         self.stderrEventsHandler = onStderrEvent
         let stderrFD = stderrReadFD
         self.stderrTask = Task.detached(priority: .utility) {
@@ -98,6 +77,13 @@ public final class LumineManagedProcess: @unchecked Sendable {
         stopGracefully(waitSeconds: 0.5)
     }
 
+    private func closeStdinLocked() {
+        if stdinWriteFD >= 0 {
+            _ = Darwin.close(stdinWriteFD)
+            stdinWriteFD = -1
+        }
+    }
+
     public var isRunning: Bool {
         lock.withLock {
             if terminated { return false }
@@ -105,7 +91,8 @@ public final class LumineManagedProcess: @unchecked Sendable {
             let wpid = waitpid(pid, &status, WNOHANG)
             if wpid == pid {
                 terminated = true
-                exitCodeValue = Self.decodeExitStatus(status)
+                closeStdinLocked()
+                exitCodeValue = Self.decodeExitStatus(status, signalFallback: 1)
                 return false
             }
             return kill(pid, 0) == 0
@@ -117,12 +104,13 @@ public final class LumineManagedProcess: @unchecked Sendable {
         var finalCode: Int32 = 0
         lock.withLock {
             if terminated {
+                closeStdinLocked()
                 finalCode = exitCodeValue ?? 0
                 return
             }
             terminated = true
             // Close stdin write end first so child detects EOF cleanly per ML-ADR-0003.
-            _ = Darwin.close(stdinWriteFD)
+            closeStdinLocked()
             _ = Darwin.kill(pid, SIGTERM)
 
             let deadline = Date().addingTimeInterval(max(0.1, waitSeconds))
@@ -144,23 +132,23 @@ public final class LumineManagedProcess: @unchecked Sendable {
                 _ = Darwin.kill(pid, SIGKILL)
                 _ = waitpid(pid, &status, 0)
             }
-            finalCode = Self.decodeExitStatus(status)
+            finalCode = Self.decodeExitStatus(status, signalFallback: 1)
             exitCodeValue = finalCode
-            _ = Darwin.close(stderrReadFD)
         }
         stderrTask.cancel()
         return finalCode
     }
 
-    private static func decodeExitStatus(_ status: Int32) -> Int32 {
+    fileprivate static func decodeExitStatus(_ status: Int32, signalFallback: Int32? = nil) -> Int32 {
         // WIFEXITED: (status & 0x7f) == 0
         if (status & 0x7f) == 0 {
             return (status >> 8) & 0xff
         }
-        return 1
+        return signalFallback ?? (128 + (status & 0x7f))
     }
 
     private static func drainStderr(fd: Int32, handler: (@Sendable (LumineStderrEvent) -> Void)?) {
+        defer { _ = Darwin.close(fd) }
         let decoder = JSONDecoder()
         var pending = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
@@ -253,7 +241,7 @@ public enum LumineSubprocessLauncher {
     ) throws -> LumineManagedProcess {
         let executableURL = options.runtimeInfo.executableURL
         let exePath = executableURL.path
-        let bearerToken = generateRandomHexToken(byteCount: 32)
+        let bearerToken = POSIXFileIO.randomHexToken(byteCount: 32)
         let hostPID = getpid()
 
         var socketPath: String?
@@ -296,7 +284,7 @@ public enum LumineSubprocessLauncher {
         let spawnSpec = SuspendedSpawnSpec(
             executablePath: exePath,
             arguments: args,
-            environment: buildMinimalEnvironment(),
+            environment: buildMinimalEnvironment(includeHuggingFace: true),
             stdinReadFD: stdinPipe[0],
             stdinWriteFDToClose: stdinPipe[1],
             stdoutWriteFD: stdoutPipe[1],
@@ -322,7 +310,7 @@ public enum LumineSubprocessLauncher {
 
         // Inject Bearer token on stdin line 1 ONLY (kept open for lifetime of child).
         let tokenLineData = Data((bearerToken + "\n").utf8)
-        let writeOK = writeTokenLine(fd: stdinPipe[1], data: tokenLineData)
+        let writeOK = (try? POSIXFileIO.writeAll(fd: stdinPipe[1], data: tokenLineData)) != nil
         guard writeOK else {
             terminateAndReap(pid: childPID)
             _ = Darwin.close(stdinPipe[1])
@@ -586,7 +574,7 @@ public enum LumineSubprocessLauncher {
         let spec = SuspendedSpawnSpec(
             executablePath: executablePath,
             arguments: arguments,
-            environment: buildOfflineMinimalEnvironment(),
+            environment: buildMinimalEnvironment(includeHuggingFace: false),
             stdinReadFD: -1,
             stdinWriteFDToClose: -1,
             stdoutWriteFD: stdoutPipe[1],
@@ -620,10 +608,17 @@ public enum LumineSubprocessLauncher {
             return streamJSONLines(fd: stderrFD, onEvent: onStderrEvent)
         }
 
+        let procBox = OfflineProcessBox()
         let exitCode = try await withTaskCancellationHandler {
-            try await waitForChildExit(pid: childPID, timeoutSeconds: timeoutSeconds)
+            try await waitForChildExit(pid: childPID, timeoutSeconds: timeoutSeconds, procBox: procBox)
         } onCancel: {
-            terminateGracefullyThenKill(pid: childPID, graceSeconds: 1.5)
+            procBox.state.withLock { state in
+                state.cancelRequested = true
+                if !state.reaped && !state.sigtermSent {
+                    state.sigtermSent = true
+                    _ = Darwin.kill(childPID, SIGTERM)
+                }
+            }
         }
 
         let stdoutData = await stdoutTask.value
@@ -639,25 +634,56 @@ public enum LumineSubprocessLauncher {
         )
     }
 
-    private static func waitForChildExit(pid: pid_t, timeoutSeconds: TimeInterval?) async throws -> Int32 {
+    private static func waitForChildExit(
+        pid: pid_t,
+        timeoutSeconds: TimeInterval?,
+        procBox: OfflineProcessBox
+    ) async throws -> Int32 {
         try await Task.detached(priority: .utility) {
             let deadline = timeoutSeconds.map { Date().addingTimeInterval(max(0.5, $0)) }
-            var status: Int32 = 0
+            var killDeadline: Date?
+
             while true {
-                if Task.isCancelled {
-                    terminateGracefullyThenKill(pid: pid, graceSeconds: 1.5)
-                    throw CancellationError()
+                let now = Date()
+                let poll = procBox.state.withLock { state -> (
+                    reaped: Bool, status: Int32, echild: Bool, cancelled: Bool, timedOut: Bool
+                ) in
+                    var status: Int32 = 0
+                    let rc = waitpid(pid, &status, WNOHANG)
+                    if rc == pid || (rc < 0 && errno == ECHILD) {
+                        state.reaped = true
+                        return (true, status, rc < 0, state.cancelRequested, false)
+                    }
+                    let isCancelled = state.cancelRequested
+                    let pastDeadline = deadline.map { now >= $0 } ?? false
+                    let isTimedOut = !isCancelled && pastDeadline
+                    if (isCancelled || isTimedOut) && !state.sigtermSent {
+                        state.sigtermSent = true
+                        _ = Darwin.kill(pid, SIGTERM)
+                    }
+                    return (false, 0, false, isCancelled, isTimedOut)
                 }
-                let rc = waitpid(pid, &status, WNOHANG)
-                if rc == pid {
-                    return decodeProcessStatus(status)
+
+                if poll.reaped {
+                    if poll.cancelled {
+                        throw CancellationError()
+                    }
+                    return poll.echild ? 0 : LumineManagedProcess.decodeExitStatus(poll.status)
                 }
-                if rc < 0 && errno == ECHILD {
-                    return 0
-                }
-                if let deadline, Date() >= deadline {
-                    terminateGracefullyThenKill(pid: pid, graceSeconds: 0.5)
-                    throw LumineLaunchError.handshakeTimeout
+                if poll.cancelled || poll.timedOut {
+                    if killDeadline == nil {
+                        killDeadline = Date().addingTimeInterval(poll.cancelled ? 1.5 : 0.5)
+                    } else if let kd = killDeadline, Date() >= kd {
+                        procBox.state.withLock { state in
+                            if !state.reaped {
+                                _ = Darwin.kill(pid, SIGKILL)
+                                var st: Int32 = 0
+                                _ = waitpid(pid, &st, 0)
+                                state.reaped = true
+                            }
+                        }
+                        throw poll.cancelled ? CancellationError() : LumineLaunchError.handshakeTimeout
+                    }
                 }
                 usleep(25_000)
             }
@@ -747,31 +773,9 @@ public enum LumineSubprocessLauncher {
         return nil
     }
 
-    private static func decodeProcessStatus(_ status: Int32) -> Int32 {
-        if (status & 0x7f) == 0 {
-            return (status >> 8) & 0xff
-        }
-        return 128 + (status & 0x7f)
-    }
-
     private static func terminateAndReap(pid: pid_t) {
         _ = Darwin.kill(pid, SIGKILL)
         var status: Int32 = 0
-        _ = waitpid(pid, &status, 0)
-    }
-
-    private static func terminateGracefullyThenKill(pid: pid_t, graceSeconds: TimeInterval) {
-        _ = Darwin.kill(pid, SIGTERM)
-        let deadline = Date().addingTimeInterval(max(0.1, graceSeconds))
-        var status: Int32 = 0
-        while Date() < deadline {
-            let rc = waitpid(pid, &status, WNOHANG)
-            if rc == pid || (rc < 0 && errno == ECHILD) {
-                return
-            }
-            usleep(20_000)
-        }
-        _ = Darwin.kill(pid, SIGKILL)
         _ = waitpid(pid, &status, 0)
     }
 
@@ -796,49 +800,14 @@ public enum LumineSubprocessLauncher {
         }
     }
 
-    private static func buildOfflineMinimalEnvironment() -> [String] {
-        var env: [String] = []
-        let allowKeys = ["HOME", "TMPDIR", "PATH"]
-        let current = ProcessInfo.processInfo.environment
-        for key in allowKeys {
-            if let value = current[key] {
-                env.append("\(key)=\(value)")
-            }
+    private static func buildMinimalEnvironment(includeHuggingFace: Bool) -> [String] {
+        var allowKeys = ["HOME", "TMPDIR", "PATH"]
+        if includeHuggingFace {
+            allowKeys.append(contentsOf: ["HF_HOME", "HF_ENDPOINT"])
         }
-        return env
-    }
-
-    private static func generateRandomHexToken(byteCount: Int) -> String {
-        var bytes = [UInt8](repeating: 0, count: byteCount)
-        _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
-        return bytes.map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func buildMinimalEnvironment() -> [String] {
-        var env: [String] = []
-        let allowKeys = ["HOME", "TMPDIR", "PATH", "HF_HOME", "HF_ENDPOINT"]
         let current = ProcessInfo.processInfo.environment
-        for key in allowKeys {
-            if let value = current[key] {
-                env.append("\(key)=\(value)")
-            }
-        }
-        return env
-    }
-
-    private static func writeTokenLine(fd: Int32, data: Data) -> Bool {
-        data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return false }
-            var written = 0
-            while written < data.count {
-                let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    return false
-                }
-                written += Int(n)
-            }
-            return true
+        return allowKeys.compactMap { key in
+            current[key].map { "\(key)=\($0)" }
         }
     }
 

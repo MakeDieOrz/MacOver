@@ -144,15 +144,4 @@ public class NetworkVM {
 
         return (nil, false)
     }
-
-    public static func urlAccessible(url: URL,
-                                     popup: Bool = false,
-                                     completion: (@Sendable (URL?, Bool) -> Void)? = nil) {
-        Task {
-            let (finalURL, available) = await isURLAccessible(url: url, popup: popup)
-            await MainActor.run {
-                completion?(finalURL, available)
-            }
-        }
-    }
 }

@@ -119,195 +119,119 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
 
     // handle old 2.x settings where PlayChain did not exist yet
     public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        bundleIdentifier = (try? container.decodeIfPresent(String.self, forKey: .bundleIdentifier)) ?? ""
-        originalBundleName = try? container.decodeIfPresent(String.self, forKey: .originalBundleName)
-        originalMinimumOSVersion = try? container.decodeIfPresent(String.self, forKey: .originalMinimumOSVersion)
-        keymapping = (try? container.decodeIfPresent(Bool.self, forKey: .keymapping)) ?? true
-        sensitivity = Self.decodeFloat(from: container, forKey: .sensitivity, default: 50)
-        disableTimeout = (try? container.decodeIfPresent(Bool.self, forKey: .disableTimeout)) ?? false
-        displayRotation = (try? container.decodeIfPresent(Int.self, forKey: .displayRotation)) ?? 0
-        iosDeviceModel = (try? container.decodeIfPresent(String.self, forKey: .iosDeviceModel)) ?? "iPad13,8"
-        windowWidth = (try? container.decodeIfPresent(Int.self, forKey: .windowWidth)) ?? 1920
-        windowHeight = (try? container.decodeIfPresent(Int.self, forKey: .windowHeight)) ?? 1080
-        customScaler = Self.decodeDouble(from: container, forKey: .customScaler, default: 2.0)
-        resolution = (try? container.decodeIfPresent(Int.self, forKey: .resolution)) ?? 1
-        aspectRatio = (try? container.decodeIfPresent(Int.self, forKey: .aspectRatio)) ?? 1
-        notch = (try? container.decodeIfPresent(Bool.self, forKey: .notch)) ?? false
-        bypass = (try? container.decodeIfPresent(Bool.self, forKey: .bypass)) ?? true
-        discordActivity = (try? container.decodeIfPresent(
-            DiscordActivity.self, forKey: .discordActivity
-        )) ?? DiscordActivity()
-        version = (try? container.decodeIfPresent(String.self, forKey: .version)) ?? "3.0.0"
-        playChain = (try? container.decodeIfPresent(Bool.self, forKey: .playChain)) ?? true
-        playChainDebugging = (try? container.decodeIfPresent(Bool.self, forKey: .playChainDebugging)) ?? false
-        inverseScreenValues = (try? container.decodeIfPresent(Bool.self, forKey: .inverseScreenValues)) ?? false
-        metalHUD = (try? container.decodeIfPresent(Bool.self, forKey: .metalHUD)) ?? false
-        windowFixMethod = (try? container.decodeIfPresent(Int.self, forKey: .windowFixMethod)) ?? 0
-        injectIntrospection = (try? container.decodeIfPresent(Bool.self, forKey: .injectIntrospection)) ?? false
-        rootWorkDir = (try? container.decodeIfPresent(Bool.self, forKey: .rootWorkDir)) ?? true
-        noKMOnInput = (try? container.decodeIfPresent(Bool.self, forKey: .noKMOnInput)) ?? true
-        enableScrollWheel = (try? container.decodeIfPresent(Bool.self, forKey: .enableScrollWheel)) ?? true
-        rightClickLongPress = (try? container.decodeIfPresent(Bool.self, forKey: .rightClickLongPress)) ?? true
-        hideTitleBar = (try? container.decodeIfPresent(Bool.self, forKey: .hideTitleBar)) ?? false
-        floatingWindow = (try? container.decodeIfPresent(Bool.self, forKey: .floatingWindow)) ?? false
-        quitOnWindowClose = (try? container.decodeIfPresent(Bool.self, forKey: .quitOnWindowClose)) ?? false
-        checkMicPermissionSync = (try? container.decodeIfPresent(Bool.self, forKey: .checkMicPermissionSync)) ?? false
-        limitMotionUpdateFrequency = (try? container.decodeIfPresent(
-            Bool.self, forKey: .limitMotionUpdateFrequency
-        )) ?? false
-        disableBuiltinMouse = (try? container.decodeIfPresent(Bool.self, forKey: .disableBuiltinMouse)) ?? false
-        resizableAspectRatioType = (try? container.decodeIfPresent(
-            Int.self, forKey: .resizableAspectRatioType
-        )) ?? 0
-        resizableAspectRatioWidth = (try? container.decodeIfPresent(
-            Int.self, forKey: .resizableAspectRatioWidth
-        )) ?? 0
-        resizableAspectRatioHeight = (try? container.decodeIfPresent(
-            Int.self, forKey: .resizableAspectRatioHeight
-        )) ?? 0
-        blockSleepSpamming = (try? container.decodeIfPresent(Bool.self, forKey: .blockSleepSpamming)) ?? false
-        ignoreUnityKeyboardInitializationError = (try? container.decodeIfPresent(
-            Bool.self, forKey: .ignoreUnityKeyboardInitializationError
-        )) ?? false
-        interceptInlineSyscalls = (try? container.decodeIfPresent(
-            Bool.self, forKey: .interceptInlineSyscalls
-        )) ?? false
-        enableAutomationBridge = (try? container.decodeIfPresent(
-            Bool.self, forKey: .enableAutomationBridge
-        )) ?? false
-        enableNetworkRules = (try? container.decodeIfPresent(Bool.self, forKey: .enableNetworkRules)) ?? false
-        networkBlockMock200 = (try? container.decodeIfPresent(Bool.self, forKey: .networkBlockMock200)) ?? true
-        blockedURLPatterns = (try? container.decodeIfPresent([String].self, forKey: .blockedURLPatterns)) ?? []
-        networkRewriteRules = (try? container.decodeIfPresent(
-            [NetworkRewriteRule].self, forKey: .networkRewriteRules
-        )) ?? []
-        networkProxyMode = (try? container.decodeIfPresent(String.self, forKey: .networkProxyMode)) ?? "direct"
-        externalProxyProtocol = (try? container.decodeIfPresent(String.self, forKey: .externalProxyProtocol)) ?? "http"
-        externalProxyHost = (try? container.decodeIfPresent(String.self, forKey: .externalProxyHost)) ?? "127.0.0.1"
-        externalProxyPort = (try? container.decodeIfPresent(Int.self, forKey: .externalProxyPort)) ?? 8888
-        mitmPort = (try? container.decodeIfPresent(Int.self, forKey: .mitmPort)) ?? 0
-        mitmRuntimePort = (try? container.decodeIfPresent(Int.self, forKey: .mitmRuntimePort)) ?? 0
-        enableCustomCertificates = (try? container.decodeIfPresent(
-            Bool.self, forKey: .enableCustomCertificates
-        )) ?? false
-        mitmAllHosts = (try? container.decodeIfPresent(Bool.self, forKey: .mitmAllHosts)) ?? true
-        mitmHostPatterns = (try? container.decodeIfPresent([String].self, forKey: .mitmHostPatterns)) ?? []
-        mitmAllowPinningBypass = (try? container.decodeIfPresent(
-            Bool.self, forKey: .mitmAllowPinningBypass
-        )) ?? false
-        hideProxyFromApp = (try? container.decodeIfPresent(Bool.self, forKey: .hideProxyFromApp)) ?? true
-        mitmCaptureBodies = (try? container.decodeIfPresent(Bool.self, forKey: .mitmCaptureBodies)) ?? true
-        keymappingDisabledAt = Self.decodeFloat(from: container, forKey: .keymappingDisabledAt, default: 0)
-        frameRateTarget = FrameRateTarget(
-            rawSetting: try? container.decodeIfPresent(String.self, forKey: .frameRateTarget)
-        ).rawValue
-        reportedIOSVersion = ReportedIOSVersionMode(
-            rawSetting: try? container.decodeIfPresent(String.self, forKey: .reportedIOSVersion)
-        ).rawValue
-        strictEmulationMode = (try? container.decodeIfPresent(Bool.self, forKey: .strictEmulationMode)) ?? false
-        strictViewportOrientation = StrictViewportOrientation(
-            rawSetting: try? container.decodeIfPresent(String.self, forKey: .strictViewportOrientation)
-        )
-        strictViewportScaleMode = StrictViewportScaleMode(
-            rawSetting: try? container.decodeIfPresent(String.self, forKey: .strictViewportScaleMode)
-        )
-        storedHasIntrospection = (try? container.decodeIfPresent(Bool.self, forKey: .storedHasIntrospection)) ?? false
-        storedHasIosFrameworks = (try? container.decodeIfPresent(Bool.self, forKey: .storedHasIosFrameworks)) ?? false
-        enableRuntimeTelemetry = (try? container.decodeIfPresent(Bool.self, forKey: .enableRuntimeTelemetry)) ?? true
-        allowStealthTelemetryInStrictMode = (try? container.decodeIfPresent(
-            Bool.self, forKey: .allowStealthTelemetryInStrictMode
-        )) ?? false
-        virtualLocationEnabled = (try? container.decodeIfPresent(
-            Bool.self, forKey: .virtualLocationEnabled
-        )) ?? false
-        virtualLocationLatitude = Self.decodeDouble(
-            from: container, forKey: .virtualLocationLatitude, default: 37.334606
-        )
-        virtualLocationLongitude = Self.decodeDouble(
-            from: container, forKey: .virtualLocationLongitude, default: -122.009102
-        )
-        virtualLocationAltitude = Self.decodeDouble(
-            from: container, forKey: .virtualLocationAltitude, default: 15.0
-        )
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func dec<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T {
+            (try? c.decodeIfPresent(T.self, forKey: key)) ?? fallback
+        }
+        func str(_ key: CodingKeys) -> String? {
+            try? c.decodeIfPresent(String.self, forKey: key)
+        }
+        bundleIdentifier = dec(.bundleIdentifier, "")
+        originalBundleName = try? c.decodeIfPresent(String.self, forKey: .originalBundleName)
+        originalMinimumOSVersion = try? c.decodeIfPresent(String.self, forKey: .originalMinimumOSVersion)
+        keymapping = dec(.keymapping, true)
+        sensitivity = Self.decodeFloat(from: c, forKey: .sensitivity, default: 50)
+        disableTimeout = dec(.disableTimeout, false)
+        displayRotation = dec(.displayRotation, 0)
+        iosDeviceModel = dec(.iosDeviceModel, "iPad13,8")
+        windowWidth = dec(.windowWidth, 1920)
+        windowHeight = dec(.windowHeight, 1080)
+        customScaler = Self.decodeDouble(from: c, forKey: .customScaler, default: 2.0)
+        resolution = dec(.resolution, 1)
+        aspectRatio = dec(.aspectRatio, 1)
+        notch = dec(.notch, false)
+        bypass = dec(.bypass, true)
+        discordActivity = dec(.discordActivity, DiscordActivity())
+        version = dec(.version, "3.0.0")
+        playChain = dec(.playChain, true)
+        playChainDebugging = dec(.playChainDebugging, false)
+        inverseScreenValues = dec(.inverseScreenValues, false)
+        metalHUD = dec(.metalHUD, false)
+        windowFixMethod = dec(.windowFixMethod, 0)
+        injectIntrospection = dec(.injectIntrospection, false)
+        rootWorkDir = dec(.rootWorkDir, true)
+        noKMOnInput = dec(.noKMOnInput, true)
+        enableScrollWheel = dec(.enableScrollWheel, true)
+        rightClickLongPress = dec(.rightClickLongPress, true)
+        hideTitleBar = dec(.hideTitleBar, false)
+        floatingWindow = dec(.floatingWindow, false)
+        quitOnWindowClose = dec(.quitOnWindowClose, false)
+        checkMicPermissionSync = dec(.checkMicPermissionSync, false)
+        limitMotionUpdateFrequency = dec(.limitMotionUpdateFrequency, false)
+        disableBuiltinMouse = dec(.disableBuiltinMouse, false)
+        resizableAspectRatioType = dec(.resizableAspectRatioType, 0)
+        resizableAspectRatioWidth = dec(.resizableAspectRatioWidth, 0)
+        resizableAspectRatioHeight = dec(.resizableAspectRatioHeight, 0)
+        blockSleepSpamming = dec(.blockSleepSpamming, false)
+        ignoreUnityKeyboardInitializationError = dec(.ignoreUnityKeyboardInitializationError, false)
+        interceptInlineSyscalls = dec(.interceptInlineSyscalls, false)
+        enableAutomationBridge = dec(.enableAutomationBridge, false)
+        enableNetworkRules = dec(.enableNetworkRules, false)
+        networkBlockMock200 = dec(.networkBlockMock200, true)
+        blockedURLPatterns = dec(.blockedURLPatterns, [])
+        networkRewriteRules = dec(.networkRewriteRules, [])
+        networkProxyMode = dec(.networkProxyMode, "direct")
+        externalProxyProtocol = dec(.externalProxyProtocol, "http")
+        externalProxyHost = dec(.externalProxyHost, "127.0.0.1")
+        externalProxyPort = dec(.externalProxyPort, 8888)
+        mitmPort = dec(.mitmPort, 0)
+        mitmRuntimePort = dec(.mitmRuntimePort, 0)
+        enableCustomCertificates = dec(.enableCustomCertificates, false)
+        mitmAllHosts = dec(.mitmAllHosts, true)
+        mitmHostPatterns = dec(.mitmHostPatterns, [])
+        mitmAllowPinningBypass = dec(.mitmAllowPinningBypass, false)
+        hideProxyFromApp = dec(.hideProxyFromApp, true)
+        mitmCaptureBodies = dec(.mitmCaptureBodies, true)
+        keymappingDisabledAt = Self.decodeFloat(from: c, forKey: .keymappingDisabledAt, default: 0)
+        frameRateTarget = FrameRateTarget(rawSetting: str(.frameRateTarget)).rawValue
+        reportedIOSVersion = ReportedIOSVersionMode(rawSetting: str(.reportedIOSVersion)).rawValue
+        strictEmulationMode = dec(.strictEmulationMode, false)
+        strictViewportOrientation = StrictViewportOrientation(rawSetting: str(.strictViewportOrientation))
+        strictViewportScaleMode = StrictViewportScaleMode(rawSetting: str(.strictViewportScaleMode))
+        storedHasIntrospection = dec(.storedHasIntrospection, false)
+        storedHasIosFrameworks = dec(.storedHasIosFrameworks, false)
+        enableRuntimeTelemetry = dec(.enableRuntimeTelemetry, true)
+        allowStealthTelemetryInStrictMode = dec(.allowStealthTelemetryInStrictMode, false)
+        virtualLocationEnabled = dec(.virtualLocationEnabled, false)
+        virtualLocationLatitude = Self.decodeDouble(from: c, forKey: .virtualLocationLatitude, default: 37.334606)
+        virtualLocationLongitude = Self.decodeDouble(from: c, forKey: .virtualLocationLongitude, default: -122.009102)
+        virtualLocationAltitude = Self.decodeDouble(from: c, forKey: .virtualLocationAltitude, default: 15.0)
         virtualLocationHorizontalAccuracy = Self.decodeDouble(
-            from: container, forKey: .virtualLocationHorizontalAccuracy, default: 6.5
+            from: c, forKey: .virtualLocationHorizontalAccuracy, default: 6.5
         )
-        virtualLocationSpeed = Self.decodeDouble(
-            from: container, forKey: .virtualLocationSpeed, default: 0.0
-        )
-        virtualLocationCourse = Self.decodeDouble(
-            from: container, forKey: .virtualLocationCourse, default: -1.0
-        )
+        virtualLocationSpeed = Self.decodeDouble(from: c, forKey: .virtualLocationSpeed, default: 0.0)
+        virtualLocationCourse = Self.decodeDouble(from: c, forKey: .virtualLocationCourse, default: -1.0)
         virtualLocationJitterMeters = Self.decodeDouble(
-            from: container, forKey: .virtualLocationJitterMeters, default: 2.5
+            from: c, forKey: .virtualLocationJitterMeters, default: 2.5
         )
         virtualLocationCoordSystem = VirtualLocationCoordSystem(
-            rawSetting: try? container.decodeIfPresent(String.self, forKey: .virtualLocationCoordSystem)
+            rawSetting: str(.virtualLocationCoordSystem)
         ).rawValue
-        virtualLocationFavorites = (try? container.decodeIfPresent(
-            [VirtualLocationPreset].self, forKey: .virtualLocationFavorites
-        )) ?? []
-        virtualCameraEnabled = (try? container.decodeIfPresent(
-            Bool.self, forKey: .virtualCameraEnabled
-        )) ?? false
-        virtualCameraSourceType = VirtualCameraSourceType(
-            rawSetting: try? container.decodeIfPresent(String.self, forKey: .virtualCameraSourceType)
-        ).rawValue
-        virtualCameraQRText = (try? container.decodeIfPresent(String.self, forKey: .virtualCameraQRText)) ?? ""
-        virtualCameraDetectedQRPayload = (try? container.decodeIfPresent(
-            String.self, forKey: .virtualCameraDetectedQRPayload
-        )) ?? ""
-        virtualCameraDetectedBarcodeType = (try? container.decodeIfPresent(
-            String.self, forKey: .virtualCameraDetectedBarcodeType
-        )) ?? "org.iso.QRCode"
-        virtualCameraMediaRevision = (try? container.decodeIfPresent(
-            Int.self, forKey: .virtualCameraMediaRevision
-        )) ?? 0
-        virtualCameraFPS = min(30, max(5, (try? container.decodeIfPresent(
-            Int.self, forKey: .virtualCameraFPS
-        )) ?? 15))
-        virtualCameraMirror = (try? container.decodeIfPresent(Bool.self, forKey: .virtualCameraMirror)) ?? false
-        virtualCameraRotation = (try? container.decodeIfPresent(Int.self, forKey: .virtualCameraRotation)) ?? 0
-        virtualCameraPosition = VirtualCameraPositionScope(
-            rawSetting: try? container.decodeIfPresent(String.self, forKey: .virtualCameraPosition)
-        ).rawValue
-        openWithLLDB = (try? container.decodeIfPresent(Bool.self, forKey: .openWithLLDB)) ?? false
-        openLLDBWithTerminal = (try? container.decodeIfPresent(Bool.self, forKey: .openLLDBWithTerminal)) ?? true
-        allowHostUserFolders = (try? container.decodeIfPresent(Bool.self, forKey: .allowHostUserFolders)) ?? false
-        allowDeviceMediaEntitlements = (try? container.decodeIfPresent(
-            Bool.self, forKey: .allowDeviceMediaEntitlements
-        )) ?? true
-        allowPersonalInfoEntitlements = (try? container.decodeIfPresent(
-            Bool.self, forKey: .allowPersonalInfoEntitlements
-        )) ?? true
-        allowNetworkServerEntitlement = (try? container.decodeIfPresent(
-            Bool.self, forKey: .allowNetworkServerEntitlement
-        )) ?? true
-        controllerLeftDeadzone = Self.clampDeadzone(
-            (try? container.decodeIfPresent(Float.self, forKey: .controllerLeftDeadzone)) ?? 0.12
-        )
-        controllerRightDeadzone = Self.clampDeadzone(
-            (try? container.decodeIfPresent(Float.self, forKey: .controllerRightDeadzone)) ?? 0.12
-        )
-        controllerTriggerThreshold = Self.clampTriggerThreshold(
-            (try? container.decodeIfPresent(Float.self, forKey: .controllerTriggerThreshold)) ?? 0.35
-        )
-        controllerResponseCurve = (try? container.decodeIfPresent(
-            ControllerResponseCurve.self, forKey: .controllerResponseCurve
-        )) ?? .linear
-        controllerCameraSensitivityX = Self.clampCameraSensitivity(
-            (try? container.decodeIfPresent(Float.self, forKey: .controllerCameraSensitivityX)) ?? 6.0
-        )
-        controllerCameraSensitivityY = Self.clampCameraSensitivity(
-            (try? container.decodeIfPresent(Float.self, forKey: .controllerCameraSensitivityY)) ?? 6.0
-        )
-        controllerInvertCameraY = (try? container.decodeIfPresent(
-            Bool.self, forKey: .controllerInvertCameraY
-        )) ?? false
-        controllerFrameAlignedInput = (try? container.decodeIfPresent(
-            Bool.self, forKey: .controllerFrameAlignedInput
-        )) ?? true
+        virtualLocationFavorites = dec(.virtualLocationFavorites, [])
+        virtualCameraEnabled = dec(.virtualCameraEnabled, false)
+        virtualCameraSourceType = VirtualCameraSourceType(rawSetting: str(.virtualCameraSourceType)).rawValue
+        virtualCameraQRText = dec(.virtualCameraQRText, "")
+        virtualCameraDetectedQRPayload = dec(.virtualCameraDetectedQRPayload, "")
+        virtualCameraDetectedBarcodeType = dec(.virtualCameraDetectedBarcodeType, "org.iso.QRCode")
+        virtualCameraMediaRevision = dec(.virtualCameraMediaRevision, 0)
+        virtualCameraFPS = min(30, max(5, dec(.virtualCameraFPS, 15)))
+        virtualCameraMirror = dec(.virtualCameraMirror, false)
+        virtualCameraRotation = dec(.virtualCameraRotation, 0)
+        virtualCameraPosition = VirtualCameraPositionScope(rawSetting: str(.virtualCameraPosition)).rawValue
+        openWithLLDB = dec(.openWithLLDB, false)
+        openLLDBWithTerminal = dec(.openLLDBWithTerminal, true)
+        allowHostUserFolders = dec(.allowHostUserFolders, false)
+        allowDeviceMediaEntitlements = dec(.allowDeviceMediaEntitlements, true)
+        allowPersonalInfoEntitlements = dec(.allowPersonalInfoEntitlements, true)
+        allowNetworkServerEntitlement = dec(.allowNetworkServerEntitlement, true)
+        controllerLeftDeadzone = Self.clampDeadzone(dec(.controllerLeftDeadzone, 0.12))
+        controllerRightDeadzone = Self.clampDeadzone(dec(.controllerRightDeadzone, 0.12))
+        controllerTriggerThreshold = Self.clampTriggerThreshold(dec(.controllerTriggerThreshold, 0.35))
+        controllerResponseCurve = dec(.controllerResponseCurve, .linear)
+        controllerCameraSensitivityX = Self.clampCameraSensitivity(dec(.controllerCameraSensitivityX, 6.0))
+        controllerCameraSensitivityY = Self.clampCameraSensitivity(dec(.controllerCameraSensitivityY, 6.0))
+        controllerInvertCameraY = dec(.controllerInvertCameraY, false)
+        controllerFrameAlignedInput = dec(.controllerFrameAlignedInput, true)
     }
 
     public static func clampDeadzone(_ value: Float) -> Float {
@@ -601,74 +525,53 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
 
     public func restartRequiredChanges(comparedTo snapshot: AppSettingsData) -> [PlayCoverRestartField] {
         var changed: [PlayCoverRestartField] = []
-        if iosDeviceModel != snapshot.iosDeviceModel { changed.append(.iosDeviceModel) }
-        if effectiveResolution != snapshot.effectiveResolution { changed.append(.resolution) }
-        if strictEmulationMode != snapshot.strictEmulationMode {
-            changed.append(.strictEmulationMode)
+        func add(_ field: PlayCoverRestartField, if differ: Bool) {
+            if differ { changed.append(field) }
         }
-        if strictEmulationMode || snapshot.strictEmulationMode {
-            if strictViewportOrientation != snapshot.strictViewportOrientation {
-                changed.append(.strictViewportOrientation)
-            }
-            if strictViewportScaleMode != snapshot.strictViewportScaleMode {
-                changed.append(.strictViewportScaleMode)
-            }
+        let eitherStrict = strictEmulationMode || snapshot.strictEmulationMode
+        let neitherStrict = !strictEmulationMode && !snapshot.strictEmulationMode
+        add(.iosDeviceModel, if: iosDeviceModel != snapshot.iosDeviceModel)
+        add(.resolution, if: effectiveResolution != snapshot.effectiveResolution)
+        add(.strictEmulationMode, if: strictEmulationMode != snapshot.strictEmulationMode)
+        if eitherStrict {
+            add(.strictViewportOrientation, if: strictViewportOrientation != snapshot.strictViewportOrientation)
+            add(.strictViewportScaleMode, if: strictViewportScaleMode != snapshot.strictViewportScaleMode)
         }
-        if effectiveWindowWidth != snapshot.effectiveWindowWidth ||
+        add(.windowSize, if: effectiveWindowWidth != snapshot.effectiveWindowWidth ||
             effectiveWindowHeight != snapshot.effectiveWindowHeight ||
-            (!strictEmulationMode && !snapshot.strictEmulationMode && (
+            (neitherStrict && (
                 resizableAspectRatioType != snapshot.resizableAspectRatioType ||
                 resizableAspectRatioWidth != snapshot.resizableAspectRatioWidth ||
                 resizableAspectRatioHeight != snapshot.resizableAspectRatioHeight
-            )) {
-            changed.append(.windowSize)
-        }
-        if !strictEmulationMode && !snapshot.strictEmulationMode && aspectRatio != snapshot.aspectRatio {
-            changed.append(.aspectRatio)
-        }
-        if effectiveCustomScaler != snapshot.effectiveCustomScaler { changed.append(.customScaler) }
-        if effectiveWindowCompatibility != snapshot.effectiveWindowCompatibility {
-            changed.append(.windowCompatibility)
-        }
-        if frameRateTargetMode != snapshot.frameRateTargetMode { changed.append(.frameRateTarget) }
-        if reportedIOSVersionMode != snapshot.reportedIOSVersionMode { changed.append(.reportedIOSVersion) }
-        if effectiveNotch != snapshot.effectiveNotch { changed.append(.notch) }
-        if effectiveBypass != snapshot.effectiveBypass { changed.append(.bypass) }
-        if playChain != snapshot.playChain { changed.append(.playChain) }
-        if effectivePlayChainDebugging != snapshot.effectivePlayChainDebugging {
-            changed.append(.playChainDebugging)
-        }
-        if effectiveMetalHUD != snapshot.effectiveMetalHUD { changed.append(.metalHUD) }
-        if effectiveHasIntrospection(storedHasIntrospection)
-            != snapshot.effectiveHasIntrospection(snapshot.storedHasIntrospection) {
-            changed.append(.injectIntrospection)
-        }
-        if effectiveHasIosFrameworks(storedHasIosFrameworks)
-            != snapshot.effectiveHasIosFrameworks(snapshot.storedHasIosFrameworks) {
-            changed.append(.injectIosFrameworks)
-        }
-        if effectiveRootWorkDir != snapshot.effectiveRootWorkDir { changed.append(.rootWorkDir) }
-        if hideTitleBar != snapshot.hideTitleBar { changed.append(.hideTitleBar) }
-        if floatingWindow != snapshot.floatingWindow { changed.append(.floatingWindow) }
-        if enableNetworkRules != snapshot.enableNetworkRules { changed.append(.enableNetworkRules) }
-        if blockedURLPatterns != snapshot.blockedURLPatterns { changed.append(.blockedURLPatterns) }
-        if networkProxyMode != snapshot.networkProxyMode ||
+            )))
+        add(.aspectRatio, if: neitherStrict && aspectRatio != snapshot.aspectRatio)
+        add(.customScaler, if: effectiveCustomScaler != snapshot.effectiveCustomScaler)
+        add(.windowCompatibility, if: effectiveWindowCompatibility != snapshot.effectiveWindowCompatibility)
+        add(.frameRateTarget, if: frameRateTargetMode != snapshot.frameRateTargetMode)
+        add(.reportedIOSVersion, if: reportedIOSVersionMode != snapshot.reportedIOSVersionMode)
+        add(.notch, if: effectiveNotch != snapshot.effectiveNotch)
+        add(.bypass, if: effectiveBypass != snapshot.effectiveBypass)
+        add(.playChain, if: playChain != snapshot.playChain)
+        add(.playChainDebugging, if: effectivePlayChainDebugging != snapshot.effectivePlayChainDebugging)
+        add(.metalHUD, if: effectiveMetalHUD != snapshot.effectiveMetalHUD)
+        add(.injectIntrospection, if: effectiveHasIntrospection(storedHasIntrospection)
+            != snapshot.effectiveHasIntrospection(snapshot.storedHasIntrospection))
+        add(.injectIosFrameworks, if: effectiveHasIosFrameworks(storedHasIosFrameworks)
+            != snapshot.effectiveHasIosFrameworks(snapshot.storedHasIosFrameworks))
+        add(.rootWorkDir, if: effectiveRootWorkDir != snapshot.effectiveRootWorkDir)
+        add(.hideTitleBar, if: hideTitleBar != snapshot.hideTitleBar)
+        add(.floatingWindow, if: floatingWindow != snapshot.floatingWindow)
+        add(.enableNetworkRules, if: enableNetworkRules != snapshot.enableNetworkRules)
+        add(.blockedURLPatterns, if: blockedURLPatterns != snapshot.blockedURLPatterns)
+        add(.networkProxy, if: networkProxyMode != snapshot.networkProxyMode ||
             externalProxyProtocol != snapshot.externalProxyProtocol ||
             externalProxyHost != snapshot.externalProxyHost ||
             externalProxyPort != snapshot.externalProxyPort ||
-            mitmPort != snapshot.mitmPort {
-            changed.append(.networkProxy)
-        }
-        if enableCustomCertificates != snapshot.enableCustomCertificates {
-            changed.append(.enableCustomCertificates)
-        }
-        if mitmAllowPinningBypass != snapshot.mitmAllowPinningBypass {
-            changed.append(.mitmAllowPinningBypass)
-        }
-        if hideProxyFromApp != snapshot.hideProxyFromApp {
-            changed.append(.hideProxyFromApp)
-        }
-        if keymapping != snapshot.keymapping || rightClickLongPress != snapshot.rightClickLongPress ||
+            mitmPort != snapshot.mitmPort)
+        add(.enableCustomCertificates, if: enableCustomCertificates != snapshot.enableCustomCertificates)
+        add(.mitmAllowPinningBypass, if: mitmAllowPinningBypass != snapshot.mitmAllowPinningBypass)
+        add(.hideProxyFromApp, if: hideProxyFromApp != snapshot.hideProxyFromApp)
+        add(.keymapping, if: keymapping != snapshot.keymapping || rightClickLongPress != snapshot.rightClickLongPress ||
             controllerLeftDeadzone != snapshot.controllerLeftDeadzone ||
             controllerRightDeadzone != snapshot.controllerRightDeadzone ||
             controllerTriggerThreshold != snapshot.controllerTriggerThreshold ||
@@ -676,26 +579,49 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
             controllerCameraSensitivityX != snapshot.controllerCameraSensitivityX ||
             controllerCameraSensitivityY != snapshot.controllerCameraSensitivityY ||
             controllerInvertCameraY != snapshot.controllerInvertCameraY ||
-            controllerFrameAlignedInput != snapshot.controllerFrameAlignedInput {
-            changed.append(.keymapping)
-        }
-        if disableBuiltinMouse != snapshot.disableBuiltinMouse { changed.append(.disableBuiltinMouse) }
-        if blockSleepSpamming != snapshot.blockSleepSpamming { changed.append(.blockSleepSpamming) }
-        if ignoreUnityKeyboardInitializationError != snapshot.ignoreUnityKeyboardInitializationError {
-            changed.append(.ignoreUnityKeyboardInitializationError)
-        }
-        if effectiveInterceptInlineSyscalls != snapshot.effectiveInterceptInlineSyscalls {
-            changed.append(.interceptInlineSyscalls)
-        }
-        if enableAutomationBridge != snapshot.enableAutomationBridge {
-            changed.append(.enableAutomationBridge)
-        }
-        if effectiveAllowHostUserFolders != snapshot.effectiveAllowHostUserFolders ||
+            controllerFrameAlignedInput != snapshot.controllerFrameAlignedInput)
+        add(.disableBuiltinMouse, if: disableBuiltinMouse != snapshot.disableBuiltinMouse)
+        add(.blockSleepSpamming, if: blockSleepSpamming != snapshot.blockSleepSpamming)
+        add(.ignoreUnityKeyboardInitializationError,
+            if: ignoreUnityKeyboardInitializationError != snapshot.ignoreUnityKeyboardInitializationError)
+        add(.interceptInlineSyscalls, if: effectiveInterceptInlineSyscalls != snapshot.effectiveInterceptInlineSyscalls)
+        add(.enableAutomationBridge, if: enableAutomationBridge != snapshot.enableAutomationBridge)
+        add(.sandboxPermissions, if: effectiveAllowHostUserFolders != snapshot.effectiveAllowHostUserFolders ||
             effectiveAllowDeviceMediaEntitlements != snapshot.effectiveAllowDeviceMediaEntitlements ||
             effectiveAllowPersonalInfoEntitlements != snapshot.effectiveAllowPersonalInfoEntitlements ||
-            effectiveAllowNetworkServerEntitlement != snapshot.effectiveAllowNetworkServerEntitlement {
-            changed.append(.sandboxPermissions)
-        }
+            effectiveAllowNetworkServerEntitlement != snapshot.effectiveAllowNetworkServerEntitlement)
         return changed
+    }
+
+    public var hasConfiguredNetworkRules: Bool {
+        enableNetworkRules
+            || !blockedURLPatterns.isEmpty
+            || !networkRewriteRules.isEmpty
+            || networkProxyMode != "direct"
+            || enableCustomCertificates
+            || !mitmHostPatterns.isEmpty
+    }
+
+    public mutating func copyNetworkConfig(from other: AppSettingsData) {
+        enableNetworkRules = other.enableNetworkRules
+        networkBlockMock200 = other.networkBlockMock200
+        blockedURLPatterns = other.blockedURLPatterns
+        networkRewriteRules = other.networkRewriteRules
+        networkProxyMode = other.networkProxyMode
+        externalProxyProtocol = other.externalProxyProtocol
+        externalProxyHost = other.externalProxyHost
+        externalProxyPort = other.externalProxyPort
+        mitmPort = other.mitmPort
+        enableCustomCertificates = other.enableCustomCertificates
+        mitmAllHosts = other.mitmAllHosts
+        mitmHostPatterns = other.mitmHostPatterns
+        mitmAllowPinningBypass = other.mitmAllowPinningBypass
+        hideProxyFromApp = other.hideProxyFromApp
+        mitmCaptureBodies = other.mitmCaptureBodies
+    }
+
+    public mutating func resetNetworkConfig() {
+        copyNetworkConfig(from: AppSettingsData())
+        mitmRuntimePort = 0
     }
 }

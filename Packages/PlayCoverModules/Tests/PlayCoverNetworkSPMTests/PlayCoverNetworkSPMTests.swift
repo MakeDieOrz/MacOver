@@ -5,8 +5,188 @@ import Network
 import Security
 import Synchronization
 import Testing
+import zlib
 @testable import PlayCoverCore
 @testable import PlayCoverNetwork
+
+private final class MITMTrustDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+    let rootDER: Data?
+    let anchorOnly: Bool
+    let evaluateTrust: Bool
+    let recordChainCount: Bool
+    let followRedirects: Bool
+    let observedChainCounts = Mutex<[Int]>([])
+
+    init(
+        rootDER: Data? = nil,
+        anchorOnly: Bool = false,
+        evaluateTrust: Bool = true,
+        recordChainCount: Bool = false,
+        followRedirects: Bool = true
+    ) {
+        self.rootDER = rootDER
+        self.anchorOnly = anchorOnly
+        self.evaluateTrust = evaluateTrust
+        self.recordChainCount = recordChainCount
+        self.followRedirects = followRedirects
+    }
+
+    private func handle(
+        _ challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard let rootDER else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        guard let trust = challenge.protectionSpace.serverTrust,
+              let anchor = SecCertificateCreateWithData(nil, rootDER as CFData) else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        if recordChainCount, let chain = SecTrustCopyCertificateChain(trust) {
+            observedChainCounts.withLock { $0.append(CFArrayGetCount(chain)) }
+        }
+        SecTrustSetAnchorCertificates(trust, [anchor] as CFArray)
+        SecTrustSetAnchorCertificatesOnly(trust, anchorOnly)
+        if evaluateTrust {
+            var err: CFError?
+            if SecTrustEvaluateWithError(trust, &err) {
+                completionHandler(.useCredential, URLCredential(trust: trust))
+            } else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            }
+        } else {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handle(challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handle(challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(followRedirects ? request : nil)
+    }
+}
+
+private func makeProxyURLSession(
+    port: UInt16,
+    rootDER: Data? = nil,
+    anchorOnly: Bool = false,
+    evaluateTrust: Bool = true,
+    recordChainCount: Bool = false,
+    followRedirects: Bool = true,
+    includeHTTPS: Bool = true
+) -> (URLSession, MITMTrustDelegate?) {
+    let cfg = URLSessionConfiguration.ephemeral
+    var proxyDict: [AnyHashable: Any] = [
+        kCFNetworkProxiesHTTPEnable as String: true,
+        kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
+        kCFNetworkProxiesHTTPPort as String: Int(port)
+    ]
+    if includeHTTPS {
+        proxyDict[kCFNetworkProxiesHTTPSEnable as String] = true
+        proxyDict[kCFNetworkProxiesHTTPSProxy as String] = "127.0.0.1"
+        proxyDict[kCFNetworkProxiesHTTPSPort as String] = Int(port)
+    }
+    cfg.connectionProxyDictionary = proxyDict
+    let delegate: MITMTrustDelegate? = (rootDER != nil || !followRedirects)
+        ? MITMTrustDelegate(
+            rootDER: rootDER,
+            anchorOnly: anchorOnly,
+            evaluateTrust: evaluateTrust,
+            recordChainCount: recordChainCount,
+            followRedirects: followRedirects
+        )
+        : nil
+    return (URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil), delegate)
+}
+
+private func startTestOriginListener(
+    tlsIdentity: sec_identity_t? = nil,
+    label: String = "test.origin.server",
+    onConnection: @escaping @Sendable (NWConnection, DispatchQueue) -> Void
+) async throws -> (NWListener, UInt16) {
+    let params: NWParameters
+    if let tlsIdentity {
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_local_identity(tls.securityProtocolOptions, tlsIdentity)
+        sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
+        params = NWParameters(tls: tls, tcp: .init())
+    } else {
+        params = NWParameters.tcp
+    }
+    params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+    let listener = try NWListener(using: params)
+    let queue = DispatchQueue(label: label)
+    listener.newConnectionHandler = { conn in
+        conn.start(queue: queue)
+        onConnection(conn, queue)
+    }
+    let port: UInt16 = try await withCheckedThrowingContinuation { cont in
+        let settled = Mutex(false)
+        listener.stateUpdateHandler = { state in
+            let shouldResume = settled.withLock { done -> Bool in
+                guard !done else { return false }
+                switch state {
+                case .ready, .failed, .cancelled:
+                    done = true
+                    return true
+                default:
+                    return false
+                }
+            }
+            guard shouldResume else { return }
+            if case .ready = state, let port = listener.port?.rawValue {
+                cont.resume(returning: port)
+            } else if case let .failed(err) = state {
+                cont.resume(throwing: err)
+            } else {
+                cont.resume(throwing: MITMProxyError.failedToStartListener("origin listener cancelled"))
+            }
+        }
+        listener.start(queue: queue)
+    }
+    return (listener, port)
+}
+
+private func makeTempCertDirs(
+    prefix: String,
+    certsDirName: String = "Certificates",
+    settingsDirName: String = "App Settings",
+    createSubdirs: Bool = false
+) throws -> (base: URL, certs: URL, settings: URL) {
+    let fm = FileManager.default
+    let base = fm.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: base, withIntermediateDirectories: true)
+    let certs = base.appendingPathComponent(certsDirName, isDirectory: true)
+    let settings = base.appendingPathComponent(settingsDirName, isDirectory: true)
+    if createSubdirs {
+        try fm.createDirectory(at: certs, withIntermediateDirectories: true)
+        try fm.createDirectory(at: settings, withIntermediateDirectories: true)
+    }
+    return (base, certs, settings)
+}
 
 @Suite
 struct PlayCoverNetworkSPMTests {
@@ -62,13 +242,9 @@ struct PlayCoverNetworkSPMTests {
 
     @Test
     func perAppCertificateStoreIsolationAndZeroPrivateKeyLeakage() throws {
+        let (rootDir, certsDir, settingsDir) = try makeTempCertDirs(prefix: "cert-store")
         let fm = FileManager.default
-        let rootDir = fm.temporaryDirectory.appendingPathComponent("cert-store-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: rootDir) }
-
-        let certsDir = rootDir.appendingPathComponent("Certificates", isDirectory: true)
-        let settingsDir = rootDir.appendingPathComponent("App Settings", isDirectory: true)
         let store = PerAppCertificateStore(certificatesBaseURL: certsDir, appSettingsBaseURL: settingsDir)
 
         let appA = "com.example.appA"
@@ -169,16 +345,7 @@ struct PlayCoverNetworkSPMTests {
         let originIdentity = try originIssuer.makeSecIdentity(for: "origin.example.test")
 
         // Start a minimal HTTPS origin server on 127.0.0.1:0
-        let originTLS = NWProtocolTLS.Options()
-        sec_protocol_options_set_local_identity(originTLS.securityProtocolOptions, originIdentity)
-        sec_protocol_options_add_tls_application_protocol(originTLS.securityProtocolOptions, "http/1.1")
-        let originParams = NWParameters(tls: originTLS, tcp: .init())
-        originParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-
-        let originListener = try NWListener(using: originParams)
-        let originQueue = DispatchQueue(label: "test.origin.server")
-        originListener.newConnectionHandler = { conn in
-            conn.start(queue: originQueue)
+        let (originListener, originPort) = try await startTestOriginListener(tlsIdentity: originIdentity) { conn, _ in
             conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, _, _ in
                 let raw = String(data: data ?? Data(), encoding: .utf8) ?? ""
                 let body = raw.components(separatedBy: "\r\n\r\n").dropFirst().joined(separator: "\r\n\r\n")
@@ -189,20 +356,6 @@ struct PlayCoverNetworkSPMTests {
                     conn.cancel()
                 })
             }
-        }
-        let originPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let settled = Mutex(false)
-            originListener.stateUpdateHandler = { state in
-                guard !settled.withLock({ $0 }) else { return }
-                if case .ready = state, let p = originListener.port?.rawValue {
-                    settled.withLock { $0 = true }
-                    cont.resume(returning: p)
-                } else if case let .failed(err) = state {
-                    settled.withLock { $0 = true }
-                    cont.resume(throwing: err)
-                }
-            }
-            originListener.start(queue: originQueue)
         }
         defer { originListener.cancel() }
 
@@ -231,55 +384,7 @@ struct PlayCoverNetworkSPMTests {
         let proxyPort = try await proxyServer.start()
         defer { Task { await proxyServer.stop() } }
 
-        final class MITMTestDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
-            let rootDER: Data
-            init(rootDER: Data) { self.rootDER = rootDER }
-            private func handle(
-                _ challenge: URLAuthenticationChallenge,
-                completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-            ) {
-                guard let trust = challenge.protectionSpace.serverTrust,
-                      let anchor = SecCertificateCreateWithData(nil, rootDER as CFData) else {
-                    completionHandler(.cancelAuthenticationChallenge, nil)
-                    return
-                }
-                SecTrustSetAnchorCertificates(trust, [anchor] as CFArray)
-                SecTrustSetAnchorCertificatesOnly(trust, false)
-                var err: CFError?
-                if SecTrustEvaluateWithError(trust, &err) {
-                    completionHandler(.useCredential, URLCredential(trust: trust))
-                } else {
-                    completionHandler(.cancelAuthenticationChallenge, nil)
-                }
-            }
-            func urlSession(
-                _ session: URLSession,
-                didReceive challenge: URLAuthenticationChallenge,
-                completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-            ) {
-                handle(challenge, completionHandler: completionHandler)
-            }
-            func urlSession(
-                _ session: URLSession,
-                task: URLSessionTask,
-                didReceive challenge: URLAuthenticationChallenge,
-                completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-            ) {
-                handle(challenge, completionHandler: completionHandler)
-            }
-        }
-
-        let sessionCfg = URLSessionConfiguration.ephemeral
-        sessionCfg.connectionProxyDictionary = [
-            kCFNetworkProxiesHTTPEnable as String: true,
-            kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPPort as String: Int(proxyPort),
-            kCFNetworkProxiesHTTPSEnable as String: true,
-            kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPSPort as String: Int(proxyPort)
-        ]
-        let delegate = MITMTestDelegate(rootDER: mitmCA.certificateDER)
-        let session = URLSession(configuration: sessionCfg, delegate: delegate, delegateQueue: nil)
+        let (session, _) = makeProxyURLSession(port: proxyPort, rootDER: mitmCA.certificateDER)
         defer { session.invalidateAndCancel() }
 
         // 1. Live HTTPS MITM decrypt roundtrip
@@ -329,17 +434,11 @@ struct PlayCoverNetworkSPMTests {
         )
         let originIdentity = try originIssuer.makeSecIdentity(for: "framing.example.test")
 
-        let originTLS = NWProtocolTLS.Options()
-        sec_protocol_options_set_local_identity(originTLS.securityProtocolOptions, originIdentity)
-        sec_protocol_options_add_tls_application_protocol(originTLS.securityProtocolOptions, "http/1.1")
-        let originParams = NWParameters(tls: originTLS, tcp: .init())
-        originParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-
         let capturedOriginHeaders = Mutex<[String]>([])
-        let originListener = try NWListener(using: originParams)
-        let originQueue = DispatchQueue(label: "test.framing.origin")
-        originListener.newConnectionHandler = { conn in
-            conn.start(queue: originQueue)
+        let (originListener, originPort) = try await startTestOriginListener(
+            tlsIdentity: originIdentity,
+            label: "test.framing.origin"
+        ) { conn, _ in
             conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, _, _ in
                 let raw = String(data: data ?? Data(), encoding: .utf8) ?? ""
                 capturedOriginHeaders.withLock { $0.append(raw) }
@@ -356,20 +455,6 @@ struct PlayCoverNetworkSPMTests {
                     conn.cancel()
                 })
             }
-        }
-        let originPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let settled = Mutex(false)
-            originListener.stateUpdateHandler = { state in
-                guard !settled.withLock({ $0 }) else { return }
-                if case .ready = state, let port = originListener.port?.rawValue {
-                    settled.withLock { $0 = true }
-                    cont.resume(returning: port)
-                } else if case let .failed(err) = state {
-                    settled.withLock { $0 = true }
-                    cont.resume(throwing: err)
-                }
-            }
-            originListener.start(queue: originQueue)
         }
         defer { originListener.cancel() }
 
@@ -389,45 +474,12 @@ struct PlayCoverNetworkSPMTests {
         let proxyPort = try await proxyServer.start()
         defer { Task { await proxyServer.stop() } }
 
-        final class ChainInspectDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
-            let rootDER: Data
-            let observedChainCounts = Mutex<[Int]>([])
-            init(rootDER: Data) { self.rootDER = rootDER }
-            func urlSession(
-                _ session: URLSession,
-                didReceive challenge: URLAuthenticationChallenge,
-                completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-            ) {
-                guard let trust = challenge.protectionSpace.serverTrust,
-                      let anchor = SecCertificateCreateWithData(nil, rootDER as CFData) else {
-                    completionHandler(.cancelAuthenticationChallenge, nil)
-                    return
-                }
-                if let chain = SecTrustCopyCertificateChain(trust) {
-                    observedChainCounts.withLock { $0.append(CFArrayGetCount(chain)) }
-                }
-                SecTrustSetAnchorCertificates(trust, [anchor] as CFArray)
-                SecTrustSetAnchorCertificatesOnly(trust, false)
-                var err: CFError?
-                if SecTrustEvaluateWithError(trust, &err) {
-                    completionHandler(.useCredential, URLCredential(trust: trust))
-                } else {
-                    completionHandler(.cancelAuthenticationChallenge, nil)
-                }
-            }
-        }
-
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.connectionProxyDictionary = [
-            kCFNetworkProxiesHTTPEnable as String: true,
-            kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPPort as String: Int(proxyPort),
-            kCFNetworkProxiesHTTPSEnable as String: true,
-            kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPSPort as String: Int(proxyPort)
-        ]
-        let delegate = ChainInspectDelegate(rootDER: mitmCA.certificateDER)
-        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        let (session, rawDelegate) = makeProxyURLSession(
+            port: proxyPort,
+            rootDER: mitmCA.certificateDER,
+            recordChainCount: true
+        )
+        let delegate = try #require(rawDelegate)
         defer { session.invalidateAndCancel() }
 
         // 1. Empty-body POST must emit Content-Length: 0 and verify non-duplicated leaf chain (count == 2)
@@ -450,12 +502,7 @@ struct PlayCoverNetworkSPMTests {
         #expect(noContentData.isEmpty)
 
         // 3. Plain HTTP client sending Expect: 100-continue receives HTTP/1.1 100 Continue
-        let plainParams = NWParameters.tcp
-        plainParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-        let plainOrigin = try NWListener(using: plainParams)
-        let plainQueue = DispatchQueue(label: "test.plain.origin")
-        plainOrigin.newConnectionHandler = { conn in
-            conn.start(queue: plainQueue)
+        let (plainOrigin, plainPort) = try await startTestOriginListener(label: "test.plain.origin") { conn, _ in
             conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, _ in
                 let raw = String(data: data ?? Data(), encoding: .utf8) ?? ""
                 let body = raw.components(separatedBy: "\r\n\r\n").dropFirst().joined(separator: "\r\n\r\n")
@@ -464,20 +511,6 @@ struct PlayCoverNetworkSPMTests {
                     conn.cancel()
                 })
             }
-        }
-        let plainPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let settled = Mutex(false)
-            plainOrigin.stateUpdateHandler = { state in
-                guard !settled.withLock({ $0 }) else { return }
-                if case .ready = state, let port = plainOrigin.port?.rawValue {
-                    settled.withLock { $0 = true }
-                    cont.resume(returning: port)
-                } else if case let .failed(err) = state {
-                    settled.withLock { $0 = true }
-                    cont.resume(throwing: err)
-                }
-            }
-            plainOrigin.start(queue: plainQueue)
         }
         defer { plainOrigin.cancel() }
 
@@ -537,12 +570,7 @@ struct PlayCoverNetworkSPMTests {
         let mitmCA = try X509CertificateGenerator.generateRootCA(commonName: "MacOver ErrorKeepAlive CA")
 
         // Upstream plain HTTP origin keeping one connection open across 2 requests
-        let plainParams = NWParameters.tcp
-        plainParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-        let plainOrigin = try NWListener(using: plainParams)
-        let plainQueue = DispatchQueue(label: "test.keepalive.origin")
-        plainOrigin.newConnectionHandler = { conn in
-            conn.start(queue: plainQueue)
+        let (plainOrigin, plainPort) = try await startTestOriginListener(label: "test.keepalive.origin") { conn, _ in
             @Sendable func serveNext() {
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, isComplete, _ in
                     guard let data, !data.isEmpty else {
@@ -563,20 +591,6 @@ struct PlayCoverNetworkSPMTests {
                 }
             }
             serveNext()
-        }
-        let plainPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let settled = Mutex(false)
-            plainOrigin.stateUpdateHandler = { state in
-                guard !settled.withLock({ $0 }) else { return }
-                if case .ready = state, let port = plainOrigin.port?.rawValue {
-                    settled.withLock { $0 = true }
-                    cont.resume(returning: port)
-                } else if case let .failed(err) = state {
-                    settled.withLock { $0 = true }
-                    cont.resume(throwing: err)
-                }
-            }
-            plainOrigin.start(queue: plainQueue)
         }
         defer { plainOrigin.cancel() }
 
@@ -648,16 +662,7 @@ struct PlayCoverNetworkSPMTests {
         tcpConn.cancel()
 
         // 2. Client rejecting MITM CA during TLS handshake must record a .error entry
-        let untrustCfg = URLSessionConfiguration.ephemeral
-        untrustCfg.connectionProxyDictionary = [
-            kCFNetworkProxiesHTTPEnable as String: true,
-            kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPPort as String: Int(proxyPort),
-            kCFNetworkProxiesHTTPSEnable as String: true,
-            kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPSPort as String: Int(proxyPort)
-        ]
-        let untrustSession = URLSession(configuration: untrustCfg)
+        let (untrustSession, _) = makeProxyURLSession(port: proxyPort)
         defer { untrustSession.invalidateAndCancel() }
         let untrustedURL = try #require(URL(string: "https://keepalive.example.test/pin-reject"))
         await #expect(throws: (any Error).self) {
@@ -705,8 +710,9 @@ struct PlayCoverNetworkSPMTests {
                 gzip.append(0x00)
             }
             gzip.append(compressedDeflate)
-            // RFC 1952 8-byte trailer (CRC32 placeholder + ISIZE LE)
-            gzip.append(contentsOf: [0, 0, 0, 0])
+            // RFC 1952 8-byte trailer (CRC32 LE + ISIZE LE)
+            let crc = ZipBinaryIO.crc32(uncompressed).littleEndian
+            withUnsafeBytes(of: crc) { gzip.append(contentsOf: $0) }
             let isize = UInt32(truncatingIfNeeded: uncompressed.count).littleEndian
             withUnsafeBytes(of: isize) { gzip.append(contentsOf: $0) }
             return gzip
@@ -714,10 +720,15 @@ struct PlayCoverNetworkSPMTests {
 
         func makeZlib(from uncompressed: Data) throws -> Data {
             let compressedDeflate = try compressWith(COMPRESSION_ZLIB, data: uncompressed)
-            var zlib = Data([0x78, 0x9C])
-            zlib.append(compressedDeflate)
-            zlib.append(contentsOf: [0, 0, 0, 0])
-            return zlib
+            var zlibData = Data([0x78, 0x9C])
+            zlibData.append(compressedDeflate)
+            let adler = uncompressed.withUnsafeBytes { rawBuf -> uLong in
+                guard let base = rawBuf.bindMemory(to: Bytef.self).baseAddress else { return zlib.adler32(0, nil, 0) }
+                return zlib.adler32(zlib.adler32(0, nil, 0), base, uInt(rawBuf.count))
+            }
+            let adlerBE = UInt32(truncatingIfNeeded: adler).bigEndian
+            withUnsafeBytes(of: adlerBE) { zlibData.append(contentsOf: $0) }
+            return zlibData
         }
 
         // 1. gzip with Content-Encoding & RFC 1952 FNAME header
@@ -729,12 +740,14 @@ struct PlayCoverNetworkSPMTests {
         #expect(!gzipFmt.isHex)
         #expect(gzipFmt.decoded.appliedEncodings == ["gzip"])
         #expect(!gzipFmt.decoded.decodingFailed)
+        #expect(!gzipFmt.decoded.outputTruncated)
         #expect(gzipFmt.text.contains("\"hello\" : \"world\""))
 
         // 2. gzip auto-detection by magic bytes without Content-Encoding header
         let gzipNoHeader = HTTPBodyDecoder.formatDisplayText(gzipped, headers: [:])
         #expect(!gzipNoHeader.isHex)
         #expect(gzipNoHeader.decoded.appliedEncodings == ["gzip"])
+        #expect(!gzipNoHeader.decoded.outputTruncated)
         #expect(gzipNoHeader.text.contains("\"count\" : 42"))
 
         // 3. deflate (RFC 1950 zlib-wrapped AND raw RFC 1951)
@@ -742,11 +755,13 @@ struct PlayCoverNetworkSPMTests {
         let zlibFmt = HTTPBodyDecoder.formatDisplayText(zlibData, headers: ["Content-Encoding": "deflate"])
         #expect(!zlibFmt.isHex)
         #expect(zlibFmt.decoded.appliedEncodings == ["deflate"])
+        #expect(!zlibFmt.decoded.outputTruncated)
         #expect(zlibFmt.text.contains("\"hello\" : \"world\""))
 
         let rawDeflate = try compressWith(COMPRESSION_ZLIB, data: rawPayload)
         let rawDeflateFmt = HTTPBodyDecoder.formatDisplayText(rawDeflate, headers: ["Content-Encoding": "deflate"])
         #expect(!rawDeflateFmt.isHex)
+        #expect(!rawDeflateFmt.decoded.outputTruncated)
         #expect(rawDeflateFmt.text.contains("\"hello\" : \"world\""))
 
         // 4. Brotli & chained "gzip, br"
@@ -754,6 +769,7 @@ struct PlayCoverNetworkSPMTests {
         let brotliFmt = HTTPBodyDecoder.formatDisplayText(brotliData, headers: ["Content-Encoding": "br"])
         #expect(!brotliFmt.isHex)
         #expect(brotliFmt.decoded.appliedEncodings == ["br"])
+        #expect(!brotliFmt.decoded.outputTruncated)
         #expect(brotliFmt.text.contains("\"hello\" : \"world\""))
 
         let chainedGzipThenBrotli = try compressWith(COMPRESSION_BROTLI, data: gzipped)
@@ -763,7 +779,25 @@ struct PlayCoverNetworkSPMTests {
         )
         #expect(!chainedFmt.isHex)
         #expect(chainedFmt.decoded.appliedEncodings == ["br", "gzip"])
+        #expect(!chainedFmt.decoded.outputTruncated)
         #expect(chainedFmt.text.contains("\"hello\" : \"world\""))
+
+        // 4b. Multi-member gzip: valid concatenation vs corrupted member 2 CRC32
+        let part1 = Data("{\"part\":1,".utf8)
+        let part2 = Data("\"part\":2}".utf8)
+        let gzipPart1 = try makeGzip(from: part1)
+        let gzipPart2 = try makeGzip(from: part2)
+        let multiGzip = gzipPart1 + gzipPart2
+        let multiDecoded = HTTPBodyDecoder.decode(multiGzip, headers: ["Content-Encoding": "gzip"])
+        #expect(!multiDecoded.decodingFailed)
+        #expect(!multiDecoded.outputTruncated)
+        #expect(multiDecoded.data == part1 + part2)
+
+        var badMember2 = gzipPart2
+        badMember2[badMember2.count - 5] ^= 0xFF
+        let corruptMulti = gzipPart1 + badMember2
+        let corruptDecoded = HTTPBodyDecoder.decode(corruptMulti, headers: ["Content-Encoding": "gzip"])
+        #expect(corruptDecoded.outputTruncated)
 
         // 5. Max output truncation safety cap
         let largePlain = Data(repeating: 0x41, count: 4096)
@@ -809,36 +843,16 @@ struct PlayCoverNetworkSPMTests {
         )
         let originIdentity = try originIssuer.makeSecIdentity(for: "coalesce.example.test")
 
-        let originTLS = NWProtocolTLS.Options()
-        sec_protocol_options_set_local_identity(originTLS.securityProtocolOptions, originIdentity)
-        sec_protocol_options_add_tls_application_protocol(originTLS.securityProtocolOptions, "http/1.1")
-        let originParams = NWParameters(tls: originTLS, tcp: .init())
-        originParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-
-        let originListener = try NWListener(using: originParams)
-        let originQueue = DispatchQueue(label: "test.coalesce.origin")
-        originListener.newConnectionHandler = { conn in
-            conn.start(queue: originQueue)
+        let (originListener, originPort) = try await startTestOriginListener(
+            tlsIdentity: originIdentity,
+            label: "test.coalesce.origin"
+        ) { conn, _ in
             conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { _, _, _, _ in
                 let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
                 conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in
                     conn.cancel()
                 })
             }
-        }
-        let originPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let settled = Mutex(false)
-            originListener.stateUpdateHandler = { state in
-                guard !settled.withLock({ $0 }) else { return }
-                if case .ready = state, let port = originListener.port?.rawValue {
-                    settled.withLock { $0 = true }
-                    cont.resume(returning: port)
-                } else if case let .failed(err) = state {
-                    settled.withLock { $0 = true }
-                    cont.resume(throwing: err)
-                }
-            }
-            originListener.start(queue: originQueue)
         }
         defer { originListener.cancel() }
 
@@ -867,12 +881,7 @@ struct PlayCoverNetworkSPMTests {
         #expect(deadPort > 0)
 
         // WebSocket 101 origin listener
-        let wsParams = NWParameters.tcp
-        wsParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-        let wsListener = try NWListener(using: wsParams)
-        let wsQueue = DispatchQueue(label: "test.ws101.origin")
-        wsListener.newConnectionHandler = { conn in
-            conn.start(queue: wsQueue)
+        let (wsListener, wsPort) = try await startTestOriginListener(label: "test.ws101.origin") { conn, _ in
             conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { _, _, _, _ in
                 let reply = "HTTP/1.1 101 Switching Protocols\r\n" +
                     "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n"
@@ -880,20 +889,6 @@ struct PlayCoverNetworkSPMTests {
                     conn.cancel()
                 })
             }
-        }
-        let wsPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let settled = Mutex(false)
-            wsListener.stateUpdateHandler = { state in
-                guard !settled.withLock({ $0 }) else { return }
-                if case .ready = state, let port = wsListener.port?.rawValue {
-                    settled.withLock { $0 = true }
-                    cont.resume(returning: port)
-                } else if case let .failed(err) = state {
-                    settled.withLock { $0 = true }
-                    cont.resume(throwing: err)
-                }
-            }
-            wsListener.start(queue: wsQueue)
         }
         defer { wsListener.cancel() }
 
@@ -920,46 +915,11 @@ struct PlayCoverNetworkSPMTests {
         let proxyPort = try await proxyServer.start()
         defer { Task { await proxyServer.stop() } }
 
-        final class RegressDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
-            let rootDER: Data
-            init(rootDER: Data) { self.rootDER = rootDER }
-            private func handle(
-                _ challenge: URLAuthenticationChallenge,
-                completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-            ) {
-                guard let trust = challenge.protectionSpace.serverTrust,
-                      let anchor = SecCertificateCreateWithData(nil, rootDER as CFData) else {
-                    completionHandler(.cancelAuthenticationChallenge, nil)
-                    return
-                }
-                SecTrustSetAnchorCertificates(trust, [anchor] as CFArray)
-                SecTrustSetAnchorCertificatesOnly(trust, false)
-                completionHandler(.useCredential, URLCredential(trust: trust))
-            }
-            func urlSession(
-                _ session: URLSession,
-                didReceive challenge: URLAuthenticationChallenge,
-                completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-            ) { handle(challenge, completionHandler: completionHandler) }
-            func urlSession(
-                _ session: URLSession,
-                task: URLSessionTask,
-                didReceive challenge: URLAuthenticationChallenge,
-                completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-            ) { handle(challenge, completionHandler: completionHandler) }
-        }
-
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.connectionProxyDictionary = [
-            kCFNetworkProxiesHTTPEnable as String: true,
-            kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPPort as String: Int(proxyPort),
-            kCFNetworkProxiesHTTPSEnable as String: true,
-            kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPSPort as String: Int(proxyPort)
-        ]
-        let delegate = RegressDelegate(rootDER: mitmCA.certificateDER)
-        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        let (session, _) = makeProxyURLSession(
+            port: proxyPort,
+            rootDER: mitmCA.certificateDER,
+            evaluateTrust: false
+        )
         defer { session.invalidateAndCancel() }
 
         // 1. Concurrent CONNECT requests to the same host coalesce through pendingTerminators
@@ -1067,33 +1027,14 @@ struct PlayCoverNetworkSPMTests {
             rootPrivateKeyDER: originCA.privateKeyDER
         )
         let originIdentity = try originIssuer.makeSecIdentity(for: "rotate.example.test")
-        let originTLS = NWProtocolTLS.Options()
-        sec_protocol_options_set_local_identity(originTLS.securityProtocolOptions, originIdentity)
-        sec_protocol_options_add_tls_application_protocol(originTLS.securityProtocolOptions, "http/1.1")
-        let originParams = NWParameters(tls: originTLS, tcp: .init())
-        originParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-        let originListener = try NWListener(using: originParams)
-        let originQueue = DispatchQueue(label: "test.rotate.origin")
-        originListener.newConnectionHandler = { conn in
-            conn.start(queue: originQueue)
+        let (originListener, originPort) = try await startTestOriginListener(
+            tlsIdentity: originIdentity,
+            label: "test.rotate.origin"
+        ) { conn, _ in
             conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { _, _, _, _ in
                 let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
                 conn.send(content: Data(reply.utf8), completion: .contentProcessed { _ in conn.cancel() })
             }
-        }
-        let originPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let settled = Mutex(false)
-            originListener.stateUpdateHandler = { state in
-                guard !settled.withLock({ $0 }) else { return }
-                if case .ready = state, let port = originListener.port?.rawValue {
-                    settled.withLock { $0 = true }
-                    cont.resume(returning: port)
-                } else if case let .failed(err) = state {
-                    settled.withLock { $0 = true }
-                    cont.resume(throwing: err)
-                }
-            }
-            originListener.start(queue: originQueue)
         }
         defer { originListener.cancel() }
 
@@ -1114,13 +1055,7 @@ struct PlayCoverNetworkSPMTests {
         defer { proxyServer.stopImmediately() }
 
         // Self-proxy loop request returns 403 Forbidden immediately
-        let loopCfg = URLSessionConfiguration.ephemeral
-        loopCfg.connectionProxyDictionary = [
-            kCFNetworkProxiesHTTPEnable as String: true,
-            kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPPort as String: Int(proxyPort)
-        ]
-        let loopSession = URLSession(configuration: loopCfg)
+        let (loopSession, _) = makeProxyURLSession(port: proxyPort, includeHTTPS: false)
         defer { loopSession.invalidateAndCancel() }
         let loopURL = try #require(URL(string: "http://127.0.0.1:\(proxyPort)/loop"))
         let (_, loopResp) = try await loopSession.data(from: loopURL)
@@ -1129,53 +1064,10 @@ struct PlayCoverNetworkSPMTests {
         // Hot-rotate Root CA from ca1 to ca2
         try await proxyServer.updateRootCA(certificateDER: ca2.certificateDER, privateKeyDER: ca2.privateKeyDER)
 
-        final class SingleCADelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
-            let rootDER: Data
-            init(rootDER: Data) { self.rootDER = rootDER }
-            private func handle(
-                _ challenge: URLAuthenticationChallenge,
-                completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-            ) {
-                guard let trust = challenge.protectionSpace.serverTrust,
-                      let anchor = SecCertificateCreateWithData(nil, rootDER as CFData) else {
-                    completionHandler(.cancelAuthenticationChallenge, nil)
-                    return
-                }
-                SecTrustSetAnchorCertificates(trust, [anchor] as CFArray)
-                SecTrustSetAnchorCertificatesOnly(trust, true)
-                var err: CFError?
-                if SecTrustEvaluateWithError(trust, &err) {
-                    completionHandler(.useCredential, URLCredential(trust: trust))
-                } else {
-                    completionHandler(.cancelAuthenticationChallenge, nil)
-                }
-            }
-            func urlSession(
-                _ session: URLSession,
-                didReceive challenge: URLAuthenticationChallenge,
-                completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-            ) { handle(challenge, completionHandler: completionHandler) }
-            func urlSession(
-                _ session: URLSession,
-                task: URLSessionTask,
-                didReceive challenge: URLAuthenticationChallenge,
-                completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-            ) { handle(challenge, completionHandler: completionHandler) }
-        }
-
-        let httpsCfg = URLSessionConfiguration.ephemeral
-        httpsCfg.connectionProxyDictionary = [
-            kCFNetworkProxiesHTTPEnable as String: true,
-            kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPPort as String: Int(proxyPort),
-            kCFNetworkProxiesHTTPSEnable as String: true,
-            kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPSPort as String: Int(proxyPort)
-        ]
-        let ca2Session = URLSession(
-            configuration: httpsCfg,
-            delegate: SingleCADelegate(rootDER: ca2.certificateDER),
-            delegateQueue: nil
+        let (ca2Session, _) = makeProxyURLSession(
+            port: proxyPort,
+            rootDER: ca2.certificateDER,
+            anchorOnly: true
         )
         defer { ca2Session.invalidateAndCancel() }
         let rotateURL = try #require(URL(string: "https://rotate.example.test:\(originPort)/check"))
@@ -1187,12 +1079,7 @@ struct PlayCoverNetworkSPMTests {
     @Test
     func localMITMProxyServerStreamsLargeBodiesAndAbortsOnTruncatedOrMalformedUpstream() async throws {
         let mitmCA = try X509CertificateGenerator.generateRootCA(commonName: "MacOver Stream CA")
-        let originParams = NWParameters.tcp
-        originParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-        let originListener = try NWListener(using: originParams)
-        let originQueue = DispatchQueue(label: "test.stream.origin")
-        originListener.newConnectionHandler = { conn in
-            conn.start(queue: originQueue)
+        let (originListener, originPort) = try await startTestOriginListener(label: "test.stream.origin") { conn, _ in
             conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
                 let raw = String(data: data ?? Data(), encoding: .utf8) ?? ""
                 let firstLine = raw.components(separatedBy: "\r\n").first ?? ""
@@ -1218,20 +1105,6 @@ struct PlayCoverNetworkSPMTests {
                 }
             }
         }
-        let originPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let settled = Mutex(false)
-            originListener.stateUpdateHandler = { state in
-                guard !settled.withLock({ $0 }) else { return }
-                if case .ready = state, let port = originListener.port?.rawValue {
-                    settled.withLock { $0 = true }
-                    cont.resume(returning: port)
-                } else if case let .failed(err) = state {
-                    settled.withLock { $0 = true }
-                    cont.resume(throwing: err)
-                }
-            }
-            originListener.start(queue: originQueue)
-        }
         defer { originListener.cancel() }
 
         let captureStore = TrafficCaptureStore(bundleID: "com.example.stream", maxEntries: 32, maxBodyBytes: 1024)
@@ -1250,13 +1123,7 @@ struct PlayCoverNetworkSPMTests {
         let proxyPort = try await proxyServer.start()
         defer { proxyServer.stopImmediately() }
 
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.connectionProxyDictionary = [
-            kCFNetworkProxiesHTTPEnable as String: true,
-            kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPPort as String: Int(proxyPort)
-        ]
-        let session = URLSession(configuration: cfg)
+        let (session, _) = makeProxyURLSession(port: proxyPort, includeHTTPS: false)
         defer { session.invalidateAndCancel() }
 
         // 1. Large body streams completely to client while TrafficCaptureStore caps capture at 1024 bytes
@@ -1283,12 +1150,7 @@ struct PlayCoverNetworkSPMTests {
 
     @Test
     func perAppCertificateStoreRejectsTraversalAndExportsCustomAnchors() throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("CertStoreSec-\(UUID().uuidString)", isDirectory: true)
-        let certsDir = root.appendingPathComponent("Certificates", isDirectory: true)
-        let settingsDir = root.appendingPathComponent("App Settings", isDirectory: true)
-        try FileManager.default.createDirectory(at: certsDir, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: settingsDir, withIntermediateDirectories: true)
+        let (root, certsDir, settingsDir) = try makeTempCertDirs(prefix: "CertStoreSec", createSubdirs: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
         let store = PerAppCertificateStore(certificatesBaseURL: certsDir, appSettingsBaseURL: settingsDir)
@@ -1495,26 +1357,7 @@ struct PlayCoverNetworkSPMTests {
 
         // 3. R3-MED-07: Post-connect resolved remoteEndpoint blocks DNS rebinding to loopback
         let mitmCA = try X509CertificateGenerator.generateRootCA(commonName: "Wave3 Hardening CA")
-        let dummyOriginParams = NWParameters.tcp
-        dummyOriginParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-        let dummyOrigin = try NWListener(using: dummyOriginParams)
-        let originQueue = DispatchQueue(label: "test.wave3.origin")
-        dummyOrigin.newConnectionHandler = { conn in
-            conn.start(queue: originQueue)
-        }
-        let originPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            dummyOrigin.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    cont.resume(returning: dummyOrigin.port?.rawValue ?? 0)
-                case let .failed(err):
-                    cont.resume(throwing: err)
-                default:
-                    break
-                }
-            }
-            dummyOrigin.start(queue: originQueue)
-        }
+        let (dummyOrigin, originPort) = try await startTestOriginListener(label: "test.wave3.origin") { _, _ in }
         defer { dummyOrigin.cancel() }
 
         let baseConfig = MITMServerConfiguration(
@@ -1867,9 +1710,9 @@ struct PlayCoverNetworkSPMTests {
         let captureStore = TrafficCaptureStore(bundleID: "com.example.studio2")
 
         // Local plaintext HTTP + WebSocket test upstream
-        let upstreamListener = try NWListener(using: .tcp, on: .any)
-        upstreamListener.newConnectionHandler = { conn in
-            conn.start(queue: .global())
+        let (upstreamListener, upstreamPort) = try await startTestOriginListener(
+            label: "test.studio2.upstream"
+        ) { conn, _ in
             conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
                 let raw = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
                 if raw.contains("Upgrade: websocket") {
@@ -1894,25 +1737,6 @@ struct PlayCoverNetworkSPMTests {
                     })
                 }
             }
-        }
-        let upstreamPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let resumed = Mutex(false)
-            upstreamListener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if let port = upstreamListener.port?.rawValue,
-                       resumed.withLock({ let was = $0; $0 = true; return !was }) {
-                        cont.resume(returning: port)
-                    }
-                case let .failed(err):
-                    if resumed.withLock({ let was = $0; $0 = true; return !was }) {
-                        cont.resume(throwing: err)
-                    }
-                default:
-                    break
-                }
-            }
-            upstreamListener.start(queue: .global())
         }
         defer { upstreamListener.cancel() }
 
@@ -1965,24 +1789,7 @@ struct PlayCoverNetworkSPMTests {
         defer { Task { await proxyServer.stop() } }
 
         // 1. Mock response & Redirect via URLSession proxying plain HTTP
-        let sessionCfg = URLSessionConfiguration.ephemeral
-        sessionCfg.connectionProxyDictionary = [
-            "HTTPEnable": true,
-            "HTTPProxy": "127.0.0.1",
-            "HTTPPort": Int(proxyPort)
-        ]
-        final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-            func urlSession(
-                _ session: URLSession,
-                task: URLSessionTask,
-                willPerformHTTPRedirection response: HTTPURLResponse,
-                newRequest request: URLRequest,
-                completionHandler: @escaping (URLRequest?) -> Void
-            ) {
-                completionHandler(nil)
-            }
-        }
-        let session = URLSession(configuration: sessionCfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        let (session, _) = makeProxyURLSession(port: proxyPort, followRedirects: false, includeHTTPS: false)
         defer { session.finishTasksAndInvalidate() }
 
         let (mockData, mockResp) = try await session.data(from: URL(string: "http://mock.example.test/ping")!)
@@ -2168,9 +1975,7 @@ struct PlayCoverNetworkSPMTests {
     func testChunkedRewriteFramingAndLargeStreamSpillover() async throws {
         let largePayload = Data((0..<16_384).map { UInt8($0 & 0xFF) })
         let receivedPostBodies = Mutex<[Data]>([])
-        let listener = try NWListener(using: .tcp, on: .any)
-        listener.newConnectionHandler = { conn in
-            conn.start(queue: .global())
+        let (listener, upstreamPort) = try await startTestOriginListener(label: "test.chunk.upstream") { conn, _ in
             let acc = Mutex(Data())
             @Sendable func readLoop() {
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { chunk, _, isComplete, _ in
@@ -2220,20 +2025,6 @@ struct PlayCoverNetworkSPMTests {
                 }
             }
             readLoop()
-        }
-        let upstreamPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let settled = Mutex(false)
-            listener.stateUpdateHandler = { state in
-                guard !settled.withLock({ $0 }) else { return }
-                if case .ready = state, let port = listener.port?.rawValue {
-                    settled.withLock { $0 = true }
-                    cont.resume(returning: port)
-                } else if case let .failed(err) = state {
-                    settled.withLock { $0 = true }
-                    cont.resume(throwing: err)
-                }
-            }
-            listener.start(queue: .global())
         }
         defer { listener.cancel() }
 
@@ -2346,9 +2137,7 @@ struct PlayCoverNetworkSPMTests {
 
         // 2. Sensitive header stripping on cross-origin override + redirect blocking
         let seenHeaders = Mutex<[String]>([])
-        let listener = try NWListener(using: .tcp, on: .any)
-        listener.newConnectionHandler = { conn in
-            conn.start(queue: .global())
+        let (listener, port) = try await startTestOriginListener(label: "test.replay.upstream") { conn, _ in
             conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
                 let raw = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
                 seenHeaders.withLock { $0.append(raw) }
@@ -2361,20 +2150,6 @@ struct PlayCoverNetworkSPMTests {
                 }
                 conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
             }
-        }
-        let port: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let settled = Mutex(false)
-            listener.stateUpdateHandler = { state in
-                guard !settled.withLock({ $0 }) else { return }
-                if case .ready = state, let p = listener.port?.rawValue {
-                    settled.withLock { $0 = true }
-                    cont.resume(returning: p)
-                } else if case let .failed(err) = state {
-                    settled.withLock { $0 = true }
-                    cont.resume(throwing: err)
-                }
-            }
-            listener.start(queue: .global())
         }
         defer { listener.cancel() }
 
@@ -2708,12 +2483,9 @@ struct PlayCoverNetworkSPMTests {
         ))
 
         // Upstream server: handles chunked response with non-UTF-8 trailer (#26) + half-close tunnel (#28)
-        let upstreamParams = NWParameters.tcp
-        upstreamParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-        let upstreamListener = try NWListener(using: upstreamParams)
-        let upstreamQueue = DispatchQueue(label: "test.v1016.upstream")
-        upstreamListener.newConnectionHandler = { conn in
-            conn.start(queue: upstreamQueue)
+        let (upstreamListener, upstreamPort) = try await startTestOriginListener(
+            label: "test.v1016.upstream"
+        ) { conn, _ in
             @Sendable func loop() {
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, isComplete, _ in
                     guard let data, !data.isEmpty else {
@@ -2751,20 +2523,6 @@ struct PlayCoverNetworkSPMTests {
                 }
             }
             loop()
-        }
-        let upstreamPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let settled = Mutex(false)
-            upstreamListener.stateUpdateHandler = { state in
-                guard !settled.withLock({ $0 }) else { return }
-                if case .ready = state, let p = upstreamListener.port?.rawValue {
-                    settled.withLock { $0 = true }
-                    cont.resume(returning: p)
-                } else if case let .failed(err) = state {
-                    settled.withLock { $0 = true }
-                    cont.resume(throwing: err)
-                }
-            }
-            upstreamListener.start(queue: upstreamQueue)
         }
         defer { upstreamListener.cancel() }
 
@@ -2955,14 +2713,8 @@ struct PlayCoverNetworkSPMTests {
         #expect(NetworkReplayClient.isSensitiveHeaderName("Bearer"))
 
         // 2. PerAppCertificateStore concurrent operations preserve valid index.json
-        let fm = FileManager.default
-        let tmpDir = fm.temporaryDirectory
-            .appendingPathComponent("Wave4CertStore-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tmpDir) }
-
-        let certsDir = tmpDir.appendingPathComponent("Certificates", isDirectory: true)
-        let settingsDir = tmpDir.appendingPathComponent("App Settings", isDirectory: true)
+        let (tmpDir, certsDir, settingsDir) = try makeTempCertDirs(prefix: "Wave4CertStore")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
         let certStore = PerAppCertificateStore(certificatesBaseURL: certsDir, appSettingsBaseURL: settingsDir)
         let caMaterial = try await withThrowingTaskGroup(
             of: (AppCertificateRecord, Data, Data).self
@@ -3157,16 +2909,12 @@ struct PlayCoverNetworkSPMTests {
     @Test
     func wave2AUpstreamKeepAliveReuseAndStaleSocketRetry() async throws {
         let mitmCA = try X509CertificateGenerator.generateRootCA(commonName: "KeepAlive Test MITM CA")
-        let originParams = NWParameters.tcp
-        originParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-        let originListener = try NWListener(using: originParams)
-        let originQueue = DispatchQueue(label: "test.wave2a.keepalive.origin")
         let acceptCount = Mutex<Int>(0)
         let reqCount = Mutex<Int>(0)
-
-        originListener.newConnectionHandler = { conn in
+        let (originListener, originPort) = try await startTestOriginListener(
+            label: "test.wave2a.keepalive.origin"
+        ) { conn, _ in
             acceptCount.withLock { $0 += 1 }
-            conn.start(queue: originQueue)
             @Sendable func serveLoop(_ accumulated: Data) {
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, _ in
                     var buf = accumulated
@@ -3197,29 +2945,6 @@ struct PlayCoverNetworkSPMTests {
                 }
             }
             serveLoop(Data())
-        }
-
-        let originPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let settled = Mutex(false)
-            originListener.stateUpdateHandler = { state in
-                let ok = settled.withLock { done -> Bool in
-                    guard !done else { return false }
-                    switch state {
-                    case .ready, .failed, .cancelled:
-                        done = true
-                        return true
-                    default:
-                        return false
-                    }
-                }
-                guard ok else { return }
-                if case .ready = state, let p = originListener.port?.rawValue {
-                    cont.resume(returning: p)
-                } else {
-                    cont.resume(throwing: MITMProxyError.failedToStartListener("origin start failed"))
-                }
-            }
-            originListener.start(queue: originQueue)
         }
         defer { originListener.cancel() }
 
@@ -3258,7 +2983,7 @@ struct PlayCoverNetworkSPMTests {
                     cont.resume(throwing: MITMProxyError.upstreamConnectionFailed("proxy connect failed"))
                 }
             }
-            proxyConn.start(queue: originQueue)
+            proxyConn.start(queue: .global())
         }
         defer { proxyConn.cancel() }
 
@@ -3319,14 +3044,16 @@ struct PlayCoverNetworkSPMTests {
         let cachedSync = NetworkReplayClient.resolveHostAddressesSync("localhost")
         #expect(!cachedSync.isEmpty)
 
-        let fm = FileManager.default
-        let rootDir = fm.temporaryDirectory.appendingPathComponent("cert-cache-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: rootDir) }
+        let (rootDir, certsDir, settingsDir) = try makeTempCertDirs(
+            prefix: "cert-cache",
+            certsDirName: "Certs",
+            settingsDirName: "Settings"
+        )
+        defer { try? FileManager.default.removeItem(at: rootDir) }
 
         let store = PerAppCertificateStore(
-            certificatesBaseURL: rootDir.appendingPathComponent("Certs", isDirectory: true),
-            appSettingsBaseURL: rootDir.appendingPathComponent("Settings", isDirectory: true)
+            certificatesBaseURL: certsDir,
+            appSettingsBaseURL: settingsDir
         )
         let bundleID = "com.example.cachetest"
         let rootCA = try store.ensureBuiltInRootCA(for: bundleID)
@@ -3400,42 +3127,25 @@ struct PlayCoverNetworkSPMTests {
         #expect(!compressed.isEmpty)
         var gzipped = Data([0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF])
         gzipped.append(compressed)
-        gzipped.append(contentsOf: [0, 0, 0, 0])
+        let payloadCRC = ZipBinaryIO.crc32(payload).littleEndian
+        withUnsafeBytes(of: payloadCRC) { gzipped.append(contentsOf: $0) }
         var isize = UInt32(truncatingIfNeeded: payload.count).littleEndian
         withUnsafeBytes(of: &isize) { gzipped.append(contentsOf: $0) }
         let decoded = HTTPBodyDecoder.decode(gzipped, headers: ["Content-Encoding": "gzip"])
         #expect(!decoded.decodingFailed)
+        #expect(!decoded.outputTruncated)
         #expect(decoded.data == payload)
     }
 
     @Test
     func bufferedConnectionCompactionOver160KBAndSnapshotUpdatesAtomicity() async throws {
         // 1. Verify BufferedConnection.compactIfNeeded keeps buffer zero-indexed beyond >64 KB compactions
-        let params = NWParameters.tcp
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-        let listener = try NWListener(using: params)
-        let queue = DispatchQueue(label: "test.buffered.compact")
-
         let serverConnBox = Mutex<NWConnection?>(nil)
-        listener.newConnectionHandler = { conn in
-            conn.start(queue: queue)
+        let (listener, port) = try await startTestOriginListener(label: "test.buffered.compact") { conn, _ in
             serverConnBox.withLock { $0 = conn }
         }
-        let port: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let settled = Mutex(false)
-            listener.stateUpdateHandler = { state in
-                guard !settled.withLock({ $0 }) else { return }
-                if case .ready = state, let bound = listener.port?.rawValue {
-                    settled.withLock { $0 = true }
-                    cont.resume(returning: bound)
-                } else if case let .failed(err) = state {
-                    settled.withLock { $0 = true }
-                    cont.resume(throwing: err)
-                }
-            }
-            listener.start(queue: queue)
-        }
         defer { listener.cancel() }
+        let queue = DispatchQueue(label: "test.buffered.compact")
 
         let clientConn = NWConnection(
             host: "127.0.0.1",
@@ -3648,13 +3358,15 @@ struct PlayCoverNetworkSPMTests {
         #expect(emptyPlan.requestHeaderMap["X-Trace-ID"] == "abc-123")
 
         // 3. HEAD followed by GET over same keep-alive socket has zero framing desynchronization.
-        let fm = FileManager.default
-        let tmpDir = fm.temporaryDirectory.appendingPathComponent("HeadKeepAlive-\(UUID().uuidString)")
-        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tmpDir) }
+        let (tmpDir, certsDir, settingsDir) = try makeTempCertDirs(
+            prefix: "HeadKeepAlive",
+            certsDirName: "Certs",
+            settingsDirName: "Settings"
+        )
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
         let certStore = PerAppCertificateStore(
-            certificatesBaseURL: tmpDir.appendingPathComponent("Certs", isDirectory: true),
-            appSettingsBaseURL: tmpDir.appendingPathComponent("Settings", isDirectory: true)
+            certificatesBaseURL: certsDir,
+            appSettingsBaseURL: settingsDir
         )
         let caMaterial = try certStore.ensureBuiltInRootCA(for: "com.example.headkeepalive")
         let mockRule = NetworkRewriteRule(
@@ -3724,6 +3436,116 @@ struct PlayCoverNetworkSPMTests {
         #expect(parts[0].contains("HTTP/1.1 200 OK"))
         #expect(parts[1].hasPrefix("HTTP/1.1 200 OK"))
         #expect(parts[2] == "{\"ok\":true}")
+    }
+
+    @Test
+    func httpBodyDecoderExactBudgetAndRawDeflateTrailingBytes() throws {
+        let payload = Data((0..<2048).map { UInt8($0 & 0x7F) })
+        let compressed = try #require(ZipBinaryIO.deflateRaw(payload, requireSmaller: false))
+
+        let exact = HTTPBodyDecoder.decode(
+            compressed,
+            headers: ["Content-Encoding": "deflate"],
+            maxOutputBytes: 2048
+        )
+        #expect(exact.data == payload)
+        #expect(!exact.outputTruncated)
+        #expect(!exact.decodingFailed)
+
+        let smallerBudget = HTTPBodyDecoder.decode(
+            compressed,
+            headers: ["Content-Encoding": "deflate"],
+            maxOutputBytes: 1500
+        )
+        #expect(smallerBudget.data == payload.prefix(1500))
+        #expect(smallerBudget.outputTruncated)
+
+        var rawWithTrailing = compressed
+        rawWithTrailing.append(contentsOf: [0xFF, 0x00, 0xAA, 0x55])
+        let rawDecoded = HTTPBodyDecoder.decode(
+            rawWithTrailing,
+            headers: ["Content-Encoding": "deflate"],
+            maxOutputBytes: 4096
+        )
+        #expect(rawDecoded.data == payload)
+        #expect(!rawDecoded.outputTruncated)
+    }
+
+    @Test
+    func trafficCaptureStoreBoundsWebSocketFrameRingBuffers() throws {
+        let store = TrafficCaptureStore(bundleID: "com.example.wsbounds", maxEntries: 10, maxBodyBytes: 1024)
+        var ids: [UUID] = []
+        for idx in 0..<80 {
+            let id = UUID()
+            ids.append(id)
+            let frame = MITMWebSocketFrame(
+                direction: .outbound,
+                opcode: 1,
+                isText: true,
+                isFin: true,
+                payloadSize: 5,
+                previewText: "msg-\(idx)",
+                payloadHex: "6d7367"
+            )
+            store.appendWebSocketFrame(frame, for: id)
+        }
+        // Socket ring map is capped at max(maxEntries, 64) == 64; oldest entries are evicted.
+        #expect(store.webSocketFrames(for: ids[0]).isEmpty)
+        #expect(store.webSocketFrames(for: ids[15]).isEmpty)
+        #expect(store.webSocketFrames(for: ids[79]).count == 1)
+
+        // Evicting an entry via append() must also prune webSocketOrder so active sockets stay intact.
+        let smallStore = TrafficCaptureStore(bundleID: "com.example.wsorder", maxEntries: 2, maxBodyBytes: 1024)
+        let firstEntry = MITMCaptureEntry(
+            bundleID: "com.example.wsorder",
+            method: "GET",
+            scheme: "https",
+            host: "ws.example.test",
+            port: 443,
+            path: "/ws",
+            urlString: "https://ws.example.test/ws",
+            statusCode: 101,
+            disposition: .decrypted
+        )
+        smallStore.append(firstEntry)
+        let wsFrame = MITMWebSocketFrame(
+            direction: .outbound,
+            opcode: 1,
+            isText: true,
+            isFin: true,
+            payloadSize: 2,
+            previewText: "hi",
+            payloadHex: "6869"
+        )
+        smallStore.appendWebSocketFrame(wsFrame, for: firstEntry.id)
+        for i in 0..<4 {
+            smallStore.append(MITMCaptureEntry(
+                bundleID: "com.example.wsorder",
+                method: "GET",
+                scheme: "https",
+                host: "http.example.test",
+                port: 443,
+                path: "/\(i)",
+                urlString: "https://http.example.test/\(i)",
+                statusCode: 200,
+                disposition: .decrypted
+            ))
+        }
+        for _ in 0..<63 {
+            smallStore.appendWebSocketFrame(wsFrame, for: UUID())
+        }
+        smallStore.appendWebSocketFrame(wsFrame, for: firstEntry.id)
+        smallStore.appendWebSocketFrame(wsFrame, for: UUID())
+        #expect(smallStore.webSocketFrames(for: firstEntry.id).count == 1)
+
+        // Reject malformed chunked headers with empty size and hex-like extension.
+        #expect(throws: Error.self) {
+            _ = try BufferedConnection.parseChunkSize(from: ";a")
+        }
+        #expect(throws: Error.self) {
+            _ = try BufferedConnection.parseChunkSize(from: ";0")
+        }
+        #expect(try BufferedConnection.parseChunkSize(from: "a;ext=1") == 10)
     }
 }
 

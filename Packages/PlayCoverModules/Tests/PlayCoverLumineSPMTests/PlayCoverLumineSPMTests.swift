@@ -55,6 +55,64 @@ private final class LumineMockURLProtocol: URLProtocol, @unchecked Sendable {
     }
 }
 
+private struct StaticLumineMockFetcher: LumineRuntimeDataFetching {
+    let responses: [String: Data]
+    func fetchData(from url: URL) async throws -> Data {
+        if let data = responses[url.absoluteString] {
+            return data
+        }
+        throw LumineRuntimeInstallError.downloadFailed(url.absoluteString, statusCode: 404)
+    }
+}
+
+private func runTool(_ executablePath: String, _ arguments: [String]) throws {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: executablePath)
+    proc.arguments = arguments
+    try proc.run()
+    proc.waitUntilExit()
+    try #require(proc.terminationStatus == 0)
+}
+
+private func makeSignedMiniExecutable(
+    in workDir: URL,
+    sourceName: String = "mini_srv.c",
+    source: String = "int main(void) { return 0; }\n",
+    outputURL: URL,
+    archArm64: Bool = false
+) throws -> LumineExecutableCodeInfo {
+    let cSrcURL = workDir.appendingPathComponent(sourceName)
+    try Data(source.utf8).write(to: cSrcURL)
+    var clangArgs = archArm64 ? ["-arch", "arm64"] : []
+    clangArgs.append(contentsOf: [cSrcURL.path, "-o", outputURL.path])
+    try runTool("/usr/bin/clang", clangArgs)
+    try runTool("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", outputURL.path])
+    return try LumineRuntimeVerifier.inspectStaticExecutable(at: outputURL)
+}
+
+private func makeTarGzArchive(
+    outputURL: URL,
+    rootDir: URL,
+    relativePath: String
+) throws -> (data: Data, sha256: String, size: Int) {
+    try runTool("/usr/bin/tar", ["-czf", outputURL.path, "-C", rootDir.path, relativePath])
+    let data = try Data(contentsOf: outputURL)
+    let (sha, size) = try LumineRuntimeVerifier.sha256AndSizeNoFollow(at: outputURL.path)
+    return (data, sha, size)
+}
+
+private func makePinnedTrustStore(keyId: String) throws -> (Curve25519.Signing.PrivateKey, LuminePinnedTrustStore) {
+    let privKey = Curve25519.Signing.PrivateKey()
+    let store = try LuminePinnedTrustStore(keys: [
+        LuminePublicKeyRecord(
+            keyId: keyId,
+            role: .current,
+            publicKeyBase64: privKey.publicKey.rawRepresentation.base64EncodedString()
+        )
+    ])
+    return (privKey, store)
+}
+
 @Suite(.serialized)
 struct PlayCoverLumineSPMTests {
     private static func fixturesDir() throws -> URL {
@@ -646,7 +704,6 @@ struct PlayCoverLumineSPMTests {
         try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
 
         // Build a minimal real arm64 Mach-O test binary signed with Hardened Runtime (--options runtime).
-        let cSrcURL = workDir.appendingPathComponent("mini_server.c")
         let miniBinURL = workDir.appendingPathComponent("mini_server")
         let cSource = """
         #include <stdio.h>
@@ -665,33 +722,19 @@ struct PlayCoverLumineSPMTests {
             return 0;
         }
         """
-        try Data(cSource.utf8).write(to: cSrcURL)
-
-        let clangProc = Process()
-        clangProc.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
-        clangProc.arguments = ["-arch", "arm64", cSrcURL.path, "-o", miniBinURL.path]
-        try clangProc.run()
-        clangProc.waitUntilExit()
-        try #require(clangProc.terminationStatus == 0)
-
-        let signProc = Process()
-        signProc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        signProc.arguments = ["-s", "-", "--options", "runtime", "--force", miniBinURL.path]
-        try signProc.run()
-        signProc.waitUntilExit()
-        try #require(signProc.terminationStatus == 0)
-
-        let exeInfo = try LumineRuntimeVerifier.inspectStaticExecutable(at: miniBinURL)
+        let exeInfo = try makeSignedMiniExecutable(
+            in: workDir,
+            sourceName: "mini_server.c",
+            source: cSource,
+            outputURL: miniBinURL,
+            archArm64: true
+        )
         #expect(exeInfo.hasHardenedRuntime)
         #expect(exeInfo.cdhashHex.count == 40)
 
         // Ephemeral Ed25519 keypair
-        let privKey = Curve25519.Signing.PrivateKey()
-        let pubKeyBase64 = privKey.publicKey.rawRepresentation.base64EncodedString()
         let keyId = "test-key-v1"
-        let trustStore = try LuminePinnedTrustStore(keys: [
-            LuminePublicKeyRecord(keyId: keyId, role: .current, publicKeyBase64: pubKeyBase64)
-        ])
+        let (privKey, trustStore) = try makePinnedTrustStore(keyId: keyId)
 
         let runtimeRoot = workDir.appendingPathComponent("Modules/lumine", isDirectory: true)
         let modelsRoot = workDir.appendingPathComponent("Models", isDirectory: true)
@@ -919,16 +962,6 @@ struct PlayCoverLumineSPMTests {
 
     @Test
     func signedIndexOnlineInstallExtractsVerifiesRejectsTamperingAndIsIdempotent() async throws {
-        struct MockFetcher: LumineRuntimeDataFetching {
-            let responses: [String: Data]
-            func fetchData(from url: URL) async throws -> Data {
-                if let data = responses[url.absoluteString] {
-                    return data
-                }
-                throw LumineRuntimeInstallError.downloadFailed(url.absoluteString, statusCode: 404)
-            }
-        }
-
         let workDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("lumine-online-test-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: workDir) }
@@ -939,44 +972,24 @@ struct PlayCoverLumineSPMTests {
             .appendingPathComponent("pack/versions/\(payloadVersion)/bin", isDirectory: true)
         try FileManager.default.createDirectory(at: versionPayloadDir, withIntermediateDirectories: true)
 
-        let cSrcURL = workDir.appendingPathComponent("mini_srv.c")
         let binURL = versionPayloadDir.appendingPathComponent("macover-lumine-server")
-        let cSource = """
-        #include <stdio.h>
-        int main(void) { return 0; }
-        """
-        try Data(cSource.utf8).write(to: cSrcURL)
-
-        let clang = Process()
-        clang.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
-        clang.arguments = ["-arch", "arm64", cSrcURL.path, "-o", binURL.path]
-        try clang.run()
-        clang.waitUntilExit()
-        try #require(clang.terminationStatus == 0)
-
-        let sign = Process()
-        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        sign.arguments = ["-s", "-", "--options", "runtime", "--force", binURL.path]
-        try sign.run()
-        sign.waitUntilExit()
-        try #require(sign.terminationStatus == 0)
-
-        let exeInfo = try LumineRuntimeVerifier.inspectStaticExecutable(at: binURL)
+        let exeInfo = try makeSignedMiniExecutable(
+            in: workDir,
+            sourceName: "mini_srv.c",
+            source: """
+            #include <stdio.h>
+            int main(void) { return 0; }
+            """,
+            outputURL: binURL,
+            archArm64: true
+        )
         let (binSha, binSize) = try LumineRuntimeVerifier.sha256AndSizeNoFollow(at: binURL.path)
 
-        let archiveURL = workDir.appendingPathComponent("runtime.tar.gz")
-        let tarProc = Process()
-        tarProc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        tarProc.arguments = [
-            "-czf", archiveURL.path,
-            "-C", workDir.appendingPathComponent("pack").path,
-            "versions/\(payloadVersion)"
-        ]
-        try tarProc.run()
-        tarProc.waitUntilExit()
-        try #require(tarProc.terminationStatus == 0)
-        let archiveData = try Data(contentsOf: archiveURL)
-        let (archiveSha, archiveSize) = try LumineRuntimeVerifier.sha256AndSizeNoFollow(at: archiveURL.path)
+        let (archiveData, archiveSha, archiveSize) = try makeTarGzArchive(
+            outputURL: workDir.appendingPathComponent("runtime.tar.gz"),
+            rootDir: workDir.appendingPathComponent("pack"),
+            relativePath: "versions/\(payloadVersion)"
+        )
 
         let symlinkPackDir = workDir.appendingPathComponent("sympack/versions/\(payloadVersion)/bin", isDirectory: true)
         try FileManager.default.createDirectory(at: symlinkPackDir, withIntermediateDirectories: true)
@@ -984,31 +997,14 @@ struct PlayCoverLumineSPMTests {
             atPath: symlinkPackDir.appendingPathComponent("evil-link").path,
             withDestinationPath: "/etc/passwd"
         )
-        let symlinkArchiveURL = workDir.appendingPathComponent("symlink.tar.gz")
-        let symTarProc = Process()
-        symTarProc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        symTarProc.arguments = [
-            "-czf", symlinkArchiveURL.path,
-            "-C", workDir.appendingPathComponent("sympack").path,
-            "versions/\(payloadVersion)"
-        ]
-        try symTarProc.run()
-        symTarProc.waitUntilExit()
-        try #require(symTarProc.terminationStatus == 0)
-        let symlinkArchiveData = try Data(contentsOf: symlinkArchiveURL)
-        let (symlinkArchiveSha, symlinkArchiveSize) = try LumineRuntimeVerifier.sha256AndSizeNoFollow(
-            at: symlinkArchiveURL.path
+        let (symlinkArchiveData, symlinkArchiveSha, symlinkArchiveSize) = try makeTarGzArchive(
+            outputURL: workDir.appendingPathComponent("symlink.tar.gz"),
+            rootDir: workDir.appendingPathComponent("sympack"),
+            relativePath: "versions/\(payloadVersion)"
         )
 
-        let privKey = Curve25519.Signing.PrivateKey()
         let keyId = "test-online-key"
-        let trustStore = try LuminePinnedTrustStore(keys: [
-            LuminePublicKeyRecord(
-                keyId: keyId,
-                role: .current,
-                publicKeyBase64: privKey.publicKey.rawRepresentation.base64EncodedString()
-            )
-        ])
+        let (privKey, trustStore) = try makePinnedTrustStore(keyId: keyId)
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
@@ -1085,7 +1081,7 @@ struct PlayCoverLumineSPMTests {
         do {
             _ = try await manager.installFromSignedIndex(
                 options: insecureOpts,
-                fetcher: MockFetcher(responses: [:])
+                fetcher: StaticLumineMockFetcher(responses: [:])
             )
             Issue.record("Expected insecureURL error")
         } catch let err as LumineRuntimeInstallError {
@@ -1104,7 +1100,7 @@ struct PlayCoverLumineSPMTests {
         do {
             _ = try await manager.installFromSignedIndex(
                 options: validOpts,
-                fetcher: MockFetcher(responses: [
+                fetcher: StaticLumineMockFetcher(responses: [
                     "\(base)/index.json": validIdxData,
                     "\(base)/index.json.sig": validIdxSigData,
                     "\(base)/manifest.json": manifestData,
@@ -1124,7 +1120,7 @@ struct PlayCoverLumineSPMTests {
         do {
             _ = try await manager.installFromSignedIndex(
                 options: validOpts,
-                fetcher: MockFetcher(responses: [
+                fetcher: StaticLumineMockFetcher(responses: [
                     "\(base)/index.json": symIdxData,
                     "\(base)/index.json.sig": symIdxSigData,
                     "\(base)/manifest.json": manifestData,
@@ -1142,7 +1138,7 @@ struct PlayCoverLumineSPMTests {
         // 4. Valid signed install extracts, verifies cdhash/Hardened Runtime, flips current.
         let installed = try await manager.installFromSignedIndex(
             options: validOpts,
-            fetcher: MockFetcher(responses: [
+            fetcher: StaticLumineMockFetcher(responses: [
                 "\(base)/index.json": validIdxData,
                 "\(base)/index.json.sig": validIdxSigData,
                 "\(base)/manifest.json": manifestData,
@@ -1157,7 +1153,7 @@ struct PlayCoverLumineSPMTests {
         // 5. Idempotent re-run does not re-download the archive if existing version passes verification.
         let idempotent = try await manager.installFromSignedIndex(
             options: validOpts,
-            fetcher: MockFetcher(responses: [
+            fetcher: StaticLumineMockFetcher(responses: [
                 "\(base)/index.json": validIdxData,
                 "\(base)/index.json.sig": validIdxSigData
             ])
@@ -1317,50 +1313,19 @@ struct PlayCoverLumineSPMTests {
         )
         #expect(LumineRuntimeChannel.beta.allowedManifestChannels == ["stable", "beta"])
 
-        struct StaticMockFetcher: LumineRuntimeDataFetching {
-            let responses: [String: Data]
-
-            func fetchData(from url: URL) async throws -> Data {
-                if let hit = responses[url.absoluteString] {
-                    return hit
-                }
-                throw LumineRuntimeInstallError.downloadFailed(url.absoluteString, statusCode: 404)
-            }
-        }
-
         let workDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("LumineBetaIndexTest-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: workDir) }
 
-        let srcC = workDir.appendingPathComponent("mini_beta.c")
         let miniBin = workDir.appendingPathComponent("macover-lumine-server")
-        try Data("int main(void) { return 0; }\n".utf8).write(to: srcC)
-
-        let compile = Process()
-        compile.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
-        compile.arguments = [srcC.path, "-o", miniBin.path]
-        try compile.run()
-        compile.waitUntilExit()
-        try #require(compile.terminationStatus == 0)
-
-        let sign = Process()
-        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        sign.arguments = ["--force", "--sign", "-", "--options", "runtime", miniBin.path]
-        try sign.run()
-        sign.waitUntilExit()
-        try #require(sign.terminationStatus == 0)
-
-        let exeInfo = try LumineRuntimeVerifier.inspectStaticExecutable(at: miniBin)
-        let privKey = Curve25519.Signing.PrivateKey()
+        let exeInfo = try makeSignedMiniExecutable(
+            in: workDir,
+            sourceName: "mini_beta.c",
+            outputURL: miniBin
+        )
         let keyId = "beta-key-v1"
-        let trustStore = try LuminePinnedTrustStore(keys: [
-            LuminePublicKeyRecord(
-                keyId: keyId,
-                role: .current,
-                publicKeyBase64: privKey.publicKey.rawRepresentation.base64EncodedString()
-            )
-        ])
+        let (privKey, trustStore) = try makePinnedTrustStore(keyId: keyId)
 
         let bundleDir = workDir.appendingPathComponent("bundle/bin", isDirectory: true)
         try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
@@ -1409,15 +1374,11 @@ struct PlayCoverLumineSPMTests {
             signature: try privKey.signature(for: manifestData).base64EncodedString()
         ))
 
-        let archiveURL = workDir.appendingPathComponent("beta.tar.gz")
-        let tar = Process()
-        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        tar.arguments = ["-czf", archiveURL.path, "-C", workDir.appendingPathComponent("bundle").path, "bin"]
-        try tar.run()
-        tar.waitUntilExit()
-        try #require(tar.terminationStatus == 0)
-        let archiveData = try Data(contentsOf: archiveURL)
-        let (archiveSha, archiveSize) = try LumineRuntimeVerifier.sha256AndSizeNoFollow(at: archiveURL.path)
+        let (archiveData, archiveSha, archiveSize) = try makeTarGzArchive(
+            outputURL: workDir.appendingPathComponent("beta.tar.gz"),
+            rootDir: workDir.appendingPathComponent("bundle"),
+            relativePath: "bin"
+        )
         let (manifestSha, _) = try LumineRuntimeVerifier.sha256AndSizeNoFollow(
             at: {
                 let p = workDir.appendingPathComponent("m.json")
@@ -1473,7 +1434,7 @@ struct PlayCoverLumineSPMTests {
         )
         let installed = try await manager.installFromSignedIndex(
             options: opts,
-            fetcher: StaticMockFetcher(responses: [
+            fetcher: StaticLumineMockFetcher(responses: [
                 "\(base)/index.json": indexData,
                 "\(base)/index.json.sig": indexSigData,
                 "\(base)/manifest.json": manifestData,
@@ -1723,25 +1684,13 @@ struct PlayCoverLumineSPMTests {
             return 0;
         }
         """
-        let srcPath = workDir.appendingPathComponent("mock_lumine.c")
         let binPath = workDir.appendingPathComponent("macover-lumine-server")
-        try Data(cSource.utf8).write(to: srcPath)
-
-        let clang = Process()
-        clang.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
-        clang.arguments = [srcPath.path, "-o", binPath.path]
-        try clang.run()
-        clang.waitUntilExit()
-        try #require(clang.terminationStatus == 0)
-
-        let sign = Process()
-        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        sign.arguments = ["--force", "--sign", "-", "--options", "runtime", binPath.path]
-        try sign.run()
-        sign.waitUntilExit()
-        try #require(sign.terminationStatus == 0)
-
-        let exeInfo = try LumineRuntimeVerifier.inspectStaticExecutable(at: binPath)
+        let exeInfo = try makeSignedMiniExecutable(
+            in: workDir,
+            sourceName: "mock_lumine.c",
+            source: cSource,
+            outputURL: binPath
+        )
         let runtimeInfo = LumineRuntimeInstallInfo(
             version: "0.3.0-beta.2",
             directoryURL: workDir,
@@ -2011,7 +1960,7 @@ struct PlayCoverLumineSPMTests {
         #expect(elapsedMs < 2_000.0)
 
         var readGuest = pt_synth_guest_page_t()
-        let fd = Darwin.open(writerClient.shmFileURL.path, O_RDONLY | O_CLOEXEC)
+        let fd = Darwin.open(writerClient.shmFileURL.path, O_RDWR | O_CLOEXEC)
         #expect(fd >= 0)
         defer { if fd >= 0 { _ = Darwin.close(fd) } }
         var hostHeader = pt_synth_host_page_t()
@@ -2021,7 +1970,9 @@ struct PlayCoverLumineSPMTests {
         #expect(readCount == MemoryLayout<pt_synth_host_page_t>.size)
         #expect(hostHeader.magic == PT_SYNTH_SHM_MAGIC)
         #expect(hostHeader.write_index == 10_000)
-        _ = pc_lumine_shm_read_guest_status(fd, &readGuest, 1)
+        let mapped = try #require(pc_lumine_shm_map(fd))
+        defer { pc_lumine_shm_unmap(mapped) }
+        _ = pc_lumine_shm_read_guest_status_mapped(mapped, &readGuest, 1)
     }
 
     @Test
@@ -2083,5 +2034,21 @@ struct PlayCoverLumineSPMTests {
         let f3 = try #require(analyzer.recordUnchangedFrame())
         #expect(f3.isLoadingScreen)
         #expect(f3.isNoProgress)
+
+        // 4. Negative or non-hex chunk size rejects cleanly without crashing
+        #expect(throws: LumineWireError.self) {
+            _ = try LumineWireClient.decodeChunkedBody(Data("-1\r\n0\r\n\r\n".utf8))
+        }
+        #expect(throws: LumineWireError.self) {
+            _ = try LumineWireClient.decodeChunkedBody(Data("+4\r\nabcd\r\n0\r\n\r\n".utf8))
+        }
+        #expect(throws: LumineWireError.self) {
+            _ = try LumineWireClient.decodeChunkedBody(Data(";a\r\n0\r\n\r\n".utf8))
+        }
+        #expect(throws: LumineWireError.self) {
+            _ = try LumineWireClient.decodeChunkedBody(Data(";0\r\n".utf8))
+        }
+        let validChunked = try LumineWireClient.decodeChunkedBody(Data("4\r\nping\r\n0\r\n\r\n".utf8))
+        #expect(validChunked == Data("ping".utf8))
     }
 }

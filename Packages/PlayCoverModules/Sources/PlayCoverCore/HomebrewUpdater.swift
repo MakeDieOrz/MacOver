@@ -223,46 +223,28 @@ public enum HomebrewEnvironmentDetector {
 
 public enum HomebrewProcessEnvironment {
     public static func currentSystemProxySettings() -> [String: Any]? {
-        guard let rawDict = CFNetworkCopySystemProxySettings()?.takeRetainedValue() else {
-            return nil
-        }
-        return rawDict as? [String: Any]
+        SystemProxyConfig.currentSettings()
     }
 
     public static func extractSystemProxyEnvironment(from settings: [String: Any]) -> [String: String] {
         var env: [String: String] = [:]
-
-        if let httpURL = proxyURLString(
-            settings: settings,
-            enableKey: kCFNetworkProxiesHTTPEnable as String,
-            hostKey: kCFNetworkProxiesHTTPProxy as String,
-            portKey: kCFNetworkProxiesHTTPPort as String,
-            scheme: "http"
-        ) {
-            env["HTTP_PROXY"] = httpURL
-            env["http_proxy"] = httpURL
-        }
-
-        if let httpsURL = proxyURLString(
-            settings: settings,
-            enableKey: kCFNetworkProxiesHTTPSEnable as String,
-            hostKey: kCFNetworkProxiesHTTPSProxy as String,
-            portKey: kCFNetworkProxiesHTTPSPort as String,
-            scheme: "http"
-        ) {
-            env["HTTPS_PROXY"] = httpsURL
-            env["https_proxy"] = httpsURL
-        }
-
-        if let socksURL = proxyURLString(
-            settings: settings,
-            enableKey: kCFNetworkProxiesSOCKSEnable as String,
-            hostKey: kCFNetworkProxiesSOCKSProxy as String,
-            portKey: kCFNetworkProxiesSOCKSPort as String,
-            scheme: "socks5"
-        ) {
-            env["ALL_PROXY"] = socksURL
-            env["all_proxy"] = socksURL
+        let mappings: [(String, String, String, String, [String])] = [
+            (kCFNetworkProxiesHTTPEnable as String, kCFNetworkProxiesHTTPProxy as String,
+             kCFNetworkProxiesHTTPPort as String, "http", ["HTTP_PROXY", "http_proxy"]),
+            (kCFNetworkProxiesHTTPSEnable as String, kCFNetworkProxiesHTTPSProxy as String,
+             kCFNetworkProxiesHTTPSPort as String, "http", ["HTTPS_PROXY", "https_proxy"]),
+            (kCFNetworkProxiesSOCKSEnable as String, kCFNetworkProxiesSOCKSProxy as String,
+             kCFNetworkProxiesSOCKSPort as String, "socks5", ["ALL_PROXY", "all_proxy"])
+        ]
+        for (enableKey, hostKey, portKey, scheme, keys) in mappings {
+            guard let endpoint = SystemProxyConfig.validEndpoint(
+                settings: settings, enableKey: enableKey, hostKey: hostKey, portKey: portKey
+            ) else { continue }
+            let formattedHost = endpoint.host.contains(":") ? "[\(endpoint.host)]" : endpoint.host
+            let url = endpoint.port.map { "\(scheme)://\(formattedHost):\($0)" } ?? "\(scheme)://\(formattedHost)"
+            for key in keys {
+                env[key] = url
+            }
         }
 
         if let exceptions = settings[kCFNetworkProxiesExceptionsList as String] as? [String] {
@@ -332,51 +314,6 @@ public enum HomebrewProcessEnvironment {
         return env
     }
 
-    private static func proxyURLString(
-        settings: [String: Any],
-        enableKey: String,
-        hostKey: String,
-        portKey: String,
-        scheme: String
-    ) -> String? {
-        guard boolFlag(settings[enableKey]) else { return nil }
-        guard let rawHost = settings[hostKey] as? String else { return nil }
-        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty,
-              !Shell.containsControlCharacters(host),
-              !host.contains(" "),
-              !host.contains("@") else {
-            return nil
-        }
-        let formattedHost = host.contains(":") ? "[\(host)]" : host
-        if let port = intValue(settings[portKey]), port > 0, port <= 65535 {
-            return "\(scheme)://\(formattedHost):\(port)"
-        }
-        return "\(scheme)://\(formattedHost)"
-    }
-
-    private static func boolFlag(_ value: Any?) -> Bool {
-        if let boolVal = value as? Bool {
-            return boolVal
-        }
-        if let intVal = value as? Int {
-            return intVal != 0
-        }
-        if let numVal = value as? NSNumber {
-            return numVal.boolValue
-        }
-        return false
-    }
-
-    private static func intValue(_ value: Any?) -> Int? {
-        if let intVal = value as? Int {
-            return intVal
-        }
-        if let numVal = value as? NSNumber {
-            return numVal.intValue
-        }
-        return nil
-    }
 }
 
 public enum HomebrewCaskParser {
@@ -533,17 +470,6 @@ public protocol HomebrewProcessExecutor: Sendable {
 }
 
 public final class LiveHomebrewProcessExecutor: HomebrewProcessExecutor {
-    private final class StreamState: @unchecked Sendable {
-        var lineBuffer = Data()
-        var collectedLines: [String] = []
-        var pipeClosed = false
-        var processTerminated = false
-        var terminationStatus: Int32 = -1
-        var wasCancelled = false
-        var started = false
-        var continuation: CheckedContinuation<HomebrewCommandResult, Error>?
-    }
-
     public init() {}
 
     public func run(
@@ -552,201 +478,13 @@ public final class LiveHomebrewProcessExecutor: HomebrewProcessExecutor {
         environment: [String: String],
         onOutputLine: @escaping @Sendable (String) -> Void
     ) async throws -> HomebrewCommandResult {
-        try Task.checkCancellation()
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executablePath)
-        process.arguments = arguments
-        process.environment = environment
-        process.standardInput = FileHandle.nullDevice
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-
-        let stateMutex = Mutex(StreamState())
-        let readHandle = pipe.fileHandleForReading
-
-        @Sendable
-        func emitCompletedLines(from data: Data, flushRemainder: Bool) {
-            let linesToEmit = stateMutex.withLock { state -> [String] in
-                if !data.isEmpty {
-                    state.lineBuffer.append(data)
-                }
-                var lines: [String] = []
-                while let newlineIndex = state.lineBuffer.firstIndex(of: 0x0A) {
-                    var slice = Data(state.lineBuffer[..<newlineIndex])
-                    if slice.last == 0x0D {
-                        slice.removeLast()
-                    }
-                    state.lineBuffer.removeSubrange(...newlineIndex)
-                    if let decoded = String(data: slice, encoding: .utf8) {
-                        lines.append(decoded)
-                        state.collectedLines.append(decoded)
-                    }
-                }
-                if flushRemainder && !state.lineBuffer.isEmpty {
-                    var remainder = state.lineBuffer
-                    if remainder.last == 0x0D {
-                        remainder.removeLast()
-                    }
-                    state.lineBuffer.removeAll()
-                    if let decoded = String(data: remainder, encoding: .utf8) {
-                        lines.append(decoded)
-                        state.collectedLines.append(decoded)
-                    }
-                }
-                return lines
-            }
-
-            for line in linesToEmit {
-                onOutputLine(line)
-            }
-        }
-
-        @Sendable
-        func completeIfReady() {
-            enum Resolution {
-                case cancelled(CheckedContinuation<HomebrewCommandResult, Error>)
-                case success(CheckedContinuation<HomebrewCommandResult, Error>, HomebrewCommandResult)
-            }
-            let resolution: Resolution? = stateMutex.withLock { state in
-                guard state.pipeClosed,
-                      state.processTerminated,
-                      let continuation = state.continuation else {
-                    return nil
-                }
-                state.continuation = nil
-                if state.wasCancelled {
-                    return .cancelled(continuation)
-                }
-                let result = HomebrewCommandResult(
-                    exitCode: state.terminationStatus,
-                    output: state.collectedLines.joined(separator: "\n")
-                )
-                return .success(continuation, result)
-            }
-            switch resolution {
-            case let .cancelled(continuation):
-                continuation.resume(throwing: CancellationError())
-            case let .success(continuation, result):
-                continuation.resume(returning: result)
-            case nil:
-                break
-            }
-        }
-
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let shouldCancelImmediately = stateMutex.withLock { state -> Bool in
-                    state.continuation = continuation
-                    return state.wasCancelled || Task.isCancelled
-                }
-                if shouldCancelImmediately {
-                    readHandle.readabilityHandler = nil
-                    try? readHandle.close()
-                    try? pipe.fileHandleForWriting.close()
-                    let cont = stateMutex.withLock { state -> CheckedContinuation<HomebrewCommandResult, Error>? in
-                        state.wasCancelled = true
-                        let pending = state.continuation
-                        state.continuation = nil
-                        return pending
-                    }
-                    cont?.resume(throwing: CancellationError())
-                    return
-                }
-
-                readHandle.readabilityHandler = { handle in
-                    let chunk = handle.availableData
-                    if chunk.isEmpty {
-                        handle.readabilityHandler = nil
-                        emitCompletedLines(from: Data(), flushRemainder: true)
-                        stateMutex.withLock { state in
-                            state.pipeClosed = true
-                        }
-                        completeIfReady()
-                    } else {
-                        emitCompletedLines(from: chunk, flushRemainder: false)
-                    }
-                }
-
-                process.terminationHandler = { finishedProcess in
-                    stateMutex.withLock { state in
-                        state.processTerminated = true
-                        state.terminationStatus = finishedProcess.terminationStatus
-                    }
-                    completeIfReady()
-                }
-
-                let launchAborted = stateMutex.withLock { state -> Bool in
-                    if state.wasCancelled || Task.isCancelled {
-                        state.wasCancelled = true
-                        return true
-                    }
-                    state.started = true
-                    return false
-                }
-                if launchAborted {
-                    readHandle.readabilityHandler = nil
-                    try? readHandle.close()
-                    try? pipe.fileHandleForWriting.close()
-                    let cont = stateMutex.withLock { state -> CheckedContinuation<HomebrewCommandResult, Error>? in
-                        let pending = state.continuation
-                        state.continuation = nil
-                        return pending
-                    }
-                    cont?.resume(throwing: CancellationError())
-                    return
-                }
-
-                do {
-                    try process.run()
-                    try? pipe.fileHandleForWriting.close()
-                } catch {
-                    readHandle.readabilityHandler = nil
-                    try? readHandle.close()
-                    try? pipe.fileHandleForWriting.close()
-                    let pending = stateMutex.withLock { state -> CheckedContinuation<HomebrewCommandResult, Error>? in
-                        let cont = state.continuation
-                        state.continuation = nil
-                        return cont
-                    }
-                    pending?.resume(throwing: error)
-                }
-            }
-        } onCancel: {
-            let pidToTerminate = stateMutex.withLock { state -> Int32? in
-                state.wasCancelled = true
-                return state.started ? process.processIdentifier : nil
-            }
-            if process.isRunning {
-                process.terminate()
-            }
-            if let pid = pidToTerminate, pid > 0 {
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4) {
-                    let stillWaiting = stateMutex.withLock { !$0.processTerminated || !$0.pipeClosed }
-                    guard stillWaiting else { return }
-                    _ = Darwin.kill(pid, SIGKILL)
-                    readHandle.readabilityHandler = nil
-                    try? readHandle.close()
-                    let pending = stateMutex.withLock { state -> CheckedContinuation<HomebrewCommandResult, Error>? in
-                        let cont = state.continuation
-                        state.continuation = nil
-                        return cont
-                    }
-                    pending?.resume(throwing: CancellationError())
-                }
-            } else {
-                readHandle.readabilityHandler = nil
-                try? readHandle.close()
-                let pending = stateMutex.withLock { state -> CheckedContinuation<HomebrewCommandResult, Error>? in
-                    let cont = state.continuation
-                    state.continuation = nil
-                    return cont
-                }
-                pending?.resume(throwing: CancellationError())
-            }
-        }
+        let result = try await Shell.runStreaming(
+            executablePath: executablePath,
+            arguments: arguments,
+            environment: environment,
+            onOutputLine: onOutputLine
+        )
+        return HomebrewCommandResult(exitCode: result.exitCode, output: result.output)
     }
 }
 

@@ -128,26 +128,14 @@ public enum LocalCodeSigningManager {
 
     public static func isCurrentProcessSignedWithLocalCert() -> Bool {
         var selfCode: SecCode?
-        guard SecCodeCopySelf(SecCSFlags(), &selfCode) == errSecSuccess,
-              let selfCode else {
-            return false
-        }
         var staticCode: SecStaticCode?
-        guard SecCodeCopyStaticCode(selfCode, SecCSFlags(), &staticCode) == errSecSuccess,
-              let staticCode else {
+        guard SecCodeCopySelf(SecCSFlags(), &selfCode) == errSecSuccess, let selfCode,
+              SecCodeCopyStaticCode(selfCode, SecCSFlags(), &staticCode) == errSecSuccess, let staticCode,
+              let info = SecCodeHelper.signingInfo(for: staticCode),
+              let summary = info.certificateSubjectSummaries.first else {
             return false
         }
-        var rawInfo: CFDictionary?
-        let infoFlags = SecCSFlags(rawValue: kSecCSSigningInformation)
-        guard SecCodeCopySigningInformation(staticCode, infoFlags, &rawInfo) == errSecSuccess,
-              let info = rawInfo as? [String: Any],
-              let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate],
-              let leaf = certs.first,
-              let summary = SecCertificateCopySubjectSummary(leaf) as String? else {
-            return false
-        }
-        let recognizedNames = [certificateCommonName] + legacyCertificateCommonNames
-        return recognizedNames.contains(summary)
+        return ([certificateCommonName] + legacyCertificateCommonNames).contains(summary)
     }
 
     public static func hasLocalSigningCertificateCandidateInKeychain() -> Bool {

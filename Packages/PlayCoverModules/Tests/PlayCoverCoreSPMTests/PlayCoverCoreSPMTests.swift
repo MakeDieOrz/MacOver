@@ -2691,4 +2691,248 @@ struct PlayCoverCoreSPMTests {
         #expect(failOutcome == .failed(LocalCodeSigningError.codesignFailed("mock failure").localizedDescription))
         #expect(reexecPaths.count == 1)
     }
+
+    @Test
+    func zipMmapValidationAndSystemProxyPortFallback() throws {
+        func makeMinimalZip(name: String, method: UInt16, payload: Data, declaredUncomp: UInt32) -> Data {
+            let nameData = Data(name.utf8)
+            var out = Data()
+            ZipBinaryIO.appendLE(UInt32(0x0403_4B50), to: &out)
+            ZipBinaryIO.appendLE(UInt16(20), to: &out)
+            ZipBinaryIO.appendLE(UInt16(0), to: &out)
+            ZipBinaryIO.appendLE(method, to: &out)
+            ZipBinaryIO.appendLE(UInt16(0), to: &out)
+            ZipBinaryIO.appendLE(UInt16(0), to: &out)
+            ZipBinaryIO.appendLE(UInt32(0), to: &out)
+            ZipBinaryIO.appendLE(UInt32(payload.count), to: &out)
+            ZipBinaryIO.appendLE(declaredUncomp, to: &out)
+            ZipBinaryIO.appendLE(UInt16(nameData.count), to: &out)
+            ZipBinaryIO.appendLE(UInt16(0), to: &out)
+            out.append(nameData)
+            out.append(payload)
+            let cdOff = UInt32(out.count)
+            ZipBinaryIO.appendLE(UInt32(0x0201_4B50), to: &out)
+            ZipBinaryIO.appendLE(UInt16(0x031E), to: &out)
+            ZipBinaryIO.appendLE(UInt16(20), to: &out)
+            ZipBinaryIO.appendLE(UInt16(0), to: &out)
+            ZipBinaryIO.appendLE(method, to: &out)
+            ZipBinaryIO.appendLE(UInt16(0), to: &out)
+            ZipBinaryIO.appendLE(UInt16(0), to: &out)
+            ZipBinaryIO.appendLE(UInt32(0), to: &out)
+            ZipBinaryIO.appendLE(UInt32(payload.count), to: &out)
+            ZipBinaryIO.appendLE(declaredUncomp, to: &out)
+            ZipBinaryIO.appendLE(UInt16(nameData.count), to: &out)
+            ZipBinaryIO.appendLE(UInt16(0), to: &out)
+            ZipBinaryIO.appendLE(UInt16(0), to: &out)
+            ZipBinaryIO.appendLE(UInt16(0), to: &out)
+            ZipBinaryIO.appendLE(UInt16(0), to: &out)
+            ZipBinaryIO.appendLE(UInt32(0), to: &out)
+            ZipBinaryIO.appendLE(UInt32(0), to: &out)
+            out.append(nameData)
+            let cdSize = UInt32(out.count) - cdOff
+            ZipBinaryIO.appendLE(UInt32(0x0605_4B50), to: &out)
+            ZipBinaryIO.appendLE(UInt16(0), to: &out)
+            ZipBinaryIO.appendLE(UInt16(0), to: &out)
+            ZipBinaryIO.appendLE(UInt16(1), to: &out)
+            ZipBinaryIO.appendLE(UInt16(1), to: &out)
+            ZipBinaryIO.appendLE(cdSize, to: &out)
+            ZipBinaryIO.appendLE(cdOff, to: &out)
+            ZipBinaryIO.appendLE(UInt16(0), to: &out)
+            return out
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zip-audit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let raw = Data(repeating: 0x41, count: 256)
+        let compressed = try #require(ZipBinaryIO.deflateRaw(raw, requireSmaller: false))
+        let truncatedZipURL = tmpDir.appendingPathComponent("truncated-deflate.zip")
+        try makeMinimalZip(
+            name: "a.txt",
+            method: 8,
+            payload: compressed.dropLast(2),
+            declaredUncomp: UInt32(raw.count)
+        ).write(to: truncatedZipURL)
+        #expect(throws: ZipArchiveError.self) {
+            let reader = try ZipArchiveReader(url: truncatedZipURL, enableMmap: true)
+            let entries = try reader.readCentralDirectory()
+            _ = try reader.extractData(for: entries[0], maxBytes: 1024, verifyCRC32: false)
+        }
+
+        let sizeMismatchURL = tmpDir.appendingPathComponent("size-mismatch.zip")
+        try makeMinimalZip(
+            name: "a.txt",
+            method: 8,
+            payload: compressed,
+            declaredUncomp: UInt32(raw.count + 16)
+        ).write(to: sizeMismatchURL)
+        #expect(throws: ZipArchiveError.self) {
+            let reader = try ZipArchiveReader(url: sizeMismatchURL, enableMmap: true)
+            let entries = try reader.readCentralDirectory()
+            _ = try reader.extractData(for: entries[0], maxBytes: 1024, verifyCRC32: false)
+        }
+
+        // SystemProxyConfig with requirePort: true skips portless HTTPS proxy and falls back to HTTP
+        let settings: [String: Any] = [
+            kCFNetworkProxiesHTTPSEnable as String: 1,
+            kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
+            kCFNetworkProxiesHTTPSPort as String: 0,
+            kCFNetworkProxiesHTTPEnable as String: 1,
+            kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
+            kCFNetworkProxiesHTTPPort as String: 7890
+        ]
+        let proxy = SystemProxyConfig.preferredUpstreamProxy(from: settings, requirePort: true)
+        #expect(proxy?.host == "127.0.0.1")
+        #expect(proxy?.port == 7890)
+        #expect(proxy?.isSOCKS == false)
+    }
+
+    @Test
+    func round2CorePrimitivesZipJSONHostIPSwapAndCancelledShell() async throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("CorePrimitives-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        // 1. deflateRaw(requireSmaller: false) works on tiny incompressible inputs
+        let tiny = Data([1, 2, 3, 4])
+        let deflated = try #require(ZipBinaryIO.deflateRaw(tiny, requireSmaller: false))
+        #expect(!deflated.isEmpty)
+        #expect(ZipBinaryIO.deflateRaw(tiny, requireSmaller: true) == nil)
+
+        // 2. ZipArchiveReader on directory reports EISDIR deterministically
+        do {
+            _ = try ZipArchiveReader(url: tmpDir)
+            Issue.record("Expected ZipArchiveReader to fail on directory")
+        } catch let ZipArchiveError.ioError(code) {
+            #expect(code == EISDIR)
+        }
+
+        // 3. ZipArchiveWriter + ZipArchiveReader (enableMmap: false) round-trip + CRC mismatch detection
+        let payload = Data("Round2 chunked ZIP verification payload!".utf8)
+        let payloadCRC = ZipBinaryIO.crc32(payload)
+        let zipURL = tmpDir.appendingPathComponent("roundtrip.zip")
+        let fd = Darwin.open(zipURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o644)
+        #expect(fd >= 0)
+        do {
+            defer { if fd >= 0 { _ = Darwin.close(fd) } }
+            let writer = ZipArchiveWriter(fd: fd)
+            let pathData = Data("dir/hello.txt".utf8)
+            var record = ZipCentralRecord(
+                compressionMethod: 0,
+                crc32: payloadCRC,
+                compressedSize: UInt64(payload.count),
+                uncompressedSize: UInt64(payload.count),
+                localHeaderOffset: 0,
+                externalAttributes: 0o100644 << 16,
+                pathData: pathData
+            )
+            let localOffset = try writer.writeLocalHeader(for: record)
+            record = ZipCentralRecord(
+                compressionMethod: 0,
+                crc32: payloadCRC,
+                compressedSize: UInt64(payload.count),
+                uncompressedSize: UInt64(payload.count),
+                localHeaderOffset: localOffset,
+                externalAttributes: 0o100644 << 16,
+                pathData: pathData
+            )
+            try writer.write(payload)
+            writer.appendRecord(record)
+            try writer.finish()
+            try writer.flush()
+        }
+
+        let reader = try ZipArchiveReader(url: zipURL, enableMmap: false)
+        let entries = try reader.readCentralDirectory()
+        #expect(entries.count == 1)
+        let extracted = try reader.extractData(for: entries[0], maxBytes: 4096, verifyCRC32: true)
+        #expect(extracted == payload)
+
+        var badCRCBytes = try Data(contentsOf: zipURL)
+        let payloadRange = try #require(badCRCBytes.range(of: payload))
+        badCRCBytes[payloadRange.lowerBound] ^= 0xFF
+        let badCRCURL = tmpDir.appendingPathComponent("badcrc.zip")
+        try badCRCBytes.write(to: badCRCURL)
+        let badReader = try ZipArchiveReader(url: badCRCURL, enableMmap: false)
+        let badEntries = try badReader.readCentralDirectory()
+        #expect(throws: ZipArchiveError.self) {
+            _ = try badReader.extractData(for: badEntries[0], maxBytes: 4096, verifyCRC32: true)
+        }
+
+        // 4. PlayCoverJSONValue Foundation Bool vs NSNumber int/double disambiguation
+        let rawObj: [String: Any] = ["flag": true, "intVal": 42, "dblVal": 3.5, "list": ["a", 1]]
+        let jsonVal = PlayCoverJSONValue.fromFoundation(rawObj)
+        #expect(jsonVal["flag"] == .bool(true))
+        #expect(jsonVal["intVal"] == .int(42))
+        #expect(jsonVal["dblVal"] == .double(3.5))
+        let rtData = try JSONEncoder().encode(jsonVal)
+        let decodedJSON = try JSONDecoder().decode(PlayCoverJSONValue.self, from: rtData)
+        #expect(decodedJSON["flag"] == .bool(true))
+        #expect(decodedJSON["intVal"]?.intValue == 42)
+
+        // 5. POSIXFileIO no-follow symlink rejection + maxBytes + AtomicDirectorySwap
+        let regularFile = tmpDir.appendingPathComponent("reg.txt")
+        let targetPayload = Data("0123456789".utf8)
+        try POSIXFileIO.writeFileAtomicallyNoFollow(data: targetPayload, to: regularFile, permissions: 0o600)
+        #expect(try POSIXFileIO.readRegularFileNoFollow(at: regularFile) == targetPayload)
+        #expect(throws: POSIXError.self) {
+            _ = try POSIXFileIO.readRegularFileNoFollow(at: regularFile, maxBytes: 4)
+        }
+        let linkFile = tmpDir.appendingPathComponent("reg.link")
+        try fm.createSymbolicLink(at: linkFile, withDestinationURL: regularFile)
+        #expect(throws: POSIXError.self) {
+            _ = try POSIXFileIO.readRegularFileNoFollow(at: linkFile)
+        }
+        let staged = tmpDir.appendingPathComponent("staged.txt")
+        try Data("new".utf8).write(to: staged)
+        try AtomicDirectorySwap.swapFileOrDirectory(tempURL: staged, into: regularFile, permissions: 0o600)
+        #expect(try POSIXFileIO.readRegularFileNoFollow(at: regularFile) == Data("new".utf8))
+
+        // 6. HostIPClassifier categories & edge cases
+        #expect(HostIPClassifier.classify("localhost") == .loopback)
+        #expect(HostIPClassifier.classify("127.0.0.1") == .loopback)
+        #expect(HostIPClassifier.classify("[::1]") == .loopback)
+        #expect(HostIPClassifier.classify("[fe80::1%en0]") == .linkLocal)
+        #expect(HostIPClassifier.classify("100.64.0.1") == .cgnat)
+        #expect(HostIPClassifier.classify("::ffff:192.168.1.5") == .privateLAN)
+        #expect(HostIPClassifier.classify("1.1.1.1") == .publicRoute)
+        #expect(HostIPClassifier.classify("0x7f.0.0.1", allowInetAton: true) == .loopback)
+        #expect(HostIPClassifier.classify("0x7f.0.0.1", allowInetAton: false) == nil)
+
+        // 7. Cancelled Shell.runBounded & Shell.runStreaming return CancellationError promptly
+        let cancelledTask = Task {
+            try await Shell.runBounded(
+                executableURL: URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["5"],
+                timeoutSeconds: 30
+            )
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        cancelledTask.cancel()
+        do {
+            _ = try await cancelledTask.value
+            Issue.record("Expected CancellationError from cancelled Shell.runBounded")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        let cancelledStreamTask = Task {
+            try await Shell.runStreaming(
+                executablePath: "/bin/sleep",
+                arguments: ["5"],
+                environment: [:]
+            ) { _ in }
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        cancelledStreamTask.cancel()
+        do {
+            _ = try await cancelledStreamTask.value
+            Issue.record("Expected CancellationError from cancelled Shell.runStreaming")
+        } catch is CancellationError {
+            // Expected
+        }
+    }
 }

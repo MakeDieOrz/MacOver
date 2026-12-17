@@ -255,13 +255,6 @@ public enum MCCoverfileParser {
                 let value = tokens.dropFirst(3).joined(separator: " ")
                 instruction = .setting(domain: tokens[1], key: tokens[2], value: value)
 
-            case "RUN":
-                let trimmedCmd = restText.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmedCmd.isEmpty else {
-                    throw MCRuntimeError.invalidCoverfile(line: lineNum, message: "RUN command cannot be empty.")
-                }
-                instruction = .run(command: trimmedCmd)
-
             case "LABEL":
                 guard tokens.count >= 2 else {
                     throw MCRuntimeError.invalidCoverfile(

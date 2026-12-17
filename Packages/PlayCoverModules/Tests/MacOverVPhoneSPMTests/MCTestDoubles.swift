@@ -133,15 +133,15 @@ final class FakeDaemonClient: MCVPhoneDaemonControlling, @unchecked Sendable {
         return MCVPhoneHealthStatus(name: "vphoned", apiVersion: 1, status: healthy ? "ok" : "error")
     }
 
-    func health() async throws -> Bool {
-        lock.withLock { $0.healthy }
-    }
-
     func methodsList() async throws -> Set<String> {
         ["methods.list", "apps.list", "apps.install", "apps.launch", "apps.refresh", "processes.spawn"]
     }
 
-    func rpc(method: String, params: [String: MCJSONValue]?) async throws -> MCJSONValue {
+    func rpc(
+        method: String,
+        params: [String: MCJSONValue]?,
+        timeoutInterval: TimeInterval?
+    ) async throws -> MCJSONValue {
         let custom = lock.withLock { state -> MCJSONValue? in
             state.rpcCalls.append((method, params))
             return state.rpcResponses[method]
@@ -254,11 +254,7 @@ final class FakeDaemonClient: MCVPhoneDaemonControlling, @unchecked Sendable {
         lock.withLock { $0.installedCAs.append(text) }
     }
 
-    func listCAs() async throws -> MCJSONValue {
-        .array([])
-    }
-
-    func removeCA(sha256: String) async throws {}
+    func listCAs() async throws -> MCJSONValue { .array([]) }
 
     func syslog(seconds: Int) async throws -> String {
         "syslog sample (\(seconds)s)"

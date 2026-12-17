@@ -6,89 +6,10 @@
 import Compression
 import Darwin
 import Foundation
+import PlayCoverCore
 
 /// Strict Sendable JSON value used for vphoned HTTP/WS/VSOCK RPC payloads.
-public enum MCJSONValue: Codable, Equatable, Hashable, Sendable {
-    case string(String)
-    case integer(Int64)
-    case number(Double)
-    case bool(Bool)
-    case array([MCJSONValue])
-    case object([String: MCJSONValue])
-    case null
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        if container.decodeNil() {
-            self = .null
-        } else if let boolValue = try? container.decode(Bool.self) {
-            self = .bool(boolValue)
-        } else if let intValue = try? container.decode(Int64.self) {
-            self = .integer(intValue)
-        } else if let doubleValue = try? container.decode(Double.self) {
-            self = .number(doubleValue)
-        } else if let stringValue = try? container.decode(String.self) {
-            self = .string(stringValue)
-        } else if let arrayValue = try? container.decode([MCJSONValue].self) {
-            self = .array(arrayValue)
-        } else if let objectValue = try? container.decode([String: MCJSONValue].self) {
-            self = .object(objectValue)
-        } else {
-            throw DecodingError.dataCorruptedError(
-                in: container,
-                debugDescription: "Unsupported JSON value"
-            )
-        }
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        switch self {
-        case let .string(value):
-            try container.encode(value)
-        case let .integer(value):
-            try container.encode(value)
-        case let .number(value):
-            try container.encode(value)
-        case let .bool(value):
-            try container.encode(value)
-        case let .array(value):
-            try container.encode(value)
-        case let .object(value):
-            try container.encode(value)
-        case .null:
-            try container.encodeNil()
-        }
-    }
-
-    public var stringValue: String? {
-        if case let .string(value) = self { return value }
-        return nil
-    }
-
-    public var intValue: Int? {
-        switch self {
-        case let .integer(value): return Int(value)
-        case let .number(value): return Int(value)
-        default: return nil
-        }
-    }
-
-    public var boolValue: Bool? {
-        if case let .bool(value) = self { return value }
-        return nil
-    }
-
-    public var objectValue: [String: MCJSONValue]? {
-        if case let .object(value) = self { return value }
-        return nil
-    }
-
-    public var arrayValue: [MCJSONValue]? {
-        if case let .array(value) = self { return value }
-        return nil
-    }
-}
+public typealias MCJSONValue = PlayCoverJSONValue
 
 public enum MCContainerExecutionMode: String, Codable, Equatable, Sendable {
     case headless
@@ -530,18 +451,6 @@ public struct MCVPhoneHealthStatus: Codable, Equatable, Sendable {
     }
 }
 
-public struct MCVPhoneRPCErrorDetail: Codable, Equatable, Sendable {
-    public let code: String
-    public let message: String
-    public let hint: String?
-
-    public init(code: String, message: String, hint: String? = nil) {
-        self.code = code
-        self.message = message
-        self.hint = hint
-    }
-}
-
 public struct MCVPhoneShellResult: Codable, Equatable, Sendable {
     public let output: String
     public let exitCode: Int32
@@ -697,27 +606,10 @@ public struct MCIPAMetadata: Equatable, Sendable {
 }
 
 public enum MCIPAInspector {
-    private struct ZipMiniEntry {
-        let path: String
-        let method: UInt16
-        let compSize: UInt64
-        let uncompSize: UInt64
-        let localOffset: UInt64
-    }
-
     public static func inspect(ipaURL: URL) -> MCIPAMetadata? {
-        let fd = Darwin.open(ipaURL.path, O_RDONLY | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        defer { _ = Darwin.close(fd) }
-
-        var st = stat()
-        guard Darwin.fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_size >= 22 else {
-            return nil
-        }
-        let fileSize = UInt64(st.st_size)
-        guard let entries = parseCD(fd: fd, fileSize: fileSize), !entries.isEmpty else {
+        guard let reader = try? ZipArchiveReader(url: ipaURL),
+              let entries = try? reader.readCentralDirectory(),
+              !entries.isEmpty else {
             return nil
         }
 
@@ -731,7 +623,9 @@ public enum MCIPAInspector {
             return nil
         }
 
-        guard let plistData = readZipEntryPayload(fd: fd, fileSize: fileSize, entry: plistEntry),
+        let maxPayloadBytes = 64 * 1024 * 1024
+        guard plistEntry.uncompressedSize > 0,
+              let plistData = try? reader.extractData(for: plistEntry, maxBytes: maxPayloadBytes),
               let rawPlist = try? PropertyListSerialization.propertyList(from: plistData, format: nil),
               let plist = rawPlist as? [String: Any],
               let bundleID = (plist["CFBundleIdentifier"] as? String)?
@@ -758,11 +652,11 @@ public enum MCIPAInspector {
             .first { !$0.isEmpty }
 
         let iconData = extractBestIconPNG(
-            fd: fd,
-            fileSize: fileSize,
+            reader: reader,
             appPrefix: appPrefix,
             entries: entries,
-            plist: plist
+            plist: plist,
+            maxBytes: maxPayloadBytes
         )
         return MCIPAMetadata(
             bundleIdentifier: bundleID,
@@ -773,11 +667,11 @@ public enum MCIPAInspector {
     }
 
     private static func extractBestIconPNG(
-        fd: Int32,
-        fileSize: UInt64,
+        reader: ZipArchiveReader,
         appPrefix: String,
-        entries: [ZipMiniEntry],
-        plist: [String: Any]
+        entries: [ZipEntry],
+        plist: [String: Any],
+        maxBytes: Int
     ) -> Data? {
         var preferredNames: [String] = []
         if let iconsDict = plist["CFBundleIcons"] as? [String: Any],
@@ -811,7 +705,9 @@ public enum MCIPAInspector {
             iconPriority(lhs.path) > iconPriority(rhs.path)
         }
         for candidate in sorted {
-            if let data = readZipEntryPayload(fd: fd, fileSize: fileSize, entry: candidate), !data.isEmpty {
+            if candidate.uncompressedSize > 0,
+               let data = try? reader.extractData(for: candidate, maxBytes: maxBytes),
+               !data.isEmpty {
                 return data
             }
         }
@@ -826,163 +722,5 @@ public enum MCIPAInspector {
         if lower.contains("60x60") || lower.contains("76x76") || lower.contains("1024") { score += 15 }
         if lower.contains("appicon") { score += 10 }
         return score
-    }
-
-    private static func preadData(fd: Int32, offset: UInt64, count: Int) -> Data? {
-        guard count > 0 else { return nil }
-        guard let baseOff = Int64(exactly: offset),
-              let endOff = Int64(exactly: offset + UInt64(count)),
-              endOff >= baseOff else {
-            return nil
-        }
-        var data = Data(count: count)
-        var done = 0
-        let ok = data.withUnsafeMutableBytes { raw -> Bool in
-            guard let base = raw.baseAddress else { return false }
-            while done < count {
-                let n = Darwin.pread(fd, base.advanced(by: done), count - done, off_t(baseOff + Int64(done)))
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    return false
-                }
-                if n == 0 { return false }
-                done += n
-            }
-            return true
-        }
-        return ok ? data : nil
-    }
-
-    private static func u16(_ d: Data, _ o: Int) -> UInt16 {
-        UInt16(d[o]) | (UInt16(d[o + 1]) << 8)
-    }
-
-    private static func u32(_ d: Data, _ o: Int) -> UInt32 {
-        UInt32(d[o]) | (UInt32(d[o + 1]) << 8) | (UInt32(d[o + 2]) << 16) | (UInt32(d[o + 3]) << 24)
-    }
-
-    private static func u64(_ d: Data, _ o: Int) -> UInt64 {
-        UInt64(u32(d, o)) | (UInt64(u32(d, o + 4)) << 32)
-    }
-
-    private static func parseCD(fd: Int32, fileSize: UInt64) -> [ZipMiniEntry]? {
-        let tailLen = Int(min(fileSize, 65_557))
-        let tailStart = fileSize - UInt64(tailLen)
-        guard tailLen >= 22, let tail = preadData(fd: fd, offset: tailStart, count: tailLen) else {
-            return nil
-        }
-        var eocdOff = -1
-        var cur = tailLen - 22
-        while cur >= 0 {
-            if u32(tail, cur) == 0x0605_4B50, cur + 22 + Int(u16(tail, cur + 20)) == tailLen {
-                eocdOff = cur
-                break
-            }
-            if cur == 0 { break }
-            cur -= 1
-        }
-        guard eocdOff >= 0 else { return nil }
-        var count = UInt64(u16(tail, eocdOff + 10))
-        var cdSize = UInt64(u32(tail, eocdOff + 12))
-        var cdOff = UInt64(u32(tail, eocdOff + 16))
-        let needsZip64 = count == 0xFFFF || cdSize == 0xFFFF_FFFF || cdOff == 0xFFFF_FFFF
-        let eocdAbsOff = tailStart + UInt64(eocdOff)
-        if needsZip64, eocdAbsOff >= 20 {
-            let locData: Data?
-            if eocdOff >= 20 {
-                locData = tail.subdata(in: (eocdOff - 20)..<eocdOff)
-            } else {
-                locData = preadData(fd: fd, offset: eocdAbsOff - 20, count: 20)
-            }
-            if let loc = locData, u32(loc, 0) == 0x0706_4B50 {
-                let z64Off = u64(loc, 8)
-                if let z64 = preadData(fd: fd, offset: z64Off, count: 56), u32(z64, 0) == 0x0606_4B50 {
-                    count = u64(z64, 32)
-                    cdSize = u64(z64, 40)
-                    cdOff = u64(z64, 48)
-                }
-            }
-        }
-        let (cdEnd, cdOverflow) = cdOff.addingReportingOverflow(cdSize)
-        guard !cdOverflow, cdEnd <= fileSize, cdSize <= 128 * 1024 * 1024,
-              let cd = preadData(fd: fd, offset: cdOff, count: Int(cdSize)) else {
-            return nil
-        }
-        var out: [ZipMiniEntry] = []
-        out.reserveCapacity(Int(min(count, 8192)))
-        var p = 0
-        while p + 46 <= cd.count {
-            guard u32(cd, p) == 0x0201_4B50 else { break }
-            let method = u16(cd, p + 10)
-            var comp = UInt64(u32(cd, p + 20))
-            var uncomp = UInt64(u32(cd, p + 24))
-            let nLen = Int(u16(cd, p + 28))
-            let xLen = Int(u16(cd, p + 30))
-            let cLen = Int(u16(cd, p + 32))
-            var lOff = UInt64(u32(cd, p + 42))
-            let nameStart = p + 46
-            let extraStart = nameStart + nLen
-            let next = extraStart + xLen + cLen
-            guard next <= cd.count else { break }
-            if comp == 0xFFFF_FFFF || uncomp == 0xFFFF_FFFF || lOff == 0xFFFF_FFFF {
-                var ep = extraStart
-                while ep + 4 <= extraStart + xLen {
-                    let tag = u16(cd, ep)
-                    let fsz = Int(u16(cd, ep + 2))
-                    if ep + 4 + fsz > extraStart + xLen { break }
-                    if tag == 0x0001 {
-                        var fp = ep + 4
-                        if uncomp == 0xFFFF_FFFF, fp + 8 <= ep + 4 + fsz { uncomp = u64(cd, fp); fp += 8 }
-                        if comp == 0xFFFF_FFFF, fp + 8 <= ep + 4 + fsz { comp = u64(cd, fp); fp += 8 }
-                        if lOff == 0xFFFF_FFFF, fp + 8 <= ep + 4 + fsz { lOff = u64(cd, fp) }
-                        break
-                    }
-                    ep += 4 + fsz
-                }
-            }
-            if let path = String(data: cd[nameStart..<extraStart], encoding: .utf8) {
-                out.append(ZipMiniEntry(
-                    path: path, method: method, compSize: comp, uncompSize: uncomp, localOffset: lOff
-                ))
-            }
-            p = next
-        }
-        return out
-    }
-
-    private static func readZipEntryPayload(fd: Int32, fileSize: UInt64, entry: ZipMiniEntry) -> Data? {
-        let maxBytes: UInt64 = 64 * 1024 * 1024
-        guard entry.uncompSize > 0, entry.uncompSize <= maxBytes, entry.compSize <= maxBytes,
-              let lfh = preadData(fd: fd, offset: entry.localOffset, count: 30),
-              u32(lfh, 0) == 0x0403_4B50 else {
-            return nil
-        }
-        let extraBytes = UInt64(30) + UInt64(u16(lfh, 26)) + UInt64(u16(lfh, 28))
-        let (dataStart, startOverflow) = entry.localOffset.addingReportingOverflow(extraBytes)
-        let (dataEnd, endOverflow) = dataStart.addingReportingOverflow(entry.compSize)
-        guard !startOverflow, !endOverflow, dataEnd <= fileSize,
-              let compData = preadData(fd: fd, offset: dataStart, count: Int(entry.compSize)) else {
-            return nil
-        }
-        if entry.method == 0 {
-            return compData
-        }
-        guard entry.method == 8 else { return nil }
-        let outLen = Int(entry.uncompSize)
-        var out = Data(count: outLen + 1)
-        let decoded = out.withUnsafeMutableBytes { dRaw -> Int in
-            compData.withUnsafeBytes { sRaw -> Int in
-                guard let dBase = dRaw.bindMemory(to: UInt8.self).baseAddress,
-                      let sBase = sRaw.bindMemory(to: UInt8.self).baseAddress else {
-                    return 0
-                }
-                return compression_decode_buffer(
-                    dBase, outLen + 1, sBase, compData.count, nil, COMPRESSION_ZLIB
-                )
-            }
-        }
-        guard decoded == outLen else { return nil }
-        out.count = outLen
-        return out
     }
 }

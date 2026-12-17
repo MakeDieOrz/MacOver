@@ -110,7 +110,7 @@ public enum MCPCLICommandExecutor {
     public static let maxArgumentCount = 64
 
     private static let compoundSubcommandRoots: Set<String> = [
-        "host", "bundle", "image", "checkpoint", "app"
+        "host", "bundle", "image", "checkpoint", "app", "local-sign"
     ]
 
     private static let readOnlyCommands: Set<String> = [
@@ -149,57 +149,50 @@ public enum MCPCLICommandExecutor {
         return result
     }
 
+    private static let confirmedRootCommands: Set<String> = ["rm", "exec", "cp", "build"]
+    private static let confirmedSubcommands: [String: Set<String>] = [
+        "bundle": ["use"],
+        "image": ["rm", "prune", "save", "load"],
+        "checkpoint": ["restore", "rm"],
+        "app": ["uninstall", "install"],
+        "local-sign": ["setup", "apply", "remove"]
+    ]
+    private static let readOnlySubcommands: [String: Set<String>] = [
+        "bundle": ["ls", "verify"],
+        "image": ["ls"],
+        "checkpoint": ["ls"],
+        "app": ["ls"],
+        "local-sign": ["status"]
+    ]
+    private static let longTimeoutRootCommands: Set<String> = ["build", "run", "start", "commit", "checkpoint", "cp"]
+    private static let longTimeoutSubcommands: [String: Set<String>] = [
+        "image": ["pull", "save", "load"],
+        "app": ["install", "refresh"]
+    ]
+
     public static func confirmationRequirement(for normalizedArgs: [String]) -> String? {
-        let tokens = positionalTokens(from: normalizedArgs)
-        guard let cmd = tokens.first else { return nil }
-        let sub = tokens.dropFirst().first
-        switch cmd {
-        case "rm", "exec", "cp", "build":
+        guard let (cmd, sub) = commandAndSubcommand(from: normalizedArgs) else { return nil }
+        if confirmedRootCommands.contains(cmd) {
             return cmd
-        case "bundle":
-            if sub == "use" {
-                return "bundle use"
-            }
-            return nil
-        case "image":
-            if sub == "rm" || sub == "prune" || sub == "save" || sub == "load" {
-                return "image \(sub ?? "")"
-            }
-            return nil
-        case "checkpoint":
-            if sub == "restore" || sub == "rm" {
-                return "checkpoint \(sub ?? "")"
-            }
-            return nil
-        case "app":
-            if sub == "uninstall" || sub == "install" {
-                return "app \(sub ?? "")"
-            }
-            return nil
-        default:
-            return nil
         }
+        if let sub, confirmedSubcommands[cmd]?.contains(sub) == true {
+            return "\(cmd) \(sub)"
+        }
+        return nil
     }
 
     public static func isMutatingCommand(_ normalizedArgs: [String]) -> Bool {
-        let tokens = positionalTokens(from: normalizedArgs)
-        guard let cmd = tokens.first else { return false }
+        guard let (cmd, sub) = commandAndSubcommand(from: normalizedArgs) else { return false }
         if readOnlyCommands.contains(cmd) {
             return false
         }
-        let sub = tokens.dropFirst().first
-        switch cmd {
-        case "bundle":
-            return !(sub == "ls" || sub == "verify")
-        case "image":
-            return !(sub == nil || sub == "ls")
-        case "checkpoint":
-            return sub != "ls"
-        case "app":
-            return sub != "ls"
-        default:
-            return true
+        if cmd == "image", sub == nil {
+            return false
         }
+        if let sub, readOnlySubcommands[cmd]?.contains(sub) == true {
+            return false
+        }
+        return true
     }
 
     public static func operationLabel(fromArguments arguments: [String: MCPJSONValue]) -> String? {
@@ -207,8 +200,7 @@ public enum MCPCLICommandExecutor {
         let rawStrings = rawValues.compactMap(\.stringValue)
         guard rawStrings.count == rawValues.count else { return nil }
         let normalized = normalizeArguments(rawStrings)
-        let tokens = positionalTokens(from: normalized)
-        guard let cmd = tokens.first else { return "help" }
+        guard let (cmd, sub) = commandAndSubcommand(from: normalized) else { return "help" }
         if cmd == "-h" || cmd == "--help" || cmd == "help" {
             return "help"
         }
@@ -216,9 +208,7 @@ public enum MCPCLICommandExecutor {
             return "version"
         }
         guard isSafeLabelToken(cmd) else { return nil }
-        if compoundSubcommandRoots.contains(cmd),
-           let sub = tokens.dropFirst().first,
-           isSafeLabelToken(sub) {
+        if compoundSubcommandRoots.contains(cmd), let sub, isSafeLabelToken(sub) {
             return "\(cmd) \(sub)"
         }
         return cmd
@@ -227,26 +217,28 @@ public enum MCPCLICommandExecutor {
     public static func recommendedTimeoutSeconds(forArguments arguments: [String: MCPJSONValue]) -> Double {
         guard let rawValues = arguments["args"]?.arrayValue else { return 120.0 }
         let rawStrings = rawValues.compactMap(\.stringValue)
-        let tokens = positionalTokens(from: normalizeArguments(rawStrings))
-        guard let cmd = tokens.first else { return 120.0 }
-        switch cmd {
-        case "build", "run", "start", "commit", "checkpoint", "cp":
+        guard let (cmd, sub) = commandAndSubcommand(from: normalizeArguments(rawStrings)) else { return 120.0 }
+        if longTimeoutRootCommands.contains(cmd) {
             return 300.0
-        case "image":
-            let sub = tokens.dropFirst().first
-            if sub == "pull" || sub == "save" || sub == "load" {
-                return 300.0
-            }
-            return 120.0
-        case "app":
-            let sub = tokens.dropFirst().first
-            if sub == "install" || sub == "refresh" {
-                return 300.0
-            }
-            return 120.0
-        default:
-            return 120.0
         }
+        if let sub, longTimeoutSubcommands[cmd]?.contains(sub) == true {
+            return 300.0
+        }
+        return 120.0
+    }
+
+    private static func commandAndSubcommand(from normalizedArgs: [String]) -> (cmd: String, sub: String?)? {
+        let tokens = positionalTokens(from: normalizedArgs)
+        guard let cmd = tokens.first else { return nil }
+        return (cmd, tokens.dropFirst().first)
+    }
+
+    private static func failureOutcome(_ message: String, exitCode: Int32 = 2) -> MCPCLICommandOutcome {
+        MCPCLICommandOutcome(
+            result: .text(message, isError: true),
+            exitCode: exitCode,
+            shouldReloadRuntime: false
+        )
     }
 
     public static func execute(
@@ -261,25 +253,14 @@ public enum MCPCLICommandExecutor {
         manager: MCContainerManager
     ) async -> MCPCLICommandOutcome {
         guard let rawArgs = parseValidatedArgs(from: arguments) else {
-            return MCPCLICommandOutcome(
-                result: .text(
-                    "Invalid 'args': expected array of up to \(maxArgumentCount) non-null strings.",
-                    isError: true
-                ),
-                exitCode: 2,
-                shouldReloadRuntime: false
-            )
+            return failureOutcome("Invalid 'args': expected array of up to \(maxArgumentCount) non-null strings.")
         }
 
         let requestedFormat: String
         if let rawFormatValue = arguments["format"] {
             guard let formatStr = rawFormatValue.stringValue?.lowercased(),
                   formatStr == "json" || formatStr == "table" else {
-                return MCPCLICommandOutcome(
-                    result: .text("Invalid 'format': expected 'json' or 'table'.", isError: true),
-                    exitCode: 2,
-                    shouldReloadRuntime: false
-                )
+                return failureOutcome("Invalid 'format': expected 'json' or 'table'.")
             }
             requestedFormat = formatStr
         } else {
@@ -289,31 +270,18 @@ public enum MCPCLICommandExecutor {
         let normalized = normalizeArguments(rawArgs)
         if let gatedOp = confirmationRequirement(for: normalized),
            arguments.bool("confirmed") != true {
-            return MCPCLICommandOutcome(
-                result: .text(
-                    "CLI operation '\(gatedOp)' requires explicit user confirmation. "
-                        + "Confirm with the user and retry with confirmed: true.",
-                    isError: true
-                ),
-                exitCode: 2,
-                shouldReloadRuntime: false
+            return failureOutcome(
+                "CLI operation '\(gatedOp)' requires explicit user confirmation. "
+                    + "Confirm with the user and retry with confirmed: true."
             )
         }
 
         if let pathError = validateHostPaths(in: normalized) {
-            return MCPCLICommandOutcome(
-                result: .text(pathError, isError: true),
-                exitCode: 2,
-                shouldReloadRuntime: false
-            )
+            return failureOutcome(pathError)
         }
 
         if Task.isCancelled {
-            return MCPCLICommandOutcome(
-                result: .text("CLI command cancelled.", isError: true),
-                exitCode: 130,
-                shouldReloadRuntime: false
-            )
+            return failureOutcome("CLI command cancelled.", exitCode: 130)
         }
 
         let effectiveArgs = buildEffectiveArgs(normalized, requestedFormat: requestedFormat)
@@ -338,11 +306,7 @@ public enum MCPCLICommandExecutor {
         }
 
         if Task.isCancelled && exitCode == 0 {
-            return MCPCLICommandOutcome(
-                result: .text("CLI command cancelled.", isError: true),
-                exitCode: 130,
-                shouldReloadRuntime: false
-            )
+            return failureOutcome("CLI command cancelled.", exitCode: 130)
         }
 
         let result = formatOutcome(exitCode: exitCode, stdout: stdoutBuffer.text, stderr: stderrBuffer.text)
@@ -350,7 +314,9 @@ public enum MCPCLICommandExecutor {
         return MCPCLICommandOutcome(result: result, exitCode: exitCode, shouldReloadRuntime: shouldReload)
     }
 
-    private static let pathFlagsWithValue: Set<String> = ["-o", "--output", "-i", "--input", "-f", "--file", "--ipa"]
+    private static let pathFlagsWithValue: Set<String> = [
+        "-o", "--output", "-i", "--input", "-f", "--file", "--ipa", "--app"
+    ]
     private static let sensitiveHomeSubpaths: [String] = [
         ".ssh", ".gnupg", ".aws", ".kube", ".docker",
         ".zshrc", ".bashrc", ".zprofile", ".bash_profile",
@@ -374,23 +340,47 @@ public enum MCPCLICommandExecutor {
         return nil
     }
 
+    private static func isStrictBundleVersionIdentifier(_ target: String) -> Bool {
+        guard !target.isEmpty,
+              target != ".",
+              target != "..",
+              !target.contains("/"),
+              !target.lowercased().hasSuffix(".bundle"),
+              let firstScalar = target.unicodeScalars.first else {
+            return false
+        }
+        let firstOK = (firstScalar.value >= 0x30 && firstScalar.value <= 0x39)
+            || (firstScalar.value >= 0x41 && firstScalar.value <= 0x5A)
+            || (firstScalar.value >= 0x61 && firstScalar.value <= 0x7A)
+        guard firstOK else { return false }
+        return target.unicodeScalars.allSatisfy { s in
+            (s.value >= 0x30 && s.value <= 0x39)
+                || (s.value >= 0x41 && s.value <= 0x5A)
+                || (s.value >= 0x61 && s.value <= 0x7A)
+                || s.value == 0x2E || s.value == 0x5F || s.value == 0x2D
+        }
+    }
+
     private static func validateBundleUsePath(in normalizedArgs: [String]) -> String? {
-        let tokens = positionalTokens(from: normalizedArgs).filter { !$0.hasPrefix("-") }
+        let tokens = positionalTokens(from: normalizedArgs)
         guard tokens.first == "bundle",
               tokens.dropFirst().first == "use",
               tokens.count >= 3 else {
             return nil
         }
         let target = tokens[2].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard target.contains("/") || target.lowercased().hasSuffix(".bundle") else {
-            return nil
-        }
-        guard !target.isEmpty, !target.contains("\0") else {
+        guard !target.isEmpty, !target.contains("\0"), target != ".", target != ".." else {
             return "Rejected invalid bundle path."
         }
         let expanded = (target as NSString).expandingTildeInPath
+        var cwdStat = Darwin.stat()
+        if expanded == target,
+           isStrictBundleVersionIdentifier(target),
+           Darwin.lstat(URL(fileURLWithPath: expanded).path, &cwdStat) != 0 {
+            return nil
+        }
         let rawURL = URL(fileURLWithPath: expanded)
-        if rawURL.pathComponents.contains("..") {
+        if expanded.split(separator: "/").contains("..") || rawURL.pathComponents.contains("..") {
             return "Rejected bundle path containing parent traversal ('..')."
         }
         var leafStat = Darwin.stat()
@@ -414,15 +404,29 @@ public enum MCPCLICommandExecutor {
         return nil
     }
 
+    private static func isContainerCopyPath(_ arg: String) -> Bool {
+        guard let colonIndex = arg.firstIndex(of: ":") else { return false }
+        let containerRef = arg[..<colonIndex]
+        let guestPath = arg[arg.index(after: colonIndex)...]
+        return !containerRef.isEmpty
+            && !containerRef.contains("/")
+            && containerRef != "."
+            && containerRef != ".."
+            && guestPath.hasPrefix("/")
+    }
+
     private static func extractHostPathArguments(from args: [String]) -> [String] {
+        let filtered = positionalTokens(from: args)
         var paths: [String] = []
         var positionals: [String] = []
+        var postDashTokens: [String] = []
         var index = 0
         let valueTakingOtherFlags: Set<String> = ["-t", "--tag", "-n", "--name", "--cpu", "--memory", "--disk",
-                                                 "--platform", "--device", "--format", "--seconds"]
-        while index < args.count {
-            let arg = args[index]
+                                                 "--platform", "--device", "--seconds"]
+        while index < filtered.count {
+            let arg = filtered[index]
             if arg == "--" {
+                postDashTokens = Array(filtered.dropFirst(index + 1))
                 break
             }
             if let eqIdx = arg.firstIndex(of: "="), arg.hasPrefix("--") {
@@ -434,8 +438,8 @@ public enum MCPCLICommandExecutor {
                 continue
             }
             if pathFlagsWithValue.contains(arg) {
-                if index + 1 < args.count {
-                    paths.append(args[index + 1])
+                if index + 1 < filtered.count {
+                    paths.append(filtered[index + 1])
                 }
                 index += 2
                 continue
@@ -450,18 +454,17 @@ public enum MCPCLICommandExecutor {
             index += 1
         }
 
-        if let cmd = positionals.first {
+        if let cmd = filtered.first {
             switch cmd {
             case "build":
-                if positionals.count >= 2, let contextDir = positionals.last {
-                    paths.append(contextDir)
-                }
+                paths.append(contentsOf: positionals.dropFirst())
+                paths.append(contentsOf: postDashTokens)
             case "app":
-                if positionals.dropFirst().first == "install", positionals.count >= 4 {
-                    paths.append(positionals[3])
+                if filtered.dropFirst().first == "install", filtered.count >= 4 {
+                    paths.append(filtered[3])
                 }
             case "cp":
-                for arg in positionals.dropFirst() where !arg.contains(":") {
+                for arg in filtered.dropFirst() where !isContainerCopyPath(arg) {
                     paths.append(arg)
                 }
             default:
@@ -478,7 +481,7 @@ public enum MCPCLICommandExecutor {
         }
         let expanded = (trimmed as NSString).expandingTildeInPath
         let rawURL = URL(fileURLWithPath: expanded)
-        if rawURL.pathComponents.contains("..") {
+        if expanded.split(separator: "/").contains("..") || rawURL.pathComponents.contains("..") {
             return "Rejected host path containing parent traversal ('..'): '\(rawURL.lastPathComponent)'."
         }
         var leafStat = Darwin.stat()
@@ -500,19 +503,24 @@ public enum MCPCLICommandExecutor {
             return "Rejected host path outside user home or temporary directory: '\(rawURL.lastPathComponent)'."
         }
 
+        let lowerCanonical = canonical.lowercased()
+        let lowerHomeRoot = homeRoot.lowercased()
         let protectedBundles = [
             MCPAgentPluginExporter.canonicalPathForContainment(Bundle.main.bundleURL),
             "/Applications/MacOver.app"
         ]
-        for bundlePath in protectedBundles where MCPAgentPluginExporter.isSameOrInside(canonical, parent: bundlePath)
-            || MCPAgentPluginExporter.isSameOrInside(bundlePath, parent: canonical) {
-            return "Rejected host path targeting MacOver.app bundle: '\(rawURL.lastPathComponent)'."
+        for bundlePath in protectedBundles {
+            let lowerBundle = bundlePath.lowercased()
+            if MCPAgentPluginExporter.isSameOrInside(lowerCanonical, parent: lowerBundle)
+                || MCPAgentPluginExporter.isSameOrInside(lowerBundle, parent: lowerCanonical) {
+                return "Rejected host path targeting MacOver.app bundle: '\(rawURL.lastPathComponent)'."
+            }
         }
 
         for sub in sensitiveHomeSubpaths {
-            let sensitivePath = homeRoot + "/" + sub
-            if MCPAgentPluginExporter.isSameOrInside(canonical, parent: sensitivePath)
-                || MCPAgentPluginExporter.isSameOrInside(sensitivePath, parent: canonical) {
+            let sensitivePath = lowerHomeRoot + "/" + sub.lowercased()
+            if MCPAgentPluginExporter.isSameOrInside(lowerCanonical, parent: sensitivePath)
+                || MCPAgentPluginExporter.isSameOrInside(sensitivePath, parent: lowerCanonical) {
                 return "Rejected sensitive host path: '\(rawURL.lastPathComponent)'."
             }
         }

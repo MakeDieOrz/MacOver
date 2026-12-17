@@ -1,5 +1,6 @@
 import Compression
 import Foundation
+import zlib
 
 public struct DecodedHTTPBody: Equatable, Sendable {
     public let data: Data
@@ -59,7 +60,7 @@ public enum HTTPBodyDecoder {
 
         if encodings.isEmpty {
             if hasGzipMagic(rawData),
-               let result = decompressGzip(rawData, maxOutputBytes: budget) {
+               let result = decompressZlib(rawData, windowBits: 16 + MAX_WBITS, maxOutputBytes: budget) {
                 return DecodedHTTPBody(
                     data: result.data,
                     appliedEncodings: ["gzip"],
@@ -78,19 +79,12 @@ public enum HTTPBodyDecoder {
             let decompressed: (data: Data, truncated: Bool)?
             switch encoding {
             case "gzip", "x-gzip":
-                decompressed = decompressGzip(current, maxOutputBytes: budget)
+                decompressed = decompressZlib(current, windowBits: 16 + MAX_WBITS, maxOutputBytes: budget)
             case "deflate":
-                decompressed = decompressDeflate(current, maxOutputBytes: budget)
+                decompressed = decompressZlib(current, windowBits: MAX_WBITS, maxOutputBytes: budget)
+                    ?? decompressZlib(current, windowBits: -MAX_WBITS, maxOutputBytes: budget)
             case "br":
-                if let streamOut = decompressStream(
-                    current,
-                    algorithm: COMPRESSION_BROTLI,
-                    maxOutputBytes: budget
-                ), streamOut.ended || !streamOut.data.isEmpty {
-                    decompressed = (streamOut.data, streamOut.truncated)
-                } else {
-                    decompressed = nil
-                }
+                decompressed = decompressBrotli(current, maxOutputBytes: budget)
             default:
                 decompressed = nil
             }
@@ -186,186 +180,112 @@ public enum HTTPBodyDecoder {
     }
 
     private static func hasGzipMagic(_ data: Data) -> Bool {
-        data.count >= 10 &&
+        data.count >= 3 &&
             data[data.startIndex] == 0x1F &&
             data[data.startIndex + 1] == 0x8B &&
             data[data.startIndex + 2] == 0x08
     }
 
-    private static func gzipHeaderPayloadOffset(in bytes: Data, startingAt start: Int) -> Int? {
-        let base = bytes.startIndex
-        let total = bytes.count
-        guard start + 10 <= total else { return nil }
-        guard bytes[base + start] == 0x1F,
-              bytes[base + start + 1] == 0x8B,
-              bytes[base + start + 2] == 0x08 else {
-            return nil
-        }
-        let flg = bytes[base + start + 3]
-        var pos = start + 10
-        if (flg & 0x04) != 0 {
-            guard pos + 2 <= total else { return nil }
-            let extraLen = Int(bytes[base + pos]) | (Int(bytes[base + pos + 1]) << 8)
-            pos += 2 + extraLen
-            guard pos <= total else { return nil }
-        }
-        if (flg & 0x08) != 0 {
-            guard let nulIdx = bytes[(base + pos)...].firstIndex(of: 0) else { return nil }
-            pos = (nulIdx - base) + 1
-        }
-        if (flg & 0x10) != 0 {
-            guard let nulIdx = bytes[(base + pos)...].firstIndex(of: 0) else { return nil }
-            pos = (nulIdx - base) + 1
-        }
-        if (flg & 0x02) != 0 {
-            guard pos + 2 <= total else { return nil }
-            pos += 2
-        }
-        return pos <= total ? pos : nil
-    }
-
-    private static func decompressGzip(
+    private static func decompressZlib(
         _ input: Data,
+        windowBits: Int32,
         maxOutputBytes: Int
     ) -> (data: Data, truncated: Bool)? {
-        var offset = 0
-        var output = Data()
-        var anyMemberEnded = false
-        var truncated = false
-
-        while offset + 10 <= input.count {
-            guard let payloadOffset = gzipHeaderPayloadOffset(in: input, startingAt: offset) else {
-                if output.isEmpty && !anyMemberEnded {
-                    return nil
-                }
-                break
-            }
-            let remainingBudget = maxOutputBytes - output.count
-            if remainingBudget <= 0 {
-                truncated = true
-                break
-            }
-            guard let member = decompressStream(
-                input,
-                startOffset: payloadOffset,
-                algorithm: COMPRESSION_ZLIB,
-                maxOutputBytes: remainingBudget
-            ) else {
-                if output.isEmpty && !anyMemberEnded {
-                    return nil
-                }
-                truncated = true
-                break
-            }
-            output.append(member.data)
-            if member.ended {
-                anyMemberEnded = true
-            }
-            if member.truncated {
-                truncated = true
-                break
-            }
-            if !member.ended {
-                truncated = true
-                break
-            }
-            let nextOffset = payloadOffset + member.consumed + 8
-            if nextOffset >= input.count {
-                break
-            }
-            offset = nextOffset
-        }
-
-        if output.isEmpty && !anyMemberEnded {
-            return nil
-        }
-        return (output, truncated)
-    }
-
-    private static func decompressDeflate(
-        _ input: Data,
-        maxOutputBytes: Int
-    ) -> (data: Data, truncated: Bool)? {
-        if input.count >= 2 {
-            let base = input.startIndex
-            let cmf = input[base]
-            let flg = input[base + 1]
-            let validMethod = (cmf & 0x0F) == 8 && (cmf >> 4) <= 7
-            let validCheck = ((UInt16(cmf) << 8) | UInt16(flg)) % 31 == 0
-            if validMethod && validCheck {
-                let payloadOffset = ((flg & 0x20) != 0) ? 6 : 2
-                if payloadOffset < input.count,
-                   let zlibOut = decompressStream(
-                       input,
-                       startOffset: payloadOffset,
-                       algorithm: COMPRESSION_ZLIB,
-                       maxOutputBytes: maxOutputBytes
-                   ),
-                   zlibOut.ended || !zlibOut.data.isEmpty {
-                    return (zlibOut.data, zlibOut.truncated)
-                }
-            }
-        }
-        guard let rawOut = decompressStream(
-            input,
-            startOffset: 0,
-            algorithm: COMPRESSION_ZLIB,
-            maxOutputBytes: maxOutputBytes
-        ), rawOut.ended || !rawOut.data.isEmpty else {
-            return nil
-        }
-        return (rawOut.data, rawOut.truncated)
-    }
-
-    private static func decompressStream(
-        _ input: Data,
-        startOffset: Int = 0,
-        algorithm: compression_algorithm,
-        maxOutputBytes: Int
-    ) -> (data: Data, consumed: Int, ended: Bool, truncated: Bool)? {
-        guard startOffset >= 0, startOffset < input.count else { return nil }
-        return input.withUnsafeBytes { rawBuf -> (Data, Int, Bool, Bool)? in
-            guard let rawBase = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
+        guard !input.isEmpty else { return nil }
+        return input.withUnsafeBytes { rawBuf -> (Data, Bool)? in
+            guard let base = rawBuf.bindMemory(to: Bytef.self).baseAddress else { return nil }
+            var stream = z_stream()
+            stream.next_in = UnsafeMutablePointer(mutating: base)
+            stream.avail_in = uInt(min(rawBuf.count, Int(uInt.max)))
+            guard inflateInit2_(&stream, windowBits, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
                 return nil
             }
-            let srcCount = rawBuf.count - startOffset
-            let baseAddr = rawBase.advanced(by: startOffset)
+            defer { inflateEnd(&stream) }
+
+            let chunkSize = 65_536
+            let dstBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+            defer { dstBuf.deallocate() }
+
+            var output = Data()
+            var endedAny = false
+            var truncated = false
+            let allowMultiMember = windowBits > MAX_WBITS
+
+            while true {
+                stream.next_out = dstBuf
+                stream.avail_out = uInt(chunkSize)
+                let rc = inflate(&stream, Z_NO_FLUSH)
+                let produced = chunkSize - Int(stream.avail_out)
+                if produced > 0 {
+                    let remaining = max(0, maxOutputBytes - output.count)
+                    if produced > remaining {
+                        if remaining > 0 {
+                            output.append(dstBuf, count: remaining)
+                        }
+                        truncated = true
+                        break
+                    }
+                    output.append(dstBuf, count: produced)
+                }
+                if rc == Z_STREAM_END {
+                    endedAny = true
+                    if !allowMultiMember || stream.avail_in == 0 {
+                        break
+                    }
+                    guard inflateReset(&stream) == Z_OK else {
+                        truncated = true
+                        break
+                    }
+                } else if rc == Z_OK || rc == Z_BUF_ERROR {
+                    if produced == 0 && stream.avail_in == 0 {
+                        truncated = true
+                        break
+                    }
+                } else {
+                    if !endedAny && output.isEmpty {
+                        return nil
+                    }
+                    truncated = true
+                    break
+                }
+            }
+            if output.isEmpty && !endedAny {
+                return nil
+            }
+            return (output, truncated)
+        }
+    }
+
+    private static func decompressBrotli(_ input: Data, maxOutputBytes: Int) -> (data: Data, truncated: Bool)? {
+        guard !input.isEmpty else { return nil }
+        return input.withUnsafeBytes { rawBuf -> (Data, Bool)? in
+            guard let baseAddr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
             let scratchSize = 65_536
             let dstBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: scratchSize)
             defer { dstBuf.deallocate() }
 
             var stream = compression_stream(
-                dst_ptr: dstBuf,
-                dst_size: scratchSize,
-                src_ptr: baseAddr,
-                src_size: srcCount,
-                state: nil
+                dst_ptr: dstBuf, dst_size: scratchSize, src_ptr: baseAddr, src_size: rawBuf.count, state: nil
             )
-            let initStatus = compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, algorithm)
-            guard initStatus == COMPRESSION_STATUS_OK else {
-                return nil
-            }
+            guard compression_stream_init(
+                &stream, COMPRESSION_STREAM_DECODE, COMPRESSION_BROTLI
+            ) == COMPRESSION_STATUS_OK else { return nil }
             defer { compression_stream_destroy(&stream) }
-
             stream.src_ptr = baseAddr
-            stream.src_size = srcCount
+            stream.src_size = rawBuf.count
 
             var output = Data()
             var ended = false
             var truncated = false
-            let flags = Int32(COMPRESSION_STREAM_FINALIZE.rawValue)
-
             while true {
                 stream.dst_ptr = dstBuf
                 stream.dst_size = scratchSize
-                let status = compression_stream_process(&stream, flags)
+                let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
                 let produced = scratchSize - stream.dst_size
                 if produced > 0 {
                     let remaining = maxOutputBytes - output.count
                     if produced >= remaining {
-                        if remaining > 0 {
-                            output.append(dstBuf, count: remaining)
-                        }
+                        if remaining > 0 { output.append(dstBuf, count: remaining) }
                         if status != COMPRESSION_STATUS_END || produced > remaining {
                             truncated = true
                         } else {
@@ -375,26 +295,17 @@ public enum HTTPBodyDecoder {
                     }
                     output.append(dstBuf, count: produced)
                 }
-
                 if status == COMPRESSION_STATUS_END {
                     ended = true
                     break
                 } else if status == COMPRESSION_STATUS_ERROR {
-                    if output.isEmpty {
-                        return nil
-                    }
-                    truncated = true
-                    break
+                    return output.isEmpty ? nil : (output, true)
                 } else if produced == 0 && stream.src_size == 0 {
-                    if !output.isEmpty {
-                        truncated = true
-                    }
+                    if !output.isEmpty { truncated = true }
                     break
                 }
             }
-
-            let consumed = srcCount - stream.src_size
-            return (output, consumed, ended, truncated)
+            return (ended || !output.isEmpty) ? (output, truncated) : nil
         }
     }
 

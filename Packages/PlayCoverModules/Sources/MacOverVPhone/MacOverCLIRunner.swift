@@ -244,29 +244,16 @@ public enum MacOverCLIRunner {
             var spec: String?
             var tag: String?
             var device = "iPhone17,3"
-            var index = 0
-            while index < rest.count {
-                switch rest[index] {
+            var cursor = CLIArgCursor(rest)
+            while let arg = cursor.next() {
+                switch arg {
                 case "--tag", "-t":
-                    index += 1
-                    guard index < rest.count else { throw MCRuntimeError.invalidArguments("Missing value for --tag") }
-                    tag = rest[index]
+                    tag = try cursor.requireValue(for: "--tag")
                 case "--device":
-                    index += 1
-                    guard index < rest.count else {
-                        throw MCRuntimeError.invalidArguments("Missing value for --device")
-                    }
-                    device = rest[index]
+                    device = try cursor.requireValue(for: "--device")
                 default:
-                    if rest[index].hasPrefix("-") {
-                        throw MCRuntimeError.invalidArguments("Unknown flag '\(rest[index])'")
-                    }
-                    guard spec == nil else {
-                        throw MCRuntimeError.invalidArguments("Unexpected extra argument '\(rest[index])'")
-                    }
-                    spec = rest[index]
+                    try CLIArgCursor.assignPositional(arg, into: &spec)
                 }
-                index += 1
             }
             guard let spec else {
                 throw MCRuntimeError.invalidArguments(
@@ -274,9 +261,7 @@ public enum MacOverCLIRunner {
                 )
             }
             let image = try await manager.pullImage(spec: spec, tag: tag, deviceModel: device)
-            if format == .json {
-                try printJSON(image, to: streams)
-            } else {
+            try emitOutput(image, format: format, to: streams) {
                 streams.writeStdout("\(image.shortID)\n")
             }
             return 0
@@ -285,9 +270,7 @@ public enum MacOverCLIRunner {
                 throw MCRuntimeError.invalidArguments("Usage: macover image tag <source> <target>")
             }
             let image = try manager.tagImage(source: rest[0], target: rest[1])
-            if format == .json {
-                try printJSON(image, to: streams)
-            } else {
+            try emitOutput(image, format: format, to: streams) {
                 streams.writeStdout("Tagged \(image.shortID) as \(rest[1])\n")
             }
             return 0
@@ -295,25 +278,16 @@ public enum MacOverCLIRunner {
             var ref: String?
             var outputPath: String?
             var maxCompression = false
-            var index = 0
-            while index < rest.count {
-                switch rest[index] {
+            var cursor = CLIArgCursor(rest)
+            while let arg = cursor.next() {
+                switch arg {
                 case "-o", "--output":
-                    index += 1
-                    guard index < rest.count else { throw MCRuntimeError.invalidArguments("Missing value for -o") }
-                    outputPath = rest[index]
+                    outputPath = try cursor.requireValue(for: "-o")
                 case "--max":
                     maxCompression = true
                 default:
-                    if rest[index].hasPrefix("-") {
-                        throw MCRuntimeError.invalidArguments("Unknown flag '\(rest[index])'")
-                    }
-                    guard ref == nil else {
-                        throw MCRuntimeError.invalidArguments("Unexpected extra argument '\(rest[index])'")
-                    }
-                    ref = rest[index]
+                    try CLIArgCursor.assignPositional(arg, into: &ref)
                 }
-                index += 1
             }
             guard let ref, let outputPath else {
                 throw MCRuntimeError.invalidArguments("Usage: macover image save <image> -o <file.tzst> [--max]")
@@ -325,21 +299,16 @@ public enum MacOverCLIRunner {
         case "load":
             var inputPath: String?
             var tag = "imported:latest"
-            var index = 0
-            while index < rest.count {
-                switch rest[index] {
+            var cursor = CLIArgCursor(rest)
+            while let arg = cursor.next() {
+                switch arg {
                 case "-i", "--input":
-                    index += 1
-                    guard index < rest.count else { throw MCRuntimeError.invalidArguments("Missing value for -i") }
-                    inputPath = rest[index]
+                    inputPath = try cursor.requireValue(for: "-i")
                 case "-t", "--tag":
-                    index += 1
-                    guard index < rest.count else { throw MCRuntimeError.invalidArguments("Missing value for -t") }
-                    tag = rest[index]
+                    tag = try cursor.requireValue(for: "-t")
                 default:
-                    throw MCRuntimeError.invalidArguments("Unknown flag '\(rest[index])'")
+                    throw MCRuntimeError.invalidArguments("Unknown flag '\(arg)'")
                 }
-                index += 1
             }
             guard let inputPath else {
                 throw MCRuntimeError.invalidArguments("Usage: macover image load -i <archive.tzst> [-t <name:tag>]")
@@ -394,29 +363,18 @@ public enum MacOverCLIRunner {
         var noCache = false
         var contextPath: String?
 
-        var index = 0
-        while index < args.count {
-            switch args[index] {
+        var cursor = CLIArgCursor(args)
+        while let arg = cursor.next() {
+            switch arg {
             case "-t", "--tag":
-                index += 1
-                guard index < args.count else { throw MCRuntimeError.invalidArguments("Missing value for -t") }
-                tag = args[index]
+                tag = try cursor.requireValue(for: "-t")
             case "-f", "--file":
-                index += 1
-                guard index < args.count else { throw MCRuntimeError.invalidArguments("Missing value for -f") }
-                coverfilePath = args[index]
+                coverfilePath = try cursor.requireValue(for: "-f")
             case "--no-cache":
                 noCache = true
             default:
-                if args[index].hasPrefix("-") {
-                    throw MCRuntimeError.invalidArguments("Unknown flag '\(args[index])'")
-                }
-                guard contextPath == nil else {
-                    throw MCRuntimeError.invalidArguments("Unexpected extra argument '\(args[index])'")
-                }
-                contextPath = args[index]
+                try CLIArgCursor.assignPositional(arg, into: &contextPath)
             }
-            index += 1
         }
 
         guard let tag, let contextPath else {
@@ -444,9 +402,7 @@ public enum MacOverCLIRunner {
                 streams.writeStdout("[\(event.stepIndex)/\(event.totalSteps)] \(event.instruction)\(cacheMarker)\n")
             }
         }
-        if format == .json {
-            try printJSON(image, to: streams)
-        } else {
+        try emitOutput(image, format: format, to: streams) {
             streams.writeStdout("Built image \(image.shortID) (\(image.references.joined(separator: ", ")))\n")
         }
         return 0
@@ -460,9 +416,7 @@ public enum MacOverCLIRunner {
     ) async throws -> Int32 {
         let parsed = try parseContainerCreationArgs(args, allowRunFlags: false)
         let container = try await manager.createContainer(options: parsed.createOptions)
-        if format == .json {
-            try printJSON(container, to: streams)
-        } else {
+        try emitOutput(container, format: format, to: streams) {
             streams.writeStdout("\(container.shortID)\n")
         }
         return 0
@@ -480,9 +434,7 @@ public enum MacOverCLIRunner {
             ipaPath: parsed.ipaPath,
             launchEntrypoint: true
         ))
-        if format == .json {
-            try printJSON(container, to: streams)
-        } else {
+        try emitOutput(container, format: format, to: streams) {
             streams.writeStdout("\(container.name) (\(container.shortID)) running [\(container.mode.rawValue)]\n")
         }
         return 0
@@ -503,22 +455,14 @@ public enum MacOverCLIRunner {
             case "--headless", "-d":
                 mode = .headless
             default:
-                if arg.hasPrefix("-") {
-                    throw MCRuntimeError.invalidArguments("Unknown flag '\(arg)'")
-                }
-                guard ref == nil else {
-                    throw MCRuntimeError.invalidArguments("Unexpected extra argument '\(arg)'")
-                }
-                ref = arg
+                try CLIArgCursor.assignPositional(arg, into: &ref)
             }
         }
         guard let ref else {
             throw MCRuntimeError.invalidArguments("Usage: macover start [--headless|--gui] <container>")
         }
         let container = try await manager.startContainer(reference: ref, mode: mode)
-        if format == .json {
-            try printJSON(container, to: streams)
-        } else {
+        try emitOutput(container, format: format, to: streams) {
             streams.writeStdout("\(container.name)\n")
         }
         return 0
@@ -534,9 +478,7 @@ public enum MacOverCLIRunner {
             throw MCRuntimeError.invalidArguments("Usage: macover stop <container>")
         }
         let container = try await manager.stopContainer(reference: ref)
-        if format == .json {
-            try printJSON(container, to: streams)
-        } else {
+        try emitOutput(container, format: format, to: streams) {
             streams.writeStdout("\(container.name)\n")
         }
         return 0
@@ -552,9 +494,7 @@ public enum MacOverCLIRunner {
             throw MCRuntimeError.invalidArguments("Container reference is required.")
         }
         let container = try await op(ref)
-        if format == .json {
-            try printJSON(container, to: streams)
-        } else {
+        try emitOutput(container, format: format, to: streams) {
             streams.writeStdout("\(container.name)\n")
         }
         return 0
@@ -656,34 +596,29 @@ public enum MacOverCLIRunner {
                 throw MCRuntimeError.invalidArguments("Usage: macover checkpoint ls <container>")
             }
             let snaps = try await manager.checkpointList(containerRef: ref)
-            if format == .json {
-                try printJSON(snaps, to: streams)
-            } else {
+            try emitOutput(snaps, format: format, to: streams) {
                 for s in snaps {
                     streams.writeStdout("\(s.name)\n")
                 }
             }
             return 0
-        case "create":
+        case "create", "restore", "rm":
             guard rest.count == 2 else {
-                throw MCRuntimeError.invalidArguments("Usage: macover checkpoint create <container> <snapshot>")
+                throw MCRuntimeError.invalidArguments("Usage: macover checkpoint \(sub) <container> <snapshot>")
             }
-            try await manager.checkpointCreate(containerRef: rest[0], name: rest[1])
-            streams.writeStdout("Created checkpoint \(rest[1])\n")
-            return 0
-        case "restore":
-            guard rest.count == 2 else {
-                throw MCRuntimeError.invalidArguments("Usage: macover checkpoint restore <container> <snapshot>")
+            let verb: String
+            switch sub {
+            case "create":
+                try await manager.checkpointCreate(containerRef: rest[0], name: rest[1])
+                verb = "Created"
+            case "restore":
+                try await manager.checkpointRestore(containerRef: rest[0], name: rest[1])
+                verb = "Restored"
+            default:
+                try await manager.checkpointRemove(containerRef: rest[0], name: rest[1])
+                verb = "Removed"
             }
-            try await manager.checkpointRestore(containerRef: rest[0], name: rest[1])
-            streams.writeStdout("Restored checkpoint \(rest[1])\n")
-            return 0
-        case "rm":
-            guard rest.count == 2 else {
-                throw MCRuntimeError.invalidArguments("Usage: macover checkpoint rm <container> <snapshot>")
-            }
-            try await manager.checkpointRemove(containerRef: rest[0], name: rest[1])
-            streams.writeStdout("Removed checkpoint \(rest[1])\n")
+            streams.writeStdout("\(verb) checkpoint \(rest[1])\n")
             return 0
         default:
             throw MCRuntimeError.invalidArguments("Unknown checkpoint subcommand '\(sub)'.")
@@ -761,27 +696,16 @@ public enum MacOverCLIRunner {
         var crashes = false
         var seconds = 5
         var ref: String?
-        var index = 0
-        while index < args.count {
-            switch args[index] {
+        var cursor = CLIArgCursor(args)
+        while let arg = cursor.next() {
+            switch arg {
             case "--crashes":
                 crashes = true
             case "--seconds":
-                index += 1
-                guard index < args.count, let parsed = Int(args[index]), parsed > 0 else {
-                    throw MCRuntimeError.invalidArguments("Invalid --seconds value.")
-                }
-                seconds = parsed
+                seconds = try cursor.requirePositiveInt(for: "--seconds")
             default:
-                if args[index].hasPrefix("-") {
-                    throw MCRuntimeError.invalidArguments("Unknown flag '\(args[index])'")
-                }
-                guard ref == nil else {
-                    throw MCRuntimeError.invalidArguments("Unexpected extra argument '\(args[index])'")
-                }
-                ref = args[index]
+                try CLIArgCursor.assignPositional(arg, into: &ref)
             }
-            index += 1
         }
         guard let ref else {
             throw MCRuntimeError.invalidArguments("Usage: macover logs [--crashes] [--seconds N] <container>")
@@ -885,9 +809,8 @@ public enum MacOverCLIRunner {
         var ipaPath: String?
         var imageRef: String?
 
-        var index = 0
-        while index < args.count {
-            let arg = args[index]
+        var cursor = CLIArgCursor(args)
+        while let arg = cursor.next() {
             switch arg {
             case "-d", "--detach", "--headless":
                 mode = .headless
@@ -899,46 +822,23 @@ public enum MacOverCLIRunner {
                 }
                 autoRemove = true
             case "--name":
-                index += 1
-                guard index < args.count else { throw MCRuntimeError.invalidArguments("Missing value for --name") }
-                name = args[index]
+                name = try cursor.requireValue(for: "--name")
             case "--cpu":
-                index += 1
-                guard index < args.count, let parsed = Int(args[index]), parsed > 0 else {
-                    throw MCRuntimeError.invalidArguments("Invalid --cpu value")
-                }
-                cpu = parsed
+                cpu = try cursor.requirePositiveInt(for: "--cpu")
             case "--memory":
-                index += 1
-                guard index < args.count, let parsed = Int(args[index]), parsed > 0 else {
-                    throw MCRuntimeError.invalidArguments("Invalid --memory value")
-                }
-                memoryMB = parsed
+                memoryMB = try cursor.requirePositiveInt(for: "--memory")
             case "--disk":
-                index += 1
-                guard index < args.count, let parsed = Int(args[index]), parsed > 0 else {
-                    throw MCRuntimeError.invalidArguments("Invalid --disk value")
-                }
-                diskGB = parsed
+                diskGB = try cursor.requirePositiveInt(for: "--disk")
             case "--isolated-keys":
                 isolatedKeys = true
             case "--ipa":
                 guard allowRunFlags else {
                     throw MCRuntimeError.invalidArguments("--ipa is only supported on 'macover run'.")
                 }
-                index += 1
-                guard index < args.count else { throw MCRuntimeError.invalidArguments("Missing value for --ipa") }
-                ipaPath = args[index]
+                ipaPath = try cursor.requireValue(for: "--ipa")
             default:
-                if arg.hasPrefix("-") {
-                    throw MCRuntimeError.invalidArguments("Unknown flag '\(arg)'")
-                }
-                guard imageRef == nil else {
-                    throw MCRuntimeError.invalidArguments("Unexpected extra argument '\(arg)'")
-                }
-                imageRef = arg
+                try CLIArgCursor.assignPositional(arg, into: &imageRef)
             }
-            index += 1
         }
 
         guard let imageRef else {
@@ -1002,6 +902,62 @@ public enum MacOverCLIRunner {
             return nil
         }
         return (containerRef, path)
+    }
+
+    private struct CLIArgCursor {
+        private let args: [String]
+        private var index = 0
+
+        init(_ args: [String]) {
+            self.args = args
+        }
+
+        mutating func next() -> String? {
+            guard index < args.count else { return nil }
+            let value = args[index]
+            index += 1
+            return value
+        }
+
+        mutating func requireValue(for flag: String) throws -> String {
+            guard index < args.count else {
+                throw MCRuntimeError.invalidArguments("Missing value for \(flag)")
+            }
+            let value = args[index]
+            index += 1
+            return value
+        }
+
+        mutating func requirePositiveInt(for flag: String) throws -> Int {
+            guard index < args.count, let parsed = Int(args[index]), parsed > 0 else {
+                throw MCRuntimeError.invalidArguments("Invalid \(flag) value")
+            }
+            index += 1
+            return parsed
+        }
+
+        static func assignPositional(_ arg: String, into target: inout String?) throws {
+            if arg.hasPrefix("-") {
+                throw MCRuntimeError.invalidArguments("Unknown flag '\(arg)'")
+            }
+            guard target == nil else {
+                throw MCRuntimeError.invalidArguments("Unexpected extra argument '\(arg)'")
+            }
+            target = arg
+        }
+    }
+
+    private static func emitOutput<T: Encodable>(
+        _ value: T,
+        format: MCOutputFormat,
+        to streams: MCCLIStreams,
+        table: () -> Void
+    ) throws {
+        if format == .json {
+            try printJSON(value, to: streams)
+        } else {
+            table()
+        }
     }
 
     private static func printJSON<T: Encodable>(_ value: T, to streams: MCCLIStreams) throws {

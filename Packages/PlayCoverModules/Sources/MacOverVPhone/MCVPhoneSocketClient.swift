@@ -5,6 +5,7 @@
 
 import Darwin
 import Foundation
+import PlayCoverCore
 
 public protocol MCVPhoneSocketControlling: Sendable {
     func sendRequest(
@@ -26,7 +27,6 @@ public protocol MCVPhoneSocketControlling: Sendable {
         timeoutSeconds: TimeInterval
     ) throws -> MCVPhoneShellResult
     func screenshot(socketPath: String, outputPath: String?) throws -> MCJSONValue
-    func displayGeometry(socketPath: String) throws -> MCJSONValue
 }
 
 public extension MCVPhoneSocketControlling {
@@ -61,10 +61,6 @@ public extension MCVPhoneSocketControlling {
             payload["path"] = .string(outputPath)
         }
         return try sendRequest(socketPath: socketPath, payload: payload, timeoutSeconds: 15)
-    }
-
-    func displayGeometry(socketPath: String) throws -> MCJSONValue {
-        try sendRequest(socketPath: socketPath, payload: ["t": .string("display.geometry")], timeoutSeconds: 10)
     }
 }
 
@@ -276,68 +272,18 @@ public final class MCVPhoneSocketClient: MCVPhoneSocketControlling, Sendable {
     }
 
     private func connectUnixSocket(socketPath: String, timeoutSeconds: TimeInterval) throws -> Int32 {
-        let pathBytes = Array(socketPath.utf8)
-        let maxSunPath = MemoryLayout.size(ofValue: sockaddr_un().sun_path)
-        guard !pathBytes.isEmpty, pathBytes.count < maxSunPath else {
-            throw MCRuntimeError.socketError("Unix socket path is empty or exceeds \(maxSunPath - 1) bytes.")
+        do {
+            return try POSIXFileIO.connectUnixSocket(path: socketPath, timeoutSeconds: timeoutSeconds)
+        } catch {
+            throw MCRuntimeError.socketError(error.localizedDescription)
         }
-
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else {
-            throw MCRuntimeError.socketError("socket() failed with errno \(errno)")
-        }
-
-        var noSigPipe: Int32 = 1
-        _ = Darwin.setsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_NOSIGPIPE,
-            &noSigPipe,
-            socklen_t(MemoryLayout<Int32>.size)
-        )
-        let clampedSec = max(1, Int(ceil(timeoutSeconds)))
-        var tv = timeval(tv_sec: clampedSec, tv_usec: 0)
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutableBytes(of: &addr.sun_path) { rawPtr in
-            rawPtr.initializeMemory(as: UInt8.self, repeating: 0)
-            for (index, byte) in pathBytes.enumerated() {
-                rawPtr[index] = byte
-            }
-        }
-
-        let addrLen = socklen_t(MemoryLayout<sa_family_t>.size + 1 + pathBytes.count + 1)
-        let connectResult = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.connect(fd, sockPtr, addrLen)
-            }
-        }
-        guard connectResult == 0 else {
-            let err = errno
-            Darwin.close(fd)
-            throw MCRuntimeError.socketError("connect(\(socketPath)) failed with errno \(err)")
-        }
-        return fd
     }
 
     private func writeAll(_ data: Data, to fd: Int32) throws {
-        try data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
-            var offset = 0
-            while offset < rawBuf.count {
-                let written = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    throw MCRuntimeError.socketError("write() failed with errno \(errno)")
-                }
-                if written == 0 {
-                    throw MCRuntimeError.socketError("Socket closed while writing request")
-                }
-                offset += written
-            }
+        do {
+            try POSIXFileIO.writeAll(fd: fd, data: data)
+        } catch {
+            throw MCRuntimeError.socketError(error.localizedDescription)
         }
     }
 }

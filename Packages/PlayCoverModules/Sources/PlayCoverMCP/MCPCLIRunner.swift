@@ -1136,7 +1136,7 @@ public final class MCPCLIRunner: Sendable {
         guard !trimmed.isEmpty, !trimmed.contains("\0") else { return nil }
         let expanded = (trimmed as NSString).expandingTildeInPath
         let rawURL = URL(fileURLWithPath: expanded)
-        if rawURL.pathComponents.contains("..") {
+        if expanded.split(separator: "/").contains("..") || rawURL.pathComponents.contains("..") {
             return nil
         }
         let ext = rawURL.pathExtension.lowercased()
@@ -1217,12 +1217,24 @@ public final class MCPCLIRunner: Sendable {
     }
 
     private static func inspectIPAArchive(at url: URL) throws -> MCPToolCallResult {
-        let reader = try SafeZIPArchiveReader(url: url)
-        defer { reader.close() }
-        let entries = try reader.readCentralDirectory()
+        let entries: [ZipEntry]
+        let reader: ZipArchiveReader
+        do {
+            reader = try ZipArchiveReader(url: url)
+            entries = try reader.readCentralDirectory(options: ZipReadOptions(
+                maxEntryCount: 50_000,
+                maxCentralDirectoryBytes: 64 * 1024 * 1024,
+                maxTotalUncompressedBytes: 4 * 1024 * 1024 * 1024,
+                rejectSymlinkEntries: true,
+                allowISOLatin1Names: false,
+                validatePaths: true
+            ))
+        } catch let err as ZipArchiveError {
+            throw MCPCLIError.zipArchiveError(err.localizedDescription)
+        }
 
         guard let plistEntry = entries.first(where: { entry in
-            let parts = entry.name.split(separator: "/", omittingEmptySubsequences: false)
+            let parts = entry.path.split(separator: "/", omittingEmptySubsequences: false)
             return parts.count == 3
                 && parts[0] == "Payload"
                 && parts[1].hasSuffix(".app")
@@ -1231,8 +1243,17 @@ public final class MCPCLIRunner: Sendable {
             return .text("Invalid IPA: missing Payload/*.app/Info.plist", isError: true)
         }
 
-        let appPrefix = String(plistEntry.name.dropLast("Info.plist".count))
-        let plistData = try reader.extractEntry(plistEntry, maxBytes: SafeZIPArchiveReader.maxInfoPlistBytes)
+        let appPrefix = String(plistEntry.path.dropLast("Info.plist".count))
+        let maxInfoPlistBytes = 2 * 1024 * 1024
+        guard plistEntry.compressedSize <= UInt64(maxInfoPlistBytes) * 2 + 65_536 else {
+            throw MCPCLIError.zipArchiveError("Entry '\(plistEntry.path)' exceeds maximum allowed compressed size")
+        }
+        let plistData: Data
+        do {
+            plistData = try reader.extractData(for: plistEntry, maxBytes: maxInfoPlistBytes)
+        } catch let err as ZipArchiveError {
+            throw MCPCLIError.zipArchiveError(err.localizedDescription)
+        }
 
         let scratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("macover-mcp-ipa-\(UUID().uuidString)", isDirectory: true)
@@ -1252,10 +1273,34 @@ public final class MCPCLIRunner: Sendable {
         }
 
         let expectedExecEntryName = appPrefix + execName
-        guard let execEntry = entries.first(where: { $0.name == expectedExecEntryName }) else {
+        guard let execEntry = entries.first(where: { $0.path == expectedExecEntryName }) else {
             return .text("Invalid IPA: missing executable '\(expectedExecEntryName)'", isError: true)
         }
-        let sliceHeaderData = try reader.extractMachOHeaderSlice(execEntry)
+        let maxExecutableBytes = 512 * 1024 * 1024
+        guard execEntry.uncompressedSize <= UInt64(maxExecutableBytes),
+              execEntry.compressedSize <= UInt64(maxExecutableBytes) * 2 + 65_536 else {
+            throw MCPCLIError.zipArchiveError("Executable '\(execEntry.path)' exceeds maximum allowed size")
+        }
+        var extractor = MachOStreamSliceExtractor(
+            totalUncompressedSize: execEntry.uncompressedSize,
+            maxSliceHeaderBytes: 2 * 1024 * 1024
+        )
+        var sliceHeaderData: Data?
+        do {
+            try reader.streamExtract(entry: execEntry, maxOutputBytes: UInt64(maxExecutableBytes)) { ptr, count in
+                let chunk = Array(UnsafeBufferPointer(start: ptr, count: count))
+                if let slice = try extractor.feed(chunk[...]) {
+                    sliceHeaderData = slice
+                    return false
+                }
+                return true
+            }
+        } catch let err as ZipArchiveError {
+            throw MCPCLIError.zipArchiveError(err.localizedDescription)
+        }
+        guard let sliceHeaderData else {
+            throw MCPCLIError.zipArchiveError("Truncated Mach-O header in executable '\(execEntry.path)'")
+        }
         let inspection = try Self.inspectMachOHeaderData(sliceHeaderData, playToolsPath: PlayTools.playToolsPath.path)
         let encrypted = (try? Self.isMachOHeaderDataEncrypted(sliceHeaderData)) ?? false
         return .json(.object([
@@ -1343,506 +1388,6 @@ public final class MCPCLIRunner: Sendable {
             memcpy(value, base.advanced(by: offset), size)
         }
         return value.pointee
-    }
-}
-
-final class SafeZIPArchiveReader {
-    static let maxEntries = 50_000
-    static let maxCentralDirectoryBytes = 64 * 1024 * 1024
-    static let maxTotalDeclaredBytes: UInt64 = 4 * 1024 * 1024 * 1024
-    static let maxInfoPlistBytes = 2 * 1024 * 1024
-    static let maxExecutableBytes = 512 * 1024 * 1024
-
-    struct Entry {
-        let name: String
-        let compressionMethod: UInt16
-        let compressedSize: UInt64
-        let uncompressedSize: UInt64
-        let localHeaderOffset: UInt64
-    }
-
-    private let handle: FileHandle
-    private let fileSize: UInt64
-    private var isClosed = false
-
-    init(url: URL) throws {
-        let fh = try FileHandle(forReadingFrom: url)
-        do {
-            self.fileSize = try fh.seekToEnd()
-            self.handle = fh
-        } catch {
-            try? fh.close()
-            throw error
-        }
-    }
-
-    deinit {
-        close()
-    }
-
-    func close() {
-        guard !isClosed else { return }
-        isClosed = true
-        try? handle.close()
-    }
-
-    func readCentralDirectory() throws -> [Entry] {
-        guard fileSize >= 22 else {
-            throw zipError("Archive too small to be a valid ZIP/IPA")
-        }
-        let searchWindow = min(fileSize, 65_557)
-        let searchStart = fileSize - searchWindow
-        try handle.seek(toOffset: searchStart)
-        let tail = try handle.read(upToCount: Int(searchWindow)) ?? Data()
-
-        guard let eocdRel = findEOCDOffset(in: tail) else {
-            throw zipError("Missing ZIP End of Central Directory record")
-        }
-        let (eocdAbs, eocdOv) = searchStart.addingReportingOverflow(UInt64(eocdRel))
-        guard !eocdOv, eocdAbs <= fileSize else {
-            throw zipError("EOCD offset overflow")
-        }
-        var totalEntries = UInt64(readUInt16(tail, at: eocdRel + 10))
-        var cdSize = UInt64(readUInt32(tail, at: eocdRel + 12))
-        var cdOffset = UInt64(readUInt32(tail, at: eocdRel + 16))
-
-        if totalEntries == 0xFFFF || cdSize == 0xFFFF_FFFF || cdOffset == 0xFFFF_FFFF {
-            guard eocdAbs >= 20 else {
-                throw zipError("Invalid ZIP64 locator offset")
-            }
-            try handle.seek(toOffset: eocdAbs - 20)
-            let loc = try handle.read(upToCount: 20) ?? Data()
-            guard loc.count == 20, readUInt32(loc, at: 0) == 0x0706_4B50 else {
-                throw zipError("Missing ZIP64 End of Central Directory locator")
-            }
-            let z64Offset = readUInt64(loc, at: 8)
-            let (z64End, z64Ov) = z64Offset.addingReportingOverflow(56)
-            guard !z64Ov, z64End <= fileSize else {
-                throw zipError("ZIP64 EOCD offset out of bounds")
-            }
-            try handle.seek(toOffset: z64Offset)
-            let z64 = try handle.read(upToCount: 56) ?? Data()
-            guard z64.count == 56, readUInt32(z64, at: 0) == 0x0606_4B50 else {
-                throw zipError("Invalid ZIP64 EOCD signature")
-            }
-            totalEntries = readUInt64(z64, at: 32)
-            cdSize = readUInt64(z64, at: 40)
-            cdOffset = readUInt64(z64, at: 48)
-        }
-
-        guard totalEntries <= UInt64(Self.maxEntries) else {
-            throw zipError("IPA entry count (\(totalEntries)) exceeds safety limit")
-        }
-        let (cdEnd, cdOv) = cdOffset.addingReportingOverflow(cdSize)
-        guard cdSize <= UInt64(Self.maxCentralDirectoryBytes), !cdOv, cdEnd <= fileSize else {
-            throw zipError("IPA central directory size/offset out of bounds")
-        }
-
-        try handle.seek(toOffset: cdOffset)
-        let cdData = try handle.read(upToCount: Int(cdSize)) ?? Data()
-        guard UInt64(cdData.count) == cdSize else {
-            throw zipError("Truncated IPA central directory")
-        }
-
-        var entries: [Entry] = []
-        entries.reserveCapacity(min(Int(totalEntries), 4096))
-        var cursor = 0
-        var declaredBytesTotal: UInt64 = 0
-
-        while cursor <= cdData.count - 46 {
-            guard readUInt32(cdData, at: cursor) == 0x0201_4B50 else {
-                throw zipError("Invalid central directory entry signature")
-            }
-            let method = readUInt16(cdData, at: cursor + 10)
-            var compSize = UInt64(readUInt32(cdData, at: cursor + 20))
-            var uncompSize = UInt64(readUInt32(cdData, at: cursor + 24))
-            let nameLen = Int(readUInt16(cdData, at: cursor + 28))
-            let extraLen = Int(readUInt16(cdData, at: cursor + 30))
-            let commentLen = Int(readUInt16(cdData, at: cursor + 32))
-            let extAttrs = readUInt32(cdData, at: cursor + 38)
-            var localOffset = UInt64(readUInt32(cdData, at: cursor + 42))
-
-            let entryEnd = cursor + 46 + nameLen + extraLen + commentLen
-            guard entryEnd <= cdData.count else {
-                throw zipError("Truncated central directory entry")
-            }
-
-            let unixMode = (extAttrs >> 16) & 0xFFFF
-            if (unixMode & 0o170000) == 0o120000 {
-                throw zipError("IPA contains prohibited symlink entry")
-            }
-
-            let nameStart = cursor + 46
-            let nameData = cdData[nameStart..<(nameStart + nameLen)]
-            guard let name = String(data: nameData, encoding: .utf8), !name.isEmpty else {
-                throw zipError("IPA contains non-UTF-8 entry name")
-            }
-            if name.hasPrefix("/") || name.hasPrefix("\\") || name.contains("\\") || name.contains("\0")
-                || name.split(separator: "/").contains("..") {
-                throw zipError("IPA contains unsafe path traversal entry '\(name)'")
-            }
-
-            if compSize == 0xFFFF_FFFF || uncompSize == 0xFFFF_FFFF || localOffset == 0xFFFF_FFFF {
-                let extraStart = nameStart + nameLen
-                let extraSlice = cdData[extraStart..<(extraStart + extraLen)]
-                applyZIP64Extra(
-                    extraSlice,
-                    uncompSize: &uncompSize,
-                    compSize: &compSize,
-                    localOffset: &localOffset
-                )
-            }
-
-            let (nextTotal, overflow) = declaredBytesTotal.addingReportingOverflow(uncompSize)
-            if overflow || nextTotal > Self.maxTotalDeclaredBytes {
-                throw zipError("IPA declared uncompressed size exceeds safety cap")
-            }
-            declaredBytesTotal = nextTotal
-
-            entries.append(Entry(
-                name: name,
-                compressionMethod: method,
-                compressedSize: compSize,
-                uncompressedSize: uncompSize,
-                localHeaderOffset: localOffset
-            ))
-            if entries.count > Self.maxEntries {
-                throw zipError("IPA entry count exceeds safety cap")
-            }
-            cursor = entryEnd
-        }
-
-        return entries
-    }
-
-    private func seekToEntryPayload(_ entry: Entry) throws {
-        let (localHeaderEnd, localOv) = entry.localHeaderOffset.addingReportingOverflow(30)
-        guard !localOv, localHeaderEnd <= fileSize else {
-            throw zipError("Entry local header offset out of bounds")
-        }
-        try handle.seek(toOffset: entry.localHeaderOffset)
-        let localHdr = try handle.read(upToCount: 30) ?? Data()
-        guard localHdr.count == 30, readUInt32(localHdr, at: 0) == 0x0403_4B50 else {
-            throw zipError("Invalid local file header for '\(entry.name)'")
-        }
-        let nameLen = UInt64(readUInt16(localHdr, at: 26))
-        let extraLen = UInt64(readUInt16(localHdr, at: 28))
-        let (afterName, nameOv) = localHeaderEnd.addingReportingOverflow(nameLen)
-        guard !nameOv else {
-            throw zipError("Local header name offset overflow for '\(entry.name)'")
-        }
-        let (dataOffset, extraOv) = afterName.addingReportingOverflow(extraLen)
-        guard !extraOv else {
-            throw zipError("Local header extra offset overflow for '\(entry.name)'")
-        }
-        let (dataEnd, dataOv) = dataOffset.addingReportingOverflow(entry.compressedSize)
-        guard !dataOv, dataEnd <= fileSize else {
-            throw zipError("Compressed payload out of bounds for '\(entry.name)'")
-        }
-        try handle.seek(toOffset: dataOffset)
-    }
-
-    func extractEntry(_ entry: Entry, maxBytes: Int) throws -> Data {
-        guard maxBytes > 0, entry.uncompressedSize <= UInt64(maxBytes) else {
-            throw zipError("Entry '\(entry.name)' exceeds maximum allowed size (\(maxBytes) bytes)")
-        }
-        let (doubledMax, mulOv) = UInt64(maxBytes).multipliedReportingOverflow(by: 2)
-        let (maxCompressedBytes, addOv) = mulOv
-            ? (UInt64.max, true)
-            : doubledMax.addingReportingOverflow(65_536)
-        let effectiveCompCap = addOv ? UInt64(maxBytes) : maxCompressedBytes
-        guard entry.compressedSize <= effectiveCompCap else {
-            throw zipError("Compressed entry '\(entry.name)' exceeds maximum allowed size (\(effectiveCompCap) bytes)")
-        }
-
-        try seekToEntryPayload(entry)
-
-        switch entry.compressionMethod {
-        case 0:
-            guard entry.compressedSize <= UInt64(maxBytes) else {
-                throw zipError("Stored entry exceeds size cap")
-            }
-            return try readExactBytes(count: Int(entry.compressedSize))
-        case 8:
-            return try inflateBounded(compressedSize: entry.compressedSize, maxOutputBytes: maxBytes)
-        default:
-            throw zipError("Unsupported ZIP compression method \(entry.compressionMethod)")
-        }
-    }
-
-    func extractMachOHeaderSlice(
-        _ entry: Entry,
-        maxSliceHeaderBytes: Int = 2 * 1024 * 1024
-    ) throws -> Data {
-        guard entry.uncompressedSize <= UInt64(Self.maxExecutableBytes) else {
-            throw zipError("Executable '\(entry.name)' exceeds maximum allowed size")
-        }
-        let maxAllowedComp = UInt64(Self.maxExecutableBytes) * 2 + 65_536
-        guard entry.compressedSize <= maxAllowedComp else {
-            throw zipError("Compressed executable '\(entry.name)' exceeds maximum allowed size")
-        }
-        try seekToEntryPayload(entry)
-
-        var extractor = MachOStreamSliceExtractor(
-            totalUncompressedSize: entry.uncompressedSize,
-            maxSliceHeaderBytes: maxSliceHeaderBytes
-        )
-        switch entry.compressionMethod {
-        case 0:
-            var remaining = entry.compressedSize
-            while remaining > 0 {
-                let toRead = Int(min(remaining, 64 * 1024))
-                let chunk = try handle.read(upToCount: toRead) ?? Data()
-                guard !chunk.isEmpty else {
-                    throw zipError("Unexpected EOF reading stored executable in IPA")
-                }
-                remaining -= UInt64(chunk.count)
-                if let slice = try extractor.feed(chunk) {
-                    return slice
-                }
-            }
-            throw zipError("Truncated Mach-O header in stored executable")
-        case 8:
-            return try inflateStreaming(compressedSize: entry.compressedSize) { chunk in
-                try extractor.feed(chunk)
-            }
-        default:
-            throw zipError("Unsupported ZIP compression method \(entry.compressionMethod)")
-        }
-    }
-
-    private enum StreamingStepOutcome<T> {
-        case result(T)
-        case needMoreInput
-        case endOfStream
-    }
-
-    private func inflateStreaming<T>(
-        compressedSize: UInt64,
-        onChunk: (ArraySlice<UInt8>) throws -> T?
-    ) throws -> T {
-        let dummyDst = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
-        defer { dummyDst.deallocate() }
-        var stream = compression_stream(
-            dst_ptr: dummyDst,
-            dst_size: 0,
-            src_ptr: UnsafePointer<UInt8>(dummyDst),
-            src_size: 0,
-            state: nil
-        )
-        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB)
-            == COMPRESSION_STATUS_OK else {
-            throw zipError("Failed to initialize DEFLATE decoder")
-        }
-        defer { compression_stream_destroy(&stream) }
-
-        var dstBuffer = [UInt8](repeating: 0, count: 64 * 1024)
-        var remaining = compressedSize
-
-        while true {
-            let chunkSize = Int(min(remaining, 64 * 1024))
-            let srcChunk = chunkSize > 0 ? (try handle.read(upToCount: chunkSize) ?? Data()) : Data()
-            if chunkSize > 0 && srcChunk.isEmpty {
-                throw zipError("Unexpected EOF reading compressed ZIP entry")
-            }
-            remaining -= UInt64(srcChunk.count)
-            let flags: Int32 = remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
-
-            let step = try srcChunk.withUnsafeBytes { rawSrc -> StreamingStepOutcome<T> in
-                let srcBase = rawSrc.bindMemory(to: UInt8.self).baseAddress
-                stream.src_ptr = srcBase ?? UnsafePointer<UInt8>(dummyDst)
-                stream.src_size = srcChunk.count
-
-                while true {
-                    let status: compression_status = dstBuffer.withUnsafeMutableBufferPointer { dstBuf in
-                        guard let dstBase = dstBuf.baseAddress else { return COMPRESSION_STATUS_ERROR }
-                        stream.dst_ptr = dstBase
-                        stream.dst_size = dstBuf.count
-                        return compression_stream_process(&stream, flags)
-                    }
-                    let produced = dstBuffer.count - stream.dst_size
-                    if produced > 0, let finished = try onChunk(dstBuffer[0..<produced]) {
-                        return .result(finished)
-                    }
-                    switch status {
-                    case COMPRESSION_STATUS_OK:
-                        if stream.src_size == 0 && (produced == 0 || flags == 0) {
-                            return .needMoreInput
-                        }
-                    case COMPRESSION_STATUS_END:
-                        return .endOfStream
-                    default:
-                        throw zipError("Corrupt DEFLATE stream in IPA")
-                    }
-                }
-            }
-            switch step {
-            case let .result(value):
-                return value
-            case .needMoreInput:
-                if remaining == 0 && srcChunk.isEmpty {
-                    throw zipError("Truncated DEFLATE stream in IPA")
-                }
-            case .endOfStream:
-                throw zipError("Truncated Mach-O header before end of compressed executable")
-            }
-        }
-    }
-
-    private func readExactBytes(count: Int) throws -> Data {
-        var out = Data()
-        out.reserveCapacity(min(count, 64 * 1024))
-        var remaining = count
-        while remaining > 0 {
-            let chunk = try handle.read(upToCount: min(remaining, 64 * 1024)) ?? Data()
-            if chunk.isEmpty {
-                throw zipError("Unexpected EOF reading stored ZIP entry")
-            }
-            out.append(chunk)
-            remaining -= chunk.count
-        }
-        return out
-    }
-
-    private func inflateBounded(compressedSize: UInt64, maxOutputBytes: Int) throws -> Data {
-        let dummyDst = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
-        defer { dummyDst.deallocate() }
-        var stream = compression_stream(
-            dst_ptr: dummyDst,
-            dst_size: 0,
-            src_ptr: UnsafePointer<UInt8>(dummyDst),
-            src_size: 0,
-            state: nil
-        )
-
-        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB)
-            == COMPRESSION_STATUS_OK else {
-            throw zipError("Failed to initialize DEFLATE decoder")
-        }
-        defer { compression_stream_destroy(&stream) }
-
-        var output = Data()
-        var dstBuffer = [UInt8](repeating: 0, count: 64 * 1024)
-        var remaining = compressedSize
-
-        while true {
-            let chunkSize = Int(min(remaining, 64 * 1024))
-            let srcChunk = chunkSize > 0 ? (try handle.read(upToCount: chunkSize) ?? Data()) : Data()
-            if chunkSize > 0 && srcChunk.isEmpty {
-                throw zipError("Unexpected EOF reading compressed ZIP entry")
-            }
-            remaining -= UInt64(srcChunk.count)
-            let flags: Int32 = remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
-
-            let done = try srcChunk.withUnsafeBytes { rawSrc -> Bool in
-                let srcBase = rawSrc.bindMemory(to: UInt8.self).baseAddress
-                stream.src_ptr = srcBase ?? UnsafePointer<UInt8>(dummyDst)
-                stream.src_size = srcChunk.count
-
-                while true {
-                    let status: compression_status = dstBuffer.withUnsafeMutableBufferPointer { dstBuf in
-                        guard let dstBase = dstBuf.baseAddress else { return COMPRESSION_STATUS_ERROR }
-                        stream.dst_ptr = dstBase
-                        stream.dst_size = dstBuf.count
-                        return compression_stream_process(&stream, flags)
-                    }
-                    let produced = dstBuffer.count - stream.dst_size
-                    if produced > 0 {
-                        if output.count + produced > maxOutputBytes {
-                            throw zipError("Decompressed ZIP entry exceeded safety cap (possible zip bomb)")
-                        }
-                        output.append(contentsOf: dstBuffer[0..<produced])
-                    }
-                    switch status {
-                    case COMPRESSION_STATUS_OK:
-                        if stream.src_size == 0 && produced == 0 {
-                            return false
-                        }
-                        if stream.src_size == 0 && flags == 0 {
-                            return false
-                        }
-                    case COMPRESSION_STATUS_END:
-                        return true
-                    default:
-                        throw zipError("Corrupt DEFLATE stream in IPA")
-                    }
-                }
-            }
-            if done {
-                return output
-            }
-            if remaining == 0 && srcChunk.isEmpty {
-                throw zipError("Truncated DEFLATE stream in IPA")
-            }
-        }
-    }
-
-    private func findEOCDOffset(in data: Data) -> Int? {
-        guard data.count >= 22 else { return nil }
-        for offset in stride(from: data.count - 22, through: 0, by: -1)
-        where readUInt32(data, at: offset) == 0x0605_4B50 {
-            let commentLen = Int(readUInt16(data, at: offset + 20))
-            if offset + 22 + commentLen == data.count {
-                return offset
-            }
-        }
-        return nil
-    }
-
-    private func applyZIP64Extra(
-        _ slice: Data.SubSequence,
-        uncompSize: inout UInt64,
-        compSize: inout UInt64,
-        localOffset: inout UInt64
-    ) {
-        let bytes = Data(slice)
-        var pos = 0
-        while pos + 4 <= bytes.count {
-            let headerID = readUInt16(bytes, at: pos)
-            let fieldSize = Int(readUInt16(bytes, at: pos + 2))
-            let bodyStart = pos + 4
-            guard bodyStart + fieldSize <= bytes.count else { break }
-            if headerID == 0x0001 {
-                var fieldCursor = bodyStart
-                if uncompSize == 0xFFFF_FFFF, fieldCursor + 8 <= bodyStart + fieldSize {
-                    uncompSize = readUInt64(bytes, at: fieldCursor)
-                    fieldCursor += 8
-                }
-                if compSize == 0xFFFF_FFFF, fieldCursor + 8 <= bodyStart + fieldSize {
-                    compSize = readUInt64(bytes, at: fieldCursor)
-                    fieldCursor += 8
-                }
-                if localOffset == 0xFFFF_FFFF, fieldCursor + 8 <= bodyStart + fieldSize {
-                    localOffset = readUInt64(bytes, at: fieldCursor)
-                }
-                return
-            }
-            pos = bodyStart + fieldSize
-        }
-    }
-
-    private func readUInt16(_ data: Data, at offset: Int) -> UInt16 {
-        let b0 = UInt16(data[data.startIndex + offset])
-        let b1 = UInt16(data[data.startIndex + offset + 1])
-        return b0 | (b1 << 8)
-    }
-
-    private func readUInt32(_ data: Data, at offset: Int) -> UInt32 {
-        let b0 = UInt32(data[data.startIndex + offset])
-        let b1 = UInt32(data[data.startIndex + offset + 1])
-        let b2 = UInt32(data[data.startIndex + offset + 2])
-        let b3 = UInt32(data[data.startIndex + offset + 3])
-        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-    }
-
-    private func readUInt64(_ data: Data, at offset: Int) -> UInt64 {
-        let lo = UInt64(readUInt32(data, at: offset))
-        let hi = UInt64(readUInt32(data, at: offset + 4))
-        return lo | (hi << 32)
-    }
-
-    private func zipError(_ message: String) -> MCPCLIError {
-        MCPCLIError.zipArchiveError(message)
     }
 }
 

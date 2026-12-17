@@ -294,24 +294,13 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
         options: SignedIndexInstallOptions = SignedIndexInstallOptions(),
         fetcher: any LumineRuntimeDataFetching = URLSessionLumineRuntimeFetcher()
     ) async throws -> LumineRuntimeInstallInfo {
-        let indexURL = try Self.requireHTTPSURL(options.indexURL)
-        let sigURL = try Self.requireHTTPSURL(
-            options.indexSignatureURL ?? indexURL.appendingPathExtension("sig")
-        )
-
-        let indexData = try await fetcher.fetchData(from: indexURL)
-        let indexSigData = try await fetcher.fetchData(from: sigURL)
-        let index = try LumineRuntimeVerifier.verifySignedIndex(
-            indexData: indexData,
-            signatureData: indexSigData,
-            trustStore: trustStore,
-            now: options.now
-        )
+        let fetched = try await fetchAndVerifySignedIndex(options: options, fetcher: fetcher)
+        let index = fetched.index
 
         let entry = try selectCompatibleEntry(from: index, options: options)
         try Self.validateSafeVersionSegment(entry.version)
         try ensureDirectoriesExist()
-        try persistVerifiedIndex(indexData: indexData, signatureData: indexSigData)
+        try persistVerifiedIndex(indexData: fetched.indexData, signatureData: fetched.signatureData)
 
         let existingDir = versionsRootURL.appendingPathComponent(entry.version, isDirectory: true)
         if FileManager.default.fileExists(atPath: existingDir.path) {
@@ -329,13 +318,7 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
 
         let manifestData = try await fetcher.fetchData(from: manifestURL)
         let manifestSigData = try await fetcher.fetchData(from: manifestSigURL)
-        let actualManifestSha = Self.sha256Hex(manifestData)
-        let expectedManifestSha = entry.manifestSha256.lowercased()
-        guard actualManifestSha == expectedManifestSha else {
-            throw LumineRuntimeInstallError.archiveIntegrityMismatch(
-                "manifest.json SHA-256 mismatch (expected \(expectedManifestSha), got \(actualManifestSha))"
-            )
-        }
+        try Self.verifyArchiveSHA256(manifestData, expectedHex: entry.manifestSha256, label: "manifest.json")
 
         let manifest = try JSONDecoder().decode(LumineRuntimeManifest.self, from: manifestData)
         let manifestEnvelope = try JSONDecoder().decode(LumineSignatureEnvelope.self, from: manifestSigData)
@@ -358,12 +341,7 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
                 "archive size mismatch (expected \(entry.archiveSize), got \(archiveData.count))"
             )
         }
-        let actualArchiveSha = Self.sha256Hex(archiveData)
-        guard actualArchiveSha == entry.archiveSha256.lowercased() else {
-            throw LumineRuntimeInstallError.archiveIntegrityMismatch(
-                "archive SHA-256 mismatch (expected \(entry.archiveSha256.lowercased()), got \(actualArchiveSha))"
-            )
-        }
+        try Self.verifyArchiveSHA256(archiveData, expectedHex: entry.archiveSha256, label: "archive")
 
         return try stageExtractAndInstall(
             payload: DownloadedBundlePayload(
@@ -424,6 +402,16 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
         options: SignedIndexInstallOptions = SignedIndexInstallOptions(),
         fetcher: any LumineRuntimeDataFetching = URLSessionLumineRuntimeFetcher()
     ) async throws -> (index: LumineReleaseIndex, indexURL: URL) {
+        let fetched = try await fetchAndVerifySignedIndex(options: options, fetcher: fetcher)
+        try ensureDirectoriesExist()
+        try persistVerifiedIndex(indexData: fetched.indexData, signatureData: fetched.signatureData)
+        return (fetched.index, verifiedIndexURL)
+    }
+
+    private func fetchAndVerifySignedIndex(
+        options: SignedIndexInstallOptions,
+        fetcher: any LumineRuntimeDataFetching
+    ) async throws -> (index: LumineReleaseIndex, indexData: Data, signatureData: Data) {
         let indexURL = try Self.requireHTTPSURL(options.indexURL)
         let sigURL = try Self.requireHTTPSURL(
             options.indexSignatureURL ?? indexURL.appendingPathExtension("sig")
@@ -436,9 +424,17 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
             trustStore: trustStore,
             now: options.now
         )
-        try ensureDirectoriesExist()
-        try persistVerifiedIndex(indexData: indexData, signatureData: indexSigData)
-        return (index, verifiedIndexURL)
+        return (index, indexData, indexSigData)
+    }
+
+    private static func verifyArchiveSHA256(_ data: Data, expectedHex: String, label: String) throws {
+        let actual = POSIXFileIO.sha256Hex(data)
+        let expected = expectedHex.lowercased()
+        guard actual == expected else {
+            throw LumineRuntimeInstallError.archiveIntegrityMismatch(
+                "\(label) SHA-256 mismatch (expected \(expected), got \(actual))"
+            )
+        }
     }
 
     public func loadCachedVerifiedIndex(
@@ -760,10 +756,6 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
         }
     }
 
-    private static func sha256Hex(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
     private func persistVerifiedIndex(indexData: Data, signatureData: Data) throws {
         for url in [verifiedIndexURL, verifiedIndexSignatureURL] {
             var st = stat()
@@ -776,41 +768,16 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
     }
 
     private static func readRegularFileNoFollow(at url: URL) throws -> Data {
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else {
-            if errno == ELOOP {
+        do {
+            return try POSIXFileIO.readRegularFileNoFollow(at: url)
+        } catch let err as POSIXError {
+            if err.code == .ELOOP || err.code == .EFTYPE {
                 throw LumineVerificationError.symlinkRejected(url.path)
             }
-            if errno == ENOENT {
+            if err.code == .ENOENT {
                 throw LumineRuntimeInstallError.manifestMissing(url.path)
             }
-            throw LumineVerificationError.fileIOFailed(url.path, errno)
+            throw LumineVerificationError.fileIOFailed(url.path, err.code.rawValue)
         }
-        defer { _ = Darwin.close(fd) }
-
-        var st = stat()
-        guard fstat(fd, &st) == 0 else {
-            throw LumineVerificationError.fileIOFailed(url.path, errno)
-        }
-        guard (st.st_mode & S_IFMT) == S_IFREG else {
-            throw LumineVerificationError.symlinkRejected(url.path)
-        }
-
-        var result = Data()
-        var buffer = [UInt8](repeating: 0, count: 65_536)
-        let cap = buffer.count
-        while true {
-            let n = buffer.withUnsafeMutableBytes { raw -> ssize_t in
-                guard let base = raw.baseAddress else { return -1 }
-                return Darwin.read(fd, base, cap)
-            }
-            if n < 0 {
-                if errno == EINTR { continue }
-                throw LumineVerificationError.fileIOFailed(url.path, errno)
-            }
-            if n == 0 { break }
-            result.append(buffer, count: Int(n))
-        }
-        return result
     }
 }

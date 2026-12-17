@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import PlayCoverCore
 
 public enum LumineWeightManagerError: Error, LocalizedError, Equatable, Sendable {
     case invalidEndpointURL(String)
@@ -280,8 +281,9 @@ public final class URLSessionResumableShardDownloader: LumineShardDownloading, @
         let task = session.dataTask(with: urlRequest)
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                delegate.attach(task: task, continuation: cont)
-                task.resume()
+                if delegate.attach(task: task, continuation: cont) {
+                    task.resume()
+                }
             }
         } onCancel: {
             delegate.cancelAndPreservePart()
@@ -345,6 +347,8 @@ public final class URLSessionResumableShardDownloader: LumineShardDownloading, @
         private var lastReportTimeNs: UInt64 = 0
         private var rangeRetryRequested = false
         private var cancelledByHost = false
+        private var hasFinished = false
+        private var finishedError: Error?
 
         init(
             request: LumineShardDownloadRequest,
@@ -360,16 +364,38 @@ public final class URLSessionResumableShardDownloader: LumineShardDownloading, @
             closeFDLocked()
         }
 
-        func attach(task: URLSessionDataTask, continuation: CheckedContinuation<Void, Error>) {
-            lock.withLock {
+        func attach(task: URLSessionDataTask, continuation: CheckedContinuation<Void, Error>) -> Bool {
+            let outcome = lock.withLock { () -> (attached: Bool, immediateError: Error?) in
+                if cancelledByHost || hasFinished || Task.isCancelled {
+                    let err: Error? = (cancelledByHost || Task.isCancelled)
+                        ? CancellationError()
+                        : finishedError
+                    hasFinished = true
+                    closeFDLocked()
+                    return (false, err)
+                }
                 self.activeTask = task
                 self.continuation = continuation
+                return (true, nil)
             }
+            if outcome.attached {
+                return true
+            }
+            if let err = outcome.immediateError {
+                continuation.resume(throwing: err)
+            } else {
+                continuation.resume()
+            }
+            return false
         }
 
         func cancelAndPreservePart() {
             let pending = lock.withLock { () -> CheckedContinuation<Void, Error>? in
                 cancelledByHost = true
+                if !hasFinished {
+                    hasFinished = true
+                    finishedError = CancellationError()
+                }
                 closeFDLocked()
                 let cont = continuation
                 continuation = nil
@@ -403,6 +429,10 @@ public final class URLSessionResumableShardDownloader: LumineShardDownloading, @
             didReceive response: URLResponse,
             completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
         ) {
+            if lock.withLock({ cancelledByHost || hasFinished }) {
+                completionHandler(.cancel)
+                return
+            }
             guard let http = response as? HTTPURLResponse else {
                 completionHandler(.cancel)
                 finish(with: LumineWeightManagerError.downloadFailed(
@@ -440,7 +470,7 @@ public final class URLSessionResumableShardDownloader: LumineShardDownloading, @
             do {
                 try lock.withLock {
                     guard !cancelledByHost, fd >= 0 else { return }
-                    try writeAll(data, to: fd)
+                    try POSIXFileIO.writeAll(fd: fd, data: data)
                     currentBytes += Int64(data.count)
                     let nowNs = DispatchTime.now().uptimeNanoseconds
                     let bytesDelta = currentBytes - lastReportedBytes
@@ -490,6 +520,9 @@ public final class URLSessionResumableShardDownloader: LumineShardDownloading, @
         }
 
         private func openPartDescriptor(appendAtOffset offset: Int64) throws {
+            if lock.withLock({ cancelledByHost || hasFinished }) {
+                throw CancellationError()
+            }
             var st = stat()
             if lstat(request.partURL.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
                 throw LumineVerificationError.symlinkRejected(request.partURL.path)
@@ -507,12 +540,20 @@ public final class URLSessionResumableShardDownloader: LumineShardDownloading, @
                 _ = Darwin.close(opened)
                 throw LumineVerificationError.fileIOFailed(request.partURL.path, err)
             }
-            lock.withLock {
+            let cancelledAfterOpen = lock.withLock { () -> Bool in
+                if cancelledByHost || hasFinished {
+                    _ = Darwin.close(opened)
+                    return true
+                }
                 closeFDLocked()
                 self.fd = opened
                 self.currentBytes = offset
                 self.lastReportedBytes = offset
                 self.lastReportTimeNs = DispatchTime.now().uptimeNanoseconds
+                return false
+            }
+            if cancelledAfterOpen {
+                throw CancellationError()
             }
         }
 
@@ -523,23 +564,12 @@ public final class URLSessionResumableShardDownloader: LumineShardDownloading, @
             }
         }
 
-        private func writeAll(_ data: Data, to descriptor: Int32) throws {
-            try data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                var written = 0
-                while written < data.count {
-                    let n = Darwin.write(descriptor, base.advanced(by: written), data.count - written)
-                    if n < 0 {
-                        if errno == EINTR { continue }
-                        throw LumineVerificationError.fileIOFailed(request.partURL.path, errno)
-                    }
-                    written += Int(n)
-                }
-            }
-        }
-
         private func finish(with error: Error?) {
             let cont = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                if !hasFinished {
+                    hasFinished = true
+                    finishedError = error
+                }
                 closeFDLocked()
                 let c = continuation
                 continuation = nil
@@ -888,16 +918,6 @@ public final class LumineModelWeightManager: Sendable {
             throw LumineVerificationError.symlinkRejected(targetStd.path)
         }
         try FileManager.default.removeItem(at: targetStd)
-    }
-
-    public func cleanStagingDirectory(for manifest: LumineWeightManifest) throws {
-        let stagingDir = stagingDirectoryURL(for: manifest)
-        var st = stat()
-        guard lstat(stagingDir.path, &st) == 0 else { return }
-        if (st.st_mode & S_IFMT) == S_IFLNK {
-            throw LumineVerificationError.symlinkRejected(stagingDir.path)
-        }
-        try FileManager.default.removeItem(at: stagingDir)
     }
 
     // MARK: - Private Helpers

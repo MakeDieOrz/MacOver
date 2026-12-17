@@ -639,10 +639,6 @@ public enum MCPExtensionBundleIO {
         }
     }
 
-    public static func defaultRootDirectory() -> URL {
-        PlayTools.playCoverContainer.appendingPathComponent("MCPExtensions", isDirectory: true)
-    }
-
     public static func bundleDirectory(bundleID: String, rootDir: URL) throws -> URL {
         guard MCPExtensionValidator.isValidBundleDirectoryName(bundleID) else {
             throw MCPExtensionIOError.invalidBundleID(bundleID)

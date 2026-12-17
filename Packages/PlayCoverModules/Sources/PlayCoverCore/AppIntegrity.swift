@@ -43,16 +43,7 @@ public final class AppIntegrity {
             let stagedAppURL = stagingDir.appendingPathComponent(destinationURL.lastPathComponent, isDirectory: true)
             try fm.copyItem(at: sourceURL, to: stagedAppURL)
 
-            if fm.fileExists(atPath: destinationURL.path) {
-                _ = try fm.replaceItemAt(
-                    destinationURL,
-                    withItemAt: stagedAppURL,
-                    backupItemName: nil,
-                    options: [.usingNewMetadataOnly]
-                )
-            } else {
-                try fm.moveItem(at: stagedAppURL, to: destinationURL)
-            }
+            try AtomicDirectorySwap.swapFileOrDirectory(tempURL: stagedAppURL, into: destinationURL)
 
             destinationURL.openInFinder()
             if !Self.refersToSameFile(sourceURL, destinationURL) {
