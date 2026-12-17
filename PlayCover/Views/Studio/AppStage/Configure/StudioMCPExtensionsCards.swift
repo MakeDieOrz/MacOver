@@ -19,6 +19,7 @@ struct StudioMCPExtensionsCards: View {
     @State private var statusMessage: String?
     @State private var statusIsError = false
     @State private var runningCommandName: String?
+    @State private var testRunCommand: MCPAppExtensionCommand?
 
     private var bundleID: String { app.info.bundleIdentifier }
     private var manifest: MCPAppExtensionManifest? { extensionStore.manifest(for: bundleID) }
@@ -31,6 +32,14 @@ struct StudioMCPExtensionsCards: View {
         }
         .sheet(isPresented: $showEditorSheet) {
             MCPExtensionEditorSheet(bundleID: bundleID, appName: app.name, store: extensionStore)
+        }
+        .sheet(item: $testRunCommand) { command in
+            MCPExtensionTestRunSheet(command: command) { args in
+                testRunCommand = nil
+                runTest(command.name, args: args)
+            } onCancel: {
+                testRunCommand = nil
+            }
         }
     }
 
@@ -101,7 +110,11 @@ struct StudioMCPExtensionsCards: View {
                             MCStatusPill(verbatim: cmd.name, tone: cmd.enabled ? .info : .neutral, compact: true)
                             Spacer(minLength: 0)
                             Button {
-                                runTest(cmd.name)
+                                if let params = cmd.params, !params.isEmpty {
+                                    testRunCommand = cmd
+                                } else {
+                                    runTest(cmd.name, args: [:])
+                                }
                             } label: {
                                 if runningCommandName == cmd.name {
                                     ProgressView().controlSize(.mini)
@@ -196,12 +209,13 @@ struct StudioMCPExtensionsCards: View {
         }
     }
 
-    private func runTest(_ commandName: String) {
+    private func runTest(_ commandName: String, args: [String: MCPJSONValue]) {
         runningCommandName = commandName
         Task {
             let result = await mcpCoordinator.runExtensionCommandFromUI(
                 bundleID: bundleID,
-                commandName: commandName
+                commandName: commandName,
+                args: args
             )
             runningCommandName = nil
             statusIsError = (result.isError == true)
@@ -225,5 +239,144 @@ struct StudioMCPExtensionsCards: View {
             statusMessage = error.localizedDescription
             PlayCoverDiagnostics.reportError(error)
         }
+    }
+}
+
+private struct MCPExtensionTestRunSheet: View {
+    let command: MCPAppExtensionCommand
+    let onRun: ([String: MCPJSONValue]) -> Void
+    let onCancel: () -> Void
+
+    @State private var stringValues: [String: String]
+    @State private var boolValues: [String: Bool]
+
+    init(
+        command: MCPAppExtensionCommand,
+        onRun: @escaping ([String: MCPJSONValue]) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.command = command
+        self.onRun = onRun
+        self.onCancel = onCancel
+        var initialStrings: [String: String] = [:]
+        var initialBools: [String: Bool] = [:]
+        for param in command.params ?? [] {
+            switch param.type {
+            case .boolean:
+                if case .bool(let flag)? = param.defaultValue {
+                    initialBools[param.name] = flag
+                } else {
+                    initialBools[param.name] = false
+                }
+            case .number:
+                switch param.defaultValue {
+                case .int(let intVal):
+                    initialStrings[param.name] = String(intVal)
+                case .double(let dblVal):
+                    initialStrings[param.name] = String(dblVal)
+                default:
+                    initialStrings[param.name] = ""
+                }
+            case .string:
+                if case .string(let text)? = param.defaultValue {
+                    initialStrings[param.name] = text
+                } else {
+                    initialStrings[param.name] = ""
+                }
+            }
+        }
+        _stringValues = State(initialValue: initialStrings)
+        _boolValues = State(initialValue: initialBools)
+    }
+
+    private var canSubmit: Bool {
+        for param in command.params ?? [] where param.required == true {
+            if param.type == .boolean {
+                continue
+            }
+            let raw = (stringValues[param.name] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if raw.isEmpty {
+                return false
+            }
+            if param.type == .number, Double(raw) == nil {
+                return false
+            }
+        }
+        return true
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MCSpacing.medium) {
+            Text("mcp.ext.testRun.title")
+                .font(.headline)
+            Text(verbatim: "\(command.title) (\(command.name))")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            ForEach(command.params ?? []) { param in
+                VStack(alignment: .leading, spacing: 4) {
+                    if param.type == .boolean {
+                        Toggle(
+                            isOn: Binding(
+                                get: { boolValues[param.name] ?? false },
+                                set: { boolValues[param.name] = $0 }
+                            )
+                        ) {
+                            Text(verbatim: param.name)
+                        }
+                    } else {
+                        Text(verbatim: param.required == true ? "\(param.name) *" : param.name)
+                            .font(.caption.weight(.medium))
+                        TextField(
+                            "",
+                            text: Binding(
+                                get: { stringValues[param.name] ?? "" },
+                                set: { stringValues[param.name] = $0 }
+                            )
+                        )
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                    }
+                    if let desc = param.description, !desc.isEmpty {
+                        Text(verbatim: desc)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            HStack {
+                Button("button.Cancel", action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("mcp.ext.testRun.run") {
+                    var encoded: [String: MCPJSONValue] = [:]
+                    for param in command.params ?? [] {
+                        switch param.type {
+                        case .boolean:
+                            encoded[param.name] = .bool(boolValues[param.name] ?? false)
+                        case .number:
+                            let raw = (stringValues[param.name] ?? "")
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let intVal = Int(raw) {
+                                encoded[param.name] = .int(intVal)
+                            } else if let num = Double(raw) {
+                                encoded[param.name] = .double(num)
+                            }
+                        case .string:
+                            let raw = stringValues[param.name] ?? ""
+                            if !raw.isEmpty || param.required == true {
+                                encoded[param.name] = .string(raw)
+                            }
+                        }
+                    }
+                    onRun(encoded)
+                }
+                .buttonStyle(.mcProminent)
+                .disabled(!canSubmit)
+            }
+        }
+        .padding()
+        .frame(minWidth: 420)
     }
 }

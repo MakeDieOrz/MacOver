@@ -394,8 +394,12 @@ public enum MCPCLICommandExecutor {
             "/Applications",
             "/opt/homebrew",
             "/usr/local",
+            "/Library/Application Support/vphone-launchpad/Bundles",
+            "/Library/Application Support/vphone-launchpad/bundles",
             homeRoot + "/Applications",
             homeRoot + "/Library/Application Support/MacOver/VPhone/bundles",
+            homeRoot + "/Library/Application Support/vphone-launchpad/bundles",
+            homeRoot + "/Library/Application Support/vphone-launchpad/Bundles",
             homeRoot + "/Library/Containers/app.makedie.MacOver"
         ]
         guard managedRoots.contains(where: { MCPAgentPluginExporter.isSameOrInside(canonical, parent: $0) }) else {

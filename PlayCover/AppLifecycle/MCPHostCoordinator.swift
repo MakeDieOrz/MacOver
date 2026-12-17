@@ -328,7 +328,11 @@ final class MCPHostCoordinator {
         return outcome.result
     }
 
-    func runExtensionCommandFromUI(bundleID: String, commandName: String) async -> MCPToolCallResult {
+    func runExtensionCommandFromUI(
+        bundleID: String,
+        commandName: String,
+        args: [String: MCPJSONValue] = [:]
+    ) async -> MCPToolCallResult {
         guard let app = findApp(bundleID: bundleID) else {
             return .text("App '\(bundleID)' not found.", isError: true)
         }
@@ -339,7 +343,7 @@ final class MCPHostCoordinator {
               let cmd = manifest.commands.first(where: { $0.name == commandName }) else {
             return .text("Command '\(commandName)' not found for '\(bundleID)'.", isError: true)
         }
-        return await extensionRunner.run(command: cmd, app: app, pid: pid, args: [:], confirmed: true)
+        return await extensionRunner.run(command: cmd, app: app, pid: pid, args: args, confirmed: true)
     }
 
     // MARK: - 1. macover_apps
@@ -781,6 +785,40 @@ final class MCPHostCoordinator {
         return "clipboard:\(String(content.prefix(4_096)))"
     }
 
+    private struct AXFallbackActionRequest {
+        let app: PlayApp
+        let pid: pid_t
+        let action: String
+        let node: CompactedUINode?
+        let point: LogicalPoint
+        let step: [String: MCPJSONValue]
+    }
+
+    private func performAXActionWithFallback(_ request: AXFallbackActionRequest) async throws -> String {
+        let bundleID = request.app.info.bundleIdentifier
+        if let node = request.node, node.source == .ax {
+            try await axEngine.performAction(
+                bundleID: bundleID,
+                nodeID: node.rawID,
+                action: request.action,
+                text: request.step.string("text"),
+                clear: request.step.bool("clear") ?? true
+            )
+            return "\(request.action)[\(node.ref)]"
+        }
+        try await axEngine.performActionAtPoint(
+            pid: request.pid,
+            logicalPoint: request.point,
+            action: request.action
+        )
+        if let node = request.node {
+            return "\(request.action)[\(node.ref)]"
+        }
+        let px = Int(request.point.x.rounded())
+        let py = Int(request.point.y.rounded())
+        return "\(request.action)@(\(px),\(py))"
+    }
+
     private func executeSingleAction(
         app: PlayApp,
         pid: pid_t,
@@ -790,12 +828,14 @@ final class MCPHostCoordinator {
     ) async throws -> String {
         let bundleID = app.info.bundleIdentifier
         let action = normalizeActionName(rawAction)
+        let axActions: Set<String> = ["scroll_to", "menu", "increment", "decrement"]
 
         if let handled = try await handleKeyOrClipboardAction(action, step: step, target: .native(app, pid)) {
             return handled
         }
 
         // Abstract semantic/visual target support
+        var resolvedTargetStartPoint: LogicalPoint?
         if let rawTarget = step["target"],
            let targetObj = decodeJSONValue(MCPExtensionTarget.self, from: rawTarget) {
             let resolved = try await extensionRunner.resolveTarget(targetObj, app: app, pid: pid)
@@ -809,15 +849,30 @@ final class MCPHostCoordinator {
                 )
                 return "input:\(resolved.label ?? "target")"
             }
-            let gesture = (action == "long_press") ? "long_press" : "tap"
-            try await performResolvedTouchOrSemantic(
-                app: app,
-                pid: pid,
-                action: gesture,
-                resolved: resolved,
-                durationMs: step.int("durationMs")
-            )
-            return "\(gesture):\(resolved.label ?? "target")"
+            if axActions.contains(action) {
+                _ = try await performAXActionWithFallback(
+                    AXFallbackActionRequest(
+                        app: app,
+                        pid: pid,
+                        action: action,
+                        node: resolved.node,
+                        point: resolved.point,
+                        step: step
+                    )
+                )
+                return "\(action):\(resolved.label ?? "target")"
+            }
+            if action == "tap" || action == "long_press" {
+                try await performResolvedTouchOrSemantic(
+                    app: app,
+                    pid: pid,
+                    action: action,
+                    resolved: resolved,
+                    durationMs: step.int("durationMs")
+                )
+                return "\(action):\(resolved.label ?? "target")"
+            }
+            resolvedTargetStartPoint = resolved.point
         }
 
         var targetNode: CompactedUINode?
@@ -828,8 +883,9 @@ final class MCPHostCoordinator {
 
         let viewport = currentLogicalViewport(for: app)
         if let targetNode {
+            let centerPoint = try CoordinateMapper.centerPoint(of: targetNode.frame, viewport: viewport)
             let resolved = MCPExtensionRunner.ResolvedTarget(
-                point: try CoordinateMapper.centerPoint(of: targetNode.frame, viewport: viewport),
+                point: centerPoint,
                 node: targetNode,
                 label: targetNode.label,
                 frame: targetNode.frame
@@ -854,21 +910,24 @@ final class MCPHostCoordinator {
                 )
                 return "\(action)[\(targetNode.ref)]"
             }
-            let axActions: Set<String> = ["scroll_to", "menu", "increment", "decrement"]
-            if axActions.contains(action), targetNode.source == .ax {
-                try await axEngine.performAction(
-                    bundleID: bundleID,
-                    nodeID: targetNode.rawID,
-                    action: action,
-                    text: step.string("text"),
-                    clear: step.bool("clear") ?? true
+            if axActions.contains(action) {
+                return try await performAXActionWithFallback(
+                    AXFallbackActionRequest(
+                        app: app,
+                        pid: pid,
+                        action: action,
+                        node: targetNode,
+                        point: centerPoint,
+                        step: step
+                    )
                 )
-                return "\(action)[\(targetNode.ref)]"
             }
         }
 
         let startPoint: LogicalPoint
-        if let targetNode {
+        if let resolvedTargetStartPoint {
+            startPoint = resolvedTargetStartPoint
+        } else if let targetNode {
             startPoint = try CoordinateMapper.centerPoint(of: targetNode.frame, viewport: viewport)
         } else {
             startPoint = try CoordinateMapper.resolvePoint(
@@ -877,6 +936,19 @@ final class MCPHostCoordinator {
                 nx: step.double("nx"),
                 ny: step.double("ny"),
                 viewport: viewport
+            )
+        }
+
+        if axActions.contains(action) {
+            return try await performAXActionWithFallback(
+                AXFallbackActionRequest(
+                    app: app,
+                    pid: pid,
+                    action: action,
+                    node: nil,
+                    point: startPoint,
+                    step: step
+                )
             )
         }
 
@@ -2043,8 +2115,9 @@ final class MCPHostCoordinator {
         if probeIntensity != .quiet || svcTraps > 50 {
             recommendations.append(
                 "Elevated anti-cheat / integrity probe activity (intensity=\(probeIntensity.rawValue), "
-                    + "svcTraps/s=\(svcTraps)); inspect shield domains or toggle "
-                    + "strictEmulationMode / interceptInlineSyscalls."
+                    + "svcTraps/s=\(svcTraps)); inspect shield domains, toggle strictEmulationMode via "
+                    + "macover_settings, or adjust interceptInlineSyscalls in MacOver Studio App Settings "
+                    + "(protected from MCP patching)."
             )
         }
         if !tlsErrors.isEmpty {
@@ -2727,10 +2800,10 @@ final class MCPHostCoordinator {
 
         try await performBridgeTouchGesture(bundleID: bundleID, pid: pid, gesture: "tap", start: resolved.point)
         try? await Task.sleep(nanoseconds: 120_000_000)
-        try await performFocusedTextEntry(app: app, pid: pid, text: text)
+        try await performFocusedTextEntry(app: app, pid: pid, text: text, clear: clear)
     }
 
-    func performFocusedTextEntry(app: PlayApp, pid: pid_t, text: String) async throws {
+    func performFocusedTextEntry(app: PlayApp, pid: pid_t, text: String, clear: Bool = true) async throws {
         let pasteboard = NSPasteboard.general
         let savedItems: [NSPasteboardItem] = (pasteboard.pasteboardItems ?? []).compactMap { item in
             let copy = NSPasteboardItem()
@@ -2758,8 +2831,10 @@ final class MCPHostCoordinator {
         pasteboard.setString(text, forType: .string)
         didModifyPasteboard = true
         resolvedRunningApp(for: app)?.activate(options: [])
-        try await axEngine.sendKeyboardEvent(pid: pid, key: "a", modifiers: ["cmd"])
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        if clear {
+            try await axEngine.sendKeyboardEvent(pid: pid, key: "a", modifiers: ["cmd"])
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
         try await axEngine.sendKeyboardEvent(pid: pid, key: "v", modifiers: ["cmd"])
         try? await Task.sleep(nanoseconds: 60_000_000)
     }

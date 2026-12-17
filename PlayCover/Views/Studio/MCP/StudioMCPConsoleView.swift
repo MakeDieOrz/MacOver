@@ -23,6 +23,7 @@ struct StudioMCPConsoleView: View {
     @State private var copiedSkillPrompt = false
     @State private var exportMessage: String?
     @State private var extStatusMessage: String?
+    @State private var pendingDeleteOrphanBundleID: String?
     @State private var activityToolFilter = "all"
     @State private var copyFeedbackResetTask: Task<Void, Never>?
     @State private var skillPromptResetTask: Task<Void, Never>?
@@ -48,6 +49,34 @@ struct StudioMCPConsoleView: View {
             copyFeedbackResetTask = nil
             skillPromptResetTask?.cancel()
             skillPromptResetTask = nil
+        }
+        .alert(
+            "mcp.ext.console.deleteOrphan",
+            isPresented: Binding(
+                get: { pendingDeleteOrphanBundleID != nil },
+                set: { if !$0 { pendingDeleteOrphanBundleID = nil } }
+            )
+        ) {
+            Button("button.Cancel", role: .cancel) {
+                pendingDeleteOrphanBundleID = nil
+            }
+            Button("containers.action.remove", role: .destructive) {
+                if let bundleID = pendingDeleteOrphanBundleID {
+                    pendingDeleteOrphanBundleID = nil
+                    do {
+                        try extensionStore.deleteManifest(for: bundleID)
+                    } catch {
+                        extStatusMessage = error.localizedDescription
+                    }
+                }
+            }
+        } message: {
+            Text(
+                String(
+                    format: MCLocalizer.localized("mcp.ext.console.deleteOrphan.message", locale: locale),
+                    pendingDeleteOrphanBundleID ?? ""
+                )
+            )
         }
         .accessibilityIdentifier("studio.mcp")
     }
@@ -291,6 +320,14 @@ struct StudioMCPConsoleView: View {
                             if let app {
                                 Button("mcp.ext.console.manage") {
                                     context.openWorkbench(app, StudioConfigureSection.mcpExtensions.rawValue)
+                                }
+                                .buttonStyle(.mcSecondary)
+                                .controlSize(.small)
+                            } else {
+                                Button(role: .destructive) {
+                                    pendingDeleteOrphanBundleID = manifest.bundleID
+                                } label: {
+                                    Label("mcp.ext.console.deleteOrphan", systemImage: "trash")
                                 }
                                 .buttonStyle(.mcSecondary)
                                 .controlSize(.small)

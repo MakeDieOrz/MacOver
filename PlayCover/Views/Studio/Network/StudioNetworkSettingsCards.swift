@@ -154,6 +154,17 @@ struct StudioProxySettingsCard: View {
                 }
             )
         )
+        MCToggleRow(
+            titleKey: "settings.network.mitmAllowLoopbackMapRemote",
+            isOn: Binding(
+                get: { settings.settings.mitmAllowLoopbackMapRemote },
+                set: { newValue in
+                    settings.update { $0.mitmAllowLoopbackMapRemote = newValue }
+                    syncLiveMITM()
+                }
+            ),
+            detailKey: "settings.network.mitmAllowLoopbackMapRemote.help"
+        )
     }
 
     private var hostsEditor: some View {

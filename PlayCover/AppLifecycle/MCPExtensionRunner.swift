@@ -322,7 +322,8 @@ final class MCPExtensionRunner {
                 try await coordinator.performFocusedTextEntry(
                     app: app,
                     pid: pid,
-                    text: textValue
+                    text: textValue,
+                    clear: step.clear ?? true
                 )
             }
 

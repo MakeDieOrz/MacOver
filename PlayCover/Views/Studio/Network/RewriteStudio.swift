@@ -337,6 +337,7 @@ struct StudioRewriteRuleEditorSheet: View {
     @State private var mockStatus = 200
     @State private var mockHeadersText = "Content-Type: application/json"
     @State private var mockBody = "{}"
+    @State private var mockBodyIsBase64 = false
     @State private var mockDelayMs = 0
 
     @State private var redirectURL = ""
@@ -380,10 +381,11 @@ struct StudioRewriteRuleEditorSheet: View {
         _actionKind = State(initialValue: StudioRewriteActionKind(action: initialRule.action))
 
         switch initialRule.action {
-        case .mockResponse(let code, let headers, let body, _, let delay):
+        case .mockResponse(let code, let headers, let body, let bodyIsBase64, let delay):
             _mockStatus = State(initialValue: code)
             _mockHeadersText = State(initialValue: Self.formatHeaderLines(headers))
             _mockBody = State(initialValue: body)
+            _mockBodyIsBase64 = State(initialValue: bodyIsBase64)
             _mockDelayMs = State(initialValue: delay)
         case .redirect(let targetURL, let statusCode):
             _redirectURL = State(initialValue: targetURL)
@@ -524,6 +526,9 @@ struct StudioRewriteRuleEditorSheet: View {
                     .frame(height: 120)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
             }
+            Toggle("network.rewrite.bodyIsBase64", isOn: $mockBodyIsBase64)
+                .toggleStyle(.switch)
+                .controlSize(.small)
         case .replaceBody:
             phasePicker
             labeledField("studio.network.rewrites.find") {
@@ -601,6 +606,12 @@ struct StudioRewriteRuleEditorSheet: View {
                     .textFieldStyle(.roundedBorder)
                     .font(MCTypography.captionMono)
             }
+            let normalizedHost = mapHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normalizedHost == "127.0.0.1" || normalizedHost == "localhost" || normalizedHost == "::1" {
+                Text("settings.network.mitmAllowLoopbackMapRemote.help")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         case .delay:
             labeledField("studio.network.rewrites.delayMs") {
                 TextField("", value: $delayMs, format: .number)
@@ -657,7 +668,7 @@ struct StudioRewriteRuleEditorSheet: View {
                 statusCode: max(100, min(599, mockStatus)),
                 headers: Self.parseHeaderLines(mockHeadersText),
                 body: mockBody,
-                bodyIsBase64: false,
+                bodyIsBase64: mockBodyIsBase64,
                 delayMs: max(0, mockDelayMs)
             )
         case .redirect:

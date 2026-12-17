@@ -426,7 +426,7 @@ final class MITMProxyCoordinator {
             blockedURLPatterns: settings.blockedURLPatterns,
             rewriteRules: settings.networkRewriteRules,
             captureBodies: settings.mitmCaptureBodies,
-            blockLoopbackTargets: true
+            blockLoopbackTargets: !settings.mitmAllowLoopbackMapRemote
         )
     }
 }

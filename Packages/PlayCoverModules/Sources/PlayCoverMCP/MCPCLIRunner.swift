@@ -54,6 +54,7 @@ public enum MCPSettingsPatchPolicy {
         "externalProxyHost",
         "externalProxyPort",
         "externalProxyProtocol",
+        "mitmAllowLoopbackMapRemote",
         "mitmAllowPinningBypass",
         "playChainDebugging",
         "bypass",

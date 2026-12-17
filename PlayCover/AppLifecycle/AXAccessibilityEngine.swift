@@ -662,6 +662,79 @@ actor AXAccessibilityEngine {
         }
     }
 
+    func performActionAtPoint(
+        pid: pid_t,
+        logicalPoint: LogicalPoint,
+        action: String
+    ) throws {
+        guard Self.isProcessTrusted(prompt: false) else {
+            throw AXBridgeError.permissionDenied
+        }
+        let axActionName: String
+        switch action {
+        case "press":
+            axActionName = kAXPressAction as String
+        case "increment":
+            axActionName = kAXIncrementAction as String
+        case "decrement":
+            axActionName = kAXDecrementAction as String
+        case "menu":
+            axActionName = kAXShowMenuAction as String
+        case "scroll_to":
+            axActionName = "AXScrollToVisible"
+        default:
+            throw AXBridgeError.actionFailed("Unsupported AX action '\(action)'")
+        }
+
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 1.0)
+        var windows = copyAttribute(appElement, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        if windows.isEmpty,
+           let focused = copyElementAttribute(appElement, kAXFocusedWindowAttribute) {
+            windows = [focused]
+        }
+        guard !windows.isEmpty else {
+            throw AXBridgeError.noWindow(pid)
+        }
+        let primaryWindow = copyElementAttribute(appElement, kAXMainWindowAttribute)
+            ?? copyElementAttribute(appElement, kAXFocusedWindowAttribute)
+            ?? windows[0]
+        let winFrame = readFrame(primaryWindow) ?? UITreeRect(x: 0, y: 0, width: 1280, height: 800)
+        let metrics = extractWindowContentMetrics(
+            from: primaryWindow,
+            windowFrame: CGRect(
+                x: winFrame.x,
+                y: winFrame.y,
+                width: winFrame.width,
+                height: winFrame.height
+            )
+        )
+        let baseOrigin = metrics.contentFrame?.origin ?? CGPoint(x: winFrame.x, y: winFrame.y)
+        let topOffset = metrics.contentFrame == nil ? (metrics.titlebarHeight ?? 0) : 0
+        let screenX = Float(baseOrigin.x + logicalPoint.x)
+        let screenY = Float(baseOrigin.y + topOffset + logicalPoint.y)
+
+        var hitElement: AXUIElement?
+        let hitErr = AXUIElementCopyElementAtPosition(appElement, screenX, screenY, &hitElement)
+        guard hitErr == .success, let hit = hitElement else {
+            throw AXBridgeError.actionFailed("AXUIElementCopyElementAtPosition returned \(hitErr.rawValue)")
+        }
+
+        var candidate: AXUIElement = hit
+        for _ in 0..<4 {
+            if copyActions(candidate).contains(axActionName) {
+                AXUIElementSetMessagingTimeout(candidate, 1.0)
+                try performAXAction(candidate, name: axActionName as CFString)
+                return
+            }
+            guard let parent = copyElementAttribute(candidate, kAXParentAttribute) else { break }
+            candidate = parent
+        }
+
+        AXUIElementSetMessagingTimeout(hit, 1.0)
+        try performAXAction(hit, name: axActionName as CFString)
+    }
+
     private func isWarmStreamStillValid(_ warmStream: PooledWindowStream, pid: pid_t) -> Bool {
         guard let infoList = CGWindowListCopyWindowInfo(
             [.optionIncludingWindow],

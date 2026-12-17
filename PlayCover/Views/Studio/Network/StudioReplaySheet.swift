@@ -106,7 +106,7 @@ struct StudioReplaySheet: View {
 
             Divider()
             HStack {
-                Button("button.Cancel") {
+                Button(replayedEntry != nil ? "button.Close" : "button.Cancel") {
                     onDone(replayedEntry)
                 }
                 .keyboardShortcut(.cancelAction)
@@ -153,7 +153,6 @@ struct StudioReplaySheet: View {
                 let result = try await mitm.replay(entryID: entry.id, for: entry.bundleID, overrides: overrides)
                 replayedEntry = result
                 isSending = false
-                onDone(result)
             } catch {
                 isSending = false
                 errorMessage = error.localizedDescription

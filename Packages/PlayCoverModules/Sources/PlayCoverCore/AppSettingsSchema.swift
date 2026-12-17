@@ -78,6 +78,7 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
     public var mitmAllowPinningBypass: Bool = false
     public var hideProxyFromApp: Bool = true
     public var mitmCaptureBodies: Bool = true
+    public var mitmAllowLoopbackMapRemote: Bool = false
     public var keymappingDisabledAt: Float = 0
     public var frameRateTarget: String = FrameRateTarget.adaptive.rawValue
     public var reportedIOSVersion: String = ReportedIOSVersionMode.automatic.rawValue
@@ -182,6 +183,7 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         mitmAllowPinningBypass = dec(.mitmAllowPinningBypass, false)
         hideProxyFromApp = dec(.hideProxyFromApp, true)
         mitmCaptureBodies = dec(.mitmCaptureBodies, true)
+        mitmAllowLoopbackMapRemote = dec(.mitmAllowLoopbackMapRemote, false)
         keymappingDisabledAt = Self.decodeFloat(from: c, forKey: .keymappingDisabledAt, default: 0)
         frameRateTarget = FrameRateTarget(rawSetting: str(.frameRateTarget)).rawValue
         reportedIOSVersion = ReportedIOSVersionMode(rawSetting: str(.reportedIOSVersion)).rawValue
@@ -618,6 +620,7 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         mitmAllowPinningBypass = other.mitmAllowPinningBypass
         hideProxyFromApp = other.hideProxyFromApp
         mitmCaptureBodies = other.mitmCaptureBodies
+        mitmAllowLoopbackMapRemote = other.mitmAllowLoopbackMapRemote
     }
 
     public mutating func resetNetworkConfig() {
