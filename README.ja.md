@@ -42,31 +42,32 @@
 
 MacOver は [PlayCover](https://github.com/PlayCover/PlayCover) および [PlayTools](https://github.com/PlayCover/PlayTools) を土台に、**Apple Silicon + macOS 26 Tahoe 以降**向けに UI・コンテナ分離・ランタイム仮想化・ビルド構成を全面的に作り直したフォークです。
 
-CPU エミュレーションを使わず Mac Catalyst と注入ランタイム `PlayTools` で ARM64 バイナリをそのまま実行し、**MacOver 1.2** ではさらに任意の仮想化 iOS コンテナ（`MacOverVPhone` + 外部 `VPhone.bundle`）を統合。シングルシェルの **Studio ワークスペース**、組み込み MITM ネットワークスタジオ、ローカル MCP 連携、暗号化キーチェーン（`KeyCover` / `PlayChain`）、きめ細かなサンドボックス権限制御をまとめて提供します。
+CPU エミュレーションを使わず Mac Catalyst と注入ランタイム `PlayTools` で ARM64 バイナリをそのまま実行し、**MacOver 1.3** では任意の仮想化 iOS コンテナ（`MacOverVPhone` + 外部 `VPhone.bundle`）、内蔵自律ゲームエージェント（`Lumine 2`）、ローカル MCP 連携、シングルシェルの **Studio ワークスペース**、MITM ネットワークスタジオ、暗号化キーチェーン（`KeyCover` / `PlayChain`）、Sparkle + ローカル署名自動再署名を統合して提供します。
 
 ![MacOver ライトモード](./images/light.png#gh-light-mode-only)
 ![MacOver ダークモード](./images/dark.png#gh-dark-mode-only)
 
 ## Studio UI プレビュー
 
-![MacOver 1.1 Studio ワークスペース（ライト）](./images/studio-workspace-light.png#gh-light-mode-only)
-![MacOver 1.1 Studio ワークスペース（ダーク）](./images/studio-workspace-dark.png#gh-dark-mode-only)
+![MacOver Studio ワークスペース（ライト）](./images/studio-workspace-light.png#gh-light-mode-only)
+![MacOver Studio ワークスペース（ダーク）](./images/studio-workspace-dark.png#gh-dark-mode-only)
 
 | App Stage ワークベンチ | Network & MITM Studio |
 | --- | --- |
-| ![MacOver 1.1 App Stage（ライト）](./images/studio-stage-light.png#gh-light-mode-only)![MacOver 1.1 App Stage（ダーク）](./images/studio-stage-dark.png#gh-dark-mode-only) | ![MacOver 1.1 Network Studio（ライト）](./images/studio-network-light.png#gh-light-mode-only)![MacOver 1.1 Network Studio（ダーク）](./images/studio-network-dark.png#gh-dark-mode-only) |
+| ![MacOver App Stage（ライト）](./images/studio-stage-light.png#gh-light-mode-only)![MacOver App Stage（ダーク）](./images/studio-stage-dark.png#gh-dark-mode-only) | ![MacOver Network Studio（ライト）](./images/studio-network-light.png#gh-light-mode-only)![MacOver Network Studio（ダーク）](./images/studio-network-dark.png#gh-dark-mode-only) |
 
-## MacOver 1.2 の特徴と本家 PlayCover との違い
+## MacOver 1.3 の特徴と本家 PlayCover との違い
 
-| 項目 | 本家 PlayCover | MacOver 1.2 |
+| 項目 | 本家 PlayCover | MacOver 1.3 |
 | --- | --- | --- |
 | **デュアルエンジン & vphone コンテナ** | Mac Catalyst の単一実行のみ（手動 `nvram` 案内） | ネイティブ Mac Catalyst＋任意の仮想化 iOS コンテナ（`MacOverVPhone` + 外部 `VPhone.bundle`、`MCIPASliceNormalizer` による 64-bit `arm64` 薄型化、`Coverfile` レイヤービルド、同梱 `macover-cli`、ネイティブ/コンテナ統合ライブラリ、起動時自動ロック解除、終了時グレースフル停止、読み取り専用 `MCHostPreflightView` による旧 PlaySign / `nvram` 変更の廃止） |
-| **統合 Studio UI** | 旧 SwiftUI 分割レイアウト＋UI を止めるモーダル | macOS 26+ ネイティブ Liquid Glass によるシングルシェル **Studio**（`StudioRootView`、`StudioRail`、`StudioLiveDockHost`、`StudioCommandBar`、`StudioAppStageView`、`StudioCommandCenterView`、`StudioFleetMonitorView`、`NetworkStudioView`、`StudioStoreView`、`StudioDiagnosticsConsoleView`）。1.0 の旧分割 UI を廃止 |
-| **ネットワーク & MITM** | 基本的なホスト遮断のみ | アプリ別の HTTP/HTTPS/WebSocket MITM キャプチャ＆プロキシ（`PlayCoverNetwork` + `CPlayCoverNetRules`）、アプリ単位で分離された独自 Root CA、書き換え/Mock/リダイレクト/障害注入ルール、Dry-Run テスター、cURL・HAR 1.2 エクスポート |
-| **MCP & 自動化連携** | AI / エージェント連携なし | `127.0.0.1` 限定で `0600` トークン保護されたローカル MCP サーバー（`PlayCoverMCP`、`macover-mcp`）、アクセシビリティ＋任意有効の 60Hz `CoverUseBridge`、低トークンなアプリ別カスタム MCP 拡張（`agent-plugin/macover-cover-use`） |
+| **統合 Studio UI & 設定** | 旧 SwiftUI 分割レイアウト＋UI を止めるモーダル | macOS 26+ ネイティブ Liquid Glass によるシングルシェル **Studio**（`StudioRootView`、`StudioRail`、`StudioLiveDockHost`、`StudioCommandBar`、`StudioAppStageView`、`StudioCommandCenterView`、`StudioFleetMonitorView`、`NetworkStudioView`、`StudioStoreView`、`StudioDiagnosticsConsoleView`）。設定画面を左レールへ統合し 1.0 の旧分割 UI を廃止 |
+| **内蔵 Lumine 2 & MCP エージェント連携** | AI / エージェント連携なし | 自律型内蔵ゲームエージェント（`PlayCoverLumine` + `StudioLumineAgentView`）：ロックフリー SHM 合成入力、`ScreenCaptureKit` キャプチャ、適応的推論制御、安全予算・決済ガード。さらに `127.0.0.1` + `0600` トークン保護されたローカル MCP サーバー（`PlayCoverMCP`、`macover-mcp`）、AX＋60Hz `CoverUseBridge`、アプリ別カスタム拡張（`agent-plugin/macover-cover-use`）を搭載 |
+| **コントローラー・キーマップ・表示強化** | 固定ステップの簡易タッチ変換のみ | コントローラー・タッチ応答カーブと `CADisplayLink` フレーム同期入力（`PTCoordinateMath`）、合成ポインター／HID→Carbon 変換、アプリ別フレームレート・Metal HUD・ピクセル予算制御に対応 |
+| **ネットワーク & MITM** | 基本的なホスト遮断のみ | アプリ別の HTTP/HTTPS/WebSocket MITM キャプチャ＆プロキシ（`PlayCoverNetwork` + `CPlayCoverNetRules`）、アプリ単位で分離された独自 Root CA、書き換え/Mock/リダイレクト/Map Remote/障害注入ルール、リクエスト Replay、Dry-Run テスター、cURL・HAR 1.2 エクスポート |
 | **共存性とデータ分離** | `io.playcover.PlayCover` と共通パス `~/Library/Frameworks/PlayTools.framework` を占有 | `app.makedie.MacOver` 配下に完全分離。`PlayTools.framework` 同梱、AES-GCM 暗号化 `KeyCover` + `PlayChain` SQLite WAL、`SecureContainerFS`、個別サンドボックス権限設定、`app.makedie.MacOver.Helper` を別管理 |
-| **仮想化と検出回避** | 基本的な `PlayTools` フック中心 | モジュール化された C/ObjC サブシステム（`PTFSVirtualizer`、`PTDyldVirtualizer`、`PTSystemSpoofer`、任意有効の ARM64 `svc #0x80` インライン捕捉 `PTSvcInterceptor`）、厳格エミュレーションモード、仮想カメラ（`PTVirtualCameraFeed` 画像/QR/ループ動画）、仮想位置情報（`PTLocationVirtualizer`）、スレッドレス共有メモリ計測（`PTTelemetryShm` / `PlayCoverTelemetry`） |
-| **復旧・多言語・CI** | クラッシュ時は手動対処、翻訳は一部のみ | 3 秒以内の異常終了を検知して次回セーフモード起動する `PTSafeMode`、`PluginManifest.json` + `PTRegistration` 動的隠蔽、**全 21 言語**完全ローカライズ（`ar, ca, da, de, en, es, fa, fr, hi, id, it, ja, ko, pt-BR, ro, ru, tr, uk, vi, zh-Hans, zh-Hant`）、`./ci/fast_check.sh --full`＋Clang 静的解析＋ヘッドレス実行ハーネス |
+| **仮想化と iOS 互換シム** | 基本的な `PlayTools` フック中心 | モジュール化された C/ObjC サブシステム（`PTFSVirtualizer`、`PTDyldVirtualizer`、`PTSystemSpoofer`、任意有効の ARM64 `svc #0x80` 捕捉 `PTSvcInterceptor`）、`DeviceCheck`/`AppAttest`・`StoreKit 2`・`ActivityKit` 互換シム、厳格エミュレーションモード、仮想カメラ、仮想位置情報、スレッドレス SHM 計測（`PTTelemetryShm` / `PlayCoverTelemetry`） |
+| **アップデート・復旧・多言語・CI** | クラッシュ時は手動対処、翻訳は一部のみ | Sparkle（`Stable` / `Pre-release` チャンネル）＋ Plan C ローカル署名自動再署名（`macover local-sign`）＋ Homebrew Cask 連携、`PTSafeMode` 3 秒以内クラッシュ復旧、**全 21 言語**完全ローカライズ、`./ci/fast_check.sh --full`＋Clang 静的解析＋20 項目のヘッドレス実行ハーネス |
 
 ## インストール
 

@@ -49,24 +49,25 @@ It executes iOS ARM64 binaries directly through Mac Catalyst and an injected `Pl
 
 ## Studio UI Preview
 
-![MacOver 1.1 Studio Workspace (Light)](./images/studio-workspace-light.png#gh-light-mode-only)
-![MacOver 1.1 Studio Workspace (Dark)](./images/studio-workspace-dark.png#gh-dark-mode-only)
+![MacOver Studio Workspace (Light)](./images/studio-workspace-light.png#gh-light-mode-only)
+![MacOver Studio Workspace (Dark)](./images/studio-workspace-dark.png#gh-dark-mode-only)
 
 | App Stage Workbench | Network & MITM Studio |
 | --- | --- |
-| ![MacOver 1.1 App Stage (Light)](./images/studio-stage-light.png#gh-light-mode-only)![MacOver 1.1 App Stage (Dark)](./images/studio-stage-dark.png#gh-dark-mode-only) | ![MacOver 1.1 Network Studio (Light)](./images/studio-network-light.png#gh-light-mode-only)![MacOver 1.1 Network Studio (Dark)](./images/studio-network-dark.png#gh-dark-mode-only) |
+| ![MacOver App Stage (Light)](./images/studio-stage-light.png#gh-light-mode-only)![MacOver App Stage (Dark)](./images/studio-stage-dark.png#gh-dark-mode-only) | ![MacOver Network Studio (Light)](./images/studio-network-light.png#gh-light-mode-only)![MacOver Network Studio (Dark)](./images/studio-network-dark.png#gh-dark-mode-only) |
 
-## What's New in MacOver 1.2 & Why MacOver?
+## What's New in MacOver 1.3 & Why MacOver?
 
-| Area | Upstream PlayCover | MacOver 1.2 |
+| Area | Upstream PlayCover | MacOver 1.3 |
 | --- | --- | --- |
 | **Dual-Engine Runtime & vphone Containers** | Mac Catalyst execution only; manual `nvram` boot-arg guides | Native Mac Catalyst + optional virtualized iOS container engine (`MacOverVPhone`, external `VPhone.bundle`, `MCIPASliceNormalizer` 64-bit `arm64` thinning, `Coverfile` layered builds, bundled `macover-cli`, unified Native + Container App Library, auto-unlock GUI app launch, graceful quit shutdown, and read-only `MCHostPreflightView` replacing legacy PlaySign / `nvram` mutation) |
-| **Unified Studio UI** | Legacy SwiftUI split view + blocking `NSAlert` popups | Single-shell macOS 26+ Liquid Glass **Studio** (`StudioRootView`, `StudioRail`, `StudioLiveDockHost`, `StudioCommandBar`, `StudioAppStageView`, `StudioCommandCenterView`, `StudioFleetMonitorView`, `NetworkStudioView`, `StudioStoreView`, `StudioDiagnosticsConsoleView`); Classic 1.0 split-view UI retired |
-| **Network & MITM Studio** | Basic host-list filtering only | Built-in per-app HTTP/HTTPS/WebSocket MITM capture & proxy (`PlayCoverNetwork` + `CPlayCoverNetRules`), isolated per-app root CA, rewrite/mock/redirect/fault rules, Dry-Run tester, cURL & HAR 1.2 export |
-| **MCP & Automation** | No AI / agent integration | Local loopback `127.0.0.1` MCP server (`PlayCoverMCP`, `macover-mcp`) with `0600` session token, Accessibility + opt-in 60Hz `CoverUseBridge`, custom low-token per-app MCP extensions (`agent-plugin/macover-cover-use`) |
+| **Unified Studio UI & Settings** | Legacy SwiftUI split view + blocking `NSAlert` popups | Single-shell macOS 26+ Liquid Glass **Studio** (`StudioRootView`, `StudioRail`, `StudioLiveDockHost`, `StudioCommandBar`, `StudioAppStageView`, `StudioCommandCenterView`, `StudioFleetMonitorView`, `NetworkStudioView`, `StudioStoreView`, `StudioDiagnosticsConsoleView`) with Settings integrated cleanly into the left rail; Classic 1.0 split-view UI retired |
+| **Built-in Lumine 2 Agent & MCP Automation** | No AI / agent integration | Autonomous built-in game agent (`PlayCoverLumine` + `StudioLumineAgentView`) with lock-free SHM synthetic input, `ScreenCaptureKit` capture, adaptive reasoning, payment guard & session budgets; plus local `127.0.0.1` MCP server (`PlayCoverMCP`, `macover-mcp`) with `0600` session token, AX + 60Hz `CoverUseBridge`, and custom per-app extensions (`agent-plugin/macover-cover-use`) |
+| **Controller, Keymapping & Display** | Basic fixed-step touch simulation | Configurable controller-to-touch response curves & `CADisplayLink` frame-aligned input (`PTCoordinateMath`), synthetic pointer/HID translation, and per-app frame-rate / Metal HUD / pixel budget controls |
+| **Network & MITM Studio** | Basic host-list filtering only | Built-in per-app HTTP/HTTPS/WebSocket MITM capture & proxy (`PlayCoverNetwork` + `CPlayCoverNetRules`), isolated per-app root CA, rewrite/mock/redirect/map-remote/fault rules, request Replay, Dry-Run tester, cURL & HAR 1.2 export |
 | **Coexistence & Isolation** | Global `io.playcover.PlayCover` container and shared `~/Library/Frameworks/PlayTools.framework` | Isolated under `app.makedie.MacOver`, container-local `PlayTools.framework`, AES-GCM `KeyCover` + `PlayChain` SQLite WAL, `SecureContainerFS`, granular Sandbox Permissions, and `app.makedie.MacOver.Helper` |
-| **Runtime & Anti-Detection** | Baseline `PlayTools` hooks | Modular C/ObjC subsystems (`PTFSVirtualizer`, `PTDyldVirtualizer`, `PTSystemSpoofer`, optional ARM64 `svc #0x80` `PTSvcInterceptor`), Strict Emulation Mode, Virtual Camera (`PTVirtualCameraFeed` image/QR/video loop), Virtual Location (`PTLocationVirtualizer`), zero-thread shared-memory telemetry (`PTTelemetryShm` / `PlayCoverTelemetry`) |
-| **Crash Recovery, i18n & CI** | Manual troubleshooting on crash; partial localizations | `PTSafeMode` early-crash (<3s) recovery, `PluginManifest.json` `UserPlugins` with `PTRegistration`, full **21-language** localization (`ar, ca, da, de, en, es, fa, fr, hi, id, it, ja, ko, pt-BR, ro, ru, tr, uk, vi, zh-Hans, zh-Hant`), `./ci/fast_check.sh --full` pipeline + Clang Static Analyzer + `RuntimeHarness` |
+| **Runtime Hardening & iOS Shims** | Baseline `PlayTools` hooks | Modular C/ObjC subsystems (`PTFSVirtualizer`, `PTDyldVirtualizer`, `PTSystemSpoofer`, optional ARM64 `svc #0x80` `PTSvcInterceptor`), modern iOS framework shims (`DeviceCheck` / `AppAttest`, `StoreKit 2`, `ActivityKit`), Strict Emulation Mode, Virtual Camera (`PTVirtualCameraFeed`), Virtual Location (`PTLocationVirtualizer`), zero-thread SHM telemetry (`PTTelemetryShm` / `PlayCoverTelemetry`) |
+| **Updates, Recovery, i18n & CI** | Manual troubleshooting on crash; partial localizations | Sparkle updates with **Stable** & **Pre-release** channels + Plan C per-machine local signing (`macover local-sign`) + Homebrew Cask auto-sync, `PTSafeMode` early-crash (<3s) recovery, full **21-language** localization (`ar, ca, da, de, en, es, fa, fr, hi, id, it, ja, ko, pt-BR, ro, ru, tr, uk, vi, zh-Hans, zh-Hant`), `./ci/fast_check.sh --full` + Clang Static Analyzer + `RuntimeHarness` |
 
 ## Install
 

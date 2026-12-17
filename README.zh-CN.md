@@ -42,31 +42,32 @@
 
 MacOver 是基于 [PlayCover](https://github.com/PlayCover/PlayCover) 和 [PlayTools](https://github.com/PlayCover/PlayTools) 深度重构的衍生分支，专门面向 **Apple Silicon + macOS 26 Tahoe 及更新系统**。
 
-原理上依旧走 Mac Catalyst + 注入 `PlayTools` 原生执行 ARM64 代码，同时在 **1.2 版本**引入可选的硬件虚拟化 iOS 容器引擎（`MacOverVPhone` + 外部 `VPhone.bundle`），将原生与应用容器统一收进单壳层 **Studio 工作区**，配合内置 MITM 网络工作台、本地 MCP 自动化服务、`KeyCover` 加密钥匙串存储与精细化沙盒权限控制。
+原理上依旧走 Mac Catalyst + 注入 `PlayTools` 原生执行 ARM64 代码，同时在 **1.3 版本**中将硬件虚拟化 iOS 容器引擎（`MacOverVPhone` + 外部 `VPhone.bundle`）、内置自主游戏智能体（`Lumine 2`）与外置 MCP 自动化统一收进单壳层 **Studio 工作区**，配合内置 MITM 网络工作台、Sparkle 多通道自动更新 + 本地签名保留权、`KeyCover` 加密钥匙串存储与精细化沙盒权限控制。
 
 ![MacOver 浅色界面](./images/light.png#gh-light-mode-only)
 ![MacOver 深色界面](./images/dark.png#gh-dark-mode-only)
 
 ## Studio 界面预览
 
-![MacOver 1.1 Studio 主工作区（浅色）](./images/studio-workspace-light.png#gh-light-mode-only)
-![MacOver 1.1 Studio 主工作区（深色）](./images/studio-workspace-dark.png#gh-dark-mode-only)
+![MacOver Studio 主工作区（浅色）](./images/studio-workspace-light.png#gh-light-mode-only)
+![MacOver Studio 主工作区（深色）](./images/studio-workspace-dark.png#gh-dark-mode-only)
 
 | 应用工作台（App Stage） | 网络与 MITM 工作台 |
 | --- | --- |
-| ![MacOver 1.1 应用工作台（浅色）](./images/studio-stage-light.png#gh-light-mode-only)![MacOver 1.1 应用工作台（深色）](./images/studio-stage-dark.png#gh-dark-mode-only) | ![MacOver 1.1 网络工作台（浅色）](./images/studio-network-light.png#gh-light-mode-only)![MacOver 1.1 网络工作台（深色）](./images/studio-network-dark.png#gh-dark-mode-only) |
+| ![MacOver 应用工作台（浅色）](./images/studio-stage-light.png#gh-light-mode-only)![MacOver 应用工作台（深色）](./images/studio-stage-dark.png#gh-dark-mode-only) | ![MacOver 网络工作台（浅色）](./images/studio-network-light.png#gh-light-mode-only)![MacOver 网络工作台（深色）](./images/studio-network-dark.png#gh-dark-mode-only) |
 
-## 1.2 版本亮点与原版 PlayCover 对比
+## 1.3 版本亮点与原版 PlayCover 对比
 
-| 对比维度 | 原版 PlayCover | MacOver 1.2 |
+| 对比维度 | 原版 PlayCover | MacOver 1.3 |
 | --- | --- | --- |
 | **双引擎与 vphone 容器** | 仅支持 Mac Catalyst 原生运行，需手动修改 `nvram` | 原生 Mac Catalyst 与可选 iOS 虚拟机容器双引擎并存（`MacOverVPhone` + 外部 `VPhone.bundle`、`MCIPASliceNormalizer` 宿主侧 64 位瘦身、`Coverfile` 分层构建、内置 `macover-cli` CLI、统一应用库同屏展示原生与容器实例、GUI 自动解锁直达应用以及退出时优雅停止容器），并以只读 `MCHostPreflightView` 取代旧版 PlaySign / `nvram` 修改逻辑 |
-| **统一 Studio 界面** | 旧版 SwiftUI 分栏布局，弹窗容易阻塞主线程 | 全面收敛为 macOS 26+ 原生 Liquid Glass 单壳层 **Studio**（`StudioRootView`、`StudioRail`、`StudioLiveDockHost`、`StudioCommandBar`、`StudioAppStageView`、`StudioCommandCenterView`、`StudioFleetMonitorView`、`NetworkStudioView`、`StudioStoreView`、`StudioDiagnosticsConsoleView`），正式移除 1.0 旧版分栏 UI |
-| **网络与 MITM 工作台** | 仅支持基础主机列表屏蔽 | 内置按应用生效的 HTTP/HTTPS/WebSocket MITM 抓包与代理（`PlayCoverNetwork` + `CPlayCoverNetRules`），单应用隔离自定义 Root CA、重写/Mock/重定向/故障注入规则、Dry-Run 测试器与 cURL / HAR 1.2 导出 |
-| **MCP 与自动化桥接** | 无 AI / Agent 集成能力 | 本地回环 `127.0.0.1` MCP 服务器（`PlayCoverMCP`、`macover-mcp`）配合 `0600` 权限会话令牌，支持辅助功能与按需加载的 60Hz `CoverUseBridge`，支持低 Token 自定义应用扩展命令（`agent-plugin/macover-cover-use`） |
+| **统一 Studio 界面与设置** | 旧版 SwiftUI 分栏布局，弹窗容易阻塞主线程 | 收敛为 macOS 26+ 原生 Liquid Glass 单壳层 **Studio**（`StudioRootView`、`StudioRail`、`StudioLiveDockHost`、`StudioCommandBar`、`StudioAppStageView`、`StudioCommandCenterView`、`StudioFleetMonitorView`、`NetworkStudioView`、`StudioStoreView`、`StudioDiagnosticsConsoleView`），将设置集成收编至左侧边栏并彻底移除 1.0 旧版分栏 UI |
+| **内置 Lumine 2 与 MCP 智能体** | 无 AI / Agent 集成能力 | 内置自主游戏智能体（`PlayCoverLumine` + `StudioLumineAgentView`）：无锁共享内存后台输入、`ScreenCaptureKit` 抓帧、自适应思考与安全预算/支付护栏；同时提供 `127.0.0.1` + `0600` 令牌保护的本地 MCP 服务器（`PlayCoverMCP`、`macover-mcp`）、辅助功能 + 60Hz `CoverUseBridge` 与低 Token 自定义应用扩展（`agent-plugin/macover-cover-use`） |
+| **手柄映射、按键与显示增强** | 仅支持基础固定步长触控模拟 | 新增手柄摇杆-触控响应曲线与 `CADisplayLink` 帧对齐输入同步（`PTCoordinateMath`）、合成输入 HID→Carbon 转换与鼠标指针分派，支持每应用帧率上限、Metal HUD 与像素预算调节 |
+| **网络与 MITM 工作台** | 仅支持基础主机列表屏蔽 | 内置按应用生效的 HTTP/HTTPS/WebSocket MITM 抓包与代理（`PlayCoverNetwork` + `CPlayCoverNetRules`），单应用隔离自定义 Root CA、重写/Mock/重定向/Map Remote/故障注入规则、请求重放（Replay）、Dry-Run 测试器与 cURL / HAR 1.2 导出 |
 | **多版本共存与安全隔离** | 固定占用 `io.playcover.PlayCover` 和全局 `~/Library/Frameworks/PlayTools.framework` | 整套独立在 `app.makedie.MacOver` 容器内，内置本地 `PlayTools.framework`、AES-GCM 加密 `KeyCover` + `PlayChain` SQLite WAL、`SecureContainerFS`、细粒度沙盒权限开关与独立 `app.makedie.MacOver.Helper` |
-| **反检测与运行时虚拟化** | 基础版 `PlayTools` Hook | 模块化 C/ObjC 子系统（`PTFSVirtualizer`、`PTDyldVirtualizer`、`PTSystemSpoofer`、可选 ARM64 `svc #0x80` 内联系统调用拦截 `PTSvcInterceptor`）、一键严格仿真模式、虚拟相机（`PTVirtualCameraFeed` 图片/二维码/视频循环）、虚拟定位（`PTLocationVirtualizer`）及无后台线程共享内存遥测（`PTTelemetryShm` / `PlayCoverTelemetry`） |
-| **稳定性、国际化与 CI** | 启动闪退手动排查；多语言翻译残缺 | `PTSafeMode` 3 秒内闪退自动恢复；`PluginManifest.json` 插件校验与 `PTRegistration` 隐藏注册；完整 **21 种语言** 本地化（`ar, ca, da, de, en, es, fa, fr, hi, id, it, ja, ko, pt-BR, ro, ru, tr, uk, vi, zh-Hans, zh-Hant`）；配套 `./ci/fast_check.sh --full` 全量流水线、Clang 静态分析与无头 Catalyst 实测套件 |
+| **反检测与现代 iOS 兼容垫片** | 基础版 `PlayTools` Hook | 模块化 C/ObjC 子系统（`PTFSVirtualizer`、`PTDyldVirtualizer`、`PTSystemSpoofer`、可选 ARM64 `svc #0x80` `PTSvcInterceptor`）、补齐 `DeviceCheck`/`AppAttest`、`StoreKit 2`、`ActivityKit` 等现代系统框架垫片、严格仿真模式、虚拟相机、虚拟定位与无后台线程共享内存遥测（`PTTelemetryShm` / `PlayCoverTelemetry`） |
+| **更新、稳定性、国际化与 CI** | 启动闪退手动排查；多语言翻译残缺 | Sparkle 双通道（Stable / Pre-release）在线更新 + Plan C 本地证书自动重签（`macover local-sign`）+ Homebrew Tap 联动；`PTSafeMode` 3 秒内闪退自动恢复；完整 **21 种语言**本地化；`./ci/fast_check.sh --full` + Clang 静态分析 + 20 项无头实测套件 |
 
 ## 安装与使用
 

@@ -29,8 +29,8 @@ MacOver never modifies host SIP, boot-args, or AMFI state and does not bundle pr
 
 1. `MACOVER_VPHONE_BUNDLE` environment override
 2. Explicitly selected bundle persisted under MacOver runtime storage
-3. MacOver-managed bundles directory (`~/Library/Application Support/MacOver/vphone/bundles`)
-4. `vphone-launchpad` bundle locations (`~/Library/Application Support/vphone-launchpad/Bundles` and `/Library/Application Support/vphone-launchpad/Bundles`)
+3. MacOver-managed bundles directory (`~/Library/Containers/app.makedie.MacOver/VPhoneRuntime/bundles`)
+4. `vphone-launchpad` bundle locations (`~/Library/Application Support/vphone-launchpad/bundles` and `/Library/Application Support/vphone-launchpad/Bundles`)
 5. Standard `/Applications` and `PATH` locations (`vphone-cli` / `VPhone.bundle`)
 
 MacOver verifies `vphone-cli` with SHA-256 and checks that the active bundle and runtime storage reside on the same APFS volume for copy-on-write cloning.
