@@ -4,9 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-if [[ -z "${DEVELOPER_DIR:-}" && -d "/Applications/Xcode.app/Contents/Developer" ]]; then
-  export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
-fi
+# shellcheck source=ci/_xcode_env.sh
+source "${SCRIPT_DIR}/_xcode_env.sh"
 
 OUT_DIR="${REPO_ROOT}/.build/unit-tests-c"
 mkdir -p "${OUT_DIR}"
@@ -31,7 +30,7 @@ INPUT_HASH=$(
   {
     xcrun clang --version
     printf '%s\n' "${C_SOURCES[@]}"
-    find "${REPO_ROOT}/PlayTools/PlayTools" "${REPO_ROOT}/Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include" \
+    find "${REPO_ROOT}/PlayTools/PlayTools" "${REPO_ROOT}/Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include" "${REPO_ROOT}/Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/include" \
       -maxdepth 2 -type f -name '*.h' | LC_ALL=C sort | xargs shasum -a 256
     shasum -a 256 "${C_SOURCES[@]}"
   } | shasum -a 256 | awk '{print $1}'
@@ -51,6 +50,7 @@ else
     -I"${REPO_ROOT}/PlayTools/PlayTools" \
     -I"${REPO_ROOT}/PlayTools/PlayTools/Subsystems" \
     -I"${REPO_ROOT}/Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include" \
+    -I"${REPO_ROOT}/Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/include" \
     "${C_SOURCES[@]}" \
     -o "${BIN_PATH}"
   printf '%s\n' "${INPUT_HASH}" > "${STAMP_PATH}"

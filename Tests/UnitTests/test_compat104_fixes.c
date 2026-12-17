@@ -33,6 +33,61 @@ static uint32_t from_be32(uint32_t v) {
     return to_be32(v);
 }
 
+#define PT_COUNT(arr) (sizeof(arr) / sizeof((arr)[0]))
+
+static void assert_cstr_pred(bool (*fn)(const char *), const char *const *items, size_t count, bool expected) {
+    for (size_t i = 0; i < count; i++) {
+        assert(fn(items[i]) == expected);
+    }
+}
+
+static void assert_cstr_pred_flag(bool (*fn)(const char *, bool), const char *const *items, size_t count, bool flag,
+                                  bool expected) {
+    for (size_t i = 0; i < count; i++) {
+        assert(fn(items[i], flag) == expected);
+    }
+}
+
+static void assert_cstr_pred_len_flag(bool (*fn)(const char *, size_t, bool), const char *const *items, size_t count,
+                                      bool flag, bool expected) {
+    for (size_t i = 0; i < count; i++) {
+        assert(fn(items[i], strlen(items[i]), flag) == expected);
+    }
+}
+
+#define PT_ASSERT_CSTR(fn, exp, ...)                                                                                   \
+    do {                                                                                                               \
+        static const char *const _items[] = {__VA_ARGS__};                                                             \
+        assert_cstr_pred((fn), _items, PT_COUNT(_items), (exp));                                                       \
+    } while (0)
+
+#define PT_ASSERT_CSTR_FLAG(fn, flag, exp, ...)                                                                        \
+    do {                                                                                                               \
+        static const char *const _items[] = {__VA_ARGS__};                                                             \
+        assert_cstr_pred_flag((fn), _items, PT_COUNT(_items), (flag), (exp));                                          \
+    } while (0)
+
+#define PT_ASSERT_CSTR_LEN_FLAG(fn, flag, exp, ...)                                                                    \
+    do {                                                                                                               \
+        static const char *const _items[] = {__VA_ARGS__};                                                             \
+        assert_cstr_pred_len_flag((fn), _items, PT_COUNT(_items), (flag), (exp));                                      \
+    } while (0)
+
+static void init_test_code_directory(uint8_t *cd, size_t cd_cap, uint32_t cd_len, uint32_t hash_off,
+                                     uint32_t n_special, uint8_t hash_size, uint8_t hash_type) {
+    memset(cd, 0, cd_cap);
+    uint32_t magic = to_be32(PT_CSMAGIC_CODEDIRECTORY);
+    uint32_t len_be = to_be32(cd_len);
+    uint32_t off_be = to_be32(hash_off);
+    uint32_t spec_be = to_be32(n_special);
+    memcpy(cd + 0U, &magic, 4U);
+    memcpy(cd + 4U, &len_be, 4U);
+    memcpy(cd + 16U, &off_be, 4U);
+    memcpy(cd + 24U, &spec_be, 4U);
+    cd[36] = hash_size;
+    cd[37] = hash_type;
+}
+
 /* ---------- Batch 1 Unit Tests ---------- */
 
 static void test_der_entitlements_encoding_and_superblob_rewrite(void) {
@@ -113,17 +168,27 @@ static void test_getgroups_filter(void) {
 }
 
 static void test_sysctl_filters(void) {
-    assert(pt_is_hidden_sysctl_name_cstr("sysctl.proc_translated", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("kern.hibernatewakenotification", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("kern.hibernatefile", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("hw.optional.arm.FEAT_BF16", true, 4U));
-    assert(!pt_is_hidden_sysctl_name_cstr("hw.optional.arm.FEAT_BF16", false, 4U));
-    assert(!pt_is_hidden_sysctl_name_cstr("vm.swapfileprefix", true, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("hw.perflevel1.physicalcpu", false, 0U));
-    assert(!pt_is_hidden_sysctl_name_cstr("hw.perflevel1.physicalcpu", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("hw.perflevel1.physicalcpu", true, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("security.mac.amfi.qa_root_certs_allowed", false, 4U));
-    assert(!pt_is_hidden_sysctl_name_cstr("security.mac.amfi.developer_mode_status", false, 4U));
+    static const struct {
+        const char *name;
+        bool compat13;
+        unsigned ecores;
+        bool hidden;
+    } kCases[] = {
+        {"sysctl.proc_translated", false, 4U, true},
+        {"kern.hibernatewakenotification", false, 4U, true},
+        {"kern.hibernatefile", false, 4U, true},
+        {"hw.optional.arm.FEAT_BF16", true, 4U, true},
+        {"hw.optional.arm.FEAT_BF16", false, 4U, false},
+        {"vm.swapfileprefix", true, 4U, false},
+        {"hw.perflevel1.physicalcpu", false, 0U, true},
+        {"hw.perflevel1.physicalcpu", false, 4U, false},
+        {"hw.perflevel1.physicalcpu", true, 4U, true},
+        {"security.mac.amfi.qa_root_certs_allowed", false, 4U, true},
+        {"security.mac.amfi.developer_mode_status", false, 4U, false},
+    };
+    for (size_t i = 0; i < PT_COUNT(kCases); i++) {
+        assert(pt_is_hidden_sysctl_name_cstr(kCases[i].name, kCases[i].compat13, kCases[i].ecores) == kCases[i].hidden);
+    }
 }
 
 /* ---------- Batch 2 Unit Tests ---------- */
@@ -155,14 +220,10 @@ static void test_ioreg_compat13_sanitize(void) {
 /* ---------- Batch 3 Unit Tests ---------- */
 
 static void test_sf_symbols_and_versions(void) {
-    assert(pt_is_post13_7_sf_symbol_name_cstr("brain.head.profile"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("sparkles.tv.fill"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("wrench.and.screwdriver.fill"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("gearshape.fill"));
+    PT_ASSERT_CSTR(pt_is_post13_7_sf_symbol_name_cstr, true, "brain.head.profile", "sparkles.tv.fill",
+                   "wrench.and.screwdriver.fill", "gearshape.fill");
     /* iOS 13.0 (SF Symbols 1.x) must remain allowed */
-    assert(!pt_is_post13_7_sf_symbol_name_cstr("gear"));
-    assert(!pt_is_post13_7_sf_symbol_name_cstr("sparkles"));
-    assert(!pt_is_post13_7_sf_symbol_name_cstr("house.fill"));
+    PT_ASSERT_CSTR(pt_is_post13_7_sf_symbol_name_cstr, false, "gear", "sparkles", "house.fill");
 
     int32_t fnd13 = (1677 << 16) | (104 << 8);
     int32_t uik13 = (3698 << 16) | (54 << 8);
@@ -173,22 +234,14 @@ static void test_sf_symbols_and_versions(void) {
 /* ---------- Batch 4 Unit Tests ---------- */
 
 static void test_network_and_coderesources(void) {
-    assert(pt_is_hidden_network_ifname_prefix_cstr("anpi0"));
-    assert(pt_is_hidden_network_ifname_prefix_cstr("anpi2"));
-    assert(pt_is_hidden_network_ifname_prefix_cstr("bridge100"));
-    assert(pt_is_hidden_network_ifname_prefix_cstr("vlan0"));
-    assert(pt_is_hidden_network_ifname_prefix_cstr("bond0"));
-    assert(pt_is_hidden_network_ifname_prefix_cstr("fw0"));
-    assert(pt_is_hidden_network_ifname_prefix_cstr("usb0"));
-    assert(!pt_is_hidden_network_ifname_prefix_cstr("en0"));
-    assert(!pt_is_hidden_network_ifname_prefix_cstr("lo0"));
-    assert(!pt_is_hidden_network_ifname_prefix_cstr("pdp_ip0"));
-    assert(pt_is_secondary_en_ifname_cstr("en1"));
-    assert(pt_is_secondary_en_ifname_cstr("en12"));
+    PT_ASSERT_CSTR(pt_is_hidden_network_ifname_prefix_cstr, true, "anpi0", "anpi2", "bridge100", "vlan0", "bond0",
+                   "fw0", "usb0");
+    PT_ASSERT_CSTR(pt_is_hidden_network_ifname_prefix_cstr, false, "en0", "lo0", "pdp_ip0");
+    PT_ASSERT_CSTR(pt_is_secondary_en_ifname_cstr, true, "en1", "en12");
     assert(!pt_is_secondary_en_ifname_cstr("en0"));
 
-    assert(pt_is_dirty_code_resources_key_cstr("Frameworks/AKInterface.framework/AKInterface"));
-    assert(pt_is_dirty_code_resources_key_cstr("Frameworks/PlayTools.framework/PlayTools"));
+    PT_ASSERT_CSTR(pt_is_dirty_code_resources_key_cstr, true, "Frameworks/AKInterface.framework/AKInterface",
+                   "Frameworks/PlayTools.framework/PlayTools");
     assert(!pt_is_dirty_code_resources_key_cstr("Info.plist"));
 }
 
@@ -258,17 +311,7 @@ static void test_superblob_cd_special_slot_sha256_update(void) {
 
     /* Build synthetic CodeDirectory with nSpecialSlots=7, hashOffset=44+7*32=268, hashType=2, hashSize=32 */
     uint8_t cd[300];
-    memset(cd, 0, sizeof(cd));
-    uint32_t magic = to_be32(PT_CSMAGIC_CODEDIRECTORY);
-    uint32_t cd_len = to_be32((uint32_t)sizeof(cd));
-    uint32_t hash_off = to_be32(268U);
-    uint32_t n_special = to_be32(7U);
-    memcpy(cd + 0, &magic, 4);
-    memcpy(cd + 4, &cd_len, 4);
-    memcpy(cd + 16, &hash_off, 4);
-    memcpy(cd + 24, &n_special, 4);
-    cd[36] = 32U; /* hashSize */
-    cd[37] = PT_CS_HASHTYPE_SHA256;
+    init_test_code_directory(cd, sizeof(cd), (uint32_t)sizeof(cd), 268U, 7U, 32U, PT_CS_HASHTYPE_SHA256);
     memset(cd + 268U - 5U * 32U, 0x11, 32U);
     memset(cd + 268U - 7U * 32U, 0x22, 32U);
 
@@ -360,20 +403,11 @@ static void test_fnv1a_linear_dedup(void) {
 }
 
 static void test_sf_symbols_multisuffix(void) {
-    assert(pt_is_post13_7_sf_symbol_name_cstr("leaf.circle.fill"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("gearshape.2.fill"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("applelogo"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("house.circle.fill"));
-    assert(!pt_is_post13_7_sf_symbol_name_cstr("heart.circle.fill"));
-    assert(!pt_is_post13_7_sf_symbol_name_cstr("star.circle.fill"));
-    assert(!pt_is_post13_7_sf_symbol_name_cstr("arrow.2.circlepath"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("gearshape.circle"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("bell.badge"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("bolt.car"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("brain"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("ellipsis.curlybraces"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("figure.run"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("theatermasks"));
+    PT_ASSERT_CSTR(pt_is_post13_7_sf_symbol_name_cstr, true, "leaf.circle.fill", "gearshape.2.fill", "applelogo",
+                   "house.circle.fill", "gearshape.circle", "bell.badge", "bolt.car", "brain", "ellipsis.curlybraces",
+                   "figure.run", "theatermasks");
+    PT_ASSERT_CSTR(pt_is_post13_7_sf_symbol_name_cstr, false, "heart.circle.fill", "star.circle.fill",
+                   "arrow.2.circlepath");
 }
 
 static void test_coderesources_case_insensitive_and_attr_fallback(void) {
@@ -448,54 +482,34 @@ static void test_ioreg_agx_path_and_kinfo_cr_groups_and_prefs(void) {
 }
 
 static void test_round2_cg_hid_dlsym_blacklist(void) {
-    const char *blocked[] = {"CGMainDisplayID",
-                             "CGGetActiveDisplayList",
-                             "CGGetOnlineDisplayList",
-                             "CGWindowListCopyWindowInfo",
-                             "CGPreflightScreenCaptureAccess",
-                             "CGSessionCopyCurrentDictionary",
-                             "IOHIDManagerCreate",
-                             "IOHIDManagerCopyDevices"};
-    for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); i++) {
-        assert(pt_is_hidden_macos_only_dlsym_symbol_cstr(blocked[i]));
-    }
-    const char *allowed_ios_cg[] = {"CGContextDrawImage",  "CGImageCreate",         "CGColorSpaceCreateDeviceRGB",
-                                    "CGPathCreateMutable", "CGBitmapContextCreate", "CGDataProviderCreateWithData"};
-    for (size_t i = 0; i < sizeof(allowed_ios_cg) / sizeof(allowed_ios_cg[0]); i++) {
-        assert(!pt_is_hidden_macos_only_dlsym_symbol_cstr(allowed_ios_cg[i]));
-    }
+    PT_ASSERT_CSTR(pt_is_hidden_macos_only_dlsym_symbol_cstr, true, "CGMainDisplayID", "CGGetActiveDisplayList",
+                   "CGGetOnlineDisplayList", "CGWindowListCopyWindowInfo", "CGPreflightScreenCaptureAccess",
+                   "CGSessionCopyCurrentDictionary", "IOHIDManagerCreate", "IOHIDManagerCopyDevices");
+    PT_ASSERT_CSTR(pt_is_hidden_macos_only_dlsym_symbol_cstr, false, "CGContextDrawImage", "CGImageCreate",
+                   "CGColorSpaceCreateDeviceRGB", "CGPathCreateMutable", "CGBitmapContextCreate",
+                   "CGDataProviderCreateWithData");
 }
 
 static void test_round2_macos_framework_and_font_filters(void) {
-    const char *mac_fw[] = {"/System/Library/Frameworks/Cocoa.framework/Cocoa",
-                            "/System/Library/Frameworks/Carbon.framework/Carbon",
-                            "/System/Library/Frameworks/ServiceManagement.framework/ServiceManagement",
-                            "/System/Library/Frameworks/DiskArbitration.framework/DiskArbitration",
-                            "/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN",
-                            "/System/Library/Frameworks/EndpointSecurity.framework/EndpointSecurity",
-                            "/System/Library/Frameworks/ScriptingBridge.framework/ScriptingBridge",
-                            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
-                            "/System/Library/Frameworks/AppKit.framework/AppKit"};
-    for (size_t i = 0; i < sizeof(mac_fw) / sizeof(mac_fw[0]); i++) {
-        assert(pt_is_macos_only_framework_path_cstr(mac_fw[i]));
-    }
-    const char *ios_fw[] = {"/System/Library/Frameworks/UIKit.framework/UIKit",
-                            "/System/Library/Frameworks/Foundation.framework/Foundation",
-                            "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
-                            "/System/Library/Frameworks/Metal.framework/Metal"};
-    for (size_t i = 0; i < sizeof(ios_fw) / sizeof(ios_fw[0]); i++) {
-        assert(!pt_is_macos_only_framework_path_cstr(ios_fw[i]));
-    }
-
-    const char *mac_fonts[] = {"Monaco",    "Lucida Grande", "Skia",       "Osaka",        "AppleGothic",
-                               "Wingdings", "Andale Mono",   "Big Caslon", "Comic Sans MS"};
-    for (size_t i = 0; i < sizeof(mac_fonts) / sizeof(mac_fonts[0]); i++) {
-        assert(pt_is_hidden_desktop_font_name_cstr(mac_fonts[i]));
-    }
-    const char *ios_fonts[] = {"Helvetica", "SF Pro", "PingFang SC", "Avenir", "Georgia", "Menlo"};
-    for (size_t i = 0; i < sizeof(ios_fonts) / sizeof(ios_fonts[0]); i++) {
-        assert(!pt_is_hidden_desktop_font_name_cstr(ios_fonts[i]));
-    }
+    PT_ASSERT_CSTR(pt_is_macos_only_framework_path_cstr, true,
+                   "/System/Library/Frameworks/Cocoa.framework/Cocoa",
+                   "/System/Library/Frameworks/Carbon.framework/Carbon",
+                   "/System/Library/Frameworks/ServiceManagement.framework/ServiceManagement",
+                   "/System/Library/Frameworks/DiskArbitration.framework/DiskArbitration",
+                   "/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN",
+                   "/System/Library/Frameworks/EndpointSecurity.framework/EndpointSecurity",
+                   "/System/Library/Frameworks/ScriptingBridge.framework/ScriptingBridge",
+                   "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
+                   "/System/Library/Frameworks/AppKit.framework/AppKit");
+    PT_ASSERT_CSTR(pt_is_macos_only_framework_path_cstr, false,
+                   "/System/Library/Frameworks/UIKit.framework/UIKit",
+                   "/System/Library/Frameworks/Foundation.framework/Foundation",
+                   "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+                   "/System/Library/Frameworks/Metal.framework/Metal");
+    PT_ASSERT_CSTR(pt_is_hidden_desktop_font_name_cstr, true, "Monaco", "Lucida Grande", "Skia", "Osaka",
+                   "AppleGothic", "Wingdings", "Andale Mono", "Big Caslon", "Comic Sans MS");
+    PT_ASSERT_CSTR(pt_is_hidden_desktop_font_name_cstr, false, "Helvetica", "SF Pro", "PingFang SC", "Avenir",
+                   "Georgia", "Menlo");
 }
 
 static void test_round2_xattr_osvariant_and_afunix(void) {
@@ -589,26 +603,14 @@ static void test_round2_sha1_sha256_cd_and_sfsymbols(void) {
     pt_sha256_cs_blob(PT_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS, der_payload, sizeof(der_payload), s7_sha256);
 
     uint8_t cd_sha1[256];
-    memset(cd_sha1, 0, sizeof(cd_sha1));
-    put_be32(cd_sha1 + 0, PT_CSMAGIC_CODEDIRECTORY);
-    put_be32(cd_sha1 + 4, 240U);
-    put_be32(cd_sha1 + 16, 200U); /* hashOffset */
-    put_be32(cd_sha1 + 24, 7U);   /* nSpecialSlots */
-    cd_sha1[36] = 20U;            /* hashSize */
-    cd_sha1[37] = PT_CS_HASHTYPE_SHA1;
+    init_test_code_directory(cd_sha1, sizeof(cd_sha1), 240U, 200U, 7U, 20U, PT_CS_HASHTYPE_SHA1);
     pt_patch_code_directory_entitlement_hashes(cd_sha1, sizeof(cd_sha1), true, s5_sha256, s5_sha1, true, s7_sha256,
                                                s7_sha1);
     assert(memcmp(cd_sha1 + 100U, s5_sha1, 20U) == 0);
     assert(memcmp(cd_sha1 + 60U, s7_sha1, 20U) == 0);
 
     uint8_t cd_sha256[320];
-    memset(cd_sha256, 0, sizeof(cd_sha256));
-    put_be32(cd_sha256 + 0, PT_CSMAGIC_CODEDIRECTORY);
-    put_be32(cd_sha256 + 4, 300U);
-    put_be32(cd_sha256 + 16, 280U); /* hashOffset */
-    put_be32(cd_sha256 + 24, 7U);   /* nSpecialSlots */
-    cd_sha256[36] = 32U;            /* hashSize */
-    cd_sha256[37] = PT_CS_HASHTYPE_SHA256;
+    init_test_code_directory(cd_sha256, sizeof(cd_sha256), 300U, 280U, 7U, 32U, PT_CS_HASHTYPE_SHA256);
     pt_patch_code_directory_entitlement_hashes(cd_sha256, sizeof(cd_sha256), true, s5_sha256, s5_sha1, true, s7_sha256,
                                                s7_sha1);
     assert(memcmp(cd_sha256 + 120U, s5_sha256, 32U) == 0);
@@ -633,18 +635,9 @@ static void test_round2_sha1_sha256_cd_and_sfsymbols(void) {
     assert(strcmp((const char *)(cd_meta + 64U), "A2B3C4D5E6") == 0);
 
     /* SF Symbols hardware prefix checks directly via production PTDetectionRules */
-    assert(pt_is_post13_7_sf_symbol_name_cstr("macbook"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("macbook.gen2"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("macmini"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("macstudio"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("applewatch.watchface"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("airpods.pro"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("visionpro"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("imac"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("imac.fill"));
-    assert(pt_is_post13_7_sf_symbol_name_cstr("macpro.gen3"));
-    assert(!pt_is_post13_7_sf_symbol_name_cstr("gear"));
-    assert(!pt_is_post13_7_sf_symbol_name_cstr("house.fill"));
+    PT_ASSERT_CSTR(pt_is_post13_7_sf_symbol_name_cstr, true, "macbook", "macbook.gen2", "macmini", "macstudio",
+                   "applewatch.watchface", "airpods.pro", "visionpro", "imac", "imac.fill", "macpro.gen3");
+    PT_ASSERT_CSTR(pt_is_post13_7_sf_symbol_name_cstr, false, "gear", "house.fill");
 }
 
 static void test_round3_cdhash_kernel_version_and_l1i(void) {
@@ -760,34 +753,21 @@ static int verify_swift_length_prefixed_mangling(const char *s) {
 
 static void test_round3_extended_dlsym_fw_icu_swift(void) {
     /* Extended macOS-only dlsym symbols hidden; iOS CGContext/CGColor/QuartzCore NOT touched */
-    const char *blocked_syms[] = {"AuthorizationCreate",
-                                  "SecKeychainCopyDefault",
-                                  "CVDisplayLinkCreateWithActiveCGDisplays",
-                                  "FSEventStreamCreate",
-                                  "csr_get_active_config",
-                                  "csr_check",
-                                  "csrctl",
-                                  "SCDynamicStoreCopyComputerName",
-                                  "IOBluetoothDeviceInquiryCreateWithDelegate"};
-    for (size_t i = 0; i < sizeof(blocked_syms) / sizeof(blocked_syms[0]); i++) {
-        assert(pt_is_hidden_macos_only_dlsym_symbol_cstr(blocked_syms[i]));
-    }
-    const char *safe_ios_syms[] = {"CGContextDrawImage",    "CGColorSpaceCreateDeviceRGB",
-                                   "CGImageCreate",         "SecItemCopyMatching",
-                                   "SecKeyCreateRandomKey", "SCNetworkReachabilityCreateWithName"};
-    for (size_t i = 0; i < sizeof(safe_ios_syms) / sizeof(safe_ios_syms[0]); i++) {
-        assert(!pt_is_hidden_macos_only_dlsym_symbol_cstr(safe_ios_syms[i]));
-    }
+    PT_ASSERT_CSTR(pt_is_hidden_macos_only_dlsym_symbol_cstr, true, "AuthorizationCreate", "SecKeychainCopyDefault",
+                   "CVDisplayLinkCreateWithActiveCGDisplays", "FSEventStreamCreate", "csr_get_active_config", "csr_check",
+                   "csrctl", "SCDynamicStoreCopyComputerName", "IOBluetoothDeviceInquiryCreateWithDelegate");
+    PT_ASSERT_CSTR(pt_is_hidden_macos_only_dlsym_symbol_cstr, false, "CGContextDrawImage", "CGColorSpaceCreateDeviceRGB",
+                   "CGImageCreate", "SecItemCopyMatching", "SecKeyCreateRandomKey", "SCNetworkReachabilityCreateWithName");
 
     /* /Quartz.framework hidden while QuartzCore.framework MUST remain visible */
-    assert(pt_is_macos_only_framework_path_cstr("/System/Library/Frameworks/Quartz.framework/Quartz"));
-    assert(pt_is_macos_only_framework_path_cstr("/System/Library/Frameworks/CoreMediaIO.framework/CoreMediaIO"));
-    assert(pt_is_macos_only_framework_path_cstr(
-        "/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation"));
-    assert(pt_is_macos_only_framework_path_cstr(
-        "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/FSEvents"));
-    assert(!pt_is_macos_only_framework_path_cstr("/System/Library/Frameworks/QuartzCore.framework/QuartzCore"));
-    assert(!pt_is_macos_only_framework_path_cstr("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"));
+    PT_ASSERT_CSTR(pt_is_macos_only_framework_path_cstr, true,
+                   "/System/Library/Frameworks/Quartz.framework/Quartz",
+                   "/System/Library/Frameworks/CoreMediaIO.framework/CoreMediaIO",
+                   "/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation",
+                   "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/FSEvents");
+    PT_ASSERT_CSTR(pt_is_macos_only_framework_path_cstr, false,
+                   "/System/Library/Frameworks/QuartzCore.framework/QuartzCore",
+                   "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
 
     /* ICU u_charAge > 12.1 predicate */
     assert(!pt_is_icu_age_post_13_7_c(12U, 1U));
@@ -800,53 +780,36 @@ static void test_round3_extended_dlsym_fw_icu_swift(void) {
     /* Swift length-prefixed mangling accuracy (zero off-by-one length bugs) */
     const char *mangled[] = {"10Foundation16AttributedStringV", "s8DurationV", "8StoreKit7ProductV",
                              "11Observation20ObservationRegistrarV", "9PlayTools12PlaySettingsC"};
-    for (size_t i = 0; i < sizeof(mangled) / sizeof(mangled[0]); i++) {
+    for (size_t i = 0; i < PT_COUNT(mangled); i++) {
         assert(verify_swift_length_prefixed_mangling(mangled[i]) == 1);
     }
     assert(verify_swift_length_prefixed_mangling("99Foundation16AttributedStringV") == 0);
 }
 
 static void test_round3_hidden_bundle_ids_regression(void) {
-    const char *must_hide_always[] = {"com.apple.ApplicationServices",
-                                      "com.apple.ServiceManagement",
-                                      "com.apple.ScriptingBridge",
-                                      "com.apple.DiskArbitration",
-                                      "com.apple.Hypervisor",
-                                      "com.apple.Virtualization",
-                                      "com.apple.CoreWLAN",
-                                      "com.apple.OpenDirectory",
-                                      "com.apple.DirectoryService",
-                                      "com.apple.FinderSync",
-                                      "com.apple.SystemAdministration",
-                                      "com.apple.Automator",
-                                      "com.apple.AppleScriptObjC",
-                                      "com.apple.InputMethodKit",
-                                      "com.apple.PreferencePanes",
-                                      "com.apple.ScreenSaver",
-                                      "com.apple.SecurityInterface",
-                                      "com.apple.OSAKit",
-                                      "com.apple.NetFS",
-                                      "com.apple.ParavirtualizedGraphics",
-                                      "com.apple.DriverKit"};
-    for (size_t i = 0; i < sizeof(must_hide_always) / sizeof(must_hide_always[0]); i++) {
-        assert(pt_is_hidden_bundle_id_rule_cstr(must_hide_always[i], false));
-        assert(pt_is_hidden_bundle_id_rule_cstr(must_hide_always[i], true));
-    }
-    const char *must_hide_compat13[] = {
+    static const char *const kMustHideAlways[] = {
+        "com.apple.ApplicationServices", "com.apple.ServiceManagement",  "com.apple.ScriptingBridge",
+        "com.apple.DiskArbitration",     "com.apple.Hypervisor",         "com.apple.Virtualization",
+        "com.apple.CoreWLAN",            "com.apple.OpenDirectory",      "com.apple.DirectoryService",
+        "com.apple.FinderSync",          "com.apple.SystemAdministration", "com.apple.Automator",
+        "com.apple.AppleScriptObjC",     "com.apple.InputMethodKit",     "com.apple.PreferencePanes",
+        "com.apple.ScreenSaver",         "com.apple.SecurityInterface",  "com.apple.OSAKit",
+        "com.apple.NetFS",               "com.apple.ParavirtualizedGraphics", "com.apple.DriverKit"};
+    assert_cstr_pred_flag(pt_is_hidden_bundle_id_rule_cstr, kMustHideAlways, PT_COUNT(kMustHideAlways), false, true);
+    assert_cstr_pred_flag(pt_is_hidden_bundle_id_rule_cstr, kMustHideAlways, PT_COUNT(kMustHideAlways), true, true);
+
+    static const char *const kMustHideCompat13[] = {
         "com.apple.ExtensionKit",    "com.apple.ExtensionFoundation", "com.apple.AppIntents",
         "com.apple.OSLog",           "com.apple.WorkoutKit",          "com.apple.FamilyControls",
         "com.apple.ManagedSettings", "com.apple.DeviceActivity",      "com.apple.CoreTransferable",
         "com.apple.Spatial",         "com.apple.LockedCameraCapture", "com.apple.MarketplaceKit"};
-    for (size_t i = 0; i < sizeof(must_hide_compat13) / sizeof(must_hide_compat13[0]); i++) {
-        assert(!pt_is_hidden_bundle_id_rule_cstr(must_hide_compat13[i], false));
-        assert(pt_is_hidden_bundle_id_rule_cstr(must_hide_compat13[i], true));
-    }
-    const char *safe_ios_bundles[] = {"com.apple.UIKit", "com.apple.Foundation", "com.apple.CoreGraphics",
-                                      "com.apple.Metal", "com.apple.QuartzCore"};
-    for (size_t i = 0; i < sizeof(safe_ios_bundles) / sizeof(safe_ios_bundles[0]); i++) {
-        assert(!pt_is_hidden_bundle_id_rule_cstr(safe_ios_bundles[i], false));
-        assert(!pt_is_hidden_bundle_id_rule_cstr(safe_ios_bundles[i], true));
-    }
+    assert_cstr_pred_flag(pt_is_hidden_bundle_id_rule_cstr, kMustHideCompat13, PT_COUNT(kMustHideCompat13), false, false);
+    assert_cstr_pred_flag(pt_is_hidden_bundle_id_rule_cstr, kMustHideCompat13, PT_COUNT(kMustHideCompat13), true, true);
+
+    static const char *const kSafeIosBundles[] = {"com.apple.UIKit", "com.apple.Foundation", "com.apple.CoreGraphics",
+                                                  "com.apple.Metal", "com.apple.QuartzCore"};
+    assert_cstr_pred_flag(pt_is_hidden_bundle_id_rule_cstr, kSafeIosBundles, PT_COUNT(kSafeIosBundles), false, false);
+    assert_cstr_pred_flag(pt_is_hidden_bundle_id_rule_cstr, kSafeIosBundles, PT_COUNT(kSafeIosBundles), true, false);
 }
 
 static void test_round4_audit_regressions(void) {
@@ -1311,114 +1274,78 @@ static void test_production_c_modules_extra(void) {
 static void test_swift_hidden_type_boundary_rules(void) {
     /* App-defined classes ending with ViewBridge / AppKit / SkyLight / PlayTools must NEVER be hidden */
     static const char *const kAllowedTypes[] = {
-        "AppMod.CustomWebViewBridge.Type",
-        "AppMod.ViewBridge.Type",
-        "AppMod.MyAppKit.Config",
-        "AppMod.MySkyLight.Renderer",
-        "AppMod.MyScreenCaptureKit.Helper",
-        "AppMod.MyPlayTools.Helper",
+        "AppMod.CustomWebViewBridge.Type", "AppMod.ViewBridge.Type",   "AppMod.MyAppKit.Config",
+        "AppMod.MySkyLight.Renderer",      "AppMod.MyScreenCaptureKit.Helper", "AppMod.MyPlayTools.Helper",
         "Swift.Optional<AppMod.CustomWebViewBridge.Type>",
-        "16AppKitControllerC",
-        "15CocoaLumberjackC",
-        "26CarbonCopyC",
-        "19PlayToolsHelperC",
-        "18SkyLightRendererC",
-        "19HIToolboxWrapperC",
+        "16AppKitControllerC", "15CocoaLumberjackC", "26CarbonCopyC",
+        "19PlayToolsHelperC", "18SkyLightRendererC", "19HIToolboxWrapperC",
     };
-    for (size_t i = 0; i < sizeof(kAllowedTypes) / sizeof(kAllowedTypes[0]); i++) {
-        const char *s = kAllowedTypes[i];
-        size_t len = strlen(s);
-        assert(!pt_is_hidden_swift_mangled_type_name_cstr(s, len, false));
-        assert(!pt_is_hidden_swift_mangled_type_name_cstr(s, len, true));
-        assert(!pt_is_hidden_swift_qualified_token_cstr(s, len, false));
-        assert(!pt_is_hidden_swift_qualified_token_cstr(s, len, true));
-    }
+    assert_cstr_pred_len_flag(pt_is_hidden_swift_mangled_type_name_cstr, kAllowedTypes, PT_COUNT(kAllowedTypes), false, false);
+    assert_cstr_pred_len_flag(pt_is_hidden_swift_mangled_type_name_cstr, kAllowedTypes, PT_COUNT(kAllowedTypes), true, false);
+    assert_cstr_pred_len_flag(pt_is_hidden_swift_qualified_token_cstr, kAllowedTypes, PT_COUNT(kAllowedTypes), false, false);
+    assert_cstr_pred_len_flag(pt_is_hidden_swift_qualified_token_cstr, kAllowedTypes, PT_COUNT(kAllowedTypes), true, false);
 
     assert(!pt_is_hidden_swift_mangled_type_name_cstr("AppMod.MySwiftUI.App", 20U, true));
     assert(!pt_is_hidden_swift_qualified_token_cstr("AppMod.MySwiftUI.App", 20U, true));
     assert(!pt_is_hidden_swift_qualified_token_cstr("Swift.Optional<ViewBridge.NSRemoteView>", 39U, false));
 
     /* Genuine host / PlayTools mangled and qualified types MUST remain hidden */
-    static const char *const kHiddenMangledOrQualified[] = {
-        "9PlayTools12PlaySettingsC",
-        "11AKInterface9AKPluginC",
-        "6AppKit8NSWindowC",
-        "10ViewBridge12NSRemoteViewC",
-        "5Cocoa11NSWorkspaceC",
-        "PlayTools.PlaySettings",
-        "ViewBridge.NSRemoteView",
-        "ViewBridge.NSRemoteView.Type",
-        "AppKit.NSWindow.Type",
-        "Swift.Optional<ViewBridge.NSRemoteView>",
-        "Swift.Array<AppKit.NSWindow>",
-    };
-    for (size_t i = 0; i < sizeof(kHiddenMangledOrQualified) / sizeof(kHiddenMangledOrQualified[0]); i++) {
-        const char *s = kHiddenMangledOrQualified[i];
-        assert(pt_is_hidden_swift_mangled_type_name_cstr(s, strlen(s), false));
-        assert(pt_is_hidden_swift_mangled_type_name_cstr(s, strlen(s), true));
-    }
+    PT_ASSERT_CSTR_LEN_FLAG(pt_is_hidden_swift_mangled_type_name_cstr, false, true, "9PlayTools12PlaySettingsC",
+                            "11AKInterface9AKPluginC", "6AppKit8NSWindowC", "10ViewBridge12NSRemoteViewC",
+                            "5Cocoa11NSWorkspaceC", "PlayTools.PlaySettings", "ViewBridge.NSRemoteView",
+                            "ViewBridge.NSRemoteView.Type", "AppKit.NSWindow.Type",
+                            "Swift.Optional<ViewBridge.NSRemoteView>", "Swift.Array<AppKit.NSWindow>");
+    PT_ASSERT_CSTR_LEN_FLAG(pt_is_hidden_swift_mangled_type_name_cstr, true, true, "9PlayTools12PlaySettingsC",
+                            "11AKInterface9AKPluginC", "6AppKit8NSWindowC", "10ViewBridge12NSRemoteViewC",
+                            "5Cocoa11NSWorkspaceC", "PlayTools.PlaySettings", "ViewBridge.NSRemoteView",
+                            "ViewBridge.NSRemoteView.Type", "AppKit.NSWindow.Type",
+                            "Swift.Optional<ViewBridge.NSRemoteView>", "Swift.Array<AppKit.NSWindow>");
 
-    static const char *const kHiddenQualifiedTokens[] = {
-        "PlayTools.PlaySettings",
-        "ViewBridge.NSRemoteView",
-        "ViewBridge.NSRemoteView.Type",
-        "AppKit.NSWindow.Type",
-    };
-    for (size_t i = 0; i < sizeof(kHiddenQualifiedTokens) / sizeof(kHiddenQualifiedTokens[0]); i++) {
-        const char *s = kHiddenQualifiedTokens[i];
-        assert(pt_is_hidden_swift_qualified_token_cstr(s, strlen(s), false));
-        assert(pt_is_hidden_swift_qualified_token_cstr(s, strlen(s), true));
-    }
+    PT_ASSERT_CSTR_LEN_FLAG(pt_is_hidden_swift_qualified_token_cstr, false, true, "PlayTools.PlaySettings",
+                            "ViewBridge.NSRemoteView", "ViewBridge.NSRemoteView.Type", "AppKit.NSWindow.Type");
+    PT_ASSERT_CSTR_LEN_FLAG(pt_is_hidden_swift_qualified_token_cstr, true, true, "PlayTools.PlaySettings",
+                            "ViewBridge.NSRemoteView", "ViewBridge.NSRemoteView.Type", "AppKit.NSWindow.Type");
 
     /* compat13_7 gating for modern SwiftUI / stdlib types */
-    static const char *const kCompat13OnlyMangled[] = {
-        "7SwiftUI10LazyVStackV", "SwiftUI.LazyVStack", "SwiftUI.App", "Swift.Duration", "s8DurationV", "ScT",
-    };
-    for (size_t i = 0; i < sizeof(kCompat13OnlyMangled) / sizeof(kCompat13OnlyMangled[0]); i++) {
-        const char *s = kCompat13OnlyMangled[i];
-        assert(!pt_is_hidden_swift_mangled_type_name_cstr(s, strlen(s), false));
-        assert(pt_is_hidden_swift_mangled_type_name_cstr(s, strlen(s), true));
-    }
-    assert(!pt_is_hidden_swift_qualified_token_cstr("SwiftUI.App", 11U, false));
-    assert(pt_is_hidden_swift_qualified_token_cstr("SwiftUI.App", 11U, true));
-    assert(!pt_is_hidden_swift_qualified_token_cstr("Swift.Duration", 14U, false));
-    assert(pt_is_hidden_swift_qualified_token_cstr("Swift.Duration", 14U, true));
+    PT_ASSERT_CSTR_LEN_FLAG(pt_is_hidden_swift_mangled_type_name_cstr, false, false, "7SwiftUI10LazyVStackV",
+                            "SwiftUI.LazyVStack", "SwiftUI.App", "Swift.Duration", "s8DurationV", "ScT");
+    PT_ASSERT_CSTR_LEN_FLAG(pt_is_hidden_swift_mangled_type_name_cstr, true, true, "7SwiftUI10LazyVStackV",
+                            "SwiftUI.LazyVStack", "SwiftUI.App", "Swift.Duration", "s8DurationV", "ScT");
+    PT_ASSERT_CSTR_LEN_FLAG(pt_is_hidden_swift_qualified_token_cstr, false, false, "SwiftUI.App", "Swift.Duration");
+    PT_ASSERT_CSTR_LEN_FLAG(pt_is_hidden_swift_qualified_token_cstr, true, true, "SwiftUI.App", "Swift.Duration");
 }
 
 static void test_cf_internal_carboncore_bridge_rules(void) {
-    assert(pt_is_carboncore_framework_path_cstr("/System/Library/Frameworks/CoreServices.framework/Versions/A/"
-                                                "Frameworks/CarbonCore.framework/Versions/A/CarbonCore"));
-    assert(pt_is_carboncore_framework_path_cstr(
-        "/System/Library/Frameworks/CoreServices.framework/Frameworks/CarbonCore.framework/CarbonCore"));
-    assert(!pt_is_carboncore_framework_path_cstr("/System/Library/Frameworks/CoreServices.framework/CoreServices"));
-    assert(!pt_is_carboncore_framework_path_cstr("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"));
-    assert(!pt_is_carboncore_framework_path_cstr(
-        "/System/Library/Frameworks/CoreServices.framework/../CarbonCore.framework/CarbonCore"));
-    assert(!pt_is_carboncore_framework_path_cstr("/tmp/CarbonCore.framework/CarbonCore"));
-    assert(!pt_is_carboncore_framework_path_cstr(NULL));
+    PT_ASSERT_CSTR(pt_is_carboncore_framework_path_cstr, true,
+                   "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/CarbonCore.framework/Versions/A/CarbonCore",
+                   "/System/Library/Frameworks/CoreServices.framework/Frameworks/CarbonCore.framework/CarbonCore");
+    PT_ASSERT_CSTR(pt_is_carboncore_framework_path_cstr, false,
+                   "/System/Library/Frameworks/CoreServices.framework/CoreServices",
+                   "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+                   "/System/Library/Frameworks/CoreServices.framework/../CarbonCore.framework/CarbonCore",
+                   "/tmp/CarbonCore.framework/CarbonCore", NULL);
 
-    assert(pt_is_cf_internal_carboncore_bridge_caller_cstr(
-        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
-        "____CFLookupCarbonCoreFunction_block_invoke"));
-    assert(pt_is_cf_internal_carboncore_bridge_caller_cstr(
-        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
-        "____CFCarbonCore_TECGetTextEncodingFromInternetName_block_invoke"));
-    assert(pt_is_cf_internal_carboncore_bridge_caller_cstr(
-        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", NULL));
-    assert(!pt_is_cf_internal_carboncore_bridge_caller_cstr(
-        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", "CFBundleLoadExecutable"));
-    assert(!pt_is_cf_internal_carboncore_bridge_caller_cstr(
-        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", "_CFBundleDlfcnLoadBundle"));
-    assert(!pt_is_cf_internal_carboncore_bridge_caller_cstr(
-        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
-        "CFBundleGetFunctionPointerForName"));
-    assert(!pt_is_cf_internal_carboncore_bridge_caller_cstr(
-        "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", "something"));
-    assert(!pt_is_cf_internal_carboncore_bridge_caller_cstr("/var/containers/Bundle/Application/App.app/App",
-                                                            "____CFLookupCarbonCoreFunction_block_invoke"));
-    assert(!pt_is_cf_internal_carboncore_bridge_caller_cstr(
-        "/System/Library/Frameworks/CoreFoundation.framework/../Foundation", NULL));
-    assert(!pt_is_cf_internal_carboncore_bridge_caller_cstr(NULL, NULL));
+    static const char *const kCFPath = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation";
+    static const struct {
+        const char *path;
+        const char *sym;
+        bool expected;
+    } kBridgeCases[] = {
+        {kCFPath, "____CFLookupCarbonCoreFunction_block_invoke", true},
+        {kCFPath, "____CFCarbonCore_TECGetTextEncodingFromInternetName_block_invoke", true},
+        {kCFPath, NULL, true},
+        {kCFPath, "CFBundleLoadExecutable", false},
+        {kCFPath, "_CFBundleDlfcnLoadBundle", false},
+        {kCFPath, "CFBundleGetFunctionPointerForName", false},
+        {"/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", "something", false},
+        {"/var/containers/Bundle/Application/App.app/App", "____CFLookupCarbonCoreFunction_block_invoke", false},
+        {"/System/Library/Frameworks/CoreFoundation.framework/../Foundation", NULL, false},
+        {NULL, NULL, false},
+    };
+    for (size_t i = 0; i < PT_COUNT(kBridgeCases); i++) {
+        assert(pt_is_cf_internal_carboncore_bridge_caller_cstr(kBridgeCases[i].path, kBridgeCases[i].sym) ==
+               kBridgeCases[i].expected);
+    }
 }
 
 static void test_v108_regression_edge_cases(void) {
@@ -1513,27 +1440,34 @@ static void test_v1012_net_rule_core(void) {
     assert(set != NULL);
 
     pt_net_eval_result_t res;
-    assert(pt_net_rule_set_eval_url(set, "exact.example.com", "https://exact.example.com/", &res));
-    assert(res.action == PT_NET_ACTION_BLOCK_DEFAULT);
-    assert(res.matched_index == 0);
-    assert(res.matched_rule != NULL && strcmp(res.matched_rule, "DOMAIN,exact.example.com") == 0);
-
-    assert(!pt_net_rule_set_eval_url(set, "sub.exact.example.com", "https://sub.exact.example.com/", &res));
-    assert(res.action == PT_NET_ACTION_PASS && res.matched_index == -1);
-
-    assert(pt_net_rule_set_eval_url(set, "api.example.com", "https://api.example.com/v12/events", &res));
-    assert(res.action == PT_NET_ACTION_BLOCK_MOCK200);
-    assert(res.matched_index == 3);
-
-    assert(pt_net_rule_set_eval_url(set, "safe.ads.example.com", "https://safe.ads.example.com/ok", &res));
-    assert(res.action == PT_NET_ACTION_ALLOW);
-    assert(res.matched_index == 6);
-
-    assert(!pt_net_rule_set_eval_url(set, "disabled.example.com", "https://disabled.example.com/", &res));
-
-    /* MITM / NO-MITM rules must NOT block requests */
-    assert(!pt_net_rule_set_eval_url(set, "sub.auth.example.com", "https://sub.auth.example.com/login", &res));
-    assert(!pt_net_rule_set_eval_url(set, "custom-mitm.example.com", "https://custom-mitm.example.com/api", &res));
+    static const struct {
+        const char *host;
+        const char *url;
+        bool matched;
+        pt_net_rule_action_t action;
+        int matched_index;
+        const char *matched_rule;
+    } kUrlCases[] = {
+        {"exact.example.com", "https://exact.example.com/", true, PT_NET_ACTION_BLOCK_DEFAULT, 0,
+         "DOMAIN,exact.example.com"},
+        {"sub.exact.example.com", "https://sub.exact.example.com/", false, PT_NET_ACTION_PASS, -1, NULL},
+        {"api.example.com", "https://api.example.com/v12/events", true, PT_NET_ACTION_BLOCK_MOCK200, 3, NULL},
+        {"safe.ads.example.com", "https://safe.ads.example.com/ok", true, PT_NET_ACTION_ALLOW, 6, NULL},
+        {"disabled.example.com", "https://disabled.example.com/", false, PT_NET_ACTION_PASS, -1, NULL},
+        /* MITM / NO-MITM rules must NOT block requests */
+        {"sub.auth.example.com", "https://sub.auth.example.com/login", false, PT_NET_ACTION_PASS, -1, NULL},
+        {"custom-mitm.example.com", "https://custom-mitm.example.com/api", false, PT_NET_ACTION_PASS, -1, NULL},
+        {"api.example.com", "https://api.example.com/v2/health", true, PT_NET_ACTION_BLOCK_MOCK200, 10, NULL},
+    };
+    for (size_t i = 0; i < PT_COUNT(kUrlCases); i++) {
+        assert(pt_net_rule_set_eval_url(set, kUrlCases[i].host, kUrlCases[i].url, &res) == kUrlCases[i].matched);
+        if (!kUrlCases[i].matched || kUrlCases[i].action != PT_NET_ACTION_PASS) {
+            assert(res.action == kUrlCases[i].action && res.matched_index == kUrlCases[i].matched_index);
+        }
+        if (kUrlCases[i].matched_rule != NULL) {
+            assert(res.matched_rule != NULL && strcmp(res.matched_rule, kUrlCases[i].matched_rule) == 0);
+        }
+    }
 
     /* Unified MITM scope evaluation */
     const char *legacy_patterns[] = {"legacy.example.com"};
@@ -1547,9 +1481,6 @@ static void test_v1012_net_rule_core(void) {
     assert(pt_net_rule_set_eval_mitm_scope(set, "sub.legacy.example.com", NULL, false, legacy_patterns, 1, &res));
     assert(res.action == PT_NET_ACTION_MITM_DECRYPT && res.matched_index == -1);
 
-    assert(pt_net_rule_set_eval_url(set, "api.example.com", "https://api.example.com/v2/health", &res));
-    assert(res.action == PT_NET_ACTION_BLOCK_MOCK200 && res.matched_index == 10);
-
     /* Tunnel check */
     assert(pt_net_rule_set_eval_host_tunnel(set, "drop.example.com", &res));
     assert(res.action == PT_NET_ACTION_BLOCK_FAIL && res.matched_index == 4);
@@ -1557,6 +1488,24 @@ static void test_v1012_net_rule_core(void) {
     assert(res.action == PT_NET_ACTION_ALLOW);
 
     pt_net_rule_set_destroy(set);
+
+    const char *prefix_rules[] = {
+        "||example.com^",
+        "@@|https://api",
+        "|https://api,NO-MITM"
+    };
+    pt_net_rule_set_t *prefix_set = pt_net_rule_set_compile(
+        prefix_rules, sizeof(prefix_rules) / sizeof(prefix_rules[0]), &ops);
+    assert(prefix_set != NULL);
+    assert(pt_net_rule_set_eval_url(prefix_set, "api.example.com", "https://api.example.com/v1", &res));
+    assert(res.action == PT_NET_ACTION_ALLOW && res.matched_index == 1);
+    assert(!pt_net_rule_set_eval_mitm_scope(
+        prefix_set, "api.example.com", "https://api.example.com/v1", true, NULL, 0, &res));
+    assert(res.action == PT_NET_ACTION_MITM_BYPASS && res.matched_index == 2);
+    assert(!pt_net_rule_set_eval_mitm_scope(
+        prefix_set, NULL, "https://api.example.com/v1", false, NULL, 0, &res));
+    assert(res.action == PT_NET_ACTION_MITM_BYPASS && res.matched_index == 2);
+    pt_net_rule_set_destroy(prefix_set);
 }
 
 typedef struct {
@@ -2249,104 +2198,46 @@ static void test_lumine_synthetic_input_shm_and_payment_guard(void) {
 
 static void test_wave3a_detection_rules_and_metallib_optimizations(void) {
     /* 1. dlsym macOS-only switch(symbol[0]) dispatch coverage across every bucket + negatives */
-    static const char *const kHiddenDlsymSymbols[] = {
-        "SecCodeCopySelf",
-        "SCPreferencesCreate",
-        "AudioObjectGetPropertyData",
-        "AuthorizationCreate",
-        "MTLCopyAllDevices",
-        "MDQueryCreate",
-        "CGMainDisplayID",
-        "CGDisplayBounds",
-        "CVDisplayLinkCreateWithActiveCGDisplays",
-        "CTFontManagerCopyAvailableFontURLs",
-        "FSEventStreamCreate",
-        "LSOpenCFURLRef",
-        "csr_check",
-        "IOBluetoothDevice",
-        "IOHIDManagerCreate",
-        "_dyld_present",
-        "_LSASNCreate",
-        "NSAddImage",
-        "dyld_shared_cache_for_each_subcache4Rosetta",
-    };
-    for (size_t i = 0; i < sizeof(kHiddenDlsymSymbols) / sizeof(kHiddenDlsymSymbols[0]); i++) {
-        assert(pt_is_hidden_macos_only_dlsym_symbol_cstr(kHiddenDlsymSymbols[i]));
-    }
-    static const char *const kAllowedDlsymSymbols[] = {
-        "printf",
-        "objc_msgSend",
-        "MTLCreateSystemDefaultDevice",
-        "CGContextDrawImage",
-        "SecItemCopyMatching",
-        "SCNetworkReachabilityCreateWithName",
-        "NSLog",
-        "",
-        NULL,
-    };
-    for (size_t i = 0; i < sizeof(kAllowedDlsymSymbols) / sizeof(kAllowedDlsymSymbols[0]); i++) {
-        assert(!pt_is_hidden_macos_only_dlsym_symbol_cstr(kAllowedDlsymSymbols[i]));
-    }
+    PT_ASSERT_CSTR(pt_is_hidden_macos_only_dlsym_symbol_cstr, true, "SecCodeCopySelf", "SCPreferencesCreate",
+                   "AudioObjectGetPropertyData", "AuthorizationCreate", "MTLCopyAllDevices", "MDQueryCreate",
+                   "CGMainDisplayID", "CGDisplayBounds", "CVDisplayLinkCreateWithActiveCGDisplays",
+                   "CTFontManagerCopyAvailableFontURLs", "FSEventStreamCreate", "LSOpenCFURLRef", "csr_check",
+                   "IOBluetoothDevice", "IOHIDManagerCreate", "_dyld_present", "_LSASNCreate", "NSAddImage",
+                   "dyld_shared_cache_for_each_subcache4Rosetta");
+    PT_ASSERT_CSTR(pt_is_hidden_macos_only_dlsym_symbol_cstr, false, "printf", "objc_msgSend",
+                   "MTLCreateSystemDefaultDevice", "CGContextDrawImage", "SecItemCopyMatching",
+                   "SCNetworkReachabilityCreateWithName", "NSLog", "", NULL);
 
     /* 2. Single-pass Swift mangled type matcher & qualified token switch(tok[0]) */
-    static const char *const kAlwaysHiddenSwiftMangled[] = {
-        "9PlayTools4FooC",
-        "14UIKitMacHelper3BarV",
-        "16ScreenCaptureKit8SCStreamC",
-        "AppKit.NSWindow",
-        "<PlayTools.Bridge>",
-        "IOBluetooth.Device",
-    };
-    for (size_t i = 0; i < sizeof(kAlwaysHiddenSwiftMangled) / sizeof(kAlwaysHiddenSwiftMangled[0]); i++) {
-        const char *s = kAlwaysHiddenSwiftMangled[i];
-        size_t len = strlen(s);
-        assert(pt_is_hidden_swift_mangled_type_name_cstr(s, len, false));
-        assert(pt_is_hidden_swift_mangled_type_name_cstr(s, len, true));
-    }
-
-    static const char *const kDigitPrecededFalsePositives[] = {
-        "19PlayTools4FooC",
-        "26AppKit",
-        "MyAppKit.Foo",
-    };
-    for (size_t i = 0; i < sizeof(kDigitPrecededFalsePositives) / sizeof(kDigitPrecededFalsePositives[0]); i++) {
-        const char *s = kDigitPrecededFalsePositives[i];
-        size_t len = strlen(s);
-        assert(!pt_is_hidden_swift_mangled_type_name_cstr(s, len, false));
-        assert(!pt_is_hidden_swift_mangled_type_name_cstr(s, len, true));
-    }
+    PT_ASSERT_CSTR_LEN_FLAG(pt_is_hidden_swift_mangled_type_name_cstr, false, true, "9PlayTools4FooC",
+                            "14UIKitMacHelper3BarV", "16ScreenCaptureKit8SCStreamC", "AppKit.NSWindow",
+                            "<PlayTools.Bridge>", "IOBluetooth.Device");
+    PT_ASSERT_CSTR_LEN_FLAG(pt_is_hidden_swift_mangled_type_name_cstr, true, true, "9PlayTools4FooC",
+                            "14UIKitMacHelper3BarV", "16ScreenCaptureKit8SCStreamC", "AppKit.NSWindow",
+                            "<PlayTools.Bridge>", "IOBluetooth.Device");
+    PT_ASSERT_CSTR_LEN_FLAG(pt_is_hidden_swift_mangled_type_name_cstr, false, false, "19PlayTools4FooC", "26AppKit",
+                            "MyAppKit.Foo");
+    PT_ASSERT_CSTR_LEN_FLAG(pt_is_hidden_swift_mangled_type_name_cstr, true, false, "19PlayTools4FooC", "26AppKit",
+                            "MyAppKit.Foo");
 
     static const char *const kCompat13OnlySwiftMangled[] = {
-        "7SwiftUI10LazyVStackV",
-        "10Foundation16AttributedStringV",
-        "22UniformTypeIdentifiers6UTTypeV",
-        "s8DurationV",
-        "ScT",
-        "SwiftUI.LazyVStack",
-        "SwiftUI.App.Type",
-        "_Concurrency.Task",
-        "OSLog.Logger",
+        "7SwiftUI10LazyVStackV",     "10Foundation16AttributedStringV", "22UniformTypeIdentifiers6UTTypeV",
+        "s8DurationV",               "ScT",                             "SwiftUI.LazyVStack",
+        "SwiftUI.App.Type",          "_Concurrency.Task",               "OSLog.Logger",
     };
-    for (size_t i = 0; i < sizeof(kCompat13OnlySwiftMangled) / sizeof(kCompat13OnlySwiftMangled[0]); i++) {
-        const char *s = kCompat13OnlySwiftMangled[i];
-        size_t len = strlen(s);
-        assert(!pt_is_hidden_swift_mangled_type_name_cstr(s, len, false));
-        assert(pt_is_hidden_swift_mangled_type_name_cstr(s, len, true));
-    }
+    assert_cstr_pred_len_flag(pt_is_hidden_swift_mangled_type_name_cstr, kCompat13OnlySwiftMangled,
+                              PT_COUNT(kCompat13OnlySwiftMangled), false, false);
+    assert_cstr_pred_len_flag(pt_is_hidden_swift_mangled_type_name_cstr, kCompat13OnlySwiftMangled,
+                              PT_COUNT(kCompat13OnlySwiftMangled), true, true);
     assert(!pt_is_hidden_swift_mangled_type_name_cstr("xScT", 4U, true));
     assert(!pt_is_hidden_swift_mangled_type_name_cstr("SwiftUI.AppExtra", strlen("SwiftUI.AppExtra"), true));
 
     assert(pt_is_hidden_swift_qualified_token_cstr("AppKit.NSView", strlen("AppKit.NSView"), false));
     assert(pt_is_hidden_swift_qualified_token_cstr("AppKit.NSView", strlen("AppKit.NSView"), true));
-    assert(!pt_is_hidden_swift_qualified_token_cstr("UniformTypeIdentifiers.UTType",
-                                                    strlen("UniformTypeIdentifiers.UTType"), false));
-    assert(pt_is_hidden_swift_qualified_token_cstr("UniformTypeIdentifiers.UTType",
-                                                   strlen("UniformTypeIdentifiers.UTType"), true));
-    assert(!pt_is_hidden_swift_qualified_token_cstr("Observation.Observable", strlen("Observation.Observable"), false));
-    assert(pt_is_hidden_swift_qualified_token_cstr("Observation.Observable", strlen("Observation.Observable"), true));
-    assert(!pt_is_hidden_swift_qualified_token_cstr("SwiftUI.Label", strlen("SwiftUI.Label"), false));
-    assert(pt_is_hidden_swift_qualified_token_cstr("SwiftUI.Label", strlen("SwiftUI.Label"), true));
-    assert(!pt_is_hidden_swift_qualified_token_cstr("UIKit.UIView", strlen("UIKit.UIView"), false));
+    PT_ASSERT_CSTR_LEN_FLAG(pt_is_hidden_swift_qualified_token_cstr, false, false,
+                            "UniformTypeIdentifiers.UTType", "Observation.Observable", "SwiftUI.Label", "UIKit.UIView");
+    PT_ASSERT_CSTR_LEN_FLAG(pt_is_hidden_swift_qualified_token_cstr, true, true, "UniformTypeIdentifiers.UTType",
+                            "Observation.Observable", "SwiftUI.Label");
     assert(!pt_is_hidden_swift_qualified_token_cstr("UIKit.UIView", strlen("UIKit.UIView"), true));
 
     /* 3. pt_sanitize_io_hardware_name_cstr clean fast-path & all 5 dirty categories */
@@ -2368,21 +2259,20 @@ static void test_wave3a_detection_rules_and_metallib_optimizations(void) {
     assert(strstr(io_buf, "T8101") != NULL && strstr(io_buf, "t8101") != NULL);
     assert(strstr(io_buf, "T6031") == NULL && strstr(io_buf, "t6031") == NULL);
 
-    strlcpy(io_buf, "AGXAcceleratorG15C", sizeof(io_buf));
-    pt_sanitize_io_hardware_name_cstr(io_buf, sizeof(io_buf), "t8101", "G13G", "J522AP", "applegpu_g13g", true);
-    assert(strcmp(io_buf, "AGXAcceleratorG13G") == 0);
-
-    strlcpy(io_buf, "AppleH15CamIn", sizeof(io_buf));
-    pt_sanitize_io_hardware_name_cstr(io_buf, sizeof(io_buf), "t8101", "G13G", "J522AP", "applegpu_g13g", true);
-    assert(strcmp(io_buf, "AppleH13CamIn") == 0);
-
-    strlcpy(io_buf, "J516AP,j516-sensor", sizeof(io_buf));
-    pt_sanitize_io_hardware_name_cstr(io_buf, sizeof(io_buf), "t8101", "G13G", "J522AP", "applegpu_g13g", true);
-    assert(strcmp(io_buf, "J522AP,j522-sensor") == 0);
-
-    strlcpy(io_buf, "applegpu_g15c", sizeof(io_buf));
-    pt_sanitize_io_hardware_name_cstr(io_buf, sizeof(io_buf), "t8101", "G13G", "J522AP", "applegpu_g13g", true);
-    assert(strcmp(io_buf, "applegpu_g13g") == 0);
+    static const struct {
+        const char *input;
+        const char *expected;
+    } kIOCases[] = {
+        {"AGXAcceleratorG15C", "AGXAcceleratorG13G"},
+        {"AppleH15CamIn", "AppleH13CamIn"},
+        {"J516AP,j516-sensor", "J522AP,j522-sensor"},
+        {"applegpu_g15c", "applegpu_g13g"},
+    };
+    for (size_t i = 0; i < PT_COUNT(kIOCases); i++) {
+        strlcpy(io_buf, kIOCases[i].input, sizeof(io_buf));
+        pt_sanitize_io_hardware_name_cstr(io_buf, sizeof(io_buf), "t8101", "G13G", "J522AP", "applegpu_g13g", true);
+        assert(strcmp(io_buf, kIOCases[i].expected) == 0);
+    }
 
     /* 4. MetalLib O(N) duplicate slice dedup (4 entries) + STRTAB early skip */
     uint8_t mtlb1[2048];
@@ -2485,49 +2375,56 @@ static void test_wave3b_caller_math_and_sysctl_optimizations(void) {
     }
 
     /* 2. pt_is_hidden_sysctl_name_cstr switch(name[0]) coverage */
-    assert(pt_is_hidden_sysctl_name_cstr("sysctl.proc_translated", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("sysctl.proc_native", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("sysctl.proc_cputype", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("security.mac.sandbox.sentinel", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("security.mac.asp.policy", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("security.mac.endpointsecurity.foo", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("security.mac.qtn.foo", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("security.mac.amfi.foo", false, 4U));
-    assert(!pt_is_hidden_sysctl_name_cstr("security.mac.amfi.developer_mode_status", true, 0U));
-
-    assert(pt_is_hidden_sysctl_name_cstr("kern.iossupportversion", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("kern.hibernate_x", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("kern.hv.supported", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("kern.dtrace.buffer_memory_inuse", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("kern.system_version_compat", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("kern.osproductversioncompat", false, 4U));
-
-    assert(pt_is_hidden_sysctl_name_cstr("hw.use_kernelmanagerd", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("hw.features.allows_security_research", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("hw.ephemeral_storage", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("hw.use_recovery_securityd", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("hw.perflevel1.physicalcpu", false, 0U));
-    assert(!pt_is_hidden_sysctl_name_cstr("hw.perflevel1.physicalcpu", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("hw.perflevel1.physicalcpu", true, 4U));
-    assert(!pt_is_hidden_sysctl_name_cstr("hw.optional.arm.FEAT_LSE", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("hw.optional.arm.FEAT_LSE", true, 4U));
-    assert(!pt_is_hidden_sysctl_name_cstr("hw.nperflevels", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("hw.nperflevels", true, 4U));
-    assert(!pt_is_hidden_sysctl_name_cstr("hw.perflevel0.physicalcpu", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("hw.perflevel0.physicalcpu", true, 4U));
-
-    assert(pt_is_hidden_sysctl_name_cstr("vm.swapusage", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("vm.darkwake_mode", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("vm.compressor.swapper.foo", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("vm.compressor_swapout_count", false, 4U));
-    assert(pt_is_hidden_sysctl_name_cstr("vm.compressor_swapper_x", false, 4U));
-
-    assert(!pt_is_hidden_sysctl_name_cstr("hw.machine", true, 0U));
-    assert(!pt_is_hidden_sysctl_name_cstr("kern.osrelease", true, 0U));
-    assert(!pt_is_hidden_sysctl_name_cstr("net.inet.tcp.mssdflt", true, 0U));
-    assert(!pt_is_hidden_sysctl_name_cstr("user.cs_path", true, 0U));
-    assert(!pt_is_hidden_sysctl_name_cstr("", true, 0U));
-    assert(!pt_is_hidden_sysctl_name_cstr(NULL, true, 0U));
+    static const struct {
+        const char *name;
+        bool compat13;
+        unsigned ecores;
+        bool hidden;
+    } kSysctlCases[] = {
+        {"sysctl.proc_translated", false, 4U, true},
+        {"sysctl.proc_native", false, 4U, true},
+        {"sysctl.proc_cputype", false, 4U, true},
+        {"security.mac.sandbox.sentinel", false, 4U, true},
+        {"security.mac.asp.policy", false, 4U, true},
+        {"security.mac.endpointsecurity.foo", false, 4U, true},
+        {"security.mac.qtn.foo", false, 4U, true},
+        {"security.mac.amfi.foo", false, 4U, true},
+        {"security.mac.amfi.developer_mode_status", true, 0U, false},
+        {"kern.iossupportversion", false, 4U, true},
+        {"kern.hibernate_x", false, 4U, true},
+        {"kern.hv.supported", false, 4U, true},
+        {"kern.dtrace.buffer_memory_inuse", false, 4U, true},
+        {"kern.system_version_compat", false, 4U, true},
+        {"kern.osproductversioncompat", false, 4U, true},
+        {"hw.use_kernelmanagerd", false, 4U, true},
+        {"hw.features.allows_security_research", false, 4U, true},
+        {"hw.ephemeral_storage", false, 4U, true},
+        {"hw.use_recovery_securityd", false, 4U, true},
+        {"hw.perflevel1.physicalcpu", false, 0U, true},
+        {"hw.perflevel1.physicalcpu", false, 4U, false},
+        {"hw.perflevel1.physicalcpu", true, 4U, true},
+        {"hw.optional.arm.FEAT_LSE", false, 4U, false},
+        {"hw.optional.arm.FEAT_LSE", true, 4U, true},
+        {"hw.nperflevels", false, 4U, false},
+        {"hw.nperflevels", true, 4U, true},
+        {"hw.perflevel0.physicalcpu", false, 4U, false},
+        {"hw.perflevel0.physicalcpu", true, 4U, true},
+        {"vm.swapusage", false, 4U, true},
+        {"vm.darkwake_mode", false, 4U, true},
+        {"vm.compressor.swapper.foo", false, 4U, true},
+        {"vm.compressor_swapout_count", false, 4U, true},
+        {"vm.compressor_swapper_x", false, 4U, true},
+        {"hw.machine", true, 0U, false},
+        {"kern.osrelease", true, 0U, false},
+        {"net.inet.tcp.mssdflt", true, 0U, false},
+        {"user.cs_path", true, 0U, false},
+        {"", true, 0U, false},
+        {NULL, true, 0U, false},
+    };
+    for (size_t i = 0; i < PT_COUNT(kSysctlCases); i++) {
+        assert(pt_is_hidden_sysctl_name_cstr(kSysctlCases[i].name, kSysctlCases[i].compat13,
+                                             kSysctlCases[i].ecores) == kSysctlCases[i].hidden);
+    }
 }
 
 int main(void) {

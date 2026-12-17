@@ -47,9 +47,8 @@ cleanup() {
 trap cleanup EXIT
 : "${DERIVED_DATA_EXPLICIT}"
 
-if [[ -z "${DEVELOPER_DIR:-}" && -d "/Applications/Xcode.app/Contents/Developer" ]]; then
-  export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
-fi
+# shellcheck source=ci/_xcode_env.sh
+source "${SCRIPT_DIR}/_xcode_env.sh"
 
 if [[ "${CHECK_FORMAT}" -eq 1 ]]; then
   echo "==> Validating .clang-format configuration..."
@@ -76,6 +75,8 @@ if [[ "${CHECK_FORMAT}" -eq 1 ]]; then
     "${REPO_ROOT}/PlayTools/PlayTools/Subsystems/PTTelemetryShm.c"
     "${REPO_ROOT}/Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include/PTNetRuleCore.h"
     "${REPO_ROOT}/Packages/PlayCoverModules/Sources/CPlayCoverNetRules/PTNetRuleCore.c"
+    "${REPO_ROOT}/Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/include/CPlayCoverLumineShm.h"
+    "${REPO_ROOT}/Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/CPlayCoverLumineShm.c"
     "${REPO_ROOT}/PlayTools/PlayTools/PlayLoader.h"
     "${REPO_ROOT}/PlayTools/PlayTools/PlayLoader.m"
     "${REPO_ROOT}/PlayTools/CoverUseBridge/CoverUseBridge.h"
@@ -95,18 +96,7 @@ if [[ "${CHECK_FORMAT}" -eq 1 ]]; then
   fi
 fi
 
-SHARED_CAS_PATH="${COMPILATION_CACHE_CAS_PATH:-$HOME/.cache/macover-xcode-cas}"
-SHARED_CAS_LIMIT="${MACOVER_XCODE_CAS_LIMIT:-4G}"
-SHARED_MODULE_CACHE="${MACOVER_XCODE_MODULE_CACHE:-$HOME/Library/Developer/Xcode/DerivedData/ModuleCache.noindex}"
-SHARED_SDK_STAT_CACHE_DIR="${MACOVER_XCODE_SDK_STAT_CACHE_DIR:-$HOME/Library/Developer/Xcode/DerivedData}"
-mkdir -p "${SHARED_CAS_PATH}" "${SHARED_MODULE_CACHE}" "${SHARED_SDK_STAT_CACHE_DIR}"
-
-ANALYZE_CACHE_ARGS=(
-  "COMPILATION_CACHE_CAS_PATH=${SHARED_CAS_PATH}"
-  "COMPILATION_CACHE_LIMIT_SIZE=${SHARED_CAS_LIMIT}"
-  "MODULE_CACHE_DIR=${SHARED_MODULE_CACHE}"
-  "SDK_STAT_CACHE_DIR=${SHARED_SDK_STAT_CACHE_DIR}"
-)
+macover_init_xcode_cache
 
 echo "==> Running Clang Static Analyzer on PlayTools (Mac Catalyst arm64)..."
 xcodebuild \
@@ -124,7 +114,7 @@ xcodebuild \
   CODE_SIGN_IDENTITY=- \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGNING_ALLOWED=NO \
-  ${ANALYZE_CACHE_ARGS[@]+"${ANALYZE_CACHE_ARGS[@]}"} \
+  "${MACOVER_XCODE_BASE_CACHE_ARGS[@]}" \
   analyze 2>&1 | tee "${LOG_FILE}"
 
 echo "==> Checking analyzer diagnostics for PlayTools sources..."
@@ -136,7 +126,14 @@ from pathlib import Path
 raw_root = str(Path(sys.argv[1]))
 repo_root = str(Path(sys.argv[1]).resolve())
 log_path = Path(sys.argv[2]).resolve()
-target_prefixes = tuple(dict.fromkeys([f"{repo_root}/PlayTools/", f"{raw_root}/PlayTools/"]))
+target_prefixes = tuple(dict.fromkeys([
+    f"{repo_root}/PlayTools/",
+    f"{raw_root}/PlayTools/",
+    f"{repo_root}/Packages/PlayCoverModules/Sources/CPlayCoverNetRules/",
+    f"{raw_root}/Packages/PlayCoverModules/Sources/CPlayCoverNetRules/",
+    f"{repo_root}/Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/",
+    f"{raw_root}/Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/",
+]))
 
 findings = []
 for raw_line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():

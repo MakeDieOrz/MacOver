@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Shared Xcode DEVELOPER_DIR resolution and compilation cache setup for CI scripts.
+
+if [[ -z "${DEVELOPER_DIR:-}" ]]; then
+  _active_dev="$(xcode-select -p 2>/dev/null || true)"
+  if [[ ! -x "${_active_dev}/usr/bin/xcodebuild" && -d "/Applications/Xcode.app/Contents/Developer" ]]; then
+    export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+  fi
+  unset _active_dev
+fi
+
+macover_init_xcode_cache() {
+  export COMPILATION_CACHE_CAS_PATH="${COMPILATION_CACHE_CAS_PATH:-${MACOVER_XCODE_CAS:-$HOME/.cache/macover-xcode-cas}}"
+  export COMPILATION_CACHE_LIMIT_SIZE="${MACOVER_XCODE_CAS_LIMIT:-4G}"
+  export MACOVER_XCODE_CAS_MAX_MB="${MACOVER_XCODE_CAS_MAX_MB:-4096}"
+  export MACOVER_XCODE_MODULE_CACHE="${MACOVER_XCODE_MODULE_CACHE:-$HOME/Library/Developer/Xcode/DerivedData/ModuleCache.noindex}"
+  export MACOVER_XCODE_SDK_STAT_CACHE_DIR="${MACOVER_XCODE_SDK_STAT_CACHE_DIR:-$HOME/Library/Developer/Xcode/DerivedData}"
+  export MACOVER_HARNESS_CACHE="${MACOVER_HARNESS_CACHE:-$HOME/.cache/macover-harness-build-cache}"
+  mkdir -p "${COMPILATION_CACHE_CAS_PATH}" "${MACOVER_HARNESS_CACHE}" "${MACOVER_XCODE_MODULE_CACHE}" "${MACOVER_XCODE_SDK_STAT_CACHE_DIR}"
+
+  MACOVER_XCODE_BASE_CACHE_ARGS=(
+    "COMPILATION_CACHE_CAS_PATH=${COMPILATION_CACHE_CAS_PATH}"
+    "COMPILATION_CACHE_LIMIT_SIZE=${COMPILATION_CACHE_LIMIT_SIZE}"
+    "MODULE_CACHE_DIR=${MACOVER_XCODE_MODULE_CACHE}"
+    "SDK_STAT_CACHE_DIR=${MACOVER_XCODE_SDK_STAT_CACHE_DIR}"
+  )
+
+  MACOVER_XCODE_FULL_CACHE_ARGS=(
+    "${MACOVER_XCODE_BASE_CACHE_ARGS[@]}"
+    "COMPILATION_CACHE_ENABLE_CACHING=YES"
+    "COMPILATION_CACHE_KEEP_CAS_DIRECTORY=YES"
+    "CLANG_ENABLE_PREFIX_MAPPING=YES"
+    "CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES"
+    "SWIFT_ENABLE_PREFIX_MAPPING=YES"
+    "SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=NO"
+    "COMPILER_INDEX_STORE_ENABLE=NO"
+    "CODE_SIGN_IDENTITY=-"
+    "CODE_SIGNING_REQUIRED=NO"
+    "CODE_SIGNING_ALLOWED=NO"
+  )
+}

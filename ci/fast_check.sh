@@ -55,21 +55,9 @@ EOF
   esac
 done
 
-# Auto-resolve Xcode 27 DEVELOPER_DIR when active xcode-select points to CommandLineTools.
-if [[ -z "${DEVELOPER_DIR:-}" ]]; then
-  ACTIVE_DEV="$(xcode-select -p 2>/dev/null || true)"
-  if [[ ! -x "${ACTIVE_DEV}/usr/bin/xcodebuild" && -d "/Applications/Xcode.app/Contents/Developer" ]]; then
-    export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
-  fi
-fi
-
-export COMPILATION_CACHE_CAS_PATH="${MACOVER_XCODE_CAS:-$HOME/.cache/macover-xcode-cas}"
-export COMPILATION_CACHE_LIMIT_SIZE="${MACOVER_XCODE_CAS_LIMIT:-4G}"
-export MACOVER_XCODE_CAS_MAX_MB="${MACOVER_XCODE_CAS_MAX_MB:-4096}"
-export MACOVER_XCODE_MODULE_CACHE="${MACOVER_XCODE_MODULE_CACHE:-$HOME/Library/Developer/Xcode/DerivedData/ModuleCache.noindex}"
-export MACOVER_XCODE_SDK_STAT_CACHE_DIR="${MACOVER_XCODE_SDK_STAT_CACHE_DIR:-$HOME/Library/Developer/Xcode/DerivedData}"
-export MACOVER_HARNESS_CACHE="${MACOVER_HARNESS_CACHE:-$HOME/.cache/macover-harness-build-cache}"
-mkdir -p "${COMPILATION_CACHE_CAS_PATH}" "${MACOVER_HARNESS_CACHE}" "${MACOVER_XCODE_MODULE_CACHE}" "${MACOVER_XCODE_SDK_STAT_CACHE_DIR}"
+# shellcheck source=ci/_xcode_env.sh
+source "${SCRIPT_DIR}/_xcode_env.sh"
+macover_init_xcode_cache
 
 CACHE_ROOT="${REPO_ROOT}/.build/fast-check"
 SWIFTLINT_CACHE_ROOT="${CACHE_ROOT}/swiftlint-root"
@@ -154,7 +142,7 @@ else
     RUN_SPM_TESTS=1
   else
     echo "==> Changed files detected:"
-    printf '    %s\n' ${CHANGED_FILES}
+    printf '%s\n' "${CHANGED_FILES}" | sed 's/^/    /'
 
     SCENARIO_SET=""
     add_scenarios() {
@@ -183,19 +171,25 @@ else
       esac
 
       case "${file}" in
-        Tests/UnitTests/*|ci/run_unit_tests_c.sh|PlayTools/PlayTools/PTCallerAddressMath.*|PlayTools/PlayTools/Subsystems/PTDebugTrace.*|PlayTools/PlayTools/Subsystems/PTRegistration.*|PlayTools/PlayTools/Subsystems/PTInterposeRegistry.*|PlayTools/PlayTools/Subsystems/PTCodeSignParser.*|PlayTools/PlayTools/Subsystems/PTArm64StubMath.*|PlayTools/PlayTools/Subsystems/PTDetectionRules.*|PlayTools/PlayTools/Subsystems/PTMetalLibRewriter.*|PlayTools/PlayTools/Subsystems/PTSyntheticInputShm.*|Packages/PlayCoverModules/Sources/CPlayCoverNetRules/*|Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/*)
+        Tests/UnitTests/*|ci/run_unit_tests_c.sh|ci/_xcode_env.sh|ci/fast_check.sh|PlayTools/PlayTools/PTCallerAddressMath.*|PlayTools/PlayTools/Subsystems/PTDebugTrace.*|PlayTools/PlayTools/Subsystems/PTRegistration.*|PlayTools/PlayTools/Subsystems/PTInterposeRegistry.*|PlayTools/PlayTools/Subsystems/PTCodeSignParser.*|PlayTools/PlayTools/Subsystems/PTArm64StubMath.*|PlayTools/PlayTools/Subsystems/PTDetectionRules.*|PlayTools/PlayTools/Subsystems/PTSFSymbols13Allowlist.h|PlayTools/PlayTools/Subsystems/PTMetalLibRewriter.*|PlayTools/PlayTools/Subsystems/PTSyntheticInputShm.*|Packages/PlayCoverModules/Sources/CPlayCoverNetRules/*|Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/*)
           RUN_C_TESTS=1
           ;;
       esac
 
       case "${file}" in
-        PlayTools/*.c|PlayTools/*.h|PlayTools/*.m|PlayTools/**/*.c|PlayTools/**/*.h|PlayTools/**/*.m|Packages/PlayCoverModules/Sources/CPlayCoverNetRules/*|Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/*|.clang-format|ci/run_static_analysis.sh)
+        PlayTools/*.c|PlayTools/*.h|PlayTools/*.m|PlayTools/**/*.c|PlayTools/**/*.h|PlayTools/**/*.m|Packages/PlayCoverModules/Sources/CPlayCoverNetRules/*|Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/*|.clang-format|.clang-tidy|PlayTools/PlayTools.xcodeproj/*|ci/run_static_analysis.sh|ci/_xcode_env.sh|ci/fast_check.sh)
           RUN_STATIC_ANALYSIS=1
           RUN_FORMAT_ONLY=1
           ;;
       esac
 
       case "${file}" in
+        ci/fast_check.sh)
+          RUN_SWIFTLINT_ROOT=1
+          RUN_SWIFTLINT_PT=1
+          RUN_SPM_TESTS=1
+          SPM_FILTERS=("ALL")
+          ;;
         Packages/PlayCoverModules/Package.swift|Packages/PlayCoverModules/Sources/PlayCoverCore/*|Packages/PlayCoverModules/Sources/CPlayCoverNetRules/*)
           RUN_SPM_TESTS=1
           SPM_FILTERS=("ALL")
@@ -203,10 +197,17 @@ else
         Packages/PlayCoverModules/Sources/PlayCoverMachO/*|Packages/PlayCoverModules/Tests/PlayCoverMachOSPMTests/*)
           RUN_SPM_TESTS=1
           SPM_FILTERS+=("PlayCoverMachOSPMTests")
+          if [[ "${file}" == Packages/PlayCoverModules/Sources/PlayCoverMachO/* ]]; then
+            SPM_FILTERS+=("PlayCoverInstallerSPMTests" "PlayCoverMCPSPMTests")
+            RUN_XCODE_TESTS=1
+          fi
           ;;
         Packages/PlayCoverModules/Sources/PlayCoverNetwork/*|Packages/PlayCoverModules/Tests/PlayCoverNetworkSPMTests/*)
           RUN_SPM_TESTS=1
           SPM_FILTERS+=("PlayCoverNetworkSPMTests")
+          if [[ "${file}" == Packages/PlayCoverModules/Sources/PlayCoverNetwork/* ]]; then
+            SPM_FILTERS+=("PlayCoverMCPSPMTests" "PlayCoverTelemetrySPMTests")
+          fi
           ;;
         Packages/PlayCoverModules/Sources/PlayCoverSandbox/*|Packages/PlayCoverModules/Tests/PlayCoverSandboxSPMTests/*)
           RUN_SPM_TESTS=1
@@ -224,17 +225,25 @@ else
           RUN_SPM_TESTS=1
           SPM_FILTERS+=("PlayCoverMCPSPMTests")
           ;;
-        Packages/PlayCoverModules/Sources/PlayCoverTelemetry/*|Packages/PlayCoverModules/Sources/CPlayCoverTelemetryShm/*|Packages/PlayCoverModules/Tests/PlayCoverTelemetrySPMTests/*)
+        Packages/PlayCoverModules/Sources/PlayCoverTelemetry/*|Packages/PlayCoverModules/Tests/PlayCoverTelemetrySPMTests/*)
           RUN_SPM_TESTS=1
           SPM_FILTERS+=("PlayCoverTelemetrySPMTests")
           ;;
-        Packages/PlayCoverModules/Sources/PlayCoverKeymapping/*|Packages/PlayCoverModules/Tests/PlayCoverCoreSPMTests/*)
+        Packages/PlayCoverModules/Sources/PlayCoverKeymapping/*)
+          RUN_SPM_TESTS=1
+          SPM_FILTERS+=("PlayCoverLumineSPMTests" "PlayCoverMCPSPMTests")
+          RUN_XCODE_TESTS=1
+          ;;
+        Packages/PlayCoverModules/Tests/PlayCoverCoreSPMTests/*)
           RUN_SPM_TESTS=1
           SPM_FILTERS+=("PlayCoverCoreSPMTests")
           ;;
         Packages/PlayCoverModules/Sources/MacOverVPhone/*|Packages/PlayCoverModules/Sources/macover/*|Packages/PlayCoverModules/Tests/MacOverVPhoneSPMTests/*)
           RUN_SPM_TESTS=1
           SPM_FILTERS+=("MacOverVPhoneSPMTests")
+          if [[ "${file}" == Packages/PlayCoverModules/Sources/MacOverVPhone/* ]]; then
+            SPM_FILTERS+=("PlayCoverMCPSPMTests")
+          fi
           ;;
         Packages/PlayCoverModules/Sources/PlayCoverLumine/*|Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/*|Packages/PlayCoverModules/Tests/PlayCoverLumineSPMTests/*)
           RUN_SPM_TESTS=1
@@ -243,7 +252,7 @@ else
       esac
 
       case "${file}" in
-        PlayCover/*|PlayCoverTests/*|PlayCoverHelper/*|PlayCoverMCPCLI/*|MacOverCLI/*|PlayCover.xcodeproj/*)
+        PlayCover/*|PlayCoverCoreTests/*|PlayCoverMachOTests/*|PlayTools/*|PlayCoverHelper/*|PlayCoverMCPCLI/*|MacOverCLI/*|PlayCover.xcodeproj/*|PlayCover.xcworkspace/*|ci/_xcode_env.sh|ci/fast_check.sh)
           RUN_XCODE_TESTS=1
           ;;
         Config/*.xcconfig)
@@ -257,15 +266,17 @@ else
           RUN_HARNESS_FLAG=1
           add_scenarios "1-20"
           ;;
+        PlayTools/PlayToolsTests/*)
+          ;;
         PlayTools/*)
           RUN_HARNESS_FLAG=1
           case "${file}" in
             *PTSafeMode*|*UserPluginLoader*|*PlayLoader*) add_scenarios "1-3" ;;
             *PTDebugTrace*) add_scenarios "4" ;;
-            *PlaySettings*|*PlayScreen*|*PTGraphicsVirtualizer*) add_scenarios "5,6,15" ;;
-            *PTFSVirtualizer*|*PTFS*) add_scenarios "7,8,10" ;;
-            *PTSvcInterceptor*|*PTArm64StubMath*|*PTDyld*) add_scenarios "9,10,12,13" ;;
-            *PTNetwork*) add_scenarios "14,15" ;;
+            *PlaySettings*|*PlayScreen*|*PTGraphicsVirtualizer*) add_scenarios "5,6,12,15,20" ;;
+            *PTFSVirtualizer*|*PTFS*) add_scenarios "7,8,10,11,12,20" ;;
+            *PTSvcInterceptor*|*PTArm64StubMath*|*PTDyld*) add_scenarios "9,10,11,12,13,20" ;;
+            *PTNetwork*) add_scenarios "11,14,15,16" ;;
             *CoverUseBridge*) add_scenarios "16" ;;
             *PTTelemetryShm*) add_scenarios "17" ;;
             *PTLocationVirtualizer*|*PTVirtualCameraFeed*) add_scenarios "18" ;;
@@ -323,18 +334,13 @@ launch_job() {
   JOB_PIDS+=("$!")
 }
 
-run_swiftlint_root() {
+run_swiftlint() {
+  local work_dir="$1"
+  local cache_dir="$2"
   command -v swiftlint >/dev/null 2>&1 || { echo "SwiftLint not installed; skipping."; return 0; }
   local tool_lib="${DEVELOPER_DIR:-$(xcode-select -p)}/Toolchains/XcodeDefault.xctoolchain/usr/lib"
-  (cd "${REPO_ROOT}" && DYLD_FRAMEWORK_PATH="${tool_lib}${DYLD_FRAMEWORK_PATH:+:$DYLD_FRAMEWORK_PATH}" \
-    swiftlint lint --strict --cache-path "${SWIFTLINT_CACHE_ROOT}")
-}
-
-run_swiftlint_pt() {
-  command -v swiftlint >/dev/null 2>&1 || { echo "SwiftLint not installed; skipping."; return 0; }
-  local tool_lib="${DEVELOPER_DIR:-$(xcode-select -p)}/Toolchains/XcodeDefault.xctoolchain/usr/lib"
-  (cd "${REPO_ROOT}/PlayTools" && DYLD_FRAMEWORK_PATH="${tool_lib}${DYLD_FRAMEWORK_PATH:+:$DYLD_FRAMEWORK_PATH}" \
-    swiftlint lint --strict --cache-path "${SWIFTLINT_CACHE_PT}")
+  (cd "${work_dir}" && DYLD_FRAMEWORK_PATH="${tool_lib}${DYLD_FRAMEWORK_PATH:+:$DYLD_FRAMEWORK_PATH}" \
+    swiftlint lint --strict --cache-path "${cache_dir}")
 }
 
 run_spm_tests() {
@@ -396,20 +402,7 @@ run_xcode_tests_job() {
     -destination 'platform=macOS,arch=arm64' \
     -derivedDataPath "${TESTS_DD}" \
     -clonedSourcePackagesDirPath "${local_spm}" \
-    COMPILATION_CACHE_CAS_PATH="${COMPILATION_CACHE_CAS_PATH}" \
-    COMPILATION_CACHE_ENABLE_CACHING=YES \
-    COMPILATION_CACHE_KEEP_CAS_DIRECTORY=YES \
-    COMPILATION_CACHE_LIMIT_SIZE="${COMPILATION_CACHE_LIMIT_SIZE}" \
-    MODULE_CACHE_DIR="${MACOVER_XCODE_MODULE_CACHE}" \
-    SDK_STAT_CACHE_DIR="${MACOVER_XCODE_SDK_STAT_CACHE_DIR}" \
-    CLANG_ENABLE_PREFIX_MAPPING=YES \
-    CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES \
-    SWIFT_ENABLE_PREFIX_MAPPING=YES \
-    SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=NO \
-    COMPILER_INDEX_STORE_ENABLE=NO \
-    CODE_SIGN_IDENTITY=- \
-    CODE_SIGNING_REQUIRED=NO \
-    CODE_SIGNING_ALLOWED=NO \
+    "${MACOVER_XCODE_FULL_CACHE_ARGS[@]}" \
     test
 }
 
@@ -424,20 +417,7 @@ run_harness_job() {
       -derivedDataPath "${PT_DD}" \
       ARCHS=arm64 \
       ONLY_ACTIVE_ARCH=NO \
-      COMPILATION_CACHE_CAS_PATH="${COMPILATION_CACHE_CAS_PATH}" \
-      COMPILATION_CACHE_ENABLE_CACHING=YES \
-      COMPILATION_CACHE_KEEP_CAS_DIRECTORY=YES \
-      COMPILATION_CACHE_LIMIT_SIZE="${COMPILATION_CACHE_LIMIT_SIZE}" \
-      MODULE_CACHE_DIR="${MACOVER_XCODE_MODULE_CACHE}" \
-      SDK_STAT_CACHE_DIR="${MACOVER_XCODE_SDK_STAT_CACHE_DIR}" \
-      CLANG_ENABLE_PREFIX_MAPPING=YES \
-      CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES \
-      SWIFT_ENABLE_PREFIX_MAPPING=YES \
-      SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=NO \
-      COMPILER_INDEX_STORE_ENABLE=NO \
-      CODE_SIGN_IDENTITY=- \
-      CODE_SIGNING_REQUIRED=NO \
-      CODE_SIGNING_ALLOWED=NO \
+      "${MACOVER_XCODE_FULL_CACHE_ARGS[@]}" \
       build
     fw_path="${PT_DD}/Build/Products/Release-maccatalyst/PlayTools.framework"
   fi
@@ -454,8 +434,8 @@ run_harness_job() {
 }
 
 # Launch independent parallel checks
-[[ "${RUN_SWIFTLINT_ROOT}" -eq 1 ]] && launch_job "SwiftLint (root)" run_swiftlint_root
-[[ "${RUN_SWIFTLINT_PT}" -eq 1 ]] && launch_job "SwiftLint (PlayTools)" run_swiftlint_pt
+[[ "${RUN_SWIFTLINT_ROOT}" -eq 1 ]] && launch_job "SwiftLint (root)" run_swiftlint "${REPO_ROOT}" "${SWIFTLINT_CACHE_ROOT}"
+[[ "${RUN_SWIFTLINT_PT}" -eq 1 ]] && launch_job "SwiftLint (PlayTools)" run_swiftlint "${REPO_ROOT}/PlayTools" "${SWIFTLINT_CACHE_PT}"
 [[ "${RUN_C_TESTS}" -eq 1 ]] && launch_job "Pure-C Unit Tests" "${REPO_ROOT}/ci/run_unit_tests_c.sh"
 [[ "${RUN_SPM_TESTS}" -eq 1 ]] && launch_job "SwiftPM Tests" run_spm_tests
 [[ "${RUN_STATIC_ANALYSIS}" -eq 1 ]] && launch_job "Clang Static Analyzer" run_static_analysis_job

@@ -32,7 +32,43 @@ import threading
 import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
+
+
+OBJC_PROBE_PREAMBLE = r"""
+#ifndef PT_HARNESS_PREAMBLE_DEFINED
+#define PT_HARNESS_PREAMBLE_DEFINED 1
+#define PT_EMIT_JSON(dictExpr) do { \
+    NSDictionary *_pt_out = (dictExpr); \
+    NSData *_pt_jd = [NSJSONSerialization dataWithJSONObject:_pt_out options:0 error:nil]; \
+    if (_pt_jd != nil) { \
+        printf("HARNESS_JSON:%.*s\n", (int)_pt_jd.length, (const char *)_pt_jd.bytes); \
+    } \
+    fflush(stdout); \
+} while (0)
+#define PT_SPIN_UNTIL(maxSec, condExpr) do { \
+    NSDate *_pt_dl = [NSDate dateWithTimeIntervalSinceNow:(maxSec)]; \
+    while (!(condExpr) && [_pt_dl timeIntervalSinceNow] > 0.0) { \
+        [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode \
+                              beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.025]]; \
+    } \
+} while (0)
+#define PT_SPIN_CF_UNTIL(maxSteps, stepSec, retHandled, condExpr) do { \
+    for (int _pt_i = 0; _pt_i < (maxSteps) && !(condExpr); _pt_i++) { \
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, (stepSec), (retHandled)); \
+    } \
+} while (0)
+#endif
+"""
+
+
+def inject_objc_preamble(source_text: str) -> str:
+    if "PT_HARNESS_PREAMBLE_DEFINED" in source_text:
+        return source_text
+    for anchor in ("@import Foundation;", "#import <Foundation/Foundation.h>"):
+        if anchor in source_text:
+            return source_text.replace(anchor, f"{anchor}\n{OBJC_PROBE_PREAMBLE}", 1)
+    return f"#import <Foundation/Foundation.h>\n{OBJC_PROBE_PREAMBLE}\n{source_text}"
 
 
 MOCK_PLUGIN_C = r"""
@@ -4450,10 +4486,7 @@ int main(int argc, const char *argv[]) {
             @"safeModeMarkerExists": triggeredAtStart ? @YES : @NO,
             @"privateFrameworksPath": [NSBundle mainBundle].privateFrameworksURL.path ?: @""
         };
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-        printf("HARNESS_JSON:%s\n", jsonStr.UTF8String);
-        fflush(stdout);
+        PT_EMIT_JSON(payload);
     }
     return 0;
 }
@@ -4555,14 +4588,69 @@ def parse_harness_json(stdout: str) -> dict:
     raise AssertionError(f"Missing HARNESS_JSON line in output:\n{stdout}")
 
 
+def write_plist(path: Path, data: dict, *, binary: bool = False) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as fp:
+        if binary:
+            plistlib.dump(data, fp, fmt=plistlib.FMT_BINARY)
+        else:
+            plistlib.dump(data, fp)
+    return path
+
+
 def write_test_settings_plist(isolated_home: Path, bundle_id: str) -> Path:
     """Configure customScaler != 1.0 in MockTarget's settings plist so Safe Mode revert is observable."""
-    target_dir = isolated_home / "Library/Containers/app.makedie.MacOver/PlayTools"
-    target_dir.mkdir(parents=True, exist_ok=True)
-    plist_path = target_dir / f"{bundle_id}.plist"
-    with open(plist_path, "wb") as fp:
-        plistlib.dump({"customScaler": 1.75}, fp)
-    return plist_path
+    plist_path = isolated_home / "Library/Containers/app.makedie.MacOver/PlayTools" / f"{bundle_id}.plist"
+    return write_plist(plist_path, {"customScaler": 1.75})
+
+
+def prepare_isolated_runtime(
+    root_dir: Path,
+    bundle_id: str,
+    settings: Optional[dict] = None,
+    *,
+    settings_subdir: str = "PlayTools",
+    plist_name: Optional[str] = None,
+) -> tuple[Path, Optional[Path]]:
+    data_home = root_dir / "Library/Containers" / bundle_id / "Data"
+    data_home.mkdir(parents=True, exist_ok=True)
+    plist_path: Optional[Path] = None
+    if settings is not None:
+        plist_path = write_plist(
+            root_dir / "Library/Containers/app.makedie.MacOver" / settings_subdir / (plist_name or f"{bundle_id}.plist"),
+            settings,
+        )
+    return data_home, plist_path
+
+
+def run_probe_json(
+    cmd: list[str],
+    env: dict[str, str],
+    timeout: Optional[float] = None,
+) -> tuple[subprocess.CompletedProcess[str], dict]:
+    if timeout is not None:
+        proc = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=timeout)
+    else:
+        proc = run_cmd(cmd, env=env, check=False)
+    info = parse_harness_json(proc.stdout) if proc.returncode == 0 else {"stderr": proc.stderr, "rc": proc.returncode}
+    return proc, info
+
+
+def assert_true_keys(info: dict, keys: list[str]) -> list[bool]:
+    return [info.get(k) is True for k in keys]
+
+
+def fail_result(
+    sid: int,
+    name: str,
+    started: float,
+    details: str,
+) -> list[tuple[int, ScenarioResult, list[str]]]:
+    return [(
+        sid,
+        ScenarioResult(name=name, passed=False, duration_sec=time.monotonic() - started, details=details),
+        [],
+    )]
 
 
 _SDK_PATH_LOCK = threading.Lock()
@@ -4685,37 +4773,124 @@ def _compile_harness_binary(
     return output_file
 
 
+def build_probe_bundle(
+    work_subdir: Path,
+    app_name: str,
+    bundle_id: str,
+    playtools_fw: Path,
+    build_cache: Optional[BinaryBuildCache],
+    source_name: str,
+    source_text: str,
+    *,
+    target: str = "arm64-apple-ios15.0-macabi",
+    frameworks: tuple[str, ...] = ("Foundation", "UIKit"),
+    playtools_link: str = "needed",
+    use_modules: bool = True,
+    use_arch_arm64: bool = False,
+    use_fblocks: bool = False,
+    warn_suppress: bool = False,
+    ios_support: bool = True,
+    rpath_executable_frameworks: bool = True,
+    prepend_preamble: bool = True,
+    info_plist_overrides: Optional[dict[str, Any]] = None,
+    include_ios_plist_keys: bool = False,
+    extra_flags: tuple[str, ...] = (),
+    sign_bundle: bool = True,
+) -> tuple[dict[str, str], str, str, Path, Path]:
+    tool_env, sdk_path, fw_parent = resolve_sdk_and_tool_env(playtools_fw)
+    work_subdir.mkdir(parents=True, exist_ok=True)
+    app_dir = work_subdir / f"{app_name}.app"
+    app_dir.mkdir(parents=True, exist_ok=True)
+
+    info_plist: dict[str, Any] = {
+        "CFBundleIdentifier": bundle_id,
+        "CFBundleName": app_name,
+        "CFBundleExecutable": app_name,
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": "1.0",
+        "CFBundleVersion": "1",
+    }
+    if include_ios_plist_keys:
+        info_plist["LSRequiresIPhoneOS"] = True
+        info_plist["UIDeviceFamily"] = [1, 2]
+    if info_plist_overrides:
+        info_plist.update(info_plist_overrides)
+    write_plist(app_dir / "Info.plist", info_plist)
+
+    src_path = work_subdir / source_name
+    final_src = inject_objc_preamble(source_text) if prepend_preamble else source_text
+    src_path.write_text(final_src, encoding="utf-8")
+
+    flags: list[str] = ["-fobjc-arc"]
+    if use_modules:
+        flags.append("-fmodules")
+    if use_fblocks:
+        flags.append("-fblocks")
+    flags.append("-O2")
+    if warn_suppress:
+        flags.append("-w")
+    if use_arch_arm64:
+        flags.extend(["-arch", "arm64"])
+    flags.extend(["-target", target, "-isysroot", sdk_path])
+    if ios_support:
+        flags.extend(["-iframework", f"{sdk_path}/System/iOSSupport/System/Library/Frameworks"])
+    flags.extend(["-F", fw_parent])
+    flags.extend(extra_flags)
+    for fw in frameworks:
+        flags.extend(["-framework", fw])
+    if playtools_link == "framework":
+        flags.extend(["-framework", "PlayTools"])
+    elif playtools_link == "needed":
+        flags.append("-Wl,-needed_framework,PlayTools")
+    if rpath_executable_frameworks:
+        flags.extend(["-Wl,-rpath,@executable_path/Frameworks"])
+    flags.append(f"-Wl,-rpath,{fw_parent}")
+
+    bin_path = app_dir / app_name
+    _compile_harness_binary(
+        build_cache,
+        tool_env,
+        flags,
+        src_path,
+        bin_path,
+        depends_on_playtools=(playtools_link != "none"),
+    )
+    if sign_bundle:
+        run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(app_dir)], env=tool_env)
+    return tool_env, sdk_path, fw_parent, app_dir, bin_path
+
+
 def build_mock_app(
     work_dir: Path,
     playtools_fw: Path,
     build_cache: Optional[BinaryBuildCache] = None,
 ) -> Path:
-    tool_env, sdk_path, fw_parent = resolve_sdk_and_tool_env(playtools_fw)
-    ios_support_fw = f"{sdk_path}/System/iOSSupport/System/Library/Frameworks"
+    tool_env, sdk_path, _, app_dir, target_bin = build_probe_bundle(
+        work_dir,
+        "MockTarget",
+        "app.makedie.harness.mockapp",
+        playtools_fw,
+        build_cache,
+        "MockTarget.m",
+        MOCK_TARGET_M,
+        frameworks=(
+            "Foundation", "CoreMotion", "CoreText", "QuartzCore", "Security", "UIKit", "WebKit",
+        ),
+        playtools_link="framework",
+        info_plist_overrides={
+            "CFBundleDevelopmentRegion": "en",
+            "CFBundleInfoDictionaryVersion": "6.0",
+            "PCInstallGeneration": "HARNESS-GEN-101",
+        },
+        extra_flags=(
+            "-Wl,-U,_pt_is_registered_hidden_module",
+            "-Wl,-U,_pt_is_registered_hidden_class",
+        ),
+        sign_bundle=False,
+    )
 
-    app_dir = work_dir / "MockTarget.app"
     plugins_dir = app_dir / "Frameworks/UserPlugins"
     plugins_dir.mkdir(parents=True, exist_ok=True)
-
-    # Flat iOS/MacCatalyst bundle Info.plist
-    clean_info_plist = {
-        "CFBundleDevelopmentRegion": "en",
-        "CFBundleExecutable": "MockTarget",
-        "CFBundleIdentifier": "app.makedie.harness.mockapp",
-        "CFBundleInfoDictionaryVersion": "6.0",
-        "CFBundleName": "MockTarget",
-        "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": "1.0",
-        "CFBundleVersion": "1",
-    }
-    info_plist = {
-        **clean_info_plist,
-        "PCInstallGeneration": "HARNESS-GEN-101",
-    }
-    with open(app_dir / "Info.plist", "wb") as fp:
-        plistlib.dump(info_plist, fp)
-
-    # 1. Build MockUserPlugin.dylib
     plugin_c = work_dir / "MockUserPlugin.c"
     plugin_c.write_text(MOCK_PLUGIN_C, encoding="utf-8")
     plugin_dylib = plugins_dir / "MockUserPlugin.dylib"
@@ -4750,37 +4925,6 @@ def build_mock_app(
     (plugins_dir / "MockUserPlugin.manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n",
         encoding="utf-8",
-    )
-
-    # 2. Build MockTarget executable linked against PlayTools.framework
-    target_m = work_dir / "MockTarget.m"
-    target_m.write_text(MOCK_TARGET_M, encoding="utf-8")
-    target_bin = app_dir / "MockTarget"
-    _compile_harness_binary(
-        build_cache,
-        tool_env,
-        [
-            "-fobjc-arc", "-fmodules", "-O2",
-            "-target", "arm64-apple-ios15.0-macabi",
-            "-isysroot", sdk_path,
-            "-iframework", ios_support_fw,
-            "-F", fw_parent,
-            "-framework", "Foundation",
-            "-framework", "CoreMotion",
-            "-framework", "CoreText",
-            "-framework", "QuartzCore",
-            "-framework", "Security",
-            "-framework", "UIKit",
-            "-framework", "WebKit",
-            "-framework", "PlayTools",
-            "-Wl,-U,_pt_is_registered_hidden_module",
-            "-Wl,-U,_pt_is_registered_hidden_class",
-            "-Wl,-rpath,@executable_path/Frameworks",
-            f"-Wl,-rpath,{fw_parent}",
-        ],
-        target_m,
-        target_bin,
-        depends_on_playtools=True,
     )
     run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(app_dir)], env=tool_env)
     return target_bin
@@ -5239,37 +5383,33 @@ def run_scenarios(
         plist4 = write_test_settings_plist(isolated_home_4, "app.makedie.harness.mockapp")
         marker4 = work_dir / "marker_4_debuglog.txt"
         env4 = make_env(
-            isolated_home_4,
-            plist4,
-            work_dir / "tmp_s4",
-            marker4,
+            isolated_home_4, plist4, work_dir / "tmp_s4", marker4,
             HARNESS_GRACEFUL_EXIT="1",
             PLAYTOOLS_DEBUG_LOG="1",
         )
-        proc4 = run_cmd([str(target_bin)], env=env4, check=False)
+        proc4, info4 = run_probe_json([str(target_bin)], env4)
         if proc4.returncode != 0:
-            return [(4, ScenarioResult(
-                name="4. PLAYTOOLS_DEBUG_LOG=1 C/ObjC trace output & intact anti-detection",
-                passed=False,
-                duration_sec=time.monotonic() - t3,
-                details=f"Exit code {proc4.returncode}\nstderr={proc4.stderr}",
-            ), [])]
+            return fail_result(
+                4,
+                "4. PLAYTOOLS_DEBUG_LOG=1 C/ObjC trace output & intact anti-detection",
+                t3,
+                f"Exit code {proc4.returncode}\nstderr={proc4.stderr}",
+            )
 
-        info4 = parse_harness_json(proc4.stdout)
         crumb_path_4 = Path(info4["stateDir"]) / ".launching_in_progress"
         debug_lines = [line for line in proc4.stderr.splitlines() if line.startswith("[PlayTools] [")]
-        has_spoofer_trace = any("[PlayTools] [spoofer]" in line for line in debug_lines)
-        has_dyld_trace = any("[PlayTools] [dyld]" in line for line in debug_lines)
         checks4 = [
             len(debug_lines) >= 2,
-            has_spoofer_trace,
-            has_dyld_trace,
+            any("[PlayTools] [spoofer]" in line for line in debug_lines),
+            any("[PlayTools] [dyld]" in line for line in debug_lines),
             marker4.exists(),
             info4["safeModeActive"] is False,
-            info4["antiDetectionHidDlsym"] is True,
-            info4["antiDetectionHidSafeModeClass"] is True,
-            info4["antiDetectionHidPluginClass"] is True,
-            info4["antiDetectionHidPluginImage"] is True,
+            *assert_true_keys(info4, [
+                "antiDetectionHidDlsym",
+                "antiDetectionHidSafeModeClass",
+                "antiDetectionHidPluginClass",
+                "antiDetectionHidPluginImage",
+            ]),
             not crumb_path_4.exists(),
         ]
         res4 = ScenarioResult(
@@ -5290,48 +5430,34 @@ def run_scenarios(
         assert target_bin is not None
         t4 = time.monotonic()
         isolated_home_5 = work_dir / "IsolatedHome5"
-        isolated_home_5.mkdir(parents=True, exist_ok=True)
-        target_dir_5 = isolated_home_5 / "Library/Containers/app.makedie.MacOver/PlayTools"
-        target_dir_5.mkdir(parents=True, exist_ok=True)
-        plist5 = target_dir_5 / "app.makedie.harness.mockapp.plist"
-        with open(plist5, "wb") as fp:
-            plistlib.dump(
-                {
-                    "customScaler": 1.75,
-                    "inverseScreenValues": True,
-                    "windowFixMethod": 1,
-                    "frameRateTarget": "fixed30",
-                    "reportedIOSVersion": "compat18_3",
-                },
-                fp,
-            )
+        plist5 = write_plist(
+            isolated_home_5 / "Library/Containers/app.makedie.MacOver/PlayTools/app.makedie.harness.mockapp.plist",
+            {
+                "customScaler": 1.75,
+                "inverseScreenValues": True,
+                "windowFixMethod": 1,
+                "frameRateTarget": "fixed30",
+                "reportedIOSVersion": "compat18_3",
+            },
+        )
         plist5_bytes_before = plist5.read_bytes()
 
         def env5(marker_path: Path, **extra: str) -> dict[str, str]:
             return make_env(isolated_home_5, plist5, work_dir / "tmp_s5", marker_path, **extra)
 
-        marker5a = work_dir / "marker_5a.txt"
-        proc5a = run_cmd([str(target_bin)], env=env5(marker5a, HARNESS_GRACEFUL_EXIT="1"), check=False)
-        marker5b = work_dir / "marker_5b.txt"
-        proc5b = run_cmd(
-            [str(target_bin)],
-            env=env5(marker5b, PLAYTOOLS_SAFE_MODE="1", HARNESS_GRACEFUL_EXIT="1"),
-            check=False,
-        )
+        marker5a, marker5b = work_dir / "marker_5a.txt", work_dir / "marker_5b.txt"
+        proc5a, info5a = run_probe_json([str(target_bin)], env5(marker5a, HARNESS_GRACEFUL_EXIT="1"))
+        proc5b, info5b = run_probe_json([str(target_bin)], env5(marker5b, PLAYTOOLS_SAFE_MODE="1", HARNESS_GRACEFUL_EXIT="1"))
         if proc5a.returncode != 0 or proc5b.returncode != 0:
-            return [(5, ScenarioResult(
-                name="5. compat18_3 / fixed30 clamping & one-shot Safe Mode revert",
-                passed=False,
-                duration_sec=time.monotonic() - t4,
-                details=(
-                    f"Sub-run rc=({proc5a.returncode}, {proc5b.returncode})\n"
-                    f"5a stdout={proc5a.stdout}\n5a stderr={proc5a.stderr}\n"
-                    f"5b stdout={proc5b.stdout}\n5b stderr={proc5b.stderr}"
-                ),
-            ), [])]
+            return fail_result(
+                5,
+                "5. compat18_3 / fixed30 clamping & one-shot Safe Mode revert",
+                t4,
+                f"Sub-run rc=({proc5a.returncode}, {proc5b.returncode})\n"
+                f"5a stdout={proc5a.stdout}\n5a stderr={proc5a.stderr}\n"
+                f"5b stdout={proc5b.stdout}\n5b stderr={proc5b.stderr}",
+            )
 
-        info5a = parse_harness_json(proc5a.stdout)
-        info5b = parse_harness_json(proc5b.stdout)
         plist5_bytes_after = plist5.read_bytes()
         checks5 = [
             info5a["safeModeActive"] is False,
@@ -5366,14 +5492,11 @@ def run_scenarios(
             name="5. compat18_3 / fixed30 clamping & one-shot Safe Mode revert",
             passed=all(checks5),
             duration_sec=time.monotonic() - t4,
-            details=json.dumps(
-                {
-                    "normal": info5a,
-                    "safeMode": info5b,
-                    "plistUnchanged": plist5_bytes_after == plist5_bytes_before,
-                },
-                sort_keys=True,
-            ),
+            details=json.dumps({
+                "normal": info5a,
+                "safeMode": info5b,
+                "plistUnchanged": plist5_bytes_after == plist5_bytes_before,
+            }, sort_keys=True),
         )
         return [(5, res5, [f"  Scenario 5 normal: {info5a}", f"  Scenario 5 safeMode: {info5b}"])]
 
@@ -5382,45 +5505,28 @@ def run_scenarios(
         assert target_bin is not None
         t5 = time.monotonic()
         isolated_home_6 = work_dir / "IsolatedHome6"
-        isolated_home_6.mkdir(parents=True, exist_ok=True)
-        target_dir_6 = isolated_home_6 / "Library/Containers/app.makedie.MacOver/PlayTools"
-        target_dir_6.mkdir(parents=True, exist_ok=True)
-        plist6 = target_dir_6 / "app.makedie.harness.mockapp.plist"
-        with open(plist6, "wb") as fp:
-            plistlib.dump(
-                {
-                    "reportedIOSVersion": "compat13_7",
-                    "iosDeviceModel": "iPhone12,5",
-                },
-                fp,
-            )
+        plist6 = write_plist(
+            isolated_home_6 / "Library/Containers/app.makedie.MacOver/PlayTools/app.makedie.harness.mockapp.plist",
+            {"reportedIOSVersion": "compat13_7", "iosDeviceModel": "iPhone12,5"},
+        )
         plist6_bytes_before = plist6.read_bytes()
 
         def env6(marker_path: Path, **extra: str) -> dict[str, str]:
             return make_env(isolated_home_6, plist6, work_dir / "tmp_s6", marker_path, **extra)
 
-        marker6a = work_dir / "marker_6a.txt"
-        proc6a = run_cmd([str(target_bin)], env=env6(marker6a, HARNESS_GRACEFUL_EXIT="1"), check=False)
-        marker6b = work_dir / "marker_6b.txt"
-        proc6b = run_cmd(
-            [str(target_bin)],
-            env=env6(marker6b, PLAYTOOLS_SAFE_MODE="1", HARNESS_GRACEFUL_EXIT="1"),
-            check=False,
-        )
+        marker6a, marker6b = work_dir / "marker_6a.txt", work_dir / "marker_6b.txt"
+        proc6a, info6a = run_probe_json([str(target_bin)], env6(marker6a, HARNESS_GRACEFUL_EXIT="1"))
+        proc6b, info6b = run_probe_json([str(target_bin)], env6(marker6b, PLAYTOOLS_SAFE_MODE="1", HARNESS_GRACEFUL_EXIT="1"))
         if proc6a.returncode != 0 or proc6b.returncode != 0:
-            return [(6, ScenarioResult(
-                name="6. compat13_7 / iPhone12,5 / 19.6.0 / App Attest & Safe Mode revert",
-                passed=False,
-                duration_sec=time.monotonic() - t5,
-                details=(
-                    f"Sub-run rc=({proc6a.returncode}, {proc6b.returncode})\n"
-                    f"6a stdout={proc6a.stdout}\n6a stderr={proc6a.stderr}\n"
-                    f"6b stdout={proc6b.stdout}\n6b stderr={proc6b.stderr}"
-                ),
-            ), [])]
+            return fail_result(
+                6,
+                "6. compat13_7 / iPhone12,5 / 19.6.0 / App Attest & Safe Mode revert",
+                t5,
+                f"Sub-run rc=({proc6a.returncode}, {proc6b.returncode})\n"
+                f"6a stdout={proc6a.stdout}\n6a stderr={proc6a.stderr}\n"
+                f"6b stdout={proc6b.stdout}\n6b stderr={proc6b.stderr}",
+            )
 
-        info6a = parse_harness_json(proc6a.stdout)
-        info6b = parse_harness_json(proc6b.stdout)
         plist6_bytes_after = plist6.read_bytes()
         checks6 = [
             info6a["safeModeActive"] is False,
@@ -5437,13 +5543,10 @@ def run_scenarios(
             info6a["sysctlMachine"] == "iPhone12,5",
             info6a["sysctlMibMachine"] == "iPhone12,5",
             info6a["syscallMachine"] == "iPhone12,5",
-            info6a["syscallWideArityOK"] is True,
-            info6a["syscallStatHidSysApps"] is True,
-            info6a["fsHidMacRoots"] is True,
+            *assert_true_keys(info6a, ["syscallWideArityOK", "syscallStatHidSysApps", "fsHidMacRoots", "displayLinkDefaultAddOK"]),
             info6a["unameMachine"] == "iPhone12,5",
             0.0 < float(info6a["displayLinkClampedMaxHz"]) <= 60.0,
             info6a["displayLinkClampedLegacyFPS"] == 60,
-            info6a["displayLinkDefaultAddOK"] is True,
             (not info6a["appAttestLoaded"]) or (info6a["appAttestSupported"] is False),
             info6a["appAttestLoaded"] is False,
             info6a["availIOS16"] is False,
@@ -5453,9 +5556,7 @@ def run_scenarios(
             info6b["safeModeActive"] is True,
             info6b["reportedIOSVersion"] == "automatic",
             info6b["osVersionMajor"] != 13,
-            info6b["availIOS16"] is True,
-            info6b["uiColorWellLoaded"] is True,
-            info6b["uiColorWellInClassList"] is True,
+            *assert_true_keys(info6b, ["availIOS16", "uiColorWellLoaded", "uiColorWellInClassList"]),
             info6b["sysctlOSRelease"] != "19.6.0",
             info6b["unameRelease"] != "19.6.0",
             not marker6b.exists(),
@@ -5465,14 +5566,11 @@ def run_scenarios(
             name="6. compat13_7 / iPhone12,5 / 19.6.0 / App Attest & Safe Mode revert",
             passed=all(checks6),
             duration_sec=time.monotonic() - t5,
-            details=json.dumps(
-                {
-                    "normal": info6a,
-                    "safeMode": info6b,
-                    "plistUnchanged": plist6_bytes_after == plist6_bytes_before,
-                },
-                sort_keys=True,
-            ),
+            details=json.dumps({
+                "normal": info6a,
+                "safeMode": info6b,
+                "plistUnchanged": plist6_bytes_after == plist6_bytes_before,
+            }, sort_keys=True),
         )
         return [(6, res6, [f"  Scenario 6 normal: {info6a}", f"  Scenario 6 safeMode: {info6b}"])]
 
@@ -5490,30 +5588,22 @@ def run_scenarios(
         backup_prov_7.write_bytes(backup_prov_bytes)
         backup_exec_7.write_bytes(backup_exec_bytes)
         os.chmod(backup_exec_7, 0o755)
-        with open(backup_dir_7 / "Info.plist", "wb") as fp:
-            plistlib.dump(
-                {
-                    "CFBundleDevelopmentRegion": "en",
-                    "CFBundleExecutable": "MockTarget",
-                    "CFBundleIdentifier": "app.makedie.harness.mockapp",
-                    "CFBundleInfoDictionaryVersion": "6.0",
-                    "CFBundleName": "MockTarget",
-                    "CFBundlePackageType": "APPL",
-                    "CFBundleShortVersionString": "1.0",
-                    "CFBundleVersion": "1",
-                },
-                fp,
-            )
-        with open(backup_dir_7 / "manifest.plist", "wb") as fp:
-            plistlib.dump(
-                {
-                    "CFBundleIdentifier": "app.makedie.harness.mockapp",
-                    "CFBundleShortVersionString": "1.0",
-                    "CFBundleVersion": "1",
-                    "PCInstallGeneration": "HARNESS-GEN-101",
-                },
-                fp,
-            )
+        write_plist(backup_dir_7 / "Info.plist", {
+            "CFBundleDevelopmentRegion": "en",
+            "CFBundleExecutable": "MockTarget",
+            "CFBundleIdentifier": "app.makedie.harness.mockapp",
+            "CFBundleInfoDictionaryVersion": "6.0",
+            "CFBundleName": "MockTarget",
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleVersion": "1",
+        })
+        write_plist(backup_dir_7 / "manifest.plist", {
+            "CFBundleIdentifier": "app.makedie.harness.mockapp",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleVersion": "1",
+            "PCInstallGeneration": "HARNESS-GEN-101",
+        })
         unmanifested_dir_7 = isolated_home_7 / "UnmanifestedBackups"
         unmanifested_dir_7.mkdir(parents=True, exist_ok=True)
         (unmanifested_dir_7 / "embedded.mobileprovision").write_bytes(backup_prov_bytes)
@@ -5709,16 +5799,12 @@ def run_scenarios(
             return bytes(raw)
 
         backup_exec_8 = backup_dir_8 / "executable"
-        with open(backup_dir_8 / "manifest.plist", "wb") as fp:
-            plistlib.dump(
-                {
-                    "CFBundleIdentifier": "app.makedie.harness.mockapp",
-                    "CFBundleShortVersionString": "1.0",
-                    "CFBundleVersion": "1",
-                    "PCInstallGeneration": "HARNESS-GEN-101",
-                },
-                fp,
-            )
+        write_plist(backup_dir_8 / "manifest.plist", {
+            "CFBundleIdentifier": "app.makedie.harness.mockapp",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleVersion": "1",
+            "PCInstallGeneration": "HARNESS-GEN-101",
+        })
         plist8 = write_test_settings_plist(isolated_home_8, "app.makedie.harness.mockapp")
 
         def run_s8_case(exec_bytes: bytes, marker_name: str) -> tuple[Optional[subprocess.CompletedProcess[str]], dict]:
@@ -5895,62 +5981,58 @@ def run_scenarios(
         t9 = time.monotonic()
         isolated_home_10 = work_dir / "IsolatedHome10"
         isolated_home_10.mkdir(parents=True, exist_ok=True)
-        plist10_dir = isolated_home_10 / "Library/Containers/app.makedie.MacOver/PlayTools"
-        plist10_dir.mkdir(parents=True, exist_ok=True)
-        plist10 = plist10_dir / "app.makedie.harness.mockapp.plist"
-        with open(plist10, "wb") as fp:
-            plistlib.dump({
+        plist10 = write_plist(
+            isolated_home_10 / "Library/Containers/app.makedie.MacOver/PlayTools/app.makedie.harness.mockapp.plist",
+            {
                 "bypass": False,
                 "strictEmulationMode": True,
                 "strictViewportOrientation": "landscape",
                 "strictViewportScaleMode": "fitScreen",
                 "playChain": True,
-            }, fp)
-        marker10 = work_dir / "marker_10.txt"
+            },
+        )
         env10 = make_env(
-            isolated_home_10,
-            plist10,
-            work_dir / "tmp_s10",
-            marker10,
+            isolated_home_10, plist10, work_dir / "tmp_s10", work_dir / "marker_10.txt",
             PLAYTOOLS_TEST_SVC_MANIFEST=str(shared_manifest_path),
             HARNESS_TEST_SCENARIO10="1",
             HARNESS_TEST_INLINE_SVC="1",
             APP_SANDBOX_CONTAINER_ID="app.makedie.harness.mockapp",
             HARNESS_GRACEFUL_EXIT="1",
         )
-        proc10 = run_cmd([str(patched_bin)], env=env10, check=False)
+        proc10, info10 = run_probe_json([str(patched_bin)], env10)
         if proc10.returncode != 0:
-            return [(10, ScenarioResult(
-                name="10. 99-check anti-detection & Strict Mode hardening",
-                passed=False,
-                duration_sec=time.monotonic() - t9,
-                details=f"rc={proc10.returncode}\nstdout={proc10.stdout}\nstderr={proc10.stderr}",
-            ), [])]
+            return fail_result(
+                10,
+                "10. 99-check anti-detection & Strict Mode hardening",
+                t9,
+                f"rc={proc10.returncode}\nstdout={proc10.stdout}\nstderr={proc10.stderr}",
+            )
 
-        info10 = parse_harness_json(proc10.stdout)
         checks10 = [
             info10["safeModeActive"] is False,
             info10["inlineSvcMachine"] == info10["sysctlMachine"] and len(info10["inlineSvcMachine"]) > 0,
-            info10["s10StrictBypassEarlyOK"] is True,
-            info10["s10DeepUnwindHidMacPaths"] is True,
-            info10["s10PlayChainOpaqueRefOK"] is True,
-            info10["s10PlayChainForeignGroupBlocked"] is True,
-            info10["s10PlayChainSEExportBlocked"] is True,
-            info10["s10WebKitVFileHidden"] is True,
-            info10["s10MsgForwardSwizzleOK"] is True,
-            info10["s10WKHandlesSchemePoisonOK"] is True,
-            info10["s10AppIvarUinsNotHiddenOK"] is True,
-            info10["s10UIKitBundleForClassOK"] is True,
-            info10["s10DesktopFontsHidden"] is True,
-            info10["s10DscVersionedHidden"] is True,
-            info10["s10FinderHidden"] is True,
-            info10["s10ProcArgsHidSandboxId"] is True,
-            info10["s10SelfPidpathVirtual"] is True,
-            info10["s10CoreMotionGenuineAndEpochOK"] is True,
-            info10["s10AltimeterContractOK"] is True,
-            info10["s10UnixRelativeSocketOK"] is True,
-            info10["s10ExceptionPortsHidden"] is True,
-            info10["s10SysctlCacheTopologyOK"] is True,
+            *assert_true_keys(info10, [
+                "s10StrictBypassEarlyOK",
+                "s10DeepUnwindHidMacPaths",
+                "s10PlayChainOpaqueRefOK",
+                "s10PlayChainForeignGroupBlocked",
+                "s10PlayChainSEExportBlocked",
+                "s10WebKitVFileHidden",
+                "s10MsgForwardSwizzleOK",
+                "s10WKHandlesSchemePoisonOK",
+                "s10AppIvarUinsNotHiddenOK",
+                "s10UIKitBundleForClassOK",
+                "s10DesktopFontsHidden",
+                "s10DscVersionedHidden",
+                "s10FinderHidden",
+                "s10ProcArgsHidSandboxId",
+                "s10SelfPidpathVirtual",
+                "s10CoreMotionGenuineAndEpochOK",
+                "s10AltimeterContractOK",
+                "s10UnixRelativeSocketOK",
+                "s10ExceptionPortsHidden",
+                "s10SysctlCacheTopologyOK",
+            ]),
         ]
         res10 = ScenarioResult(
             name="10. 99-check anti-detection & Strict Mode hardening",
@@ -5970,85 +6052,79 @@ def run_scenarios(
         patched_bin, _, _, _, shared_manifest_path = patched_info
         t10 = time.monotonic()
         isolated_root_11 = work_dir / "IsolatedHome11"
-        container_data_11 = isolated_root_11 / "Library/Containers/app.makedie.harness.mockapp/Data"
-        container_data_11.mkdir(parents=True, exist_ok=True)
-        downloads_link_11 = container_data_11 / "Downloads"
-        if not downloads_link_11.exists() and not downloads_link_11.is_symlink():
-            os.symlink("/Users/example/Downloads", str(downloads_link_11))
-        ent_dir_11 = isolated_root_11 / "Library/Containers/app.makedie.MacOver/Entitlements"
-        ent_dir_11.mkdir(parents=True, exist_ok=True)
-        with open(ent_dir_11 / "app.makedie.harness.mockapp.plist", "wb") as fp:
-            plistlib.dump({
-                "com.apple.security.application-groups": ["group.app.makedie.harness.shared"],
-            }, fp)
-        plist11_dir = isolated_root_11 / "Library/Containers/app.makedie.MacOver/PlayTools"
-        plist11_dir.mkdir(parents=True, exist_ok=True)
-        plist11 = plist11_dir / "app.makedie.harness.mockapp.plist"
-        with open(plist11, "wb") as fp:
-            plistlib.dump({
+        container_data_11, plist11 = prepare_isolated_runtime(
+            isolated_root_11,
+            "app.makedie.harness.mockapp",
+            {
                 "bypass": False,
                 "strictEmulationMode": True,
                 "strictViewportOrientation": "landscape",
                 "strictViewportScaleMode": "fitScreen",
                 "playChain": True,
-            }, fp)
-        marker11 = work_dir / "marker_11.txt"
+            },
+        )
+        downloads_link_11 = container_data_11 / "Downloads"
+        if not downloads_link_11.exists() and not downloads_link_11.is_symlink():
+            os.symlink("/Users/example/Downloads", str(downloads_link_11))
+        write_plist(
+            isolated_root_11 / "Library/Containers/app.makedie.MacOver/Entitlements/app.makedie.harness.mockapp.plist",
+            {"com.apple.security.application-groups": ["group.app.makedie.harness.shared"]},
+        )
+        assert plist11 is not None
         env11 = make_env(
-            container_data_11,
-            plist11,
-            work_dir / "tmp_s11",
-            marker11,
+            container_data_11, plist11, work_dir / "tmp_s11", work_dir / "marker_11.txt",
             PLAYTOOLS_TEST_SVC_MANIFEST=str(shared_manifest_path),
             HARNESS_TEST_SCENARIO11="1",
             HARNESS_TEST_INLINE_SVC="1",
             APP_SANDBOX_CONTAINER_ID="app.makedie.harness.mockapp",
             HARNESS_GRACEFUL_EXIT="1",
         )
-        proc11 = run_cmd([str(patched_bin)], env=env11, check=False)
+        proc11, info11 = run_probe_json([str(patched_bin)], env11)
         if proc11.returncode != 0:
-            return [(11, ScenarioResult(
-                name="11. 1.0.4 audit & detect-v2 parity checks",
-                passed=False,
-                duration_sec=time.monotonic() - t10,
-                details=f"rc={proc11.returncode}\nstdout={proc11.stdout}\nstderr={proc11.stderr}",
-            ), [])]
+            return fail_result(
+                11,
+                "11. 1.0.4 audit & detect-v2 parity checks",
+                t10,
+                f"rc={proc11.returncode}\nstdout={proc11.stdout}\nstderr={proc11.stderr}",
+            )
 
-        info11 = parse_harness_json(proc11.stdout)
         checks11 = [
             info11["safeModeActive"] is False,
             info11["inlineSvcMachine"] == info11["sysctlMachine"] and len(info11["inlineSvcMachine"]) > 0,
-            info11["s11ProcPidPathInfoOK"] is True,
-            info11["s11SmallCapExcPortsOK"] is True,
-            info11["s11CoreMotionCrossCompareOK"] is True,
-            info11["s11PlayChainAppGroupAndSEOK"] is True,
-            info11["s11CatalystImpUnwrapOK"] is True,
-            info11["s11SwiftMangledHiddenOK"] is True,
-            info11["s11NetIfListHiddenOK"] is True,
-            info11["s11CacheL2AlignedOK"] is True,
-            info11["s11GidNotStaffOK"] is True,
-            info11["s11MonacoFontHiddenOK"] is True,
-            info11["s11FileRefAndFsgetpathOK"] is True,
-            info11["s11MGCopyAnswerWithErrorOK"] is True,
-            info11["s11AudioAndUTTypeHiddenOK"] is True,
-            info11["s11SwapZeroOK"] is True,
-            info11["s11SandboxDlsymOK"] is True,
-            info11["s11CoreMotionPullCacheOK"] is True,
-            info11["s11MigHostAndTaskOK"] is True,
-            info11["s11BootstrapBlockedOK"] is True,
-            info11["s11SysctlSwapAndTreeOK"] is True,
-            info11["s11ResponsibilitySelfOK"] is True,
-            info11["s11LsAsnHiddenOK"] is True,
-            info11["s11ObjcMetaAndReqHiddenOK"] is True,
-            info11["s11Round1DlsymAndProcOK"] is True,
-            info11["s11Round1VolumeAndCodeResOK"] is True,
-            info11["s11Round1AppKitAndSuperBlobOK"] is True,
-            info11["s11Round2CGAndHIDBlockedOK"] is True,
-            info11["s11Round2FontsAndDlopenOK"] is True,
-            info11["s11Round2MigThreadNetIopsOK"] is True,
-            info11["s11Round3SignKernelCsrOK"] is True,
-            info11["s11Round3DyldHandleUnwindOK"] is True,
-            info11["s11Round3FsCasePathsAndIORegOK"] is True,
-            info11["s11V105Batch2OK"] is True,
+            *assert_true_keys(info11, [
+                "s11ProcPidPathInfoOK",
+                "s11SmallCapExcPortsOK",
+                "s11CoreMotionCrossCompareOK",
+                "s11PlayChainAppGroupAndSEOK",
+                "s11CatalystImpUnwrapOK",
+                "s11SwiftMangledHiddenOK",
+                "s11NetIfListHiddenOK",
+                "s11CacheL2AlignedOK",
+                "s11GidNotStaffOK",
+                "s11MonacoFontHiddenOK",
+                "s11FileRefAndFsgetpathOK",
+                "s11MGCopyAnswerWithErrorOK",
+                "s11AudioAndUTTypeHiddenOK",
+                "s11SwapZeroOK",
+                "s11SandboxDlsymOK",
+                "s11CoreMotionPullCacheOK",
+                "s11MigHostAndTaskOK",
+                "s11BootstrapBlockedOK",
+                "s11SysctlSwapAndTreeOK",
+                "s11ResponsibilitySelfOK",
+                "s11LsAsnHiddenOK",
+                "s11ObjcMetaAndReqHiddenOK",
+                "s11Round1DlsymAndProcOK",
+                "s11Round1VolumeAndCodeResOK",
+                "s11Round1AppKitAndSuperBlobOK",
+                "s11Round2CGAndHIDBlockedOK",
+                "s11Round2FontsAndDlopenOK",
+                "s11Round2MigThreadNetIopsOK",
+                "s11Round3SignKernelCsrOK",
+                "s11Round3DyldHandleUnwindOK",
+                "s11Round3FsCasePathsAndIORegOK",
+                "s11V105Batch2OK",
+            ]),
         ]
         res11 = ScenarioResult(
             name="11. 1.0.4 audit & detect-v2 parity checks",
@@ -6069,53 +6145,49 @@ def run_scenarios(
         patched_bin, _, _, _, shared_manifest_path = patched_info
         t12 = time.monotonic()
         isolated_root_12 = work_dir / "IsolatedHome12"
-        container_data_12 = isolated_root_12 / "Library/Containers/app.makedie.harness.mockapp/Data"
-        container_data_12.mkdir(parents=True, exist_ok=True)
-        plist12_dir = isolated_root_12 / "Library/Containers/app.makedie.MacOver/PlayTools"
-        plist12_dir.mkdir(parents=True, exist_ok=True)
-        plist12 = plist12_dir / "app.makedie.harness.mockapp.plist"
-        with open(plist12, "wb") as fp:
-            plistlib.dump({
+        container_data_12, plist12 = prepare_isolated_runtime(
+            isolated_root_12,
+            "app.makedie.harness.mockapp",
+            {
                 "bypass": False,
                 "strictEmulationMode": True,
                 "strictViewportOrientation": "landscape",
                 "strictViewportScaleMode": "fitScreen",
                 "reportedIOSVersion": "compat13_7",
                 "playChain": True,
-            }, fp)
-        marker12 = work_dir / "marker_12.txt"
+            },
+        )
+        assert plist12 is not None
         env12 = make_env(
-            container_data_12,
-            plist12,
-            work_dir / "tmp_s12",
-            marker12,
+            container_data_12, plist12, work_dir / "tmp_s12", work_dir / "marker_12.txt",
             PLAYTOOLS_TEST_SVC_MANIFEST=str(shared_manifest_path),
             HARNESS_TEST_SCENARIO12="1",
             APP_SANDBOX_CONTAINER_ID="app.makedie.harness.mockapp",
             HARNESS_GRACEFUL_EXIT="1",
         )
-        proc12 = run_cmd([str(patched_bin)], env=env12, check=False)
+        proc12, info12 = run_probe_json([str(patched_bin)], env12)
         if proc12.returncode != 0:
-            return [(12, ScenarioResult(
-                name="12. compat13_7 parity (freadlink, ExtensionKit, Metal 2.3 gate, AGX IORegistry)",
-                passed=False,
-                duration_sec=time.monotonic() - t12,
-                details=f"rc={proc12.returncode}\nstdout={proc12.stdout}\nstderr={proc12.stderr}",
-            ), [])]
+            return fail_result(
+                12,
+                "12. compat13_7 parity (freadlink, ExtensionKit, Metal 2.3 gate, AGX IORegistry)",
+                t12,
+                f"rc={proc12.returncode}\nstdout={proc12.stdout}\nstderr={proc12.stderr}",
+            )
 
-        info12 = parse_harness_json(proc12.stdout)
         checks12 = [
             info12["safeModeActive"] is False,
             info12["reportedIOSVersion"] == "compat13_7",
-            info12["s12FreadlinkHiddenOK"] is True,
-            info12["s12ExtensionKitHiddenOK"] is True,
-            info12["s12MetalCompat13GateOK"] is True,
-            info12["s12IORegGpuSanitizedOK"] is True,
-            info12["s12Post13EpochCleanOK"] is True,
-            info12["s12Round1JscCAPICleanOK"] is True,
-            info12["s12Round1ReflectionParityOK"] is True,
-            info12["s12Round2Compat13EpochOK"] is True,
-            info12["s12Round3IcuSwiftAvailOK"] is True,
+            *assert_true_keys(info12, [
+                "s12FreadlinkHiddenOK",
+                "s12ExtensionKitHiddenOK",
+                "s12MetalCompat13GateOK",
+                "s12IORegGpuSanitizedOK",
+                "s12Post13EpochCleanOK",
+                "s12Round1JscCAPICleanOK",
+                "s12Round1ReflectionParityOK",
+                "s12Round2Compat13EpochOK",
+                "s12Round3IcuSwiftAvailOK",
+            ]),
         ]
         res12 = ScenarioResult(
             name="12. compat13_7 parity (freadlink, ExtensionKit, Metal 2.3 gate, AGX IORegistry)",
@@ -6131,22 +6203,7 @@ def run_scenarios(
     # Scenario 13: Two-table (-Wl,-no_fixup_chains) un-stubbed non-lazy GOT restoration
     def run_s13() -> list[tuple[int, ScenarioResult, list[str]]]:
         t13 = time.monotonic()
-        tool_env13, sdk_path13, fw_parent13 = resolve_sdk_and_tool_env(playtools_fw)
-        two_app_dir = work_dir / "MockTwoTable.app"
-        two_app_dir.mkdir(parents=True, exist_ok=True)
-        with open(two_app_dir / "Info.plist", "wb") as fp:
-            plistlib.dump({
-                "CFBundleDevelopmentRegion": "en",
-                "CFBundleExecutable": "MockTwoTable",
-                "CFBundleIdentifier": "app.makedie.harness.twotable",
-                "CFBundleInfoDictionaryVersion": "6.0",
-                "CFBundleName": "MockTwoTable",
-                "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": "1.0",
-                "CFBundleVersion": "1",
-            }, fp)
-        two_c = work_dir / "MockTwoTable.m"
-        two_c.write_text(r'''
+        two_src = r'''
 @import Foundation;
 #include <dlfcn.h>
 #include <errno.h>
@@ -6347,84 +6404,78 @@ int main(void) {
             @"ptrDlsymOK": @(ptr_dlsym_ok),
             @"vmReadLazySanitizedOK": @(vm_read_lazy_sanitized_ok),
         };
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
-        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-        printf("HARNESS_JSON:%s\n", jsonStr.UTF8String);
+        PT_EMIT_JSON(out);
     }
     return 0;
 }
-''', encoding="utf-8")
-        two_bin = two_app_dir / "MockTwoTable"
-        _compile_harness_binary(
+'''
+        tool_env13, _, _, _, two_bin = build_probe_bundle(
+            work_dir,
+            "MockTwoTable",
+            "app.makedie.harness.twotable",
+            playtools_fw,
             build_cache,
-            tool_env13,
-            [
-                "-fobjc-arc", "-fmodules", "-O2",
-                "-target", "arm64-apple-ios13.1-macabi",
-                "-Wl,-no_fixup_chains",
-                "-isysroot", sdk_path13,
-                "-F", fw_parent13,
-                "-framework", "Foundation",
-                "-framework", "PlayTools",
-                f"-Wl,-rpath,{fw_parent13}",
-            ],
-            two_c,
-            two_bin,
+            "MockTwoTable.m",
+            two_src,
+            target="arm64-apple-ios13.1-macabi",
+            frameworks=("Foundation",),
+            playtools_link="framework",
+            ios_support=False,
+            rpath_executable_frameworks=False,
+            info_plist_overrides={
+                "CFBundleDevelopmentRegion": "en",
+                "CFBundleInfoDictionaryVersion": "6.0",
+            },
+            extra_flags=("-Wl,-no_fixup_chains",),
         )
-        run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(two_app_dir)], env=tool_env13)
 
         otool_l = run_cmd(["xcrun", "otool", "-lv", str(two_bin)], env=tool_env13).stdout
         has_two_table_sections = (
             "S_NON_LAZY_SYMBOL_POINTERS" in otool_l and "S_LAZY_SYMBOL_POINTERS" in otool_l
         )
 
-        isolated_root_13 = work_dir / "IsolatedHome13"
-        data_home_13 = isolated_root_13 / "Library/Containers/app.makedie.harness.twotable/Data"
-        data_home_13.mkdir(parents=True, exist_ok=True)
-        plist13_dir = isolated_root_13 / "Library/Containers/app.makedie.MacOver/PlayTools"
-        plist13_dir.mkdir(parents=True, exist_ok=True)
-        plist13 = plist13_dir / "app.makedie.harness.twotable.plist"
-        with open(plist13, "wb") as fp:
-            plistlib.dump({"bypass": True}, fp)
-
+        data_home_13, plist13 = prepare_isolated_runtime(
+            work_dir / "IsolatedHome13",
+            "app.makedie.harness.twotable",
+            {"bypass": True},
+        )
+        assert plist13 is not None
         env13 = make_env(
-            data_home_13,
-            plist13,
-            work_dir / "tmp_s13",
-            work_dir / "marker_13.txt",
+            data_home_13, plist13, work_dir / "tmp_s13", work_dir / "marker_13.txt",
             APP_SANDBOX_CONTAINER_ID="app.makedie.harness.twotable",
             HARNESS_VISIBLE_ENV="visible_ok",
         )
-        proc13 = run_cmd([str(two_bin)], env=env13, check=False)
+        proc13, info13 = run_probe_json([str(two_bin)], env13)
 
         env13_off = dict(env13)
         env13_off["DISABLE_PLAYSHADOW_BYPASS"] = "1"
         proc13_off = run_cmd([str(two_bin)], env=env13_off, check=False)
 
         if proc13.returncode != 0 or proc13_off.returncode != 0:
-            return [(13, ScenarioResult(
-                name="13. Two-table non-lazy GOT pointer restoration",
-                passed=False,
-                duration_sec=time.monotonic() - t13,
-                details=f"rc={proc13.returncode} rc_off={proc13_off.returncode}\nstdout={proc13.stdout}\nstderr={proc13.stderr}",
-            ), [])]
+            return fail_result(
+                13,
+                "13. Two-table non-lazy GOT pointer restoration",
+                t13,
+                f"rc={proc13.returncode} rc_off={proc13_off.returncode}\nstdout={proc13.stdout}\nstderr={proc13.stderr}",
+            )
 
-        info13 = parse_harness_json(proc13.stdout)
         checks13 = [
             has_two_table_sections is True,
-            info13["openSpoofed"] is True,
-            info13["sysctlSpoofed"] is True,
-            info13["dlsymSpoofed"] is True,
-            info13["getenvScrubbed"] is True,
-            info13["uuidArrayOK"] is True,
-            info13["ptrGetenvOK"] is True,
-            info13["ptrSysctlOK"] is True,
-            info13["ptrOpenOK"] is True,
-            info13["ptrSyscallOK"] is True,
-            info13["ptrStatOK"] is True,
-            info13["ptrLstatOK"] is True,
-            info13["ptrDlsymOK"] is True,
-            info13["vmReadLazySanitizedOK"] is True,
+            *assert_true_keys(info13, [
+                "openSpoofed",
+                "sysctlSpoofed",
+                "dlsymSpoofed",
+                "getenvScrubbed",
+                "uuidArrayOK",
+                "ptrGetenvOK",
+                "ptrSysctlOK",
+                "ptrOpenOK",
+                "ptrSyscallOK",
+                "ptrStatOK",
+                "ptrLstatOK",
+                "ptrDlsymOK",
+                "vmReadLazySanitizedOK",
+            ]),
             proc13_off.returncode == 0,
         ]
         res13 = ScenarioResult(
@@ -6442,20 +6493,8 @@ int main(void) {
     # Scenario 14: Per-app isolated custom CA SecTrust injection, host scoping, proxy cloaking & Safe Mode.
     def run_s14() -> list[tuple[int, ScenarioResult, list[str]]]:
         t14 = time.monotonic()
-        tool_env14, sdk_path14, fw_parent14 = resolve_sdk_and_tool_env(playtools_fw)
         mitm_dir = work_dir / "Scenario14MITM"
-        mitm_app_dir = mitm_dir / "MockMITM.app"
-        mitm_app_dir.mkdir(parents=True, exist_ok=True)
-        mitm_info_plist = mitm_app_dir / "Info.plist"
-        with open(mitm_info_plist, "wb") as fp:
-            plistlib.dump({
-                "CFBundleIdentifier": "app.makedie.harness.mitm",
-                "CFBundleExecutable": "MockMITM",
-                "CFBundleName": "MockMITM",
-                "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": "1.0",
-                "CFBundleVersion": "1",
-            }, fp)
+        mitm_dir.mkdir(parents=True, exist_ok=True)
 
         ca_key = mitm_dir / "ca.key"
         ca_pem = mitm_dir / "ca.pem"
@@ -6571,8 +6610,7 @@ int main(void) {
         mitm_thread = threading.Thread(target=serve_mitm, daemon=True)
         mitm_thread.start()
 
-        mitm_m = mitm_dir / "mock_mitm.m"
-        mitm_m.write_text(r'''
+        mitm_src = r'''
 #import <Foundation/Foundation.h>
 #import <CFNetwork/CFNetwork.h>
 #import <Network/Network.h>
@@ -6851,43 +6889,29 @@ int main(int argc, char **argv) {
             @"pinCancelOK": @(pinCancelOK),
             @"rogueHTTPError": @(rogueHTTPError),
         };
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
-        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-        printf("HARNESS_JSON:%s\n", jsonStr.UTF8String);
+        PT_EMIT_JSON(out);
     }
     return 0;
 }
-''', encoding="utf-8")
-        mitm_bin = mitm_app_dir / "MockMITM"
-        _compile_harness_binary(
+'''
+        _, _, _, _, mitm_bin = build_probe_bundle(
+            mitm_dir,
+            "MockMITM",
+            "app.makedie.harness.mitm",
+            playtools_fw,
             build_cache,
-            tool_env14,
-            [
-                "-fobjc-arc", "-fmodules", "-O2",
-                "-target", "arm64-apple-ios26.0-macabi",
-                "-isysroot", sdk_path14,
-                "-F", fw_parent14,
-                "-framework", "Foundation",
-                "-framework", "Security",
-                "-framework", "CFNetwork",
-                "-framework", "Network",
-                "-Wl,-needed_framework,PlayTools",
-                f"-Wl,-rpath,{fw_parent14}",
-            ],
-            mitm_m,
-            mitm_bin,
+            "mock_mitm.m",
+            mitm_src,
+            target="arm64-apple-ios26.0-macabi",
+            frameworks=("Foundation", "Security", "CFNetwork", "Network"),
+            ios_support=False,
+            rpath_executable_frameworks=False,
         )
-        run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(mitm_app_dir)], env=tool_env14)
 
         isolated_root_14 = work_dir / "IsolatedHome14"
-        data_home_14 = isolated_root_14 / "Library/Containers/app.makedie.harness.mitm/Data"
-        data_home_14.mkdir(parents=True, exist_ok=True)
-        plist14_dir = isolated_root_14 / "Library/Containers/app.makedie.MacOver/App Settings"
-        plist14_dir.mkdir(parents=True, exist_ok=True)
-        plist14 = plist14_dir / "app.makedie.harness.mitm.plist"
-        certs14_dir = isolated_root_14 / "Library/Containers/app.makedie.MacOver/Certificates/app.makedie.harness.mitm"
-        certs14_dir.mkdir(parents=True, exist_ok=True)
-        certs14 = certs14_dir / "runtime.certs"
+        data_home_14, _ = prepare_isolated_runtime(isolated_root_14, "app.makedie.harness.mitm")
+        plist14 = isolated_root_14 / "Library/Containers/app.makedie.MacOver/App Settings/app.makedie.harness.mitm.plist"
+        certs14 = isolated_root_14 / "Library/Containers/app.makedie.MacOver/Certificates/app.makedie.harness.mitm/runtime.certs"
         ca_der_bytes = ca_der.read_bytes()
 
         def run_s14_sub(
@@ -6899,18 +6923,13 @@ int main(int argc, char **argv) {
             caches_dir = data_home_14 / "Library/Caches"
             if caches_dir.exists():
                 shutil.rmtree(caches_dir, ignore_errors=True)
-            with open(plist14, "wb") as fp:
-                plistlib.dump(settings_dict, fp)
+            write_plist(plist14, settings_dict)
             if include_certs:
-                with open(certs14, "wb") as fp:
-                    plistlib.dump({"certificates": [ca_der_bytes]}, fp, fmt=plistlib.FMT_BINARY)
+                write_plist(certs14, {"certificates": [ca_der_bytes]}, binary=True)
             elif certs14.exists():
                 certs14.unlink()
             env14 = make_env(
-                data_home_14,
-                plist14,
-                work_dir / "tmp_s14",
-                work_dir / "marker_14.txt",
+                data_home_14, plist14, work_dir / "tmp_s14", work_dir / "marker_14.txt",
                 APP_SANDBOX_CONTAINER_ID="app.makedie.harness.mitm",
             )
             if safe_mode:
@@ -6918,9 +6937,8 @@ int main(int argc, char **argv) {
             cmd14 = [str(mitm_bin), str(api_leaf_der), str(other_leaf_der), str(rogue_leaf_der)]
             if run_http:
                 cmd14.append("--http")
-            proc = run_cmd(cmd14, env=env14, check=False)
-            parsed = parse_harness_json(proc.stdout) if proc.returncode == 0 else {}
-            return proc.returncode, parsed
+            proc, parsed = run_probe_json(cmd14, env14)
+            return proc.returncode, parsed if proc.returncode == 0 else {}
 
         try:
             rc14_a, info14_a = run_s14_sub({"bypass": True, "enableCustomCertificates": False}, include_certs=False)
@@ -7041,25 +7059,7 @@ int main(int argc, char **argv) {
     # Scenario 15: Wave 1-5 adversarial parity across MIG/IOKit/MG/Metal/Display/Sensors/Fonts/Net/WebKit/JSC/ICU.
     def run_s15() -> list[tuple[int, ScenarioResult, list[str]]]:
         t15 = time.monotonic()
-        tool_env15, sdk_path15, fw_parent15 = resolve_sdk_and_tool_env(playtools_fw)
-        ios_sup_fw15 = f"{sdk_path15}/System/iOSSupport/System/Library/Frameworks"
-        w5_dir = work_dir / "Scenario15Wave5"
-        w5_app_dir = w5_dir / "MockWave5.app"
-        w5_app_dir.mkdir(parents=True, exist_ok=True)
-        with open(w5_app_dir / "Info.plist", "wb") as fp:
-            plistlib.dump({
-                "CFBundleIdentifier": "app.makedie.harness.wave5",
-                "CFBundleExecutable": "MockWave5",
-                "CFBundleName": "MockWave5",
-                "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": "1.0",
-                "CFBundleVersion": "1",
-                "LSRequiresIPhoneOS": True,
-                "UIDeviceFamily": [1, 2],
-            }, fp)
-
-        w5_m = w5_dir / "mock_wave5.m"
-        w5_m.write_text(r'''
+        w5_src = r'''
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
@@ -7216,11 +7216,7 @@ static NSString *pt_w5_md5_mg_hash(NSString *canonicalKey) {
 }
 
 static void pt_w5_spin_until(NSTimeInterval maxSec, BOOL (^cond)(void)) {
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:maxSec];
-    while (!cond() && [deadline timeIntervalSinceNow] > 0.0) {
-        [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
-                              beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-    }
+    PT_SPIN_UNTIL(maxSec, cond());
 }
 
 static NSDictionary *pt_w5_run_webview_checks(BOOL isCompat13) {
@@ -7254,40 +7250,29 @@ static NSDictionary *pt_w5_run_webview_checks(BOOL isCompat13) {
     Class worldCls = NSClassFromString(@"WKContentWorld");
     SEL evalWorldSel = @selector(evaluateJavaScript:inFrame:inContentWorld:completionHandler:);
     if (worldCls != Nil && [wv respondsToSelector:evalWorldSel]) {
-        id defWorld = ((id (*)(id, SEL))objc_msgSend)(worldCls, @selector(defaultClientWorld));
-        id namedWorld = ((id (*)(id, SEL, NSString *))objc_msgSend)(worldCls, @selector(worldWithName:), @"harness.isolated");
-        if (defWorld != nil) {
+        BOOL (^checkWorld)(id) = ^BOOL(id world) {
+            if (world == nil) {
+                return NO;
+            }
+            __block BOOL ok = NO;
             __block BOOL done = NO;
             ((void (*)(id, SEL, NSString *, id, id, void (^)(id, NSError *)))objc_msgSend)(
                 wv, evalWorldSel,
                 @"({p: navigator.platform, ua: navigator.userAgent})",
-                nil, defWorld, ^(id res, NSError *err) {
+                nil, world, ^(id res, NSError *err) {
                     if (err == nil && [res isKindOfClass:[NSDictionary class]]) {
                         NSString *p = [res[@"p"] isKindOfClass:[NSString class]] ? res[@"p"] : @"";
                         NSString *ua = [res[@"ua"] isKindOfClass:[NSString class]] ? res[@"ua"] : @"";
-                        defaultWorldClean = (p.length > 0 && ![p containsString:@"Mac"] &&
-                                             ua.length > 0 && ![ua containsString:@"Macintosh"]);
+                        ok = (p.length > 0 && ![p containsString:@"Mac"] &&
+                              ua.length > 0 && ![ua containsString:@"Macintosh"]);
                     }
                     done = YES;
                 });
             pt_w5_spin_until(2.0, ^BOOL { return done; });
-        }
-        if (namedWorld != nil) {
-            __block BOOL done = NO;
-            ((void (*)(id, SEL, NSString *, id, id, void (^)(id, NSError *)))objc_msgSend)(
-                wv, evalWorldSel,
-                @"({p: navigator.platform, ua: navigator.userAgent})",
-                nil, namedWorld, ^(id res, NSError *err) {
-                    if (err == nil && [res isKindOfClass:[NSDictionary class]]) {
-                        NSString *p = [res[@"p"] isKindOfClass:[NSString class]] ? res[@"p"] : @"";
-                        NSString *ua = [res[@"ua"] isKindOfClass:[NSString class]] ? res[@"ua"] : @"";
-                        namedWorldClean = (p.length > 0 && ![p containsString:@"Mac"] &&
-                                           ua.length > 0 && ![ua containsString:@"Macintosh"]);
-                    }
-                    done = YES;
-                });
-            pt_w5_spin_until(2.0, ^BOOL { return done; });
-        }
+            return ok;
+        };
+        defaultWorldClean = checkWorld(((id (*)(id, SEL))objc_msgSend)(worldCls, @selector(defaultClientWorld)));
+        namedWorldClean = checkWorld(((id (*)(id, SEL, NSString *))objc_msgSend)(worldCls, @selector(worldWithName:), @"harness.isolated"));
     } else {
         // Under compat13_7 WKContentWorld is intentionally hidden; verify page world works
         defaultWorldClean = YES;
@@ -7368,8 +7353,7 @@ int main(int argc, char **argv) {
                 @"netRulesMock200OK": @(netRulesMock200OK),
                 @"webview": wvInfo,
             };
-            NSData *jd = [NSJSONSerialization dataWithJSONObject:outB options:0 error:nil];
-            printf("HARNESS_JSON:%s\n", [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding].UTF8String);
+            PT_EMIT_JSON(outB);
             return 0;
         }
 
@@ -8041,70 +8025,47 @@ int main(int argc, char **argv) {
             @"customInputDiag": customInputDiag,
             @"webviewA": wvA ?: @{},
         };
-        NSData *jdA = [NSJSONSerialization dataWithJSONObject:outA options:0 error:nil];
-        printf("HARNESS_JSON:%s\n", [[NSString alloc] initWithData:jdA encoding:NSUTF8StringEncoding].UTF8String);
+        PT_EMIT_JSON(outA);
     }
     return 0;
 }
-''', encoding="utf-8")
-
-        w5_bin = w5_app_dir / "MockWave5"
-        _compile_harness_binary(
+'''
+        _, _, _, _, w5_bin = build_probe_bundle(
+            work_dir / "Scenario15Wave5",
+            "MockWave5",
+            "app.makedie.harness.wave5",
+            playtools_fw,
             build_cache,
-            tool_env15,
-            [
-                "-fobjc-arc", "-fblocks", "-O2", "-w",
-                "-target", "arm64-apple-ios14.0-macabi",
-                "-isysroot", sdk_path15,
-                "-iframework", ios_sup_fw15,
-                "-F", fw_parent15,
-                "-framework", "Foundation",
-                "-framework", "UIKit",
-                "-framework", "Metal",
-                "-framework", "IOKit",
-                "-framework", "AudioToolbox",
-                "-framework", "CoreText",
-                "-framework", "CoreMotion",
-                "-framework", "CoreHaptics",
-                "-framework", "AVFoundation",
-                "-framework", "GameController",
-                "-framework", "LocalAuthentication",
-                "-framework", "JavaScriptCore",
-                "-framework", "WebKit",
-                "-framework", "Network",
-                "-framework", "SystemConfiguration",
-                "-Wl,-needed_framework,PlayTools",
-                f"-Wl,-rpath,{fw_parent15}",
-            ],
-            w5_m,
-            w5_bin,
+            "mock_wave5.m",
+            w5_src,
+            target="arm64-apple-ios14.0-macabi",
+            frameworks=(
+                "Foundation", "UIKit", "Metal", "IOKit", "AudioToolbox", "CoreText",
+                "CoreMotion", "CoreHaptics", "AVFoundation", "GameController",
+                "LocalAuthentication", "JavaScriptCore", "WebKit", "Network", "SystemConfiguration",
+            ),
+            use_modules=False,
+            use_fblocks=True,
+            warn_suppress=True,
+            include_ios_plist_keys=True,
         )
-        run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(w5_app_dir)], env=tool_env15)
 
         isolated_root_15 = work_dir / "IsolatedHome15"
-        data_home_15 = isolated_root_15 / "Library/Containers/app.makedie.harness.wave5/Data"
-        data_home_15.mkdir(parents=True, exist_ok=True)
-        plist15_dir = isolated_root_15 / "Library/Containers/app.makedie.MacOver/PlayTools"
-        plist15_dir.mkdir(parents=True, exist_ok=True)
-        plist15 = plist15_dir / "app.makedie.harness.wave5.plist"
+        data_home_15, _ = prepare_isolated_runtime(isolated_root_15, "app.makedie.harness.wave5")
+        plist15 = isolated_root_15 / "Library/Containers/app.makedie.MacOver/PlayTools/app.makedie.harness.wave5.plist"
 
         def run_s15_sub(tag: str, arg: str, settings: dict) -> tuple[int, dict]:
             caches_dir = data_home_15 / "Library/Caches"
             if caches_dir.exists():
                 shutil.rmtree(caches_dir, ignore_errors=True)
-            with open(plist15, "wb") as fp:
-                plistlib.dump(settings, fp)
+            write_plist(plist15, settings)
             env15 = make_env(
-                data_home_15,
-                plist15,
-                work_dir / f"tmp_s15_{tag}",
-                work_dir / f"marker_15_{tag}.txt",
+                data_home_15, plist15, work_dir / f"tmp_s15_{tag}", work_dir / f"marker_15_{tag}.txt",
                 APP_SANDBOX_CONTAINER_ID="app.makedie.harness.wave5",
                 PLAYTOOLS_SAFE_MODE="0",
             )
-            proc = run_cmd([str(w5_bin), arg], env=env15, check=False)
-            parsed = parse_harness_json(proc.stdout) if proc.returncode == 0 else {}
-            return proc.returncode, parsed
+            proc, parsed = run_probe_json([str(w5_bin), arg], env15)
+            return proc.returncode, parsed if proc.returncode == 0 else {}
 
         rc15_a, info15_a = run_s15_sub("A", "runA", {
             "bypass": True,
@@ -8127,44 +8088,18 @@ int main(int argc, char **argv) {
         wvB = info15_b.get("webview", {})
         checks15 = [
             rc15_a == 0 and rc15_b == 0,
-            info15_a.get("splitMig200OK") is True,
-            info15_a.get("splitMig3405OK") is True,
-            info15_a.get("iokitChipOK") is True,
-            info15_a.get("iokitSmcHiddenOK") is True,
-            info15_a.get("iopsOK") is True,
-            info15_a.get("mgOK") is True,
-            info15_a.get("metalPreambleOK") is True,
-            info15_a.get("metalSamplersOK") is True,
-            info15_a.get("metalCompat13OK") is True,
-            info15_a.get("displayOK") is True,
-            info15_a.get("traitsOK") is True,
-            info15_a.get("motionExtraOK") is True,
-            info15_a.get("fontsOK") is True,
-            info15_a.get("hapticsOK") is True,
-            info15_a.get("audioUnitsOK") is True,
-            info15_a.get("sfSymbolsOK") is True,
-            info15_a.get("biometryOK") is True,
-            info15_a.get("gcMonitorOK") is True,
-            info15_a.get("ioctlBridgeEnxioOK") is True,
-            info15_a.get("ioctlMediaWifiOK") is True,
-            info15_a.get("captiveEn0OK") is True,
-            info15_a.get("nwPathCleanOK") is True,
-            info15_a.get("jscParityOK") is True,
-            info15_a.get("icuParityOK") is True,
-            info15_a.get("tzDataOK") is True,
-            info15_a.get("swiftConformsOK") is True,
-            info15_a.get("swiftMetatypeNotHiddenOK") is True,
-            info15_a.get("customInputHostOK") is True,
-            wvA.get("navDone") is True,
-            wvA.get("iframeClean") is True,
-            wvA.get("cssContainerUnsupported") is True,
-            info15_b.get("natCeilingOK") is True,
-            info15_b.get("hapticsIpadOK") is True,
-            info15_b.get("netRulesMock200OK") is True,
-            wvB.get("navDone") is True,
-            wvB.get("defaultWorldClean") is True,
-            wvB.get("namedWorldClean") is True,
-            wvB.get("iframeClean") is True,
+            *assert_true_keys(info15_a, [
+                "splitMig200OK", "splitMig3405OK", "iokitChipOK", "iokitSmcHiddenOK",
+                "iopsOK", "mgOK", "metalPreambleOK", "metalSamplersOK", "metalCompat13OK",
+                "displayOK", "traitsOK", "motionExtraOK", "fontsOK", "hapticsOK",
+                "audioUnitsOK", "sfSymbolsOK", "biometryOK", "gcMonitorOK",
+                "ioctlBridgeEnxioOK", "ioctlMediaWifiOK", "captiveEn0OK", "nwPathCleanOK",
+                "jscParityOK", "icuParityOK", "tzDataOK", "swiftConformsOK",
+                "swiftMetatypeNotHiddenOK", "customInputHostOK",
+            ]),
+            *assert_true_keys(wvA, ["navDone", "iframeClean", "cssContainerUnsupported"]),
+            *assert_true_keys(info15_b, ["natCeilingOK", "hapticsIpadOK", "netRulesMock200OK"]),
+            *assert_true_keys(wvB, ["navDone", "defaultWorldClean", "namedWorldClean", "iframeClean"]),
         ]
         res15 = ScenarioResult(
             name="15. Wave 1-5 adversarial parity (MIG/IOKit/MG/Metal/Display/Sensors/Fonts/Net/WebKit/JSC/ICU)",
@@ -8178,54 +8113,15 @@ int main(int argc, char **argv) {
     def run_s16() -> list[tuple[int, ScenarioResult, list[str]]]:
         t16 = time.monotonic()
         if cover_use_bridge is None or not cover_use_bridge.is_file():
-            res16 = ScenarioResult(
-                name="16. CoverUseBridge opt-in lifecycle, env scrub, TCP tree/action/text/touch/screenshot",
-                passed=False,
-                duration_sec=time.monotonic() - t16,
-                details="CoverUseBridge.dylib not resolved",
+            return fail_result(
+                16,
+                "16. CoverUseBridge opt-in lifecycle, env scrub, TCP tree/action/text/touch/screenshot",
+                t16,
+                "CoverUseBridge.dylib not resolved",
             )
-            return [(16, res16, [])]
 
-        tool_env16, sdk_path16, fw_parent16 = resolve_sdk_and_tool_env(playtools_fw)
-        ios_sup_fw16 = f"{sdk_path16}/System/iOSSupport/System/Library/Frameworks"
         b16_dir = work_dir / "Scenario16Bridge"
-        b16_app_dir = b16_dir / "MockBridge.app"
-        b16_plugins = b16_app_dir / "Frameworks/UserPlugins/CoverUseBridge"
-        b16_plugins.mkdir(parents=True, exist_ok=True)
-        with open(b16_app_dir / "Info.plist", "wb") as fp:
-            plistlib.dump({
-                "CFBundleIdentifier": "app.makedie.harness.bridge",
-                "CFBundleExecutable": "MockBridge",
-                "CFBundleName": "MockBridge",
-                "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": "1.0",
-                "CFBundleVersion": "1",
-                "LSRequiresIPhoneOS": True,
-                "UIDeviceFamily": [1, 2],
-            }, fp)
-
-        shutil.copy2(cover_use_bridge, b16_plugins / "CoverUseBridge.dylib")
-        manifest_src = cover_use_bridge.parent / "PluginManifest.json"
-        if manifest_src.is_file():
-            shutil.copy2(manifest_src, b16_plugins / "PluginManifest.json")
-        else:
-            (b16_plugins / "PluginManifest.json").write_text(
-                json.dumps({
-                    "manifestVersion": "1.0",
-                    "identifier": "app.makedie.macover.plugin.cover-use-bridge",
-                    "name": "CoverUseBridge",
-                    "version": "1.0.0",
-                    "minPlayToolsVersion": "1.0.9",
-                    "targetBundleIdentifiers": ["*"],
-                    "loadPriority": 900,
-                    "capabilities": ["ui-tree", "touch-bridge", "text-input", "screenshot"],
-                    "entrypoint": "CoverUseBridge.dylib",
-                }, indent=2) + "\n",
-                encoding="utf-8",
-            )
-
-        b16_m = b16_dir / "mock_bridge.m"
-        b16_m.write_text(r'''
+        b16_src = r'''
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #include <arpa/inet.h>
@@ -8440,43 +8336,53 @@ int main(int argc, char *argv[]) {
             @"touchEndedCount": @(g_touch_ended_count),
             @"textFieldText": tf.text ?: @"",
         };
-        NSData *jd = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
-        printf("HARNESS_JSON:%s\n", [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding].UTF8String);
+        PT_EMIT_JSON(out);
     }
     return 0;
 }
-''', encoding="utf-8")
-
-        b16_bin = b16_app_dir / "MockBridge"
-        _compile_harness_binary(
+'''
+        tool_env16, _, _, b16_app_dir, b16_bin = build_probe_bundle(
+            b16_dir,
+            "MockBridge",
+            "app.makedie.harness.bridge",
+            playtools_fw,
             build_cache,
-            tool_env16,
-            [
-                "-fobjc-arc", "-fmodules", "-O2", "-w",
-                "-target", "arm64-apple-ios15.0-macabi",
-                "-isysroot", sdk_path16,
-                "-iframework", ios_sup_fw16,
-                "-F", fw_parent16,
-                "-framework", "Foundation",
-                "-framework", "UIKit",
-                "-Wl,-needed_framework,PlayTools",
-                "-Wl,-rpath,@executable_path/Frameworks",
-                f"-Wl,-rpath,{fw_parent16}",
-            ],
-            b16_m,
-            b16_bin,
+            "mock_bridge.m",
+            b16_src,
+            warn_suppress=True,
+            include_ios_plist_keys=True,
+            sign_bundle=False,
         )
+        b16_plugins = b16_app_dir / "Frameworks/UserPlugins/CoverUseBridge"
+        b16_plugins.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(cover_use_bridge, b16_plugins / "CoverUseBridge.dylib")
+        manifest_src = cover_use_bridge.parent / "PluginManifest.json"
+        if manifest_src.is_file():
+            shutil.copy2(manifest_src, b16_plugins / "PluginManifest.json")
+        else:
+            (b16_plugins / "PluginManifest.json").write_text(
+                json.dumps({
+                    "manifestVersion": "1.0",
+                    "identifier": "app.makedie.macover.plugin.cover-use-bridge",
+                    "name": "CoverUseBridge",
+                    "version": "1.0.0",
+                    "minPlayToolsVersion": "1.0.9",
+                    "targetBundleIdentifiers": ["*"],
+                    "loadPriority": 900,
+                    "capabilities": ["ui-tree", "touch-bridge", "text-input", "screenshot"],
+                    "entrypoint": "CoverUseBridge.dylib",
+                }, indent=2) + "\n",
+                encoding="utf-8",
+            )
         run_cmd(["codesign", "--force", "--sign", "-", str(b16_plugins / "CoverUseBridge.dylib")], env=tool_env16)
         run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b16_app_dir)], env=tool_env16)
 
-        isolated_root_16 = work_dir / "IsolatedHome16"
-        data_home_16 = isolated_root_16 / "Library/Containers/app.makedie.harness.bridge/Data"
-        data_home_16.mkdir(parents=True, exist_ok=True)
-        plist16_dir = isolated_root_16 / "Library/Containers/app.makedie.MacOver/PlayTools"
-        plist16_dir.mkdir(parents=True, exist_ok=True)
-        plist16 = plist16_dir / "app.makedie.harness.bridge.plist"
-        with open(plist16, "wb") as fp:
-            plistlib.dump({"bypass": True, "windowWidth": 1440, "windowHeight": 900}, fp)
+        data_home_16, plist16 = prepare_isolated_runtime(
+            work_dir / "IsolatedHome16",
+            "app.makedie.harness.bridge",
+            {"bypass": True, "windowWidth": 1440, "windowHeight": 900},
+        )
+        assert plist16 is not None
 
         def send_frame(sock_conn: socket.socket, obj: dict) -> None:
             raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
@@ -8686,19 +8592,14 @@ int main(int argc, char *argv[]) {
             info_safe.get("envBundleNull") is True,
             info_safe.get("rawEnvClean") is True,
             proc_live.returncode == 0,
-            live_checks.get("helloOK") is True,
-            live_checks.get("treeOK") is True,
-            live_checks.get("activateOK") is True,
-            live_checks.get("setTextOK") is True,
-            live_checks.get("touchOK") is True,
-            live_checks.get("badClipSafe") is True,
-            live_checks.get("screenshotOK") is True,
-            info_live.get("envPortNull") is True,
-            info_live.get("envTokenNull") is True,
-            info_live.get("envBundleNull") is True,
-            info_live.get("rawEnvClean") is True,
-            info_live.get("dlsymClean") is True,
-            info_live.get("dyldHidden") is True,
+            *assert_true_keys(live_checks, [
+                "helloOK", "treeOK", "activateOK", "setTextOK",
+                "touchOK", "badClipSafe", "screenshotOK",
+            ]),
+            *assert_true_keys(info_live, [
+                "envPortNull", "envTokenNull", "envBundleNull",
+                "rawEnvClean", "dlsymClean", "dyldHidden",
+            ]),
             info_live.get("visibleLoopbackSockets") == 0,
             info_live.get("btnTapCount", 0) >= 1,
             info_live.get("touchHitCount", 0) >= 1,
@@ -8722,25 +8623,7 @@ int main(int argc, char *argv[]) {
 
     def run_s17() -> list[tuple[int, ScenarioResult, list[str]]]:
         t17 = time.monotonic()
-        tool_env17, sdk_path17, fw_parent17 = resolve_sdk_and_tool_env(playtools_fw)
-        ios_sup_fw17 = f"{sdk_path17}/System/iOSSupport/System/Library/Frameworks"
-        b17_dir = work_dir / "Scenario17Telemetry"
-        b17_app_dir = b17_dir / "MockTelemetry.app"
-        b17_app_dir.mkdir(parents=True, exist_ok=True)
-        with open(b17_app_dir / "Info.plist", "wb") as fp:
-            plistlib.dump({
-                "CFBundleIdentifier": "app.makedie.harness.telemetry",
-                "CFBundleExecutable": "MockTelemetry",
-                "CFBundleName": "MockTelemetry",
-                "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": "1.0",
-                "CFBundleVersion": "1",
-                "LSRequiresIPhoneOS": True,
-                "UIDeviceFamily": [1, 2],
-            }, fp)
-
-        b17_m = b17_dir / "mock_telemetry.m"
-        b17_m.write_text(r'''
+        b17_src = r'''
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #include <fcntl.h>
@@ -8886,43 +8769,31 @@ int main(int argc, char *argv[]) {
             @"headerClean": @(headerClean),
             @"r4Med03OK": @(r4Med03OK),
         };
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
-        printf("HARNESS_JSON:%s\n", [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding].UTF8String);
-        fflush(stdout);
+        PT_EMIT_JSON(out);
     }
     return 0;
 }
-''', encoding="utf-8")
-
-        b17_bin = b17_app_dir / "MockTelemetry"
-        _compile_harness_binary(
+'''
+        _, _, _, _, b17_bin = build_probe_bundle(
+            work_dir / "Scenario17Telemetry",
+            "MockTelemetry",
+            "app.makedie.harness.telemetry",
+            playtools_fw,
             build_cache,
-            tool_env17,
-            [
-                "-fobjc-arc", "-fmodules", "-O2", "-w",
-                "-target", "arm64-apple-ios15.0-macabi",
-                "-isysroot", sdk_path17,
-                "-iframework", ios_sup_fw17,
-                "-F", fw_parent17,
-                "-framework", "Foundation",
-                "-framework", "UIKit",
-                "-Wl,-needed_framework,PlayTools",
-                "-Wl,-rpath,@executable_path/Frameworks",
-                f"-Wl,-rpath,{fw_parent17}",
-            ],
-            b17_m,
-            b17_bin,
+            "mock_telemetry.m",
+            b17_src,
+            warn_suppress=True,
+            include_ios_plist_keys=True,
         )
-        run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b17_app_dir)], env=tool_env17)
 
         iso_root_17 = work_dir / "IsolatedHome17"
-        data_home_17 = iso_root_17 / "Library/Containers/app.makedie.harness.telemetry/Data"
-        data_home_17.mkdir(parents=True, exist_ok=True)
-        plist17_dir = iso_root_17 / "Library/Containers/app.makedie.MacOver/App Settings"
-        plist17_dir.mkdir(parents=True, exist_ok=True)
-        plist17 = plist17_dir / "app.makedie.harness.telemetry.plist"
-        with open(plist17, "wb") as fp:
-            plistlib.dump({"bypass": True, "enableRuntimeTelemetry": True}, fp)
+        data_home_17, plist17 = prepare_isolated_runtime(
+            iso_root_17,
+            "app.makedie.harness.telemetry",
+            {"bypass": True, "enableRuntimeTelemetry": True},
+            settings_subdir="App Settings",
+        )
+        assert plist17 is not None
 
         shm_path = iso_root_17 / "Library/Containers/app.makedie.MacOver/Telemetry/app.makedie.harness.telemetry.shm"
         if shm_path.exists():
@@ -8933,8 +8804,7 @@ int main(int argc, char *argv[]) {
             APP_SANDBOX_CONTAINER_ID="app.makedie.harness.telemetry",
             PLAYTOOLS_SAFE_MODE="0",
         )
-        proc17_live = run_cmd([str(b17_bin)], env=env17_live, check=False)
-        info17_live = parse_harness_json(proc17_live.stdout) if proc17_live.returncode == 0 else {"stderr": proc17_live.stderr}
+        proc17_live, info17_live = run_probe_json([str(b17_bin)], env17_live)
 
         shm_checks: dict[str, Any] = {}
         if shm_path.is_file():
@@ -8958,14 +8828,15 @@ int main(int argc, char *argv[]) {
         # Subcase B: strictEmulationMode suppresses .shm unless allowStealthTelemetryInStrictMode is enabled.
         if shm_path.exists():
             shm_path.unlink()
-        plist17_strict = plist17_dir / "app.makedie.harness.telemetry.strict.plist"
-        with open(plist17_strict, "wb") as fp:
-            plistlib.dump({
+        plist17_strict = write_plist(
+            iso_root_17 / "Library/Containers/app.makedie.MacOver/App Settings/app.makedie.harness.telemetry.strict.plist",
+            {
                 "bypass": True,
                 "strictEmulationMode": True,
                 "enableRuntimeTelemetry": True,
                 "allowStealthTelemetryInStrictMode": False,
-            }, fp)
+            },
+        )
         env17_strict = make_env(
             data_home_17, plist17_strict, work_dir / "tmp_s17_strict", work_dir / "marker_17_strict.txt",
             APP_SANDBOX_CONTAINER_ID="app.makedie.harness.telemetry",
@@ -9006,23 +8877,8 @@ int main(int argc, char *argv[]) {
 
     def run_s18() -> list[tuple[int, ScenarioResult, list[str]]]:
         t18 = time.monotonic()
-        tool_env18, sdk_path18, fw_parent18 = resolve_sdk_and_tool_env(playtools_fw)
-        ios_sup_fw18 = f"{sdk_path18}/System/iOSSupport/System/Library/Frameworks"
         b18_dir = work_dir / "Scenario18Simulation"
-        b18_app_dir = b18_dir / "MockSimulation.app"
-        b18_app_dir.mkdir(parents=True, exist_ok=True)
-        with open(b18_app_dir / "Info.plist", "wb") as fp:
-            plistlib.dump({
-                "CFBundleIdentifier": "app.makedie.harness.sim",
-                "CFBundleName": "MockSimulation",
-                "CFBundleExecutable": "MockSimulation",
-                "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": "1.0",
-                "CFBundleVersion": "1",
-            }, fp)
-
-        b18_m = b18_dir / "mock_simulation.m"
-        b18_m.write_text(r'''
+        b18_src = r'''
 #import <Foundation/Foundation.h>
 #import <CoreLocation/CoreLocation.h>
 #import <AVFoundation/AVFoundation.h>
@@ -9223,9 +9079,7 @@ int main(void) {
             }
             wkGeoInitDone = YES;
         }];
-        for (int wi = 0; wi < 320 && !wkGeoInitDone; wi++) {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.025, false);
-        }
+        PT_SPIN_CF_UNTIL(320, 0.025, false, wkGeoInitDone);
         for (int pi = 0; pi < 60; pi++) {
             __block BOOL wkGeoEvalDone = NO;
             __block BOOL wkGeoJSFinished = NO;
@@ -9239,9 +9093,7 @@ int main(void) {
                 }
                 wkGeoEvalDone = YES;
             }];
-            for (int wi = 0; wi < 40 && !wkGeoEvalDone; wi++) {
-                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.025, false);
-            }
+            PT_SPIN_CF_UNTIL(40, 0.025, false, wkGeoEvalDone);
             if (wkGeoJSFinished) {
                 break;
             }
@@ -9286,37 +9138,24 @@ int main(void) {
             @"wkGeoStealthOK": @(wkGeoStealthOK),
             @"wkGeoLat": @(wkGeoLat),
         };
-        NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
-        printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+        PT_EMIT_JSON(out);
     }
     return 0;
 }
-''', encoding="utf-8")
-
-        b18_bin = b18_app_dir / "MockSimulation"
-        _compile_harness_binary(
+'''
+        _, _, _, _, b18_bin = build_probe_bundle(
+            b18_dir,
+            "MockSimulation",
+            "app.makedie.harness.sim",
+            playtools_fw,
             build_cache,
-            tool_env18,
-            [
-                "-fobjc-arc", "-arch", "arm64",
-                "-target", "arm64-apple-ios18.0-macabi",
-                "-isysroot", sdk_path18,
-                "-iframework", ios_sup_fw18,
-                "-F", fw_parent18,
-                "-framework", "Foundation",
-                "-framework", "CoreLocation",
-                "-framework", "AVFoundation",
-                "-framework", "CoreMedia",
-                "-framework", "CoreVideo",
-                "-framework", "WebKit",
-                "-Wl,-needed_framework,PlayTools",
-                "-Wl,-rpath,@executable_path/Frameworks",
-                f"-Wl,-rpath,{fw_parent18}",
-            ],
-            b18_m,
-            b18_bin,
+            "mock_simulation.m",
+            b18_src,
+            target="arm64-apple-ios18.0-macabi",
+            frameworks=("Foundation", "CoreLocation", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit"),
+            use_modules=False,
+            use_arch_arm64=True,
         )
-        run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b18_app_dir)], env=tool_env18)
 
         # Minimal valid 2x2 white PNG
         tiny_png = (
@@ -9328,79 +9167,45 @@ int main(void) {
         cam_img_path = b18_dir / "test_cam.png"
         cam_img_path.write_bytes(tiny_png)
 
+        sim_settings = {
+            "virtualLocationEnabled": True,
+            "virtualLocationLatitude": 39.9075,
+            "virtualLocationLongitude": 116.3912,
+            "virtualLocationAltitude": 44.0,
+            "virtualLocationHorizontalAccuracy": 5.0,
+            "virtualLocationJitterMeters": 1.0,
+            "virtualCameraEnabled": True,
+            "virtualCameraSourceType": "qrText",
+            "virtualCameraDetectedQRPayload": "https://example.test/qr",
+            "virtualCameraDetectedBarcodeType": "org.iso.QRCode",
+            "virtualCameraFPS": 15,
+            "virtualCameraPosition": "both",
+        }
         iso_root_18 = work_dir / "IsolatedHome18"
-        data_home_18 = iso_root_18 / "Library/Containers/app.makedie.harness.sim/Data"
-        data_home_18.mkdir(parents=True, exist_ok=True)
-        plist18_dir = iso_root_18 / "Library/Containers/app.makedie.MacOver/App Settings"
-        plist18_dir.mkdir(parents=True, exist_ok=True)
-        plist18 = plist18_dir / "app.makedie.harness.sim.plist"
-        with open(plist18, "wb") as fp:
-            plistlib.dump({
-                "bypass": True,
-                "virtualLocationEnabled": True,
-                "virtualLocationLatitude": 39.9075,
-                "virtualLocationLongitude": 116.3912,
-                "virtualLocationAltitude": 44.0,
-                "virtualLocationHorizontalAccuracy": 5.0,
-                "virtualLocationJitterMeters": 1.0,
-                "virtualCameraEnabled": True,
-                "virtualCameraSourceType": "qrText",
-                "virtualCameraDetectedQRPayload": "https://example.test/qr",
-                "virtualCameraDetectedBarcodeType": "org.iso.QRCode",
-                "virtualCameraFPS": 15,
-                "virtualCameraPosition": "both",
-            }, fp)
-
-        env18_live = make_env(
-            data_home_18, plist18, work_dir / "tmp_s18_live", work_dir / "marker_18_live.txt",
-            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.sim",
-            PLAYTOOLS_SAFE_MODE="0",
-            PLAYTOOLS_VIRTUAL_CAMERA_IMAGE=str(cam_img_path),
+        data_home_18, plist18 = prepare_isolated_runtime(
+            iso_root_18,
+            "app.makedie.harness.sim",
+            {"bypass": True, **sim_settings},
+            settings_subdir="App Settings",
         )
-        proc18_live = run_cmd([str(b18_bin)], env=env18_live, check=False)
-        info18_live = parse_harness_json(proc18_live.stdout) if proc18_live.returncode == 0 else {"stderr": proc18_live.stderr}
-
-        plist18_nobypass_dir = iso_root_18 / "Library/Containers/app.makedie.MacOver/AppSettingsNoBypass"
-        plist18_nobypass_dir.mkdir(parents=True, exist_ok=True)
-        plist18_nobypass = plist18_nobypass_dir / "app.makedie.harness.sim.plist"
-        with open(plist18_nobypass, "wb") as fp:
-            plistlib.dump({
-                "bypass": False,
-                "virtualLocationEnabled": True,
-                "virtualLocationLatitude": 39.9075,
-                "virtualLocationLongitude": 116.3912,
-                "virtualLocationAltitude": 44.0,
-                "virtualLocationHorizontalAccuracy": 5.0,
-                "virtualLocationJitterMeters": 1.0,
-                "virtualCameraEnabled": True,
-                "virtualCameraSourceType": "qrText",
-                "virtualCameraDetectedQRPayload": "https://example.test/qr",
-                "virtualCameraDetectedBarcodeType": "org.iso.QRCode",
-                "virtualCameraFPS": 15,
-                "virtualCameraPosition": "both",
-            }, fp)
-
-        env18_nobypass = make_env(
-            data_home_18, plist18_nobypass, work_dir / "tmp_s18_nobypass", work_dir / "marker_18_nobypass.txt",
-            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.sim",
-            PLAYTOOLS_SAFE_MODE="0",
-            PLAYTOOLS_VIRTUAL_CAMERA_IMAGE=str(cam_img_path),
+        plist18_nobypass = write_plist(
+            iso_root_18 / "Library/Containers/app.makedie.MacOver/AppSettingsNoBypass/app.makedie.harness.sim.plist",
+            {"bypass": False, **sim_settings},
         )
-        proc18_nobypass = run_cmd([str(b18_bin)], env=env18_nobypass, check=False)
-        info18_nobypass = (
-            parse_harness_json(proc18_nobypass.stdout)
-            if proc18_nobypass.returncode == 0
-            else {"stderr": proc18_nobypass.stderr}
-        )
+        assert plist18 is not None
 
-        env18_safe = make_env(
-            data_home_18, plist18, work_dir / "tmp_s18_safe", work_dir / "marker_18_safe.txt",
-            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.sim",
-            PLAYTOOLS_SAFE_MODE="1",
-            PLAYTOOLS_VIRTUAL_CAMERA_IMAGE=str(cam_img_path),
-        )
-        proc18_safe = run_cmd([str(b18_bin)], env=env18_safe, check=False)
-        info18_safe = parse_harness_json(proc18_safe.stdout) if proc18_safe.returncode == 0 else {"stderr": proc18_safe.stderr}
+        def run_s18_sub(tag: str, plist_path: Path, safe_mode: str) -> tuple[subprocess.CompletedProcess[str], dict]:
+            env18 = make_env(
+                data_home_18, plist_path, work_dir / f"tmp_s18_{tag}", work_dir / f"marker_18_{tag}.txt",
+                APP_SANDBOX_CONTAINER_ID="app.makedie.harness.sim",
+                PLAYTOOLS_SAFE_MODE=safe_mode,
+                PLAYTOOLS_VIRTUAL_CAMERA_IMAGE=str(cam_img_path),
+            )
+            return run_probe_json([str(b18_bin)], env18)
+
+        proc18_live, info18_live = run_s18_sub("live", plist18, "0")
+        proc18_nobypass, info18_nobypass = run_s18_sub("nobypass", plist18_nobypass, "0")
+        proc18_safe, info18_safe = run_s18_sub("safe", plist18, "1")
 
         checks18 = [
             proc18_live.returncode == 0,
@@ -9408,11 +9213,12 @@ int main(void) {
             info18_live.get("authStatus") in (3, 4),
             abs(float(info18_live.get("curLat", 0.0)) - 39.9075) < 0.01,
             abs(float(info18_live.get("curLon", 0.0)) - 116.3912) < 0.01,
-            info18_live.get("cacheConsistent") is True,
-            info18_live.get("vAccDecoupled") is True,
-            info18_live.get("stationaryOK") is True,
+            *assert_true_keys(info18_live, [
+                "cacheConsistent", "vAccDecoupled", "stationaryOK", "coderLocOK",
+                "hasBackCam", "hasVirtualInput", "previewInitOK", "canAddIn", "canAddOut",
+                "sessionRunning", "wkGeoStealthOK",
+            ]),
             info18_live.get("isSimulatedBySoftware") is False,
-            info18_live.get("coderLocOK") is True,
             info18_live.get("locationCallbacks", 0) >= 1,
             info18_live.get("filteredCallbacks", 0) == 1,
             abs(float(info18_live.get("delegateLat", 0.0)) - 39.9075) < 0.01,
@@ -9421,27 +9227,19 @@ int main(void) {
             abs(float(info18_live.get("updaterLon", 0.0)) - 116.3912) < 0.01,
             info18_live.get("updaterAuthDenied") is False,
             info18_live.get("updaterUnavailable") is False,
-            info18_live.get("hasBackCam") is True,
-            info18_live.get("hasVirtualInput") is True,
-            info18_live.get("previewInitOK") is True,
-            info18_live.get("canAddIn") is True,
-            info18_live.get("canAddOut") is True,
-            info18_live.get("sessionRunning") is True,
             info18_live.get("videoFrames", 0) >= 1,
             info18_live.get("video420Frames", 0) >= 1,
             info18_live.get("qrHits", 0) >= 1,
             info18_live.get("lastQR") == "https://example.test/qr",
-            info18_live.get("wkGeoStealthOK") is True,
             abs(float(info18_live.get("wkGeoLat", 0.0)) - 39.9075) < 0.01,
             proc18_nobypass.returncode == 0,
-            info18_nobypass.get("locServicesEnabled") is True,
+            *assert_true_keys(info18_nobypass, [
+                "locServicesEnabled", "hasBackCam", "hasVirtualInput", "wkGeoStealthOK",
+            ]),
             abs(float(info18_nobypass.get("curLat", 0.0)) - 39.9075) < 0.01,
             info18_nobypass.get("locationCallbacks", 0) >= 1,
-            info18_nobypass.get("hasBackCam") is True,
-            info18_nobypass.get("hasVirtualInput") is True,
             info18_nobypass.get("videoFrames", 0) >= 1,
             info18_nobypass.get("video420Frames", 0) >= 1,
-            info18_nobypass.get("wkGeoStealthOK") is True,
             abs(float(info18_nobypass.get("wkGeoLat", 0.0)) - 39.9075) < 0.01,
             proc18_safe.returncode == 0,
             info18_safe.get("videoFrames", 0) == 0,
@@ -9458,23 +9256,7 @@ int main(void) {
 
     def run_s19() -> list[tuple[int, ScenarioResult, list[str]]]:
         t19 = time.monotonic()
-        tool_env19, sdk_path19, fw_parent19 = resolve_sdk_and_tool_env(playtools_fw)
-        ios_sup_fw19 = f"{sdk_path19}/System/iOSSupport/System/Library/Frameworks"
-        b19_dir = work_dir / "Scenario19Compat"
-        b19_app_dir = b19_dir / "MockFrameworkCompat.app"
-        b19_app_dir.mkdir(parents=True, exist_ok=True)
-        with open(b19_app_dir / "Info.plist", "wb") as fp:
-            plistlib.dump({
-                "CFBundleIdentifier": "app.makedie.harness.compat",
-                "CFBundleName": "MockFrameworkCompat",
-                "CFBundleExecutable": "MockFrameworkCompat",
-                "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": "1.0",
-                "CFBundleVersion": "1",
-            }, fp)
-
-        b19_m = b19_dir / "mock_framework_compat.m"
-        b19_m.write_text(r'''
+        b19_src = r'''
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <CloudKit/CloudKit.h>
@@ -9545,8 +9327,7 @@ int main(int argc, const char *argv[]) {
                 @"safeCanPay": @(canPay),
                 @"safeUNCenterNonNil": @((BOOL)(unCenter != nil)),
             };
-            NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
-            printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+            PT_EMIT_JSON(out);
             return 0;
         }
 
@@ -9871,87 +9652,53 @@ int main(int argc, const char *argv[]) {
             @"acAuthEnabled": @(acAuthEnabled),
             @"acAssertNonNil": @(acAssertNonNil),
         };
-        NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
-        printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+        PT_EMIT_JSON(out);
     }
     return 0;
 }
-''', encoding="utf-8")
-
-        b19_bin = b19_app_dir / "MockFrameworkCompat"
-        _compile_harness_binary(
+'''
+        _, _, _, _, b19_bin = build_probe_bundle(
+            work_dir / "Scenario19Compat",
+            "MockFrameworkCompat",
+            "app.makedie.harness.compat",
+            playtools_fw,
             build_cache,
-            tool_env19,
-            [
-                "-fobjc-arc", "-arch", "arm64",
-                "-target", "arm64-apple-ios18.0-macabi",
-                "-isysroot", sdk_path19,
-                "-iframework", ios_sup_fw19,
-                "-F", fw_parent19,
-                "-framework", "Foundation",
-                "-framework", "UIKit",
-                "-framework", "CloudKit",
-                "-framework", "CoreData",
-                "-framework", "HealthKit",
-                "-framework", "PushKit",
-                "-framework", "BackgroundTasks",
-                "-framework", "GameKit",
-                "-framework", "AuthenticationServices",
-                "-framework", "StoreKit",
-                "-framework", "PassKit",
-                "-framework", "NetworkExtension",
-                "-framework", "CallKit",
-                "-framework", "AdSupport",
-                "-framework", "AppTrackingTransparency",
-                "-framework", "UserNotifications",
-                "-framework", "DeviceCheck",
-                "-framework", "Security",
-                "-Wl,-needed_framework,PlayTools",
-                "-Wl,-rpath,@executable_path/Frameworks",
-                f"-Wl,-rpath,{fw_parent19}",
-            ],
-            b19_m,
-            b19_bin,
+            "mock_framework_compat.m",
+            b19_src,
+            target="arm64-apple-ios18.0-macabi",
+            frameworks=(
+                "Foundation", "UIKit", "CloudKit", "CoreData", "HealthKit", "PushKit",
+                "BackgroundTasks", "GameKit", "AuthenticationServices", "StoreKit", "PassKit",
+                "NetworkExtension", "CallKit", "AdSupport", "AppTrackingTransparency",
+                "UserNotifications", "DeviceCheck", "Security",
+            ),
+            use_modules=False,
+            use_arch_arm64=True,
         )
-        run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b19_app_dir)], env=tool_env19)
 
-        iso_root_19 = work_dir / "IsolatedHome19"
-        data_home_19 = iso_root_19 / "Library/Containers/app.makedie.harness.compat/Data"
-        data_home_19.mkdir(parents=True, exist_ok=True)
-        plist19_dir = iso_root_19 / "Library/Containers/app.makedie.MacOver/App Settings"
-        plist19_dir.mkdir(parents=True, exist_ok=True)
-
-        plist19_bypass_on = plist19_dir / "app.makedie.harness.compat.plist"
-        with open(plist19_bypass_on, "wb") as fp:
-            plistlib.dump({"bypass": True}, fp)
-
-        env19_live = make_env(
-            data_home_19, plist19_bypass_on, work_dir / "tmp_s19_live", work_dir / "marker_19_live.txt",
-            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.compat",
-            PLAYTOOLS_SAFE_MODE="0",
+        data_home_19, plist19_bypass_on = prepare_isolated_runtime(
+            work_dir / "IsolatedHome19",
+            "app.makedie.harness.compat",
+            {"bypass": True},
+            settings_subdir="App Settings",
         )
-        proc19_live = run_cmd([str(b19_bin)], env=env19_live, check=False)
-        info19_live = parse_harness_json(proc19_live.stdout) if proc19_live.returncode == 0 else {"stderr": proc19_live.stderr, "rc": proc19_live.returncode}
-
-        plist19_bypass_off = work_dir / "app.makedie.harness.compat.nobypass.plist"
-        with open(plist19_bypass_off, "wb") as fp:
-            plistlib.dump({"bypass": False}, fp)
-
-        env19_nobypass = make_env(
-            data_home_19, plist19_bypass_off, work_dir / "tmp_s19_nobypass", work_dir / "marker_19_nobypass.txt",
-            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.compat",
-            PLAYTOOLS_SAFE_MODE="0",
+        plist19_bypass_off = write_plist(
+            work_dir / "app.makedie.harness.compat.nobypass.plist",
+            {"bypass": False},
         )
-        proc19_nobypass = run_cmd([str(b19_bin)], env=env19_nobypass, check=False)
-        info19_nobypass = parse_harness_json(proc19_nobypass.stdout) if proc19_nobypass.returncode == 0 else {"stderr": proc19_nobypass.stderr, "rc": proc19_nobypass.returncode}
+        assert plist19_bypass_on is not None
 
-        env19_safe = make_env(
-            data_home_19, plist19_bypass_on, work_dir / "tmp_s19_safe", work_dir / "marker_19_safe.txt",
-            APP_SANDBOX_CONTAINER_ID="app.makedie.harness.compat",
-            PLAYTOOLS_SAFE_MODE="1",
-        )
-        proc19_safe = run_cmd([str(b19_bin), "--safe-probe"], env=env19_safe, check=False)
-        info19_safe = parse_harness_json(proc19_safe.stdout) if proc19_safe.returncode == 0 else {"stderr": proc19_safe.stderr, "rc": proc19_safe.returncode}
+        def run_s19_sub(tag: str, plist_path: Path, safe_mode: str, *args: str) -> tuple[subprocess.CompletedProcess[str], dict]:
+            env19 = make_env(
+                data_home_19, plist_path, work_dir / f"tmp_s19_{tag}", work_dir / f"marker_19_{tag}.txt",
+                APP_SANDBOX_CONTAINER_ID="app.makedie.harness.compat",
+                PLAYTOOLS_SAFE_MODE=safe_mode,
+            )
+            return run_probe_json([str(b19_bin), *args], env19)
+
+        proc19_live, info19_live = run_s19_sub("live", plist19_bypass_on, "0")
+        proc19_nobypass, info19_nobypass = run_s19_sub("nobypass", plist19_bypass_off, "0")
+        proc19_safe, info19_safe = run_s19_sub("safe", plist19_bypass_on, "1", "--safe-probe")
 
         def compat_checks(d: dict) -> list[bool]:
             return [
@@ -10014,23 +9761,8 @@ int main(int argc, const char *argv[]) {
 
     def run_s20() -> list[tuple[int, ScenarioResult, list[str]]]:
         t20 = time.monotonic()
-        tool_env20, sdk_path20, fw_parent20 = resolve_sdk_and_tool_env(playtools_fw)
-        ios_sup_fw20 = f"{sdk_path20}/System/iOSSupport/System/Library/Frameworks"
         b20_dir = work_dir / "Scenario20V15Hardening"
-        b20_app_dir = b20_dir / "MockV15Hardening.app"
-        b20_app_dir.mkdir(parents=True, exist_ok=True)
-        with open(b20_app_dir / "Info.plist", "wb") as fp:
-            plistlib.dump({
-                "CFBundleIdentifier": "app.makedie.harness.v15hardening",
-                "CFBundleName": "MockV15Hardening",
-                "CFBundleExecutable": "MockV15Hardening",
-                "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": "1.0",
-                "CFBundleVersion": "1",
-            }, fp)
-
-        b20_m = b20_dir / "mock_v15_hardening.m"
-        b20_m.write_text(r'''
+        b20_src = r'''
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
@@ -10156,12 +9888,10 @@ static void *hammer_worker(void *ctx) {
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc > 1 && strcmp(argv[1], "--disable-compat-probe") == 0) {
-            NSDictionary *out = @{
+            PT_EMIT_JSON((@{
                 @"skCanPayDisabledCompat": @([SKPaymentQueue canMakePayments]),
                 @"hiddenCompatClsNil": @((BOOL)(NSClassFromString(@"PTCompatCKContainer") == Nil)),
-            };
-            NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
-            printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+            }));
             return 0;
         }
         if (argc > 1 && strcmp(argv[1], "--gpu-clamp-probe") == 0) {
@@ -10201,7 +9931,7 @@ int main(int argc, const char *argv[]) {
             BOOL gpuIdentityOK = preIORegOK
                 ? (coldMatches && clsMatches && archMatches && ioregConsistent && fakeNilOK && higherNilOK)
                 : paravirtVMOK;
-            NSDictionary *out = @{
+            PT_EMIT_JSON((@{
                 @"gpuIdentityOK": @(gpuIdentityOK),
                 @"prePlugin": prePlugin ?: @"",
                 @"postPlugin": postPlugin ?: @"",
@@ -10210,9 +9940,7 @@ int main(int argc, const char *argv[]) {
                 @"clsStr": clsStr ?: @"",
                 @"archName": archName ?: @"",
                 @"coldMatches": @(coldMatches),
-            };
-            NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
-            printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+            }));
             return 0;
         }
 
@@ -10739,53 +10467,39 @@ int main(int argc, const char *argv[]) {
             @"dladdrDyldParityOK": @(dladdrDyldParityOK),
             @"userNameHiddenOK": @(userNameHiddenOK),
         };
-        NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
-        printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+        PT_EMIT_JSON(out);
     }
     return 0;
 }
-''', encoding="utf-8")
-
-        b20_bin = b20_app_dir / "MockV15Hardening"
-        _compile_harness_binary(
+'''
+        tool_env20, sdk_path20, fw_parent20, b20_app_dir, b20_bin = build_probe_bundle(
+            b20_dir,
+            "MockV15Hardening",
+            "app.makedie.harness.v15hardening",
+            playtools_fw,
             build_cache,
-            tool_env20,
-            [
-                "-fobjc-arc", "-arch", "arm64",
-                "-target", "arm64-apple-ios18.0-macabi",
-                "-isysroot", sdk_path20,
-                "-iframework", ios_sup_fw20,
-                "-F", fw_parent20,
-                "-framework", "Foundation",
-                "-framework", "CoreFoundation",
-                "-framework", "UIKit",
-                "-framework", "WebKit",
-                "-framework", "CloudKit",
-                "-framework", "HealthKit",
-                "-framework", "IOKit",
-                "-framework", "Metal",
-                "-framework", "NetworkExtension",
-                "-framework", "StoreKit",
-                "-framework", "UserNotifications",
-                "-Wl,-needed_framework,PlayTools",
-                "-Wl,-rpath,@executable_path/Frameworks",
-                f"-Wl,-rpath,{fw_parent20}",
-            ],
-            b20_m,
-            b20_bin,
+            "mock_v15_hardening.m",
+            b20_src,
+            target="arm64-apple-ios18.0-macabi",
+            frameworks=(
+                "Foundation", "CoreFoundation", "UIKit", "WebKit", "CloudKit",
+                "HealthKit", "IOKit", "Metal", "NetworkExtension", "StoreKit", "UserNotifications",
+            ),
+            use_modules=False,
+            use_arch_arm64=True,
+            sign_bundle=False,
         )
+        ios_sup_fw20 = f"{sdk_path20}/System/iOSSupport/System/Library/Frameworks"
         # Embedded framework linking AuthenticationServices (pulls in AuthKitUIMacHelper) for NSBundle loadAndReturnError: regression check
         fake_fw_dir = b20_app_dir / "Frameworks" / "EmbeddedAux.framework"
-        fake_fw_dir.mkdir(parents=True, exist_ok=True)
-        with open(fake_fw_dir / "Info.plist", "wb") as fp:
-            plistlib.dump({
-                "CFBundleIdentifier": "com.example.embeddedaux",
-                "CFBundleName": "EmbeddedAux",
-                "CFBundleExecutable": "EmbeddedAux",
-                "CFBundlePackageType": "FMWK",
-                "CFBundleShortVersionString": "1.0",
-                "CFBundleVersion": "1",
-            }, fp)
+        write_plist(fake_fw_dir / "Info.plist", {
+            "CFBundleIdentifier": "com.example.embeddedaux",
+            "CFBundleName": "EmbeddedAux",
+            "CFBundleExecutable": "EmbeddedAux",
+            "CFBundlePackageType": "FMWK",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleVersion": "1",
+        })
         fake_fw_m = b20_dir / "embedded_aux.m"
         fake_fw_m.write_text(r'''
 #import <Foundation/Foundation.h>
@@ -10819,20 +10533,7 @@ int main(int argc, const char *argv[]) {
         run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b20_app_dir)], env=tool_env20)
 
         # Also build a minimal binary WITHOUT CloudKit linked to verify PTCompat* hiding & _objc_msgForward handlesURLScheme guard
-        b20_min_dir = work_dir / "Scenario20NoCloudKit"
-        b20_min_app = b20_min_dir / "MockV15Min.app"
-        b20_min_app.mkdir(parents=True, exist_ok=True)
-        with open(b20_min_app / "Info.plist", "wb") as fp:
-            plistlib.dump({
-                "CFBundleIdentifier": "app.makedie.harness.v15min",
-                "CFBundleName": "MockV15Min",
-                "CFBundleExecutable": "MockV15Min",
-                "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": "1.0",
-                "CFBundleVersion": "1",
-            }, fp)
-        b20_min_m = b20_min_dir / "mock_v15_min.m"
-        b20_min_m.write_text(r'''
+        b20_min_src = r'''
 #import <Foundation/Foundation.h>
 #import <WebKit/WebKit.h>
 #include <objc/message.h>
@@ -10864,42 +10565,33 @@ int main(int argc, const char *argv[]) {
                                     NSClassFromString(@"PTCompatCKDatabase") == Nil &&
                                     NSClassFromString(@"PTCompatUNUserNotificationCenter") == Nil);
         WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
-        NSDictionary *out = @{
+        PT_EMIT_JSON((@{
             @"noCloudCompatHidden": @(noCloudCompatHidden),
             @"wkMsgForwardSurvives": @((BOOL)(cfg != nil)),
-        };
-        NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
-        printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+        }));
     }
     return 0;
 }
-''', encoding="utf-8")
-        b20_min_bin = b20_min_app / "MockV15Min"
-        _compile_harness_binary(
+'''
+        _, _, _, _, b20_min_bin = build_probe_bundle(
+            work_dir / "Scenario20NoCloudKit",
+            "MockV15Min",
+            "app.makedie.harness.v15min",
+            playtools_fw,
             build_cache,
-            tool_env20,
-            [
-                "-fobjc-arc", "-arch", "arm64",
-                "-target", "arm64-apple-ios18.0-macabi",
-                "-isysroot", sdk_path20,
-                "-iframework", ios_sup_fw20,
-                "-F", fw_parent20,
-                "-framework", "Foundation",
-                "-framework", "WebKit",
-                "-Wl,-needed_framework,PlayTools",
-                "-Wl,-rpath,@executable_path/Frameworks",
-                f"-Wl,-rpath,{fw_parent20}",
-            ],
-            b20_min_m,
-            b20_min_bin,
+            "mock_v15_min.m",
+            b20_min_src,
+            target="arm64-apple-ios18.0-macabi",
+            frameworks=("Foundation", "WebKit"),
+            use_modules=False,
+            use_arch_arm64=True,
         )
-        run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b20_min_app)], env=tool_env20)
 
         # Unbundled binary to directly exercise PTCompatUNUserNotificationCenter fallback path (#111)
         b20_un_dir = work_dir / "Scenario20UnbundledUN"
         b20_un_dir.mkdir(parents=True, exist_ok=True)
         b20_un_m = b20_un_dir / "mock_v16_un.m"
-        b20_un_m.write_text(r'''
+        b20_un_m.write_text(inject_objc_preamble(r'''
 #import <Foundation/Foundation.h>
 #import <UserNotifications/UserNotifications.h>
 #include <stdio.h>
@@ -10960,18 +10652,16 @@ int main(int argc, const char *argv[]) {
                              authErr != nil && authErr.code == 1 &&
                              badgeWait == 0 && badgeCompleted &&
                              badgeErr != nil && badgeErr.code == 1);
-        NSDictionary *out = @{
+        PT_EMIT_JSON((@{
             @"unFallbackOK": @(unFallbackOK),
             @"authStatus": @(authStatus),
             @"authErrCode": @(authErr ? authErr.code : -1),
             @"badgeErrCode": @(badgeErr ? badgeErr.code : -1),
-        };
-        NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
-        printf("HARNESS_JSON:%.*s\n", (int)json.length, (const char *)json.bytes);
+        }));
     }
     return 0;
 }
-''', encoding="utf-8")
+'''), encoding="utf-8")
         b20_un_bin = b20_un_dir / "MockV16UnbundledUN"
         _compile_harness_binary(
             build_cache,
@@ -10994,82 +10684,63 @@ int main(int argc, const char *argv[]) {
         run_cmd(["codesign", "--force", "--sign", "-", str(b20_un_bin)], env=tool_env20)
 
         iso_root_20 = work_dir / "IsolatedHome20"
-        data_home_20 = iso_root_20 / "Library/Containers/app.makedie.harness.v15hardening/Data"
+        data_home_20, plist20_path = prepare_isolated_runtime(
+            iso_root_20,
+            "app.makedie.harness.v15hardening",
+            {"bypass": True},
+            settings_subdir="App Settings",
+        )
         (data_home_20 / "tmp").mkdir(parents=True, exist_ok=True)
         preexisting_root_link = data_home_20 / "tmp" / "preexisting_root_link"
         if preexisting_root_link.exists() or preexisting_root_link.is_symlink():
             preexisting_root_link.unlink()
         os.symlink("/", preexisting_root_link)
-        plist20_dir = iso_root_20 / "Library/Containers/app.makedie.MacOver/App Settings"
-        plist20_dir.mkdir(parents=True, exist_ok=True)
-        plist20_path = plist20_dir / "app.makedie.harness.v15hardening.plist"
-        with open(plist20_path, "wb") as fp:
-            plistlib.dump({"bypass": True}, fp)
+        assert plist20_path is not None
 
         env20 = make_env(
             data_home_20, plist20_path, work_dir / "tmp_s20", work_dir / "marker_20.txt",
             APP_SANDBOX_CONTAINER_ID="app.makedie.harness.v15hardening",
             PLAYTOOLS_SAFE_MODE="0",
         )
-        proc20 = subprocess.run([str(b20_bin)], env=env20, text=True, capture_output=True, timeout=15)
-        info20 = parse_harness_json(proc20.stdout) if proc20.returncode == 0 else {"stderr": proc20.stderr, "rc": proc20.returncode}
+        proc20, info20 = run_probe_json([str(b20_bin)], env20, timeout=15)
 
-        with open(plist20_path, "wb") as fp:
-            plistlib.dump({"bypass": True, "iosDeviceModel": "iPad16,6"}, fp)
-        proc20_gpu = subprocess.run([str(b20_bin), "--gpu-clamp-probe"], env=env20, text=True, capture_output=True, timeout=15)
-        info20_gpu = parse_harness_json(proc20_gpu.stdout) if proc20_gpu.returncode == 0 else {"stderr": proc20_gpu.stderr, "rc": proc20_gpu.returncode}
-        with open(plist20_path, "wb") as fp:
-            plistlib.dump({"bypass": True}, fp)
+        write_plist(plist20_path, {"bypass": True, "iosDeviceModel": "iPad16,6"})
+        proc20_gpu, info20_gpu = run_probe_json([str(b20_bin), "--gpu-clamp-probe"], env20, timeout=15)
+        write_plist(plist20_path, {"bypass": True})
 
         env20_dis = dict(env20)
         env20_dis["PLAYTOOLS_DISABLE_FRAMEWORK_COMPAT"] = "1"
-        proc20_dis = subprocess.run([str(b20_bin), "--disable-compat-probe"], env=env20_dis, text=True, capture_output=True, timeout=10)
-        info20_dis = parse_harness_json(proc20_dis.stdout) if proc20_dis.returncode == 0 else {"stderr": proc20_dis.stderr, "rc": proc20_dis.returncode}
+        proc20_dis, info20_dis = run_probe_json([str(b20_bin), "--disable-compat-probe"], env20_dis, timeout=10)
 
-        data_home_min = iso_root_20 / "Library/Containers/app.makedie.harness.v15min/Data"
-        data_home_min.mkdir(parents=True, exist_ok=True)
-        plist20_min = plist20_dir / "app.makedie.harness.v15min.plist"
-        with open(plist20_min, "wb") as fp:
-            plistlib.dump({"bypass": True}, fp)
+        data_home_min, plist20_min = prepare_isolated_runtime(
+            iso_root_20,
+            "app.makedie.harness.v15min",
+            {"bypass": True},
+            settings_subdir="App Settings",
+        )
+        assert plist20_min is not None
         env20_min = make_env(
             data_home_min, plist20_min, work_dir / "tmp_s20_min", work_dir / "marker_20_min.txt",
             APP_SANDBOX_CONTAINER_ID="app.makedie.harness.v15min",
             PLAYTOOLS_SAFE_MODE="0",
         )
-        proc20_min = subprocess.run([str(b20_min_bin)], env=env20_min, text=True, capture_output=True, timeout=10)
-        info20_min = parse_harness_json(proc20_min.stdout) if proc20_min.returncode == 0 else {"stderr": proc20_min.stderr, "rc": proc20_min.returncode}
-
-        proc20_un = subprocess.run([str(b20_un_bin)], env=env20, text=True, capture_output=True, timeout=10)
-        info20_un = parse_harness_json(proc20_un.stdout) if proc20_un.returncode == 0 else {"stderr": proc20_un.stderr, "rc": proc20_un.returncode}
+        proc20_min, info20_min = run_probe_json([str(b20_min_bin)], env20_min, timeout=10)
+        proc20_un, info20_un = run_probe_json([str(b20_un_bin)], env20, timeout=10)
 
         checks20 = [
             proc20.returncode == 0,
-            info20.get("nsBundleOK") is True,
-            info20.get("cfBundleOK") is True,
-            info20.get("initSvOK") is True,
-            info20.get("initHideOK") is True,
-            info20.get("wkIsolationOK") is True,
-            info20.get("ckSubOK") is True,
-            info20.get("hkExecOK") is True,
-            info20.get("neTunnelOK") is True,
-            info20.get("kvsStealthOK") is True,
-            info20.get("suspendOK") is True,
-            info20.get("dlsymInterposeOK") is True,
-            info20.get("getattrlistOK") is True,
-            info20.get("symlinkEscapeOK") is True,
-            info20.get("unCompatOK") is True,
-            info20.get("kvsSelectorsOK") is True,
-            info20.get("hiddenClassesOK") is True,
-            info20.get("dladdrDyldParityOK") is True,
-            info20.get("userNameHiddenOK") is True,
+            *assert_true_keys(info20, [
+                "nsBundleOK", "cfBundleOK", "initSvOK", "initHideOK", "wkIsolationOK",
+                "ckSubOK", "hkExecOK", "neTunnelOK", "kvsStealthOK", "suspendOK",
+                "dlsymInterposeOK", "getattrlistOK", "symlinkEscapeOK", "unCompatOK",
+                "kvsSelectorsOK", "hiddenClassesOK", "dladdrDyldParityOK", "userNameHiddenOK",
+            ]),
             proc20_gpu.returncode == 0,
             info20_gpu.get("gpuIdentityOK") is True,
             proc20_dis.returncode == 0,
-            info20_dis.get("skCanPayDisabledCompat") is True,
-            info20_dis.get("hiddenCompatClsNil") is True,
+            *assert_true_keys(info20_dis, ["skCanPayDisabledCompat", "hiddenCompatClsNil"]),
             proc20_min.returncode == 0,
-            info20_min.get("noCloudCompatHidden") is True,
-            info20_min.get("wkMsgForwardSurvives") is True,
+            *assert_true_keys(info20_min, ["noCloudCompatHidden", "wkMsgForwardSurvives"]),
             proc20_un.returncode == 0,
             info20_un.get("unFallbackOK") is True,
         ]
