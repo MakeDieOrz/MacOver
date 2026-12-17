@@ -67,7 +67,28 @@ struct MCHostPreflightAndToolchainTests {
         #expect(report.debuggingRestrictionsDisabled)
         #expect(report.amfiPolicy == .escalatorReady)
         #expect(report.bundle?.version == "2.19.0")
+        #expect(report.vphoneRootSameAPFSVolume)
         #expect(executor.invocations.first?.arguments == ["host", "preflight"])
+
+        let noBundleToolchain = MCVPhoneToolchainManager(
+            config: MCVPhoneToolchainConfig(
+                runtimeRootURL: workspace.runtimeRootURL,
+                vphoneRootURL: workspace.vphoneRootURL,
+                explicitBundleURL: nil
+            ),
+            environment: [:],
+            homeDirectory: workspace.rootURL.appendingPathComponent("empty-home", isDirectory: true),
+            systemLaunchpadBundlesDirectory: workspace.rootURL.appendingPathComponent("empty-sys", isDirectory: true)
+        )
+        let noBundleService = MCHostPreflightService(
+            toolchain: noBundleToolchain,
+            executor: executor,
+            probe: probe,
+            autoDetectLaunchpad: false
+        )
+        let noBundleReport = await noBundleService.check(runCLIPreflight: false)
+        #expect(noBundleReport.bundle == nil)
+        #expect(!noBundleReport.vphoneRootSameAPFSVolume)
 
         let nestedReport = MCHostPreflightService.evaluatePreflight(
             MCHostPreflightService.MCHostPreflightInput(

@@ -20,6 +20,7 @@ struct AppSettingsDataTests {
         #expect(original.playChain)
         #expect(original.networkBlockMock200)
         #expect(!original.enableNetworkRules)
+        #expect(!original.mitmAllowLoopbackMapRemote)
         #expect(!original.strictEmulationMode)
         #expect(original.strictViewportOrientation == .landscape)
         #expect(original.strictViewportScaleMode == .fitScreen)
@@ -28,6 +29,7 @@ struct AppSettingsDataTests {
         original.sensitivity = 72.5
         original.customScaler = 1.5
         original.enableNetworkRules = true
+        original.mitmAllowLoopbackMapRemote = true
         original.blockedURLPatterns = ["ads.example.com", "@@cdn.example.com"]
         original.strictEmulationMode = true
         original.strictViewportOrientation = .portrait
@@ -46,6 +48,12 @@ struct AppSettingsDataTests {
         let jsonData = try JSONEncoder().encode(original)
         let decodedJSON = try JSONDecoder().decode(AppSettingsData.self, from: jsonData)
         #expect(decodedJSON == original)
+
+        var copied = AppSettingsData()
+        copied.copyNetworkConfig(from: original)
+        #expect(copied.mitmAllowLoopbackMapRemote)
+        copied.resetNetworkConfig()
+        #expect(!copied.mitmAllowLoopbackMapRemote)
     }
 
     @Test

@@ -2228,7 +2228,9 @@ struct ArchitectureAndHostTests {
                         "preferences.updates.unsignedDisabledNote",
                         "settings.mcp.exportPluginMissing",
                         "settings.mcp.skillsMissing",
-                        "runtime.preflight.title"
+                        "runtime.preflight.title",
+                        "containers.action.detail",
+                        "containers.create.image"
                     ]
                 for requiredKey in requiredEnumKeys {
                     let entry = strings[requiredKey] as? [String: Any]
@@ -2398,14 +2400,43 @@ struct ArchitectureAndHostTests {
 
         let alphaUpdater = UpdaterViewModel(
             startUpdater: false,
-            infoDictionary: ["CFBundleShortVersionString": "1.3.0-alpha1", "SUPublicEDKey": configuredKey],
+            infoDictionary: [
+                "CFBundleShortVersionString": "1.3.0-alpha1",
+                "SUPublicEDKey": configuredKey,
+                "SUFeedURL": feedURL
+            ],
             userDefaults: channelDefaults
         )
         #expect(alphaUpdater.releaseChannel == .prerelease)
         #expect(alphaUpdater.currentSparkleAllowedChannels() == ["prerelease"])
+        #expect(alphaUpdater.currentSparkleFeedURLString() == feedURL)
 
+        alphaUpdater.armSparkleCacheBuster(timestamp: 123_456)
+        #expect(alphaUpdater.currentSparkleFeedURLString() == "\(feedURL)?t=123456")
+        alphaUpdater.armSparkleCacheBuster(timestamp: 789_012)
+        #expect(alphaUpdater.currentSparkleFeedURLString() == "\(feedURL)?t=789012")
+
+        let sampleRelease = GitHubReleaseInfo(
+            tagName: "v1.3.0-rc2",
+            version: "1.3.0-rc2",
+            title: "v1.3.0-rc2",
+            body: "",
+            htmlURL: try #require(URL(string: "https://github.com/MakeDieOrz/MacOver/releases/tag/v1.3.0-rc2")),
+            dmgDownloadURL: nil,
+            publishedAt: nil,
+            isPrerelease: true,
+            isDraft: false
+        )
+        alphaUpdater.availableGitHubRelease = sampleRelease
+        alphaUpdater.skipCurrentGitHubRelease()
+        #expect(alphaUpdater.availableGitHubRelease == nil)
+        #expect(channelDefaults.string(forKey: "skippedGitHubReleaseTag") == "v1.3.0-rc2")
+
+        alphaUpdater.availableGitHubRelease = sampleRelease
         alphaUpdater.releaseChannel = .stable
         #expect(alphaUpdater.currentSparkleAllowedChannels().isEmpty)
+        #expect(alphaUpdater.availableGitHubRelease == nil)
+        #expect(channelDefaults.string(forKey: "skippedGitHubReleaseTag") == nil)
 
         let persistedUpdater = UpdaterViewModel(
             startUpdater: false,

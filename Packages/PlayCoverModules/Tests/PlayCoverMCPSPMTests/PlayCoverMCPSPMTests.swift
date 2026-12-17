@@ -1612,7 +1612,8 @@ struct PlayCoverMCPSPMTests {
             knownKeys: allKnown
         ) == nil)
         for blockedKey in ["bypass", "enableCustomCertificates", "hideProxyFromApp",
-                           "interceptInlineSyscalls", "enableAutomationBridge", "networkRewriteRules"] {
+                           "interceptInlineSyscalls", "enableAutomationBridge", "networkRewriteRules",
+                           "mitmAllowLoopbackMapRemote"] {
             let sampleVal: MCPJSONValue = blockedKey == "networkRewriteRules" ? .array([]) : .bool(true)
             #expect(
                 MCPSettingsPatchPolicy.validate(patch: [blockedKey: sampleVal], knownKeys: allKnown) != nil,
@@ -2407,6 +2408,15 @@ struct PlayCoverMCPSPMTests {
         #expect(MCPCLICommandExecutor.validateHostPaths(in: ["bundle", "use", "~"]) != nil)
         #expect(MCPCLICommandExecutor.validateHostPaths(in: ["bundle", "use", ".."]) != nil)
         #expect(MCPCLICommandExecutor.validateHostPaths(in: ["bundle", "use", "26.1.0"]) == nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: [
+            "bundle", "use", "/tmp/Evil.bundle"
+        ]) != nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: [
+            "bundle", "use", "~/Library/Application Support/vphone-launchpad/bundles/VPhone.bundle"
+        ]) == nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: [
+            "bundle", "use", "/Library/Application Support/vphone-launchpad/Bundles/VPhone.bundle"
+        ]) == nil)
         #expect(MCPCLICommandExecutor.validateHostPaths(in: ["cp", "--", "~/.ssh/id_rsa"]) != nil)
         #expect(MCPCLICommandExecutor.validateHostPaths(in: [
             "app", "install", "myctr", "-evil/../../etc/passwd"

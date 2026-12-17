@@ -67,16 +67,16 @@ struct StudioUITests {
     func uiPreferencesDefaultAndPersistThroughDependencies() throws {
         let fixture = try StudioFixture()
         defer { fixture.cleanup() }
-        #expect(fixture.deps.uiPreferences.showPlannedModules)
+        #expect(!fixture.deps.uiPreferences.showPlannedModules)
         #expect(!fixture.deps.uiPreferences.hideDockWhenIdle)
         #expect(fixture.defaults.object(forKey: UIPreferences.showPlannedModulesKey) == nil)
 
-        fixture.deps.uiPreferences.showPlannedModules = false
+        fixture.deps.uiPreferences.showPlannedModules = true
         fixture.deps.uiPreferences.hideDockWhenIdle = true
         let reloaded = PlayCoverDependencies(
             userDefaults: fixture.defaults, loadInitialData: false, configureDiagnostics: false
         )
-        #expect(!reloaded.uiPreferences.showPlannedModules)
+        #expect(reloaded.uiPreferences.showPlannedModules)
         #expect(reloaded.uiPreferences.hideDockWhenIdle)
     }
 

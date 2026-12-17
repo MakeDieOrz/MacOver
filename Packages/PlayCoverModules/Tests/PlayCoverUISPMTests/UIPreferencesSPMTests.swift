@@ -17,7 +17,7 @@ struct UIPreferencesSPMTests {
         let (defaults, suiteName) = try makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let preferences = UIPreferences(userDefaults: defaults)
-        #expect(preferences.showPlannedModules)
+        #expect(!preferences.showPlannedModules)
         #expect(!preferences.hideDockWhenIdle)
         #expect(defaults.object(forKey: UIPreferences.showPlannedModulesKey) == nil)
         #expect(defaults.object(forKey: UIPreferences.hideDockWhenIdleKey) == nil)
@@ -28,9 +28,9 @@ struct UIPreferencesSPMTests {
         let (defaults, suiteName) = try makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let preferences = UIPreferences(userDefaults: defaults)
-        preferences.showPlannedModules = false
+        preferences.showPlannedModules = true
         preferences.hideDockWhenIdle = true
-        #expect(!UIPreferences(userDefaults: defaults).showPlannedModules)
+        #expect(UIPreferences(userDefaults: defaults).showPlannedModules)
         #expect(UIPreferences(userDefaults: defaults).hideDockWhenIdle)
     }
 }
