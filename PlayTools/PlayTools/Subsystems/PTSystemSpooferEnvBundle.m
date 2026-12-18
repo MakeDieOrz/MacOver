@@ -1127,6 +1127,99 @@ BOOL pt_cstr_contains_macos_pref_leak(const char *s) {
             strcasestr(s, "MacOver") != NULL);
 }
 
+static os_unfair_lock s_app_pref_override_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableSet<NSString *> *s_app_pref_override_keys = nil;
+static _Atomic uint32_t s_app_pref_override_count = 0U;
+
+static BOOL pt_pref_value_leaks_host_user_depth(id val, int depth) {
+    if (val == nil || depth > 3) {
+        return NO;
+    }
+    if ([val isKindOfClass:[NSString class]]) {
+        return pt_cstr_contains_macos_pref_leak([(NSString *)val UTF8String]);
+    }
+    if ([val isKindOfClass:[NSURL class]]) {
+        NSString *p = [(NSURL *)val path];
+        return (p != nil && pt_cstr_contains_macos_pref_leak([p UTF8String]));
+    }
+    if ([val isKindOfClass:[NSArray class]]) {
+        for (id elem in (NSArray *)val) {
+            if (pt_pref_value_leaks_host_user_depth(elem, depth + 1)) {
+                return YES;
+            }
+        }
+        return NO;
+    }
+    if ([val isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = (NSDictionary *)val;
+        for (id k in d) {
+            if (pt_pref_value_leaks_host_user_depth(k, depth + 1) ||
+                pt_pref_value_leaks_host_user_depth(d[k], depth + 1)) {
+                return YES;
+            }
+        }
+        return NO;
+    }
+    return NO;
+}
+
+__attribute__((visibility("hidden")))
+BOOL pt_pref_value_leaks_host_user(id val) {
+    return pt_pref_value_leaks_host_user_depth(val, 0);
+}
+
+__attribute__((visibility("hidden")))
+void pt_note_app_written_pref_key(NSString *key, id value) {
+    if (![key isKindOfClass:[NSString class]] || key.length == 0 ||
+        [key isEqualToString:@"playtoolsKeymappingDisabledAt"]) {
+        return;
+    }
+    const char *ckey = [key UTF8String];
+    BOOL keyHidden = (ckey != NULL && pt_is_hidden_macos_pref_key(ckey));
+    if (!keyHidden && !pt_pref_value_leaks_host_user(value)) {
+        return;
+    }
+    os_unfair_lock_lock(&s_app_pref_override_lock);
+    if (s_app_pref_override_keys == nil) {
+        s_app_pref_override_keys = [[NSMutableSet alloc] init];
+    }
+    if (s_app_pref_override_keys.count < 4096U) {
+        [s_app_pref_override_keys addObject:[key copy]];
+        atomic_store_explicit(&s_app_pref_override_count,
+                              (uint32_t)s_app_pref_override_keys.count,
+                              memory_order_release);
+    }
+    os_unfair_lock_unlock(&s_app_pref_override_lock);
+}
+
+__attribute__((visibility("hidden")))
+void pt_remove_app_written_pref_key(NSString *key) {
+    if (![key isKindOfClass:[NSString class]] || key.length == 0 ||
+        atomic_load_explicit(&s_app_pref_override_count, memory_order_acquire) == 0U) {
+        return;
+    }
+    os_unfair_lock_lock(&s_app_pref_override_lock);
+    if (s_app_pref_override_keys != nil && [s_app_pref_override_keys containsObject:key]) {
+        [s_app_pref_override_keys removeObject:key];
+        atomic_store_explicit(&s_app_pref_override_count,
+                              (uint32_t)s_app_pref_override_keys.count,
+                              memory_order_release);
+    }
+    os_unfair_lock_unlock(&s_app_pref_override_lock);
+}
+
+__attribute__((visibility("hidden")))
+BOOL pt_is_app_written_pref_key(NSString *key) {
+    if (![key isKindOfClass:[NSString class]] || key.length == 0 ||
+        atomic_load_explicit(&s_app_pref_override_count, memory_order_acquire) == 0U) {
+        return NO;
+    }
+    os_unfair_lock_lock(&s_app_pref_override_lock);
+    BOOL found = (s_app_pref_override_keys != nil && [s_app_pref_override_keys containsObject:key]);
+    os_unfair_lock_unlock(&s_app_pref_override_lock);
+    return found;
+}
+
 static id pt_sanitize_pref_obj_if_changed(id val, int depth, BOOL *outChanged) {
     if (outChanged != NULL) {
         *outChanged = NO;
@@ -1174,6 +1267,9 @@ static id pt_sanitize_pref_obj_if_changed(id val, int depth, BOOL *outChanged) {
         NSDictionary *d = (NSDictionary *)val;
         NSMutableDictionary *out = nil;
         for (id k in d) {
+            if ([k isKindOfClass:[NSString class]] && pt_is_app_written_pref_key((NSString *)k)) {
+                continue;
+            }
             BOOL dropKey = NO;
             if ([k isKindOfClass:[NSString class]]) {
                 const char *kc = [(NSString *)k UTF8String];
@@ -1471,11 +1567,15 @@ static CFArrayRef pt_filter_cfarray_lazy(CFAllocatorRef allocator,
 }
 
 static BOOL pt_is_hidden_cfpref_key(CFStringRef key) {
+    if (key == NULL || CFGetTypeID(key) != CFStringGetTypeID()) {
+        return NO;
+    }
+    if (pt_is_app_written_pref_key((__bridge NSString *)key)) {
+        return NO;
+    }
     char kbuf[256];
     const char *kstr = NULL;
-    return (key != NULL &&
-            CFGetTypeID(key) == CFStringGetTypeID() &&
-            pt_cfstr_to_cstr(key, kbuf, sizeof(kbuf), &kstr) &&
+    return (pt_cfstr_to_cstr(key, kbuf, sizeof(kbuf), &kstr) &&
             pt_is_hidden_macos_pref_key(kstr));
 }
 
@@ -1513,7 +1613,8 @@ static CFPropertyListRef pt_CFPreferencesCopyAppValue(CFStringRef key, CFStringR
     }
     PT_CFPREF_WITH_APP_ID_RET(is_app_caller, applicationID, CFPropertyListRef, val,
                               CFPreferencesCopyAppValue(key, effAppID));
-    if (val != NULL && should_filter) {
+    if (val != NULL && should_filter &&
+        !(CFGetTypeID(key) == CFStringGetTypeID() && pt_is_app_written_pref_key((__bridge NSString *)key))) {
         return pt_sanitize_cfpref_value_retained(val, 0);
     }
     return val;
@@ -1533,7 +1634,8 @@ static CFPropertyListRef pt_CFPreferencesCopyValue(CFStringRef key,
     }
     PT_CFPREF_WITH_APP_ID_RET(is_app_caller, applicationID, CFPropertyListRef, val,
                               CFPreferencesCopyValue(key, effAppID, userName, hostName));
-    if (val != NULL && should_filter) {
+    if (val != NULL && should_filter &&
+        !(CFGetTypeID(key) == CFStringGetTypeID() && pt_is_app_written_pref_key((__bridge NSString *)key))) {
         return pt_sanitize_cfpref_value_retained(val, 0);
     }
     return val;
@@ -1609,6 +1711,13 @@ static void pt_CFPreferencesSetValue(CFStringRef key,
         return;
     }
     BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    if (is_app_caller && pt_is_bypass_enabled() && CFGetTypeID(key) == CFStringGetTypeID()) {
+        if (value == NULL) {
+            pt_remove_app_written_pref_key((__bridge NSString *)key);
+        } else {
+            pt_note_app_written_pref_key((__bridge NSString *)key, (__bridge id)value);
+        }
+    }
     PT_CFPREF_WITH_APP_ID_VOID(is_app_caller, applicationID,
                                CFPreferencesSetValue(key, value, effAppID, userName, hostName));
 }
@@ -1620,6 +1729,13 @@ static void pt_CFPreferencesSetAppValue(CFStringRef key,
         return;
     }
     BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    if (is_app_caller && pt_is_bypass_enabled() && CFGetTypeID(key) == CFStringGetTypeID()) {
+        if (value == NULL) {
+            pt_remove_app_written_pref_key((__bridge NSString *)key);
+        } else {
+            pt_note_app_written_pref_key((__bridge NSString *)key, (__bridge id)value);
+        }
+    }
     PT_CFPREF_WITH_APP_ID_VOID(is_app_caller, applicationID,
                                CFPreferencesSetAppValue(key, value, effAppID));
 }
@@ -1633,6 +1749,24 @@ static void pt_CFPreferencesSetMultiple(CFDictionaryRef keysToSet,
         return;
     }
     BOOL is_app_caller = !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    if (is_app_caller && pt_is_bypass_enabled()) {
+        if (keysToSet != NULL && CFGetTypeID(keysToSet) == CFDictionaryGetTypeID()) {
+            NSDictionary *setDict = (__bridge NSDictionary *)keysToSet;
+            for (id k in setDict) {
+                if ([k isKindOfClass:[NSString class]]) {
+                    pt_note_app_written_pref_key((NSString *)k, setDict[k]);
+                }
+            }
+        }
+        if (keysToRemove != NULL && CFGetTypeID(keysToRemove) == CFArrayGetTypeID()) {
+            NSArray *remArr = (__bridge NSArray *)keysToRemove;
+            for (id k in remArr) {
+                if ([k isKindOfClass:[NSString class]]) {
+                    pt_remove_app_written_pref_key((NSString *)k);
+                }
+            }
+        }
+    }
     PT_CFPREF_WITH_APP_ID_VOID(is_app_caller, applicationID,
                                CFPreferencesSetMultiple(keysToSet, keysToRemove, effAppID, userName, hostName));
 }

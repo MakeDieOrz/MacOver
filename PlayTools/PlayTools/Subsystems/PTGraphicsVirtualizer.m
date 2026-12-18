@@ -1879,7 +1879,7 @@ static dispatch_queue_t ps_mtl_cache_io_queue(void) {
     static dispatch_queue_t s_q = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        s_q = dispatch_queue_create("app.makedie.PlayTools.metallibCacheIO", DISPATCH_QUEUE_SERIAL);
+        s_q = dispatch_queue_create(NULL, DISPATCH_QUEUE_SERIAL);
     });
     return s_q;
 }
@@ -3302,22 +3302,24 @@ PS_MTL_DEV_CAP_HOOK(uint32_t, pm_ps_mtl_peerIndex, "peerIndex", PT_MTL_SLOT_PEER
 PS_MTL_DEV_CAP_HOOK(uint32_t, pm_ps_mtl_peerCount, "peerCount", PT_MTL_SLOT_PEER_COUNT, YES, 0U, 0U)
 
 static uint64_t pt_spoofed_mtl_registry_id(void) {
-    const char *model = pt_get_device_model_cstr();
-    uint64_t h = 14695981039346656037ULL;
-    if (model != NULL) {
-        for (const unsigned char *p = (const unsigned char *)model; *p != '\0'; p++) {
-            h ^= (uint64_t)(*p);
-            h *= 1099511628211ULL;
+    static uint64_t s_spoofed_rid = 0ULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        uint64_t rid = 0x100000180ULL + (uint64_t)arc4random_uniform(0x1E00U);
+        uint64_t real_rid = pt_get_real_agx_registry_id();
+        if (real_rid != 0ULL && rid == real_rid) {
+            rid ^= 0x10ULL;
         }
-    }
-    return 0x100000000ULL | (h & 0xFFFFFULL) | 1ULL;
+        s_spoofed_rid = rid;
+    });
+    return s_spoofed_rid;
 }
 
 __attribute__((visibility("hidden"))) uint64_t pt_get_spoofed_mtl_registry_id(void) {
     return pt_spoofed_mtl_registry_id();
 }
 
-PS_MTL_DEV_CAP_HOOK(uint64_t, pm_ps_mtl_registryID, "registryID", PT_MTL_SLOT_REGISTRY_ID, YES, pt_spoofed_mtl_registry_id(), 0x100000001ULL)
+PS_MTL_DEV_CAP_HOOK(uint64_t, pm_ps_mtl_registryID, "registryID", PT_MTL_SLOT_REGISTRY_ID, YES, pt_spoofed_mtl_registry_id(), pt_spoofed_mtl_registry_id())
 PS_MTL_DEV_CAP_HOOK(BOOL, pm_ps_mtl_supportsRaytracing, "supportsRaytracing", PT_MTL_SLOT_SUPPORTS_RT, PS_MTL_COND_FAM_LT(1007), NO, NO)
 PS_MTL_DEV_CAP_HOOK(BOOL, pm_ps_mtl_supportsRaytracingFromRender, "supportsRaytracingFromRender", PT_MTL_SLOT_SUPPORTS_RT_RENDER, PS_MTL_COND_FAM_LT(1007), NO, NO)
 PS_MTL_DEV_CAP_HOOK(BOOL, pm_ps_mtl_supportsPrimitiveMotionBlur, "supportsPrimitiveMotionBlur", PT_MTL_SLOT_SUPPORTS_MOTION_BLUR, PS_MTL_COND_FAM_LT(1007), NO, NO)

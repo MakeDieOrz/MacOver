@@ -26,9 +26,6 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
     private static let terminationWatchdog = PTTerminationWatchdogController {
         Darwin._exit(0)
     }
-    private static let willBeginTerminationNotification = Notification.Name(
-        "PTApplicationWillBeginTerminationNotification"
-    )
     private static let terminationHookState = Mutex(AKTerminationHookState())
 
     private var isApplyingProgrammaticGeometry = false
@@ -437,25 +434,42 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
         installDelegateShouldTerminateHookIfNeeded()
     }
 
-    private static func registerSwizzledIMP(_ hookIMP: IMP, originalIMP: IMP) {
+    private static func resolvePlaySettingsClass() -> AnyClass? {
         let candidateNames = [
             "PlaySettings",
             "_TtC9PlayTools12PlaySettings",
             "PlayTools.PlaySettings"
         ]
-        let selector = NSSelectorFromString("pm_registerSwizzledIMP:originalIMP:")
         for name in candidateNames {
-            guard let cls = NSClassFromString(name),
-                  let method = class_getClassMethod(cls, selector) else {
-                continue
+            if let cls = NSClassFromString(name) {
+                return cls
             }
-            typealias RegisterFn = @convention(c) (AnyClass, Selector, UInt, UInt) -> Void
-            let fn = unsafeBitCast(method_getImplementation(method), to: RegisterFn.self)
-            let hookAddr = UInt(bitPattern: UnsafeRawPointer(hookIMP))
-            let origAddr = UInt(bitPattern: UnsafeRawPointer(originalIMP))
-            fn(cls, selector, hookAddr, origAddr)
+        }
+        return nil
+    }
+
+    private static func registerSwizzledIMP(_ hookIMP: IMP, originalIMP: IMP) {
+        let selector = NSSelectorFromString("pm_registerSwizzledIMP:originalIMP:")
+        guard let cls = resolvePlaySettingsClass(),
+              let method = class_getClassMethod(cls, selector) else {
             return
         }
+        typealias RegisterFn = @convention(c) (AnyClass, Selector, UInt, UInt) -> Void
+        let fn = unsafeBitCast(method_getImplementation(method), to: RegisterFn.self)
+        let hookAddr = UInt(bitPattern: UnsafeRawPointer(hookIMP))
+        let origAddr = UInt(bitPattern: UnsafeRawPointer(originalIMP))
+        fn(cls, selector, hookAddr, origAddr)
+    }
+
+    private static func notifyGracefulTermination() {
+        let selector = NSSelectorFromString("pm_markGracefulTermination")
+        guard let cls = resolvePlaySettingsClass(),
+              let method = class_getClassMethod(cls, selector) else {
+            return
+        }
+        typealias MarkFn = @convention(c) (AnyClass, Selector) -> Void
+        let fn = unsafeBitCast(method_getImplementation(method), to: MarkFn.self)
+        fn(cls, selector)
     }
 
     @MainActor
@@ -510,7 +524,7 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
             if rawReply == NSApplication.TerminateReply.terminateCancel.rawValue {
                 AKPlugin.terminationWatchdog.cancel()
             } else {
-                NotificationCenter.default.post(name: AKPlugin.willBeginTerminationNotification, object: sender)
+                AKPlugin.notifyGracefulTermination()
                 _ = AKPlugin.terminationWatchdog.arm()
             }
             return rawReply
@@ -528,10 +542,7 @@ final class AKPlugin: NSObject, Plugin, @unchecked Sendable {
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 Self.installTerminationWatchdogHooksIfNeeded()
-                NotificationCenter.default.post(
-                    name: Self.willBeginTerminationNotification,
-                    object: NSApplication.shared
-                )
+                Self.notifyGracefulTermination()
                 _ = Self.terminationWatchdog.arm()
                 NSApplication.shared.terminate(nil)
             }

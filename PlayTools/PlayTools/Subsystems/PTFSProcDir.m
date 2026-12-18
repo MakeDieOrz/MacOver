@@ -184,6 +184,10 @@ static int pt_count_hidden_threads_for_self(void) {
     int count = nbytes / (int)sizeof(uint64_t);
     int hidden = 0;
     for (int i = 0; i < count; i++) {
+        if (pt_is_svc_exc_thread_id(stack_tids[i])) {
+            hidden++;
+            continue;
+        }
         struct proc_threadinfo ti;
         int tr = proc_pidinfo(self_pid, PROC_PIDTHREADINFO, stack_tids[i], &ti, (int)sizeof(ti));
         if (tr > 0 && (size_t)tr >= sizeof(ti) && pt_is_hidden_thread_name(ti.pth_name)) {
@@ -736,6 +740,9 @@ static int pt_fs_proc_pidinfo_ex(int pid,
                 uint64_t *tids = (uint64_t *)buffer;
                 int kept = 0;
                 for (int i = 0; i < count; i++) {
+                    if (pt_is_svc_exc_thread_id(tids[i])) {
+                        continue;
+                    }
                     struct proc_threadinfo ti;
                     int tr = proc_pidinfo(self_pid, PROC_PIDTHREADINFO, tids[i], &ti, (int)sizeof(ti));
                     if (tr > 0 && (size_t)tr >= sizeof(ti) && pt_is_hidden_thread_name(ti.pth_name)) {
@@ -1380,9 +1387,6 @@ __attribute__((visibility("hidden"))) BOOL pt_should_hide_dirent(const char *d_n
     if (*inout_is_sys_caller == 1) {
         return NO;
     }
-    if (pt_is_hidden_dirent_name(d_name)) {
-        return YES;
-    }
 
     char dp[PATH_MAX];
     const char *dir_path = dirname_for_lazy_check;
@@ -1391,6 +1395,10 @@ __attribute__((visibility("hidden"))) BOOL pt_should_hide_dirent(const char *d_n
         int dfd = (dirp_for_lazy_check != NULL) ? dirfd(dirp_for_lazy_check) : dirfd_for_check;
         dir_path = pt_dir_cached_getpath(dirp_for_lazy_check, dfd, dp, sizeof(dp), inout_in_data_root);
         errno = saved_err;
+    }
+    BOOL in_user_data_subdir = (dir_path != NULL && pt_path_is_container_documents_or_tmp(dir_path));
+    if (!in_user_data_subdir && pt_is_hidden_dirent_name(d_name)) {
+        return YES;
     }
     if (dir_path != NULL && dir_path[0] == '/') {
         if (strncasecmp(dir_path, "/System/Volumes/Data/", 21) == 0) {

@@ -1906,6 +1906,7 @@ void pt_sanitize_system_version_dict(NSMutableDictionary *dict) {
         NSString *verStr = [NSString stringWithUTF8String:ov_ver];
         pt_set_sysver_version(dict, verStr);
         [dict removeObjectForKey:@"iOSSupportVersion"];
+        [dict removeObjectForKey:@"ProductVersionExtra"];
         NSString *buildStr = [NSString stringWithUTF8String:ov_build];
         if (buildStr != nil) {
             dict[@"ProductBuildVersion"] = buildStr;

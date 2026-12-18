@@ -96,7 +96,7 @@ static NSString *ps_wk_geo_channel_nonce(void) {
     "      }\n"
 
 #define PT_JS_COMPAT13_STRIP_BODY(G, OBJ, WRAPPED, TARGETS, MARK_FN) \
-    "            const _gDel = ['WeakRef','FinalizationRegistry','BigInt','BigInt64Array','BigUint64Array','AggregateError','structuredClone','Float16Array','Iterator','WebGL2RenderingContext'];\n" \
+    "            const _gDel = ['WeakRef','FinalizationRegistry','BigInt','BigInt64Array','BigUint64Array','AggregateError','structuredClone','Float16Array','Iterator','WebGL2RenderingContext','Temporal','DisposableStack','AsyncDisposableStack','SuppressedError','GPU','GPUAdapter','GPUAdapterInfo','GPUBuffer','GPUDevice','GPUCanvasContext'];\n" \
     "            for (let _gi = 0; _gi < _gDel.length; _gi++) delete " G "[_gDel[_gi]];\n" \
     "            const _pDel = [\n" \
     "              [" G ".Promise, ['any','withResolvers','try']],\n" \
@@ -136,12 +136,18 @@ static NSString *ps_wk_geo_channel_nonce(void) {
     "                if (typeof _OrigE === 'function' && !" WRAPPED ".has(_OrigE)) {\n" \
     "                  const _WrappedE = new _OrigErrProxy(_OrigE, {\n" \
     "                    apply(target, thisArg, args) {\n" \
-    "                      const a = (args && args.length > 0) ? [args[0]] : [];\n" \
-    "                      return a.length ? target(a[0]) : target();\n" \
+    "                      const hasCause = args && args.length >= 2 && args[1] !== null && typeof args[1] === 'object' && ('cause' in args[1]);\n" \
+    "                      if (hasCause) { return args[0] === undefined ? target() : target(args[0]); }\n" \
+    "                      return (" G ".Reflect && " G ".Reflect.apply) ? " G ".Reflect.apply(target, thisArg, args || []) : target.apply(thisArg, args || []);\n" \
     "                    },\n" \
     "                    construct(target, args, newTarget) {\n" \
-    "                      const a = (args && args.length > 0) ? [args[0]] : [];\n" \
-    "                      return (" G ".Reflect && " G ".Reflect.construct) ? " G ".Reflect.construct(target, a, newTarget) : (a.length ? new target(a[0]) : new target());\n" \
+    "                      const hasCause = args && args.length >= 2 && args[1] !== null && typeof args[1] === 'object' && ('cause' in args[1]);\n" \
+    "                      const a = hasCause ? [args[0]] : (args || []);\n" \
+    "                      if (" G ".Reflect && " G ".Reflect.construct) { return " G ".Reflect.construct(target, a, newTarget); }\n" \
+    "                      if (a.length === 0) return new target();\n" \
+    "                      if (a.length === 1) return new target(a[0]);\n" \
+    "                      if (a.length === 2) return new target(a[0], a[1]);\n" \
+    "                      return new target(a[0], a[1], a[2]);\n" \
     "                    }\n" \
     "                  });\n" \
     "                  try { if (" TARGETS ") " TARGETS ".set(_WrappedE, _OrigE); } catch (_) {}\n" \

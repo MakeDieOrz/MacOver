@@ -2036,6 +2036,36 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_runtime_artifact_name_cs
             return true;
         }
     }
+    if (strncasecmp(name, ".com.apple.ubiquity.kvs.", 24) == 0) {
+        size_t len = strlen(name);
+        if (len >= 29U && strcasecmp(name + len - 6U, ".plist") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool pt_path_has_dir_segment_before(const char *path, const char *limit, const char *dir, size_t dir_len) {
+    if (path == NULL || limit == NULL || dir == NULL) {
+        return false;
+    }
+    const char *cursor = path;
+    while (cursor < limit) {
+        while (cursor < limit && *cursor == '/') {
+            cursor++;
+        }
+        if (cursor >= limit) {
+            break;
+        }
+        const char *seg_end = cursor;
+        while (seg_end < limit && *seg_end != '/') {
+            seg_end++;
+        }
+        if ((size_t)(seg_end - cursor) == dir_len && strncasecmp(cursor, dir, dir_len) == 0) {
+            return true;
+        }
+        cursor = seg_end;
+    }
     return false;
 }
 
@@ -2061,6 +2091,19 @@ __attribute__((visibility("hidden"))) bool pt_path_has_hidden_runtime_artifact_c
             memcpy(comp, p, len);
             comp[len] = '\0';
             if (pt_is_hidden_runtime_artifact_name_cstr(comp)) {
+                if (pt_path_has_dir_segment_before(path, p, "Documents", 9U)) {
+                    p = end;
+                    continue;
+                }
+                if (pt_path_has_dir_segment_before(path, p, "tmp", 3U)) {
+                    bool is_tmp_log = (strcasecmp(comp, "toucher.log") == 0) ||
+                                      (len >= 14U && strncasecmp(comp, "PlayTools-", 10U) == 0 &&
+                                       strcasecmp(comp + len - 4U, ".log") == 0);
+                    if (!is_tmp_log) {
+                        p = end;
+                        continue;
+                    }
+                }
                 return true;
             }
         }

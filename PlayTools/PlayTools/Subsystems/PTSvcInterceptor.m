@@ -158,8 +158,14 @@ static size_t s_registered_pc_cap = 0;
 static _Atomic(const pt_svc_pc_snapshot_t *) s_svc_active_snapshot = NULL;
 
 static _Atomic mach_port_t s_svc_exc_port = MACH_PORT_NULL;
+static _Atomic uint64_t s_svc_exc_tid = 0ULL;
 static pthread_t s_svc_exc_thread;
 static dispatch_queue_t s_svc_worker_queue = nil;
+
+__attribute__((visibility("hidden"))) BOOL pt_is_svc_exc_thread_id(uint64_t tid) {
+    uint64_t exc_tid = atomic_load_explicit(&s_svc_exc_tid, memory_order_acquire);
+    return (exc_tid != 0ULL && tid == exc_tid) ? YES : NO;
+}
 static ipc_info_port_t s_svc_exc_iip = {0, 0};
 static _Atomic bool s_svc_exc_iip_valid = false;
 
@@ -2425,7 +2431,10 @@ static void pt_svc_worker_func(void *ctx) {
 
 static void *pt_svc_exc_server_thread(void *arg) {
     (void)arg;
-    pthread_setname_np("app.makedie.playtools.svc_exc");
+    uint64_t self_tid = 0ULL;
+    if (pthread_threadid_np(NULL, &self_tid) == 0 && self_tid != 0ULL) {
+        atomic_store_explicit(&s_svc_exc_tid, self_tid, memory_order_release);
+    }
 
     pt_mach_exc_req_t req;
     pt_mach_exc_reply_t reply;
@@ -2465,6 +2474,7 @@ static void *pt_svc_exc_server_thread(void *arg) {
             pt_svc_send_reply_and_cleanup(&reply);
         }
     }
+    atomic_store_explicit(&s_svc_exc_tid, 0ULL, memory_order_release);
     return NULL;
 }
 
@@ -2481,7 +2491,7 @@ static BOOL pt_svc_install_exception_handler(void) {
     }
 
     if (s_svc_worker_queue == nil) {
-        s_svc_worker_queue = dispatch_queue_create("app.makedie.playtools.svc_worker", DISPATCH_QUEUE_CONCURRENT);
+        s_svc_worker_queue = dispatch_queue_create(NULL, DISPATCH_QUEUE_CONCURRENT);
     }
 
     atomic_store_explicit(&s_svc_exc_port, port, memory_order_release);

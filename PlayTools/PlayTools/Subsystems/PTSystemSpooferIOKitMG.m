@@ -1612,33 +1612,56 @@ static CFDictionaryRef _Nullable pt_UTTypeCopyDeclaration(CFStringRef inUTI) CF_
 
 #pragma clang diagnostic pop
 
-__attribute__((visibility("hidden")))
-float pt_get_shared_spoofed_battery_level(void) {
-    static uint64_t s_start_sec = 0;
-    static uint32_t s_seed_pct = 82U;
+static uint64_t s_batt_start_sec = 0;
+static uint32_t s_batt_seed_pct = 76U;
+static uint64_t s_batt_step_thresholds[PT_BATTERY_CACHE_SLOTS] = {0};
+static int32_t s_batt_time_to_empty_min[PT_BATTERY_CACHE_SLOTS] = {0};
+
+static void pt_battery_ensure_init(void) {
     static dispatch_once_t s_once;
     dispatch_once(&s_once, ^{
         struct timespec ts;
         if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts) == 0 && ts.tv_sec > 0) {
-            s_start_sec = (uint64_t)ts.tv_sec;
+            s_batt_start_sec = (uint64_t)ts.tv_sec;
         }
-        pt_ensure_bundle_path_map();
-        const char *seed = (s_real_app_bundle_len > 0) ? s_real_app_bundle_dir : "playtools";
-        uint32_t h = 2166136261U;
-        for (const unsigned char *p = (const unsigned char *)seed; *p != '\0'; p++) {
-            h ^= (uint32_t)(*p);
-            h *= 16777619U;
+        s_batt_seed_pct = 54U + arc4random_uniform((uint32_t)(PT_BATTERY_MAX_PCT - 54 + 1));
+        uint64_t accum = 0ULL;
+        s_batt_step_thresholds[0] = 0ULL;
+        for (size_t i = 1; i < PT_BATTERY_CACHE_SLOTS; i++) {
+            accum += 330ULL + (uint64_t)arc4random_uniform(301U);
+            s_batt_step_thresholds[i] = accum;
         }
-        s_seed_pct = 78U + (h % 14U);
+        int32_t tte = PT_BATTERY_MIN_PCT * (5 + (int32_t)arc4random_uniform(4U));
+        s_batt_time_to_empty_min[0] = tte;
+        for (size_t i = 1; i < PT_BATTERY_CACHE_SLOTS; i++) {
+            tte += 4 + (int32_t)arc4random_uniform(5U);
+            s_batt_time_to_empty_min[i] = tte;
+        }
     });
+}
+
+static int32_t pt_get_spoofed_time_to_empty_minutes(int32_t cur_cap) {
+    pt_battery_ensure_init();
+    if (cur_cap < PT_BATTERY_MIN_PCT) cur_cap = PT_BATTERY_MIN_PCT;
+    if (cur_cap > PT_BATTERY_MAX_PCT) cur_cap = PT_BATTERY_MAX_PCT;
+    return s_batt_time_to_empty_min[(size_t)(cur_cap - PT_BATTERY_MIN_PCT)];
+}
+
+__attribute__((visibility("hidden")))
+float pt_get_shared_spoofed_battery_level(void) {
+    pt_battery_ensure_init();
     uint64_t elapsed_sec = 0;
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC_RAW, &now) == 0 &&
-        now.tv_sec > 0 && (uint64_t)now.tv_sec >= s_start_sec) {
-        elapsed_sec = (uint64_t)now.tv_sec - s_start_sec;
+        now.tv_sec > 0 && (uint64_t)now.tv_sec >= s_batt_start_sec) {
+        elapsed_sec = (uint64_t)now.tv_sec - s_batt_start_sec;
     }
-    uint64_t steps = elapsed_sec / 480ULL;
-    int32_t pct = (int32_t)s_seed_pct - (steps > 100ULL ? 100 : (int32_t)steps);
+    uint32_t drops = 0U;
+    while ((size_t)drops + 1U < PT_BATTERY_CACHE_SLOTS &&
+           elapsed_sec >= s_batt_step_thresholds[drops + 1U]) {
+        drops++;
+    }
+    int32_t pct = (int32_t)s_batt_seed_pct - (int32_t)drops;
     if (pct < PT_BATTERY_MIN_PCT) pct = PT_BATTERY_MIN_PCT;
     if (pct > PT_BATTERY_MAX_PCT) pct = PT_BATTERY_MAX_PCT;
     return (float)pct / 100.0f;
@@ -1659,7 +1682,7 @@ static CFDictionaryRef pt_get_spoofed_iops_battery_dict(void) {
         return cached;
     }
 
-    int32_t max_cap = 100, time_to_empty = cur_cap * 4, neg_one = -1;
+    int32_t max_cap = 100, time_to_empty = pt_get_spoofed_time_to_empty_minutes(cur_cap), neg_one = -1;
     CFNumberRef curNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &cur_cap);
     CFNumberRef maxNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &max_cap);
     CFNumberRef emptyNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &time_to_empty);
@@ -1752,7 +1775,7 @@ static CFStringRef pt_IOPSGetProvidingPowerSourceType(CFTypeRef snapshot) {
 
 static CFTimeInterval pt_IOPSGetTimeRemainingEstimate(void) {
     return pt_is_app_bypass_caller(__builtin_return_address(0))
-        ? (CFTimeInterval)(pt_get_clamped_battery_percent() * 240.0)
+        ? (CFTimeInterval)(pt_get_spoofed_time_to_empty_minutes(pt_get_clamped_battery_percent()) * 60.0)
         : IOPSGetTimeRemainingEstimate();
 }
 
@@ -2340,6 +2363,10 @@ static uint64_t pt_cached_real_agx_registry_id(void) {
     return s_real_agx_rid;
 }
 
+__attribute__((visibility("hidden"))) uint64_t pt_get_real_agx_registry_id(void) {
+    return pt_cached_real_agx_registry_id();
+}
+
 static kern_return_t pt_IORegistryEntryGetRegistryEntryID(io_registry_entry_t entry, uint64_t *entryID) {
     kern_return_t kr = IORegistryEntryGetRegistryEntryID(entry, entryID);
     if (kr == KERN_SUCCESS && entryID != NULL && pt_is_app_bypass_caller(__builtin_return_address(0))) {
@@ -2353,12 +2380,7 @@ static kern_return_t pt_IORegistryEntryGetRegistryEntryID(io_registry_entry_t en
     return kr;
 }
 
-static CFMutableDictionaryRef pt_IORegistryEntryIDMatching(uint64_t entryID) CF_RETURNS_RETAINED {
-    return IORegistryEntryIDMatching(entryID);
-}
-
 PT_INTERPOSE(pt_IORegistryEntryGetRegistryEntryID, IORegistryEntryGetRegistryEntryID)
-PT_INTERPOSE(pt_IORegistryEntryIDMatching, IORegistryEntryIDMatching)
 PT_INTERPOSE(pt_IORegistryEntryCreateCFProperty, IORegistryEntryCreateCFProperty)
 PT_INTERPOSE(pt_IORegistryEntrySearchCFProperty, IORegistryEntrySearchCFProperty)
 PT_INTERPOSE(pt_IORegistryEntryCreateCFProperties, IORegistryEntryCreateCFProperties)

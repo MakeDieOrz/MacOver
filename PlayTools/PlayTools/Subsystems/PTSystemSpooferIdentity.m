@@ -1295,6 +1295,10 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_mach_thread(thread_act_t
     }
     pthread_t pt = pthread_from_mach_thread_np(thr);
     if (pt != NULL) {
+        uint64_t pt_tid = 0ULL;
+        if (pthread_threadid_np(pt, &pt_tid) == 0 && pt_is_svc_exc_thread_id(pt_tid)) {
+            return YES;
+        }
         char tname[MAXTHREADNAMESIZE];
         tname[0] = '\0';
         if (pthread_getname_np(pt, tname, sizeof(tname)) == 0 &&
@@ -1305,6 +1309,9 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_mach_thread(thread_act_t
     thread_identifier_info_data_t id_info;
     mach_msg_type_number_t id_cnt = THREAD_IDENTIFIER_INFO_COUNT;
     if (thread_info(thr, THREAD_IDENTIFIER_INFO, (thread_info_t)&id_info, &id_cnt) == KERN_SUCCESS) {
+        if (pt_is_svc_exc_thread_id(id_info.thread_id)) {
+            return YES;
+        }
         struct proc_threadinfo pinfo;
         int n = proc_pidinfo(getpid(), PROC_PIDTHREADINFO, id_info.thread_id, &pinfo, (int)sizeof(pinfo));
         if (n > 0 && (size_t)n >= sizeof(pinfo) && pt_is_hidden_thread_name(pinfo.pth_name)) {

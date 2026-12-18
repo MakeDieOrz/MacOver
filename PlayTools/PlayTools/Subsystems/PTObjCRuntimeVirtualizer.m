@@ -412,9 +412,47 @@ static Class pt_lookup_virtualized_agx_class(const char *virt_name) {
     return Nil;
 }
 
+static BOOL pt_is_app_owned_or_app_dynamic_objc_class(Class cls, const char *preloaded_img) {
+    Class cur = cls;
+    const char *cur_preloaded = preloaded_img;
+    for (int hop = 0; hop < 4 && cur != Nil; hop++) {
+        if (pt_is_hidden_runtime_class_ptr((__bridge const void *)cur)) {
+            return NO;
+        }
+        const struct mach_header *cls_mh = dyld_image_header_containing_address((__bridge const void *)cur);
+        if (cls_mh != NULL && pt_is_hidden_dyld_image_header(cls_mh)) {
+            return NO;
+        }
+        const char *img = (cur_preloaded != NULL) ? cur_preloaded : class_getImageName(cur);
+        if (img == NULL || img[0] == '\0') {
+            const char *cname = class_getName(cur);
+            if (cname != NULL && strncmp(cname, "NSKVONotifying_", 15) == 0) {
+                cur = class_getSuperclass(cur);
+                cur_preloaded = NULL;
+                continue;
+            }
+            return YES;
+        }
+        if (pt_classify_caller_image_path(img, NULL) == PT_CALLER_PLAYTOOLS ||
+            pt_is_registered_hidden_module(img)) {
+            return NO;
+        }
+        pt_ensure_bundle_path_map();
+        if (s_real_app_bundle_len > 0 &&
+            pt_match_prefix_modulo_private(img, s_real_app_bundle_dir, s_real_app_bundle_len) != NULL) {
+            return YES;
+        }
+        return NO;
+    }
+    return NO;
+}
+
 static BOOL pt_should_cloak_runtime_class_for_app(const char *cname, Class cls) {
     if (cls != Nil && pt_is_hidden_runtime_class_ptr((__bridge const void *)cls)) {
         return YES;
+    }
+    if (cls != Nil && pt_is_app_owned_or_app_dynamic_objc_class(cls, NULL)) {
+        return NO;
     }
     if (cname != NULL &&
         (pt_is_hidden_playtools_class_name(cname) ||
@@ -562,6 +600,9 @@ static BOOL pt_should_hide_resolved_objc_class_with_image_uncached(const char *n
     }
     if (cls != Nil && pt_is_hidden_runtime_class_ptr((__bridge const void *)cls)) {
         return YES;
+    }
+    if (cls != Nil && pt_is_app_owned_or_app_dynamic_objc_class(cls, preloaded_img)) {
+        return NO;
     }
     if (name != NULL && (pt_is_hidden_playtools_class_name(name) ||
                          (PT_HAS_PREFIX_LIT(name, "MTL4") &&
@@ -721,23 +762,19 @@ static const void *pt_lookup_class_common(pt_cls_lookup_kind_t kind,
                 ? (__bridge const void *)object_getClass((id)agxVirt)
                 : (__bridge const void *)agxVirt;
         }
-        if (pt_is_hidden_playtools_class_name(cstr) || pt_parse_agx_gpu_class_name(cstr, NULL, NULL)) {
-            PT_DEBUG_TRACE("dyld", "hid class=%s", cstr);
-            free(heap_buf);
-            return NULL;
-        }
-        if (pt_is_hidden_objc_class(cstr)) {
-            if (cstr[0] == 'N' && cstr[1] == 'S') {
-                const void *probe = (kind == PT_CLS_LOOKUP_GET || kind == PT_CLS_LOOKUP_NSCLASS)
-                    ? pt_orig_class_lookup_call(kind, cstr, cfName)
-                    : pt_orig_objc_lookUpClass(cstr);
-                if (probe != NULL && !pt_should_hide_resolved_objc_class(cstr, (__bridge Class)probe)) {
-                    const void *ret = (kind == PT_CLS_LOOKUP_META || kind == PT_CLS_LOOKUP_REQUIRED)
-                        ? pt_orig_class_lookup_call(kind, cstr, cfName)
-                        : probe;
-                    free(heap_buf);
-                    return ret;
-                }
+        if (pt_is_hidden_playtools_class_name(cstr) ||
+            pt_parse_agx_gpu_class_name(cstr, NULL, NULL) ||
+            pt_is_hidden_objc_class(cstr)) {
+            const void *probe = (cstr[0] == 'N' && cstr[1] == 'S' &&
+                                 (kind == PT_CLS_LOOKUP_GET || kind == PT_CLS_LOOKUP_NSCLASS))
+                ? pt_orig_class_lookup_call(kind, cstr, cfName)
+                : pt_orig_objc_lookUpClass(cstr);
+            if (probe != NULL && !pt_should_hide_resolved_objc_class(cstr, (__bridge Class)probe)) {
+                const void *ret = (kind == PT_CLS_LOOKUP_META || kind == PT_CLS_LOOKUP_REQUIRED)
+                    ? pt_orig_class_lookup_call(kind, name, cfName)
+                    : probe;
+                free(heap_buf);
+                return ret;
             }
             PT_DEBUG_TRACE("dyld", "hid class=%s", cstr);
             free(heap_buf);
@@ -3664,9 +3701,10 @@ static BOOL pt_extract_backup_main_code_signature(uint32_t *out_dataoff, uint32_
     return NO;
 }
 
-static BOOL pt_mach_header_64_extract_linkedit_mapped_bounds(const struct mach_header_64 *mh,
-                                                             uint64_t *out_fileoff,
-                                                             uint64_t *out_mapped_span) {
+__attribute__((visibility("hidden")))
+BOOL pt_mach_header_64_extract_linkedit_mapped_bounds(const struct mach_header_64 *mh,
+                                                      uint64_t *out_fileoff,
+                                                      uint64_t *out_mapped_span) {
     if (mh == NULL || mh->magic != MH_MAGIC_64 ||
         mh->sizeofcmds == 0U || mh->sizeofcmds > (1U << 20)) {
         return NO;

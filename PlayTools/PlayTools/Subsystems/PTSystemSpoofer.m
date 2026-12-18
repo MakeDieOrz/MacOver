@@ -1442,9 +1442,9 @@ typedef enum {
 } pt_reported_ios_override_t;
 
 __attribute__((visibility("hidden"))) char s_real_kern_release[64] = "24.3.0";
-static char s_spoofed_kern_version_prefix[256] = "Darwin Kernel Version 24.3.0: Sat Jan 11 02:18:34 PST 2025; root:xnu-11215.82.3~1";
-static char s_compat18_kern_version_prefix[256] = "Darwin Kernel Version 24.3.0: Sat Jan 11 02:18:34 PST 2025; root:xnu-11215.61.2~1";
-static char s_compat13_kern_version_prefix[256] = "Darwin Kernel Version 19.6.0: Mon Jul  6 21:14:08 PDT 2020; root:xnu-6153.121.2~1";
+static char s_spoofed_kern_version_prefix[256] = "Darwin Kernel Version 24.3.0: Thu Jan 16 20:54:12 PST 2025; root:xnu-11215.82.4~16";
+static const char s_compat18_kern_version_prefix[] = "Darwin Kernel Version 24.3.0: Thu Jan 16 20:54:12 PST 2025; root:xnu-11215.82.4~16";
+static const char s_compat13_kern_version_prefix[] = "Darwin Kernel Version 19.6.0: Thu Aug 13 21:01:41 PDT 2020; root:xnu-6153.142.1~4";
 __attribute__((visibility("hidden"))) char s_spoofed_osversion[64] = "22D63";
 __attribute__((visibility("hidden"))) char s_spoofed_ios_version[32] = "18.3";
 static _Atomic int s_reported_ios_override_mode = PT_REPORTED_IOS_OVERRIDE_NONE;
@@ -1517,10 +1517,39 @@ static void pt_synthesize_ios_kernel_version_prefix(const char *release_str, cha
     int dow = (y + y / 4 - y / 100 + y / 400 + sakamoto_t[cal_month - 1] + cal_day) % 7;
     if (dow < 0) dow += 7;
 
+    int hh = (minor * 3 + patch * 7 + 14) % 24;
+    int mm = (major * 7 + minor * 13 + patch * 19 + 11) % 60;
+    int ss = (major * 11 + minor * 17 + patch * 23 + 29) % 60;
+    int rev = ((minor * 3 + patch) % 12) + 1;
+
     snprintf(out_buf, out_size,
-             "Darwin Kernel Version %s: %s %s %2d 21:14:08 %s %d; root:xnu-%d.%d.%d~1",
+             "Darwin Kernel Version %s: %s %s %2d %02d:%02d:%02d %s %d; root:xnu-%d.%d.%d~%d",
              eff_release, wday_names[dow], mon_names[cal_month - 1], cal_day,
-             tz_str, cal_year, xnu_maj, xnu_min, xnu_pat);
+             hh, mm, ss, tz_str, cal_year, xnu_maj, xnu_min, xnu_pat, rev);
+}
+
+static BOOL pt_extract_host_kernel_version_prefix(const char *raw_version, char *out_buf, size_t out_size) {
+    if (raw_version == NULL || out_buf == NULL || out_size < 32U) {
+        return NO;
+    }
+    if (strncmp(raw_version, "Darwin Kernel Version ", 22) != 0) {
+        return NO;
+    }
+    const char *xnu_pos = strstr(raw_version, "; root:xnu-");
+    if (xnu_pos == NULL) {
+        return NO;
+    }
+    const char *slash = strchr(xnu_pos, '/');
+    if (slash == NULL || slash <= raw_version) {
+        return NO;
+    }
+    size_t len = (size_t)(slash - raw_version);
+    if (len >= out_size) {
+        return NO;
+    }
+    memcpy(out_buf, raw_version, len);
+    out_buf[len] = '\0';
+    return YES;
 }
 
 __attribute__((visibility("hidden"))) void pt_fallback_ios_version_for_kern_major(int kern_major, char *out_buf, size_t out_size) {
@@ -1635,9 +1664,13 @@ static void pt_init_host_kernel_info(void) {
             strlcpy(s_real_kern_release, real_uts.release, sizeof(s_real_kern_release));
         }
     }
-    pt_synthesize_ios_kernel_version_prefix(s_real_kern_release,
-                                            s_spoofed_kern_version_prefix,
-                                            sizeof(s_spoofed_kern_version_prefix));
+    if (!pt_extract_host_kernel_version_prefix(real_uts.version,
+                                               s_spoofed_kern_version_prefix,
+                                               sizeof(s_spoofed_kern_version_prefix))) {
+        pt_synthesize_ios_kernel_version_prefix(s_real_kern_release,
+                                                s_spoofed_kern_version_prefix,
+                                                sizeof(s_spoofed_kern_version_prefix));
+    }
 
     BOOL has_ios_ver = NO;
     int sv_fd = pt_orig_open_nocancel("/System/Library/CoreServices/SystemVersion.plist", O_RDONLY);
@@ -1669,13 +1702,6 @@ static void pt_init_host_kernel_info(void) {
             s_spoofed_osversion,
             sizeof(s_spoofed_osversion));
     }
-
-    pt_synthesize_ios_kernel_version_prefix("24.3.0",
-                                            s_compat18_kern_version_prefix,
-                                            sizeof(s_compat18_kern_version_prefix));
-    pt_synthesize_ios_kernel_version_prefix("19.6.0",
-                                            s_compat13_kern_version_prefix,
-                                            sizeof(s_compat13_kern_version_prefix));
 
     if (!atomic_load_explicit(&s_reported_ios_override_forced_off, memory_order_acquire) &&
         !pt_is_safe_mode_env_active()) {

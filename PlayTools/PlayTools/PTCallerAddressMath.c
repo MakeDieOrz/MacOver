@@ -207,8 +207,7 @@ static bool pt_rel_has_sensitive_runtime_component(const char *rel) {
         if (raw == '.') {
             if (strncasecmp(p, ".pt_sysver_", 11) == 0 || strncasecmp(p, ".pt_coderes_", 12) == 0 ||
                 strncasecmp(p, ".pt_info_", 9) == 0 || strncasecmp(p, ".pt_metallib_", 13) == 0 ||
-                strncasecmp(p, ".CFUserTextEncoding", 19) == 0 ||
-                strncasecmp(p, ".com.apple.ubiquity.kvs.plist", 29) == 0) {
+                strncasecmp(p, ".CFUserTextEncoding", 19) == 0 || strncasecmp(p, ".com.apple.ubiquity.kvs.", 24) == 0) {
                 return true;
             }
             continue;

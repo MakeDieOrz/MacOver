@@ -61,6 +61,11 @@ public final class PTUnfairLock: Sendable {
         fn(cls, selector, hookIMP, originalIMP)
     }
 
+    @objc(pm_markGracefulTermination)
+    public static func markGracefulTermination() {
+        PTSafeMode.shared.markGracefulTermination()
+    }
+
     @objc public static func resolveHostUserRoot() -> String {
         PTHostSettingsLocator.resolveHostUserRoot(fallbackToUsersUsername: true)
     }
@@ -276,9 +281,8 @@ public final class PTUnfairLock: Sendable {
         if PTSafeMode.isActive {
             return false
         }
-        return configured.strictEmulationMode
-            ? configured.allowStealthTelemetryInStrictMode
-            : configured.enableRuntimeTelemetry
+        return configured.enableRuntimeTelemetry
+            && (!configured.strictEmulationMode || configured.allowStealthTelemetryInStrictMode)
     }
 
     private var isStrictEmulationActive: Bool {

@@ -87,14 +87,6 @@ public final class PlayCover: NSObject, Sendable {
     static public func quitWhenClose() {
         let center = NotificationCenter.default
         center.addObserver(
-            forName: NSNotification.Name(rawValue: "PTApplicationWillBeginTerminationNotification"),
-            object: nil,
-            queue: OperationQueue.main
-        ) { _ in
-            PTSafeMode.shared.markGracefulTermination()
-        }
-
-        center.addObserver(
             forName: NSNotification.Name(rawValue: "NSApplicationDidBecomeActiveNotification"),
             object: nil,
             queue: OperationQueue.main

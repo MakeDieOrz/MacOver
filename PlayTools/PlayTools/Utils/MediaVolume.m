@@ -287,7 +287,7 @@ static void pt_init_coreaudio_volume_sync_once(void) {
             atomic_store_explicit(&s_virtual_volume, initVol, memory_order_release);
             s_pending_kvo_volume = initVol;
         }
-        s_ca_vol_queue = dispatch_queue_create("com.playtools.coreaudio.volume", DISPATCH_QUEUE_SERIAL);
+        s_ca_vol_queue = dispatch_queue_create(NULL, DISPATCH_QUEUE_SERIAL);
         if (s_ca_add_listener != NULL && s_ca_vol_queue != nil) {
             pt_audio_object_property_address_t defaultOutAddr = {
                 PT_CA_PROP_DEFAULT_OUTPUT, PT_CA_SCOPE_GLOBAL, PT_CA_ELEMENT_MAIN

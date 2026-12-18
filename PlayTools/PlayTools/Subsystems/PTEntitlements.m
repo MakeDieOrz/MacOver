@@ -971,7 +971,7 @@ static OSStatus pt_SecCodeCopySigningInformation(SecStaticCodeRef code, SecCSFla
             }
             NSString *mainBid = [[NSBundle mainBundle] bundleIdentifier];
             NSString *effectiveBid = (mainBid.length > 0 && !pt_nsstr_has_host_brand(mainBid, NO)) ? mainBid : nil;
-            if (in_app_bundle) {
+            if (is_main_app_code) {
                 id curId = clean[@"identifier"];
                 if (effectiveBid != nil &&
                     (curId == nil ||
@@ -980,14 +980,22 @@ static OSStatus pt_SecCodeCopySigningInformation(SecStaticCodeRef code, SecCSFla
                      pt_nsstr_has_host_brand(curId, YES))) {
                     clean[@"identifier"] = effectiveBid;
                 }
-                id reqObj = clean[@"requirements"];
-                if (effectiveBid != nil &&
-                    [reqObj isKindOfClass:[NSString class]] &&
-                    [(NSString *)reqObj rangeOfString:@"cdhash H\""].location != NSNotFound) {
-                    clean[@"requirements"] = [NSString stringWithFormat:@"identifier \"%@\"", effectiveBid];
-                }
             } else if (effectiveBid != nil && pt_nsstr_has_host_brand(clean[@"identifier"], YES)) {
                 clean[@"identifier"] = effectiveBid;
+            }
+            if (in_app_bundle) {
+                id curId = clean[@"identifier"];
+                NSString *codeBid = ([curId isKindOfClass:[NSString class]] &&
+                                     [(NSString *)curId length] > 0 &&
+                                     !pt_nsstr_has_host_brand(curId, YES))
+                    ? (NSString *)curId
+                    : (is_main_app_code ? effectiveBid : nil);
+                id reqObj = clean[@"requirements"];
+                if (codeBid != nil &&
+                    [reqObj isKindOfClass:[NSString class]] &&
+                    [(NSString *)reqObj rangeOfString:@"cdhash H\""].location != NSNotFound) {
+                    clean[@"requirements"] = [NSString stringWithFormat:@"identifier \"%@\"", codeBid];
+                }
             }
             {
                 const char *team = pt_get_effective_team_id_cstr();
@@ -1617,11 +1625,13 @@ void pt_init_linkedit_cs_blob_cloaking(void) {
     if (!has_text || !has_linkedit || !has_sig || sig.datasize < 12U) {
         return;
     }
-    if (sig.dataoff < linkedit.fileoff) {
+    uint64_t link_fileoff = 0ULL;
+    uint64_t link_span = 0ULL;
+    if (!pt_mach_header_64_extract_linkedit_mapped_bounds(mh64, &link_fileoff, &link_span) ||
+        sig.dataoff < link_fileoff) {
         return;
     }
-    uint64_t link_span = (linkedit.vmsize < linkedit.filesize) ? linkedit.vmsize : linkedit.filesize;
-    uint64_t sig_rel = (uint64_t)(sig.dataoff - linkedit.fileoff);
+    uint64_t sig_rel = (uint64_t)(sig.dataoff - link_fileoff);
     if (sig_rel > link_span || (uint64_t)sig.datasize > link_span - sig_rel) {
         return;
     }

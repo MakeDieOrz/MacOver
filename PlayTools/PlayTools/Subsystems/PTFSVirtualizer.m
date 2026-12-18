@@ -400,10 +400,36 @@ static inline BOOL pt_match_path_component_token(const char *start,
     return (endc == '\0' || endc == '/' || (allow_dot_end && endc == '.'));
 }
 
+__attribute__((visibility("hidden"))) BOOL pt_path_is_container_documents_or_tmp(const char *path) {
+    if (path == NULL || path[0] != '/') {
+        return NO;
+    }
+    int data_state = atomic_load_explicit(&s_data_map_state, memory_order_acquire);
+    if (data_state == 0 && strcasestr(path, "/Library/Containers/") != NULL) {
+        if (pt_ensure_data_container_map()) {
+            data_state = 1;
+        }
+    }
+    if (data_state != 1 || s_real_data_container_len == 0) {
+        return NO;
+    }
+    const char *stripped = (strncasecmp(path, "/System/Volumes/Data/", 21) == 0) ? (path + 20) : path;
+    const char *rel = pt_match_prefix_modulo_private(stripped, s_real_data_container_dir, s_real_data_container_len);
+    if (rel == NULL) {
+        return NO;
+    }
+    return ((strncasecmp(rel, "/Documents", 10) == 0 && (rel[10] == '\0' || rel[10] == '/')) ||
+            (strncasecmp(rel, "/tmp", 4) == 0 && (rel[4] == '\0' || rel[4] == '/')));
+}
+
 static inline BOOL pt_rel_subpath_has_hidden_plugin_component(const char *rel) {
     if (rel == NULL || rel[0] == '\0') {
         return NO;
     }
+    if (strncasecmp(rel, "/Documents", 10) == 0 && (rel[10] == '\0' || rel[10] == '/')) {
+        return NO;
+    }
+    BOOL in_tmp = (strncasecmp(rel, "/tmp", 4) == 0 && (rel[4] == '\0' || rel[4] == '/'));
     if (pt_is_registered_hidden_module(rel)) {
         return YES;
     }
@@ -426,7 +452,7 @@ static inline BOOL pt_rel_subpath_has_hidden_plugin_component(const char *rel) {
                 }
                 break;
             case 'c':
-                if (strncasecmp(q, "coverusebridge", 14) == 0) {
+                if (!in_tmp && strncasecmp(q, "coverusebridge", 14) == 0) {
                     return YES;
                 }
                 break;
@@ -436,8 +462,9 @@ static inline BOOL pt_rel_subpath_has_hidden_plugin_component(const char *rel) {
                 }
                 break;
             case 'a':
-                if (pt_match_path_component_token(rel, q, "app.makedie.MacOver", 19, YES) ||
-                    pt_match_path_component_token(rel, q, "app.makedie.PlayTools", 23, YES) ||
+                if ((!in_tmp &&
+                     (pt_match_path_component_token(rel, q, "app.makedie.MacOver", 19, YES) ||
+                      pt_match_path_component_token(rel, q, "app.makedie.PlayTools", 23, YES))) ||
                     pt_match_path_component_token(rel, q, "AKInterface.bundle", 18, NO)) {
                     return YES;
                 }
@@ -451,7 +478,7 @@ static inline BOOL pt_rel_subpath_has_hidden_plugin_component(const char *rel) {
                 if (strncasecmp(q, ".pt_sysver_", 11) == 0 ||
                     strncasecmp(q, ".pt_coderes_", 12) == 0 ||
                     strncasecmp(q, ".pt_info_", 9) == 0 ||
-                    strncasecmp(q, ".pt_metallib_", 13) == 0) {
+                    (!in_tmp && strncasecmp(q, ".pt_metallib_", 13) == 0)) {
                     return YES;
                 }
                 break;

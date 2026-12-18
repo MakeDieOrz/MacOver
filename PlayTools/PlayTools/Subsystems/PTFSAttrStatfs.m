@@ -472,6 +472,7 @@ static void pt_sanitize_attr_path_ref(const struct attrlist *alist,
                                       uint32_t bit,
                                       BOOL is_mountpoint,
                                       const char *override_path,
+                                      BOOL allow_user_cmn_name,
                                       const void *caller) {
     uint32_t rec_len = pt_attr_effective_rec_len(rec_ptr, max_rec_cap, options);
     if (rec_len < sizeof(uint32_t)) {
@@ -560,7 +561,7 @@ static void pt_sanitize_attr_path_ref(const struct attrlist *alist,
     if (group == PT_ATTR_GROUP_COMMON && bit == ATTR_CMN_NAME) {
         const char *user_root = pt_get_host_user_root_cstr();
         const char *host_user = (user_root != NULL && strncmp(user_root, "/Users/", 7) == 0) ? (user_root + 7) : NULL;
-        if (pt_is_hidden_dirent_name(orig_copy) ||
+        if ((!allow_user_cmn_name && pt_is_hidden_dirent_name(orig_copy)) ||
             (host_user != NULL && host_user[0] != '\0' && strcmp(orig_copy, host_user) == 0)) {
             pt_write_attr_ref_replacement(rec_ptr, max_rec_cap, ref, str_start, avail_str,
                                           can_grow_record, "mobile", NO);
@@ -834,6 +835,7 @@ static BOOL pt_compute_attr_ref_replacement(const struct attrlist *alist,
                                             uint32_t bit,
                                             const attrreference_t *ref,
                                             const char *override_path,
+                                            BOOL allow_user_cmn_name,
                                             const void *caller,
                                             char out_buf[PATH_MAX],
                                             size_t *out_len) {
@@ -910,7 +912,7 @@ static BOOL pt_compute_attr_ref_replacement(const struct attrlist *alist,
     if (group == PT_ATTR_GROUP_COMMON && bit == ATTR_CMN_NAME) {
         const char *user_root = pt_get_host_user_root_cstr();
         const char *host_user = (user_root != NULL && strncmp(user_root, "/Users/", 7) == 0) ? (user_root + 7) : NULL;
-        if (pt_is_hidden_dirent_name(orig_copy) ||
+        if ((!allow_user_cmn_name && pt_is_hidden_dirent_name(orig_copy)) ||
             (host_user != NULL && host_user[0] != '\0' && strcmp(orig_copy, host_user) == 0)) {
             *out_len = strlcpy(out_buf, "mobile", PATH_MAX) + 1U;
             return YES;
@@ -1076,9 +1078,12 @@ static BOOL pt_repack_attr_record(const struct attrlist *alist,
             ? pt_attr_override_for_field(sl->group, sl->bit, is_synth_sysver, ancestor_path, anc_rel_buf, NULL)
             : NULL;
         size_t rlen = 0U;
+        BOOL allow_user_cmn_name = (path_for_dp != NULL &&
+                                    pt_path_is_container_documents_or_tmp(path_for_dp) &&
+                                    !pt_is_hidden_path(path_for_dp, caller));
         if (sl->is_string_sanitized &&
             pt_compute_attr_ref_replacement(alist, src_rec, raw_len, options, sl->group, sl->bit,
-                                            sref, ov, caller, sl->storage, &rlen)) {
+                                            sref, ov, allow_user_cmn_name, caller, sl->storage, &rlen)) {
             sl->payload = sl->storage;
             sl->payload_len = rlen;
         } else if (sref->attr_dataoffset > 0 && sref->attr_length > 0U) {
@@ -1221,20 +1226,26 @@ static void pt_sanitize_attr_record_common(const struct attrlist *alist,
         { alist->volattr,    ATTR_VOL_NAME,          PT_ATTR_GROUP_VOL,    NO,  vname_ov },
         { alist->volattr,    ATTR_VOL_MOUNTEDDEVICE, PT_ATTR_GROUP_VOL,    NO,  vdev_ov },
     };
+    BOOL allow_user_cmn_name = (path_for_dp != NULL &&
+                                pt_path_is_container_documents_or_tmp(path_for_dp) &&
+                                !pt_is_hidden_path(path_for_dp, caller));
     for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); i++) {
         if ((specs[i].mask & specs[i].bit) != 0) {
             pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                      specs[i].grp, specs[i].bit, specs[i].is_mp, specs[i].ov, caller);
+                                      specs[i].grp, specs[i].bit, specs[i].is_mp, specs[i].ov,
+                                      allow_user_cmn_name, caller);
         }
     }
     if ((options & FSOPT_ATTR_CMN_EXTENDED) != 0) {
         if ((alist->forkattr & ATTR_CMNEXT_RELPATH) != 0) {
             pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                      PT_ATTR_GROUP_FORK, ATTR_CMNEXT_RELPATH, NO, rel_ov, caller);
+                                      PT_ATTR_GROUP_FORK, ATTR_CMNEXT_RELPATH, NO, rel_ov,
+                                      allow_user_cmn_name, caller);
         }
         if ((alist->forkattr & ATTR_CMNEXT_NOFIRMLINKPATH) != 0) {
             pt_sanitize_attr_path_ref(alist, rec_ptr, max_rec_cap, options, can_grow_record,
-                                      PT_ATTR_GROUP_FORK, ATTR_CMNEXT_NOFIRMLINKPATH, NO, nflink_ov, caller);
+                                      PT_ATTR_GROUP_FORK, ATTR_CMNEXT_NOFIRMLINKPATH, NO, nflink_ov,
+                                      allow_user_cmn_name, caller);
         }
     }
 }
@@ -1742,7 +1753,8 @@ int pt_fs_getattrlistbulk_with_caller(int dirfd,
                 }
                 char item_path_buf[PATH_MAX];
                 const char *item_path = NULL;
-                if ((alist->commonattr & ATTR_CMN_DATA_PROTECT_FLAGS) != 0 &&
+                if (((alist->commonattr & ATTR_CMN_DATA_PROTECT_FLAGS) != 0 ||
+                     (dirpath[0] != '\0' && pt_path_is_container_documents_or_tmp(dirpath))) &&
                     dirpath[0] != '\0' && nbuf[0] != '\0') {
                     int ipn = snprintf(item_path_buf, sizeof(item_path_buf), "%s/%s", dirpath, nbuf);
                     if (ipn > 0 && (size_t)ipn < sizeof(item_path_buf)) {

@@ -2247,50 +2247,17 @@ static BOOL ps_is_hidden_user_default_key(NSString *key) {
     return (ckey != NULL && pt_is_hidden_macos_pref_key(ckey));
 }
 
-static BOOL ps_user_default_val_leaks_host_user_depth(id val, int depth) {
-    if (val == nil || depth > 3) {
-        return NO;
-    }
-    if ([val isKindOfClass:[NSString class]]) {
-        return pt_cstr_contains_macos_pref_leak([(NSString *)val UTF8String]);
-    }
-    if ([val isKindOfClass:[NSURL class]]) {
-        NSString *p = [(NSURL *)val path];
-        return (p != nil && pt_cstr_contains_macos_pref_leak([p UTF8String]));
-    }
-    if ([val isKindOfClass:[NSArray class]]) {
-        for (id elem in (NSArray *)val) {
-            if (ps_user_default_val_leaks_host_user_depth(elem, depth + 1)) {
-                return YES;
-            }
-        }
-        return NO;
-    }
-    if ([val isKindOfClass:[NSDictionary class]]) {
-        NSDictionary *d = (NSDictionary *)val;
-        for (id k in d) {
-            if (ps_user_default_val_leaks_host_user_depth(k, depth + 1) ||
-                ps_user_default_val_leaks_host_user_depth(d[k], depth + 1)) {
-                return YES;
-            }
-        }
-        return NO;
-    }
-    return NO;
-}
-
-static BOOL ps_user_default_val_leaks_host_user(id val) {
-    return ps_user_default_val_leaks_host_user_depth(val, 0);
-}
-
 static NSDictionary<NSString *, id> *ps_sanitize_user_defaults_dict(NSDictionary<NSString *, id> *dict) {
     if (dict == nil || dict.count == 0) {
         return dict;
     }
     NSMutableDictionary<NSString *, id> *filtered = nil;
     for (NSString *k in dict) {
+        if (pt_is_app_written_pref_key(k)) {
+            continue;
+        }
         id v = dict[k];
-        if (ps_is_hidden_user_default_key(k) || ps_user_default_val_leaks_host_user(v)) {
+        if (ps_is_hidden_user_default_key(k) || pt_pref_value_leaks_host_user(v)) {
             if (filtered == nil) {
                 filtered = [dict mutableCopy];
             }
@@ -2316,13 +2283,94 @@ static NSString *ps_rewrite_app_group_domain_if_app(NSString *domain, BOOL isApp
     return [self pm_ps_ud_initWithSuiteName:effectiveSuite];
 }
 
+- (void) pm_ps_ud_setObject:(id)value forKey:(NSString *)defaultName {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        if (value == nil) {
+            pt_remove_app_written_pref_key(defaultName);
+        } else {
+            pt_note_app_written_pref_key(defaultName, value);
+        }
+    }
+    [self pm_ps_ud_setObject:value forKey:defaultName];
+}
+
+- (void) pm_ps_ud_removeObjectForKey:(NSString *)defaultName {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        pt_remove_app_written_pref_key(defaultName);
+    }
+    [self pm_ps_ud_removeObjectForKey:defaultName];
+}
+
+- (void) pm_ps_ud_setValue:(id)value forKey:(NSString *)key {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        if (value == nil) {
+            pt_remove_app_written_pref_key(key);
+        } else {
+            pt_note_app_written_pref_key(key, value);
+        }
+    }
+    [self pm_ps_ud_setValue:value forKey:key];
+}
+
+- (void) pm_ps_ud_setBool:(BOOL)value forKey:(NSString *)defaultName {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        pt_note_app_written_pref_key(defaultName, @(value));
+    }
+    [self pm_ps_ud_setBool:value forKey:defaultName];
+}
+
+- (void) pm_ps_ud_setInteger:(NSInteger)value forKey:(NSString *)defaultName {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        pt_note_app_written_pref_key(defaultName, @(value));
+    }
+    [self pm_ps_ud_setInteger:value forKey:defaultName];
+}
+
+- (void) pm_ps_ud_setFloat:(float)value forKey:(NSString *)defaultName {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        pt_note_app_written_pref_key(defaultName, @(value));
+    }
+    [self pm_ps_ud_setFloat:value forKey:defaultName];
+}
+
+- (void) pm_ps_ud_setDouble:(double)value forKey:(NSString *)defaultName {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        pt_note_app_written_pref_key(defaultName, @(value));
+    }
+    [self pm_ps_ud_setDouble:value forKey:defaultName];
+}
+
+- (void) pm_ps_ud_setURL:(NSURL *)url forKey:(NSString *)defaultName {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        if (url == nil) {
+            pt_remove_app_written_pref_key(defaultName);
+        } else {
+            pt_note_app_written_pref_key(defaultName, url);
+        }
+    }
+    [self pm_ps_ud_setURL:url forKey:defaultName];
+}
+
+- (void) pm_ps_ud_registerDefaults:(NSDictionary<NSString *, id> *)registrationDictionary {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0)) &&
+        [registrationDictionary isKindOfClass:[NSDictionary class]]) {
+        for (id k in registrationDictionary) {
+            if ([k isKindOfClass:[NSString class]]) {
+                pt_note_app_written_pref_key((NSString *)k, registrationDictionary[k]);
+            }
+        }
+    }
+    [self pm_ps_ud_registerDefaults:registrationDictionary];
+}
+
 - (id) pm_ps_objectForKey:(NSString *)defaultName {
     BOOL isAppCaller = ps_is_app_bypass_caller(__builtin_return_address(0));
-    if (isAppCaller && ps_is_hidden_user_default_key(defaultName)) {
+    BOOL appOwned = isAppCaller && pt_is_app_written_pref_key(defaultName);
+    if (isAppCaller && !appOwned && ps_is_hidden_user_default_key(defaultName)) {
         return nil;
     }
     id val = [self pm_ps_objectForKey:defaultName];
-    if (isAppCaller && ps_user_default_val_leaks_host_user(val)) {
+    if (isAppCaller && !appOwned && pt_pref_value_leaks_host_user(val)) {
         return nil;
     }
     return val;
@@ -2330,6 +2378,7 @@ static NSString *ps_rewrite_app_group_domain_if_app(NSString *domain, BOOL isApp
 
 - (BOOL) pm_ps_boolForKey:(NSString *)defaultName {
     if (ps_is_app_bypass_caller(__builtin_return_address(0)) &&
+        !pt_is_app_written_pref_key(defaultName) &&
         ps_is_hidden_user_default_key(defaultName)) {
         return NO;
     }
@@ -2338,6 +2387,7 @@ static NSString *ps_rewrite_app_group_domain_if_app(NSString *domain, BOOL isApp
 
 - (NSInteger) pm_ps_integerForKey:(NSString *)defaultName {
     if (ps_is_app_bypass_caller(__builtin_return_address(0)) &&
+        !pt_is_app_written_pref_key(defaultName) &&
         ps_is_hidden_user_default_key(defaultName)) {
         return 0;
     }
@@ -2346,6 +2396,7 @@ static NSString *ps_rewrite_app_group_domain_if_app(NSString *domain, BOOL isApp
 
 - (float) pm_ps_floatForKey:(NSString *)defaultName {
     if (ps_is_app_bypass_caller(__builtin_return_address(0)) &&
+        !pt_is_app_written_pref_key(defaultName) &&
         ps_is_hidden_user_default_key(defaultName)) {
         return 0.0f;
     }
@@ -2354,6 +2405,7 @@ static NSString *ps_rewrite_app_group_domain_if_app(NSString *domain, BOOL isApp
 
 - (double) pm_ps_doubleForKey:(NSString *)defaultName {
     if (ps_is_app_bypass_caller(__builtin_return_address(0)) &&
+        !pt_is_app_written_pref_key(defaultName) &&
         ps_is_hidden_user_default_key(defaultName)) {
         return 0.0;
     }
@@ -2363,11 +2415,12 @@ static NSString *ps_rewrite_app_group_domain_if_app(NSString *domain, BOOL isApp
 #define PS_DEF_UD_OBJ_GETTER(retType, selName) \
 - (retType) pm_ps_##selName:(NSString *)defaultName { \
     BOOL isAppCaller = ps_is_app_bypass_caller(__builtin_return_address(0)); \
-    if (isAppCaller && ps_is_hidden_user_default_key(defaultName)) { \
+    BOOL appOwned = isAppCaller && pt_is_app_written_pref_key(defaultName); \
+    if (isAppCaller && !appOwned && ps_is_hidden_user_default_key(defaultName)) { \
         return nil; \
     } \
     retType val = [self pm_ps_##selName:defaultName]; \
-    if (isAppCaller && ps_user_default_val_leaks_host_user(val)) { \
+    if (isAppCaller && !appOwned && pt_pref_value_leaks_host_user(val)) { \
         return nil; \
     } \
     return val; \
@@ -2382,11 +2435,12 @@ PS_DEF_UD_OBJ_GETTER(NSURL *, URLForKey)
 
 - (NSDictionary<NSString *, id> *) pm_ps_dictionaryForKey:(NSString *)defaultName {
     BOOL isAppCaller = ps_is_app_bypass_caller(__builtin_return_address(0));
-    if (isAppCaller && ps_is_hidden_user_default_key(defaultName)) {
+    BOOL appOwned = isAppCaller && pt_is_app_written_pref_key(defaultName);
+    if (isAppCaller && !appOwned && ps_is_hidden_user_default_key(defaultName)) {
         return nil;
     }
     NSDictionary<NSString *, id> *dict = [self pm_ps_dictionaryForKey:defaultName];
-    if (dict != nil && isAppCaller) {
+    if (dict != nil && isAppCaller && !appOwned) {
         return ps_sanitize_user_defaults_dict(dict);
     }
     return dict;
@@ -2394,11 +2448,12 @@ PS_DEF_UD_OBJ_GETTER(NSURL *, URLForKey)
 
 - (id) pm_ps_valueForKey:(NSString *)key {
     BOOL isAppCaller = ps_is_app_bypass_caller(__builtin_return_address(0));
-    if (isAppCaller && ps_is_hidden_user_default_key(key)) {
+    BOOL appOwned = isAppCaller && pt_is_app_written_pref_key(key);
+    if (isAppCaller && !appOwned && ps_is_hidden_user_default_key(key)) {
         return nil;
     }
     id val = [self pm_ps_valueForKey:key];
-    if (isAppCaller && ps_user_default_val_leaks_host_user(val)) {
+    if (isAppCaller && !appOwned && pt_pref_value_leaks_host_user(val)) {
         return nil;
     }
     return val;
@@ -2466,8 +2521,15 @@ PS_DEF_UD_OBJ_GETTER(NSURL *, URLForKey)
 }
 
 - (void) pm_ps_setPersistentDomain:(NSDictionary<NSString *, id> *)domain forName:(NSString *)domainName {
-    NSString *effDomain = ps_rewrite_app_group_domain_if_app(
-        domainName, !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
+    BOOL isAppCaller = !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0));
+    if (isAppCaller && pt_is_bypass_enabled() && [domain isKindOfClass:[NSDictionary class]]) {
+        for (id k in domain) {
+            if ([k isKindOfClass:[NSString class]]) {
+                pt_note_app_written_pref_key((NSString *)k, domain[k]);
+            }
+        }
+    }
+    NSString *effDomain = ps_rewrite_app_group_domain_if_app(domainName, isAppCaller);
     [self pm_ps_setPersistentDomain:domain forName:effDomain];
 }
 
@@ -2741,6 +2803,26 @@ static BOOL ps_is_filtered_notification_name(NSNotificationName name) {
              ps_is_hidden_gc_input_notification_name(name)));
 }
 
+static BOOL ps_is_appkit_window_or_app_object(id obj) {
+    if (obj == nil) {
+        return NO;
+    }
+    Class cls = object_getClass(obj);
+    while (cls != Nil) {
+        const char *cname = class_getName(cls);
+        if (cname != NULL &&
+            (strcmp(cname, "NSWindow") == 0 ||
+             strcmp(cname, "NSApplication") == 0 ||
+             strcmp(cname, "NSPanel") == 0 ||
+             strcmp(cname, "UINSWindow") == 0 ||
+             strcmp(cname, "UINSApplication") == 0)) {
+            return YES;
+        }
+        cls = class_getSuperclass(cls);
+    }
+    return NO;
+}
+
 static BOOL ps_should_suppress_notification_for_app(NSNotification *note) {
     if (note == nil) {
         return NO;
@@ -2768,10 +2850,11 @@ static BOOL ps_should_suppress_notification_for_app(NSNotification *note) {
     if (name == nil) {
         return NO;
     }
-    if ([name hasPrefix:@"NSWindow"] ||
-        [name hasPrefix:@"NSApplication"] ||
-        [name isEqualToString:NSProcessInfoThermalStateDidChangeNotification]) {
-        return YES;
+    if ([name hasPrefix:@"NSWindow"] || [name hasPrefix:@"NSApplication"]) {
+        return ps_is_appkit_window_or_app_object(note.object);
+    }
+    if ([name isEqualToString:NSProcessInfoThermalStateDidChangeNotification]) {
+        return (note.object == nil || note.object == [NSProcessInfo processInfo]);
     }
     if ([name isEqualToString:UIWindowDidBecomeKeyNotification] ||
         [name isEqualToString:UIWindowDidResignKeyNotification] ||
@@ -3412,6 +3495,15 @@ void ps_load_environment_bypass_hooks(void) {
         PS_SH_INST("NSUserDefaults", "initWithSuiteName:", "pm_ps_ud_initWithSuiteName:"),
         PS_SH_INST(NULL, "addSuiteNamed:", "pm_ps_ud_addSuiteNamed:"),
         PS_SH_INST(NULL, "removeSuiteNamed:", "pm_ps_ud_removeSuiteNamed:"),
+        PS_SH_INST(NULL, "setObject:forKey:", "pm_ps_ud_setObject:forKey:"),
+        PS_SH_INST(NULL, "removeObjectForKey:", "pm_ps_ud_removeObjectForKey:"),
+        PS_SH_INST(NULL, "setValue:forKey:", "pm_ps_ud_setValue:forKey:"),
+        PS_SH_INST(NULL, "setBool:forKey:", "pm_ps_ud_setBool:forKey:"),
+        PS_SH_INST(NULL, "setInteger:forKey:", "pm_ps_ud_setInteger:forKey:"),
+        PS_SH_INST(NULL, "setFloat:forKey:", "pm_ps_ud_setFloat:forKey:"),
+        PS_SH_INST(NULL, "setDouble:forKey:", "pm_ps_ud_setDouble:forKey:"),
+        PS_SH_INST(NULL, "setURL:forKey:", "pm_ps_ud_setURL:forKey:"),
+        PS_SH_INST(NULL, "registerDefaults:", "pm_ps_ud_registerDefaults:"),
         PS_SH_INST(NULL, "objectForKey:", "pm_ps_objectForKey:"),
         PS_SH_INST(NULL, "valueForKey:", "pm_ps_valueForKey:"),
         PS_SH_INST(NULL, "stringForKey:", "pm_ps_stringForKey:"),

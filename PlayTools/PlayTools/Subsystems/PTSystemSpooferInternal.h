@@ -135,15 +135,26 @@ __attribute__((visibility("hidden"))) CFURLRef pt_resolve_cfbundle_input_url(CFU
 __attribute__((visibility("hidden"))) CFURLRef pt_sanitize_cfbundle_returned_url(CFURLRef CF_CONSUMED url, const void *caller) CF_RETURNS_RETAINED;
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_bundle_id_cstr(const char *bid);
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_macos_pref_key(const char *key);
+#ifdef __OBJC__
+__attribute__((visibility("hidden"))) void pt_note_app_written_pref_key(NSString *key, id value);
+__attribute__((visibility("hidden"))) void pt_remove_app_written_pref_key(NSString *key);
+__attribute__((visibility("hidden"))) BOOL pt_is_app_written_pref_key(NSString *key);
+__attribute__((visibility("hidden"))) BOOL pt_pref_value_leaks_host_user(id val);
+#endif
 __attribute__((visibility("hidden"))) CFStringRef pt_rewrite_declared_app_group_pref_domain(CFStringRef applicationID) CF_RETURNS_RETAINED;
 __attribute__((visibility("hidden"))) CFStringRef pt_unmap_app_group_pref_domain_cstr(CFStringRef domain) CF_RETURNS_RETAINED;
 __attribute__((visibility("hidden"))) uint64_t pt_get_spoofed_mtl_registry_id(void);
+__attribute__((visibility("hidden"))) uint64_t pt_get_real_agx_registry_id(void);
 __attribute__((visibility("hidden"))) NSInteger pt_effective_display_max_fps(void);
 __attribute__((visibility("hidden"))) const char *pt_get_effective_gpu_gen_cstr(void);
 __attribute__((visibility("hidden"))) const char *pt_get_effective_gpu_arch_cstr(void);
 __attribute__((visibility("hidden"))) uint32_t pt_get_effective_gpu_cores(void);
 __attribute__((visibility("hidden"))) int32_t pt_get_effective_max_apple_gpu_family(void);
 __attribute__((visibility("hidden"))) BOOL pt_is_sanitized_mach_header_cow_range(uintptr_t cur_addr, uintptr_t cur_size);
+__attribute__((visibility("hidden"))) BOOL pt_mach_header_64_extract_linkedit_mapped_bounds(
+    const struct mach_header_64 *mh,
+    uint64_t *out_fileoff,
+    uint64_t *out_mapped_span);
 
 // Identity, proc/kevent & Mach VM / Syscall / MIG
 __attribute__((visibility("hidden"))) BOOL pt_is_desktop_supplemental_gid(gid_t g);
@@ -161,6 +172,7 @@ __attribute__((visibility("hidden"))) int pt_getaudit_addr_with_caller(void *aui
 __attribute__((visibility("hidden"))) mach_port_name_t pt_audit_session_self_with_caller(const void *caller);
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_thread_name(const char *name);
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_mach_thread(thread_act_t thr);
+__attribute__((visibility("hidden"))) BOOL pt_is_svc_exc_thread_id(uint64_t tid);
 __attribute__((visibility("hidden"))) int pt_kevent_with_caller(int kq, const struct kevent *changelist, int nchanges, struct kevent *eventlist, int nevents, const struct timespec *timeout, const void *caller);
 __attribute__((visibility("hidden"))) int pt_kevent64_with_caller(int kq, const struct kevent64_s *changelist, int nchanges, struct kevent64_s *eventlist, int nevents, unsigned int flags, const struct timespec *timeout, const void *caller);
 __attribute__((visibility("hidden"))) int pt_kevent_qos_with_caller(int kq, const pt_kevent_qos_s *changelist, int nchanges, pt_kevent_qos_s *eventlist, int nevents, void *data_out, size_t *data_available, unsigned int flags, const void *caller);

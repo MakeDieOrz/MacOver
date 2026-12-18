@@ -760,6 +760,10 @@ static const char kPSCompat13JSCCleanupJS[] =
     "delete globalThis.structuredClone;"
     "delete globalThis.Float16Array;"
     "delete globalThis.Iterator;"
+    "delete globalThis.Temporal;"
+    "delete globalThis.DisposableStack;"
+    "delete globalThis.AsyncDisposableStack;"
+    "delete globalThis.SuppressedError;"
     "if(typeof Promise==='function'){delete Promise.any;delete Promise.withResolvers;delete Promise.try;}"
     "if(typeof Math==='object'&&Math){delete Math.sumPrecise;}"
     "if(typeof Object==='function'){delete Object.hasOwn;delete Object.groupBy;}"
@@ -859,9 +863,16 @@ static const char kPSCompat13JSCCleanupJS[] =
     "var _OrigE=globalThis[_en];"
     "if(typeof _OrigE==='function'){"
     "var _WrapE=function(message){"
-    "var _a=arguments.length>0?[message]:[];"
-    "if(new.target){return(typeof Reflect==='object'&&Reflect.construct)?Reflect.construct(_OrigE,_a,new.target):(_a.length?new _OrigE(_a[0]):new _OrigE());}"
-    "return _a.length?_OrigE(_a[0]):_OrigE();"
+    "var _hasCause=(arguments.length>=2&&arguments[1]!==null&&typeof arguments[1]==='object'&&('cause' in arguments[1]));"
+    "var _a=_hasCause?[message]:Array.prototype.slice.call(arguments);"
+    "if(new.target){"
+    "if(typeof Reflect==='object'&&Reflect.construct){return Reflect.construct(_OrigE,_a,new.target);}"
+    "if(_a.length===0)return new _OrigE();"
+    "if(_a.length===1)return new _OrigE(_a[0]);"
+    "if(_a.length===2)return new _OrigE(_a[0],_a[1]);"
+    "return new _OrigE(_a[0],_a[1],_a[2]);"
+    "}"
+    "return(typeof Reflect==='object'&&Reflect.apply)?Reflect.apply(_OrigE,this,_a):_OrigE.apply(this,_a);"
     "};"
     "_WrapE.prototype=_OrigE.prototype;"
     "try{Object.setPrototypeOf(_WrapE,_OrigE);}catch(_){}"
@@ -1109,15 +1120,18 @@ static BOOL ps_should_degrade_devicecheck_for_compat(BOOL checkAppAttestEntitlem
     return !hasAppAndTeam;
 }
 
-static NSError *ps_make_devicecheck_unsupported_error(void) {
+static NSError *ps_make_devicecheck_error(NSInteger code) {
     NSString *domain = @"com.apple.devicecheck.error";
     NSString * __unsafe_unretained const *sym =
         (NSString * __unsafe_unretained const *)dlsym(RTLD_DEFAULT, "DCErrorDomain");
     if (sym != NULL && *sym != nil && [*sym isKindOfClass:[NSString class]]) {
         domain = *sym;
     }
-    // DCErrorFeatureUnsupported == 1 in <DeviceCheck/DCError.h>
-    return [NSError errorWithDomain:domain code:1 userInfo:nil];
+    return [NSError errorWithDomain:domain code:code userInfo:nil];
+}
+
+static BOOL ps_app_attest_reports_supported_for_app(void) {
+    return (!pt_is_compat13_7_active() && pt_is_bypass_enabled());
 }
 
 static BOOL ps_dc_should_reject_caller(BOOL checkAppAttestEntitlement, const void *caller) {
@@ -1125,10 +1139,10 @@ static BOOL ps_dc_should_reject_caller(BOOL checkAppAttestEntitlement, const voi
            !ps_is_effective_system_or_playtools_caller(caller);
 }
 
-#define PS_DC_ASYNC_REJECT_IF_NEEDED(isAppAttest, handler, caller)                          \
+#define PS_DC_ASYNC_REJECT_IF_NEEDED(isAppAttest, errCodeExpr, handler, caller)             \
     if (ps_dc_should_reject_caller((isAppAttest), (caller))) {                              \
         if ((handler) != nil) {                                                             \
-            NSError *err = ps_make_devicecheck_unsupported_error();                         \
+            NSError *err = ps_make_devicecheck_error((errCodeExpr));                        \
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{              \
                 (handler)(nil, err);                                                        \
             });                                                                             \
@@ -1153,21 +1167,41 @@ static BOOL ps_dc_should_reject_caller(BOOL checkAppAttestEntitlement, const voi
 }
 
 - (void) pm_ps_appAttest_generateKeyWithCompletionHandler:(void (^)(NSString * _Nullable keyId, NSError * _Nullable error))completionHandler {
-    PS_DC_ASYNC_REJECT_IF_NEEDED(YES, completionHandler, __builtin_return_address(0));
+    // DCErrorUnknownSystemFailure (0) when isSupported == YES; DCErrorFeatureUnsupported (1) when NO.
+    NSInteger errCode = ps_app_attest_reports_supported_for_app() ? 0 : 1;
+    PS_DC_ASYNC_REJECT_IF_NEEDED(YES, errCode, completionHandler, __builtin_return_address(0));
     [self pm_ps_appAttest_generateKeyWithCompletionHandler:completionHandler];
 }
 
 - (void) pm_ps_appAttest_attestKey:(NSString *)keyId
                     clientDataHash:(NSData *)clientDataHash
                  completionHandler:(void (^)(NSData * _Nullable attestationObject, NSError * _Nullable error))completionHandler {
-    PS_DC_ASYNC_REJECT_IF_NEEDED(YES, completionHandler, __builtin_return_address(0));
+    NSInteger errCode = 1;
+    if (ps_app_attest_reports_supported_for_app()) {
+        BOOL validInput = ([keyId isKindOfClass:[NSString class]] &&
+                           keyId.length > 0 &&
+                           [clientDataHash isKindOfClass:[NSData class]] &&
+                           clientDataHash.length == 32U);
+        // DCErrorInvalidInput (2) or DCErrorServerUnavailable (4)
+        errCode = validInput ? 4 : 2;
+    }
+    PS_DC_ASYNC_REJECT_IF_NEEDED(YES, errCode, completionHandler, __builtin_return_address(0));
     [self pm_ps_appAttest_attestKey:keyId clientDataHash:clientDataHash completionHandler:completionHandler];
 }
 
 - (void) pm_ps_appAttest_generateAssertion:(NSString *)keyId
                             clientDataHash:(NSData *)clientDataHash
                          completionHandler:(void (^)(NSData * _Nullable assertionObject, NSError * _Nullable error))completionHandler {
-    PS_DC_ASYNC_REJECT_IF_NEEDED(YES, completionHandler, __builtin_return_address(0));
+    NSInteger errCode = 1;
+    if (ps_app_attest_reports_supported_for_app()) {
+        BOOL validInput = ([keyId isKindOfClass:[NSString class]] &&
+                           keyId.length > 0 &&
+                           [clientDataHash isKindOfClass:[NSData class]] &&
+                           clientDataHash.length == 32U);
+        // DCErrorInvalidInput (2) or DCErrorInvalidKey (3)
+        errCode = validInput ? 3 : 2;
+    }
+    PS_DC_ASYNC_REJECT_IF_NEEDED(YES, errCode, completionHandler, __builtin_return_address(0));
     [self pm_ps_appAttest_generateAssertion:keyId clientDataHash:clientDataHash completionHandler:completionHandler];
 }
 
@@ -1179,7 +1213,7 @@ static BOOL ps_dc_should_reject_caller(BOOL checkAppAttestEntitlement, const voi
 }
 
 - (void) pm_ps_dcDevice_generateTokenWithCompletionHandler:(void (^)(NSData * _Nullable data, NSError * _Nullable error))completion {
-    PS_DC_ASYNC_REJECT_IF_NEEDED(NO, completion, __builtin_return_address(0));
+    PS_DC_ASYNC_REJECT_IF_NEEDED(NO, 1, completion, __builtin_return_address(0));
     [self pm_ps_dcDevice_generateTokenWithCompletionHandler:completion];
 }
 

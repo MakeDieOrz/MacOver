@@ -390,6 +390,7 @@ __attribute__((visibility("hidden"))) ssize_t pt_fs_fsgetpath_ext_with_caller(ch
 __attribute__((visibility("hidden"))) int pt_fs_searchfs_with_caller(const char *path, void *searchblock, unsigned long *nummatches, unsigned int scriptcode, unsigned int options, void *state, const void *caller);
 __attribute__((visibility("hidden"))) Boolean pt_CFURLCopyResourcePropertyForKey(CFURLRef url, CFStringRef key, void *propertyValueTypeRefPtr, CFErrorRef *error);
 __attribute__((visibility("hidden"))) CFDictionaryRef pt_CFURLCopyResourcePropertiesForKeys(CFURLRef url, CFArrayRef keys, CFErrorRef *error);
+__attribute__((visibility("hidden"))) BOOL pt_path_is_container_documents_or_tmp(const char *path);
 
 #ifdef __cplusplus
 }

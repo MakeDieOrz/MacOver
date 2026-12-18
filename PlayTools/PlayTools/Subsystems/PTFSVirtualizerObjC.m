@@ -1024,10 +1024,12 @@ static NSArray<NSString *> *ps_filter_dir_items(NSArray<NSString *> *items, NSSt
     NSUInteger count = items.count;
     for (NSUInteger i = 0; i < count; i++) {
         NSString *item = items[i];
-        BOOL hide = ps_has_hidden_fs_substring(item);
-        if (!hide && baseDir.length > 0) {
+        BOOL hide = NO;
+        if (baseDir.length > 0) {
             NSString *childPath = [baseDir stringByAppendingPathComponent:item];
             hide = ps_is_hidden_path(childPath, caller);
+        } else {
+            hide = ps_has_hidden_fs_substring(item);
         }
         if (hide) {
             if (filtered == nil) {
@@ -1048,6 +1050,9 @@ static NSArray<NSString *> *ps_filter_dir_items(NSArray<NSString *> *items, NSSt
 static inline BOOL ps_is_hidden_url_item(NSString *itemPath, const void *caller) {
     if (itemPath.length == 0) {
         return NO;
+    }
+    if ([itemPath hasPrefix:@"/"]) {
+        return ps_is_hidden_path(itemPath, caller);
     }
     if (ps_has_hidden_fs_substring(itemPath)) {
         return YES;
@@ -1169,14 +1174,13 @@ static const uint8_t kPSEnumBasePathKey = 0;
         }
         if (isAppCaller) {
             NSString *rel = (NSString *)obj;
-            if (ps_has_hidden_fs_substring(rel)) {
-                continue;
-            }
             if (baseDir.length > 0) {
                 NSString *fullPath = [baseDir stringByAppendingPathComponent:rel];
                 if (ps_is_hidden_path(fullPath, caller)) {
                     continue;
                 }
+            } else if (ps_has_hidden_fs_substring(rel)) {
+                continue;
             }
         }
         return obj;
