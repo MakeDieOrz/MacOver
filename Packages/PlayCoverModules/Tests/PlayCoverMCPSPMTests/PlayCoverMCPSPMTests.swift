@@ -178,10 +178,13 @@ struct PlayCoverMCPSPMTests {
             .appendingPathComponent("missing-mcp-session-\(UUID().uuidString).json")
         let emptyAppsDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("empty-mcp-apps-\(UUID().uuidString)", isDirectory: true)
-        let runner = MCPCLIRunner(config: MCPCLIServerConfig(
-            sessionURL: missingSession,
-            applicationsDirectory: emptyAppsDir
-        ))
+        let runner = MCPCLIRunner(
+            config: MCPCLIServerConfig(
+                sessionURL: missingSession,
+                applicationsDirectory: emptyAppsDir
+            ),
+            isMCPEnabledOffline: { true }
+        )
 
         let initPayload = #"{"jsonrpc":"2.0","id":1,"method":"initialize","#
             + #""params":{"protocolVersion":"2025-03-26"}}"#
@@ -271,6 +274,19 @@ struct PlayCoverMCPSPMTests {
         let offlineList = await runner.dispatchToolCall(name: "macover_apps", arguments: ["op": .string("list")])
         #expect(offlineList.isError == nil)
 
+        let disabledRunner = MCPCLIRunner(
+            config: MCPCLIServerConfig(
+                sessionURL: missingSession,
+                applicationsDirectory: emptyAppsDir
+            ),
+            isMCPEnabledOffline: { false }
+        )
+        let disabledList = await disabledRunner.dispatchToolCall(
+            name: "macover_apps",
+            arguments: ["op": .string("list")]
+        )
+        #expect(disabledList.isError == true)
+
         let offlineUI = await runner.dispatchToolCall(
             name: "macover_ui_snapshot",
             arguments: ["bundleID": .string("com.example.app")]
@@ -289,10 +305,13 @@ struct PlayCoverMCPSPMTests {
         let badSession = MCPDaemonSession(port: port, token: "wrong-token", pid: getpid(), version: "1.0.10")
         try MCPDaemonSessionFile.write(badSession, to: badSessionURL)
 
-        let liveFailRunner = MCPCLIRunner(config: MCPCLIServerConfig(
-            sessionURL: badSessionURL,
-            applicationsDirectory: emptyAppsDir
-        ))
+        let liveFailRunner = MCPCLIRunner(
+            config: MCPCLIServerConfig(
+                sessionURL: badSessionURL,
+                applicationsDirectory: emptyAppsDir
+            ),
+            isMCPEnabledOffline: { true }
+        )
         let failedList = await liveFailRunner.dispatchToolCall(
             name: "macover_apps",
             arguments: ["op": .string("list")]

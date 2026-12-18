@@ -691,7 +691,11 @@ final class PlaySettingsTests {
         let portraitURL = tempDir.appendingPathComponent("com.example.strict.portrait.plist")
         try encoder.encode(makeStrictPortraitTestSettingsData()).write(to: portraitURL)
 
-        let playSettings = PlaySettings(settingsURL: portraitURL, bundleIdentifier: "com.example.strict.portrait")
+        let playSettings = PlaySettings(
+            settingsURL: portraitURL,
+            bundleIdentifier: "com.example.strict.portrait",
+            hostAppleGPUFamilyOverride: 1008
+        )
         #expect(playSettings.strictEmulationMode)
         #expect((playSettings.strictViewportOrientation as String) == "portrait")
         #expect((playSettings.strictViewportScaleMode as String) == "native1x")
@@ -724,9 +728,19 @@ final class PlaySettingsTests {
         let reloadedStrict = PlaySettings(
             settingsURL: portraitURL,
             bundleIdentifier: playSettings.bundleIdentifier,
-            keymappingStateURL: playSettings.keymappingStateUrl
+            keymappingStateURL: playSettings.keymappingStateUrl,
+            hostAppleGPUFamilyOverride: 1008
         )
         #expect(reloadedStrict.keymappingDisabledAt == 12.0)
+
+        let apple7Coerced = PlaySettings(
+            settingsURL: portraitURL,
+            bundleIdentifier: "com.example.strict.portrait.m1",
+            hostAppleGPUFamilyOverride: 1007
+        )
+        #expect((apple7Coerced.deviceModel as String) == "iPhone13,4")
+        #expect(apple7Coerced.windowSizeWidth == 428)
+        #expect(apple7Coerced.windowSizeHeight == 926)
     }
 
     @Test
