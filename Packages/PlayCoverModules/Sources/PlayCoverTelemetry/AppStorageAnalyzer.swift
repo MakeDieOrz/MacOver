@@ -273,6 +273,8 @@ public actor AppStorageAnalyzer {
         return (nextZone, nextCaches)
     }
 
+    private static let maxDirectoryTraversalDepth = 128
+
     // swiftlint:disable:next function_parameter_count
     private static func scanContainerDir(
         dirFD: Int32,
@@ -286,57 +288,112 @@ public actor AppStorageAnalyzer {
         cachesBytes: inout UInt64,
         metalBytes: inout UInt64
     ) {
-        var subdirs: [(name: String, zone: ContainerRootZone, inCaches: Bool, inMetal: Bool)] = []
-        POSIXDirWalker.walkEntries(
-            dirFD: dirFD,
-            includeAllocSize: true,
-            bulkBuf: bulkBuf,
-            bulkBufSize: bulkBufSize
-        ) { entry in
-            let isDir = entry.objType == UInt32(VDIR.rawValue)
-            let isReg = entry.objType == UInt32(VREG.rawValue)
-            guard isDir || isReg else { return }
-            let compMetal = parentMetal
-                || strcasestr(entry.namePtr, "com.apple.metal") != nil
-                || (depth >= 1 && strncasecmp(entry.namePtr, "shader", 6) == 0)
-            if isReg {
-                let isFileMetal = compMetal || (
-                    entry.nameLen >= 9
-                        && strcasecmp(entry.namePtr.advanced(by: entry.nameLen - 9), ".metallib") == 0
-                )
-                if isFileMetal { metalBytes += entry.allocatedBytes }
-                if parentCaches || isFileMetal {
-                    cachesBytes += entry.allocatedBytes
-                } else {
-                    dataBytes += entry.allocatedBytes
-                }
-            } else {
-                let classified = classifyContainerSubdir(
-                    namePtr: entry.namePtr,
-                    depth: depth,
-                    rootZone: rootZone,
-                    parentCaches: parentCaches
-                )
-                subdirs.append((String(cString: entry.namePtr), classified.nextZone, classified.nextCaches, compMetal))
-            }
+        struct SubEntry {
+            let name: String
+            let zone: ContainerRootZone
+            let inCaches: Bool
+            let inMetal: Bool
+        }
+        struct ContainerScanCursor {
+            let zone: ContainerRootZone
+            let parentCaches: Bool
+            let parentMetal: Bool
+        }
+        struct Frame {
+            let fd: Int32
+            let ownsFD: Bool
+            let depth: Int
+            let subdirs: [SubEntry]
+            var nextIndex: Int
         }
 
-        for sub in subdirs {
-            let childFD = Darwin.openat(dirFD, sub.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard childFD >= 0 else { continue }
-            scanContainerDir(
-                dirFD: childFD,
-                depth: depth + 1,
-                rootZone: sub.zone,
-                parentCaches: sub.inCaches,
-                parentMetal: sub.inMetal,
+        func readContainerFrame(
+            fd: Int32,
+            ownsFD: Bool,
+            depth: Int,
+            cursor: ContainerScanCursor
+        ) -> Frame? {
+            var subdirs: [SubEntry] = []
+            POSIXDirWalker.walkEntries(
+                dirFD: fd,
+                includeAllocSize: true,
                 bulkBuf: bulkBuf,
-                bulkBufSize: bulkBufSize,
-                dataBytes: &dataBytes,
-                cachesBytes: &cachesBytes,
-                metalBytes: &metalBytes
-            )
-            _ = Darwin.close(childFD)
+                bulkBufSize: bulkBufSize
+            ) { entry in
+                let isDir = entry.objType == UInt32(VDIR.rawValue)
+                let isReg = entry.objType == UInt32(VREG.rawValue)
+                guard isDir || isReg else { return }
+                let compMetal = cursor.parentMetal
+                    || strcasestr(entry.namePtr, "com.apple.metal") != nil
+                    || (depth >= 1 && strncasecmp(entry.namePtr, "shader", 6) == 0)
+                if isReg {
+                    let isFileMetal = compMetal || (
+                        entry.nameLen >= 9
+                            && strcasecmp(entry.namePtr.advanced(by: entry.nameLen - 9), ".metallib") == 0
+                    )
+                    if isFileMetal { metalBytes += entry.allocatedBytes }
+                    if cursor.parentCaches || isFileMetal {
+                        cachesBytes += entry.allocatedBytes
+                    } else {
+                        dataBytes += entry.allocatedBytes
+                    }
+                } else if depth < maxDirectoryTraversalDepth {
+                    let classified = classifyContainerSubdir(
+                        namePtr: entry.namePtr,
+                        depth: depth,
+                        rootZone: cursor.zone,
+                        parentCaches: cursor.parentCaches
+                    )
+                    subdirs.append(SubEntry(
+                        name: String(cString: entry.namePtr),
+                        zone: classified.nextZone,
+                        inCaches: classified.nextCaches,
+                        inMetal: compMetal
+                    ))
+                }
+            }
+            if subdirs.isEmpty {
+                if ownsFD {
+                    _ = Darwin.close(fd)
+                }
+                return nil
+            }
+            return Frame(fd: fd, ownsFD: ownsFD, depth: depth, subdirs: subdirs, nextIndex: 0)
+        }
+
+        var stack: [Frame] = []
+        if let rootFrame = readContainerFrame(
+            fd: dirFD,
+            ownsFD: false,
+            depth: depth,
+            cursor: ContainerScanCursor(zone: rootZone, parentCaches: parentCaches, parentMetal: parentMetal)
+        ) {
+            stack.append(rootFrame)
+        }
+
+        while !stack.isEmpty {
+            let lastIdx = stack.count - 1
+            if stack[lastIdx].nextIndex >= stack[lastIdx].subdirs.count {
+                let popped = stack.removeLast()
+                if popped.ownsFD {
+                    _ = Darwin.close(popped.fd)
+                }
+                continue
+            }
+            let sub = stack[lastIdx].subdirs[stack[lastIdx].nextIndex]
+            let parentFD = stack[lastIdx].fd
+            let childDepth = stack[lastIdx].depth + 1
+            stack[lastIdx].nextIndex += 1
+            let childFD = Darwin.openat(parentFD, sub.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard childFD >= 0 else { continue }
+            if let childFrame = readContainerFrame(
+                fd: childFD,
+                ownsFD: true,
+                depth: childDepth,
+                cursor: ContainerScanCursor(zone: sub.zone, parentCaches: sub.inCaches, parentMetal: sub.inMetal)
+            ) {
+                stack.append(childFrame)
+            }
         }
     }
 
@@ -346,25 +403,60 @@ public actor AppStorageAnalyzer {
         bulkBufSize: Int,
         totalBytes: inout UInt64
     ) {
-        var subdirs: [String] = []
-        POSIXDirWalker.walkEntries(
-            dirFD: dirFD,
-            includeAllocSize: true,
-            bulkBuf: bulkBuf,
-            bulkBufSize: bulkBufSize
-        ) { entry in
-            if entry.objType == UInt32(VREG.rawValue) {
-                totalBytes += entry.allocatedBytes
-            } else if entry.objType == UInt32(VDIR.rawValue) {
-                subdirs.append(String(cString: entry.namePtr))
-            }
+        struct Frame {
+            let fd: Int32
+            let ownsFD: Bool
+            let depth: Int
+            let subdirs: [String]
+            var nextIndex: Int
         }
 
-        for name in subdirs {
-            let childFD = Darwin.openat(dirFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        func readSimpleFrame(fd: Int32, ownsFD: Bool, depth: Int) -> Frame? {
+            var subdirs: [String] = []
+            POSIXDirWalker.walkEntries(
+                dirFD: fd,
+                includeAllocSize: true,
+                bulkBuf: bulkBuf,
+                bulkBufSize: bulkBufSize
+            ) { entry in
+                if entry.objType == UInt32(VREG.rawValue) {
+                    totalBytes += entry.allocatedBytes
+                } else if entry.objType == UInt32(VDIR.rawValue), depth < maxDirectoryTraversalDepth {
+                    subdirs.append(String(cString: entry.namePtr))
+                }
+            }
+            if subdirs.isEmpty {
+                if ownsFD {
+                    _ = Darwin.close(fd)
+                }
+                return nil
+            }
+            return Frame(fd: fd, ownsFD: ownsFD, depth: depth, subdirs: subdirs, nextIndex: 0)
+        }
+
+        var stack: [Frame] = []
+        if let rootFrame = readSimpleFrame(fd: dirFD, ownsFD: false, depth: 0) {
+            stack.append(rootFrame)
+        }
+
+        while !stack.isEmpty {
+            let lastIdx = stack.count - 1
+            if stack[lastIdx].nextIndex >= stack[lastIdx].subdirs.count {
+                let popped = stack.removeLast()
+                if popped.ownsFD {
+                    _ = Darwin.close(popped.fd)
+                }
+                continue
+            }
+            let name = stack[lastIdx].subdirs[stack[lastIdx].nextIndex]
+            let parentFD = stack[lastIdx].fd
+            let childDepth = stack[lastIdx].depth + 1
+            stack[lastIdx].nextIndex += 1
+            let childFD = Darwin.openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard childFD >= 0 else { continue }
-            scanSimpleDir(dirFD: childFD, bulkBuf: bulkBuf, bulkBufSize: bulkBufSize, totalBytes: &totalBytes)
-            _ = Darwin.close(childFD)
+            if let childFrame = readSimpleFrame(fd: childFD, ownsFD: true, depth: childDepth) {
+                stack.append(childFrame)
+            }
         }
     }
 }

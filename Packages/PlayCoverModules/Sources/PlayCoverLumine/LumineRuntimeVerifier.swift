@@ -227,9 +227,10 @@ public enum LumineRuntimeVerifier {
         for entry in manifest.files {
             try validateSafeRelativePath(entry.path)
         }
+        let revokedCDHashes = Set(revocations.cdhashes.map { $0.lowercased() })
         for exe in manifest.executables {
             try validateSafeRelativePath(exe.path)
-            if revocations.cdhashes.contains(exe.cdhash.lowercased()) {
+            if revokedCDHashes.contains(exe.cdhash.lowercased()) {
                 throw LumineVerificationError.revokedCDHash(exe.cdhash)
             }
         }
@@ -301,6 +302,9 @@ public enum LumineRuntimeVerifier {
                     actual: codeInfo.cdhashHex
                 )
             }
+            if revokedCDHashes.contains(codeInfo.cdhashHex) {
+                throw LumineVerificationError.revokedCDHash(codeInfo.cdhashHex)
+            }
         }
 
         return manifest
@@ -371,6 +375,9 @@ public enum LumineRuntimeVerifier {
         var staticCode: SecStaticCode?
         guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess,
               let sCode = staticCode else {
+            return nil
+        }
+        guard SecStaticCodeCheckValidity(sCode, [], nil) == errSecSuccess else {
             return nil
         }
         var infoRef: CFDictionary?

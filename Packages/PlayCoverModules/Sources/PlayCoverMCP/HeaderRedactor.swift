@@ -88,6 +88,31 @@ public enum HeaderRedactor {
         return sensitiveSubstrings.contains(where: { lower.contains($0) })
     }
 
+    private static let inlineTokenRegexes: [NSRegularExpression] = [
+        #"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"#,
+        #"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b"#,
+        #"\bsk-[A-Za-z0-9_-]{12,}\b"#,
+        #"\bghp_[A-Za-z0-9_]{12,}\b"#,
+        #"\bgithub_pat_[A-Za-z0-9_]{16,}\b"#,
+        #"\bhf_[A-Za-z0-9]{12,}\b"#,
+        #"\bAKIA[0-9A-Z]{16}\b"#,
+        #"(?i)"(?:password|passwd|secret|token|api_?key|access_?token|refresh_?token|authorization)"\s*:\s*"[^"]*"?"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
+    public static func redactInlineTokens(in line: String) -> String {
+        guard !line.isEmpty else { return line }
+        var output = line
+        for regex in inlineTokenRegexes {
+            let range = NSRange(output.startIndex..<output.endIndex, in: output)
+            output = regex.stringByReplacingMatches(
+                in: output,
+                range: range,
+                withTemplate: redactedPlaceholder
+            )
+        }
+        return output
+    }
+
     public static func redact(
         headers: [String: String],
         allowSensitiveHeaders: Bool
@@ -98,7 +123,16 @@ public enum HeaderRedactor {
         var out: [String: String] = [:]
         out.reserveCapacity(headers.count)
         for (key, value) in headers {
-            out[key] = isSensitiveHeader(key) ? redactedPlaceholder : value
+            if isSensitiveHeader(key) || looksLikeInlineSecretToken(value) {
+                out[key] = redactedPlaceholder
+            } else {
+                let lower = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if lower == "location" || lower == "referer" || lower == "referrer" || value.contains("://") {
+                    out[key] = redactInlineTokens(in: redactURL(value, allowSensitiveHeaders: false))
+                } else {
+                    out[key] = redactInlineTokens(in: value)
+                }
+            }
         }
         return out
     }
@@ -112,6 +146,9 @@ public enum HeaderRedactor {
         }
         guard var components = URLComponents(string: urlString) else {
             return redactMalformedURL(urlString)
+        }
+        if components.user != nil {
+            components.user = redactedPlaceholder
         }
         if components.password != nil {
             components.password = redactedPlaceholder
@@ -179,12 +216,11 @@ public enum HeaderRedactor {
             return base
         }
         let userInfo = authority[..<atIdx]
-        guard let colonIdx = userInfo.firstIndex(of: ":") else {
-            return base
-        }
-        let user = userInfo[..<colonIdx]
         let hostAndRest = base[atIdx...]
-        return "\(base[..<schemeRange.upperBound])\(user):\(redactedPlaceholder)\(hostAndRest)"
+        if userInfo.contains(":") {
+            return "\(base[..<schemeRange.upperBound])\(redactedPlaceholder):\(redactedPlaceholder)\(hostAndRest)"
+        }
+        return "\(base[..<schemeRange.upperBound])\(redactedPlaceholder)\(hostAndRest)"
     }
 
     public static func redactKeyValueDelimitedString(_ input: String, separator: Character) -> String {
@@ -213,6 +249,11 @@ public enum HeaderRedactor {
         guard trimmed.count >= 16 else { return false }
         let lower = trimmed.lowercased()
         if lower.hasPrefix("bearer ") || lower.hasPrefix("basic ") {
+            return true
+        }
+        if trimmed.hasPrefix("sk-") || trimmed.hasPrefix("ghp_")
+            || trimmed.hasPrefix("github_pat_") || trimmed.hasPrefix("hf_")
+            || trimmed.hasPrefix("AKIA") {
             return true
         }
         // Compact JWS/JWT format: three base64url segments starting with eyJ

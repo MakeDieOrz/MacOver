@@ -67,7 +67,8 @@ public enum LumineActionParser {
     private static let actionEnd = "<|action_end|>"
 
     public static func parse(_ rawContent: String) throws -> LumineParsedTurn {
-        if rawContent.contains("<think>") || rawContent.contains("</think>") {
+        if rawContent.range(of: "<think>", options: .caseInsensitive) != nil
+            || rawContent.range(of: "</think>", options: .caseInsensitive) != nil {
             throw LumineActionParseError.forbiddenThinkTag
         }
 
@@ -121,11 +122,12 @@ public enum LumineActionParser {
             return LumineActionSlice(tokens: tokens)
         }
 
+        let clampDelta: (Double) -> Double = { min(max($0, -10_000.0), 10_000.0) }
         return LumineParsedTurn(
             thought: thought,
-            dx: dx,
-            dy: dy,
-            wheel: wheel,
+            dx: clampDelta(dx),
+            dy: clampDelta(dy),
+            wheel: clampDelta(wheel),
             slices: slices
         )
     }

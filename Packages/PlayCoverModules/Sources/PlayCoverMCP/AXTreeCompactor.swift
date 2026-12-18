@@ -42,6 +42,18 @@ public enum AXTreeCompactor {
         return nil
     }
 
+    private static func clampedCoordinateInt(_ value: Double) -> Int {
+        guard value.isFinite else { return 0 }
+        let clamped = max(-1_000_000.0, min(1_000_000.0, value.rounded()))
+        return Int(clamped)
+    }
+
+    private static func clampedDimensionInt(_ value: Double) -> Int {
+        guard value.isFinite else { return 0 }
+        let clamped = max(0.0, min(32_768.0, value.rounded()))
+        return Int(clamped)
+    }
+
     public static func compact(
         snapshot: RawUITreeSnapshot,
         query: UISnapshotQuery = UISnapshotQuery(),
@@ -63,8 +75,8 @@ public enum AXTreeCompactor {
             ) {
                 startRoots = [scoped]
             } else {
-                let widthInt = Int(snapshot.width.rounded())
-                let heightInt = Int(snapshot.height.rounded())
+                let widthInt = clampedDimensionInt(snapshot.width)
+                let heightInt = clampedDimensionInt(snapshot.height)
                 let header = "# app=\(snapshot.bundleID) pid=\(snapshot.pid) \(widthInt)x\(heightInt)"
                     + " rev=\(revision) scopeNotFound=1"
                 return CompactedUISnapshot(
@@ -96,8 +108,8 @@ public enum AXTreeCompactor {
         var lines: [String] = []
         var truncatedByLimit = false
         var usedSemanticKeys: [String: Int] = [:]
-        let widthInt = Int(snapshot.width.rounded())
-        let heightInt = Int(snapshot.height.rounded())
+        let widthInt = clampedDimensionInt(snapshot.width)
+        let heightInt = clampedDimensionInt(snapshot.height)
         let header = "# app=\(snapshot.bundleID) pid=\(snapshot.pid) \(widthInt)x\(heightInt) rev=\(revision)"
         lines.append(header)
 
@@ -479,12 +491,14 @@ public enum AXTreeCompactor {
         case .none:
             break
         case .center:
-            parts.append("@(\(Int(node.frame.centerX.rounded())),\(Int(node.frame.centerY.rounded())))")
+            let cx = clampedCoordinateInt(node.frame.centerX)
+            let cy = clampedCoordinateInt(node.frame.centerY)
+            parts.append("@(\(cx),\(cy))")
         case .rect:
-            let rx = Int(node.frame.x.rounded())
-            let ry = Int(node.frame.y.rounded())
-            let rw = Int(node.frame.width.rounded())
-            let rh = Int(node.frame.height.rounded())
+            let rx = clampedCoordinateInt(node.frame.x)
+            let ry = clampedCoordinateInt(node.frame.y)
+            let rw = clampedDimensionInt(node.frame.width)
+            let rh = clampedDimensionInt(node.frame.height)
             parts.append("@(\(rx),\(ry),\(rw)x\(rh))")
         }
         return parts.joined(separator: " ")

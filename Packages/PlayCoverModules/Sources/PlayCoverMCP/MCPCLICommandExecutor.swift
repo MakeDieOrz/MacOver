@@ -178,6 +178,14 @@ public enum MCPCLICommandExecutor {
         if let sub, confirmedSubcommands[cmd]?.contains(sub) == true {
             return "\(cmd) \(sub)"
         }
+        if cmd == "run" {
+            let hasSensitiveRunFlags = normalizedArgs.dropFirst().contains { arg in
+                arg == "--ipa" || arg.hasPrefix("--ipa=") || arg == "--rm"
+            }
+            if hasSensitiveRunFlags {
+                return "run"
+            }
+        }
         return nil
     }
 
@@ -250,7 +258,8 @@ public enum MCPCLICommandExecutor {
 
     public static func executeDetailed(
         arguments: [String: MCPJSONValue],
-        manager: MCContainerManager
+        manager: MCContainerManager,
+        redactSensitiveLogs: Bool = true
     ) async -> MCPCLICommandOutcome {
         guard let rawArgs = parseValidatedArgs(from: arguments) else {
             return failureOutcome("Invalid 'args': expected array of up to \(maxArgumentCount) non-null strings.")
@@ -309,22 +318,33 @@ public enum MCPCLICommandExecutor {
             return failureOutcome("CLI command cancelled.", exitCode: 130)
         }
 
-        let result = formatOutcome(exitCode: exitCode, stdout: stdoutBuffer.text, stderr: stderrBuffer.text)
+        let resolvedCommand = commandAndSubcommand(from: normalized)?.cmd
+        let result = formatOutcome(
+            exitCode: exitCode,
+            stdout: stdoutBuffer.text,
+            stderr: stderrBuffer.text,
+            redactSensitiveOutput: redactSensitiveLogs && resolvedCommand == "logs"
+        )
         let shouldReload = (exitCode == 0) && isMutatingCommand(normalized)
         return MCPCLICommandOutcome(result: result, exitCode: exitCode, shouldReloadRuntime: shouldReload)
     }
 
-    private static let pathFlagsWithValue: Set<String> = [
-        "-o", "--output", "-i", "--input", "-f", "--file", "--ipa", "--app"
+    private static let generalPathFlagsWithValue: Set<String> = [
+        "-o", "--output", "-i", "--input", "--ipa", "--app"
     ]
     private static let sensitiveHomeSubpaths: [String] = [
-        ".ssh", ".gnupg", ".aws", ".kube", ".docker",
+        ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config", ".vphone",
         ".zshrc", ".bashrc", ".zprofile", ".bash_profile",
+        ".zshenv", ".zlogin", ".profile",
         ".npmrc", ".netrc", ".pypirc", ".git-credentials",
         "Library/Keychains", "Library/Cookies", "Library/Mail", "Library/Messages",
-        "Library/Safari", "Library/LaunchAgents",
+        "Library/Safari", "Library/LaunchAgents", "Library/Preferences",
         "Library/Application Support/Google/Chrome",
-        "Library/Application Support/Firefox"
+        "Library/Application Support/Firefox",
+        "Library/Application Support/MacOver",
+        "Library/Application Support/vphone-launchpad",
+        "Library/Containers/app.makedie.MacOver",
+        "Library/Containers/io.playcover.PlayCover"
     ]
 
     public static func validateHostPaths(in normalizedArgs: [String]) -> String? {
@@ -337,7 +357,7 @@ public enum MCPCLICommandExecutor {
                 return error
             }
         }
-        return nil
+        return validateBuildCoverfileReferences(in: normalizedArgs)
     }
 
     private static func isStrictBundleVersionIdentifier(_ target: String) -> Bool {
@@ -364,7 +384,7 @@ public enum MCPCLICommandExecutor {
     private static func validateBundleUsePath(in normalizedArgs: [String]) -> String? {
         let tokens = positionalTokens(from: normalizedArgs)
         guard tokens.first == "bundle",
-              tokens.dropFirst().first == "use",
+              tokens.dropFirst().first == "use" || tokens.dropFirst().first == "verify",
               tokens.count >= 3 else {
             return nil
         }
@@ -374,7 +394,8 @@ public enum MCPCLICommandExecutor {
         }
         let expanded = (target as NSString).expandingTildeInPath
         var cwdStat = Darwin.stat()
-        if expanded == target,
+        if tokens[1] == "use",
+           expanded == target,
            isStrictBundleVersionIdentifier(target),
            Darwin.lstat(URL(fileURLWithPath: expanded).path, &cwdStat) != 0 {
             return nil
@@ -421,6 +442,10 @@ public enum MCPCLICommandExecutor {
 
     private static func extractHostPathArguments(from args: [String]) -> [String] {
         let filtered = positionalTokens(from: args)
+        let cmd = commandAndSubcommand(from: args)?.cmd
+        let activePathFlags = (cmd == "build")
+            ? generalPathFlagsWithValue.union(["-f", "--file"])
+            : generalPathFlagsWithValue
         var paths: [String] = []
         var positionals: [String] = []
         var postDashTokens: [String] = []
@@ -435,13 +460,13 @@ public enum MCPCLICommandExecutor {
             }
             if let eqIdx = arg.firstIndex(of: "="), arg.hasPrefix("--") {
                 let flag = String(arg[..<eqIdx])
-                if pathFlagsWithValue.contains(flag) {
+                if activePathFlags.contains(flag) {
                     paths.append(String(arg[arg.index(after: eqIdx)...]))
                 }
                 index += 1
                 continue
             }
-            if pathFlagsWithValue.contains(arg) {
+            if activePathFlags.contains(arg) {
                 if index + 1 < filtered.count {
                     paths.append(filtered[index + 1])
                 }
@@ -468,7 +493,7 @@ public enum MCPCLICommandExecutor {
                     paths.append(filtered[3])
                 }
             case "cp":
-                for arg in filtered.dropFirst() where !isContainerCopyPath(arg) {
+                for arg in filtered.dropFirst() where arg != "--" && !isContainerCopyPath(arg) {
                     paths.append(arg)
                 }
             default:
@@ -532,11 +557,74 @@ public enum MCPCLICommandExecutor {
         let lastName = rawURL.lastPathComponent.lowercased()
         let lowerPath = canonical.lowercased()
         if lowerPath.contains("/playchain")
+            || lastName == "daemon.json"
             || lastName == "mcp-session.json"
-            || (lastName == "token" && (lowerPath.contains("/vphone") || lowerPath.contains("/macover"))) {
+            || lastName == "keycover.json"
+            || lastName == "mitm-root-key.der"
+            || ((lastName == "token" || lastName.hasSuffix(".token"))
+                && (lowerPath.contains("/vphone") || lowerPath.contains("/macover"))) {
             return "Rejected protected MacOver credential/session path: '\(rawURL.lastPathComponent)'."
         }
         return nil
+    }
+
+    private static func validateBuildCoverfileReferences(in normalizedArgs: [String]) -> String? {
+        let filtered = positionalTokens(from: normalizedArgs)
+        guard filtered.first == "build" else { return nil }
+        let rawPaths = extractHostPathArguments(from: normalizedArgs)
+        guard let rawContext = rawPaths.last else { return nil }
+        let cleanContext = (rawContext.trimmingCharacters(in: .whitespacesAndNewlines) as NSString)
+            .expandingTildeInPath
+        let contextURL = URL(fileURLWithPath: cleanContext, isDirectory: true)
+        var explicitCoverfilePath: String?
+        let skipNextFlags: Set<String> = ["-t", "--tag", "-o", "--output", "--platform", "--device"]
+        var idx = 0
+        while idx < filtered.count {
+            let arg = filtered[idx]
+            if arg == "--" { break }
+            if arg == "-f" || arg == "--file", idx + 1 < filtered.count {
+                explicitCoverfilePath = filtered[idx + 1]
+                break
+            }
+            if arg.hasPrefix("--file=") {
+                explicitCoverfilePath = String(arg.dropFirst("--file=".count))
+                break
+            }
+            if skipNextFlags.contains(arg) {
+                idx += 2
+                continue
+            }
+            idx += 1
+        }
+        let coverfileURL: URL
+        if let explicitCoverfilePath {
+            let cleanFile = (explicitCoverfilePath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString)
+                .expandingTildeInPath
+            coverfileURL = URL(fileURLWithPath: cleanFile)
+        } else {
+            coverfileURL = contextURL.appendingPathComponent("Coverfile", isDirectory: false)
+            if let defaultFileError = validateSingleHostPath(coverfileURL.path) {
+                return defaultFileError
+            }
+        }
+        guard FileManager.default.fileExists(atPath: coverfileURL.path),
+              let contents = try? String(contentsOf: coverfileURL, encoding: .utf8) else {
+            return nil
+        }
+        do {
+            let parsed = try MCCoverfileParser.parse(contents: contents, contextDirectory: contextURL)
+            for step in parsed.steps {
+                for relPath in step.instruction.referencedContextPaths {
+                    let candidateURL = URL(fileURLWithPath: relPath, relativeTo: contextURL).standardizedFileURL
+                    if let error = validateSingleHostPath(candidateURL.path) {
+                        return error
+                    }
+                }
+            }
+            return nil
+        } catch {
+            return "Rejected Coverfile context reference: \(error.localizedDescription)"
+        }
     }
 
     private static func parseValidatedArgs(from arguments: [String: MCPJSONValue]) -> [String]? {
@@ -565,25 +653,32 @@ public enum MCPCLICommandExecutor {
         return ["--format", requestedFormat] + normalized
     }
 
-    private static func formatOutcome(exitCode: Int32, stdout: String, stderr: String) -> MCPToolCallResult {
+    private static func formatOutcome(
+        exitCode: Int32,
+        stdout: String,
+        stderr: String,
+        redactSensitiveOutput: Bool = false
+    ) -> MCPToolCallResult {
+        let finalStdout = redactSensitiveOutput ? MCPDiagnosticsFilter.redactLogText(stdout) : stdout
+        let finalStderr = redactSensitiveOutput ? MCPDiagnosticsFilter.redactLogText(stderr) : stderr
         var payload: [String: MCPJSONValue] = [
             "exitCode": .int(Int(exitCode))
         ]
         if exitCode == 0 {
-            let trimmed = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = finalStdout.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.hasPrefix("{") || trimmed.hasPrefix("["),
                let jsonData = trimmed.data(using: .utf8),
                let parsed = try? JSONDecoder().decode(MCPJSONValue.self, from: jsonData),
                parsed.objectValue != nil || parsed.arrayValue != nil {
                 payload["data"] = parsed
-            } else if !stdout.isEmpty {
-                payload["stdout"] = .string(stdout)
+            } else if !finalStdout.isEmpty {
+                payload["stdout"] = .string(finalStdout)
             }
-        } else if !stdout.isEmpty {
-            payload["stdout"] = .string(stdout)
+        } else if !finalStdout.isEmpty {
+            payload["stdout"] = .string(finalStdout)
         }
-        if !stderr.isEmpty {
-            payload["stderr"] = .string(stderr)
+        if !finalStderr.isEmpty {
+            payload["stderr"] = .string(finalStderr)
         }
         return .json(.object(payload), isError: exitCode != 0)
     }

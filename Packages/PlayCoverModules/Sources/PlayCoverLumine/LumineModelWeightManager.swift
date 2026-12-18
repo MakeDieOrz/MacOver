@@ -456,8 +456,20 @@ public final class URLSessionResumableShardDownloader: LumineShardDownloading, @
             }
 
             let isPartial = (http.statusCode == 206 && resumeOffset > 0)
+            let baseOffset = isPartial ? resumeOffset : 0
+            if request.expectedSize > 0, http.expectedContentLength > 0 {
+                let projected = baseOffset + http.expectedContentLength
+                if projected > request.expectedSize {
+                    completionHandler(.cancel)
+                    finish(with: LumineWeightManagerError.downloadFailed(
+                        path: request.relativePath,
+                        detail: "Content-Length \(projected) exceeds expected size \(request.expectedSize)"
+                    ))
+                    return
+                }
+            }
             do {
-                try openPartDescriptor(appendAtOffset: isPartial ? resumeOffset : 0)
+                try openPartDescriptor(appendAtOffset: baseOffset)
                 completionHandler(.allow)
             } catch {
                 completionHandler(.cancel)
@@ -470,8 +482,15 @@ public final class URLSessionResumableShardDownloader: LumineShardDownloading, @
             do {
                 try lock.withLock {
                     guard !cancelledByHost, fd >= 0 else { return }
+                    let nextBytes = currentBytes + Int64(data.count)
+                    if request.expectedSize > 0, nextBytes > request.expectedSize {
+                        throw LumineWeightManagerError.downloadFailed(
+                            path: request.relativePath,
+                            detail: "Downloaded bytes \(nextBytes) exceed expected \(request.expectedSize)"
+                        )
+                    }
                     try POSIXFileIO.writeAll(fd: fd, data: data)
-                    currentBytes += Int64(data.count)
+                    currentBytes = nextBytes
                     let nowNs = DispatchTime.now().uptimeNanoseconds
                     let bytesDelta = currentBytes - lastReportedBytes
                     let elapsedNs = nowNs &- lastReportTimeNs
@@ -648,6 +667,34 @@ public final class LumineModelWeightManager: Sendable {
         return url
     }
 
+    private static func isValidModelID(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains(".."),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0"),
+              !trimmed.hasPrefix("/"),
+              !trimmed.hasSuffix("/") else {
+            return false
+        }
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-/")
+        return trimmed.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    private static func isValidRevision(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0") else {
+            return false
+        }
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+        return trimmed.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
     public func stagingDirectoryURL(for manifest: LumineWeightManifest) -> URL {
         modelsRootURL.appendingPathComponent(manifest.stagingDirectoryName(), isDirectory: true)
     }
@@ -695,6 +742,11 @@ public final class LumineModelWeightManager: Sendable {
         guard !manifest.shards.isEmpty else {
             throw LumineWeightManagerError.invalidModelManifest("Manifest for '\(manifest.modelId)' has no shards")
         }
+        guard Self.isValidModelID(manifest.modelId), Self.isValidRevision(manifest.revision) else {
+            throw LumineWeightManagerError.invalidModelManifest(
+                "Unsafe modelId '\(manifest.modelId)' or revision '\(manifest.revision)'"
+            )
+        }
         try ensureModelsRootDirectory()
 
         let resolvedQuant: LumineQuantProfile
@@ -716,6 +768,11 @@ public final class LumineModelWeightManager: Sendable {
         }
 
         let stagingDir = stagingDirectoryURL(for: manifest)
+        let rootPath = modelsRootURL.resolvingSymlinksInPath().path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        guard stagingDir.standardizedFileURL.path.hasPrefix(rootPrefix) else {
+            throw LumineWeightManagerError.invalidModelManifest("Staging directory escaped models root")
+        }
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
 
         onProgress?(LumineModelPreparationProgress(

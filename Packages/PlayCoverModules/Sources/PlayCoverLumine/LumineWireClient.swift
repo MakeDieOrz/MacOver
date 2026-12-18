@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import PlayCoverCore
+import Synchronization
 
 public enum LumineWireError: Error, LocalizedError, Equatable, Sendable {
     case securityPolicy(LumineSecurityError)
@@ -49,6 +50,7 @@ public actor LumineWireClient {
     private let session: URLSession
     private let secretStore: any LumineSecretStoring
     private let consentStore: LuminePrivacyConsentStore
+    private let requestTimeoutSeconds: TimeInterval
     private let decoder = JSONDecoder()
     private let encoder: JSONEncoder = {
         let enc = JSONEncoder()
@@ -57,11 +59,60 @@ public actor LumineWireClient {
     }()
 
     private var pinnedSystemPromptSHA256: String?
+    private var sessionEpoch: UInt64 = 0
     private var cachedPromptText: String?
     private var cachedPromptSHA256: String?
     private var overrideBearerToken: String?
     private var cachedSecretToken: String?
     private var didLoadSecretToken = false
+
+    private static let maxUnixSocketResponseBytes = 16 * 1024 * 1024
+
+    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        static let shared = NoRedirectDelegate()
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    private final class UnixSocketFDState: Sendable {
+        private let state = Mutex<(fd: Int32, cancelled: Bool)>((-1, false))
+
+        func register(fd: Int32) -> Bool {
+            state.withLock { box in
+                if box.cancelled { return false }
+                box.fd = fd
+                return true
+            }
+        }
+
+        func clearFD() {
+            state.withLock { box in
+                box.fd = -1
+            }
+        }
+
+        func cancel() {
+            let activeFD = state.withLock { box -> Int32 in
+                box.cancelled = true
+                return box.fd
+            }
+            if activeFD >= 0 {
+                _ = Darwin.shutdown(activeFD, SHUT_RDWR)
+            }
+        }
+
+        var isCancelled: Bool {
+            state.withLock { $0.cancelled }
+        }
+    }
 
     public init(
         endpoint: LumineEndpoint,
@@ -77,16 +128,26 @@ public actor LumineWireClient {
             cfg.timeoutIntervalForRequest = requestTimeoutSeconds
             cfg.timeoutIntervalForResource = requestTimeoutSeconds * 2
             cfg.waitsForConnectivity = false
+            if case .http(let url) = endpoint.transport,
+               let host = url.host,
+               LumineEndpointSecurityPolicy.isLoopbackHost(host) {
+                cfg.connectionProxyDictionary = [:]
+            }
             return cfg
         }()
         self.session = URLSession(configuration: config)
         self.secretStore = secretStore
         self.consentStore = consentStore
+        self.requestTimeoutSeconds = max(1, requestTimeoutSeconds)
         self.overrideBearerToken = overrideBearerToken
     }
 
     public func health() async throws -> LumineHealthResponse {
-        try LumineEndpointSecurityPolicy.validate(endpoint: endpoint)
+        do {
+            try LumineEndpointSecurityPolicy.validate(endpoint: endpoint)
+        } catch let err as LumineSecurityError {
+            throw LumineWireError.securityPolicy(err)
+        }
         let (status, body) = try await performHTTP(method: "GET", path: "/health", bodyData: nil)
         try throwIfHTTPError(status: status, data: body)
         do {
@@ -105,10 +166,18 @@ public actor LumineWireClient {
 
     @discardableResult
     public func reset() async throws -> LumineResetResponse {
-        try LumineEndpointSecurityPolicy.validate(endpoint: endpoint)
+        do {
+            try LumineEndpointSecurityPolicy.validate(endpoint: endpoint)
+        } catch let err as LumineSecurityError {
+            throw LumineWireError.securityPolicy(err)
+        }
+        sessionEpoch &+= 1
+        let resetEpoch = sessionEpoch
         let (status, body) = try await performHTTP(method: "POST", path: "/reset", bodyData: Data())
         try throwIfHTTPError(status: status, data: body)
-        pinnedSystemPromptSHA256 = nil
+        if sessionEpoch == resetEpoch {
+            pinnedSystemPromptSHA256 = nil
+        }
         do {
             return try decoder.decode(LumineResetResponse.self, from: body)
         } catch {
@@ -144,6 +213,7 @@ public actor LumineWireClient {
             throw LumineWireError.systemPromptChangedRequiresReset
         }
 
+        let requestEpoch = sessionEpoch
         let payload = try LumineChatCompletionRequest(
             systemPrompt: systemPrompt,
             imageDataURI: imageDataURI,
@@ -160,8 +230,9 @@ public actor LumineWireClient {
 
         do {
             let decoded = try decoder.decode(LumineChatCompletionResponse.self, from: responseBody)
-            if pinnedSystemPromptSHA256 == nil {
+            if pinnedSystemPromptSHA256 == nil && sessionEpoch == requestEpoch {
                 pinnedSystemPromptSHA256 = promptHash
+                sessionEpoch &+= 1
             }
             return decoded
         } catch {
@@ -170,6 +241,7 @@ public actor LumineWireClient {
     }
 
     public func clearPinnedPromptSession() {
+        sessionEpoch &+= 1
         pinnedSystemPromptSHA256 = nil
     }
 
@@ -196,14 +268,15 @@ public actor LumineWireClient {
         POSIXFileIO.sha256Hex(string)
     }
 
-    private func resolvedBearerToken() -> String? {
-        if let overrideBearerToken, !overrideBearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return overrideBearerToken
+    private func resolvedBearerToken() throws -> String? {
+        if let sanitizedOverride = try LumineEndpointSecurityPolicy.sanitizedBearerToken(overrideBearerToken) {
+            return sanitizedOverride
         }
         if didLoadSecretToken {
             return cachedSecretToken
         }
-        let loaded = try? secretStore.loadToken(forAccount: endpoint.fingerprint)
+        let rawLoaded = try? secretStore.loadToken(forAccount: endpoint.fingerprint)
+        let loaded = try LumineEndpointSecurityPolicy.sanitizedBearerToken(rawLoaded)
         if let loaded {
             cachedSecretToken = loaded
             didLoadSecretToken = true
@@ -236,7 +309,12 @@ public actor LumineWireClient {
     }
 
     private func performHTTP(method: String, path: String, bodyData: Data?) async throws -> (Int, Data) {
-        let token = resolvedBearerToken()
+        let token: String?
+        do {
+            token = try resolvedBearerToken()
+        } catch let err as LumineSecurityError {
+            throw LumineWireError.securityPolicy(err)
+        }
         switch endpoint.transport {
         case .http(let baseURL):
             let targetURL = try Self.resolveEndpointURL(baseURL: baseURL, path: path)
@@ -253,7 +331,7 @@ public actor LumineWireClient {
                 }
             }
             do {
-                let (data, response) = try await session.data(for: request)
+                let (data, response) = try await session.data(for: request, delegate: NoRedirectDelegate.shared)
                 guard let http = response as? HTTPURLResponse else {
                     throw LumineWireError.invalidResponse("Missing HTTPURLResponse")
                 }
@@ -266,13 +344,25 @@ public actor LumineWireClient {
 
         case .unixSocket(let socketPath):
             return try await performUnixSocketHTTP(
-                socketPath: socketPath,
-                method: method,
-                path: path,
-                bearerToken: token,
-                bodyData: bodyData
+                UnixSocketHTTPRequest(
+                    socketPath: socketPath,
+                    method: method,
+                    path: path,
+                    bearerToken: token,
+                    bodyData: bodyData,
+                    timeoutSeconds: requestTimeoutSeconds
+                )
             )
         }
+    }
+
+    private struct UnixSocketHTTPRequest: Sendable {
+        let socketPath: String
+        let method: String
+        let path: String
+        let bearerToken: String?
+        let bodyData: Data?
+        let timeoutSeconds: TimeInterval
     }
 
     private static let unixSocketQueue = DispatchQueue(
@@ -282,43 +372,46 @@ public actor LumineWireClient {
     )
     private static let headerEndSeparator = Data("\r\n\r\n".utf8)
 
-    private func performUnixSocketHTTP(
-        socketPath: String,
-        method: String,
-        path: String,
-        bearerToken: String?,
-        bodyData: Data?
-    ) async throws -> (Int, Data) {
-        try await withCheckedThrowingContinuation { continuation in
-            Self.unixSocketQueue.async {
-                do {
-                    let result = try Self.performBlockingUnixSocketHTTP(
-                        socketPath: socketPath,
-                        method: method,
-                        path: path,
-                        bearerToken: bearerToken,
-                        bodyData: bodyData
-                    )
-                    continuation.resume(returning: result)
-                } catch {
-                    continuation.resume(throwing: error)
+    private func performUnixSocketHTTP(_ request: UnixSocketHTTPRequest) async throws -> (Int, Data) {
+        let fdState = UnixSocketFDState()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                Self.unixSocketQueue.async {
+                    do {
+                        let result = try Self.performBlockingUnixSocketHTTP(request, fdState: fdState)
+                        continuation.resume(returning: result)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            fdState.cancel()
         }
     }
 
     private static func performBlockingUnixSocketHTTP(
-        socketPath: String,
-        method: String,
-        path: String,
-        bearerToken: String?,
-        bodyData: Data?
+        _ request: UnixSocketHTTPRequest,
+        fdState: UnixSocketFDState
     ) throws -> (Int, Data) {
+        guard !fdState.isCancelled else {
+            throw CancellationError()
+        }
+        guard !request.socketPath.contains("\0") else {
+            throw LumineWireError.securityPolicy(.invalidSocketPath(request.socketPath))
+        }
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw LumineWireError.transportError("socket(AF_UNIX) failed: errno=\(errno)")
         }
-        defer { _ = Darwin.close(fd) }
+        _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
+        defer {
+            fdState.clearFD()
+            _ = Darwin.close(fd)
+        }
+        guard fdState.register(fd: fd) else {
+            throw CancellationError()
+        }
         var noSigPipe: Int32 = 1
         _ = Darwin.setsockopt(
             fd,
@@ -328,20 +421,23 @@ public actor LumineWireClient {
             socklen_t(MemoryLayout<Int32>.size)
         )
 
-        var timeout = timeval(tv_sec: 15, tv_usec: 0)
+        let clampedSec = max(1, Int(ceil(request.timeoutSeconds)))
+        var timeout = timeval(tv_sec: clampedSec, tv_usec: 0)
         _ = withUnsafePointer(to: &timeout) { ptr in
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
         }
         _ = withUnsafePointer(to: &timeout) { ptr in
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
         }
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds
+            &+ UInt64(clampedSec) &* 1_000_000_000
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = Array(socketPath.utf8CString)
+        let pathBytes = Array(request.socketPath.utf8CString)
         let maxSunPath = MemoryLayout.size(ofValue: addr.sun_path)
         guard pathBytes.count <= maxSunPath else {
-            throw LumineWireError.securityPolicy(.invalidSocketPath(socketPath))
+            throw LumineWireError.securityPolicy(.invalidSocketPath(request.socketPath))
         }
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
             raw.initializeMemory(as: CChar.self, repeating: 0)
@@ -356,20 +452,21 @@ public actor LumineWireClient {
             }
         }
         guard connectRC == 0 else {
-            throw LumineWireError.transportError("connect(\(socketPath)) failed: errno=\(errno)")
+            if fdState.isCancelled { throw CancellationError() }
+            throw LumineWireError.transportError("connect(\(request.socketPath)) failed: errno=\(errno)")
         }
 
         var headers = [
-            "\(method) \(path) HTTP/1.1",
+            "\(request.method) \(request.path) HTTP/1.1",
             "Host: localhost",
             "Accept: application/json",
             "Connection: close"
         ]
-        if let bearerToken {
+        if let bearerToken = request.bearerToken {
             headers.append("Authorization: Bearer \(bearerToken)")
         }
-        let body = bodyData ?? Data()
-        if !body.isEmpty || method == "POST" {
+        let body = request.bodyData ?? Data()
+        if !body.isEmpty || request.method == "POST" {
             headers.append("Content-Type: application/json")
             headers.append("Content-Length: \(body.count)")
         }
@@ -378,6 +475,7 @@ public actor LumineWireClient {
         do {
             try POSIXFileIO.writevAll(fd: fd, header: headerData, body: body)
         } catch {
+            if fdState.isCancelled { throw CancellationError() }
             throw LumineWireError.transportError("writev() failed: \(error.localizedDescription)")
         }
 
@@ -389,13 +487,36 @@ public actor LumineWireClient {
                 throw LumineWireError.transportError("Failed to allocate unix socket read buffer")
             }
             while true {
+                if fdState.isCancelled {
+                    throw CancellationError()
+                }
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                if nowNs >= deadlineNs {
+                    throw LumineWireError.transportError("Unix socket read timed out")
+                }
+                let remainingMs = Int32(min(Int64(Int32.max), Int64((deadlineNs - nowNs) / 1_000_000) + 1))
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let pollRC = Darwin.poll(&pfd, 1, remainingMs)
+                if pollRC < 0 {
+                    if errno == EINTR { continue }
+                    if fdState.isCancelled { throw CancellationError() }
+                    throw LumineWireError.transportError("poll() on unix socket failed: errno=\(errno)")
+                }
+                if pollRC == 0 {
+                    throw LumineWireError.transportError("Unix socket read timed out")
+                }
                 let n = Darwin.read(fd, base, readChunkSize)
                 if n < 0 {
                     if errno == EINTR { continue }
+                    if fdState.isCancelled { throw CancellationError() }
                     throw LumineWireError.transportError("read() on unix socket failed: errno=\(errno)")
                 }
                 if n == 0 {
                     break
+                }
+                let nextCount = responseData.count + Int(n)
+                guard nextCount <= maxUnixSocketResponseBytes else {
+                    throw LumineWireError.invalidResponse("Unix socket response exceeded maximum size")
                 }
                 responseData.append(base, count: Int(n))
             }

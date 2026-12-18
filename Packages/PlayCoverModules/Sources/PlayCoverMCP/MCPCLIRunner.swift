@@ -351,6 +351,28 @@ public enum MCPDiagnosticsFilter {
         "bearer ",
         "set-cookie:",
         "cookie:",
+        "api_key",
+        "apikey",
+        "\"api_key\":",
+        "\"apikey\":",
+        "\"password\":",
+        "\"secret\":",
+        "\"token\":",
+        "\"access_token\":",
+        "\"refresh_token\":",
+        "password:",
+        "secret:",
+        "token:",
+        "x-api-key",
+        "hf_token",
+        "password=",
+        "secret=",
+        "token=",
+        "sk-",
+        "ghp_",
+        "github_pat_",
+        "akia",
+        "eyj",
         "<key>com.apple.",
         "com.apple.security.",
         "entitlements"
@@ -359,6 +381,17 @@ public enum MCPDiagnosticsFilter {
     public static func isRedactedLogLine(_ line: String) -> Bool {
         let lower = line.lowercased()
         return redactedLogSubstrings.contains(where: { lower.contains($0) })
+    }
+
+    public static func redactLogText(_ rawText: String) -> String {
+        guard !rawText.isEmpty else { return rawText }
+        return rawText
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { segment in
+                let line = String(segment)
+                return isRedactedLogLine(line) ? "[redacted]" : line
+            }
+            .joined(separator: "\n")
     }
 
     public static func filterScopedLogLines(
@@ -719,6 +752,18 @@ public final class MCPCLIRunner: Sendable {
         qos: .utility,
         attributes: .concurrent
     )
+    private static let ioQueue = DispatchQueue(
+        label: "app.makedie.MacOver.MCPCLIRunner.io",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    private struct StdioFrameStep: Sendable {
+        let frame: (payload: Data, mode: MCPFramingMode)?
+        let rpcError: MCPRPCError?
+        let updatedBuffer: Data
+        let updatedMode: MCPFramingMode
+    }
 
     private let config: MCPCLIServerConfig
     private let containerManager: MCContainerManager
@@ -783,22 +828,52 @@ public final class MCPCLIRunner: Sendable {
         var activeMode: MCPFramingMode = .ndjson
         while true {
             do {
-                guard let frame = try MCPStdioFramer.readNextFrame(
-                    from: input,
-                    buffer: &buffer,
-                    activeMode: &activeMode
-                ) else {
+                let currentBuffer = buffer
+                let currentMode = activeMode
+                let step: StdioFrameStep = try await withCheckedThrowingContinuation { cont in
+                    Self.ioQueue.async {
+                        var workBuffer = currentBuffer
+                        var workMode = currentMode
+                        do {
+                            let parsed = try MCPStdioFramer.readNextFrame(
+                                from: input,
+                                buffer: &workBuffer,
+                                activeMode: &workMode
+                            )
+                            cont.resume(returning: StdioFrameStep(
+                                frame: parsed,
+                                rpcError: nil,
+                                updatedBuffer: workBuffer,
+                                updatedMode: workMode
+                            ))
+                        } catch let rpcError as MCPRPCError {
+                            cont.resume(returning: StdioFrameStep(
+                                frame: nil,
+                                rpcError: rpcError,
+                                updatedBuffer: workBuffer,
+                                updatedMode: workMode
+                            ))
+                        } catch {
+                            cont.resume(throwing: error)
+                        }
+                    }
+                }
+                buffer = step.updatedBuffer
+                activeMode = step.updatedMode
+                if let rpcError = step.rpcError {
+                    let response = MCPRPCResponse(id: nil, error: rpcError)
+                    if let data = try? encoder.encode(response) {
+                        try? output.write(contentsOf: MCPStdioFramer.encodeFrame(data, mode: activeMode))
+                    }
+                    continue
+                }
+                guard let frame = step.frame else {
                     return
                 }
                 if let response = await handleFramePayload(frame.payload) {
                     let data = try encoder.encode(response)
                     let encodedFrame = MCPStdioFramer.encodeFrame(data, mode: frame.mode)
                     try output.write(contentsOf: encodedFrame)
-                }
-            } catch let rpcError as MCPRPCError {
-                let response = MCPRPCResponse(id: nil, error: rpcError)
-                if let data = try? encoder.encode(response) {
-                    try? output.write(contentsOf: MCPStdioFramer.encodeFrame(data, mode: activeMode))
                 }
             } catch {
                 fputs("macover-mcp I/O error: \(error.localizedDescription)\n", stderr)
@@ -971,12 +1046,22 @@ public final class MCPCLIRunner: Sendable {
             let session = try MCPDaemonSessionFile.read(from: config.sessionURL)
             do {
                 let timeoutSeconds = effectiveRequestTimeoutSeconds(for: name, arguments: arguments)
-                return try persistentClient.call(
-                    session: session,
-                    toolName: name,
-                    arguments: arguments,
-                    timeoutSeconds: timeoutSeconds
-                )
+                let client = persistentClient
+                return try await withCheckedThrowingContinuation { cont in
+                    Self.ioQueue.async {
+                        do {
+                            let res = try client.call(
+                                session: session,
+                                toolName: name,
+                                arguments: arguments,
+                                timeoutSeconds: timeoutSeconds
+                            )
+                            cont.resume(returning: res)
+                        } catch {
+                            cont.resume(throwing: error)
+                        }
+                    }
+                }
             } catch {
                 return await handleOfflineOrFallback(
                     name: name,
@@ -1031,13 +1116,23 @@ public final class MCPCLIRunner: Sendable {
                 }
             }
         }
-        if name == "macover_apps" {
+        if name == "macover_apps", isMCPEnabledOffline() {
             let op = arguments.string("op") ?? ""
-            if op == "inspect_ipa", let rawPath = arguments.string("path") {
-                return Self.inspectBinaryOrIPA(atPath: rawPath)
+            if op == "inspect_ipa", hostFailureReason == nil, let rawPath = arguments.string("path") {
+                return await Self.inspectBinaryOrIPAAsync(atPath: rawPath)
             }
             if op == "list" {
-                return listOfflineInstalledApps(hostFailureReason: hostFailureReason)
+                if let hostFailureReason {
+                    let sanitized = hostFailureReason
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    return .text(
+                        "# hostRunning=error hostFailureReason=\"\(sanitized)\" apps=0\n"
+                            + "Live MacOver host daemon call failed; no offline apps enumerated.",
+                        isError: true
+                    )
+                }
+                return listOfflineInstalledApps(hostFailureReason: nil)
             }
         }
         if name == "macover_cli", hostFailureReason == nil {
@@ -1082,23 +1177,34 @@ public final class MCPCLIRunner: Sendable {
             return .text("# hostRunning=false apps=0\nNo installed MacOver apps found.")
         }
 
+        let displayAppsDir = Self.abbreviatePath(config.applicationsDirectory.path)
         var lines: [String]
         if let sanitizedFailure {
             lines = [
                 "# hostRunning=error hostFailureReason=\"\(sanitizedFailure)\" "
-                    + "appsDir=\(config.applicationsDirectory.path)"
+                    + "appsDir=\(displayAppsDir)"
             ]
         } else {
-            lines = ["# hostRunning=false appsDir=\(config.applicationsDirectory.path)"]
+            lines = ["# hostRunning=false appsDir=\(displayAppsDir)"]
         }
         for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
         where entry.pathExtension == "app" {
             let plistURL = entry.appendingPathComponent("Info.plist")
-            guard fm.fileExists(atPath: plistURL.path) else { continue }
+            guard fm.fileExists(atPath: plistURL.path),
+                  (try? Self.verifyContainedRegularFile(
+                      plistURL,
+                      insidePrefix: MCPAgentPluginExporter.canonicalPathForContainment(entry),
+                      label: "Info.plist",
+                      maxBytes: 2 * 1024 * 1024
+                  )) != nil else { continue }
             let info = AppInfo(contentsOf: plistURL)
             lines.append("\(info.bundleIdentifier)\t\(info.displayName)\tv\(info.bundleVersion)\tstopped")
         }
         return .text(lines.joined(separator: "\n"), isError: sanitizedFailure != nil)
+    }
+
+    private static func abbreviatePath(_ path: String) -> String {
+        (path as NSString).abbreviatingWithTildeInPath
     }
 
     public static func inspectBinaryOrIPAAsync(atPath rawPath: String) async -> MCPToolCallResult {
@@ -1119,7 +1225,7 @@ public final class MCPCLIRunner: Sendable {
         }
         let ext = url.pathExtension.lowercased()
         guard FileManager.default.fileExists(atPath: url.path) else {
-            return .text("File not found: \(url.path)", isError: true)
+            return .text("File not found: \(abbreviatePath(url.path))", isError: true)
         }
 
         do {
@@ -1128,7 +1234,10 @@ public final class MCPCLIRunner: Sendable {
             }
             return try inspectAppBundle(at: url)
         } catch {
-            return .text("Failed to inspect '\(url.path)': \(error.localizedDescription)", isError: true)
+            return .text(
+                "Failed to inspect '\(abbreviatePath(url.path))': \(error.localizedDescription)",
+                isError: true
+            )
         }
     }
 
@@ -1146,8 +1255,8 @@ public final class MCPCLIRunner: Sendable {
         var st = stat()
         guard lstat(rawURL.path, &st) == 0 else {
             // Preserve "File not found" behavior when target does not exist inside allowed roots.
-            let resolved = rawURL.standardizedFileURL.resolvingSymlinksInPath()
-            return isInsideAllowedInspectionRoots(resolved) ? rawURL : nil
+            let canonical = MCPAgentPluginExporter.canonicalPathForContainment(rawURL)
+            return isInsideAllowedInspectionRoots(canonical) ? rawURL : nil
         }
         let fileType = st.st_mode & S_IFMT
         if ext == "ipa" && fileType != S_IFREG {
@@ -1156,42 +1265,46 @@ public final class MCPCLIRunner: Sendable {
         if ext == "app" && fileType != S_IFDIR {
             return nil
         }
-        let resolved = rawURL.standardizedFileURL.resolvingSymlinksInPath()
-        guard isInsideAllowedInspectionRoots(resolved) else {
+        let canonical = MCPAgentPluginExporter.canonicalPathForContainment(rawURL)
+        guard isInsideAllowedInspectionRoots(canonical) else {
             return nil
         }
-        return resolved
+        return URL(fileURLWithPath: canonical)
     }
 
-    private static func isInsideAllowedInspectionRoots(_ resolved: URL) -> Bool {
+    private static func isInsideAllowedInspectionRoots(_ canonicalPath: String) -> Bool {
         let allowedRoots = [
-            FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.resolvingSymlinksInPath().path,
-            FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+            MCPAgentPluginExporter.canonicalPathForContainment(FileManager.default.homeDirectoryForCurrentUser),
+            MCPAgentPluginExporter.canonicalPathForContainment(FileManager.default.temporaryDirectory)
         ]
         return allowedRoots.contains { root in
-            let prefix = root.hasSuffix("/") ? root : root + "/"
-            return resolved.path == root || resolved.path.hasPrefix(prefix)
+            MCPAgentPluginExporter.isSameOrInside(canonicalPath, parent: root)
         }
     }
 
     private static func inspectAppBundle(at url: URL) throws -> MCPToolCallResult {
-        let canonicalApp = url.resolvingSymlinksInPath()
-        let canonicalPrefix = canonicalApp.path.hasSuffix("/") ? canonicalApp.path : canonicalApp.path + "/"
+        let canonicalApp = MCPAgentPluginExporter.canonicalPathForContainment(url)
+        let appURL = URL(fileURLWithPath: canonicalApp, isDirectory: true)
 
-        let plistURL = canonicalApp.appendingPathComponent("Info.plist")
-        try verifyContainedRegularFile(plistURL, insidePrefix: canonicalPrefix, label: "Info.plist")
+        let plistURL = appURL.appendingPathComponent("Info.plist")
+        try verifyContainedRegularFile(
+            plistURL,
+            insidePrefix: canonicalApp,
+            label: "Info.plist",
+            maxBytes: 2 * 1024 * 1024
+        )
         let info = AppInfo(contentsOf: plistURL)
         let execName = info.executableName
         guard !execName.isEmpty, !execName.contains("/"), !execName.contains("\\"), !execName.contains("..") else {
             return .text("Invalid CFBundleExecutable in Info.plist", isError: true)
         }
-        let execURL = canonicalApp.appendingPathComponent(execName)
-        try verifyContainedRegularFile(execURL, insidePrefix: canonicalPrefix, label: "executable")
+        let execURL = appURL.appendingPathComponent(execName)
+        try verifyContainedRegularFile(execURL, insidePrefix: canonicalApp, label: "executable")
 
         let inspection = try Macho.inspectBinary(atURL: execURL, playToolsPath: PlayTools.playToolsPath.path)
         let encrypted = (try? Macho.isMachoEncrypted(atURL: execURL)) ?? false
         return .json(.object([
-            "path": .string(url.path),
+            "path": .string(abbreviatePath(url.path)),
             "bundleID": .string(info.bundleIdentifier),
             "displayName": .string(info.displayName),
             "bundleVersion": .string(info.bundleVersion),
@@ -1203,7 +1316,12 @@ public final class MCPCLIRunner: Sendable {
         ]))
     }
 
-    private static func verifyContainedRegularFile(_ fileURL: URL, insidePrefix: String, label: String) throws {
+    private static func verifyContainedRegularFile(
+        _ fileURL: URL,
+        insidePrefix: String,
+        label: String,
+        maxBytes: UInt64? = nil
+    ) throws {
         var st = stat()
         guard lstat(fileURL.path, &st) == 0 else {
             throw MCPCLIError.zipArchiveError("Missing \(label) at \(fileURL.lastPathComponent)")
@@ -1211,8 +1329,11 @@ public final class MCPCLIRunner: Sendable {
         guard (st.st_mode & S_IFMT) == S_IFREG else {
             throw MCPCLIError.zipArchiveError("Unsafe \(label): symlinks and non-regular files are rejected")
         }
-        let resolved = fileURL.resolvingSymlinksInPath().path
-        guard resolved.hasPrefix(insidePrefix) else {
+        if let maxBytes, UInt64(max(0, st.st_size)) > maxBytes {
+            throw MCPCLIError.zipArchiveError("\(label) exceeds \(maxBytes) byte safety limit")
+        }
+        let resolved = MCPAgentPluginExporter.canonicalPathForContainment(fileURL)
+        guard MCPAgentPluginExporter.isSameOrInside(resolved, parent: insidePrefix) else {
             throw MCPCLIError.zipArchiveError("Unsafe \(label): resolved path escapes bundle root")
         }
     }
@@ -1305,7 +1426,7 @@ public final class MCPCLIRunner: Sendable {
         let inspection = try Self.inspectMachOHeaderData(sliceHeaderData, playToolsPath: PlayTools.playToolsPath.path)
         let encrypted = (try? Self.isMachOHeaderDataEncrypted(sliceHeaderData)) ?? false
         return .json(.object([
-            "path": .string(url.path),
+            "path": .string(abbreviatePath(url.path)),
             "bundleID": .string(info.bundleIdentifier),
             "displayName": .string(info.displayName),
             "bundleVersion": .string(info.bundleVersion),

@@ -60,7 +60,7 @@ public enum HelperSecurityValidator {
             return nil
         }
         let plistURL = appURL.appendingPathComponent("Info.plist")
-        let fd = Darwin.open(plistURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.open(plistURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             return nil
         }
@@ -215,7 +215,11 @@ public enum HelperSecurityValidator {
         let containerRootPath = "/" + components[1...5].joined(separator: "/")
         let resolvedBundleID: String
         if UUID(uuidString: containerDirComponent) != nil {
-            guard let xattrID = readContainerIdentityXattr(atPath: containerRootPath) else {
+            guard let rootFD = try? openDirectoryComponentByComponent(containerRootPath) else {
+                return nil
+            }
+            defer { _ = Darwin.close(rootFD) }
+            guard let xattrID = readContainerIdentityXattr(fd: rootFD) else {
                 return nil
             }
             resolvedBundleID = xattrID
@@ -236,22 +240,29 @@ public enum HelperSecurityValidator {
     }
 
     public static func readContainerIdentityXattr(atPath path: String) -> String? {
+        let fd = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+        return readContainerIdentityXattr(fd: fd)
+    }
+
+    private static func readContainerIdentityXattr(fd: Int32) -> String? {
         let attrName = "com.apple.containermanager.identity"
         var stackBuf = [UInt8](repeating: 0, count: 4096)
         let readLen = stackBuf.withUnsafeMutableBytes { rawBuf -> ssize_t in
             guard let base = rawBuf.baseAddress else { return -1 }
-            return Darwin.getxattr(path, attrName, base, rawBuf.count, 0, XATTR_NOFOLLOW)
+            return Darwin.fgetxattr(fd, attrName, base, rawBuf.count, 0, 0)
         }
         let text: String?
         if readLen > 0 {
             text = String(bytes: stackBuf.prefix(readLen), encoding: .utf8)
         } else if readLen < 0 && errno == ERANGE {
-            let needed = Darwin.getxattr(path, attrName, nil, 0, 0, XATTR_NOFOLLOW)
+            let needed = Darwin.fgetxattr(fd, attrName, nil, 0, 0, 0)
             guard needed > 0 && needed <= 65_536 else { return nil }
             var dynBuf = [UInt8](repeating: 0, count: needed)
             let actual = dynBuf.withUnsafeMutableBytes { rawBuf -> ssize_t in
                 guard let base = rawBuf.baseAddress else { return -1 }
-                return Darwin.getxattr(path, attrName, base, rawBuf.count, 0, XATTR_NOFOLLOW)
+                return Darwin.fgetxattr(fd, attrName, base, rawBuf.count, 0, 0)
             }
             text = actual > 0 ? String(bytes: dynBuf.prefix(actual), encoding: .utf8) : nil
         } else {
@@ -294,6 +305,16 @@ public enum HelperSecurityValidator {
         guard Darwin.fstat(rootFD, &rootStat) == 0,
               (rootStat.st_mode & S_IFMT) == S_IFDIR else {
             throw PlayCoverError.privilegeEscalationFailed("Target container path is not a directory.")
+        }
+        let validatedComps = URL(fileURLWithPath: validatedPath).pathComponents
+        if validatedComps.count >= 6, UUID(uuidString: validatedComps[5]) != nil {
+            let containerRootPath = "/" + validatedComps[1...5].joined(separator: "/")
+            let identFD = try openDirectoryComponentByComponent(containerRootPath)
+            defer { _ = Darwin.close(identFD) }
+            guard let xattrID = readContainerIdentityXattr(fd: identFD),
+                  validateGuestBundleIdentifier(xattrID) else {
+                throw PlayCoverError.privilegeEscalationFailed("Container identity xattr validation failed on FD.")
+            }
         }
 
         let context = RepairContext(

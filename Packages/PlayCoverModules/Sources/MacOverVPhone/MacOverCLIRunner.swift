@@ -26,12 +26,12 @@ public struct MCCLIStreams: Sendable {
     public static let standard = MCCLIStreams(
         writeStdout: { text in
             if let data = text.data(using: .utf8) {
-                FileHandle.standardOutput.write(data)
+                try? FileHandle.standardOutput.write(contentsOf: data)
             }
         },
         writeStderr: { text in
             if let data = text.data(using: .utf8) {
-                FileHandle.standardError.write(data)
+                try? FileHandle.standardError.write(contentsOf: data)
             }
         }
     )
@@ -131,7 +131,7 @@ public enum MacOverCLIRunner {
         case "app":
             return try await handleApp(rest, format: format, manager: manager, streams: streams)
         case "local-sign":
-            return try handleLocalSign(rest, format: format, streams: streams)
+            return try await handleLocalSign(rest, format: format, streams: streams)
         default:
             throw MCRuntimeError.invalidArguments("Unknown command '\(command)'. Run 'macover --help'.")
         }
@@ -642,7 +642,7 @@ public enum MacOverCLIRunner {
             throw MCRuntimeError.invalidArguments("Command is required for macover exec.")
         }
         let result = try await manager.exec(containerRef: ctrRef, command: cmdArgs)
-        let exitCode = Int32(result.objectValue?["exit_code"]?.intValue ?? 0)
+        let exitCode = Int32(clamping: result.objectValue?["exit_code"]?.intValue ?? 0)
         if format == .json {
             try printJSON(result, to: streams)
         } else {
@@ -978,7 +978,29 @@ public enum MacOverCLIRunner {
         let isAppWritable: Bool
     }
 
+    private static let localSignQueue = DispatchQueue(
+        label: "app.makedie.MacOver.MacOverCLIRunner.localSign",
+        qos: .userInitiated
+    )
+
     private static func handleLocalSign(
+        _ args: [String],
+        format: MCOutputFormat,
+        streams: MCCLIStreams
+    ) async throws -> Int32 {
+        try await withCheckedThrowingContinuation { continuation in
+            localSignQueue.async {
+                do {
+                    let code = try performLocalSignSync(args, format: format, streams: streams)
+                    continuation.resume(returning: code)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func performLocalSignSync(
         _ args: [String],
         format: MCOutputFormat,
         streams: MCCLIStreams

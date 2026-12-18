@@ -321,6 +321,7 @@ public final class LuminePlayToolsSHMClient: LumineInputExecutor, @unchecked Sen
             _ = Darwin.close(opened)
             throw LumineSHMError.nonRegularFile(path)
         }
+        _ = Darwin.fchmod(opened, mode_t(0o600))
 
         self.fd = opened
     }

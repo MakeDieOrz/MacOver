@@ -148,7 +148,7 @@ public enum MacOverVersionComparator {
 
     private static func tokenizePrerelease(_ prerelease: String) -> [PrereleaseSegment] {
         var result: [PrereleaseSegment] = []
-        for dotPart in prerelease.split(separator: ".", omittingEmptySubsequences: true) {
+        for dotPart in prerelease.split(whereSeparator: { $0 == "." || $0 == "-" }) {
             var idx = dotPart.startIndex
             while idx < dotPart.endIndex {
                 let isDigits = dotPart[idx].isNumber
@@ -322,18 +322,17 @@ public enum GitHubReleaseUpdateParser {
         _ raw: GitHubRawRelease,
         allowPrerelease: Bool
     ) -> GitHubReleaseInfo? {
+        let normalizedVersion = MacOverVersionComparator.normalizeFullVersion(raw.tagName)
+        guard !normalizedVersion.isEmpty, MacOverVersionComparator.isValidVersion(normalizedVersion) else {
+            return nil
+        }
         let isDraft = raw.draft ?? false
-        let isPrerelease = raw.prerelease ?? false
+        let isPrerelease = (raw.prerelease ?? false) || MacOverVersionComparator.isPrerelease(normalizedVersion)
         if isDraft || (isPrerelease && !allowPrerelease) {
             return nil
         }
         guard let htmlURL = URL(string: raw.htmlURL),
               htmlURL.scheme?.lowercased() == "https" else {
-            return nil
-        }
-
-        let normalizedVersion = MacOverVersionComparator.normalizeFullVersion(raw.tagName)
-        guard !normalizedVersion.isEmpty, MacOverVersionComparator.isValidVersion(normalizedVersion) else {
             return nil
         }
 
@@ -1036,8 +1035,8 @@ public enum GitHubReleaseUpdateParser {
         }
         guard queryPart != nil || fragmentPart != nil else { return resolved }
         var components = URLComponents(url: resolved, resolvingAgainstBaseURL: false)
-        components?.percentEncodedQuery = queryPart
-        components?.percentEncodedFragment = fragmentPart
+        components?.query = queryPart
+        components?.fragment = fragmentPart
         return components?.url
     }
 }

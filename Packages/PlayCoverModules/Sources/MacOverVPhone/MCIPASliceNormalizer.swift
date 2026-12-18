@@ -7,6 +7,7 @@ import Compression
 import Darwin
 import Foundation
 import PlayCoverCore
+import Synchronization
 import zlib
 
 public struct MCPreparedIPA: Sendable {
@@ -91,7 +92,8 @@ public enum MCIPASliceNormalizer {
 
     public static func analyze(ipaURL: URL) throws -> AnalyzedIPA {
         let reader = try ZipArchiveReader(url: ipaURL)
-        guard let entries = try? reader.readCentralDirectory(), !entries.isEmpty else {
+        let options = ZipReadOptions(rejectSymlinkEntries: true, validatePaths: true)
+        guard let entries = try? reader.readCentralDirectory(options: options), !entries.isEmpty else {
             return AnalyzedIPA(
                 ipaURL: ipaURL,
                 entries: [],
@@ -326,7 +328,11 @@ public enum MCIPASliceNormalizer {
         let fileManager = FileManager.default
         let tempDir = fileManager.temporaryDirectory
             .appendingPathComponent("macover-ipa-thin-\(UUID().uuidString)", isDirectory: true)
-        try fileManager.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try fileManager.createDirectory(
+            at: tempDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
 
         do {
             var totalExtractedBytes: UInt64 = 0
@@ -360,11 +366,25 @@ public enum MCIPASliceNormalizer {
                 }
                 let resultPtr = SendableMutablePtr(ptr: rawResults)
                 let targets = analysis.targetsToThin
+                let inMemoryBudgetBytes: UInt64 = 64 * 1024 * 1024
+                let inMemoryReserved = Mutex<UInt64>(0)
 
                 let thinWorker: @Sendable (Int) -> Void = { idx in
+                    if Task.isCancelled {
+                        resultPtr.ptr[idx] = .failure(CancellationError())
+                        return
+                    }
                     let target = targets[idx]
                     do {
-                        let spillURL = target.slice.size > 16_777_216
+                        let estimated = target.slice.size
+                        let shouldSpill: Bool = inMemoryReserved.withLock { total in
+                            if estimated > 16_777_216 || total + estimated > inMemoryBudgetBytes {
+                                return true
+                            }
+                            total += estimated
+                            return false
+                        }
+                        let spillURL = shouldSpill
                             ? tempDir.appendingPathComponent("thinned-\(idx).bin")
                             : nil
                         let payload = try extractAndCompressARM64Slice(
@@ -395,7 +415,7 @@ public enum MCIPASliceNormalizer {
             let outFD = Darwin.open(
                 outputIPAURL.path,
                 O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
-                0o644
+                0o600
             )
             guard outFD >= 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -423,7 +443,7 @@ public enum MCIPASliceNormalizer {
 
                 let cleanFlag = entry.generalPurposeFlag & ~UInt16(0x0008)
 
-                if let thinned = thinnedByIndex[entryIndex] {
+                if let thinned = thinnedByIndex.removeValue(forKey: entryIndex) {
                     let verNeeded = thinned.compressionMethod == 8
                         ? max(entry.versionNeeded, 20)
                         : entry.versionNeeded

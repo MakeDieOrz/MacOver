@@ -69,6 +69,7 @@ public enum LumineSecurityError: Error, LocalizedError, Equatable, Sendable {
     case insecureRemoteURL(String)
     case lanHTTPRequiresExplicitOptIn(String)
     case invalidSocketPath(String)
+    case invalidBearerToken
     case privacyConsentRequired(String)
 
     public var errorDescription: String? {
@@ -85,6 +86,8 @@ public enum LumineSecurityError: Error, LocalizedError, Equatable, Sendable {
             return "Insecure HTTP to LAN host '\(host)' requires explicit user confirmation."
         case .invalidSocketPath(let path):
             return "Unix domain socket path is invalid or empty: '\(path)'."
+        case .invalidBearerToken:
+            return "Lumine bearer token contains invalid control characters."
         case .privacyConsentRequired(let endpoint):
             return "Remote screenshot upload consent is required before connecting to \(endpoint)."
         }
@@ -96,7 +99,10 @@ public enum LumineEndpointSecurityPolicy {
         switch endpoint.transport {
         case .unixSocket(let path):
             let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, trimmed.utf8.count <= 103 else {
+            guard !path.contains("\0"),
+                  !trimmed.contains("\0"),
+                  !trimmed.isEmpty,
+                  trimmed.utf8.count <= 103 else {
                 throw LumineSecurityError.invalidSocketPath(path)
             }
         case .http(let url):
@@ -126,6 +132,15 @@ public enum LumineEndpointSecurityPolicy {
         }
     }
 
+    public static func sanitizedBearerToken(_ raw: String?) throws -> String? {
+        guard let raw else { return nil }
+        guard !raw.contains("\r"), !raw.contains("\n"), !raw.contains("\0") else {
+            throw LumineSecurityError.invalidBearerToken
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     public static func isLoopbackHost(_ rawHost: String) -> Bool {
         HostIPClassifier.classify(rawHost, allowInetAton: false) == .loopback
     }
@@ -149,6 +164,7 @@ public protocol LumineSecretStoring: Sendable {
 public enum LumineKeychainError: Error, LocalizedError, Equatable, Sendable {
     case osStatus(OSStatus)
     case unexpectedItemData
+    case invalidToken
 
     public var errorDescription: String? {
         switch self {
@@ -159,6 +175,8 @@ public enum LumineKeychainError: Error, LocalizedError, Equatable, Sendable {
             return "Keychain error (\(status))."
         case .unexpectedItemData:
             return "Keychain item data could not be decoded as UTF-8."
+        case .invalidToken:
+            return "Bearer token contains invalid control characters."
         }
     }
 }
@@ -172,6 +190,9 @@ public struct LumineKeychainStore: LumineSecretStoring, Sendable {
     }
 
     public func saveToken(_ token: String, forAccount account: String) throws {
+        guard !token.contains("\r"), !token.contains("\n"), !token.contains("\0") else {
+            throw LumineKeychainError.invalidToken
+        }
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             try deleteToken(forAccount: account)

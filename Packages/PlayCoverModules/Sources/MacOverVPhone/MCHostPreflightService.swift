@@ -5,6 +5,7 @@
 
 import Darwin
 import Foundation
+import PlayCoverCore
 
 public struct MCCSRStatusFlags: Equatable, Sendable {
     public let researchGuestsAllowed: Bool
@@ -158,7 +159,10 @@ public final class MCHostPreflightService: Sendable {
     private func recoverAMFIWithLaunchpad(bundleVersion: String?) async -> Bool {
         guard let launchpadCLIURL,
               let bundleVersion,
-              !bundleVersion.isEmpty else {
+              let safeVersion = try? MCVPhoneBackendDriver.validateCLIIdentifier(
+                  bundleVersion,
+                  field: "bundleVersion"
+              ) else {
             return false
         }
         let machinesDir = toolchain.config.vphoneRootURL
@@ -166,7 +170,7 @@ public final class MCHostPreflightService: Sendable {
             .path
         guard let output = try? await executor.run(
             executableURL: launchpadCLIURL,
-            arguments: ["bundle", "verify", bundleVersion],
+            arguments: ["bundle", "verify", safeVersion],
             environment: [
                 "VPHONE_ROOT": toolchain.config.vphoneRootURL.path,
                 "VPHONE_LIBRARY_ROOT": machinesDir
@@ -322,8 +326,11 @@ public final class MCHostPreflightService: Sendable {
 
     fileprivate static func liveCSRGetActiveConfig() -> UInt32? {
         typealias CSRGetActiveConfigFn = @convention(c) (UnsafeMutablePointer<UInt32>?) -> Int32
-        guard let handle = dlopen(nil, RTLD_LAZY),
-              let sym = dlsym(handle, "csr_get_active_config") else {
+        guard let handle = dlopen(nil, RTLD_LAZY) else {
+            return nil
+        }
+        defer { dlclose(handle) }
+        guard let sym = dlsym(handle, "csr_get_active_config") else {
             return nil
         }
         let csrGetActiveConfig = unsafeBitCast(sym, to: CSRGetActiveConfigFn.self)
@@ -359,16 +366,35 @@ public final class MCHostPreflightService: Sendable {
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: binary)
         process.arguments = arguments
+        process.environment = Shell.sanitizedBaseEnvironment()
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = pipe
         process.standardError = pipe
+        let readHandle = pipe.fileHandleForReading
+        let writeHandle = pipe.fileHandleForWriting
+        let timeoutTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timeoutTimer.schedule(deadline: .now() + 5.0)
+        timeoutTimer.setEventHandler {
+            if process.isRunning {
+                process.terminate()
+            }
+        }
         defer {
-            try? pipe.fileHandleForReading.close()
-            try? pipe.fileHandleForWriting.close()
+            timeoutTimer.cancel()
+            try? readHandle.close()
+            try? writeHandle.close()
         }
         do {
             try process.run()
-            try? pipe.fileHandleForWriting.close()
-            let data = try pipe.fileHandleForReading.readToEnd() ?? Data()
+            timeoutTimer.resume()
+            try? writeHandle.close()
+            let maxBytes = 256 * 1024
+            var data = Data()
+            while data.count < maxBytes {
+                let chunk = (try? readHandle.read(upToCount: min(16_384, maxBytes - data.count))) ?? Data()
+                if chunk.isEmpty { break }
+                data.append(chunk)
+            }
             process.waitUntilExit()
             return String(data: data, encoding: .utf8)
         } catch {

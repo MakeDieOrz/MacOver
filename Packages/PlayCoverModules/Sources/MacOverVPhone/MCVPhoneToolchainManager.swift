@@ -6,6 +6,8 @@
 import CryptoKit
 import Darwin
 import Foundation
+import PlayCoverCore
+import Security
 import Synchronization
 
 public struct MCVPhoneToolchainConfig: Equatable, Sendable {
@@ -55,6 +57,12 @@ public final class MCVPhoneToolchainManager: Sendable {
     public let systemLaunchpadBundlesDirectory: URL
     private let environment: [String: String]
     private let homeDirectory: URL
+
+    private static var isRunningInTestHost: Bool {
+        ProcessInfo.isRunningUnitTests
+            || ProcessInfo.processInfo.processName == "swiftpm-testing-helper"
+            || NSClassFromString("XCTestCase") != nil
+    }
 
     public init(
         config: MCVPhoneToolchainConfig = MCVPhoneToolchainConfig(),
@@ -125,7 +133,9 @@ public final class MCVPhoneToolchainManager: Sendable {
 
         if let pathEnv = environment["PATH"] {
             for directory in pathEnv.split(separator: ":") {
-                let cliURL = URL(fileURLWithPath: String(directory), isDirectory: true)
+                let dirStr = String(directory)
+                guard dirStr.hasPrefix("/") else { continue }
+                let cliURL = URL(fileURLWithPath: dirStr, isDirectory: true)
                     .appendingPathComponent("vphone-cli")
                 if let info = try? inspectBundle(at: cliURL, source: .systemPath) {
                     return info
@@ -211,8 +221,16 @@ public final class MCVPhoneToolchainManager: Sendable {
         }
 
         let info = try inspectBundle(at: candidateURL, source: .explicitSelection)
-        try fileManager.createDirectory(at: config.runtimeRootURL, withIntermediateDirectories: true)
-        try (info.bundlePath + "\n").write(to: selectedBundleRecordURL, atomically: true, encoding: .utf8)
+        try fileManager.createDirectory(
+            at: config.runtimeRootURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: 0o700)]
+        )
+        try POSIXFileIO.writeFileAtomicallyNoFollow(
+            data: Data((info.bundlePath + "\n").utf8),
+            to: selectedBundleRecordURL,
+            permissions: 0o600
+        )
         return info
     }
 
@@ -224,7 +242,11 @@ public final class MCVPhoneToolchainManager: Sendable {
         return try resolveActiveBundle()
     }
 
-    public func inspectBundle(at url: URL, source: MCVPhoneBundleSource) throws -> MCVPhoneBundleInfo {
+    public func inspectBundle(
+        at url: URL,
+        source: MCVPhoneBundleSource,
+        requireValidCodeSignature: Bool? = nil
+    ) throws -> MCVPhoneBundleInfo {
         let fileManager = FileManager.default
         let standardized = url.standardizedFileURL
         var isDir: ObjCBool = false
@@ -272,6 +294,11 @@ public final class MCVPhoneToolchainManager: Sendable {
             vmURL = fileManager.isExecutableFile(atPath: vmCandidate.path) ? vmCandidate : nil
         }
 
+        let enforceSignature = requireValidCodeSignature ?? !Self.isRunningInTestHost
+        try Self.verifyBinarySignature(at: cliURL, requireSigned: enforceSignature)
+        if let vmURL {
+            try Self.verifyBinarySignature(at: vmURL, requireSigned: enforceSignature)
+        }
         let sha256 = try Self.sha256Hex(of: cliURL)
         let version = Self.readBundleVersion(bundleURL: bundleURL)
         return MCVPhoneBundleInfo(
@@ -282,6 +309,22 @@ public final class MCVPhoneToolchainManager: Sendable {
             cliSHA256: sha256,
             source: source
         )
+    }
+
+    private static func verifyBinarySignature(at url: URL, requireSigned: Bool) throws {
+        var staticCode: SecStaticCode?
+        let createStatus = SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode)
+        guard createStatus == errSecSuccess, let code = staticCode else {
+            throw MCRuntimeError.invalidBundlePath(url.path)
+        }
+        let checkStatus = SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures), nil)
+        if checkStatus == errSecSuccess {
+            return
+        }
+        if !requireSigned && checkStatus == errSecCSUnsigned {
+            return
+        }
+        throw MCRuntimeError.invalidBundlePath(url.path)
     }
 
     public static func areOnSameAPFSVolume(_ lhs: URL, _ rhs: URL) -> Bool {
@@ -417,7 +460,9 @@ public final class MCVPhoneToolchainManager: Sendable {
         }
         let pathValue = environment["PATH"] ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         for directory in pathValue.split(separator: ":") {
-            let candidate = URL(fileURLWithPath: String(directory), isDirectory: true)
+            let dirStr = String(directory)
+            guard dirStr.hasPrefix("/") else { continue }
+            let candidate = URL(fileURLWithPath: dirStr, isDirectory: true)
                 .appendingPathComponent("vphone-launchpad-cli")
             if fileManager.isExecutableFile(atPath: candidate.path) {
                 return candidate

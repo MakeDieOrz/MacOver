@@ -342,7 +342,7 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
     }
 
     public var effectiveRuntimeTelemetry: Bool {
-        strictEmulationMode ? allowStealthTelemetryInStrictMode : enableRuntimeTelemetry
+        enableRuntimeTelemetry && (!strictEmulationMode || allowStealthTelemetryInStrictMode)
     }
 
     public func effectiveHasIntrospection(_ storedHasIntrospection: Bool) -> Bool {
@@ -588,6 +588,7 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
             if: ignoreUnityKeyboardInitializationError != snapshot.ignoreUnityKeyboardInitializationError)
         add(.interceptInlineSyscalls, if: effectiveInterceptInlineSyscalls != snapshot.effectiveInterceptInlineSyscalls)
         add(.enableAutomationBridge, if: enableAutomationBridge != snapshot.enableAutomationBridge)
+        add(.runtimeTelemetry, if: effectiveRuntimeTelemetry != snapshot.effectiveRuntimeTelemetry)
         add(.sandboxPermissions, if: effectiveAllowHostUserFolders != snapshot.effectiveAllowHostUserFolders ||
             effectiveAllowDeviceMediaEntitlements != snapshot.effectiveAllowDeviceMediaEntitlements ||
             effectiveAllowPersonalInfoEntitlements != snapshot.effectiveAllowPersonalInfoEntitlements ||

@@ -290,7 +290,15 @@ public final class MCContainerManager: Sendable {
             entrypointApp: image.entrypointApp,
             createdAt: Date()
         )
-        try store.saveContainer(record)
+        do {
+            try store.saveContainer(record)
+        } catch {
+            let drv = driver
+            await Task.detached(priority: .utility) {
+                try? await drv.deleteVM(vmName: vmName)
+            }.value
+            throw error
+        }
         return record
     }
 
@@ -306,13 +314,19 @@ public final class MCContainerManager: Sendable {
             )
         }
 
+        let inserted = activeBootingIDs.withLock { $0.insert(container.id).inserted }
+        guard inserted else {
+            throw MCRuntimeError.invalidStateTransition(
+                current: .booting,
+                expected: "created, stopped, or failed"
+            )
+        }
+        defer { _ = activeBootingIDs.withLock { $0.remove(container.id) } }
+
         let effectiveMode = mode ?? container.mode
         let port = try allocatePort()
         let token = try generateToken()
         try store.writeRuntimeToken(token, forContainerID: container.id)
-
-        _ = activeBootingIDs.withLock { $0.insert(container.id) }
-        defer { _ = activeBootingIDs.withLock { $0.remove(container.id) } }
 
         container.state = .booting
         container.mode = effectiveMode
@@ -349,11 +363,18 @@ public final class MCContainerManager: Sendable {
             try store.saveContainer(container)
             return container
         } catch {
-            try? await driver.stopVM(vmName: container.vmName)
-            container.state = .failed
-            container.apiPort = nil
-            try? store.saveContainer(container)
-            store.removeRuntimeToken(forContainerID: container.id)
+            let drv = driver
+            let vmName = container.vmName
+            let ctrID = container.id
+            let st = store
+            await Task.detached(priority: .utility) {
+                try? await drv.stopVM(vmName: vmName)
+                _ = try? st.updateContainerIfStateMatches(id: ctrID, expectedState: .booting) { rec in
+                    rec.state = .failed
+                    rec.apiPort = nil
+                }
+                st.removeRuntimeToken(forContainerID: ctrID)
+            }.value
             throw error
         }
     }
@@ -577,13 +598,23 @@ public final class MCContainerManager: Sendable {
         guard !(await isContainerReachable(container)) else {
             return container
         }
-        var recovered = container
-        recovered.state = .stopped
-        recovered.apiPort = nil
-        recovered.stoppedAt = Date()
-        store.removeRuntimeToken(forContainerID: recovered.id)
-        try store.saveContainer(recovered)
-        return recovered
+        guard !activeBootingIDs.withLock({ $0.contains(container.id) }) else {
+            return container
+        }
+        let stoppedAt = Date()
+        if let updated = try store.updateContainerIfStateMatches(
+            id: container.id,
+            expectedState: container.state,
+            mutate: { rec in
+                rec.state = .stopped
+                rec.apiPort = nil
+                rec.stoppedAt = stoppedAt
+            }
+        ) {
+            store.removeRuntimeToken(forContainerID: updated.id)
+            return updated
+        }
+        return (try? store.resolveContainer(container.id)) ?? container
     }
 
     private func waitForDaemonReady(
@@ -593,17 +624,23 @@ public final class MCContainerManager: Sendable {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         let backoffNs: [UInt64] = [100_000_000, 150_000_000, 250_000_000, 500_000_000]
         var attempt = 0
-        while Date() < deadline {
+        while !Task.isCancelled && Date() < deadline {
             if (try? await daemon.health()) == true,
                (try? await daemon.methodsList()) != nil {
                 return true
             }
-            if Date() >= deadline {
+            if Task.isCancelled || Date() >= deadline {
                 break
             }
             let sleepNs = backoffNs[min(attempt, backoffNs.count - 1)]
             attempt += 1
-            try? await Task.sleep(nanoseconds: sleepNs)
+            do {
+                try await Task.sleep(nanoseconds: sleepNs)
+            } catch is CancellationError {
+                break
+            } catch {
+                break
+            }
         }
         return false
     }
@@ -732,10 +769,25 @@ public final class MCContainerManager: Sendable {
         return try await daemon.appsRefresh(directory: directory)
     }
 
+    private static let ipaWorkQueue = DispatchQueue(
+        label: "app.makedie.MacOver.MCContainerManager.ipa",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
     public func appInstall(containerRef: String, ipaURL: URL) async throws -> MCJSONValue {
         try validateReadableIPA(at: ipaURL)
-        let metadata = MCIPAInspector.inspect(ipaURL: ipaURL)
-        let prepared = try MCIPASliceNormalizer.prepareInstallableIPA(from: ipaURL)
+        let (prepared, metadata): (MCPreparedIPA, MCIPAMetadata?) = try await withCheckedThrowingContinuation { cont in
+            Self.ipaWorkQueue.async {
+                do {
+                    let meta = MCIPAInspector.inspect(ipaURL: ipaURL)
+                    let prep = try MCIPASliceNormalizer.prepareInstallableIPA(from: ipaURL)
+                    cont.resume(returning: (prep, meta))
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
         defer { prepared.cleanup() }
         return try await appInstallPrepared(
             containerRef: containerRef,
@@ -1001,11 +1053,18 @@ public final class MCContainerManager: Sendable {
             "name": .string("home"),
             "screen": .bool(false)
         ]
-        _ = try? driver.socketClient().sendRequest(
-            socketPath: container.socketPath,
-            payload: homeKeyPayload,
-            timeoutSeconds: 5
-        )
+        let sockClient = driver.socketClient()
+        let sockPath = container.socketPath
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            Self.ipaWorkQueue.async {
+                _ = try? sockClient.sendRequest(
+                    socketPath: sockPath,
+                    payload: homeKeyPayload,
+                    timeoutSeconds: 5
+                )
+                cont.resume()
+            }
+        }
         try? await Task.sleep(nanoseconds: 300_000_000)
         _ = try? await daemon.rpc(
             method: "screen.unlock",

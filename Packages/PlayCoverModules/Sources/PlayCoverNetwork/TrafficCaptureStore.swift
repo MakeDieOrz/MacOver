@@ -58,6 +58,11 @@ public final class TrafficCaptureStore: Sendable {
     public let maxBodyBytes: Int
     public let maxTotalBodyBytes: Int
 
+    private struct ObserverEntry {
+        let yield: @Sendable (MITMCaptureSnapshot) -> Void
+        let finish: @Sendable () -> Void
+    }
+
     private struct Storage {
         var entries: [MITMCaptureEntry] = []
         var headIndex: Int = 0
@@ -67,7 +72,7 @@ public final class TrafficCaptureStore: Sendable {
         var hostCounts: [String: Int] = [:]
         var webSocketFrames: [UUID: RingBuffer<MITMWebSocketFrame>] = [:]
         var webSocketOrder: [UUID] = []
-        var observers: [UUID: @Sendable (MITMCaptureSnapshot) -> Void] = [:]
+        var observers: [UUID: ObserverEntry] = [:]
         var observerOrder: [UUID] = []
         var pendingDebounceItem: DispatchWorkItem?
 
@@ -334,7 +339,7 @@ public final class TrafficCaptureStore: Sendable {
             state.pendingDebounceItem = nil
             let rev = revisionAtomic.load(ordering: .relaxed)
             let snap = MITMCaptureSnapshot(entries: state.activeEntries(), revision: rev)
-            return (snap, Array(state.observers.values))
+            return (snap, state.observers.values.map(\.yield))
         }
         for observer in observers {
             observer(snapshot)
@@ -373,7 +378,7 @@ public final class TrafficCaptureStore: Sendable {
             state.webSocketFrames.removeAll(keepingCapacity: true)
             state.webSocketOrder.removeAll(keepingCapacity: true)
             let rev = revisionAtomic.add(1, ordering: .relaxed).newValue
-            return (MITMCaptureSnapshot(entries: [], revision: rev), Array(state.observers.values))
+            return (MITMCaptureSnapshot(entries: [], revision: rev), state.observers.values.map(\.yield))
         }
         for observer in observers {
             observer(snapshot)
@@ -387,19 +392,31 @@ public final class TrafficCaptureStore: Sendable {
     public func updates() -> AsyncStream<[MITMCaptureEntry]> {
         AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let token = UUID()
-            let initial = storage.withLock { state -> MITMCaptureSnapshot in
-                state.observers[token] = { snapshot in
-                    continuation.yield(snapshot.entries)
-                }
+            let (initial, evictedFinishes) = storage.withLock { state -> (
+                MITMCaptureSnapshot, [@Sendable () -> Void]
+            ) in
+                state.observers[token] = ObserverEntry(
+                    yield: { snapshot in continuation.yield(snapshot.entries) },
+                    finish: { continuation.finish() }
+                )
                 state.observerOrder.append(token)
+                var finishes: [@Sendable () -> Void] = []
                 while state.observerOrder.count > Self.maxObservers {
                     let evicted = state.observerOrder.removeFirst()
-                    state.observers.removeValue(forKey: evicted)
+                    if let removed = state.observers.removeValue(forKey: evicted) {
+                        finishes.append(removed.finish)
+                    }
                 }
-                return MITMCaptureSnapshot(
-                    entries: state.activeEntries(),
-                    revision: revisionAtomic.load(ordering: .relaxed)
+                return (
+                    MITMCaptureSnapshot(
+                        entries: state.activeEntries(),
+                        revision: revisionAtomic.load(ordering: .relaxed)
+                    ),
+                    finishes
                 )
+            }
+            for finish in evictedFinishes {
+                finish()
             }
             continuation.yield(initial.entries)
             continuation.onTermination = { [weak self] _ in
@@ -414,19 +431,31 @@ public final class TrafficCaptureStore: Sendable {
     public func snapshotUpdates() -> AsyncStream<MITMCaptureSnapshot> {
         AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let token = UUID()
-            let initial = storage.withLock { state -> MITMCaptureSnapshot in
-                state.observers[token] = { snapshot in
-                    continuation.yield(snapshot)
-                }
+            let (initial, evictedFinishes) = storage.withLock { state -> (
+                MITMCaptureSnapshot, [@Sendable () -> Void]
+            ) in
+                state.observers[token] = ObserverEntry(
+                    yield: { snapshot in continuation.yield(snapshot) },
+                    finish: { continuation.finish() }
+                )
                 state.observerOrder.append(token)
+                var finishes: [@Sendable () -> Void] = []
                 while state.observerOrder.count > Self.maxObservers {
                     let evicted = state.observerOrder.removeFirst()
-                    state.observers.removeValue(forKey: evicted)
+                    if let removed = state.observers.removeValue(forKey: evicted) {
+                        finishes.append(removed.finish)
+                    }
                 }
-                return MITMCaptureSnapshot(
-                    entries: state.activeEntries(),
-                    revision: revisionAtomic.load(ordering: .relaxed)
+                return (
+                    MITMCaptureSnapshot(
+                        entries: state.activeEntries(),
+                        revision: revisionAtomic.load(ordering: .relaxed)
+                    ),
+                    finishes
                 )
+            }
+            for finish in evictedFinishes {
+                finish()
             }
             continuation.yield(initial)
             continuation.onTermination = { [weak self] _ in

@@ -81,9 +81,20 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
         guard !plainTextKey.isEmpty else {
             throw Self.vaultError("KeyCover decryption requires a non-empty key.")
         }
+        try Self.assertRegularNonSymlinkIfPresent(at: encryptedKeyDB)
+        try Self.assertRegularNonSymlinkIfPresent(at: decryptedKeyDB)
         let plaintext = try decryptBytes(from: encryptedKeyDB, plainTextKey: plainTextKey)
         if FileManager.default.fileExists(atPath: decryptedKeyDB.path) {
-            let checkpointed = (try? checkpointSQLiteWALIfNeeded(at: decryptedKeyDB)) != nil
+            for suffix in ["-wal", "-shm", "-journal"] {
+                try Self.assertRegularNonSymlinkIfPresent(at: URL(fileURLWithPath: decryptedKeyDB.path + suffix))
+            }
+            let checkpointed: Bool
+            do {
+                try checkpointSQLiteWALIfNeeded(at: decryptedKeyDB)
+                checkpointed = true
+            } catch {
+                checkpointed = false
+            }
             if Self.sqliteHasUserTables(at: decryptedKeyDB) &&
                 !Self.sqliteHasUserTables(inPlaintextBytes: plaintext) {
                 if checkpointed {
@@ -124,11 +135,11 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
     }
 
     private func removeSQLiteSidecars() {
-        let fm = FileManager.default
         for suffix in ["-wal", "-shm", "-journal"] {
-            let sidecarURL = URL(fileURLWithPath: decryptedKeyDB.path + suffix)
-            if fm.fileExists(atPath: sidecarURL.path) {
-                try? fm.removeItem(at: sidecarURL)
+            let sidecarPath = decryptedKeyDB.path + suffix
+            var st = stat()
+            if lstat(sidecarPath, &st) == 0 {
+                _ = Darwin.unlink(sidecarPath)
             }
         }
     }
@@ -225,7 +236,12 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
         }
 
         var db: OpaquePointer?
-        let openRc = sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE, nil)
+        let openRc: Int32
+        if let safePath = Self.canonicalPathPreservingLeafNoSymlink(at: dbURL) {
+            openRc = sqlite3_open_v2(safePath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, nil)
+        } else {
+            openRc = SQLITE_CANTOPEN
+        }
         guard openRc == SQLITE_OK, let db else {
             if let db { sqlite3_close(db) }
             if walHasData {
@@ -262,19 +278,39 @@ public struct KeyCoverKey: Equatable, Hashable, Sendable {
         }
     }
 
+    private static func canonicalPathPreservingLeafNoSymlink(at url: URL) -> String? {
+        var leafStat = Darwin.stat()
+        if Darwin.lstat(url.path, &leafStat) == 0, (leafStat.st_mode & S_IFMT) == S_IFLNK {
+            return nil
+        }
+        let parentPath = url.deletingLastPathComponent().path
+        guard let resolvedCStr = Darwin.realpath(parentPath, nil) else {
+            return url.path
+        }
+        defer { Darwin.free(resolvedCStr) }
+        let realParent = String(cString: resolvedCStr)
+        if realParent == "/" {
+            return "/\(url.lastPathComponent)"
+        }
+        return "\(realParent)/\(url.lastPathComponent)"
+    }
+
     private static func sqliteHasUserTables(at url: URL, immutable: Bool = false) -> Bool {
-        guard hasSQLiteHeader(at: url) else { return false }
+        guard hasSQLiteHeader(at: url),
+              let safePath = canonicalPathPreservingLeafNoSymlink(at: url) else {
+            return false
+        }
         var db: OpaquePointer?
         let openRc: Int32
         if immutable {
             var comps = URLComponents()
             comps.scheme = "file"
-            comps.path = url.path
+            comps.path = safePath
             comps.queryItems = [URLQueryItem(name: "immutable", value: "1")]
             let uri = comps.string ?? url.absoluteString
-            openRc = sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
+            openRc = sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOFOLLOW, nil)
         } else {
-            openRc = sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil)
+            openRc = sqlite3_open_v2(safePath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, nil)
         }
         guard openRc == SQLITE_OK, let db else {
             if let db { sqlite3_close(db) }
@@ -592,7 +628,9 @@ public struct KeyCoverVaultStore: Sendable {
     }
 
     public func readRecord() -> KeyCoverVaultRecord? {
-        guard let data = try? Data(contentsOf: recordURL) else { return nil }
+        guard let data = try? POSIXFileIO.readRegularFileNoFollow(at: recordURL, maxBytes: 1_048_576) else {
+            return nil
+        }
         return try? JSONDecoder().decode(KeyCoverVaultRecord.self, from: data)
     }
 

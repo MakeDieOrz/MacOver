@@ -31,12 +31,13 @@ public enum EntitlementsComposer {
         let common = ["CACHE", "VERSION", "Sources.plist", "KeyCover", "Certificates", "PlayChain"]
         let macOverTail = [
             "Telemetry", "SyntheticInput", "Modules", "VPhoneRuntime", "VirtualMedia",
-            "Frameworks/BuiltInPlugins", "PlayTools/UserPlugins", "Data"
+            "MCP", "Frameworks/BuiltInPlugins", "PlayTools/UserPlugins", "Data"
         ]
         let playCoverTail = ["PlayTools/UserPlugins", "Data"]
         return base
             + (common + macOverTail).map { "${HomeDirectory}/Library/Containers/app.makedie.MacOver/\($0)" }
             + [
+                "${HomeDirectory}/.vphone",
                 "${HomeDirectory}/Library/Application Support/PlayCover",
                 "${HomeDirectory}/Library/Frameworks/PlayTools.framework",
                 "${HomeDirectory}/Library/Preferences/io.playcover.PlayCover.plist"
@@ -129,7 +130,7 @@ public enum EntitlementsComposer {
             return nil
         }
         let escapedRegex = NSRegularExpression.escapedPattern(for: raw)
-        return escapeSBPLPath(escapedRegex)
+        return escapedRegex.replacingOccurrences(of: "\"", with: "\\\"")
     }
 
     public static func expandSandboxDenyAliases(_ path: String) -> [String] {
@@ -400,7 +401,9 @@ public enum EntitlementsComposer {
                 }
             }
 
-            sandboxProfile.append(contentsOf: PlayRules.buildRules(rules: rules.bypass ?? [], bundleID: bundleID))
+            let bypassRules = PlayRules.buildRules(rules: rules.bypass ?? [], bundleID: bundleID)
+                .filter { !$0.contains("/Library/Preferences/com.apple.CloudKit.plist") }
+            sandboxProfile.append(contentsOf: bypassRules)
             deniedPaths.append(contentsOf: PlayRules.buildRules(rules: rules.blocklist ?? [], bundleID: bundleID))
         }
 
@@ -428,6 +431,7 @@ public enum EntitlementsComposer {
         if isValidGuestBundle {
             let macOverBase = "${HomeDirectory}/Library/Containers/app.makedie.MacOver"
             let allowTelemetryShm = settings.effectiveRuntimeTelemetry
+            let allowSyntheticInput = !settings.strictEmulationMode
 
             func expandedLiterals(for templates: [String]) -> String {
                 PlayRules.buildRules(rules: templates, bundleID: bundleID)
@@ -444,7 +448,9 @@ public enum EntitlementsComposer {
             if allowTelemetryShm {
                 metadataTemplates.append("\(macOverBase)/Telemetry")
             }
-            metadataTemplates.append("\(macOverBase)/SyntheticInput")
+            if allowSyntheticInput {
+                metadataTemplates.append("\(macOverBase)/SyntheticInput")
+            }
             let metadataFilters = expandedLiterals(for: metadataTemplates)
             if !metadataFilters.isEmpty {
                 sandboxProfile.append("(allow file-read-metadata \(metadataFilters))")
@@ -498,10 +504,12 @@ public enum EntitlementsComposer {
                     ["\(macOverBase)/Telemetry/${BundleID}.shm"]
                 )
             }
-            appendAllowAndDenySymlink(
-                "file-read* file-write* file-write-data file-read-metadata file-test-existence",
-                ["\(macOverBase)/SyntheticInput/${BundleID}.shm"]
-            )
+            if allowSyntheticInput {
+                appendAllowAndDenySymlink(
+                    "file-read* file-write* file-write-data file-read-metadata file-test-existence",
+                    ["\(macOverBase)/SyntheticInput/${BundleID}.shm"]
+                )
+            }
 
             if allowBuiltInAutomationBridge,
                let builtInPath = PlayRules.buildRules(

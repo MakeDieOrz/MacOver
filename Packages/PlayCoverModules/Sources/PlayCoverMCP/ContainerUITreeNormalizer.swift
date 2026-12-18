@@ -91,18 +91,37 @@ public enum ContainerUITreeNormalizer {
         "stepper", "axstepper", "segmentedcontrol"
     ]
 
+    private static func clampedCoordinate(_ value: Double) -> Double? {
+        guard value.isFinite else { return nil }
+        return max(-1_000_000.0, min(1_000_000.0, value))
+    }
+
+    private static func clampedDimension(_ value: Double) -> Double? {
+        guard value.isFinite else { return nil }
+        return max(0.0, min(32_768.0, value))
+    }
+
+    private static func clampedDimensionInt(_ value: Double) -> Int {
+        guard let bounded = clampedDimension(value) else { return 0 }
+        return Int(bounded.rounded())
+    }
+
     public static func parseScreenPointSize(from payload: MCPJSONValue) -> (width: Double, height: Double)? {
         guard let obj = payload.objectValue else { return nil }
         let target = obj["screen"]?.objectValue ?? obj
 
-        if let pointWidth = numericValue(target["point_width"] ?? target["pointWidth"]),
-           let pointHeight = numericValue(target["point_height"] ?? target["pointHeight"]),
+        if let rawPW = numericValue(target["point_width"] ?? target["pointWidth"]),
+           let rawPH = numericValue(target["point_height"] ?? target["pointHeight"]),
+           let pointWidth = clampedDimension(rawPW),
+           let pointHeight = clampedDimension(rawPH),
            pointWidth > 0, pointHeight > 0 {
             return (pointWidth, pointHeight)
         }
 
-        guard let width = numericValue(target["width"]),
-              let height = numericValue(target["height"]),
+        guard let rawW = numericValue(target["width"]),
+              let rawH = numericValue(target["height"]),
+              let width = clampedDimension(rawW),
+              let height = clampedDimension(rawH),
               width > 0, height > 0 else {
             return nil
         }
@@ -110,7 +129,8 @@ public enum ContainerUITreeNormalizer {
         let hasExplicitScale = target["coordinate_scale"] != nil
             || target["scale"] != nil
             || target["coordinateScale"] != nil
-        let scale = numericValue(target["coordinate_scale"] ?? target["scale"] ?? target["coordinateScale"]) ?? 1.0
+        let rawScale = numericValue(target["coordinate_scale"] ?? target["scale"] ?? target["coordinateScale"]) ?? 1.0
+        let scale = rawScale.isFinite ? max(1.0, min(16.0, rawScale)) : 1.0
         if scale > 1.0,
            hasExplicitScale,
            max(width, height) > 1000,
@@ -262,13 +282,18 @@ public enum ContainerUITreeNormalizer {
 
         let rawMime = (obj.string("mime_type") ?? obj.string("mimeType") ?? "image/jpeg").lowercased()
         let mimeType = rawMime.contains("/") ? rawMime : "image/\(rawMime)"
-        let pixelWidth = obj.int("width") ?? Int((numericValue(obj["width"]) ?? 0).rounded())
-        let pixelHeight = obj.int("height") ?? Int((numericValue(obj["height"]) ?? 0).rounded())
-        let scale = numericValue(obj["coordinate_scale"] ?? obj["scale"] ?? obj["coordinateScale"]) ?? 1.0
-        let pointWidth = numericValue(obj["point_width"] ?? obj["pointWidth"])
-            ?? (pixelWidth > 0 ? Double(pixelWidth) / max(1.0, scale) : 0)
-        let pointHeight = numericValue(obj["point_height"] ?? obj["pointHeight"])
-            ?? (pixelHeight > 0 ? Double(pixelHeight) / max(1.0, scale) : 0)
+        let rawWidth = obj.int("width") ?? clampedDimensionInt(numericValue(obj["width"]) ?? 0)
+        let rawHeight = obj.int("height") ?? clampedDimensionInt(numericValue(obj["height"]) ?? 0)
+        let pixelWidth = clampedDimensionInt(Double(rawWidth))
+        let pixelHeight = clampedDimensionInt(Double(rawHeight))
+        let rawScale = numericValue(obj["coordinate_scale"] ?? obj["scale"] ?? obj["coordinateScale"]) ?? 1.0
+        let scale = rawScale.isFinite ? max(1.0, min(16.0, rawScale)) : 1.0
+        let pointWidth = clampedDimension(numericValue(obj["point_width"] ?? obj["pointWidth"]) ?? 0)
+            .flatMap { $0 > 0 ? $0 : nil }
+            ?? (pixelWidth > 0 ? Double(pixelWidth) / scale : 0)
+        let pointHeight = clampedDimension(numericValue(obj["point_height"] ?? obj["pointHeight"]) ?? 0)
+            .flatMap { $0 > 0 ? $0 : nil }
+            ?? (pixelHeight > 0 ? Double(pixelHeight) / scale : 0)
 
         return ContainerScreenshotPayload(
             base64Data: rawBase64,
@@ -437,10 +462,14 @@ public enum ContainerUITreeNormalizer {
     }
 
     private static func parseRectObject(_ obj: [String: MCPJSONValue]) -> UITreeRect? {
-        guard let x = numericValue(obj["x"]),
-              let y = numericValue(obj["y"]),
-              let w = numericValue(obj["width"] ?? obj["w"]),
-              let h = numericValue(obj["height"] ?? obj["h"]) else {
+        guard let rawX = numericValue(obj["x"]),
+              let rawY = numericValue(obj["y"]),
+              let rawW = numericValue(obj["width"] ?? obj["w"]),
+              let rawH = numericValue(obj["height"] ?? obj["h"]),
+              let x = clampedCoordinate(rawX),
+              let y = clampedCoordinate(rawY),
+              let w = clampedDimension(rawW),
+              let h = clampedDimension(rawH) else {
             return nil
         }
         return UITreeRect(x: x, y: y, width: w, height: h)

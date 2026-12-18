@@ -472,16 +472,11 @@ actor BufferedConnection {
         return StreamCaptureSummary(data: captured, truncated: truncated, totalBytes: totalBytes)
     }
 
-    func writeAll(_ data: Data) async throws {
+    func writeAll(_ data: Data, timeoutSeconds: Double = 30.0) async throws {
         guard !data.isEmpty else { return }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            connection.send(content: data, completion: .contentProcessed { error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume()
-                }
-            })
+        let ok = await LocalMITMProxyServer.sendAsync(data, on: connection, timeoutSeconds: timeoutSeconds)
+        if !ok {
+            throw MITMProxyError.upstreamConnectionFailed("Socket write failed or timed out")
         }
     }
 }
@@ -1785,6 +1780,21 @@ public actor LocalMITMProxyServer {
             )
             return false
         }
+        if let rawHostHeader = req.headers.first(where: { $0.name.lowercased() == "host" })?.value {
+            let (headerHost, headerPort) = Self.parseHostPort(rawHostHeader, defaultPort: parsed.port)
+            let cleanHeaderHost = Self.stripBrackets(headerHost).lowercased()
+            let cleanTargetHost = Self.stripBrackets(parsed.host).lowercased()
+            if !cleanHeaderHost.isEmpty && (cleanHeaderHost != cleanTargetHost || headerPort != parsed.port) {
+                try? await clientStream.writeAll(
+                    Self.simpleResponse(
+                        code: 400,
+                        reason: "Bad Request",
+                        body: "Mismatched Host header '\(cleanHeaderHost):\(headerPort)' for target"
+                    )
+                )
+                return false
+            }
+        }
         let useTLS = parsed.scheme == "https"
         if let blockReason = isBlockedLoopbackOrSelfTarget(host: parsed.host, port: parsed.port, snapshot: snapshot) {
             try? await clientStream.writeAll(
@@ -2272,6 +2282,22 @@ public actor LocalMITMProxyServer {
                 var respHeaders = NetworkRewriteEngine.applyHeaderMutations(
                     [], set: mock.headers, remove: ["transfer-encoding", "content-length", "connection"]
                 )
+                if (300..<400).contains(mock.statusCode),
+                   let loc = respHeaders.first(where: { $0.name.lowercased() == "location" })?.value,
+                   let locURL = URL(string: loc),
+                   let locHost = locURL.host,
+                   let blockReason = isBlockedLoopbackOrSelfTarget(
+                       host: locHost,
+                       port: locURL.port ?? ((locURL.scheme?.lowercased() == "https") ? 443 : 80),
+                       snapshot: snapshot
+                   ) {
+                    return await rejectAndLogRequest(
+                        RejectRequestSpec(
+                            statusCode: 403, reason: "Forbidden", message: blockReason, mutations: plan.mutations
+                        ),
+                        req: req, framing: reqFraming, captureCtx: captureCtx, clientStream: clientStream
+                    )
+                }
                 if !respHeaders.contains(where: { $0.name.lowercased() == "content-type" }) {
                     respHeaders.append(("Content-Type", "application/json; charset=utf-8"))
                 }
@@ -2290,8 +2316,26 @@ public actor LocalMITMProxyServer {
                 )
             }
             if let redir = plan.redirect {
+                let targetStr = NetworkRewriteEngine.sanitizeHeaderValue(redir.targetURL)
+                if let parsedRedir = URL(string: targetStr),
+                   let rScheme = parsedRedir.scheme?.lowercased(),
+                   let rHost = parsedRedir.host {
+                    let downgraded = (scheme.lowercased() == "https" && rScheme == "http")
+                    let rPort = parsedRedir.port ?? (rScheme == "https" ? 443 : 80)
+                    let ssrfReason = downgraded
+                        ? "Blocked HTTPS to HTTP redirect downgrade"
+                        : isBlockedLoopbackOrSelfTarget(host: rHost, port: rPort, snapshot: snapshot)
+                    if let ssrfReason {
+                        return await rejectAndLogRequest(
+                            RejectRequestSpec(
+                                statusCode: 403, reason: "Forbidden", message: ssrfReason, mutations: plan.mutations
+                            ),
+                            req: req, framing: reqFraming, captureCtx: captureCtx, clientStream: clientStream
+                        )
+                    }
+                }
                 let redirHeaders: [(name: String, value: String)] = [
-                    ("Location", NetworkRewriteEngine.sanitizeHeaderValue(redir.targetURL)),
+                    ("Location", targetStr),
                     ("Content-Type", "text/plain")
                 ]
                 return await finishSyntheticShortCircuit(
@@ -2348,7 +2392,10 @@ public actor LocalMITMProxyServer {
                 }
             }
             effectivePath = NetworkRewriteEngine.sanitizeHeaderValue(effectivePath)
-            guard !effectiveHost.isEmpty, effectivePort > 0, effectivePort <= 65_535 else {
+            guard !effectiveHost.isEmpty,
+                  !effectiveHost.contains("*"),
+                  effectivePort > 0,
+                  effectivePort <= 65_535 else {
                 return await rejectAndLogRequest(
                     RejectRequestSpec(
                         statusCode: 403, reason: "Forbidden", message: "Invalid mapRemote target host/port",
@@ -2797,8 +2844,13 @@ public actor LocalMITMProxyServer {
                         allMutations: &allMutations, origRespHeaders: &origRespHeaders
                     )
                 }
+                let keepRawTE = (finalRespFraming == .closeDelimited)
                 let wireRespHead = Self.serializeResponseHeadForClient(
-                    finalRespHead, method: req.method, framing: respFraming, clientKeepAlive: clientKeepAlive
+                    finalRespHead,
+                    method: req.method,
+                    framing: respFraming,
+                    clientKeepAlive: clientKeepAlive,
+                    preserveTransferEncoding: keepRawTE
                 )
                 switch respFraming {
                 case .none:
@@ -3093,7 +3145,10 @@ public actor LocalMITMProxyServer {
         if let proxy = upstreamProxy, resolvedPort == proxy.port {
             let sameHost = resolvedHost.caseInsensitiveCompare(proxy.host) == .orderedSame
                 || (Self.isLoopbackHost(resolvedHost) && Self.isLoopbackHost(proxy.host))
-            if sameHost {
+            let targetIsBlocked = snapshot.config.blockLoopbackTargets
+                && snapshot.config.hostOverrides[targetHost.lowercased()] == nil
+                && Self.isBlockedSSRFTargetIP(targetHost)
+            if sameHost && !targetIsBlocked {
                 return
             }
         }
@@ -3112,10 +3167,17 @@ public actor LocalMITMProxyServer {
         upstreamProxy: (host: String, port: UInt16)?,
         snapshot: RuntimeSnapshot
     ) async throws -> String {
-        guard upstreamProxy == nil,
-              !allowInternalTerminator,
+        guard !allowInternalTerminator,
               snapshot.config.blockLoopbackTargets,
               snapshot.config.hostOverrides[targetHost.lowercased()] == nil else {
+            return connectHost
+        }
+        if upstreamProxy != nil {
+            if await NetworkReplayClient.isBlockedTargetHostAsync(targetHost) {
+                throw MITMProxyError.upstreamConnectionFailed(
+                    "Blocked loopback/private destination behind upstream proxy: \(targetHost)"
+                )
+            }
             return connectHost
         }
         let addrs = await NetworkReplayClient.resolveHostAddressesAsync(connectHost)
@@ -3236,11 +3298,11 @@ public actor LocalMITMProxyServer {
     }
 
     /// Separate from `isLoopbackHost` so local client admission keeps admitting only true loopback
-    /// peers while outbound SSRF targets also block RFC1918, CGNAT 100.64/10, and IPv6 ULA fc00::/7.
+    /// peers while outbound SSRF targets also block RFC1918, CGNAT, multicast, reserved, and ULA fc00::/7.
     public static func isBlockedSSRFTargetIP(_ host: String) -> Bool {
         if isLoopbackHost(host) { return true }
         switch HostIPClassifier.classify(host) {
-        case .loopback, .unspecified, .linkLocal, .privateLAN, .cgnat:
+        case .loopback, .unspecified, .linkLocal, .privateLAN, .cgnat, .multicastReserved:
             return true
         default:
             return false
@@ -3322,7 +3384,7 @@ public actor LocalMITMProxyServer {
         var proxyConfig: ProxyConfiguration = proxy.isSOCKS
             ? ProxyConfiguration(socksv5Proxy: .hostPort(host: .init(proxy.host), port: nwPort))
             : ProxyConfiguration(httpCONNECTProxy: .hostPort(host: .init(proxy.host), port: nwPort))
-        proxyConfig.allowFailover = true
+        proxyConfig.allowFailover = false
         let privacyCtx = NWParameters.PrivacyContext(description: "MacOverMITMUpstream")
         privacyCtx.proxyConfigurations = [proxyConfig]
         params.setPrivacyContext(privacyCtx)
@@ -3539,16 +3601,36 @@ public actor LocalMITMProxyServer {
         }
     }
 
+    private static func isValidMethodToken(_ method: String) -> Bool {
+        guard !method.isEmpty else { return false }
+        return method.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            if (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) {
+                return true
+            }
+            switch v {
+            case 0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B,
+                 0x2D, 0x2E, 0x5E, 0x5F, 0x60, 0x7C, 0x7E:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
     private static func parseHTTPRequestHead(_ data: Data) -> ParsedHTTPRequestHead? {
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             return nil
         }
         let lines = text.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first, !hasBareCRorLF(requestLine) else { return nil }
+        guard let requestLine = lines.first,
+              !hasBareCRorLF(requestLine),
+              !requestLine.contains("\t") else { return nil }
         let parts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
-        guard parts.count >= 2 else { return nil }
+        guard parts.count >= 2, parts.count <= 3 else { return nil }
 
         let method = String(parts[0])
+        guard isValidMethodToken(method) else { return nil }
         let target = String(parts[1])
         let version = parts.count >= 3 ? String(parts[2]) : "HTTP/1.1"
 
@@ -3656,22 +3738,34 @@ public actor LocalMITMProxyServer {
         return resolvedLength
     }
 
+    private static func parseTransferEncodingCodings(
+        from headers: [(name: String, value: String)]
+    ) -> [String] {
+        headers
+            .filter { $0.name.lowercased() == "transfer-encoding" }
+            .flatMap { $0.value.split(separator: ",", omittingEmptySubsequences: false) }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+    }
+
     private static func determineRequestBodyFraming(
         headers: [(name: String, value: String)]
     ) throws -> HTTPBodyFraming {
-        let teValues = headers.filter { $0.name.lowercased() == "transfer-encoding" }.map { $0.value.lowercased() }
+        let teHeaders = headers.filter { $0.name.lowercased() == "transfer-encoding" }
         let clLength = try validatedSingleContentLength(from: headers, isRequest: true)
-        if !teValues.isEmpty {
+        if !teHeaders.isEmpty {
             // RFC 9112 §6.3: reject requests carrying both Transfer-Encoding and Content-Length (smuggling defense).
             if clLength != nil {
                 throw MITMProxyError.invalidHTTPRequest(
                     "Ambiguous request with both Transfer-Encoding and Content-Length"
                 )
             }
-            if teValues.contains(where: { $0.contains("chunked") }) {
+            let codings = parseTransferEncodingCodings(from: headers)
+            let chunkedCount = codings.filter { $0 == "chunked" }.count
+            if chunkedCount == 1 && codings.last == "chunked" {
                 return .chunked
             }
-            throw MITMProxyError.invalidHTTPRequest("Unsupported Transfer-Encoding")
+            throw MITMProxyError.invalidHTTPRequest("Unsupported or invalid Transfer-Encoding")
         }
         if let clLength {
             return .contentLength(clLength)
@@ -3687,10 +3781,19 @@ public actor LocalMITMProxyServer {
         if method.uppercased() == "HEAD" || (100..<200).contains(statusCode) || statusCode == 204 || statusCode == 304 {
             return .none
         }
-        let teValues = headers.filter { $0.name.lowercased() == "transfer-encoding" }.map { $0.value.lowercased() }
+        let teHeaders = headers.filter { $0.name.lowercased() == "transfer-encoding" }
         let clLength = try validatedSingleContentLength(from: headers, isRequest: false)
-        if teValues.contains(where: { $0.contains("chunked") }) {
-            return .chunked
+        if !teHeaders.isEmpty {
+            let codings = parseTransferEncodingCodings(from: headers)
+            let chunkedCount = codings.filter { $0 == "chunked" }.count
+            if chunkedCount > 1 || (chunkedCount == 1 && codings.last != "chunked") {
+                throw MITMProxyError.upstreamConnectionFailed("Invalid upstream Transfer-Encoding")
+            }
+            if codings.last == "chunked" {
+                return .chunked
+            }
+            // Non-chunked Transfer-Encoding (e.g. gzip/deflate without chunked) is close-delimited per RFC 9112.
+            return .closeDelimited
         }
         if let clLength {
             return .contentLength(clLength)
@@ -3808,7 +3911,8 @@ public actor LocalMITMProxyServer {
         _ resp: ParsedHTTPResponseHead,
         method: String,
         framing: HTTPBodyFraming,
-        clientKeepAlive: Bool = true
+        clientKeepAlive: Bool = true,
+        preserveTransferEncoding: Bool = false
     ) -> Data {
         let safeReason = NetworkRewriteEngine.sanitizeHeaderValue(resp.reasonPhrase)
         var headerLines = ["HTTP/1.1 \(resp.statusCode) \(safeReason)"]
@@ -3828,7 +3932,7 @@ public actor LocalMITMProxyServer {
 
         for (name, value) in resp.headers {
             let lower = name.lowercased()
-            if lower == "transfer-encoding" || lower == "connection" {
+            if (lower == "transfer-encoding" && !preserveTransferEncoding) || lower == "connection" {
                 continue
             }
             if lower == "content-length" && !isHead {
@@ -4205,33 +4309,50 @@ public actor LocalMITMProxyServer {
         }
         let outboundTap = initialOutboundTap
         let inboundTap = initialInboundTap
-        await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                await copyLoop(
-                    from: client,
-                    to: upstream,
-                    initialTap: outboundTap
-                ) { bytes in
-                    byteStore?.recordTxBytes(bytes)
+        await withTaskCancellationHandler {
+            await withTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    await copyLoop(
+                        from: client,
+                        to: upstream,
+                        initialTap: outboundTap
+                    ) { bytes in
+                        byteStore?.recordTxBytes(bytes)
+                    }
                 }
-            }
-            group.addTask {
-                await copyLoop(
-                    from: upstream,
-                    to: client,
-                    initialTap: inboundTap
-                ) { bytes in
-                    byteStore?.recordRxBytes(bytes)
+                group.addTask {
+                    await copyLoop(
+                        from: upstream,
+                        to: client,
+                        initialTap: inboundTap
+                    ) { bytes in
+                        byteStore?.recordRxBytes(bytes)
+                    }
                 }
-            }
-            while let didError = await group.next() {
-                if didError {
-                    group.cancelAll()
-                    client.cancel()
-                    upstream.cancel()
-                    break
+                var graceTask: Task<Void, Never>?
+                while let didError = await group.next() {
+                    if didError {
+                        graceTask?.cancel()
+                        group.cancelAll()
+                        client.cancel()
+                        upstream.cancel()
+                        break
+                    }
+                    if graceTask == nil {
+                        graceTask = Task {
+                            try? await Task.sleep(for: .seconds(5))
+                            if !Task.isCancelled {
+                                client.cancel()
+                                upstream.cancel()
+                            }
+                        }
+                    }
                 }
+                graceTask?.cancel()
+                client.cancel()
+                upstream.cancel()
             }
+        } onCancel: {
             client.cancel()
             upstream.cancel()
         }
@@ -4242,24 +4363,59 @@ public actor LocalMITMProxyServer {
         from src: NWConnection,
         to dst: NWConnection,
         initialTap: WebSocketFrameTap? = nil,
+        idleTimeoutSeconds: Double = 300.0,
         onBytesTransferred: (@Sendable (UInt64) -> Void)? = nil
     ) async -> Bool {
         var tap = initialTap
         while !Task.isCancelled {
-            let result: (data: Data?, isComplete: Bool, didError: Bool) =
-                await withCheckedContinuation { continuation in
-                src.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
-                    if error != nil {
-                        continuation.resume(returning: (nil, true, true))
-                    } else if let data, !data.isEmpty {
-                        continuation.resume(returning: (data, isComplete, false))
-                    } else if isComplete {
-                        continuation.resume(returning: (nil, true, false))
-                    } else {
-                        continuation.resume(returning: (nil, false, true))
+            typealias ChunkOutcome = (data: Data?, isComplete: Bool, didError: Bool)
+            let result: ChunkOutcome =
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { continuation in
+                        let waitState = Mutex<(cont: CheckedContinuation<ChunkOutcome, Never>?, done: Bool)>(
+                            (continuation, false)
+                        )
+                        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+                        timer.schedule(deadline: .now() + idleTimeoutSeconds)
+                        timer.setEventHandler {
+                            let cont = waitState.withLock { state -> CheckedContinuation<ChunkOutcome, Never>? in
+                                guard !state.done else { return nil }
+                                state.done = true
+                                let c = state.cont
+                                state.cont = nil
+                                return c
+                            }
+                            timer.cancel()
+                            if let cont {
+                                src.cancel()
+                                cont.resume(returning: (nil, true, true))
+                            }
+                        }
+                        timer.resume()
+                        src.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
+                            timer.cancel()
+                            let cont = waitState.withLock { state -> CheckedContinuation<ChunkOutcome, Never>? in
+                                guard !state.done else { return nil }
+                                state.done = true
+                                let c = state.cont
+                                state.cont = nil
+                                return c
+                            }
+                            guard let cont else { return }
+                            if error != nil {
+                                cont.resume(returning: (nil, true, true))
+                            } else if let data, !data.isEmpty {
+                                cont.resume(returning: (data, isComplete, false))
+                            } else if isComplete {
+                                cont.resume(returning: (nil, true, false))
+                            } else {
+                                cont.resume(returning: (nil, false, true))
+                            }
+                        }
                     }
+                } onCancel: {
+                    src.cancel()
                 }
-            }
             if result.didError {
                 return true
             }
@@ -4286,16 +4442,51 @@ public actor LocalMITMProxyServer {
     }
 
     @discardableResult
-    private static func sendAsync(_ data: Data?, on connection: NWConnection, isComplete: Bool = false) async -> Bool {
-        await withCheckedContinuation { continuation in
-            connection.send(
-                content: data,
-                contentContext: isComplete ? .finalMessage : .defaultMessage,
-                isComplete: isComplete,
-                completion: .contentProcessed { error in
-                    continuation.resume(returning: error == nil)
+    static func sendAsync(
+        _ data: Data?,
+        on connection: NWConnection,
+        isComplete: Bool = false,
+        timeoutSeconds: Double = 30.0
+    ) async -> Bool {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let waitState = Mutex<(cont: CheckedContinuation<Bool, Never>?, done: Bool)>((continuation, false))
+                let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+                timer.schedule(deadline: .now() + timeoutSeconds)
+                timer.setEventHandler {
+                    let cont = waitState.withLock { state -> CheckedContinuation<Bool, Never>? in
+                        guard !state.done else { return nil }
+                        state.done = true
+                        let c = state.cont
+                        state.cont = nil
+                        return c
+                    }
+                    timer.cancel()
+                    if let cont {
+                        connection.cancel()
+                        cont.resume(returning: false)
+                    }
                 }
-            )
+                timer.resume()
+                connection.send(
+                    content: data,
+                    contentContext: isComplete ? .finalMessage : .defaultMessage,
+                    isComplete: isComplete,
+                    completion: .contentProcessed { error in
+                        timer.cancel()
+                        let cont = waitState.withLock { state -> CheckedContinuation<Bool, Never>? in
+                            guard !state.done else { return nil }
+                            state.done = true
+                            let c = state.cont
+                            state.cont = nil
+                            return c
+                        }
+                        cont?.resume(returning: error == nil)
+                    }
+                )
+            }
+        } onCancel: {
+            connection.cancel()
         }
     }
 }

@@ -39,6 +39,8 @@ public enum MachoCodeSigner {
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
         process.arguments = arguments
+        process.environment = Shell.sanitizedBaseEnvironment()
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = pipe
         process.standardError = pipe
         defer {
@@ -292,6 +294,9 @@ public class Macho {
         let isFat64 = (fatMagic == FAT_MAGIC_64 || fatMagic == FAT_CIGAM_64)
         if shouldSwap {
             MachOByteSwap.swapFatHeader(&fatHeader)
+        }
+        guard fatHeader.nfat_arch > 0, fatHeader.nfat_arch <= 64 else {
+            throw PlayCoverError.failedToStripBinary
         }
         let archOffset = MemoryLayout.size(ofValue: fatHeader)
         let archSize = isFat64 ? MemoryLayout<fat_arch_64>.size : MemoryLayout<fat_arch>.size
@@ -603,7 +608,7 @@ public class Macho {
         }
 
         if !sliceContext.isFat {
-            if Darwin.clonefile(macho.path, tempURL.path, 0) != 0 {
+            if Darwin.clonefile(macho.path, tempURL.path, UInt32(CLONE_NOFOLLOW)) != 0 {
                 try fm.copyItem(at: macho, to: tempURL)
             }
             try writeHeaderPreservingPermissions(patchedHeader, to: tempURL, targetPerms: targetPerms)

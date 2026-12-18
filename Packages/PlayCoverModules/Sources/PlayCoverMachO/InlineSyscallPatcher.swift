@@ -505,16 +505,30 @@ public enum InlineSyscallPatcher {
 
         if nextEntries.isEmpty {
             if !stagedPatches.isEmpty {
-                var backups: [(url: URL, data: Data)] = []
+                var backups: [(url: URL, writes: [(fileOffset: UInt64, word: UInt32)])] = []
                 do {
                     for item in stagedPatches {
                         let beforeData = try Data(contentsOf: item.url, options: .mappedIfSafe)
-                        backups.append((url: item.url, data: beforeData))
+                        var revertWrites: [(fileOffset: UInt64, word: UInt32)] = []
+                        revertWrites.reserveCapacity(item.writes.count)
+                        for write in item.writes {
+                            guard write.fileOffset <= UInt64(beforeData.count),
+                                  beforeData.count >= 4,
+                                  write.fileOffset <= UInt64(beforeData.count - 4) else {
+                                continue
+                            }
+                            let off = Int(write.fileOffset)
+                            let origWord = beforeData.withUnsafeBytes { raw -> UInt32 in
+                                raw.loadUnaligned(fromByteOffset: off, as: UInt32.self).littleEndian
+                            }
+                            revertWrites.append((fileOffset: write.fileOffset, word: origWord))
+                        }
+                        backups.append((url: item.url, writes: revertWrites))
                         try patchFileSparseAtomically(at: item.url, patches: item.writes)
                     }
                 } catch {
                     for backup in backups.reversed() {
-                        try? backup.data.write(to: backup.url, options: .atomic)
+                        try? patchFileSparseAtomically(at: backup.url, patches: backup.writes)
                     }
                     throw error
                 }
@@ -1722,8 +1736,8 @@ public enum InlineSyscallPatcher {
             guard let base = rawBuffer.baseAddress else { return }
             updateLightweightHeaderAndUUID(hasher: &hasher, base: base, count: data.count)
             for site in sortedSites {
+                guard data.count >= 4, site.fileOffset <= UInt64(data.count - 4) else { continue }
                 let off = Int(site.fileOffset)
-                guard off >= 0, off + 4 <= data.count else { continue }
                 let winStart = max(0, off - 28)
                 let winEnd = min(data.count, off + 36)
                 hasher.update(
@@ -1825,7 +1839,7 @@ public enum InlineSyscallPatcher {
         var origSt = stat()
         let hasOrigStat = (stat(fileURL.path, &origSt) == 0)
 
-        if Darwin.clonefile(fileURL.path, tempURL.path, 0) != 0 {
+        if Darwin.clonefile(fileURL.path, tempURL.path, UInt32(CLONE_NOFOLLOW)) != 0 {
             try FileManager.default.copyItem(at: fileURL, to: tempURL)
         }
 
@@ -1872,10 +1886,10 @@ public enum InlineSyscallPatcher {
         var little = word.littleEndian
         let bytes = withUnsafeBytes(of: &little) { Array($0) }
         for site in sites {
-            let off = Int(site.fileOffset)
-            guard off >= 0, off + 4 <= data.count else {
+            guard data.count >= 4, site.fileOffset <= UInt64(data.count - 4) else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(EFAULT))
             }
+            let off = Int(site.fileOffset)
             data.replaceSubrange(off..<(off + 4), with: bytes)
         }
     }

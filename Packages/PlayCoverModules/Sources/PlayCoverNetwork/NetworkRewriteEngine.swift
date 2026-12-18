@@ -27,7 +27,10 @@ public enum MITMQueryParser {
 }
 
 public enum MITMCurlExporter {
-    public static func cURLCommand(for entry: MITMCaptureEntry) -> String {
+    public static func cURLCommand(
+        for entry: MITMCaptureEntry,
+        redactSensitive: Bool = false
+    ) -> String {
         var parts: [String] = ["curl", "-i", "-X", shellEscape(entry.method)]
         let sortedHeaders = entry.requestHeaders.sorted {
             $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending
@@ -37,22 +40,44 @@ public enum MITMCurlExporter {
             if lower == "content-length" || lower == "proxy-connection" || lower == "host" {
                 continue
             }
+            let effectiveValue: String
+            if redactSensitive
+                && (HARExporter.isSensitiveHeaderName(name)
+                    || HARExporter.looksLikeInlineSecretToken(value)) {
+                effectiveValue = HARExporter.redactedPlaceholder
+            } else if redactSensitive {
+                effectiveValue = HARExporter.redactInlineTokens(in: value)
+            } else {
+                effectiveValue = value
+            }
             parts.append("-H")
-            parts.append(shellEscape("\(name): \(value)"))
+            parts.append(shellEscape("\(name): \(effectiveValue)"))
         }
+        let exportedURL = redactSensitive
+            ? HARExporter.redactURLString(entry.urlString)
+            : entry.urlString
         if let body = entry.requestBody, !body.isEmpty {
             let decoded = HTTPBodyDecoder.decode(body, headers: entry.requestHeaders)
+            let contentType = entry.requestHeaders.first {
+                $0.key.lowercased() == "content-type"
+            }?.value ?? ""
             if let text = String(data: decoded.data, encoding: .utf8),
                !text.contains("\0") {
+                let effectiveText = redactSensitive
+                    ? HARExporter.redactBodyText(text, mimeType: contentType)
+                    : text
                 parts.append("--data-raw")
-                parts.append(shellEscape(text))
+                parts.append(shellEscape(effectiveText))
+            } else if redactSensitive {
+                parts.append("--data-raw")
+                parts.append(shellEscape("[redacted binary body, \(decoded.data.count) bytes]"))
             } else {
                 let b64 = decoded.data.base64EncodedString()
                 return "printf '%s' '\(b64)' | base64 -d | " + parts.joined(separator: " ") + " --data-binary @- " +
-                    shellEscape(entry.urlString)
+                    shellEscape(exportedURL)
             }
         }
-        parts.append(shellEscape(entry.urlString))
+        parts.append(shellEscape(exportedURL))
         return parts.joined(separator: " ")
     }
 
@@ -472,7 +497,8 @@ public struct NetworkRewriteEngine: Sendable {
                 guard !find.isEmpty, var text = String(data: currentData, encoding: .utf8) else { continue }
                 let updated: String
                 if isRegex {
-                    guard let regex = Self.compiledRegex(pattern: find, options: []) else { continue }
+                    guard text.count <= Self.maxRegexBodyLength,
+                          let regex = Self.compiledRegex(pattern: find, options: []) else { continue }
                     let range = NSRange(text.startIndex..<text.endIndex, in: text)
                     updated = regex.stringByReplacingMatches(in: text, range: range, withTemplate: replace)
                 } else {
@@ -521,12 +547,13 @@ public struct NetworkRewriteEngine: Sendable {
     }
 
     private static let maxRegexPatternLength = 1024
+    private static let maxRegexBodyLength = 262_144
     private static let maxRegexGroupDepth = 16
     private static let maxCachedRegexes = 256
     private static let regexCache = Mutex<RegexCacheState>(RegexCacheState())
 
     /// Validates a user-supplied regex pattern against excessive length, deep nesting,
-    /// and catastrophic backtracking (nested quantifiers / quantified alternations).
+    /// backreferences, lookarounds, and catastrophic backtracking.
     public static func isSafeRegexPattern(_ pattern: String) -> Bool {
         guard !pattern.isEmpty, pattern.count <= maxRegexPatternLength else {
             return false
@@ -581,6 +608,11 @@ public struct NetworkRewriteEngine: Sendable {
         while i < chars.count {
             let ch = chars[i]
             if ch == "\\" {
+                guard i + 1 < chars.count else { return false }
+                let next = chars[i + 1]
+                if (next.isASCII && next.isNumber && next != "0") || next == "k" {
+                    return false
+                }
                 i += 2
                 setAtom(quantifiable: true)
                 continue
@@ -601,8 +633,22 @@ public struct NetworkRewriteEngine: Sendable {
                 if stack.count > maxRegexGroupDepth {
                     return false
                 }
+                if i + 1 < chars.count && chars[i + 1] == "?" {
+                    guard i + 2 < chars.count else { return false }
+                    let mod = chars[i + 2]
+                    if mod == "=" || mod == "!" {
+                        return false
+                    }
+                    if mod == "<", i + 3 < chars.count, chars[i + 3] == "=" || chars[i + 3] == "!" {
+                        return false
+                    }
+                }
                 stack.append(GroupFrame())
-                i += 1
+                if i + 2 < chars.count && chars[i + 1] == "?" && chars[i + 2] == ":" {
+                    i += 3
+                } else {
+                    i += 1
+                }
                 setAtom(quantifiable: false)
                 continue
             }
@@ -626,13 +672,14 @@ public struct NetworkRewriteEngine: Sendable {
             }
             if lastTokenWasQuantifiable, let quantEnd = isQuantifierAt(i) {
                 let quantSlice = String(chars[i..<quantEnd])
-                let isRepeating = !quantSlice.hasPrefix("?") && quantSlice != "{0}" && quantSlice != "{1}"
+                let hasNullableOrRepeat = quantSlice != "{0}" && quantSlice != "{1}"
+                let isRepeating = !quantSlice.hasPrefix("?") && hasNullableOrRepeat
                 if lastTokenWasGroup, let group = poppedGroupFrame, isRepeating {
                     if group.hasQuantifier || group.hasRepeatingSubexpr || group.hasAlternation {
                         return false
                     }
                 }
-                if isRepeating {
+                if hasNullableOrRepeat {
                     stack[stack.count - 1].hasQuantifier = true
                     stack[stack.count - 1].hasRepeatingSubexpr = true
                 }

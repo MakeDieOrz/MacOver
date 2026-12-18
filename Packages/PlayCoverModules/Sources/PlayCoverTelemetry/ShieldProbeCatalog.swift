@@ -215,6 +215,11 @@ public enum ShieldProbeCatalog {
         }
     }
 
+    private static func saturatingAdd(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? UInt64.max : sum
+    }
+
     public static func summarizeDomains(
         probes: [UInt64],
         previousProbes: [UInt64]?,
@@ -231,28 +236,29 @@ public enum ShieldProbeCatalog {
             let val = probes[def.id]
             // Probe 18 is a gauge (patched site count), not a cumulative hit counter.
             if def.id == 18 {
-                routineByDomain[def.domainID] += val
+                routineByDomain[def.domainID] = saturatingAdd(routineByDomain[def.domainID], val)
                 continue
             }
             if def.isSecurityProbe {
-                securityByDomain[def.domainID] += val
+                securityByDomain[def.domainID] = saturatingAdd(securityByDomain[def.domainID], val)
             } else {
-                routineByDomain[def.domainID] += val
+                routineByDomain[def.domainID] = saturatingAdd(routineByDomain[def.domainID], val)
             }
             if let prev = previousProbes, def.id < prev.count, val >= prev[def.id] {
                 let d = val - prev[def.id]
-                deltaByDomain[def.domainID] += d
+                deltaByDomain[def.domainID] = saturatingAdd(deltaByDomain[def.domainID], d)
                 if def.isSecurityProbe {
-                    securityDeltaTotal += d
+                    securityDeltaTotal = saturatingAdd(securityDeltaTotal, d)
                 }
             }
         }
 
         let secPerSec = Double(securityDeltaTotal) / safeElapsed
+        let hasSecurityHits = securityByDomain.contains { $0 > 0 }
         let intensity: ProbeIntensityBand
         if secPerSec >= 25.0 {
             intensity = .activeAntiCheat
-        } else if secPerSec >= 1.0 || securityByDomain.reduce(0, +) > 0 {
+        } else if secPerSec >= 1.0 || hasSecurityHits {
             intensity = .standardSDK
         } else {
             intensity = .quiet
@@ -264,8 +270,8 @@ public enum ShieldProbeCatalog {
         for dom in domains {
             let r = routineByDomain[dom.id]
             let s = securityByDomain[dom.id]
-            let t = r + s
-            grandTotal += t
+            let t = saturatingAdd(r, s)
+            grandTotal = saturatingAdd(grandTotal, t)
             summaries.append(ShieldDomainSummary(
                 domainID: dom.id,
                 code: dom.code,

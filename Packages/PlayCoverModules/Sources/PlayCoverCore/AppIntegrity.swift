@@ -20,38 +20,45 @@ public final class AppIntegrity {
     }
 
     public func moveToApps() {
-        do {
-            guard let sourceURL = AppIntegrity.appUrl else { return }
-            guard !AppIntegrity.isURLInsideApplications(sourceURL) else {
-                integrityOff = false
-                return
+        guard let sourceURL = AppIntegrity.appUrl else { return }
+        guard !AppIntegrity.isURLInsideApplications(sourceURL) else {
+            integrityOff = false
+            return
+        }
+        Task { @MainActor [weak self] in
+            do {
+                let destinationURL = AppIntegrity.expectedUrl
+                try await Task.detached(priority: .userInitiated) {
+                    let fm = FileManager.default
+                    let applicationsDir = destinationURL.deletingLastPathComponent()
+
+                    // Stage a complete copy in a sibling directory before touching /Applications/MacOver.app
+                    // so a copy failure or case-insensitive alias can never destroy the existing bundle.
+                    let stagingDir = applicationsDir.appendingPathComponent(
+                        ".MacOver.staging-\(UUID().uuidString)",
+                        isDirectory: true
+                    )
+                    try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                    defer { try? fm.removeItem(at: stagingDir) }
+
+                    let stagedAppURL = stagingDir.appendingPathComponent(
+                        destinationURL.lastPathComponent,
+                        isDirectory: true
+                    )
+                    try fm.copyItem(at: sourceURL, to: stagedAppURL)
+
+                    try AtomicDirectorySwap.swapFileOrDirectory(tempURL: stagedAppURL, into: destinationURL)
+
+                    if !Self.refersToSameFile(sourceURL, destinationURL) {
+                        fm.delete(at: sourceURL)
+                    }
+                }.value
+                self?.integrityOff = false
+                destinationURL.openInFinder()
+                NSApplication.shared.terminate(nil)
+            } catch {
+                PlayCoverDiagnostics.reportError(error)
             }
-
-            let fm = FileManager.default
-            let destinationURL = AppIntegrity.expectedUrl
-            let applicationsDir = destinationURL.deletingLastPathComponent()
-
-            // Stage a complete copy in a sibling directory before touching /Applications/MacOver.app
-            // so a copy failure or case-insensitive alias can never destroy the existing bundle.
-            let stagingDir = applicationsDir.appendingPathComponent(
-                ".MacOver.staging-\(UUID().uuidString)",
-                isDirectory: true
-            )
-            try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-            defer { try? fm.removeItem(at: stagingDir) }
-
-            let stagedAppURL = stagingDir.appendingPathComponent(destinationURL.lastPathComponent, isDirectory: true)
-            try fm.copyItem(at: sourceURL, to: stagedAppURL)
-
-            try AtomicDirectorySwap.swapFileOrDirectory(tempURL: stagedAppURL, into: destinationURL)
-
-            destinationURL.openInFinder()
-            if !Self.refersToSameFile(sourceURL, destinationURL) {
-                fm.delete(at: sourceURL)
-            }
-            NSApplication.shared.terminate(nil)
-        } catch {
-            PlayCoverDiagnostics.reportError(error)
         }
     }
 

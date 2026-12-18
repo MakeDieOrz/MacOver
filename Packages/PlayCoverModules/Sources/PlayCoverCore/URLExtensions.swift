@@ -36,10 +36,18 @@ public extension String {
         return sanitized
     }
 
-    func copyToClipBoard() {
+    func copyToClipBoard(transient: Bool = false) {
         let pasteBoard = NSPasteboard.general
         pasteBoard.clearContents()
-        pasteBoard.setString(self, forType: .string)
+        guard transient else {
+            pasteBoard.setString(self, forType: .string)
+            return
+        }
+        let item = NSPasteboardItem()
+        item.setString(self, forType: .string)
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        pasteBoard.writeObjects([item])
     }
 }
 
@@ -149,11 +157,23 @@ public extension URL {
         for (find, replace) in esc {
             newPathComponent = newPathComponent.replacingOccurrences(of: find, with: replace)
         }
+        if newPathComponent.isEmpty || newPathComponent == "." || newPathComponent == ".." {
+            newPathComponent = "_"
+        }
 
         return self.appendingPathComponent(newPathComponent)
     }
 
     func setBinaryPosixPermissions(_ permissions: Int) throws {
         try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: path)
+    }
+
+    func isValidRemoteWebURL(requireHTTPS: Bool = false) -> Bool {
+        guard let scheme = scheme?.lowercased(),
+              let host = host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty else {
+            return false
+        }
+        return requireHTTPS ? (scheme == "https") : (scheme == "https" || scheme == "http")
     }
 }

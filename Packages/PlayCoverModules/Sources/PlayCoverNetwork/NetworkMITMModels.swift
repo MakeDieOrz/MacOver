@@ -441,7 +441,7 @@ public struct MITMServerConfiguration: Equatable, Sendable {
         rewriteRules: [NetworkRewriteRule] = [],
         captureBodies: Bool = true,
         hostOverrides: [String: String] = [:],
-        blockLoopbackTargets: Bool = false,
+        blockLoopbackTargets: Bool = true,
         requiredProxyAuthToken: String? = nil,
         rewriteBufferLimit: Int = 2 * 1024 * 1024
     ) {
@@ -537,7 +537,7 @@ public enum HARExporter {
         let receive: Double
     }
 
-    private static let redactedPlaceholder = "[REDACTED]"
+    static let redactedPlaceholder = "[REDACTED]"
 
     private static let sensitiveHeaderExactNames: Set<String> = [
         "authorization",
@@ -612,7 +612,7 @@ public enum HARExporter {
         "api-key"
     ]
 
-    private static func isSensitiveHeaderName(_ name: String) -> Bool {
+    static func isSensitiveHeaderName(_ name: String) -> Bool {
         let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }
         if sensitiveHeaderExactNames.contains(lower) {
@@ -621,7 +621,7 @@ public enum HARExporter {
         return sensitiveKeySubstrings.contains { lower.contains($0) }
     }
 
-    private static func isSensitiveKeyName(_ name: String) -> Bool {
+    static func isSensitiveKeyName(_ name: String) -> Bool {
         let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }
         if sensitiveQueryExactNames.contains(lower) || sensitiveHeaderExactNames.contains(lower) {
@@ -630,11 +630,18 @@ public enum HARExporter {
         return sensitiveKeySubstrings.contains { lower.contains($0) }
     }
 
-    private static func looksLikeInlineSecretToken(_ value: String) -> Bool {
+    static func looksLikeInlineSecretToken(_ value: String) -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 16 else { return false }
+        guard trimmed.count >= 12 else { return false }
         let lower = trimmed.lowercased()
         if lower.hasPrefix("bearer ") || lower.hasPrefix("basic ") {
+            return trimmed.count >= 16
+        }
+        if trimmed.hasPrefix("sk-") || trimmed.hasPrefix("ghp_")
+            || trimmed.hasPrefix("github_pat_") || trimmed.hasPrefix("hf_") {
+            return true
+        }
+        if trimmed.hasPrefix("AKIA"), trimmed.count == 20 {
             return true
         }
         if trimmed.hasPrefix("eyJ") {
@@ -646,21 +653,29 @@ public enum HARExporter {
         return false
     }
 
-    private static func redactInlineTokens(in line: String) -> String {
+    private static let inlineTokenRegexes: [NSRegularExpression] = [
+        #"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"#,
+        #"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b"#,
+        #"\bsk-[A-Za-z0-9_-]{12,}\b"#,
+        #"\bghp_[A-Za-z0-9_]{12,}\b"#,
+        #"\bgithub_pat_[A-Za-z0-9_]{16,}\b"#,
+        #"\bhf_[A-Za-z0-9]{12,}\b"#,
+        #"\bAKIA[0-9A-Z]{16}\b"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
+    private static let urlInTextRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>()\[\]{}]+"#
+    )
+
+    static func redactInlineTokens(in line: String) -> String {
         var output = line
-        let patterns = [
-            #"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"#,
-            #"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b"#
-        ]
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(output.startIndex..<output.endIndex, in: output)
-                output = regex.stringByReplacingMatches(
-                    in: output,
-                    range: range,
-                    withTemplate: redactedPlaceholder
-                )
-            }
+        for regex in inlineTokenRegexes {
+            let range = NSRange(output.startIndex..<output.endIndex, in: output)
+            output = regex.stringByReplacingMatches(
+                in: output,
+                range: range,
+                withTemplate: redactedPlaceholder
+            )
         }
         return output
     }
@@ -686,7 +701,7 @@ public enum HARExporter {
         return modified ? rewritten.joined(separator: String(separator)) : input
     }
 
-    private static func redactURLString(_ urlString: String) -> String {
+    public static func redactURLString(_ urlString: String) -> String {
         guard var comps = URLComponents(string: urlString) else {
             return redactMalformedURL(urlString)
         }
@@ -805,9 +820,7 @@ public enum HARExporter {
 
     private static func redactURLsInText(_ input: String) -> String {
         guard input.contains("://"),
-              let urlRegex = try? NSRegularExpression(
-                  pattern: #"[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>()\[\]{}]+"#
-              ) else {
+              let urlRegex = urlInTextRegex else {
             return input
         }
         let nsText = input as NSString
@@ -823,7 +836,7 @@ public enum HARExporter {
         return mutable as String
     }
 
-    private static func redactBodyText(_ text: String, mimeType: String) -> String {
+    static func redactBodyText(_ text: String, mimeType: String) -> String {
         if let data = text.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
             let sanitized = redactJSONValue(obj)

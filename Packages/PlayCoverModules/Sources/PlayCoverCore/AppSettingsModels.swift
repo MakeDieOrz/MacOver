@@ -238,6 +238,13 @@ private let canonicalDeviceProfiles: [CanonicalDeviceProfile] = [
     ),
     CanonicalDeviceProfile(
         spec: StrictDeviceDisplaySpec(
+            model: "iPhone13,4", portraitPixelWidth: 1284, portraitPixelHeight: 2778,
+            nativeScale: 3.0, maxFrameRateHz: 60, isIPad: false
+        ),
+        oemID: "D54pAP", minIOSMajor: 14, maxIOSMajor: 99
+    ),
+    CanonicalDeviceProfile(
+        spec: StrictDeviceDisplaySpec(
             model: "iPhone14,3", portraitPixelWidth: 1284, portraitPixelHeight: 2778,
             nativeScale: 3.0, maxFrameRateHz: 120, isIPad: false
         ),

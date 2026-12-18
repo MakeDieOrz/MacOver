@@ -75,11 +75,23 @@ public final class LumineEvalRecorder: @unchecked Sendable {
         self.turnsFileURL = sessionDirectory.appendingPathComponent("turns.jsonl", isDirectory: false)
         self.metadataFileURL = sessionDirectory.appendingPathComponent("episode.json", isDirectory: false)
 
-        try FileManager.default.createDirectory(at: framesDirectory, withIntermediateDirectories: true)
-        let fd = Darwin.open(turnsFileURL.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+        try FileManager.default.createDirectory(
+            at: sessionDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        Self.enforcePrivatePermissionsNoFollow(at: sessionDirectory.path, mode: 0o700, isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: framesDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        Self.enforcePrivatePermissionsNoFollow(at: framesDirectory.path, mode: 0o700, isDirectory: true)
+        let fd = Darwin.open(turnsFileURL.path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
         self.turnsFD = fd
 
         let meta: [String: String] = [
@@ -91,7 +103,12 @@ public final class LumineEvalRecorder: @unchecked Sendable {
         ]
         encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
         let metaData = try encoder.encode(meta)
-        try metaData.write(to: metadataFileURL, options: .atomic)
+        try SecureFileWriter.writeSecretFileAtomically(
+            metaData,
+            to: metadataFileURL,
+            directoryPermissions: 0o700,
+            filePermissions: 0o600
+        )
         encoder.outputFormatting = [.sortedKeys]
     }
 
@@ -126,10 +143,15 @@ public final class LumineEvalRecorder: @unchecked Sendable {
             var lineData = try encoder.encode(entry)
             lineData.append(0x0A)
             if turnsFD < 0 {
-                let reopened = Darwin.open(turnsFileURL.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+                let reopened = Darwin.open(
+                    turnsFileURL.path,
+                    O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC,
+                    0o600
+                )
                 guard reopened >= 0 else {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
+                _ = Darwin.fchmod(reopened, mode_t(0o600))
                 turnsFD = reopened
             }
             try POSIXFileIO.writeAll(fd: turnsFD, data: lineData)
@@ -139,12 +161,22 @@ public final class LumineEvalRecorder: @unchecked Sendable {
         }
     }
 
+    private static func enforcePrivatePermissionsNoFollow(at path: String, mode: mode_t, isDirectory: Bool) {
+        let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (isDirectory ? O_DIRECTORY : 0)
+        let fd = Darwin.open(path, flags)
+        if fd >= 0 {
+            _ = Darwin.fchmod(fd, mode)
+            _ = Darwin.close(fd)
+        }
+    }
+
     private static func writeFileDirectly(_ data: Data, to url: URL) throws {
-        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         defer { _ = Darwin.close(fd) }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
         try POSIXFileIO.writeAll(fd: fd, data: data)
     }
 

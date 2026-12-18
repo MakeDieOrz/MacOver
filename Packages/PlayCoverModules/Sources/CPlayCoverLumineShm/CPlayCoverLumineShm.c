@@ -116,7 +116,7 @@ bool pc_lumine_shm_read_guest_status_mapped(const pt_synth_shm_v1_t *mapped, pt_
 
     const volatile pt_synth_guest_page_t *vg = (const volatile pt_synth_guest_page_t *)&mapped->guest;
     const size_t copy_bytes = offsetof(pt_synth_guest_page_t, _page1_pad);
-    int attempts = (max_attempts > 16) ? max_attempts : 16;
+    int attempts = (max_attempts < 1) ? 1 : ((max_attempts > 16) ? 16 : max_attempts);
 
     for (int i = 0; i < attempts; i++) {
         uint64_t seq1 = vg->status_seq;

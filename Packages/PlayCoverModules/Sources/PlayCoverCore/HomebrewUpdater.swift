@@ -267,7 +267,10 @@ public enum HomebrewProcessEnvironment {
         systemProxySettings: [String: Any]? = currentSystemProxySettings(),
         includeNoAutoUpdate: Bool = true
     ) -> [String: String] {
-        var env = baseEnvironment
+        var env = Shell.sanitizedBaseEnvironment(from: baseEnvironment, preserveProxy: true)
+        for (key, value) in baseEnvironment where key.hasPrefix("HOMEBREW_") {
+            env[key] = value
+        }
 
         let prefixBin = URL(fileURLWithPath: brewPrefix, isDirectory: true)
             .appendingPathComponent("bin", isDirectory: true)
@@ -763,9 +766,24 @@ public enum HomebrewUpdateRunner {
         let logParent = logURL.deletingLastPathComponent()
         let markerParent = failureMarkerURL.deletingLastPathComponent()
 
-        try fileManager.createDirectory(at: scriptParent, withIntermediateDirectories: true)
-        try fileManager.createDirectory(at: logParent, withIntermediateDirectories: true)
-        try fileManager.createDirectory(at: markerParent, withIntermediateDirectories: true)
+        try fileManager.createDirectory(
+            at: scriptParent,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try fileManager.createDirectory(
+            at: logParent,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try fileManager.createDirectory(
+            at: markerParent,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        _ = try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptParent.path)
+        _ = try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: logParent.path)
+        _ = try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: markerParent.path)
 
         let helperArgs = [
             scriptURL.path,
@@ -783,8 +801,12 @@ public enum HomebrewUpdateRunner {
         }
 
         let scriptContent = HomebrewUpdateScriptBuilder.buildApplyScript()
-        try scriptContent.write(to: scriptURL, atomically: true, encoding: .utf8)
-        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+        _ = try? fileManager.removeItem(at: scriptURL)
+        try SecureFileWriter.writeSecretFileAtomically(
+            Data(scriptContent.utf8),
+            to: scriptURL,
+            filePermissions: 0o700
+        )
 
         let spawner = Process()
         spawner.executableURL = URL(fileURLWithPath: "/bin/sh")

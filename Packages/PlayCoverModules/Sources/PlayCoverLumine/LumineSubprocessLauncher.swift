@@ -39,16 +39,27 @@ private final class OfflineProcessBox: Sendable {
     let state = Mutex(State())
 }
 
+private final class CancelFlagBox: Sendable {
+    let cancelled = Mutex(false)
+}
+
 public final class LumineManagedProcess: @unchecked Sendable {
     public let pid: pid_t
     public let endpoint: LumineEndpoint
     public let bearerToken: String
     public let handshake: LumineHandshakeReady
     private var stdinWriteFD: Int32
-    private let stderrTask: Task<Void, Never>
+    private let cancelBox = CancelFlagBox()
+    private let stderrReadFD: Int32
     private let lock = NSLock()
     private var terminated = false
     private var exitCodeValue: Int32?
+
+    private static let stderrIOQueue = DispatchQueue(
+        label: "app.makedie.MacOver.LumineManagedStderr",
+        qos: .utility,
+        attributes: .concurrent
+    )
 
     public var stderrEventsHandler: (@Sendable (LumineStderrEvent) -> Void)?
 
@@ -66,10 +77,11 @@ public final class LumineManagedProcess: @unchecked Sendable {
         self.bearerToken = bearerToken
         self.handshake = handshake
         self.stdinWriteFD = stdinWriteFD
+        self.stderrReadFD = stderrReadFD
         self.stderrEventsHandler = onStderrEvent
-        let stderrFD = stderrReadFD
-        self.stderrTask = Task.detached(priority: .utility) {
-            Self.drainStderr(fd: stderrFD, handler: onStderrEvent)
+        let cancelBox = self.cancelBox
+        Self.stderrIOQueue.async {
+            Self.drainStderr(fd: stderrReadFD, cancelBox: cancelBox, handler: onStderrEvent)
         }
     }
 
@@ -135,7 +147,7 @@ public final class LumineManagedProcess: @unchecked Sendable {
             finalCode = Self.decodeExitStatus(status, signalFallback: 1)
             exitCodeValue = finalCode
         }
-        stderrTask.cancel()
+        cancelBox.cancelled.withLock { $0 = true }
         return finalCode
     }
 
@@ -147,13 +159,18 @@ public final class LumineManagedProcess: @unchecked Sendable {
         return signalFallback ?? (128 + (status & 0x7f))
     }
 
-    private static func drainStderr(fd: Int32, handler: (@Sendable (LumineStderrEvent) -> Void)?) {
+    private static func drainStderr(
+        fd: Int32,
+        cancelBox: CancelFlagBox,
+        handler: (@Sendable (LumineStderrEvent) -> Void)?
+    ) {
         defer { _ = Darwin.close(fd) }
         let decoder = JSONDecoder()
         var pending = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         let cap = buffer.count
-        while !Task.isCancelled {
+        let maxLineBytes = 64 * 1024
+        while !cancelBox.cancelled.withLock({ $0 }) {
             let n = buffer.withUnsafeMutableBytes { raw -> ssize_t in
                 guard let base = raw.baseAddress else { return -1 }
                 return Darwin.read(fd, base, cap)
@@ -170,9 +187,13 @@ public final class LumineManagedProcess: @unchecked Sendable {
                 let lineData = Data(pending[..<nlIdx])
                 pending.removeSubrange(...nlIdx)
                 if !lineData.isEmpty,
+                   lineData.count <= maxLineBytes,
                    let event = try? decoder.decode(LumineStderrEvent.self, from: lineData) {
                     handler?(event)
                 }
+            }
+            if pending.count > maxLineBytes {
+                pending.removeAll(keepingCapacity: false)
             }
         }
     }
@@ -254,7 +275,13 @@ public enum LumineSubprocessLauncher {
             )
             let candidate = runDir.appendingPathComponent("l-\(UUID().uuidString.prefix(6)).sock").path
             if candidate.utf8.count <= 103 {
-                _ = Darwin.unlink(candidate)
+                var st = stat()
+                if lstat(candidate, &st) == 0 {
+                    guard (st.st_mode & S_IFMT) == S_IFSOCK else {
+                        throw LumineLaunchError.invalidHandshake("Existing non-socket at Unix socket path")
+                    }
+                    _ = Darwin.unlink(candidate)
+                }
                 socketPath = candidate
             }
         }
@@ -280,6 +307,8 @@ public enum LumineSubprocessLauncher {
             closeIfOpen(stderrPipe)
             throw LumineLaunchError.spawnFailed(errno)
         }
+        setCloseOnExec(stdinPipe + stdoutPipe + stderrPipe)
+        _ = Darwin.fcntl(stdinPipe[1], F_SETNOSIGPIPE, 1)
 
         let spawnSpec = SuspendedSpawnSpec(
             executablePath: exePath,
@@ -344,6 +373,12 @@ public enum LumineSubprocessLauncher {
 
         let endpoint: LumineEndpoint
         if let unixSock = handshake.unixSocket {
+            if let expectedSocket = socketPath, unixSock != expectedSocket {
+                terminateAndReap(pid: childPID)
+                _ = Darwin.close(stdinPipe[1])
+                _ = Darwin.close(stderrPipe[0])
+                throw LumineLaunchError.invalidHandshake("Handshake socket path mismatch")
+            }
             endpoint = LumineEndpoint(
                 id: "local-\(options.runtimeInfo.version)",
                 displayName: "Local Lumine (\(options.runtimeInfo.version))",
@@ -508,7 +543,10 @@ public enum LumineSubprocessLauncher {
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_START_SUSPENDED))
+        posix_spawnattr_setflags(
+            &attr,
+            Int16(POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        )
 
         let cArgs = spec.arguments.map { strdup($0) }
         defer { cArgs.forEach { if let p = $0 { free(p) } } }
@@ -556,6 +594,14 @@ public enum LumineSubprocessLauncher {
         return childPID
     }
 
+    private static let offlineIOQueue = DispatchQueue(
+        label: "app.makedie.MacOver.LumineOfflineCLI",
+        qos: .utility,
+        attributes: .concurrent
+    )
+    private static let maxOfflineStdoutBytes = 4 * 1024 * 1024
+    private static let maxOfflineStderrLineBytes = 64 * 1024
+
     private static func runOfflineCLI(
         executablePath: String,
         arguments: [String],
@@ -570,6 +616,7 @@ public enum LumineSubprocessLauncher {
             closeIfOpen(stderrPipe)
             throw LumineLaunchError.spawnFailed(errno)
         }
+        setCloseOnExec(stdoutPipe + stderrPipe)
 
         let spec = SuspendedSpawnSpec(
             executablePath: executablePath,
@@ -597,21 +644,22 @@ public enum LumineSubprocessLauncher {
 
         let stdoutFD = stdoutPipe[0]
         let stderrFD = stderrPipe[0]
-
-        let stdoutTask = Task.detached(priority: .utility) { () -> Data in
-            defer { _ = Darwin.close(stdoutFD) }
-            return readAllBytes(fd: stdoutFD)
-        }
-
-        let stderrTask = Task.detached(priority: .utility) { () -> (String, String) in
-            defer { _ = Darwin.close(stderrFD) }
-            return streamJSONLines(fd: stderrFD, onEvent: onStderrEvent)
-        }
-
         let procBox = OfflineProcessBox()
-        let exitCode = try await withTaskCancellationHandler {
-            try await waitForChildExit(pid: childPID, timeoutSeconds: timeoutSeconds, procBox: procBox)
-        } onCancel: {
+
+        async let stdoutData: Data = withCheckedContinuation { continuation in
+            offlineIOQueue.async {
+                defer { _ = Darwin.close(stdoutFD) }
+                continuation.resume(returning: readAllBytes(fd: stdoutFD, maxBytes: maxOfflineStdoutBytes))
+            }
+        }
+        async let stderrSummary: (String, String) = withCheckedContinuation { continuation in
+            offlineIOQueue.async {
+                defer { _ = Darwin.close(stderrFD) }
+                continuation.resume(returning: streamJSONLines(fd: stderrFD, onEvent: onStderrEvent))
+            }
+        }
+
+        let terminateOnExit: @Sendable () -> Void = {
             procBox.state.withLock { state in
                 state.cancelRequested = true
                 if !state.reaped && !state.sigtermSent {
@@ -621,17 +669,29 @@ public enum LumineSubprocessLauncher {
             }
         }
 
-        let stdoutData = await stdoutTask.value
-        let (stderrText, lastErrorDetail) = await stderrTask.value
-        if Task.isCancelled {
-            throw CancellationError()
+        do {
+            let exitCode = try await withTaskCancellationHandler {
+                try await waitForChildExit(pid: childPID, timeoutSeconds: timeoutSeconds, procBox: procBox)
+            } onCancel: {
+                terminateOnExit()
+            }
+
+            let outData = await stdoutData
+            let (stderrText, lastErrorDetail) = await stderrSummary
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            return OfflineCLIResult(
+                exitCode: exitCode,
+                stdoutData: outData,
+                stderrText: stderrText,
+                lastErrorDetail: lastErrorDetail
+            )
+        } catch {
+            terminateOnExit()
+            _ = await (stdoutData, stderrSummary)
+            throw error
         }
-        return OfflineCLIResult(
-            exitCode: exitCode,
-            stdoutData: stdoutData,
-            stderrText: stderrText,
-            lastErrorDetail: lastErrorDetail
-        )
     }
 
     private static func waitForChildExit(
@@ -639,55 +699,63 @@ public enum LumineSubprocessLauncher {
         timeoutSeconds: TimeInterval?,
         procBox: OfflineProcessBox
     ) async throws -> Int32 {
-        try await Task.detached(priority: .utility) {
-            let deadline = timeoutSeconds.map { Date().addingTimeInterval(max(0.5, $0)) }
-            var killDeadline: Date?
+        try await withCheckedThrowingContinuation { continuation in
+            offlineIOQueue.async {
+                let deadline = timeoutSeconds.map { Date().addingTimeInterval(max(0.5, $0)) }
+                var killDeadline: Date?
 
-            while true {
-                let now = Date()
-                let poll = procBox.state.withLock { state -> (
-                    reaped: Bool, status: Int32, echild: Bool, cancelled: Bool, timedOut: Bool
-                ) in
-                    var status: Int32 = 0
-                    let rc = waitpid(pid, &status, WNOHANG)
-                    if rc == pid || (rc < 0 && errno == ECHILD) {
-                        state.reaped = true
-                        return (true, status, rc < 0, state.cancelRequested, false)
-                    }
-                    let isCancelled = state.cancelRequested
-                    let pastDeadline = deadline.map { now >= $0 } ?? false
-                    let isTimedOut = !isCancelled && pastDeadline
-                    if (isCancelled || isTimedOut) && !state.sigtermSent {
-                        state.sigtermSent = true
-                        _ = Darwin.kill(pid, SIGTERM)
-                    }
-                    return (false, 0, false, isCancelled, isTimedOut)
-                }
-
-                if poll.reaped {
-                    if poll.cancelled {
-                        throw CancellationError()
-                    }
-                    return poll.echild ? 0 : LumineManagedProcess.decodeExitStatus(poll.status)
-                }
-                if poll.cancelled || poll.timedOut {
-                    if killDeadline == nil {
-                        killDeadline = Date().addingTimeInterval(poll.cancelled ? 1.5 : 0.5)
-                    } else if let kd = killDeadline, Date() >= kd {
-                        procBox.state.withLock { state in
-                            if !state.reaped {
-                                _ = Darwin.kill(pid, SIGKILL)
-                                var st: Int32 = 0
-                                _ = waitpid(pid, &st, 0)
-                                state.reaped = true
-                            }
+                while true {
+                    let now = Date()
+                    let poll = procBox.state.withLock { state -> (
+                        reaped: Bool, status: Int32, echild: Bool, cancelled: Bool, timedOut: Bool
+                    ) in
+                        var status: Int32 = 0
+                        let rc = waitpid(pid, &status, WNOHANG)
+                        if rc == pid || (rc < 0 && errno == ECHILD) {
+                            state.reaped = true
+                            return (true, status, rc < 0, state.cancelRequested, false)
                         }
-                        throw poll.cancelled ? CancellationError() : LumineLaunchError.handshakeTimeout
+                        let isCancelled = state.cancelRequested
+                        let pastDeadline = deadline.map { now >= $0 } ?? false
+                        let isTimedOut = !isCancelled && pastDeadline
+                        if (isCancelled || isTimedOut) && !state.sigtermSent {
+                            state.sigtermSent = true
+                            _ = Darwin.kill(pid, SIGTERM)
+                        }
+                        return (false, 0, false, isCancelled, isTimedOut)
                     }
+
+                    if poll.reaped {
+                        if poll.cancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            let code = poll.echild ? 0 : LumineManagedProcess.decodeExitStatus(poll.status)
+                            continuation.resume(returning: code)
+                        }
+                        return
+                    }
+                    if poll.cancelled || poll.timedOut {
+                        if killDeadline == nil {
+                            killDeadline = Date().addingTimeInterval(poll.cancelled ? 1.5 : 0.5)
+                        } else if let kd = killDeadline, Date() >= kd {
+                            procBox.state.withLock { state in
+                                if !state.reaped {
+                                    _ = Darwin.kill(pid, SIGKILL)
+                                    var st: Int32 = 0
+                                    _ = waitpid(pid, &st, 0)
+                                    state.reaped = true
+                                }
+                            }
+                            continuation.resume(
+                                throwing: poll.cancelled ? CancellationError() : LumineLaunchError.handshakeTimeout
+                            )
+                            return
+                        }
+                    }
+                    usleep(25_000)
                 }
-                usleep(25_000)
             }
-        }.value
+        }
     }
 
     private static func streamJSONLines(
@@ -702,7 +770,7 @@ public enum LumineSubprocessLauncher {
         let cap = buffer.count
 
         func processLine(_ lineData: Data) {
-            guard !lineData.isEmpty else { return }
+            guard !lineData.isEmpty, lineData.count <= maxOfflineStderrLineBytes else { return }
             if let text = String(data: lineData, encoding: .utf8) {
                 rawLines.append(text)
             }
@@ -736,13 +804,16 @@ public enum LumineSubprocessLauncher {
                 pending.removeSubrange(...nlIdx)
                 processLine(lineData)
             }
+            if pending.count > maxOfflineStderrLineBytes {
+                pending.removeAll(keepingCapacity: false)
+            }
         }
         processLine(pending)
         let joined = rawLines.suffix(16).joined(separator: "\n")
         return (joined, lastError)
     }
 
-    private static func readAllBytes(fd: Int32) -> Data {
+    private static func readAllBytes(fd: Int32, maxBytes: Int) -> Data {
         var result = Data()
         var buffer = [UInt8](repeating: 0, count: 8192)
         let cap = buffer.count
@@ -756,7 +827,10 @@ public enum LumineSubprocessLauncher {
                 break
             }
             if n == 0 { break }
-            result.append(buffer, count: Int(n))
+            let remaining = maxBytes - result.count
+            if remaining > 0 {
+                result.append(buffer, count: min(Int(n), remaining))
+            }
         }
         return result
     }
@@ -847,6 +921,12 @@ public enum LumineSubprocessLauncher {
             }
         }
         throw LumineLaunchError.handshakeTimeout
+    }
+
+    private static func setCloseOnExec(_ fds: [Int32]) {
+        for fd in fds where fd >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
+        }
     }
 
     private static func closeIfOpen(_ pipeFDs: [Int32]) {

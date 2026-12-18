@@ -323,10 +323,8 @@ public enum BackupTransactionStore {
     }
 
     public static func isSubpath(_ candidate: URL, of directory: URL) -> Bool {
-        if hasDirectoryPrefix(candidate.standardizedFileURL.path, of: directory.standardizedFileURL.path) {
-            return true
-        }
-        return hasDirectoryPrefix(canonicalFilePath(candidate), of: canonicalFilePath(directory))
+        hasDirectoryPrefix(candidate.standardizedFileURL.path, of: directory.standardizedFileURL.path)
+            && hasDirectoryPrefix(canonicalFilePath(candidate), of: canonicalFilePath(directory))
     }
 
     public static func probePathPresence(at targetURL: URL) -> PathPresence {

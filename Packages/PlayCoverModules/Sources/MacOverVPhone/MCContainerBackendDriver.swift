@@ -193,6 +193,7 @@ public final class MCVPhoneBackendDriver: MCContainerBackendDriver, Sendable {
     }
 
     public func prepareBaseVM(_ request: MCPrepareBaseVMRequest) async throws {
+        let vmName = try Self.validateCLIIdentifier(request.vmName, field: "vmName")
         let parsed = Self.parseImageSpec(request.spec)
         let resolvedVersion = (request.iphoneVersion?.isEmpty == false)
             ? request.iphoneVersion
@@ -219,17 +220,19 @@ public final class MCVPhoneBackendDriver: MCContainerBackendDriver, Sendable {
 
         if canUseLaunchpad, let launchpadCLIURL {
             var args = [
-                "vm", "create", request.vmName,
+                "vm", "create", vmName,
                 "--root", machinesDirectoryURL.path,
                 "--cpu", String(request.cpu),
                 "--memory", String(request.memoryMB),
                 "--disk-size", String(request.diskGB)
             ]
             if let deviceModel = request.deviceModel, !deviceModel.isEmpty {
-                args.append(contentsOf: ["--device", deviceModel])
+                let validDevice = try Self.validateCLIIdentifier(deviceModel, field: "deviceModel")
+                args.append(contentsOf: ["--device", validDevice])
             }
             if let networkMode = request.networkMode, !networkMode.isEmpty {
-                args.append(contentsOf: ["--network", networkMode])
+                let validNetwork = try Self.validateCLIIdentifier(networkMode, field: "networkMode")
+                args.append(contentsOf: ["--network", validNetwork])
             }
             if request.noTemplate {
                 args.append("--no-template")
@@ -243,32 +246,37 @@ public final class MCVPhoneBackendDriver: MCContainerBackendDriver, Sendable {
             _ = try await runExecutable(
                 launchpadCLIURL,
                 binaryName: "vphone-launchpad-cli",
-                arguments: ["vm", "stop", request.vmName, "--root", machinesDirectoryURL.path],
+                arguments: ["vm", "stop", vmName, "--root", machinesDirectoryURL.path],
                 timeoutSeconds: 90
             )
             return
         }
 
         var args = [
-            "vm", "create", request.vmName,
+            "vm", "create", vmName,
             "--cpu", String(request.cpu),
             "--memory", String(request.memoryMB),
             "--disk-size", String(request.diskGB)
         ]
         if let deviceModel = request.deviceModel, !deviceModel.isEmpty {
-            args.append(contentsOf: ["--device", deviceModel])
+            let validDevice = try Self.validateCLIIdentifier(deviceModel, field: "deviceModel")
+            args.append(contentsOf: ["--device", validDevice])
         }
         if let resolvedVersion, !resolvedVersion.isEmpty {
-            args.append(contentsOf: ["--iphone-version", resolvedVersion])
+            let validVer = try Self.validateCLIIdentifier(resolvedVersion, field: "iphoneVersion")
+            args.append(contentsOf: ["--iphone-version", validVer])
         }
         if let iphoneBuild = request.iphoneBuild, !iphoneBuild.isEmpty {
-            args.append(contentsOf: ["--iphone-build", iphoneBuild])
+            let validBuild = try Self.validateCLIIdentifier(iphoneBuild, field: "iphoneBuild")
+            args.append(contentsOf: ["--iphone-build", validBuild])
         }
         if let resolvedBootstrap {
-            args.append(contentsOf: ["--bootstrap", resolvedBootstrap])
+            let validBootstrap = try Self.validateCLIIdentifier(resolvedBootstrap, field: "bootstrap")
+            args.append(contentsOf: ["--bootstrap", validBootstrap])
         }
         if let networkMode = request.networkMode, !networkMode.isEmpty {
-            args.append(contentsOf: ["--network", networkMode])
+            let validNet = try Self.validateCLIIdentifier(networkMode, field: "networkMode")
+            args.append(contentsOf: ["--network", validNet])
         }
         if let unlock = request.unlockAtStartup {
             args.append(contentsOf: ["--unlock-at-startup", unlock ? "on" : "off"])
@@ -277,7 +285,8 @@ public final class MCVPhoneBackendDriver: MCContainerBackendDriver, Sendable {
             args.append("--no-template")
         }
         if let templateID = parsed.explicitTemplate {
-            args.append(contentsOf: ["--template", templateID])
+            let validTemplate = try Self.validateCLIIdentifier(templateID, field: "templateID")
+            args.append(contentsOf: ["--template", validTemplate])
         }
         _ = try await runCLI(args, timeoutSeconds: 3600)
     }
@@ -287,7 +296,9 @@ public final class MCVPhoneBackendDriver: MCContainerBackendDriver, Sendable {
         targetVMName: String,
         newIdentity: Bool
     ) async throws {
-        var args = ["vm", "clone", sourceVMName, targetVMName]
+        let safeSource = try Self.validateCLIIdentifier(sourceVMName, field: "sourceVMName")
+        let safeTarget = try Self.validateCLIIdentifier(targetVMName, field: "targetVMName")
+        var args = ["vm", "clone", safeSource, safeTarget]
         if newIdentity {
             args.append("--new-identity")
         }
@@ -295,8 +306,9 @@ public final class MCVPhoneBackendDriver: MCContainerBackendDriver, Sendable {
     }
 
     public func launchVM(_ request: MCVMLaunchRequest) async throws {
+        let safeVMName = try Self.validateCLIIdentifier(request.vmName, field: "vmName")
         var configArgs = [
-            "vm", "config", request.vmName,
+            "vm", "config", safeVMName,
             "--cpu", String(request.cpu),
             "--memory", String(request.memoryMB)
         ]
@@ -306,7 +318,7 @@ public final class MCVPhoneBackendDriver: MCContainerBackendDriver, Sendable {
         _ = try await runCLI(configArgs, timeoutSeconds: 60)
 
         var launchArgs = [
-            "vm", "launch", request.vmName,
+            "vm", "launch", safeVMName,
             "--detach",
             "--timeout", "300",
             "--api-listen", "127.0.0.1:\(request.apiPort)"
@@ -334,8 +346,8 @@ public final class MCVPhoneBackendDriver: MCContainerBackendDriver, Sendable {
     private func recoverAMFIWithLaunchpadIfAvailable() async -> Bool {
         guard let launchpadCLIURL,
               let bundle = try? toolchain.resolveActiveBundle(),
-              let version = bundle.version,
-              !version.isEmpty else {
+              let rawVersion = bundle.version,
+              let version = try? Self.validateCLIIdentifier(rawVersion, field: "bundleVersion") else {
             return false
         }
         let result = try? await runExecutable(
@@ -353,31 +365,40 @@ public final class MCVPhoneBackendDriver: MCContainerBackendDriver, Sendable {
     }
 
     public func stopVM(vmName: String) async throws {
-        _ = try await runCLI(["vm", "stop", vmName, "--timeout", "20"], timeoutSeconds: 60)
+        let safeName = try Self.validateCLIIdentifier(vmName, field: "vmName")
+        _ = try await runCLI(["vm", "stop", safeName, "--timeout", "20"], timeoutSeconds: 60)
     }
 
     public func pauseVM(vmName: String) async throws {
-        _ = try await runCLI(["vm", "pause", vmName], timeoutSeconds: 60)
+        let safeName = try Self.validateCLIIdentifier(vmName, field: "vmName")
+        _ = try await runCLI(["vm", "pause", safeName], timeoutSeconds: 60)
     }
 
     public func resumeVM(vmName: String) async throws {
-        _ = try await runCLI(["vm", "resume", vmName], timeoutSeconds: 60)
+        let safeName = try Self.validateCLIIdentifier(vmName, field: "vmName")
+        _ = try await runCLI(["vm", "resume", safeName], timeoutSeconds: 60)
     }
 
     public func deleteVM(vmName: String) async throws {
-        _ = try await runCLI(["vm", "delete", vmName, "--force"], timeoutSeconds: 120)
+        let safeName = try Self.validateCLIIdentifier(vmName, field: "vmName")
+        _ = try await runCLI(["vm", "delete", safeName, "--force"], timeoutSeconds: 120)
     }
 
     public func rebaseVM(vmName: String, ontoBaseVMName: String) async throws {
-        _ = try await runCLI(["vm", "rebase", vmName, "--onto", ontoBaseVMName], timeoutSeconds: 600)
+        let safeVM = try Self.validateCLIIdentifier(vmName, field: "vmName")
+        let safeBase = try Self.validateCLIIdentifier(ontoBaseVMName, field: "ontoBaseVMName")
+        _ = try await runCLI(["vm", "rebase", safeVM, "--onto", safeBase], timeoutSeconds: 600)
     }
 
     public func snapshotCreate(vmName: String, snapshotName: String) async throws {
-        _ = try await runCLI(["vm", "snapshot", "create", vmName, snapshotName], timeoutSeconds: 120)
+        let safeVM = try Self.validateCLIIdentifier(vmName, field: "vmName")
+        let safeSnapshot = try Self.validateCLIIdentifier(snapshotName, field: "snapshotName")
+        _ = try await runCLI(["vm", "snapshot", "create", safeVM, safeSnapshot], timeoutSeconds: 120)
     }
 
     public func snapshotList(vmName: String) async throws -> [MCContainerSnapshotRecord] {
-        let output = try await runCLI(["vm", "snapshot", "list", vmName, "--json"], timeoutSeconds: 60)
+        let safeVM = try Self.validateCLIIdentifier(vmName, field: "vmName")
+        let output = try await runCLI(["vm", "snapshot", "list", safeVM, "--json"], timeoutSeconds: 60)
         if let decoded = Self.parseSnapshotListJSON(output.stdout) {
             return decoded
         }
@@ -392,15 +413,20 @@ public final class MCVPhoneBackendDriver: MCContainerBackendDriver, Sendable {
     }
 
     public func snapshotRevert(vmName: String, snapshotName: String) async throws {
-        _ = try await runCLI(["vm", "snapshot", "revert", vmName, snapshotName, "--force"], timeoutSeconds: 120)
+        let safeVM = try Self.validateCLIIdentifier(vmName, field: "vmName")
+        let safeSnapshot = try Self.validateCLIIdentifier(snapshotName, field: "snapshotName")
+        _ = try await runCLI(["vm", "snapshot", "revert", safeVM, safeSnapshot, "--force"], timeoutSeconds: 120)
     }
 
     public func snapshotDelete(vmName: String, snapshotName: String) async throws {
-        _ = try await runCLI(["vm", "snapshot", "delete", vmName, snapshotName, "--force"], timeoutSeconds: 120)
+        let safeVM = try Self.validateCLIIdentifier(vmName, field: "vmName")
+        let safeSnapshot = try Self.validateCLIIdentifier(snapshotName, field: "snapshotName")
+        _ = try await runCLI(["vm", "snapshot", "delete", safeVM, safeSnapshot, "--force"], timeoutSeconds: 120)
     }
 
     public func exportVM(vmName: String, outputArchiveURL: URL, maxCompression: Bool) async throws {
-        var args = ["vm", "export", vmName, "--out", outputArchiveURL.path]
+        let safeVM = try Self.validateCLIIdentifier(vmName, field: "vmName")
+        var args = ["vm", "export", safeVM, "--out", outputArchiveURL.path]
         if maxCompression {
             args.append("--max")
         }
@@ -408,7 +434,8 @@ public final class MCVPhoneBackendDriver: MCContainerBackendDriver, Sendable {
     }
 
     public func importVM(archiveURL: URL, targetVMName: String) async throws {
-        _ = try await runCLI(["vm", "import", archiveURL.path, "--name", targetVMName], timeoutSeconds: 1800)
+        let safeTarget = try Self.validateCLIIdentifier(targetVMName, field: "targetVMName")
+        _ = try await runCLI(["vm", "import", archiveURL.path, "--name", safeTarget], timeoutSeconds: 1800)
     }
 
     public func daemonClient(port: UInt16, token: String) throws -> any MCVPhoneDaemonControlling {
@@ -457,13 +484,37 @@ public final class MCVPhoneBackendDriver: MCContainerBackendDriver, Sendable {
             timeoutSeconds: timeoutSeconds
         )
         if result.exitCode != 0 {
+            let rawText = result.stderr.isEmpty ? result.stdout : result.stderr
+            let sanitizedText: String
+            if let token = extraEnvironment["VPHONE_API_TOKEN"], !token.isEmpty {
+                sanitizedText = rawText.replacingOccurrences(of: token, with: "[redacted]")
+            } else {
+                sanitizedText = rawText
+            }
             throw MCRuntimeError.commandFailed(
                 binary: binaryName,
                 exitCode: result.exitCode,
-                stderr: result.stderr.isEmpty ? result.stdout : result.stderr
+                stderr: sanitizedText
             )
         }
         return result
+    }
+
+    @discardableResult
+    static func validateCLIIdentifier(_ value: String, field: String) throws -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.count <= 128,
+              !trimmed.hasPrefix("-"),
+              !trimmed.contains(".."),
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0"),
+              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              trimmed.range(of: #"^[A-Za-z0-9][A-Za-z0-9._:,-]{0,127}$"#, options: .regularExpression) != nil else {
+            throw MCRuntimeError.invalidArguments("Invalid \(field) identifier '\(value)'.")
+        }
+        return trimmed
     }
 
     private static func parseSnapshotListJSON(_ raw: String) -> [MCContainerSnapshotRecord]? {
@@ -522,6 +573,12 @@ public final class MCVPhoneBackendDriver: MCContainerBackendDriver, Sendable {
 enum MCGuestCommandRouter {
     private static let shellMetaCharacters = CharacterSet(charactersIn: "&|;><$`\n\"'\\")
 
+    private static let socketQueue = DispatchQueue(
+        label: "app.makedie.MacOver.GuestCommandSocket",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
     static func runShellString(
         _ command: String,
         socketPath: String,
@@ -551,12 +608,21 @@ enum MCGuestCommandRouter {
             }
         }
 
-        let result = try socketClient.runShellCommand(
-            socketPath: socketPath,
-            command: trimmed,
-            program: "sh",
-            timeoutSeconds: 60
-        )
+        let result = try await withCheckedThrowingContinuation { continuation in
+            socketQueue.async {
+                do {
+                    let shellResult = try socketClient.runShellCommand(
+                        socketPath: socketPath,
+                        command: trimmed,
+                        program: "sh",
+                        timeoutSeconds: 60
+                    )
+                    continuation.resume(returning: shellResult)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
         if result.exitCode != 0 {
             throw MCRuntimeError.commandFailed(
                 binary: "vphone.sock/shell",

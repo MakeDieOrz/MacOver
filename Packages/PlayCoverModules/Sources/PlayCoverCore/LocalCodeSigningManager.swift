@@ -90,20 +90,45 @@ public struct LocalSigningCommandResult: Equatable, Sendable {
 
 public protocol LocalSigningCommandExecuting: Sendable {
     func run(executablePath: String, arguments: [String]) throws -> LocalSigningCommandResult
+    func run(executablePath: String, arguments: [String], stdin: Data?) throws -> LocalSigningCommandResult
+}
+
+extension LocalSigningCommandExecuting {
+    public func run(
+        executablePath: String,
+        arguments: [String],
+        stdin: Data?
+    ) throws -> LocalSigningCommandResult {
+        try run(executablePath: executablePath, arguments: arguments)
+    }
 }
 
 public struct LiveLocalSigningExecutor: LocalSigningCommandExecuting {
     public init() {}
 
     public func run(executablePath: String, arguments: [String]) throws -> LocalSigningCommandResult {
+        try run(executablePath: executablePath, arguments: arguments, stdin: nil)
+    }
+
+    public func run(
+        executablePath: String,
+        arguments: [String],
+        stdin: Data?
+    ) throws -> LocalSigningCommandResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
-        process.standardInput = FileHandle.nullDevice
+        process.environment = Shell.sanitizedBaseEnvironment()
+        let stdinPipe = stdin != nil ? Pipe() : nil
+        process.standardInput = stdinPipe ?? FileHandle.nullDevice
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
         try process.run()
+        if let stdinPipe, let stdin {
+            try stdinPipe.fileHandleForWriting.write(contentsOf: stdin)
+            try? stdinPipe.fileHandleForWriting.close()
+        }
         let outData = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         let text = String(bytes: outData, encoding: .utf8) ?? ""
@@ -507,15 +532,33 @@ public enum LocalCodeSigningManager {
             throw LocalCodeSigningError.opensslFailed(condensedTail(pkcsRes.output))
         }
 
+        let escapeSecurityArg: (String) throws -> String = { value in
+            guard !value.contains("\n"), !value.contains("\r"), !value.contains("\0") else {
+                throw LocalCodeSigningError.keychainImportFailed(
+                    "Rejected control characters in interactive security argument"
+                )
+            }
+            let escaped = value
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(escaped)\""
+        }
+        let securityImportScript = try [
+            "import",
+            escapeSecurityArg(p12URL.path),
+            "-k",
+            escapeSecurityArg(keychainPath),
+            "-P",
+            escapeSecurityArg(password),
+            "-T",
+            escapeSecurityArg("/usr/bin/codesign"),
+            "-T",
+            escapeSecurityArg("/usr/bin/security")
+        ].joined(separator: " ") + "\n"
         let importRes = try executor.run(
             executablePath: "/usr/bin/security",
-            arguments: [
-                "import", p12URL.path,
-                "-k", keychainPath,
-                "-P", password,
-                "-T", "/usr/bin/codesign",
-                "-T", "/usr/bin/security"
-            ]
+            arguments: ["-i"],
+            stdin: Data(securityImportScript.utf8)
         )
         guard importRes.exitCode == 0 else {
             throw LocalCodeSigningError.keychainImportFailed(condensedTail(importRes.output))

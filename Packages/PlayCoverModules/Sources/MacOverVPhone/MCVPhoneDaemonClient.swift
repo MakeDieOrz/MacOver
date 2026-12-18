@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import PlayCoverCore
 
 public struct MCVPhoneDaemonEndpoint: Equatable, Sendable {
     public let host: String
@@ -461,6 +462,21 @@ public extension MCVPhoneDaemonControlling {
 public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable {
     public static let allowedSpawnExecutables: Set<String> = ["ps", "launchctl", "log"]
     public static let maxCAPEMBytes = 65_536
+    public static let maxDownloadBytes: Int64 = 8 * 1024 * 1024 * 1024
+
+    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        static let shared = NoRedirectDelegate()
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
 
     private static let sharedSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -468,28 +484,39 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
         config.timeoutIntervalForResource = 1200
         config.httpShouldSetCookies = false
         config.urlCache = nil
-        return URLSession(configuration: config)
+        config.connectionProxyDictionary = [:]
+        return URLSession(configuration: config, delegate: NoRedirectDelegate.shared, delegateQueue: nil)
     }()
 
     public let endpoint: MCVPhoneDaemonEndpoint
     private let session: URLSession
+    private let verifyLoopbackPeer: Bool
+    private let peerPIDResolver: @Sendable (UInt16) -> pid_t?
 
-    public init(endpoint: MCVPhoneDaemonEndpoint, session: URLSession? = nil) {
+    public init(
+        endpoint: MCVPhoneDaemonEndpoint,
+        session: URLSession? = nil,
+        peerPIDResolver: (@Sendable (UInt16) -> pid_t?)? = nil
+    ) {
         self.endpoint = endpoint
         self.session = session ?? Self.sharedSession
+        self.verifyLoopbackPeer = (session == nil)
+        self.peerPIDResolver = peerPIDResolver ?? { port in
+            LoopbackPeerIdentity.findSameUIDPeerPID(peerPort: port, listenPort: 0)
+        }
     }
 
     public func healthStatus() async throws -> MCVPhoneHealthStatus {
         var request = try makeRequest(path: "/v1/health", method: "GET")
         request.timeoutInterval = 5
         let (data, response) = try await performTransport(operation: "health", timeoutSeconds: 5) {
-            try await session.data(for: request)
+            try await session.data(for: request, delegate: NoRedirectDelegate.shared)
         }
         guard let http = response as? HTTPURLResponse else {
             throw MCRuntimeError.daemonUnavailable("Non-HTTP response from vphoned /v1/health")
         }
         guard (200..<300).contains(http.statusCode) else {
-            let text = String(data: data, encoding: .utf8) ?? ""
+            let text = String(data: data.prefix(4096), encoding: .utf8) ?? ""
             throw MCRuntimeError.daemonUnavailable("vphoned /v1/health HTTP \(http.statusCode): \(text)")
         }
         if data.isEmpty {
@@ -530,7 +557,7 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
                     operation: "RPC \(method)",
                     timeoutSeconds: effectiveTimeout
                 ) {
-                    try await session.data(for: request)
+                    try await session.data(for: request, delegate: NoRedirectDelegate.shared)
                 }
                 guard let http = response as? HTTPURLResponse else {
                     throw MCRuntimeError.daemonUnavailable("Non-HTTP response from vphoned")
@@ -557,17 +584,15 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
         }
 
         guard (200..<300).contains(statusCode) else {
-            let text = String(data: data, encoding: .utf8) ?? ""
+            let text = String(data: data.prefix(4096), encoding: .utf8) ?? ""
             throw MCRuntimeError.daemonUnavailable("HTTP \(statusCode): \(text)")
         }
         return try JSONDecoder().decode(MCJSONValue.self, from: data)
     }
 
     public func uploadFile(localURL: URL, guestPath: String, mode: String? = nil) async throws {
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: localURL.path, isDirectory: &isDir), !isDir.boolValue else {
-            throw MCRuntimeError.invalidArguments("Local file not found or is a directory: \(localURL.path)")
-        }
+        try Self.validateGuestPath(guestPath)
+        try Self.verifyRegularUploadFileNoFollow(at: localURL)
         var queryItems = [URLQueryItem(name: "path", value: guestPath)]
         if let mode, !mode.isEmpty {
             queryItems.append(URLQueryItem(name: "mode", value: mode))
@@ -590,7 +615,7 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
                     operation: "upload to \(guestPath)",
                     timeoutSeconds: uploadTimeout
                 ) {
-                    try await session.upload(for: request, fromFile: localURL)
+                    try await session.upload(for: request, fromFile: localURL, delegate: NoRedirectDelegate.shared)
                 }
                 guard let http = response as? HTTPURLResponse else {
                     throw MCRuntimeError.daemonUnavailable("Non-HTTP response uploading to \(guestPath)")
@@ -598,7 +623,7 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
                 if (200..<300).contains(http.statusCode) {
                     return .done(())
                 }
-                let text = String(data: data, encoding: .utf8) ?? ""
+                let text = String(data: data.prefix(4096), encoding: .utf8) ?? ""
                 if Self.isTransientGuestNotConnected(text) {
                     return .retry("(HTTP \(http.statusCode)): \(text)")
                 }
@@ -610,6 +635,13 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
     }
 
     public func downloadFile(guestPath: String, localURL: URL) async throws {
+        try Self.validateGuestPath(guestPath)
+        var preStat = Darwin.stat()
+        if Darwin.lstat(localURL.path, &preStat) == 0, (preStat.st_mode & S_IFMT) == S_IFLNK {
+            throw MCRuntimeError.invalidArguments(
+                "Refused symbolic link download destination: '\(localURL.lastPathComponent)'."
+            )
+        }
         var request = try makeRequest(
             path: "/v1/files/content",
             queryItems: [URLQueryItem(name: "path", value: guestPath)],
@@ -626,15 +658,16 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
                     operation: "download from \(guestPath)",
                     timeoutSeconds: downloadTimeout
                 ) {
-                    try await session.download(for: request)
+                    try await session.download(for: request, delegate: NoRedirectDelegate.shared)
                 }
                 defer { try? FileManager.default.removeItem(at: tempFileURL) }
                 guard let http = response as? HTTPURLResponse else {
                     throw MCRuntimeError.daemonUnavailable("Non-HTTP response downloading from \(guestPath)")
                 }
                 guard (200..<300).contains(http.statusCode) else {
-                    let errData = (try? Data(contentsOf: tempFileURL)) ?? Data()
-                    let text = String(data: errData.prefix(4096), encoding: .utf8) ?? ""
+                    let errData = (try? POSIXFileIO.readRegularFileNoFollow(at: tempFileURL, maxBytes: 4096))
+                        ?? Data()
+                    let text = String(data: errData, encoding: .utf8) ?? ""
                     if Self.isTransientGuestNotConnected(text) {
                         return .retry("(HTTP \(http.statusCode)): \(text)")
                     }
@@ -643,25 +676,61 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
                     )
                 }
 
+                if http.expectedContentLength > Self.maxDownloadBytes {
+                    throw MCRuntimeError.invalidArguments("Download exceeds maximum allowed size.")
+                }
+                var tmpStat = Darwin.stat()
+                guard Darwin.lstat(tempFileURL.path, &tmpStat) == 0,
+                      (tmpStat.st_mode & S_IFMT) == S_IFREG,
+                      Int64(tmpStat.st_size) <= Self.maxDownloadBytes else {
+                    throw MCRuntimeError.invalidArguments("Downloaded payload invalid or exceeds size limit.")
+                }
+
                 let fm = FileManager.default
+                var localStat = Darwin.stat()
+                if Darwin.lstat(localURL.path, &localStat) == 0, (localStat.st_mode & S_IFMT) == S_IFLNK {
+                    throw MCRuntimeError.invalidArguments(
+                        "Refused symbolic link download destination: '\(localURL.lastPathComponent)'."
+                    )
+                }
                 var isDir: ObjCBool = false
                 let destinationURL: URL
                 if fm.fileExists(atPath: localURL.path, isDirectory: &isDir), isDir.boolValue {
                     let remoteName = URL(fileURLWithPath: guestPath).lastPathComponent
-                    let safeName = remoteName.isEmpty || remoteName == "/" ? "downloaded-file" : remoteName
-                    destinationURL = localURL.appendingPathComponent(safeName)
+                    guard !remoteName.isEmpty,
+                          remoteName != "/",
+                          remoteName != ".",
+                          remoteName != "..",
+                          !remoteName.contains("/"),
+                          !remoteName.contains("\0") else {
+                        throw MCRuntimeError.invalidArguments(
+                            "Invalid guest filename for directory download: '\(guestPath)'."
+                        )
+                    }
+                    let candidate = localURL.appendingPathComponent(remoteName, isDirectory: false)
+                    let stdLocal = localURL.standardizedFileURL
+                    guard candidate.standardizedFileURL.deletingLastPathComponent() == stdLocal else {
+                        throw MCRuntimeError.invalidArguments(
+                            "Download destination escapes target directory: '\(guestPath)'."
+                        )
+                    }
+                    destinationURL = candidate
                 } else {
                     destinationURL = localURL
                 }
-                try fm.createDirectory(
-                    at: destinationURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
+                try Self.ensureDirectoryHierarchyNoSymlinks(at: destinationURL.deletingLastPathComponent())
+                var destStat = Darwin.stat()
+                if Darwin.lstat(destinationURL.path, &destStat) == 0, (destStat.st_mode & S_IFMT) == S_IFLNK {
+                    throw MCRuntimeError.invalidArguments(
+                        "Refused symbolic link download destination: '\(destinationURL.lastPathComponent)'."
+                    )
+                }
                 if fm.fileExists(atPath: destinationURL.path) {
                     _ = try fm.replaceItemAt(destinationURL, withItemAt: tempFileURL)
                 } else {
                     try fm.moveItem(at: tempFileURL, to: destinationURL)
                 }
+                Self.enforcePrivateFileModeNoFollow(at: destinationURL.path)
                 return .done(())
             }
         )
@@ -729,10 +798,115 @@ public final class MCHTTPVPhoneDaemonClient: MCVPhoneDaemonControlling, Sendable
         timeoutSeconds: TimeInterval?,
         _ work: () async throws -> T
     ) async throws -> T {
+        if verifyLoopbackPeer, peerPIDResolver(endpoint.port) == nil {
+            throw MCRuntimeError.daemonUnavailable(
+                "No same-user vphoned process is listening on 127.0.0.1:\(endpoint.port)"
+            )
+        }
         do {
             return try await work()
         } catch {
             throw Self.mapTransportError(error, operation: operation, timeoutSeconds: timeoutSeconds)
+        }
+    }
+
+    private static func validateGuestPath(_ guestPath: String) throws {
+        let trimmed = guestPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !guestPath.contains("\0") else {
+            throw MCRuntimeError.invalidArguments("Guest path cannot be empty or contain NUL bytes.")
+        }
+    }
+
+    private static func verifyRegularUploadFileNoFollow(at url: URL) throws {
+        let path = url.standardizedFileURL.path
+        let components = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard !components.isEmpty else {
+            throw MCRuntimeError.invalidArguments("Invalid local upload path: \(path)")
+        }
+        var curFD = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard curFD >= 0 else {
+            throw MCRuntimeError.invalidArguments("Cannot open root directory: errno=\(errno)")
+        }
+        defer { _ = Darwin.close(curFD) }
+        for (idx, component) in components.dropLast().enumerated() {
+            let nextFD = Darwin.openat(curFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if nextFD < 0 {
+                let openErr = errno
+                // On macOS /var, /tmp, /etc at root are symlinks to /private/...; allow symlink traversal only at root.
+                if idx == 0,
+                   openErr == ENOTDIR || openErr == ELOOP,
+                   let resolvedRootLink = Self.resolveMacOSRootAlias(component) {
+                    let linkFD = Darwin.open(resolvedRootLink, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                    if linkFD >= 0 {
+                        _ = Darwin.close(curFD)
+                        curFD = linkFD
+                        continue
+                    }
+                }
+                throw MCRuntimeError.invalidArguments(
+                    "Upload directory component '\(component)' rejected or not found (errno=\(openErr))."
+                )
+            }
+            _ = Darwin.close(curFD)
+            curFD = nextFD
+        }
+        let leaf = components[components.count - 1]
+        let fileFD = Darwin.openat(curFD, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fileFD >= 0 else {
+            throw MCRuntimeError.invalidArguments("Local file not found or symbolic link rejected: \(path)")
+        }
+        defer { _ = Darwin.close(fileFD) }
+        var st = Darwin.stat()
+        guard Darwin.fstat(fileFD, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw MCRuntimeError.invalidArguments("Local upload target is not a regular file: \(path)")
+        }
+    }
+
+    private static func resolveMacOSRootAlias(_ component: String) -> String? {
+        switch component {
+        case "var", "tmp", "etc":
+            return "/private/\(component)"
+        default:
+            return nil
+        }
+    }
+
+    private static func ensureDirectoryHierarchyNoSymlinks(at directoryURL: URL) throws {
+        let stdPath = directoryURL.standardizedFileURL.path
+        let components = stdPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        var curPath = ""
+        for (index, comp) in components.enumerated() {
+            curPath += "/\(comp)"
+            var st = Darwin.stat()
+            if Darwin.lstat(curPath, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFLNK {
+                    // Allow macOS firmlinks/symlinks only at root (/var -> /private/var, /tmp -> /private/tmp).
+                    if index == 0, let realRoot = Self.resolveMacOSRootAlias(comp) {
+                        curPath = realRoot
+                        continue
+                    }
+                    throw MCRuntimeError.invalidArguments(
+                        "Refused symbolic link parent directory: '\(curPath)'."
+                    )
+                }
+                guard (st.st_mode & S_IFMT) == S_IFDIR else {
+                    throw MCRuntimeError.invalidArguments("Parent path is not a directory: '\(curPath)'.")
+                }
+            } else {
+                try FileManager.default.createDirectory(
+                    atPath: curPath,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+            }
+        }
+    }
+
+    private static func enforcePrivateFileModeNoFollow(at path: String) {
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd >= 0 {
+            _ = Darwin.fchmod(fd, mode_t(0o600))
+            _ = Darwin.close(fd)
         }
     }
 

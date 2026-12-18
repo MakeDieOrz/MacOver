@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import PlayCoverCore
 import PlayCoverKeymapping
 
 public enum LuminePromptTemplateError: Error, LocalizedError, Equatable, Sendable {
@@ -220,7 +221,38 @@ public enum LuminePromptCatalog {
             ?? fallbackTemplate
     }
 
+    public static let maxTemplateFileBytes = 256 * 1024
+    public static let maxPromptFragmentLength = 4096
+
+    private static let controlTagRegex: NSRegularExpression? = {
+        try? NSRegularExpression(
+            pattern: #"(?i)<\s*/?\s*(?:instruction|think)\b[^>]*>|<\|[^|>\n]*\|>"#,
+            options: []
+        )
+    }()
+
+    private static func sanitizePromptFragment(_ raw: String, maxLength: Int = maxPromptFragmentLength) -> String {
+        var normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        if let regex = controlTagRegex {
+            let nsRange = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+            normalized = regex.stringByReplacingMatches(in: normalized, range: nsRange, withTemplate: "")
+        }
+        let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count <= maxLength {
+            return trimmed
+        }
+        return String(trimmed.prefix(maxLength)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func loadSchemaTemplate(at url: URL) throws -> LumineGamePromptTemplate {
+        let data = try POSIXFileIO.readRegularFileNoFollow(at: url, maxBytes: maxTemplateFileBytes)
+        return try loadSchemaTemplate(from: data)
+    }
+
     public static func loadSchemaTemplate(from data: Data) throws -> LumineGamePromptTemplate {
+        guard data.count <= maxTemplateFileBytes else {
+            throw LuminePromptTemplateError.invalidTemplate("Prompt template exceeds 256 KB maximum size")
+        }
         let decoded: LumineSchemaPromptTemplate
         do {
             decoded = try JSONDecoder().decode(LumineSchemaPromptTemplate.self, from: data)
@@ -244,11 +276,6 @@ public enum LuminePromptCatalog {
         guard actualSHA == expectedSHA else {
             throw LuminePromptTemplateError.sha256Mismatch(expected: expectedSHA, actual: actualSHA)
         }
-        let lowerPrompt = normalizedRaw.lowercased()
-        if lowerPrompt.contains("<think>") || lowerPrompt.contains("</think>") {
-            throw LuminePromptTemplateError.forbiddenContent("Native <think> tag is prohibited in SASH templates")
-        }
-
         var body = normalizedRaw
         for slot in decoded.keymapSlots {
             body = body.replacingOccurrences(of: slot.placeholder, with: slot.defaultKey)
@@ -257,6 +284,18 @@ public enum LuminePromptCatalog {
         body = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty else {
             throw LuminePromptTemplateError.invalidTemplate("Resolved canonical body is empty")
+        }
+        let lowerBody = body.lowercased()
+        if lowerBody.contains("<think>") || lowerBody.contains("</think>") {
+            throw LuminePromptTemplateError.forbiddenContent("Native <think> tag is prohibited in SASH templates")
+        }
+        for token in decoded.immutability.forbiddenDynamicInjections {
+            let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !cleanToken.isEmpty, lowerBody.contains(cleanToken) {
+                throw LuminePromptTemplateError.forbiddenContent(
+                    "Forbidden token '\(token)' present in resolved prompt template"
+                )
+            }
         }
 
         return LumineGamePromptTemplate(
@@ -270,27 +309,39 @@ public enum LuminePromptCatalog {
     public static func extractKeymapSemantics(from keymap: Keymap) -> [String] {
         var lines: [String] = []
         for button in keymap.buttonModels {
-            if let desc = button.semanticDescription?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !desc.isEmpty {
-                lines.append("- \(button.keyName): \(desc)")
+            if let raw = button.semanticDescription {
+                let desc = sanitizePromptFragment(raw)
+                if !desc.isEmpty {
+                    let key = sanitizePromptFragment(button.keyName, maxLength: 64)
+                    lines.append("- \(key): \(desc)")
+                }
             }
         }
         for button in keymap.draggableButtonModels {
-            if let desc = button.semanticDescription?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !desc.isEmpty {
-                lines.append("- \(button.keyName) (draggable): \(desc)")
+            if let raw = button.semanticDescription {
+                let desc = sanitizePromptFragment(raw)
+                if !desc.isEmpty {
+                    let key = sanitizePromptFragment(button.keyName, maxLength: 64)
+                    lines.append("- \(key) (draggable): \(desc)")
+                }
             }
         }
         for joystick in keymap.joystickModel {
-            if let desc = joystick.semanticDescription?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !desc.isEmpty {
-                lines.append("- \(joystick.keyName) (joystick): \(desc)")
+            if let raw = joystick.semanticDescription {
+                let desc = sanitizePromptFragment(raw)
+                if !desc.isEmpty {
+                    let key = sanitizePromptFragment(joystick.keyName, maxLength: 64)
+                    lines.append("- \(key) (joystick): \(desc)")
+                }
             }
         }
         for mouse in keymap.mouseAreaModel {
-            if let desc = mouse.semanticDescription?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !desc.isEmpty {
-                lines.append("- \(mouse.keyName) (camera/mouse): \(desc)")
+            if let raw = mouse.semanticDescription {
+                let desc = sanitizePromptFragment(raw)
+                if !desc.isEmpty {
+                    let key = sanitizePromptFragment(mouse.keyName, maxLength: 64)
+                    lines.append("- \(key) (camera/mouse): \(desc)")
+                }
             }
         }
         return lines
@@ -308,9 +359,7 @@ public enum LuminePromptCatalog {
                 sections.append("Annotated keymap actions:\n" + semanticLines.joined(separator: "\n"))
             }
         }
-        let cleanInstruction = instruction
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanInstruction = sanitizePromptFragment(instruction)
         let effectiveInstruction = cleanInstruction.isEmpty
             ? "Explore safely and interact with visible objectives."
             : cleanInstruction

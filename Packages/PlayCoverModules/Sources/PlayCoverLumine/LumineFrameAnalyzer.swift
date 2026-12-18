@@ -41,6 +41,7 @@ public final class LumineFrameAnalyzer: @unchecked Sendable {
 
     private static let grayColorSpace = CGColorSpace(name: CGColorSpace.genericGrayGamma2_2)
 
+    private let lock = NSLock()
     private var previousThumbnail: [UInt8]?
     private var lastLuminanceVariance: Double?
     private var consecutiveLowVarianceStaticFrames = 0
@@ -61,9 +62,11 @@ public final class LumineFrameAnalyzer: @unchecked Sendable {
     }
 
     public func reset() {
-        previousThumbnail = nil
-        lastLuminanceVariance = nil
-        consecutiveLowVarianceStaticFrames = 0
+        lock.withLock {
+            previousThumbnail = nil
+            lastLuminanceVariance = nil
+            consecutiveLowVarianceStaticFrames = 0
+        }
     }
 
     public func analyze(image: CGImage) -> LumineFrameAnalysis {
@@ -72,51 +75,55 @@ public final class LumineFrameAnalyzer: @unchecked Sendable {
     }
 
     public func analyze(thumbnail: [UInt8]) -> LumineFrameAnalysis {
-        let variance = computeLuminanceVariance(thumbnail)
-        let delta: Double
-        if let prev = previousThumbnail, prev.count == thumbnail.count {
-            delta = computeNormalizedL1Delta(lhs: prev, rhs: thumbnail)
-        } else {
-            delta = 0.0
+        lock.withLock {
+            let variance = computeLuminanceVariance(thumbnail)
+            let delta: Double
+            if let prev = previousThumbnail, prev.count == thumbnail.count {
+                delta = computeNormalizedL1Delta(lhs: prev, rhs: thumbnail)
+            } else {
+                delta = 0.0
+            }
+            let hadPrevious = (previousThumbnail != nil)
+            previousThumbnail = thumbnail
+            lastLuminanceVariance = variance
+
+            let isSceneCut = hadPrevious && delta >= sceneCutThreshold
+            let isNoProgress = hadPrevious && delta < noProgressThreshold
+
+            if variance <= loadingVarianceThreshold && (!hadPrevious || delta < 0.008) {
+                consecutiveLowVarianceStaticFrames += 1
+            } else {
+                consecutiveLowVarianceStaticFrames = 0
+            }
+            let isLoadingScreen = consecutiveLowVarianceStaticFrames >= loadingStaticFramesRequired
+
+            return LumineFrameAnalysis(
+                meanAbsoluteDelta: delta,
+                luminanceVariance: variance,
+                isSceneCut: isSceneCut,
+                isNoProgress: isNoProgress,
+                isLoadingScreen: isLoadingScreen
+            )
         }
-        let hadPrevious = (previousThumbnail != nil)
-        previousThumbnail = thumbnail
-        lastLuminanceVariance = variance
-
-        let isSceneCut = hadPrevious && delta >= sceneCutThreshold
-        let isNoProgress = hadPrevious && delta < noProgressThreshold
-
-        if variance <= loadingVarianceThreshold && (!hadPrevious || delta < 0.008) {
-            consecutiveLowVarianceStaticFrames += 1
-        } else {
-            consecutiveLowVarianceStaticFrames = 0
-        }
-        let isLoadingScreen = consecutiveLowVarianceStaticFrames >= loadingStaticFramesRequired
-
-        return LumineFrameAnalysis(
-            meanAbsoluteDelta: delta,
-            luminanceVariance: variance,
-            isSceneCut: isSceneCut,
-            isNoProgress: isNoProgress,
-            isLoadingScreen: isLoadingScreen
-        )
     }
 
     public func recordUnchangedFrame() -> LumineFrameAnalysis? {
-        guard let variance = lastLuminanceVariance else { return nil }
-        if variance <= loadingVarianceThreshold {
-            consecutiveLowVarianceStaticFrames += 1
-        } else {
-            consecutiveLowVarianceStaticFrames = 0
+        lock.withLock {
+            guard let variance = lastLuminanceVariance else { return nil }
+            if variance <= loadingVarianceThreshold {
+                consecutiveLowVarianceStaticFrames += 1
+            } else {
+                consecutiveLowVarianceStaticFrames = 0
+            }
+            let isLoadingScreen = consecutiveLowVarianceStaticFrames >= loadingStaticFramesRequired
+            return LumineFrameAnalysis(
+                meanAbsoluteDelta: 0.0,
+                luminanceVariance: variance,
+                isSceneCut: false,
+                isNoProgress: true,
+                isLoadingScreen: isLoadingScreen
+            )
         }
-        let isLoadingScreen = consecutiveLowVarianceStaticFrames >= loadingStaticFramesRequired
-        return LumineFrameAnalysis(
-            meanAbsoluteDelta: 0.0,
-            luminanceVariance: variance,
-            isSceneCut: false,
-            isNoProgress: true,
-            isLoadingScreen: isLoadingScreen
-        )
     }
 
     public func extractGrayscaleThumbnail(from image: CGImage) -> [UInt8] {

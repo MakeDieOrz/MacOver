@@ -64,9 +64,126 @@ public protocol LumineRuntimeDataFetching: Sendable {
 
 public struct URLSessionLumineRuntimeFetcher: LumineRuntimeDataFetching {
     private let timeoutSeconds: TimeInterval
+    private let maxDownloadBytes: Int
 
-    public init(timeoutSeconds: TimeInterval = 60) {
+    private final class StreamingHTTPSDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let maxBytes: Int
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+        private var response: URLResponse?
+        private var buffer = Data()
+        private var finished = false
+
+        init(maxBytes: Int) {
+            self.maxBytes = maxBytes
+        }
+
+        func attach(continuation: CheckedContinuation<(Data, URLResponse), Error>) {
+            lock.withLock {
+                self.continuation = continuation
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard let targetURL = request.url,
+                  targetURL.scheme?.lowercased() == "https",
+                  !(targetURL.host ?? "").isEmpty else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            if let http = response as? HTTPURLResponse,
+               http.expectedContentLength > Int64(maxBytes) {
+                completionHandler(.cancel)
+                complete(throwing: LumineRuntimeInstallError.unsafeArchive(
+                    "Remote download exceeds maximum allowed size (\(maxBytes) bytes)"
+                ))
+                return
+            }
+            lock.withLock {
+                self.response = response
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let overflowed = lock.withLock { () -> Bool in
+                if finished { return false }
+                if buffer.count + data.count > maxBytes {
+                    return true
+                }
+                buffer.append(data)
+                return false
+            }
+            if overflowed {
+                dataTask.cancel()
+                complete(throwing: LumineRuntimeInstallError.unsafeArchive(
+                    "Remote download exceeded maximum allowed size (\(maxBytes) bytes)"
+                ))
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let error {
+                complete(throwing: error)
+                return
+            }
+            let captured: (Data, URLResponse)? = lock.withLock {
+                guard !finished, let response else { return nil }
+                finished = true
+                let data = buffer
+                buffer.removeAll(keepingCapacity: false)
+                return (data, response)
+            }
+            if let captured {
+                resumeOnce(returning: captured)
+            } else {
+                complete(throwing: LumineRuntimeInstallError.downloadFailed(
+                    task.originalRequest?.url?.absoluteString ?? "",
+                    statusCode: 0
+                ))
+            }
+        }
+
+        private func complete(throwing error: Error) {
+            let cont = lock.withLock { () -> CheckedContinuation<(Data, URLResponse), Error>? in
+                guard !finished else { return nil }
+                finished = true
+                buffer.removeAll(keepingCapacity: false)
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            cont?.resume(throwing: error)
+        }
+
+        private func resumeOnce(returning value: (Data, URLResponse)) {
+            let cont = lock.withLock { () -> CheckedContinuation<(Data, URLResponse), Error>? in
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            cont?.resume(returning: value)
+        }
+    }
+
+    public init(timeoutSeconds: TimeInterval = 60, maxDownloadBytes: Int = 512 * 1024 * 1024) {
         self.timeoutSeconds = timeoutSeconds
+        self.maxDownloadBytes = max(1024, maxDownloadBytes)
     }
 
     public func fetchData(from url: URL) async throws -> Data {
@@ -74,12 +191,21 @@ public struct URLSessionLumineRuntimeFetcher: LumineRuntimeDataFetching {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = timeoutSeconds
         config.timeoutIntervalForResource = max(timeoutSeconds * 5, 300)
-        let session = URLSession(configuration: config)
+        let delegate = StreamingHTTPSDelegate(maxBytes: maxDownloadBytes)
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
         var request = URLRequest(url: url)
         request.setValue("MacOver-Lumine-Installer/1.0", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
+        let task = session.dataTask(with: request)
+        let (data, response) = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.attach(continuation: continuation)
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+        }
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw LumineRuntimeInstallError.downloadFailed(url.absoluteString, statusCode: http.statusCode)
         }
@@ -372,8 +498,8 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
             throw LumineRuntimeInstallError.manifestMissing(stagingDir.path)
         }
 
-        let manifestData = try Data(contentsOf: manifestURL)
-        let manifestSigData = try Data(contentsOf: manifestSigURL)
+        let manifestData = try Self.readRegularFileNoFollow(at: manifestURL)
+        let manifestSigData = try Self.readRegularFileNoFollow(at: manifestSigURL)
 
         let manifest = try LumineRuntimeVerifier.verifyStagedRuntimeDirectory(
             stagingDir: stagingDir,
@@ -384,6 +510,7 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
             hostVersion: hostVersion,
             requireHardenedRuntime: requireHardenedRuntime
         )
+        try Self.validateSafeVersionSegment(manifest.version)
 
         try LumineRuntimeVerifier.stripQuarantineAfterVerification(at: stagingDir)
 
@@ -480,19 +607,29 @@ public final class LumineExternalRuntimeManager: @unchecked Sendable {
             throw LumineRuntimeInstallError.runtimeNotInstalled(runtimeRootURL.path)
         }
         let resolvedDir = currentSymlinkURL.resolvingSymlinksInPath()
+        let canonicalVersionsRoot = versionsRootURL.resolvingSymlinksInPath().path
+        let versionsPrefix = canonicalVersionsRoot.hasSuffix("/")
+            ? canonicalVersionsRoot
+            : canonicalVersionsRoot + "/"
+        guard resolvedDir.path.hasPrefix(versionsPrefix) else {
+            throw LumineVerificationError.symlinkRejected(resolvedDir.path)
+        }
         let manifestURL = resolvedDir.appendingPathComponent("manifest.json", isDirectory: false)
         let manifestSigURL = resolvedDir.appendingPathComponent("manifest.json.sig", isDirectory: false)
         guard FileManager.default.fileExists(atPath: manifestURL.path),
               FileManager.default.fileExists(atPath: manifestSigURL.path) else {
             throw LumineRuntimeInstallError.manifestMissing(resolvedDir.path)
         }
-        let manifestData = try Data(contentsOf: manifestURL)
-        let manifestSigData = try Data(contentsOf: manifestSigURL)
+        let manifestData = try Self.readRegularFileNoFollow(at: manifestURL)
+        let manifestSigData = try Self.readRegularFileNoFollow(at: manifestSigURL)
+        let cachedRevocations = (try? loadCachedVerifiedIndex(now: .distantPast).index.revoked)
+            ?? LumineReleaseRevocations()
         let manifest = try LumineRuntimeVerifier.verifyStagedRuntimeDirectory(
             stagingDir: resolvedDir,
             manifestData: manifestData,
             manifestSignatureData: manifestSigData,
             trustStore: trustStore,
+            revocations: cachedRevocations,
             requireHardenedRuntime: requireHardenedRuntime
         )
         return try buildInstallInfo(directoryURL: resolvedDir, manifest: manifest)

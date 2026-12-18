@@ -140,6 +140,8 @@ public enum IPSCrashReportParser {
         parseReport(at: url, knownIdentity: FileStatStamp(url: url))
     }
 
+    private static let maxReportBytes: Int64 = 16 * 1024 * 1024
+
     private static func parseReport(
         at url: URL,
         knownIdentity: FileStatStamp?
@@ -149,7 +151,12 @@ public enum IPSCrashReportParser {
            cached.stamp == identity {
             return cached.summary
         }
-        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else {
+        var st = Darwin.stat()
+        guard Darwin.lstat(url.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= maxReportBytes,
+              let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else {
             return nil
         }
         let summary = parseReport(data: data, filePath: url.path)
@@ -267,7 +274,9 @@ public enum IPSCrashReportParser {
 
         for frame in frames.prefix(16) {
             let imageIdx = (frame["imageIndex"] as? Int) ?? -1
-            let offset = (frame["imageOffset"] as? UInt64) ?? UInt64((frame["imageOffset"] as? Int) ?? 0)
+            let offset = (frame["imageOffset"] as? UInt64)
+                ?? (frame["imageOffset"] as? Int).map { UInt64(clamping: $0) }
+                ?? 0
             let symbol = frame["symbol"] as? String
             let imageInfo = (imageIdx >= 0 && imageIdx < usedImages.count) ? usedImages[imageIdx] : nil
             let imgName = (imageInfo?["name"] as? String) ?? "unknown"

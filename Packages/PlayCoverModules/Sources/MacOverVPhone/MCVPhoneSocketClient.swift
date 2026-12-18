@@ -75,10 +75,7 @@ public final class MCVPhoneSocketClient: MCVPhoneSocketControlling, Sendable {
             payload: ["t": .string("ping")],
             timeoutSeconds: 3
         )
-        if let ok = response.objectValue?["ok"]?.boolValue {
-            return ok
-        }
-        return true
+        return response.objectValue?["ok"]?.boolValue == true
     }
 
     public func sendRequest(
@@ -97,6 +94,7 @@ public final class MCVPhoneSocketClient: MCVPhoneSocketControlling, Sendable {
         let deadline = Date().addingTimeInterval(effectiveTimeout)
         var responseData = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
+        var scanOffset = 0
 
         while true {
             let remaining = deadline.timeIntervalSinceNow
@@ -129,10 +127,11 @@ public final class MCVPhoneSocketClient: MCVPhoneSocketControlling, Sendable {
                 throw MCRuntimeError.socketError("vphone.sock response exceeded \(Self.maxResponseBytes) byte limit")
             }
             responseData.append(contentsOf: buffer[0..<bytesRead])
-            if let newlineIdx = responseData.firstIndex(of: 0x0A) {
+            if let newlineIdx = responseData[scanOffset...].firstIndex(of: 0x0A) {
                 responseData = Data(responseData[..<newlineIdx])
                 break
             }
+            scanOffset = responseData.count
         }
 
         guard !responseData.isEmpty else {
@@ -251,10 +250,11 @@ public final class MCVPhoneSocketClient: MCVPhoneSocketControlling, Sendable {
            let okFlag = trailer["ok"]?.boolValue {
             let outputText = decodeLossyUTF8(stdoutData)
             if okFlag {
-                let signal = trailer["signal"]?.intValue.map { Int32($0) }
-                let rawExit = Int32(trailer["exit"]?.intValue ?? 0)
+                let rawSig = trailer["signal"]?.intValue.map { Int32(clamping: $0) }
+                let signal = rawSig.map { min(max($0, 1), 127) }
+                let rawExit = Int32(clamping: trailer["exit"]?.intValue ?? 0)
                 let effectiveExit: Int32
-                if let signal, signal > 0 {
+                if let signal, let origSig = rawSig, origSig > 0 {
                     effectiveExit = rawExit != 0 ? rawExit : (128 + signal)
                 } else {
                     effectiveExit = rawExit

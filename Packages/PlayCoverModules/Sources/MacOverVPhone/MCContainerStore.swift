@@ -61,19 +61,43 @@ public final class MCContainerStore: Sendable {
         storeDirectoryURL.appendingPathComponent("build-cache.json")
     }
 
+    private static func validateSafeStoreID(_ id: String, kind: String = "identifier") throws -> String {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              !trimmed.contains(".."),
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0") else {
+            throw MCRuntimeError.invalidArguments("Unsafe container store \(kind) '\(id)'.")
+        }
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+        guard trimmed.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            throw MCRuntimeError.invalidArguments("Invalid characters in store \(kind) '\(id)'.")
+        }
+        return trimmed
+    }
+
     private func ensurePrivateDirectory(_ directoryURL: URL) throws {
-        var st = stat()
-        if stat(directoryURL.path, &st) == 0 {
-            if (st.st_mode & S_IFMT) == S_IFDIR, (st.st_mode & 0o777) == 0o700 {
-                return
+        var lst = stat()
+        if lstat(directoryURL.path, &lst) == 0 {
+            guard (lst.st_mode & S_IFMT) == S_IFDIR else {
+                throw MCRuntimeError.invalidArguments("Store directory is not a directory: \(directoryURL.path)")
             }
         } else {
-            try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: directoryURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: 0o700)]
+            )
         }
-        try FileManager.default.setAttributes(
-            [.posixPermissions: NSNumber(value: 0o700)],
-            ofItemAtPath: directoryURL.path
-        )
+        let fd = Darwin.open(directoryURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+        }
+        defer { _ = Darwin.close(fd) }
+        _ = Darwin.fchmod(fd, mode_t(0o700))
     }
 
     private func reloadTableIfChanged<Value: Decodable>(
@@ -130,15 +154,19 @@ public final class MCContainerStore: Sendable {
             O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC,
             0o600
         )
+        guard lockFD >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         let lockOp = mutating ? LOCK_EX : LOCK_SH
-        if lockFD >= 0 {
-            while flock(lockFD, lockOp) != 0 && errno == EINTR {}
+        while flock(lockFD, lockOp) != 0 {
+            if errno == EINTR { continue }
+            let lockErr = errno
+            _ = Darwin.close(lockFD)
+            throw POSIXError(POSIXErrorCode(rawValue: lockErr) ?? .EIO)
         }
         defer {
-            if lockFD >= 0 {
-                _ = flock(lockFD, LOCK_UN)
-                _ = Darwin.close(lockFD)
-            }
+            _ = flock(lockFD, LOCK_UN)
+            _ = Darwin.close(lockFD)
         }
 
         return try stateLock.withLock { state in
@@ -405,6 +433,7 @@ public final class MCContainerStore: Sendable {
     }
 
     public func saveContainer(_ container: MCContainerRecord) throws {
+        _ = try Self.validateSafeStoreID(container.id, kind: "container ID")
         try withStoreTransaction(mutating: true) { snapshot in
             if let conflict = snapshot.containers.first(where: {
                 $0.name == container.name && $0.id != container.id
@@ -419,12 +448,30 @@ public final class MCContainerStore: Sendable {
         }
     }
 
-    public func deleteContainer(id: String) throws {
-        try withStoreTransaction(mutating: true) { snapshot in
-            snapshot.containers.removeAll { $0.id == id }
-            snapshot.containerApps.removeAll { $0.containerID == id }
+    @discardableResult
+    public func updateContainerIfStateMatches(
+        id: String,
+        expectedState: MCContainerState,
+        mutate: (inout MCContainerRecord) -> Void
+    ) throws -> MCContainerRecord? {
+        let safeID = try Self.validateSafeStoreID(id, kind: "container ID")
+        return try withStoreTransaction(mutating: true) { snapshot in
+            guard let index = snapshot.containers.firstIndex(where: { $0.id == safeID }),
+                  snapshot.containers[index].state == expectedState else {
+                return nil
+            }
+            mutate(&snapshot.containers[index])
+            return snapshot.containers[index]
         }
-        removeRuntimeToken(forContainerID: id)
+    }
+
+    public func deleteContainer(id: String) throws {
+        let safeID = try Self.validateSafeStoreID(id, kind: "container ID")
+        try withStoreTransaction(mutating: true) { snapshot in
+            snapshot.containers.removeAll { $0.id == safeID }
+            snapshot.containerApps.removeAll { $0.containerID == safeID }
+        }
+        removeRuntimeToken(forContainerID: safeID)
     }
 
     // MARK: - Installed Container Apps
@@ -544,15 +591,20 @@ public final class MCContainerStore: Sendable {
     // MARK: - Ephemeral Runtime Tokens (0600, never stored in containers.json)
 
     public func writeRuntimeToken(_ token: String, forContainerID id: String) throws {
+        let safeID = try Self.validateSafeStoreID(id, kind: "container ID")
         try ensurePrivateDirectory(runDirectoryURL)
-        let tokenURL = runDirectoryURL.appendingPathComponent("\(id).token")
+        let tokenURL = runDirectoryURL.appendingPathComponent("\(safeID).token")
         let data = Data(token.utf8)
         try writeAtomically(data, to: tokenURL, mode: 0o600)
     }
 
     public func readRuntimeToken(forContainerID id: String) -> String? {
-        let tokenURL = runDirectoryURL.appendingPathComponent("\(id).token")
-        guard let raw = try? String(contentsOf: tokenURL, encoding: .utf8) else {
+        guard let safeID = try? Self.validateSafeStoreID(id, kind: "container ID") else {
+            return nil
+        }
+        let tokenURL = runDirectoryURL.appendingPathComponent("\(safeID).token")
+        guard let rawData = try? POSIXFileIO.readRegularFileNoFollow(at: tokenURL, maxBytes: 16_384),
+              let raw = String(data: rawData, encoding: .utf8) else {
             return nil
         }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -560,7 +612,10 @@ public final class MCContainerStore: Sendable {
     }
 
     public func removeRuntimeToken(forContainerID id: String) {
-        let tokenURL = runDirectoryURL.appendingPathComponent("\(id).token")
+        guard let safeID = try? Self.validateSafeStoreID(id, kind: "container ID") else {
+            return
+        }
+        let tokenURL = runDirectoryURL.appendingPathComponent("\(safeID).token")
         try? FileManager.default.removeItem(at: tokenURL)
     }
 

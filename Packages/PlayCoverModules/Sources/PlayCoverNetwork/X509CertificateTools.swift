@@ -401,7 +401,7 @@ public enum X509CertificateGenerator {
 
     public static func generateRootCA(
         commonName: String,
-        organization: String = "MacOver",
+        organization: String = "Local Network",
         validDays: Int = 3650
     ) throws -> (certificateDER: Data, privateKeyDER: Data) {
         let key = P256.Signing.PrivateKey()
@@ -642,7 +642,7 @@ public final class X509LeafIssuer: @unchecked Sendable {
         let notAfter = rootNotAfter.map { min(desiredNotAfter, $0) } ?? desiredNotAfter
         let notBefore = min(now.addingTimeInterval(-300), notAfter)
 
-        let subject = ASN1DER.name(commonName: normalizedHost, organization: "MacOver MITM")
+        let subject = ASN1DER.name(commonName: normalizedHost, organization: "Local Network")
         let san = try ASN1DER.extensionEntry(
             oid: X509CertificateGenerator.oidSubjectAltName,
             critical: false,

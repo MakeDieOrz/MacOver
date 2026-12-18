@@ -136,7 +136,7 @@ public enum BodyExtractor {
             } else if sanitized.contains("?") && sanitized.contains("=") {
                 sanitized = HeaderRedactor.redactURL(sanitized, allowSensitiveHeaders: false)
             }
-            return redactInlineTokens(in: sanitized)
+            return HeaderRedactor.redactInlineTokens(in: sanitized)
         }
         return value
     }
@@ -153,7 +153,8 @@ public enum BodyExtractor {
             var line = String(rawLine)
             if line.contains("://") {
                 line = redactURLsInText(line)
-            } else if line.contains("=") {
+            }
+            if line.contains("=") {
                 line = HeaderRedactor.redactKeyValueDelimitedString(line, separator: "&")
             }
             if let colonIdx = line.firstIndex(of: ":") {
@@ -164,14 +165,18 @@ public enum BodyExtractor {
                     line = "\(line[..<colonIdx]): \(HeaderRedactor.redactedPlaceholder)"
                 }
             }
-            return redactInlineTokens(in: line)
+            return HeaderRedactor.redactInlineTokens(in: line)
         }
         return lines.joined(separator: "\n")
     }
 
+    private static let urlInTextRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>)\]]+"#
+    )
+
     private static func redactURLsInText(_ input: String) -> String {
         guard input.contains("://"),
-              let regex = try? NSRegularExpression(pattern: #"[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>)\]]+"#) else {
+              let regex = urlInTextRegex else {
             return input
         }
         let nsInput = input as NSString
@@ -184,25 +189,6 @@ public enum BodyExtractor {
             let rawURL = String(output[swiftRange])
             let safeURL = HeaderRedactor.redactURL(rawURL, allowSensitiveHeaders: false)
             output.replaceSubrange(swiftRange, with: safeURL)
-        }
-        return output
-    }
-
-    private static func redactInlineTokens(in line: String) -> String {
-        var output = line
-        let patterns = [
-            #"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"#,
-            #"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b"#
-        ]
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(output.startIndex..<output.endIndex, in: output)
-                output = regex.stringByReplacingMatches(
-                    in: output,
-                    range: range,
-                    withTemplate: HeaderRedactor.redactedPlaceholder
-                )
-            }
         }
         return output
     }

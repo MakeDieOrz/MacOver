@@ -310,9 +310,11 @@ public final class ZipArchiveReader: @unchecked Sendable {
     }
 
     public func readPartial(into buf: UnsafeMutablePointer<UInt8>, maxCount: Int, offset: UInt64) throws -> Int {
+        let (endU64, addOverflow) = offset.addingReportingOverflow(UInt64(maxCount))
         guard maxCount >= 0,
+              !addOverflow,
               let baseOff = Int64(exactly: offset),
-              let endOff = Int64(exactly: offset + UInt64(maxCount)),
+              let endOff = Int64(exactly: endU64),
               endOff >= baseOff else {
             throw ZipArchiveError.invalidArchive("ZIP read offset overflow.")
         }

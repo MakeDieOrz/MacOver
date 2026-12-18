@@ -1636,16 +1636,32 @@ static const pt_index_vec_t *pt_regex_host_map_get(const pt_regex_host_map_t *m,
     return NULL;
 }
 
-static void pt_regex_vec_push_anchored(pt_regex_vec_t *v, void *compiled, int32_t raw_index,
-                                       pt_net_rule_action_t action, const char *authority_host) {
+static bool pt_regex_vec_push_anchored(pt_regex_vec_t *v, void *compiled, int32_t raw_index,
+                                       pt_net_rule_action_t action, const char *authority_host,
+                                       const pt_net_regex_ops_t *ops) {
     if (compiled == NULL) {
-        return;
+        return false;
     }
     if (v->count == v->cap) {
+        if (v->cap > (SIZE_MAX / 2U)) {
+            if (ops != NULL && ops->release != NULL) {
+                ops->release(compiled, ops->ctx);
+            }
+            return false;
+        }
         size_t new_cap = (v->cap == 0) ? 16U : (v->cap * 2U);
+        if (new_cap > SIZE_MAX / sizeof(pt_regex_entry_t)) {
+            if (ops != NULL && ops->release != NULL) {
+                ops->release(compiled, ops->ctx);
+            }
+            return false;
+        }
         pt_regex_entry_t *grown = (pt_regex_entry_t *)realloc(v->items, new_cap * sizeof(pt_regex_entry_t));
         if (grown == NULL) {
-            return;
+            if (ops != NULL && ops->release != NULL) {
+                ops->release(compiled, ops->ctx);
+            }
+            return false;
         }
         v->items = grown;
         v->cap = new_cap;
@@ -1677,10 +1693,12 @@ static void pt_regex_vec_push_anchored(pt_regex_vec_t *v, void *compiled, int32_
     if (!indexed) {
         pt_index_vec_push(&v->unanchored, item_idx);
     }
+    return true;
 }
 
-static void pt_regex_vec_push(pt_regex_vec_t *v, void *compiled, int32_t raw_index, pt_net_rule_action_t action) {
-    pt_regex_vec_push_anchored(v, compiled, raw_index, action, NULL);
+static bool pt_regex_vec_push(pt_regex_vec_t *v, void *compiled, int32_t raw_index, pt_net_rule_action_t action,
+                              const pt_net_regex_ops_t *ops) {
+    return pt_regex_vec_push_anchored(v, compiled, raw_index, action, NULL, ops);
 }
 
 static void pt_regex_vec_destroy(pt_regex_vec_t *v, const pt_net_regex_ops_t *ops) {
@@ -1910,7 +1928,10 @@ static void pt_route_regex_rule(pt_net_rule_set_t *set, const pt_parsed_action_t
     }
     pt_net_rule_action_t act = PT_NET_ACTION_PASS;
     pt_rule_group_t *g = pt_select_rule_group(set, pact, &act);
-    pt_regex_vec_push_anchored(&g->regexes, compiled_re, raw_idx, act, regex_anchor_host_opt);
+    const pt_net_regex_ops_t *ops = set->has_regex_ops ? &set->regex_ops : NULL;
+    if (!pt_regex_vec_push_anchored(&g->regexes, compiled_re, raw_idx, act, regex_anchor_host_opt, ops)) {
+        return;
+    }
 
     if (bucket_host_opt != NULL) {
         if (pact->sets_mitm) {
@@ -1940,13 +1961,14 @@ static void pt_route_regex_rule(pt_net_rule_set_t *set, const pt_parsed_action_t
         void *host_re =
             pt_build_dns_exempt_regex(pattern_for_dns, set->has_regex_ops ? &set->regex_ops : NULL, &dummy_hostless);
         if (host_re != NULL) {
-            pt_regex_vec_push(&g->host_regexes, host_re, raw_idx, act);
+            (void)pt_regex_vec_push(&g->host_regexes, host_re, raw_idx, act, ops);
         }
     } else if (pact->is_allow && pattern_for_dns != NULL) {
         void *host_re = pt_build_dns_exempt_regex(pattern_for_dns, set->has_regex_ops ? &set->regex_ops : NULL,
                                                   &set->has_hostless_allow);
         if (host_re != NULL) {
-            pt_regex_vec_push(&set->groups[PT_GROUP_DNS_EXEMPT].regexes, host_re, raw_idx, PT_NET_ACTION_ALLOW);
+            (void)pt_regex_vec_push(&set->groups[PT_GROUP_DNS_EXEMPT].regexes, host_re, raw_idx, PT_NET_ACTION_ALLOW,
+                                    ops);
         }
     }
 }

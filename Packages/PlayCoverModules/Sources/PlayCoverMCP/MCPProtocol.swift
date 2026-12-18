@@ -237,7 +237,8 @@ public enum MCPStdioFramer {
     }
 
     private static func trimLeadingNewlines(_ buffer: inout Data) {
-        while let first = buffer.first, first == 0x0A || first == 0x0D {
+        while let first = buffer.first,
+              first == 0x0A || first == 0x0D || first == 0x20 || first == 0x09 {
             buffer.removeFirst()
         }
     }
@@ -262,8 +263,11 @@ public enum MCPStdioFramer {
 
         let separatorCRLF = Data("\r\n\r\n".utf8)
         let separatorLF = Data("\n\n".utf8)
-        let crlfRange = buffer.range(of: separatorCRLF)
-        let lfRange = buffer.range(of: separatorLF)
+        let headerScanLimit = min(buffer.count, maxHeaderBytes + 4)
+        let headerScanEnd = buffer.index(buffer.startIndex, offsetBy: headerScanLimit)
+        let searchRange = buffer.startIndex..<headerScanEnd
+        let crlfRange = buffer.range(of: separatorCRLF, in: searchRange)
+        let lfRange = buffer.range(of: separatorLF, in: searchRange)
         let headerRange: Range<Data.Index>
         if let crlfRange, let lfRange {
             headerRange = crlfRange.lowerBound <= lfRange.lowerBound ? crlfRange : lfRange

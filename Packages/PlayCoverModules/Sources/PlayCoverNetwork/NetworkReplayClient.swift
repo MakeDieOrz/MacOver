@@ -153,7 +153,7 @@ private final class ReplayTrustDelegate: NSObject, URLSessionDataDelegate, @unch
             completionHandler(nil)
             return
         }
-        if blockLoopbackTargets && NetworkReplayClient.isBlockedTargetHost(newOrigin.host) {
+        if blockLoopbackTargets && NetworkReplayClient.isBlockedTargetHost(newOrigin.host, useCache: false) {
             blockedRedirectError.withLock {
                 $0 = "Blocked redirect to loopback/private target: \(newOrigin.host)"
             }
@@ -406,10 +406,10 @@ public enum NetworkReplayClient {
         return (cleanHost, cleanHost.lowercased(), LocalMITMProxyServer.isIPLiteral(cleanHost))
     }
 
-    public static func resolveHostAddressesSync(_ host: String) -> [String] {
+    public static func resolveHostAddressesSync(_ host: String, useCache: Bool = true) -> [String] {
         guard let target = resolutionTarget(for: host) else { return [] }
         if target.isLiteral { return [target.cleanHost] }
-        if let cached = lookupCachedDNS(for: target.cacheKey) { return cached }
+        if useCache, let cached = lookupCachedDNS(for: target.cacheKey) { return cached }
         let resolved = uncachedResolveHostAddressesSync(target.cleanHost)
         storeCachedDNS(resolved, for: target.cacheKey)
         return resolved
@@ -418,12 +418,13 @@ public enum NetworkReplayClient {
     /// Resolves host addresses off the Swift cooperative thread pool on a bounded queue with timeout.
     public static func resolveHostAddressesAsync(
         _ host: String,
-        timeoutSeconds: Double = 3.0
+        timeoutSeconds: Double = 3.0,
+        useCache: Bool = true
     ) async -> [String] {
         guard let target = resolutionTarget(for: host) else { return [] }
         if target.isLiteral { return [target.cleanHost] }
         let cacheKey = target.cacheKey
-        if let cached = lookupCachedDNS(for: cacheKey) { return cached }
+        if useCache, let cached = lookupCachedDNS(for: cacheKey) { return cached }
 
         let hostToResolve = target.cleanHost
         return await withCheckedContinuation { continuation in
@@ -442,7 +443,7 @@ public enum NetworkReplayClient {
             let timeout = max(0.25, timeoutSeconds)
             let (cachedHit, shouldEnqueue) = dnsState.withLock { state -> ([String]?, Bool) in
                 let now = ContinuousClock.now
-                if var entry = state.entries[cacheKey], entry.expiresAt > now {
+                if useCache, var entry = state.entries[cacheKey], entry.expiresAt > now {
                     state.tick &+= 1
                     entry.lastUsedTick = state.tick
                     state.entries[cacheKey] = entry
@@ -492,26 +493,26 @@ public enum NetworkReplayClient {
         }
     }
 
-    public static func isBlockedTargetHost(_ host: String) -> Bool {
+    public static func isBlockedTargetHost(_ host: String, useCache: Bool = false) -> Bool {
         if LocalMITMProxyServer.isBlockedSSRFTargetIP(host) {
             return true
         }
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty else { return true }
-        let addrs = resolveHostAddressesSync(cleanHost)
+        let addrs = resolveHostAddressesSync(cleanHost, useCache: useCache)
         guard !addrs.isEmpty else { return true }
         return addrs.contains {
             LocalMITMProxyServer.isBlockedSSRFTargetIP($0)
         }
     }
 
-    public static func isBlockedTargetHostAsync(_ host: String) async -> Bool {
+    public static func isBlockedTargetHostAsync(_ host: String, useCache: Bool = false) async -> Bool {
         if LocalMITMProxyServer.isBlockedSSRFTargetIP(host) {
             return true
         }
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty else { return true }
-        let addrs = await resolveHostAddressesAsync(cleanHost)
+        let addrs = await resolveHostAddressesAsync(cleanHost, useCache: useCache)
         guard !addrs.isEmpty else { return true }
         return addrs.contains { LocalMITMProxyServer.isBlockedSSRFTargetIP($0) }
     }
@@ -581,6 +582,8 @@ public enum NetworkReplayClient {
                 request.setValue(nil, forHTTPHeaderField: "Content-Encoding")
                 mergedHeaders = mergedHeaders.filter { $0.key.lowercased() != "content-encoding" }
             }
+        } else if stripOriginalSensitiveHeaders {
+            effectiveReqBody = nil
         } else {
             effectiveReqBody = entry.requestBody
         }

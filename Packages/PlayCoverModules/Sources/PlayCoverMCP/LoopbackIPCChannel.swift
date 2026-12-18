@@ -478,17 +478,20 @@ public enum MCPFramedSocketIO {
 
     public static func readFrame(from fd: Int32, maxBytes: Int = maxFrameBytes) throws -> Data? {
         var lenBE: UInt32 = 0
-        let headerRead = withUnsafeMutableBytes(of: &lenBE) { rawBuf -> Int in
+        let headerRead = withUnsafeMutableBytes(of: &lenBE) { rawBuf -> ReadExactResult in
             readExact(fd: fd, base: rawBuf.baseAddress, count: rawBuf.count)
         }
-        if headerRead == 0 {
+        if headerRead.bytesRead == 0 && !headerRead.truncated {
             return nil
         }
-        if headerRead < 0 {
-            if errno == EAGAIN || errno == EWOULDBLOCK {
+        if headerRead.truncated {
+            throw MCPSocketError.socketFailed("Unexpected EOF reading frame header")
+        }
+        if headerRead.bytesRead < 0 {
+            if headerRead.errCode == EAGAIN || headerRead.errCode == EWOULDBLOCK {
                 throw MCPSocketError.timeout
             }
-            throw MCPSocketError.socketFailed(String(cString: strerror(errno)))
+            throw MCPSocketError.socketFailed(String(cString: strerror(headerRead.errCode)))
         }
         let effectiveCap = max(1, min(maxBytes, maxFrameBytes))
         let length = Int(UInt32(bigEndian: lenBE))
@@ -498,11 +501,11 @@ public enum MCPFramedSocketIO {
 
         if length <= 1_048_576 {
             var payload = Data(count: length)
-            let bodyRead = payload.withUnsafeMutableBytes { rawBuf -> Int in
+            let bodyRead = payload.withUnsafeMutableBytes { rawBuf -> ReadExactResult in
                 readExact(fd: fd, base: rawBuf.baseAddress, count: length)
             }
-            if bodyRead != length {
-                if bodyRead < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if bodyRead.bytesRead != length {
+                if bodyRead.bytesRead < 0 && (bodyRead.errCode == EAGAIN || bodyRead.errCode == EWOULDBLOCK) {
                     throw MCPSocketError.timeout
                 }
                 throw MCPSocketError.protocolError("Truncated frame payload")
@@ -517,11 +520,11 @@ public enum MCPFramedSocketIO {
         var remaining = length
         while remaining > 0 {
             let toRead = min(remaining, scratch.count)
-            let bodyRead = scratch.withUnsafeMutableBytes { rawBuf -> Int in
+            let bodyRead = scratch.withUnsafeMutableBytes { rawBuf -> ReadExactResult in
                 readExact(fd: fd, base: rawBuf.baseAddress, count: toRead)
             }
-            if bodyRead != toRead {
-                if bodyRead < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if bodyRead.bytesRead != toRead {
+                if bodyRead.bytesRead < 0 && (bodyRead.errCode == EAGAIN || bodyRead.errCode == EWOULDBLOCK) {
                     throw MCPSocketError.timeout
                 }
                 throw MCPSocketError.protocolError("Truncated frame payload")
@@ -537,6 +540,7 @@ public enum MCPFramedSocketIO {
         guard fd >= 0 else {
             throw MCPSocketError.socketFailed(String(cString: strerror(errno)))
         }
+        _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
         var yes: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
@@ -583,6 +587,7 @@ public enum MCPFramedSocketIO {
         guard fd >= 0 else {
             throw MCPSocketError.socketFailed(String(cString: strerror(errno)))
         }
+        _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
         configureSocket(fd, timeoutSeconds: timeoutSeconds)
 
         var addr = sockaddr_in()
@@ -604,21 +609,30 @@ public enum MCPFramedSocketIO {
         return fd
     }
 
-    private static func readExact(fd: Int32, base: UnsafeMutableRawPointer?, count: Int) -> Int {
-        guard count > 0, let base else { return 0 }
+    private struct ReadExactResult {
+        let bytesRead: Int
+        let errCode: Int32
+        let truncated: Bool
+    }
+
+    private static func readExact(fd: Int32, base: UnsafeMutableRawPointer?, count: Int) -> ReadExactResult {
+        guard count > 0, let base else {
+            return ReadExactResult(bytesRead: 0, errCode: 0, truncated: false)
+        }
         var total = 0
         while total < count {
             let n = Darwin.read(fd, base.advanced(by: total), count - total)
             if n == 0 {
-                return total == 0 ? 0 : -1
+                return ReadExactResult(bytesRead: total, errCode: 0, truncated: total > 0)
             }
             if n < 0 {
-                if errno == EINTR { continue }
-                return -1
+                let err = errno
+                if err == EINTR { continue }
+                return ReadExactResult(bytesRead: -1, errCode: err, truncated: false)
             }
             total += n
         }
-        return total
+        return ReadExactResult(bytesRead: total, errCode: 0, truncated: false)
     }
 }
 
@@ -665,6 +679,7 @@ private enum LoopbackAcceptSupport {
                 if errno == EINTR { continue }
                 break
             }
+            _ = Darwin.fcntl(clientFD, F_SETFD, FD_CLOEXEC)
             guard admit(clientFD, Date()) else {
                 Darwin.close(clientFD)
                 continue
@@ -730,6 +745,10 @@ public final class MCPLoopbackServer: Sendable {
 
     public init(handler: @escaping ToolHandler) {
         self.handler = handler
+    }
+
+    deinit {
+        stop()
     }
 
     public func start() throws -> (port: UInt16, token: String) {
@@ -917,6 +936,7 @@ public final class MCPPersistentLoopbackClient: Sendable {
     }
 
     private let ioLock = Mutex<CachedConnection?>(nil)
+    private let activeFD = Mutex<Int32>(-1)
     private static let aliveTTLNs: UInt64 = 1_000_000_000
 
     public init() {}
@@ -926,6 +946,14 @@ public final class MCPPersistentLoopbackClient: Sendable {
     }
 
     public func close() {
+        let interruptFD = activeFD.withLock { current -> Int32 in
+            let fd = current
+            current = -1
+            return fd
+        }
+        if interruptFD >= 0 {
+            Darwin.shutdown(interruptFD, SHUT_RDWR)
+        }
         let old = ioLock.withLock { state -> Int32 in
             let fd = state?.fd ?? -1
             state = nil
@@ -955,6 +983,7 @@ public final class MCPPersistentLoopbackClient: Sendable {
             if canReuse, var existing = state, Self.isSocketAliveForReuse(existing.fd) {
                 if nowNs &- existing.lastVerifiedAliveNs > Self.aliveTTLNs {
                     guard session.isHostProcessAlive else {
+                        activeFD.withLock { if $0 == existing.fd { $0 = -1 } }
                         Darwin.close(existing.fd)
                         state = nil
                         throw MCPSocketError.connectFailed(
@@ -968,6 +997,7 @@ public final class MCPPersistentLoopbackClient: Sendable {
                     existing.lastTimeoutSeconds = timeoutSeconds
                 }
                 state = existing
+                activeFD.withLock { $0 = existing.fd }
                 let allowRetry = Self.isIdempotentToolCall(toolName: toolName, arguments: arguments)
                 do {
                     return try Self.performExchange(
@@ -976,14 +1006,17 @@ public final class MCPPersistentLoopbackClient: Sendable {
                         allowRetryOnDisconnect: allowRetry
                     )
                 } catch ReusedExchangeError.disconnectedBeforeReply {
+                    activeFD.withLock { if $0 == existing.fd { $0 = -1 } }
                     Darwin.close(existing.fd)
                     state = nil
                 } catch {
+                    activeFD.withLock { if $0 == existing.fd { $0 = -1 } }
                     Darwin.close(existing.fd)
                     state = nil
                     throw error
                 }
             } else if let stale = state, stale.fd >= 0 {
+                activeFD.withLock { if $0 == stale.fd { $0 = -1 } }
                 Darwin.close(stale.fd)
                 state = nil
             }
@@ -1001,9 +1034,11 @@ public final class MCPPersistentLoopbackClient: Sendable {
                 lastTimeoutSeconds: timeoutSeconds
             )
             state = conn
+            activeFD.withLock { $0 = fd }
             do {
                 return try Self.performExchange(fd: fd, reqData: reqData, allowRetryOnDisconnect: false)
             } catch {
+                activeFD.withLock { if $0 == fd { $0 = -1 } }
                 Darwin.close(fd)
                 state = nil
                 throw error
@@ -1384,6 +1419,10 @@ public final class MCPBridgeHub: Sendable {
                 )
             }
         }
+    }
+
+    deinit {
+        stop()
     }
 
     public static func defaultValidatePeerProcess(

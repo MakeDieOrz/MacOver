@@ -50,6 +50,42 @@ public class Shell {
         }
     }
 
+    private static let baselineSafeEnvKeys: Set<String> = [
+        "HOME", "USER", "LOGNAME", "TMPDIR", "PATH",
+        "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SHELL",
+        "XPC_FLAGS", "XPC_SERVICE_NAME", "__CF_USER_TEXT_ENCODING"
+    ]
+
+    private static let proxySafeEnvKeys: Set<String> = [
+        "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+        "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE"
+    ]
+
+    public static func sanitizedBaseEnvironment(
+        from source: [String: String] = ProcessInfo.processInfo.environment,
+        preserveProxy: Bool = false
+    ) -> [String: String] {
+        var result: [String: String] = [:]
+        for (key, value) in source {
+            if baselineSafeEnvKeys.contains(key)
+                || (preserveProxy && proxySafeEnvKeys.contains(key)) {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
+    private static func isSensitiveEnvKey(_ key: String) -> Bool {
+        let upperKey = key.uppercased()
+        return upperKey == "MACOVER_AUTOMATION_TOKEN"
+            || upperKey.contains("TOKEN")
+            || upperKey.contains("SECRET")
+            || upperKey.contains("KEY")
+            || upperKey.contains("PASS")
+            || upperKey.contains("CREDENTIAL")
+    }
+
     public static func runBounded(
         executableURL: URL,
         arguments: [String],
@@ -68,11 +104,9 @@ public class Shell {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
-        if !environment.isEmpty {
-            var merged = ProcessInfo.processInfo.environment
-            for (k, v) in environment { merged[k] = v }
-            process.environment = merged
-        }
+        var merged = sanitizedBaseEnvironment()
+        for (k, v) in environment { merged[k] = v }
+        process.environment = merged
         struct ExecState {
             var resumed = false, launched = false, terminated = false, timedOut = false, cancelled = false
         }
@@ -229,6 +263,8 @@ public class Shell {
         struct StreamState {
             var lineBuffer = Data()
             var collectedLines: [String] = []
+            var collectedBytes: Int = 0
+            var truncatedNoticeAdded = false
             var pipeClosed = false
             var processTerminated = false
             var terminationStatus: Int32 = -1
@@ -237,12 +273,31 @@ public class Shell {
             var launched = false
             var continuation: CheckedContinuation<(exitCode: Int32, output: String), Error>?
         }
+        let maxCollectedBytes = 4 * 1024 * 1024
         let stateMutex = Mutex(StreamState())
+
+        @Sendable
+        func appendCollected(_ line: String, into state: inout StreamState) {
+            guard !state.truncatedNoticeAdded else { return }
+            let byteCount = line.utf8.count + (state.collectedLines.isEmpty ? 0 : 1)
+            if state.collectedBytes + byteCount > maxCollectedBytes {
+                state.truncatedNoticeAdded = true
+                state.collectedLines.append("[output truncated at 4 MiB]")
+                return
+            }
+            state.collectedLines.append(line)
+            state.collectedBytes += byteCount
+        }
 
         @Sendable
         func emitCompletedLines(from data: Data, flushRemainder: Bool) {
             let lines = stateMutex.withLock { state -> [String] in
-                if !data.isEmpty { state.lineBuffer.append(data) }
+                if !data.isEmpty {
+                    let remainingCap = max(0, maxCollectedBytes - state.lineBuffer.count)
+                    if remainingCap > 0 {
+                        state.lineBuffer.append(data.prefix(remainingCap))
+                    }
+                }
                 var out: [String] = []
                 while let nl = state.lineBuffer.firstIndex(of: 0x0A) {
                     var slice = Data(state.lineBuffer[..<nl])
@@ -250,7 +305,7 @@ public class Shell {
                     state.lineBuffer.removeSubrange(...nl)
                     if let decoded = String(data: slice, encoding: .utf8) {
                         out.append(decoded)
-                        state.collectedLines.append(decoded)
+                        appendCollected(decoded, into: &state)
                     }
                 }
                 if flushRemainder && !state.lineBuffer.isEmpty {
@@ -259,7 +314,7 @@ public class Shell {
                     state.lineBuffer.removeAll()
                     if let decoded = String(data: rem, encoding: .utf8) {
                         out.append(decoded)
-                        state.collectedLines.append(decoded)
+                        appendCollected(decoded, into: &state)
                     }
                 }
                 return out
@@ -422,13 +477,12 @@ public class Shell {
 
         process.executableURL = URL(fileURLWithPath: binary)
         process.arguments = args
-        if !environment.isEmpty {
-            var merged = ProcessInfo.processInfo.environment
-            for (key, value) in environment {
-                merged[key] = value
-            }
-            process.environment = merged
+        process.standardInput = FileHandle.nullDevice
+        var merged = sanitizedBaseEnvironment()
+        for (key, value) in environment {
+            merged[key] = value
         }
+        process.environment = merged
         process.standardOutput = pipe
         process.standardError = pipe
 
@@ -756,14 +810,18 @@ public class Shell {
                     (di.export_off, di.export_size)
                 ]
                 for (off, sz) in pairs where sz > 0 {
-                    maxLinkeditUsedEnd = max(maxLinkeditUsedEnd, Int(off) + Int(sz))
+                    let (pairEnd, pairOverflow) = UInt64(off).addingReportingOverflow(UInt64(sz))
+                    guard !pairOverflow, pairEnd <= UInt64(Int.max) else { return nil }
+                    maxLinkeditUsedEnd = max(maxLinkeditUsedEnd, Int(pairEnd))
                 }
             }
             offset += Int(lc.cmdsize)
         }
 
+        let (linkeditEnd, linkeditOverflow) = linkeditFileoff.addingReportingOverflow(linkeditFilesize)
         guard textSegFound, linkeditCmdOff >= 0,
-              linkeditFileoff + linkeditFilesize == UInt64(dataCount) else {
+              !linkeditOverflow,
+              linkeditEnd == UInt64(dataCount) else {
             return nil
         }
         if existingCSOff >= 0 {
@@ -986,7 +1044,7 @@ public class Shell {
                 _ = Darwin.unlink(tempPath)
             }
         }
-        guard Darwin.clonefile(url.path, tempPath, 0) == 0 else {
+        guard Darwin.clonefile(url.path, tempPath, UInt32(CLONE_NOFOLLOW)) == 0 else {
             return false
         }
         let tempFD = Darwin.open(tempPath, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
@@ -1425,10 +1483,7 @@ public class Shell {
         }
         var assignments: [String] = []
         for key in environment.keys.sorted() {
-            let upperKey = key.uppercased()
-            if upperKey == "MACOVER_AUTOMATION_TOKEN"
-                || upperKey.contains("TOKEN")
-                || upperKey.contains("SECRET") {
+            if isSensitiveEnvKey(key) {
                 continue
             }
             guard isValidEnvKey(key), let value = environment[key], !containsControlCharacters(value) else {
@@ -1459,6 +1514,12 @@ public class Shell {
         """
     }
 
+    public static func sanitizedLLDBEnvironment(_ environment: [String: String]) -> [String: String] {
+        environment.filter { key, value in
+            isValidEnvKey(key) && !containsControlCharacters(value)
+        }
+    }
+
     public static func lldb(
         _ url: URL,
         withTerminalWindow: Bool = false,
@@ -1468,9 +1529,7 @@ public class Shell {
         guard !url.path.isEmpty, !containsControlCharacters(url.path) else {
             throw PlayCoverError.appCorrupted
         }
-        let sanitizedEnv = environment.filter { key, value in
-            isValidEnvKey(key) && !containsControlCharacters(value)
-        }
+        let sanitizedEnv = sanitizedLLDBEnvironment(environment)
         let osascript = withTerminalWindow
             ? try buildLLDBAppleScript(for: url, environment: sanitizedEnv)
             : nil

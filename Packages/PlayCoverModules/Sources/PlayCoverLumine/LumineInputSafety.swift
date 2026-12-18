@@ -119,9 +119,18 @@ public protocol LumineInputExecutor: Sendable {
 }
 
 public final class LumineSafetyGuard: @unchecked Sendable {
-    public private(set) var currentDesiredMode: LumineControlMode = .cameraRotate
-    public private(set) var virtualCursorNormX: Double = 0.5
-    public private(set) var virtualCursorNormY: Double = 0.5
+    private var storedCurrentDesiredMode: LumineControlMode = .cameraRotate
+    private var storedVirtualCursorNormX: Double = 0.5
+    private var storedVirtualCursorNormY: Double = 0.5
+    public var currentDesiredMode: LumineControlMode {
+        lock.withLock { storedCurrentDesiredMode }
+    }
+    public var virtualCursorNormX: Double {
+        lock.withLock { storedVirtualCursorNormX }
+    }
+    public var virtualCursorNormY: Double {
+        lock.withLock { storedVirtualCursorNormY }
+    }
     private var altHeldPreviousSlice = false
     private let cameraScale: Float
     private let lock = NSLock()
@@ -178,15 +187,15 @@ public final class LumineSafetyGuard: @unchecked Sendable {
     }()
 
     public init(initialMode: LumineControlMode = .cameraRotate, cameraScale: Float = 1.0) {
-        self.currentDesiredMode = initialMode
+        self.storedCurrentDesiredMode = initialMode
         self.cameraScale = cameraScale > 0 ? cameraScale : 1.0
     }
 
     public func reset() {
         lock.withLock {
-            currentDesiredMode = .cameraRotate
-            virtualCursorNormX = 0.5
-            virtualCursorNormY = 0.5
+            storedCurrentDesiredMode = .cameraRotate
+            storedVirtualCursorNormX = 0.5
+            storedVirtualCursorNormY = 0.5
             altHeldPreviousSlice = false
         }
     }
@@ -263,36 +272,42 @@ public final class LumineSafetyGuard: @unchecked Sendable {
 
                 if hasStandaloneAlt {
                     if !altHeldPreviousSlice {
-                        currentDesiredMode = .arbitraryClick
-                        virtualCursorNormX = 0.5
-                        virtualCursorNormY = 0.5
+                        storedCurrentDesiredMode = .arbitraryClick
+                        storedVirtualCursorNormX = 0.5
+                        storedVirtualCursorNormY = 0.5
                     }
                     altHeldPreviousSlice = true
                 } else {
                     if altHeldPreviousSlice {
-                        currentDesiredMode = .cameraRotate
+                        storedCurrentDesiredMode = .cameraRotate
                     }
                     altHeldPreviousSlice = false
                 }
 
-                let isCursorMode = (currentDesiredMode == .arbitraryClick)
+                let isCursorMode = (storedCurrentDesiredMode == .arbitraryClick)
                 if isCursorMode {
                     let refW = max(1.0, Double(cursorReferenceSize.width))
                     let refH = max(1.0, Double(cursorReferenceSize.height))
-                    virtualCursorNormX = min(max(virtualCursorNormX + Double(perSliceDX) / refW, 0.0), 1.0)
-                    virtualCursorNormY = min(max(virtualCursorNormY + Double(perSliceDY) / refH, 0.0), 1.0)
+                    storedVirtualCursorNormX = min(
+                        max(storedVirtualCursorNormX + Double(perSliceDX) / refW, 0.0),
+                        1.0
+                    )
+                    storedVirtualCursorNormY = min(
+                        max(storedVirtualCursorNormY + Double(perSliceDY) / refH, 0.0),
+                        1.0
+                    )
                 }
 
                 let isLastSlice = (index == turn.slices.count - 1)
                 let slice = LuminePreparedSlice(
-                    desiredMode: currentDesiredMode,
+                    desiredMode: storedCurrentDesiredMode,
                     keyCodes: keyCodes,
                     mouseButtons: mouseButtons,
                     dx: isCursorMode ? 0 : perSliceDX,
                     dy: isCursorMode ? 0 : perSliceDY,
                     wheel: perSliceWheel,
-                    cursorNormX: Float(virtualCursorNormX),
-                    cursorNormY: Float(virtualCursorNormY),
+                    cursorNormX: Float(storedVirtualCursorNormX),
+                    cursorNormY: Float(storedVirtualCursorNormY),
                     hasCursorPos: isCursorMode,
                     linearCamera: !isCursorMode,
                     endCameraSwipe: !isCursorMode && isLastSlice && turn.dx == 0 && turn.dy == 0,
@@ -553,10 +568,9 @@ public final class LuminePipelinedSlicePlayer: @unchecked Sendable {
                 if let prev {
                     await prev.value
                 }
-                if let self {
-                    let valid = self.stateLock.withLock { self.generation == expectedGeneration }
-                    guard valid, !checkAbort || !self.shouldAbort() else { return }
-                }
+                guard let self else { return }
+                let valid = self.stateLock.withLock { self.generation == expectedGeneration }
+                guard valid, !checkAbort || !self.shouldAbort() else { return }
                 await work(exec)
             }
             pendingAsyncTail = created

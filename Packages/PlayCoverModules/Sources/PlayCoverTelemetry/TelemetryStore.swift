@@ -110,7 +110,8 @@ public final class TelemetryStore {
         for snap in active {
             if let tier0 = snap.tier0 {
                 cpuSum += tier0.cpuPercent
-                memSum += tier0.physFootprintBytes
+                memSum = memSum.addingReportingOverflow(tier0.physFootprintBytes).overflow
+                    ? .max : memSum + tier0.physFootprintBytes
                 threads += tier0.threadCount
             }
             if let tier1 = snap.tier1, tier1.presentedFps > 0 {
@@ -118,10 +119,13 @@ public final class TelemetryStore {
                 fpsCount += 1
             }
             if let net = snap.network {
-                rxRate += net.rxBytesPerSec
-                txRate += net.txBytesPerSec
+                rxRate = rxRate.addingReportingOverflow(net.rxBytesPerSec).overflow
+                    ? .max : rxRate + net.rxBytesPerSec
+                txRate = txRate.addingReportingOverflow(net.txBytesPerSec).overflow
+                    ? .max : txRate + net.txBytesPerSec
             }
-            shieldSum += snap.totalShieldHits
+            shieldSum = shieldSum.addingReportingOverflow(snap.totalShieldHits).overflow
+                ? .max : shieldSum + snap.totalShieldHits
         }
 
         let avgFPS = fpsCount > 0 ? fpsSum / Double(fpsCount) : 0

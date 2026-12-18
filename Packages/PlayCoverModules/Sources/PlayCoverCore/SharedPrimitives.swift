@@ -136,6 +136,7 @@ public enum POSIXFileIO {
         guard fd >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
         var noSigPipe: Int32 = 1
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         if let timeoutSeconds {
@@ -660,6 +661,7 @@ public enum HostIPClassifier {
         case linkLocal
         case privateLAN
         case cgnat
+        case multicastReserved
         case publicRoute
     }
 
@@ -691,8 +693,28 @@ public enum HostIPClassifier {
         if Darwin.inet_pton(AF_INET6, host, &ipv6) == 1 {
             let bytes = withUnsafeBytes(of: &ipv6) { Array($0) }
             guard bytes.count == 16 else { return nil }
+            if bytes[0] == 0xFF { return .multicastReserved }
             if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return .linkLocal }
             if (bytes[0] & 0xFE) == 0xFC { return .privateLAN }
+            if bytes[0] == 0x20 && bytes[1] == 0x02 {
+                // 6to4 (2002::/16): inspect embedded IPv4 unless treating all 6to4 as reserved.
+                let embedded = (UInt32(bytes[2]) << 24)
+                    | (UInt32(bytes[3]) << 16)
+                    | (UInt32(bytes[4]) << 8)
+                    | UInt32(bytes[5])
+                let inner = classifyIPv4(embedded)
+                return inner == .publicRoute ? .multicastReserved : inner
+            }
+            let isWellKnownNAT64 = bytes[0] == 0x00 && bytes[1] == 0x64
+                && bytes[2] == 0xFF && bytes[3] == 0x9B
+                && bytes[4..<12].allSatisfy { $0 == 0 }
+            let isLocalNAT64 = bytes[0] == 0x00 && bytes[1] == 0x64
+                && bytes[2] == 0xFF && bytes[3] == 0x9B
+                && bytes[4] == 0x00 && bytes[5] == 0x01
+            if isWellKnownNAT64 || isLocalNAT64 {
+                let inner = classifyIPv4(embeddedIPv4(bytes))
+                return inner == .publicRoute ? .multicastReserved : inner
+            }
             let first10Zero = bytes[0..<10].allSatisfy { $0 == 0 }
             let isCompat = first10Zero && bytes[10] == 0 && bytes[11] == 0
             let isMapped = first10Zero && bytes[10] == 0xFF && bytes[11] == 0xFF
@@ -719,6 +741,7 @@ public enum HostIPClassifier {
         let firstOctet = hostOrder >> 24
         if firstOctet == 127 { return .loopback }
         if firstOctet == 0 { return .unspecified }
+        if firstOctet >= 224 { return .multicastReserved }
         if (hostOrder & 0xFFFF_0000) == 0xA9FE_0000 { return .linkLocal }
         if firstOctet == 10 || (hostOrder & 0xFFF0_0000) == 0xAC10_0000 || (hostOrder & 0xFFFF_0000) == 0xC0A8_0000 {
             return .privateLAN

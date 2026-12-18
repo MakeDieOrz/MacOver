@@ -184,6 +184,7 @@ public enum SecureContainerFS {
             throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EACCES)
         }
         defer { _ = Darwin.closedir(stream) }
+        Darwin.rewinddir(stream)
 
         var names: [String] = []
         while let entry = Darwin.readdir(stream) {
@@ -350,7 +351,7 @@ public enum SecureContainerFS {
             do {
                 if preservedShells.contains(name) {
                     if fileType == S_IFDIR && st.st_dev == rootDevice {
-                        if let shellFD = try? openDirectoryNoFollow(parentFD: dataFD, name: name) {
+                        if let shellFD = try openDirectoryNoFollow(parentFD: dataFD, name: name) {
                             defer { _ = Darwin.close(shellFD) }
                             var shellStat = Darwin.stat()
                             if Darwin.fstat(shellFD, &shellStat) == 0,
@@ -365,10 +366,12 @@ public enum SecureContainerFS {
                         }
                     } else if fileType == S_IFLNK {
                         try removeEntry(inDirFD: dataFD, name: name, rootDevice: rootDevice)
+                    } else {
+                        throw SecureContainerFSError.symlinkOrNonDirectory(name)
                     }
                 } else if name == "Library" {
                     if fileType == S_IFDIR && st.st_dev == rootDevice {
-                        if let libFD = try? openDirectoryNoFollow(parentFD: dataFD, name: "Library") {
+                        if let libFD = try openDirectoryNoFollow(parentFD: dataFD, name: "Library") {
                             defer { _ = Darwin.close(libFD) }
                             var libStat = Darwin.stat()
                             if Darwin.fstat(libFD, &libStat) == 0,
@@ -382,6 +385,8 @@ public enum SecureContainerFS {
                         }
                     } else if fileType == S_IFLNK {
                         try removeEntry(inDirFD: dataFD, name: name, rootDevice: rootDevice)
+                    } else {
+                        throw SecureContainerFSError.symlinkOrNonDirectory(name)
                     }
                 } else {
                     try removeEntry(inDirFD: dataFD, name: name, rootDevice: rootDevice)
@@ -416,7 +421,7 @@ public enum SecureContainerFS {
             do {
                 if libShells.contains(libName) {
                     if fileType == S_IFDIR && libStat.st_dev == rootDevice {
-                        if let shellFD = try? openDirectoryNoFollow(parentFD: libFD, name: libName) {
+                        if let shellFD = try openDirectoryNoFollow(parentFD: libFD, name: libName) {
                             defer { _ = Darwin.close(shellFD) }
                             var openedStat = Darwin.stat()
                             if Darwin.fstat(shellFD, &openedStat) == 0,
@@ -431,6 +436,8 @@ public enum SecureContainerFS {
                         }
                     } else if fileType == S_IFLNK {
                         try removeEntry(inDirFD: libFD, name: libName, rootDevice: rootDevice)
+                    } else {
+                        throw SecureContainerFSError.symlinkOrNonDirectory(libName)
                     }
                 } else {
                     try removeEntry(inDirFD: libFD, name: libName, rootDevice: rootDevice)

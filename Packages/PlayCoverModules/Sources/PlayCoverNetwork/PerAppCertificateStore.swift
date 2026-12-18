@@ -315,11 +315,11 @@ public struct PerAppCertificateStore: Sendable {
         records.removeAll { $0.source == .generatedBuiltIn }
 
         let generated = try X509CertificateGenerator.generateRootCA(
-            commonName: "MacOver MITM CA (\(bundleID))"
+            commonName: "Local Network Root CA"
         )
         let record = try X509CertificateInspector.inspect(
             der: generated.certificateDER,
-            label: "MacOver MITM Root CA",
+            label: "Local Network Root CA",
             source: .generatedBuiltIn,
             enabled: true
         )

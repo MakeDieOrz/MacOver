@@ -311,7 +311,10 @@ public enum MCCoverfileParser {
 
     public static func resolveContextURL(relativePath: String, in contextDirectory: URL) throws -> URL {
         let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.hasPrefix("/") else {
+        guard !relativePath.contains("\0"),
+              !trimmed.contains("\0"),
+              !trimmed.isEmpty,
+              !trimmed.hasPrefix("/") else {
             throw MCRuntimeError.unsafeContextPath(relativePath)
         }
         let segments = trimmed.split(separator: "/", omittingEmptySubsequences: false)
