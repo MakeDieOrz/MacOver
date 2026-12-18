@@ -2525,9 +2525,25 @@ int main(void) {
     assert(pt_is_hidden_runtime_artifact_name_cstr(".pt_metallib_cache"));
     assert(pt_is_hidden_runtime_artifact_name_cstr(".pt_metallib_tmp_1234"));
     assert(pt_is_hidden_runtime_artifact_name_cstr("app.makedie.PlayTools"));
+    assert(pt_is_hidden_runtime_artifact_name_cstr(".com.apple.ubiquity.kvs.plist"));
+    assert(pt_is_hidden_runtime_artifact_name_cstr(".com.apple.ubiquity.kvs.customStore.plist"));
+    assert(!pt_is_hidden_runtime_artifact_name_cstr(".com.apple.ubiquity.kvs.customStore.txt"));
     assert(pt_path_has_hidden_runtime_artifact_cstr("/Library/Caches/app.makedie.PlayTools/.pt_metallib_cache/abc.bin"));
     assert(pt_path_has_hidden_runtime_artifact_cstr("/Library/Caches/.pt_metallib_cache/abc.bin"));
+    assert(pt_path_has_hidden_runtime_artifact_cstr("/Library/Preferences/.com.apple.ubiquity.kvs.customStore.plist"));
     assert(!pt_path_has_hidden_runtime_artifact_cstr("/Library/Caches/com.example.game/shaders.bin"));
+
+    /* N11 directory-scoped hiding: Documents/ and unrelated tmp artifacts must not be clobbered */
+    assert(!pt_path_has_hidden_runtime_artifact_cstr("/Documents/toucher.log"));
+    assert(!pt_path_has_hidden_runtime_artifact_cstr("/Documents/CoverUseBridge_probe.txt"));
+    assert(!pt_path_has_hidden_runtime_artifact_cstr("/Documents/PlayTools-user.log"));
+    assert(!pt_path_has_hidden_runtime_artifact_cstr("/tmp/CoverUseBridge_probe.txt"));
+    assert(!pt_path_has_hidden_runtime_artifact_cstr("/tmp/.com.apple.ubiquity.kvs.plist"));
+    assert(!pt_path_has_hidden_runtime_artifact_cstr("/tmp/pm_keymapping_state.plist"));
+    assert(pt_path_has_hidden_runtime_artifact_cstr("/Library/Application Support/pm_keymapping_state.plist"));
+    assert(pt_path_has_hidden_runtime_artifact_cstr("/tmp/PlayTools-com.example.app.log"));
+    assert(pt_path_has_hidden_runtime_artifact_cstr("/tmp/toucher.log"));
+    assert(pt_path_has_hidden_runtime_artifact_cstr("/Frameworks/CoverUseBridge.dylib"));
 
     printf("All compat104 unit tests passed.\n");
     return 0;

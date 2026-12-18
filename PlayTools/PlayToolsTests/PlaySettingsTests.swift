@@ -791,6 +791,47 @@ final class PlaySettingsTests {
     }
 
     @Test
+    func strictRuntimeTelemetryParityAndGracefulTerminationBridge() throws {
+        let hadBreadcrumbBefore = FileManager.default.fileExists(atPath: PTSafeMode.shared.breadcrumbURL.path)
+        _ = PTSafeMode.shared.evaluateAndBeginLaunch(environment: ["PLAYTOOLS_SAFE_MODE": "0"])
+        defer {
+            _ = PTSafeMode.shared.evaluateAndBeginLaunch(environment: ["PLAYTOOLS_SAFE_MODE": "0"])
+            if !hadBreadcrumbBefore {
+                PTSafeMode.shared.markGracefulTermination()
+            }
+        }
+
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .xml
+        let matrix: [(strict: Bool, enabled: Bool, allowStrict: Bool, expected: Bool)] = [
+            (false, true, false, true),
+            (false, false, true, false),
+            (true, true, false, false),
+            (true, true, true, true),
+            (true, false, true, false)
+        ]
+        for (idx, item) in matrix.enumerated() {
+            var data = AppSettingsData()
+            data.bundleIdentifier = "com.example.telemetry.\(idx)"
+            data.strictEmulationMode = item.strict
+            data.enableRuntimeTelemetry = item.enabled
+            data.allowStealthTelemetryInStrictMode = item.allowStrict
+            let plistURL = tempDir.appendingPathComponent("telemetry_\(idx).plist")
+            try encoder.encode(data).write(to: plistURL)
+            let settings = PlaySettings(
+                settingsURL: plistURL,
+                bundleIdentifier: data.bundleIdentifier,
+                hostAppleGPUFamilyOverride: 1008
+            )
+            #expect(settings.effectiveRuntimeTelemetry == item.expected)
+        }
+
+        #expect(FileManager.default.fileExists(atPath: PTSafeMode.shared.breadcrumbURL.path))
+        PlaySettings.markGracefulTermination()
+        #expect(!FileManager.default.fileExists(atPath: PTSafeMode.shared.breadcrumbURL.path))
+    }
+
+    @Test
     func safeModeTruthyEnvFlagsAndPostMortemBreadcrumbPrecedence() {
         let stateDir = tempDir.appendingPathComponent("SafeModeState", isDirectory: true)
         let safeMode = PTSafeMode(stateDirectory: stateDir, bundleIdentifier: "com.example.safemode")

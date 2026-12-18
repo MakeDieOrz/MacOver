@@ -709,7 +709,8 @@ int main(int argc, const char *argv[]) {
                     ((void (*)(id, SEL, id))objc_msgSend)(
                         svc, sel_registerName("generateKeyWithCompletionHandler:"), cb);
                     if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0) {
-                        appAttestGenKeyUnsupported = (gotNilKey && errCode == 1);
+                        NSInteger expectedCode = appAttestSupported ? 0 : 1;
+                        appAttestGenKeyUnsupported = (gotNilKey && errCode == expectedCode);
                     }
                 }
             }
@@ -9574,6 +9575,34 @@ int main(int argc, const char *argv[]) {
         }];
         dispatch_semaphore_wait(attSema, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
 
+        NSData *zero32 = [NSMutableData dataWithLength:32];
+        __block NSInteger appAttestAttestErrCode = -1;
+        dispatch_semaphore_t attSema2 = dispatch_semaphore_create(0);
+        [attSvc attestKey:@"fake-key" clientDataHash:zero32 completionHandler:^(NSData *attObj, NSError *error) {
+            (void)attObj;
+            appAttestAttestErrCode = error ? error.code : -1;
+            dispatch_semaphore_signal(attSema2);
+        }];
+        dispatch_semaphore_wait(attSema2, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        __block NSInteger appAttestAssertErrCode = -1;
+        dispatch_semaphore_t attSema3 = dispatch_semaphore_create(0);
+        [attSvc generateAssertion:@"fake-key" clientDataHash:zero32 completionHandler:^(NSData *assertObj, NSError *error) {
+            (void)assertObj;
+            appAttestAssertErrCode = error ? error.code : -1;
+            dispatch_semaphore_signal(attSema3);
+        }];
+        dispatch_semaphore_wait(attSema3, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+        __block NSInteger appAttestInvalidInputErrCode = -1;
+        dispatch_semaphore_t attSema4 = dispatch_semaphore_create(0);
+        [attSvc attestKey:@"" clientDataHash:[NSData data] completionHandler:^(NSData *attObj, NSError *error) {
+            (void)attObj;
+            appAttestInvalidInputErrCode = error ? error.code : -1;
+            dispatch_semaphore_signal(attSema4);
+        }];
+        dispatch_semaphore_wait(attSema4, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
         DCDevice *dcDev = [DCDevice currentDevice];
         BOOL dcSupported = dcDev.isSupported;
         __block NSInteger dcTokenErrCode = -1;
@@ -9664,6 +9693,9 @@ int main(int argc, const char *argv[]) {
             @"kcPKUpdateOK": @(kcPKUpdateOK),
             @"appAttestSupported": @(appAttestSupported),
             @"appAttestGenErrCode": @(appAttestGenErrCode),
+            @"appAttestAttestErrCode": @(appAttestAttestErrCode),
+            @"appAttestAssertErrCode": @(appAttestAssertErrCode),
+            @"appAttestInvalidInputErrCode": @(appAttestInvalidInputErrCode),
             @"dcSupported": @(dcSupported),
             @"dcTokenErrCode": @(dcTokenErrCode),
             @"skProdErrCode": @(skProdDel.errorCode),
@@ -9749,7 +9781,10 @@ int main(int argc, const char *argv[]) {
                 d.get("idfaUUID") == "00000000-0000-0000-0000-000000000000",
                 d.get("attStatus") == 2,
                 d.get("kcPKUpdateOK") is True,
-                d.get("appAttestGenErrCode") == 1,
+                d.get("appAttestGenErrCode") == (0 if d.get("appAttestSupported") else 1),
+                d.get("appAttestAttestErrCode") == (4 if d.get("appAttestSupported") else 1),
+                d.get("appAttestAssertErrCode") == (3 if d.get("appAttestSupported") else 1),
+                d.get("appAttestInvalidInputErrCode") == (2 if d.get("appAttestSupported") else 1),
                 d.get("dcSupported") is False,
                 d.get("dcTokenErrCode") == 1,
                 d.get("skProdErrCode") == 5,
@@ -9790,6 +9825,7 @@ int main(int argc, const char *argv[]) {
 #import <HealthKit/HealthKit.h>
 #import <Metal/Metal.h>
 #import <NetworkExtension/NetworkExtension.h>
+#import <Security/Security.h>
 #import <StoreKit/StoreKit.h>
 #import <UserNotifications/UserNotifications.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -10102,15 +10138,19 @@ int main(int argc, const char *argv[]) {
         NSString *libDir = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
         NSString *prefsDir = [libDir stringByAppendingPathComponent:@"Preferences"];
         NSString *kvsHiddenPath = [prefsDir stringByAppendingPathComponent:@".com.apple.ubiquity.kvs.plist"];
+        NSString *kvsMultiHiddenPath = [prefsDir stringByAppendingPathComponent:@".com.apple.ubiquity.kvs.customStore.plist"];
         struct stat stKvs;
         BOOL kvsFileHidden = (![[NSFileManager defaultManager] fileExistsAtPath:kvsHiddenPath] &&
                               stat(kvsHiddenPath.fileSystemRepresentation, &stKvs) != 0);
+        BOOL kvsMultiFileHidden = (![[NSFileManager defaultManager] fileExistsAtPath:kvsMultiHiddenPath] &&
+                                   stat(kvsMultiHiddenPath.fileSystemRepresentation, &stKvs) != 0);
         BOOL kvsReaddirClean = YES;
         DIR *pdir = opendir(prefsDir.fileSystemRepresentation);
         if (pdir != NULL) {
             struct dirent *de = NULL;
             while ((de = readdir(pdir)) != NULL) {
                 if (strcmp(de->d_name, ".com.apple.ubiquity.kvs.plist") == 0 ||
+                    strcmp(de->d_name, ".com.apple.ubiquity.kvs.customStore.plist") == 0 ||
                     strcmp(de->d_name, "PTCompatUbiquitousKVS.plist") == 0) {
                     kvsReaddirClean = NO;
                     break;
@@ -10648,6 +10688,166 @@ int main(int argc, const char *argv[]) {
                 }
             }
         }
+        BOOL customNotifDelivered = NO;
+        {
+            NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+            NSObject *customSender = [[NSObject alloc] init];
+            __block int deliveredCount = 0;
+            id obs1 = [nc addObserverForName:@"NSWindowProbeTest"
+                                      object:nil
+                                       queue:nil
+                                  usingBlock:^(NSNotification *note) {
+                (void)note;
+                deliveredCount++;
+            }];
+            id obs2 = [nc addObserverForName:@"NSWindowDidBecomeKeyNotification"
+                                      object:customSender
+                                       queue:nil
+                                  usingBlock:^(NSNotification *note) {
+                (void)note;
+                deliveredCount++;
+            }];
+            [nc postNotificationName:@"NSWindowProbeTest" object:nil];
+            [nc postNotificationName:@"NSWindowDidBecomeKeyNotification" object:customSender];
+            [nc removeObserver:obs1];
+            [nc removeObserver:obs2];
+            customNotifDelivered = (deliveredCount == 2);
+        }
+        BOOL mtlRegIDRangeOK = NO;
+        {
+            id<MTLDevice> mdev = MTLCreateSystemDefaultDevice();
+            uint64_t mrid = (mdev != nil) ? [mdev registryID] : 0ULL;
+            BOOL inRealisticRange = (mrid >= 0x100000180ULL && mrid < 0x100002000ULL);
+            BOOL iokitMatches = YES;
+            io_service_t agxSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
+            if (agxSvc != IO_OBJECT_NULL) {
+                uint64_t ioRid = 0ULL;
+                if (IORegistryEntryGetRegistryEntryID(agxSvc, &ioRid) == KERN_SUCCESS) {
+                    iokitMatches = (ioRid == mrid);
+                }
+                IOObjectRelease(agxSvc);
+            }
+            mtlRegIDRangeOK = (inRealisticRange && iokitMatches);
+        }
+        BOOL appDynamicClassOK = NO;
+        {
+            Class dynMacOver = objc_allocateClassPair([NSObject class], "MacOverSelfProbeClass", 0);
+            if (dynMacOver != Nil) {
+                objc_registerClassPair(dynMacOver);
+            }
+            Class dynPlayScreen = objc_allocateClassPair([NSObject class], "PlayScreenSelfProbe", 0);
+            if (dynPlayScreen != Nil) {
+                objc_registerClassPair(dynPlayScreen);
+            }
+            appDynamicClassOK = (dynMacOver != Nil && dynPlayScreen != Nil &&
+                                 NSClassFromString(@"MacOverSelfProbeClass") == dynMacOver &&
+                                 objc_getClass("MacOverSelfProbeClass") == dynMacOver &&
+                                 NSClassFromString(@"PlayScreenSelfProbe") == dynPlayScreen &&
+                                 objc_getClass("PlayScreenSelfProbe") == dynPlayScreen &&
+                                 NSClassFromString(@"PlaySettings") == Nil &&
+                                 NSClassFromString(@"NSWindow") == Nil);
+        }
+        BOOL userDefaultsSelfWriteOK = NO;
+        {
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            NSString *kFrame = @"NSWindow Frame SelfProbe";
+            NSString *kDev = @"WebKitDeveloperExtras";
+            [ud setObject:@"probe-frame" forKey:kFrame];
+            [ud setBool:YES forKey:kDev];
+            NSString *readFrame = [ud stringForKey:kFrame];
+            BOOL readDev = [ud boolForKey:kDev];
+            NSDictionary *rep = [ud dictionaryRepresentation];
+            BOOL inRep = ([[rep objectForKey:kFrame] isEqual:@"probe-frame"] &&
+                          [[rep objectForKey:kDev] isEqual:@YES]);
+            [ud removeObjectForKey:kFrame];
+            [ud removeObjectForKey:kDev];
+            BOOL removedClean = ([ud stringForKey:kFrame] == nil && ![ud boolForKey:kDev]);
+            userDefaultsSelfWriteOK = ([readFrame isEqualToString:@"probe-frame"] &&
+                                       readDev && inRep && removedClean);
+        }
+        BOOL cfPrefsSelfWriteOK = NO;
+        {
+            CFStringRef cfKey = CFSTR("NSWindow Frame CFProbe");
+            CFPreferencesSetAppValue(cfKey, CFSTR("cf-ok"), kCFPreferencesCurrentApplication);
+            CFPropertyListRef cfVal = CFPreferencesCopyAppValue(cfKey, kCFPreferencesCurrentApplication);
+            BOOL cfReadOK = (cfVal != NULL &&
+                             CFGetTypeID(cfVal) == CFStringGetTypeID() &&
+                             CFEqual(cfVal, CFSTR("cf-ok")));
+            if (cfVal != NULL) {
+                CFRelease(cfVal);
+            }
+            NSString *udCross = [[NSUserDefaults standardUserDefaults] stringForKey:@"NSWindow Frame CFProbe"];
+            BOOL crossOK = [udCross isEqualToString:@"cf-ok"];
+            CFPreferencesSetAppValue(cfKey, NULL, kCFPreferencesCurrentApplication);
+            CFPropertyListRef afterDel = CFPreferencesCopyAppValue(cfKey, kCFPreferencesCurrentApplication);
+            BOOL delOK = (afterDel == NULL);
+            if (afterDel != NULL) {
+                CFRelease(afterDel);
+            }
+            cfPrefsSelfWriteOK = (cfReadOK && crossOK && delOK);
+        }
+        BOOL documentsUserFileOK = NO;
+        {
+            NSString *docsDir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+            NSString *tmpDir = NSTemporaryDirectory();
+            NSString *docToucher = [docsDir stringByAppendingPathComponent:@"toucher.log"];
+            NSString *docBridge = [docsDir stringByAppendingPathComponent:@"CoverUseBridge_probe.txt"];
+            NSString *tmpBridge = [tmpDir stringByAppendingPathComponent:@"CoverUseBridge_probe.txt"];
+            [[NSFileManager defaultManager] createDirectoryAtPath:docsDir withIntermediateDirectories:YES attributes:nil error:nil];
+            [@"ok" writeToFile:docToucher atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            [@"ok" writeToFile:docBridge atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            [@"ok" writeToFile:tmpBridge atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            struct stat st1, st2, st3;
+            BOOL statsOK = (stat(docToucher.fileSystemRepresentation, &st1) == 0 &&
+                            stat(docBridge.fileSystemRepresentation, &st2) == 0 &&
+                            stat(tmpBridge.fileSystemRepresentation, &st3) == 0);
+            NSArray<NSString *> *docItems = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:docsDir error:nil];
+            BOOL fmOK = ([docItems containsObject:@"toucher.log"] &&
+                         [docItems containsObject:@"CoverUseBridge_probe.txt"]);
+            BOOL readdirOK = NO;
+            DIR *dd = opendir(docsDir.fileSystemRepresentation);
+            if (dd != NULL) {
+                BOOL seenT = NO, seenB = NO;
+                struct dirent *de = NULL;
+                while ((de = readdir(dd)) != NULL) {
+                    if (strcmp(de->d_name, "toucher.log") == 0) seenT = YES;
+                    if (strcmp(de->d_name, "CoverUseBridge_probe.txt") == 0) seenB = YES;
+                }
+                closedir(dd);
+                readdirOK = (seenT && seenB);
+            }
+            documentsUserFileOK = (statsOK && fmOK && readdirOK);
+        }
+        BOOL kernVersionNoSynthetic2114OK = NO;
+        {
+            char kver[512] = {0};
+            size_t klen = sizeof(kver);
+            if (sysctlbyname("kern.version", kver, &klen, NULL, 0) == 0) {
+                kernVersionNoSynthetic2114OK = (strstr(kver, "21:14:08") == NULL &&
+                                                strstr(kver, "RELEASE_ARM64_") != NULL);
+            }
+        }
+        BOOL embeddedFwSecInfoOK = NO;
+        {
+            BOOL dlsymHidden = (dlsym(RTLD_DEFAULT, "SecStaticCodeCreateWithPath") == NULL);
+            NSString *fwPath = [[[NSBundle mainBundle] bundlePath]
+                                stringByAppendingPathComponent:@"Frameworks/EmbeddedAux.framework"];
+            SecStaticCodeRef sc = NULL;
+            if (SecStaticCodeCreateWithPath((__bridge CFURLRef)[NSURL fileURLWithPath:fwPath], 0U, &sc) == 0 && sc != NULL) {
+                CFDictionaryRef sinfo = NULL;
+                if (SecCodeCopySigningInformation(sc, 2U, &sinfo) == 0 && sinfo != NULL) {
+                    id ident = [(__bridge NSDictionary *)sinfo objectForKey:@"identifier"];
+                    id req = [(__bridge NSDictionary *)sinfo objectForKey:@"requirements"];
+                    BOOL idOK = ([ident isKindOfClass:[NSString class]] &&
+                                 [ident isEqualToString:@"com.example.embeddedaux"]);
+                    BOOL reqOK = (req == nil || ![req isKindOfClass:[NSString class]] ||
+                                  [(NSString *)req rangeOfString:@"app.makedie.harness.v15hardening"].location == NSNotFound);
+                    embeddedFwSecInfoOK = (dlsymHidden && idOK && reqOK);
+                    CFRelease(sinfo);
+                }
+                CFRelease(sc);
+            }
+        }
 
         NSDictionary *out = @{
             @"nsBundleOK": @(nsBundleOK),
@@ -10659,6 +10859,15 @@ int main(int argc, const char *argv[]) {
             @"hkExecOK": @(hkExecOK),
             @"neTunnelOK": @(neTunnelOK),
             @"kvsStealthOK": @((BOOL)(kvsFileHidden && kvsReaddirClean)),
+            @"kvsMultiHidden": @((BOOL)(kvsMultiFileHidden && kvsReaddirClean)),
+            @"customNotifDelivered": @(customNotifDelivered),
+            @"mtlRegIDRangeOK": @(mtlRegIDRangeOK),
+            @"appDynamicClassOK": @(appDynamicClassOK),
+            @"userDefaultsSelfWriteOK": @(userDefaultsSelfWriteOK),
+            @"cfPrefsSelfWriteOK": @(cfPrefsSelfWriteOK),
+            @"documentsUserFileOK": @(documentsUserFileOK),
+            @"kernVersionNoSynthetic2114OK": @(kernVersionNoSynthetic2114OK),
+            @"embeddedFwSecInfoOK": @(embeddedFwSecInfoOK),
             @"suspendOK": @(suspendOK),
             @"dlsymInterposeOK": @(dlsymInterposeOK),
             @"getattrlistOK": @(getattrlistOK),
@@ -10699,7 +10908,8 @@ int main(int argc, const char *argv[]) {
             target="arm64-apple-ios18.0-macabi",
             frameworks=(
                 "Foundation", "CoreFoundation", "UIKit", "WebKit", "CloudKit",
-                "CoreMotion", "HealthKit", "IOKit", "Metal", "NetworkExtension", "StoreKit", "UserNotifications",
+                "CoreMotion", "HealthKit", "IOKit", "Metal", "NetworkExtension",
+                "Security", "StoreKit", "UserNotifications",
             ),
             use_modules=False,
             use_arch_arm64=True,
@@ -10746,7 +10956,8 @@ int main(int argc, const char *argv[]) {
             fake_fw_dir / "EmbeddedAux",
             depends_on_playtools=False,
         )
-        run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(b20_app_dir)], env=tool_env20)
+        run_cmd(["codesign", "--force", "--sign", "-", str(fake_fw_dir)], env=tool_env20)
+        run_cmd(["codesign", "--force", "--sign", "-", str(b20_app_dir)], env=tool_env20)
 
         # Also build a minimal binary WITHOUT CloudKit linked to verify PTCompat* hiding & _objc_msgForward handlesURLScheme guard
         b20_min_src = r'''
@@ -10907,6 +11118,9 @@ int main(int argc, const char *argv[]) {
             settings_subdir="App Settings",
         )
         (data_home_20 / "tmp").mkdir(parents=True, exist_ok=True)
+        prefs_20 = data_home_20 / "Library" / "Preferences"
+        prefs_20.mkdir(parents=True, exist_ok=True)
+        (prefs_20 / ".com.apple.ubiquity.kvs.customStore.plist").write_text("{}", encoding="utf-8")
         preexisting_root_link = data_home_20 / "tmp" / "preexisting_root_link"
         if preexisting_root_link.exists() or preexisting_root_link.is_symlink():
             preexisting_root_link.unlink()
@@ -10956,6 +11170,9 @@ int main(int argc, const char *argv[]) {
                 "mgSpringBoardOK", "userHomeDirOK", "nsDefaultsOK", "auditBlockedOK",
                 "motionActOK", "dpClass7OK", "uid501OK", "ipv6IoctlOK",
                 "urlSessionUAOK", "compatAssertOK",
+                "kvsMultiHidden", "customNotifDelivered", "mtlRegIDRangeOK",
+                "appDynamicClassOK", "userDefaultsSelfWriteOK", "cfPrefsSelfWriteOK", "documentsUserFileOK",
+                "kernVersionNoSynthetic2114OK", "embeddedFwSecInfoOK",
             ]),
             proc20_sym.returncode == 0,
             *assert_true_keys(info20_sym, ["post18_3SymbolHidden", "validSymbolPresent"]),
