@@ -1050,11 +1050,18 @@ struct PTCoordinateMathTests {
         let cancelWatchdog = PTTerminationWatchdogController(queue: queue) {
             cancelCount.withLock { $0 += 1 }
         }
-        let token = cancelWatchdog.arm(timeoutSeconds: 0.05)
+        let token = cancelWatchdog.arm(timeoutSeconds: 0.04)
         #expect(cancelWatchdog.isArmed)
         cancelWatchdog.cancel(token: token)
         #expect(!cancelWatchdog.isArmed)
-        Thread.sleep(forTimeInterval: 0.12)
+        let settleGroup = DispatchGroup()
+        settleGroup.enter()
+        let settleWatchdog = PTTerminationWatchdogController(queue: queue) {
+            settleGroup.leave()
+        }
+        _ = settleWatchdog.arm(timeoutSeconds: 0.08)
+        #expect(settleGroup.wait(timeout: .now() + 2.0) == .success)
+        queue.sync {}
         #expect(cancelCount.withLock { $0 } == 0)
 
         // 3. Re-arming cancels previous token so callback fires once
@@ -1065,10 +1072,17 @@ struct PTCoordinateMathTests {
             rearmCount.withLock { $0 += 1 }
             rearmGroup.leave()
         }
-        _ = rearmWatchdog.arm(timeoutSeconds: 0.04)
+        _ = rearmWatchdog.arm(timeoutSeconds: 0.02)
         _ = rearmWatchdog.arm(timeoutSeconds: 0.08)
         #expect(rearmGroup.wait(timeout: .now() + 2.0) == .success)
-        Thread.sleep(forTimeInterval: 0.08)
+        let postGroup = DispatchGroup()
+        postGroup.enter()
+        let postWatchdog = PTTerminationWatchdogController(queue: queue) {
+            postGroup.leave()
+        }
+        _ = postWatchdog.arm(timeoutSeconds: 0.04)
+        #expect(postGroup.wait(timeout: .now() + 2.0) == .success)
+        queue.sync {}
         #expect(rearmCount.withLock { $0 } == 1)
     }
 

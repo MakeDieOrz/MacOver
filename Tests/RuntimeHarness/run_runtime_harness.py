@@ -2779,7 +2779,12 @@ int main(int argc, const char *argv[]) {
 
             // 18. Round 1 parity: dlsym routing, utmpx/hostuuid/grouplist/kinfo_proc, volumes, AppKit hiding, SuperBlob CD hash
             {
-                BOOL noMetalAll = (dlsym(RTLD_DEFAULT, "MTLCopyAllDevices") == NULL);
+                typedef NSArray *(*MtlAllFn)(void);
+                MtlAllFn fnMtlAll = (MtlAllFn)dlsym(RTLD_DEFAULT, "MTLCopyAllDevices");
+                NSArray *mtlDevs = (fnMtlAll != NULL) ? fnMtlAll() : nil;
+                BOOL noMetalAll = (dlsym(RTLD_DEFAULT, "MTLCopyAllDevicesWithObserver") == NULL &&
+                                   mtlDevs != nil &&
+                                   mtlDevs.count == 1);
                 BOOL noAudioHas = (dlsym(RTLD_DEFAULT, "AudioObjectHasProperty") == NULL);
                 BOOL noMacSC = (dlsym(RTLD_DEFAULT, "SCDynamicStoreCopyComputerName") == NULL &&
                                 dlsym(RTLD_DEFAULT, "SCNetworkInterfaceCopyAll") == NULL);
@@ -2788,7 +2793,7 @@ int main(int argc, const char *argv[]) {
                 void (*setUtx)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "setutxent");
                 void *(*getUtx)(void) = (void *(*)(void))dlsym(RTLD_DEFAULT, "getutxent");
                 void (*endUtx)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "endutxent");
-                BOOL utmpxClean = YES;
+                BOOL utmpxClean = NO;
                 if (setUtx != NULL && getUtx != NULL && endUtx != NULL) {
                     setUtx();
                     utmpxClean = (getUtx() == NULL);
@@ -2814,8 +2819,9 @@ int main(int argc, const char *argv[]) {
                 int glBuf[32] = {0};
                 int glN = 32;
                 int (*fnGL)(const char *, int, int *, int *) = (int (*)(const char *, int, int *, int *))dlsym(RTLD_DEFAULT, "getgrouplist");
-                BOOL glClean = YES;
+                BOOL glClean = NO;
                 if (fnGL != NULL && fnGL("mobile", (int)getgid(), glBuf, &glN) == 0 && glN > 0 && glN <= 32) {
+                    glClean = YES;
                     for (int gi = 0; gi < glN; gi++) {
                         int g = glBuf[gi];
                         if (g == 20 || g == 80 || g == 81 || g == 204 || g == 395 || g == 400) {
@@ -2841,14 +2847,13 @@ int main(int argc, const char *argv[]) {
                 char csTmp[PATH_MAX] = {0};
                 BOOL confstrClean = (confstr(_CS_DARWIN_USER_TEMP_DIR, csTmp, sizeof(csTmp)) == 0 ||
                                      strstr(csTmp, "/var/folders/") == NULL);
-                BOOL crPathClean = YES;
+                BOOL crPathClean = NO;
                 NSString *crP = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"_CodeSignature/CodeResources"];
                 int crFd = open(crP.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
                 if (crFd >= 0) {
                     char crReal[PATH_MAX] = {0};
-                    if (fcntl(crFd, F_GETPATH, crReal) == 0 &&
-                        (strstr(crReal, ".pt_coderes_") != NULL || strstr(crReal, "/AppBackups/") != NULL)) {
-                        crPathClean = NO;
+                    if (fcntl(crFd, F_GETPATH, crReal) == 0) {
+                        crPathClean = (strstr(crReal, ".pt_coderes_") == NULL && strstr(crReal, "/AppBackups/") == NULL);
                     }
                     close(crFd);
                 }
@@ -2862,11 +2867,12 @@ int main(int argc, const char *argv[]) {
                                      objc_getMetaClass("NSCursor") == Nil);
                 const char **(*fnCopyHdr)(const void *, unsigned int *) =
                     (const char **(*)(const void *, unsigned int *))dlsym(RTLD_DEFAULT, "objc_copyClassNamesForImageHeader");
-                BOOL hdrClean = YES;
+                BOOL hdrClean = NO;
                 if (fnCopyHdr != NULL) {
                     unsigned int hn = 0;
                     const char **hnames = fnCopyHdr(_dyld_get_image_header(0), &hn);
                     if (hnames != NULL) {
+                        hdrClean = YES;
                         for (unsigned int hi = 0; hi < hn; hi++) {
                             if (hnames[hi] != NULL && strstr(hnames[hi], "PlayTools") != NULL) {
                                 hdrClean = NO;
@@ -2876,7 +2882,7 @@ int main(int argc, const char *argv[]) {
                         free((void *)hnames);
                     }
                 }
-                BOOL superBlobCDMatch = YES;
+                BOOL superBlobCDMatch = NO;
                 NSMutableData *sbData = [NSMutableData dataWithLength:(1U << 19)];
                 if (pt_harness_csops(0, 10U, sbData.mutableBytes, sbData.length) == 0) {
                     const uint8_t *sb = (const uint8_t *)sbData.bytes;
@@ -2905,6 +2911,7 @@ int main(int argc, const char *argv[]) {
                             }
                         }
                         if (cdPtr != NULL) {
+                            superBlobCDMatch = YES;
                             uint32_t hoff = 0, nsp = 0;
                             memcpy(&hoff, cdPtr + 16U, 4); memcpy(&nsp, cdPtr + 24U, 4);
                             hoff = ntohl(hoff); nsp = ntohl(nsp);
@@ -3374,7 +3381,7 @@ int main(int argc, const char *argv[]) {
                 BOOL pathsHiddenOK = (stat("/etc/resolv.conf", &st3) != 0 &&
                                       stat("/usr/share/firmlinks", &st3) != 0 &&
                                       stat("/System/Library/CoreServices/Dock.app", &st3) != 0);
-                BOOL ioFromPathOK = YES;
+                BOOL ioFromPathOK = NO;
                 {
                     typedef mach_port_t (*FromPathFn3)(mach_port_t, const char *);
                     typedef CFTypeRef (*CreatePropFn3)(mach_port_t, CFStringRef, CFAllocatorRef, uint32_t);
@@ -3385,6 +3392,7 @@ int main(int argc, const char *argv[]) {
                     if (fnFP != NULL && fnCP != NULL && fnRel3 != NULL) {
                         mach_port_t dt = fnFP(0, "IODeviceTree:/");
                         if (dt != 0) {
+                            ioFromPathOK = YES;
                             id nm = CFBridgingRelease(fnCP(dt, CFSTR("name"), kCFAllocatorDefault, 0));
                             NSString *ns = [nm isKindOfClass:[NSString class]] ? nm :
                                 ([nm isKindOfClass:[NSData class]] ? [[NSString alloc] initWithData:nm encoding:NSUTF8StringEncoding] : @"");
@@ -7693,8 +7701,6 @@ int main(int argc, char **argv) {
                 if (ioctl(sfd, SIOCGIFMEDIA, &ifmr) == 0) {
                     ioctlMediaWifiOK = (IFM_TYPE(ifmr.ifm_current) == IFM_IEEE80211 &&
                                         IFM_TYPE(ifmr.ifm_active) == IFM_IEEE80211);
-                } else {
-                    ioctlMediaWifiOK = YES; // en0 absent in environment
                 }
                 close(sfd);
             }
@@ -9038,6 +9044,13 @@ int main(void) {
         }
         AVCaptureVideoPreviewLayer *previewLayer = [[AVCaptureVideoPreviewLayer alloc] initWithSession:session];
         BOOL previewInitOK = (previewLayer != nil && previewLayer.session == session);
+        NSString *inputDesc = input ? [input description] : nil;
+        BOOL inputDescOK = (inputDesc != nil && inputDesc.length > 0);
+        CLHeading *rawHeading = [mgr heading];
+        CLHeading *copyHeading = rawHeading ? [rawHeading copy] : nil;
+        BOOL headingOK = (rawHeading == nil || (copyHeading != nil && [copyHeading description] != nil));
+        [mgr startUpdatingHeading];
+        [mgr stopUpdatingHeading];
         if (canAddIn) {
             [session startRunning];
             [session stopRunning];
@@ -9067,11 +9080,14 @@ int main(void) {
             "  var hasOwnGeo = (typeof navigator !== 'undefined' && navigator.geolocation) ? Object.prototype.hasOwnProperty.call(navigator.geolocation, 'getCurrentPosition') : true;\n"
             "  var fnToStr = Function.prototype.toString.toString();\n"
             "  var getToStr = (navigator.geolocation && navigator.geolocation.getCurrentPosition) ? navigator.geolocation.getCurrentPosition.toString() : '';\n"
+            "  var tpDesc = (typeof Navigator !== 'undefined' && Navigator.prototype) ? Object.getOwnPropertyDescriptor(Navigator.prototype, 'maxTouchPoints') : null;\n"
+            "  var tpGet = tpDesc ? tpDesc.get : null;\n"
+            "  var defGetterOK = (typeof tpGet === 'function' && !Object.prototype.hasOwnProperty.call(tpGet, 'prototype') && (function(){ try { new tpGet(); return false; } catch (e) { return e instanceof TypeError; } })());\n"
             "  window.__ptGeoTestDone = false; window.__ptGeoLat = 0;\n"
             "  if (typeof Geolocation !== 'undefined' && Geolocation.prototype && navigator.geolocation) {\n"
             "    Geolocation.prototype.getCurrentPosition.call(navigator.geolocation, function(p){ window.__ptGeoLat = p.coords.latitude; window.__ptGeoTestDone = true; });\n"
             "  }\n"
-            "  return (!hasProtoMarker && !hasOwnGeo && fnToStr.indexOf('[native code]') !== -1 && getToStr.indexOf('[native code]') !== -1);\n"
+            "  return (!hasProtoMarker && !hasOwnGeo && defGetterOK && fnToStr.indexOf('[native code]') !== -1 && getToStr.indexOf('[native code]') !== -1);\n"
             "})()"
                    completionHandler:^(id result, NSError *err) {
             if (err == nil && [result respondsToSelector:@selector(boolValue)]) {
@@ -9127,6 +9143,8 @@ int main(void) {
             @"updaterUnavailable": @(updaterUnavailable),
             @"hasBackCam": @((BOOL)(backCam != nil)),
             @"hasVirtualInput": @((BOOL)(input != nil)),
+            @"inputDescOK": @(inputDescOK),
+            @"headingOK": @(headingOK),
             @"previewInitOK": @(previewInitOK),
             @"canAddIn": @(canAddIn),
             @"canAddOut": @(canAddOut),
@@ -9215,7 +9233,8 @@ int main(void) {
             abs(float(info18_live.get("curLon", 0.0)) - 116.3912) < 0.01,
             *assert_true_keys(info18_live, [
                 "cacheConsistent", "vAccDecoupled", "stationaryOK", "coderLocOK",
-                "hasBackCam", "hasVirtualInput", "previewInitOK", "canAddIn", "canAddOut",
+                "hasBackCam", "hasVirtualInput", "inputDescOK", "headingOK",
+                "previewInitOK", "canAddIn", "canAddOut",
                 "sessionRunning", "wkGeoStealthOK",
             ]),
             info18_live.get("isSimulatedBySoftware") is False,
@@ -9767,6 +9786,7 @@ int main(int argc, const char *argv[]) {
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
 #import <CloudKit/CloudKit.h>
+#import <CoreMotion/CoreMotion.h>
 #import <HealthKit/HealthKit.h>
 #import <Metal/Metal.h>
 #import <NetworkExtension/NetworkExtension.h>
@@ -9780,6 +9800,7 @@ int main(int argc, const char *argv[]) {
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <mach/task_info.h>
+#include <net/if.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -9787,6 +9808,7 @@ int main(int argc, const char *argv[]) {
 #include <stdio.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -9887,6 +9909,15 @@ static void *hammer_worker(void *ctx) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc > 1 && strcmp(argv[1], "--compat18-3-probe") == 0) {
+            UIImage *postSym = [UIImage systemImageNamed:@"1.calendar"];
+            UIImage *validSym = [UIImage systemImageNamed:@"star.fill"];
+            PT_EMIT_JSON((@{
+                @"post18_3SymbolHidden": @((BOOL)(postSym == nil)),
+                @"validSymbolPresent": @((BOOL)(validSym != nil)),
+            }));
+            return 0;
+        }
         if (argc > 1 && strcmp(argv[1], "--disable-compat-probe") == 0) {
             PT_EMIT_JSON((@{
                 @"skCanPayDisabledCompat": @([SKPaymentQueue canMakePayments]),
@@ -10447,6 +10478,177 @@ int main(int argc, const char *argv[]) {
             userNameHiddenOK = (respHidden && runtimeHidden && copyListHidden);
         }
 
+        // 14. Batch 1-2 runtime parity sweep (DSC, base_platform, _CFCopySystemVersion*, IORegistry root,
+        //     MobileGestalt HasSpringBoard, userHomeDirectory, NSUserDefaults, getaudit/audit_session_self,
+        //     CMMotionActivity copy+desc, Class 7 dpclass, UID 501, IPv6 SIOCGIFMETRIC, NSURLSession UA, ActivityAssertion)
+        BOOL dscPathOK = NO;
+        {
+            typedef const char *(*DSCFn)(void);
+            DSCFn fnDSC = (DSCFn)dlsym(RTLD_DEFAULT, "dyld_shared_cache_file_path");
+            if (fnDSC != NULL) {
+                const char *dsc = fnDSC();
+                dscPathOK = (dsc != NULL && strstr(dsc, "Cryptexes/OS") != NULL);
+            }
+        }
+        BOOL basePlatformOK = NO;
+        {
+            typedef uint32_t (*BasePlatFn)(uint32_t);
+            BasePlatFn fnBase = (BasePlatFn)dlsym(RTLD_DEFAULT, "dyld_get_base_platform");
+            if (fnBase != NULL) {
+                basePlatformOK = (fnBase(6U) == 2U);
+            }
+        }
+        BOOL cfSysVerOK = NO;
+        {
+            typedef CFDictionaryRef (*CFSysDictFn)(void);
+            typedef CFStringRef (*CFSysValFn)(CFStringRef);
+            CFSysDictFn fnDict = (CFSysDictFn)dlsym(RTLD_DEFAULT, "_CFCopySystemVersionDictionary");
+            CFSysValFn fnVal = (CFSysValFn)dlsym(RTLD_DEFAULT, "_CFCopySystemVersionDictionaryValue");
+            NSDictionary *sv = fnDict ? CFBridgingRelease(fnDict()) : nil;
+            NSString *pName = fnVal ? CFBridgingRelease(fnVal(CFSTR("ProductName"))) : nil;
+            NSString *fullVer = [sv[@"FullVersionString"] isKindOfClass:[NSString class]] ? sv[@"FullVersionString"] : @"";
+            NSString *copyStr = [sv[@"ProductCopyright"] isKindOfClass:[NSString class]] ? sv[@"ProductCopyright"] : @"";
+            cfSysVerOK = (sv != nil &&
+                          [sv[@"ProductName"] isEqual:@"iPhone OS"] &&
+                          [pName isEqual:@"iPhone OS"] &&
+                          ![fullVer containsString:@"macOS"] &&
+                          ![copyStr containsString:@"macOS"]);
+        }
+        BOOL ioRootHiddenOK = NO;
+        {
+            io_registry_entry_t ioRoot = IORegistryGetRootEntry(kIOMainPortDefault);
+            if (ioRoot != MACH_PORT_NULL) {
+                id consoleUsers = CFBridgingRelease(
+                    IORegistryEntryCreateCFProperty(ioRoot, CFSTR("IOConsoleUsers"), kCFAllocatorDefault, 0));
+                id ioDiag = CFBridgingRelease(
+                    IORegistryEntryCreateCFProperty(ioRoot, CFSTR("IOKitDiagnostics"), kCFAllocatorDefault, 0));
+                ioRootHiddenOK = (consoleUsers == nil && ioDiag == nil);
+                IOObjectRelease(ioRoot);
+            }
+        }
+        BOOL mgSpringBoardOK = NO;
+        {
+            dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY);
+            typedef Boolean (*MGBoolFn)(CFStringRef);
+            MGBoolFn fnMG = (MGBoolFn)dlsym(RTLD_DEFAULT, "MGGetBoolAnswer");
+            if (fnMG != NULL) {
+                mgSpringBoardOK = (fnMG(CFSTR("HasSpringBoard")) == true);
+            }
+        }
+        BOOL userHomeDirOK = YES;
+        {
+            NSProcessInfo *pi = [NSProcessInfo processInfo];
+            SEL uhdSel = NSSelectorFromString(@"userHomeDirectory");
+            if ([pi respondsToSelector:uhdSel]) {
+                NSString *uhd = ((id (*)(id, SEL))objc_msgSend)(pi, uhdSel);
+                userHomeDirOK = ([uhd isKindOfClass:[NSString class]] && ![uhd hasPrefix:@"/Users/"]);
+            }
+        }
+        BOOL nsDefaultsOK = NO;
+        {
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            [ud setBool:YES forKey:@"v20_bool"];
+            [ud setInteger:42 forKey:@"v20_int"];
+            [ud setObject:@"ok" forKey:@"v20_str"];
+            nsDefaultsOK = ([ud boolForKey:@"v20_bool"] == YES &&
+                            [ud integerForKey:@"v20_int"] == 42 &&
+                            [[ud stringForKey:@"v20_str"] isEqualToString:@"ok"]);
+        }
+        BOOL auditBlockedOK = NO;
+        {
+            typedef int (*GetAuditFn)(void *);
+            typedef mach_port_name_t (*AuditSelfFn)(void);
+            GetAuditFn fnGA = (GetAuditFn)dlsym(RTLD_DEFAULT, "getaudit");
+            AuditSelfFn fnAS = (AuditSelfFn)dlsym(RTLD_DEFAULT, "audit_session_self");
+            uint8_t aiBuf[128] = {0};
+            errno = 0;
+            BOOL gaBlocked = (fnGA != NULL && fnGA(aiBuf) == -1 && errno == EPERM);
+            errno = 0;
+            BOOL asBlocked = (fnAS != NULL && fnAS() == MACH_PORT_NULL);
+            auditBlockedOK = (gaBlocked && asBlocked);
+        }
+        BOOL motionActOK = NO;
+        {
+            CMMotionActivityManager *actMgr = [[CMMotionActivityManager alloc] init];
+            NSOperationQueue *actQ = [[NSOperationQueue alloc] init];
+            dispatch_semaphore_t actSem = dispatch_semaphore_create(0);
+            __block CMMotionActivity *act = nil;
+            NSDate *now = [NSDate date];
+            [actMgr queryActivityStartingFromDate:[now dateByAddingTimeInterval:-60.0]
+                                           toDate:now
+                                          toQueue:actQ
+                                      withHandler:^(NSArray<CMMotionActivity *> *activities, NSError *error) {
+                (void)error;
+                if (activities.count > 0) {
+                    act = activities.firstObject;
+                }
+                dispatch_semaphore_signal(actSem);
+            }];
+            if (dispatch_semaphore_wait(actSem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0 && act != nil) {
+                id actCopy = [act copy];
+                NSString *actDesc = [act description];
+                NSString *copyDesc = [actCopy description];
+                motionActOK = (act.stationary &&
+                               actCopy != nil &&
+                               [actCopy isEqual:act] &&
+                               actDesc.length > 0 &&
+                               copyDesc.length > 0);
+            }
+        }
+        BOOL dpClass7OK = NO;
+        {
+            typedef int (*OpenDpFn)(const char *, int, int, int, ...);
+            OpenDpFn fnDp = (OpenDpFn)dlsym(RTLD_DEFAULT, "open_dprotected_np");
+            NSString *dpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"pt_dpclass7.tmp"];
+            if (fnDp != NULL) {
+                int dfd = fnDp(dpPath.fileSystemRepresentation, O_RDWR | O_CREAT | O_TRUNC, 7, 0, 0600);
+                if (dfd >= 0) {
+                    int pc = fcntl(dfd, F_GETPROTECTIONCLASS);
+                    dpClass7OK = (pc == 7);
+                    close(dfd);
+                }
+                unlink(dpPath.fileSystemRepresentation);
+            }
+        }
+        BOOL uid501OK = (getuid() == 501U && geteuid() == 501U);
+        BOOL ipv6IoctlOK = NO;
+        {
+            int s6 = socket(AF_INET6, SOCK_DGRAM, 0);
+            if (s6 >= 0) {
+                struct ifreq ifr6;
+                memset(&ifr6, 0, sizeof(ifr6));
+                strlcpy(ifr6.ifr_name, "bridge0", sizeof(ifr6.ifr_name));
+                errno = 0;
+                int rc6 = ioctl(s6, SIOCGIFMETRIC, &ifr6);
+                ipv6IoctlOK = (rc6 == -1 && errno == ENXIO);
+                close(s6);
+            }
+        }
+        BOOL urlSessionUAOK = NO;
+        {
+            NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+            cfg.HTTPAdditionalHeaders = @{ @"User-Agent" : @"MyCustomApp/1.0 CFNetwork/1400 Darwin/23.0" };
+            NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://example.invalid/ua"]];
+            [req setValue:@"MyCustomApp/1.0 CFNetwork/1400 Darwin/23.0" forHTTPHeaderField:@"User-Agent"];
+            urlSessionUAOK = ([[cfg.HTTPAdditionalHeaders objectForKey:@"User-Agent"] containsString:@"CFNetwork"] &&
+                              [[req valueForHTTPHeaderField:@"User-Agent"] containsString:@"CFNetwork"]);
+        }
+        BOOL compatAssertOK = NO;
+        {
+            dlopen("/System/Library/Frameworks/ActivityKit.framework/ActivityKit", RTLD_LAZY);
+            Class acCls = objc_getClass("ACActivityCenter");
+            SEL obsSel = NSSelectorFromString(@"observeDescriptorsWithHandler:");
+            if (acCls != Nil && [acCls instancesRespondToSelector:obsSel]) {
+                id center = [[acCls alloc] init];
+                id assertion = ((id (*)(id, SEL, id))objc_msgSend)(center, obsSel, ^(id d){ (void)d; });
+                SEL cancelSel = NSSelectorFromString(@"cancel");
+                compatAssertOK = (assertion != nil && [assertion respondsToSelector:cancelSel]);
+                if (compatAssertOK) {
+                    ((void (*)(id, SEL))objc_msgSend)(assertion, cancelSel);
+                }
+            }
+        }
+
         NSDictionary *out = @{
             @"nsBundleOK": @(nsBundleOK),
             @"cfBundleOK": @(cfBundleOK),
@@ -10466,6 +10668,20 @@ int main(int argc, const char *argv[]) {
             @"hiddenClassesOK": @(hiddenClassesOK),
             @"dladdrDyldParityOK": @(dladdrDyldParityOK),
             @"userNameHiddenOK": @(userNameHiddenOK),
+            @"dscPathOK": @(dscPathOK),
+            @"basePlatformOK": @(basePlatformOK),
+            @"cfSysVerOK": @(cfSysVerOK),
+            @"ioRootHiddenOK": @(ioRootHiddenOK),
+            @"mgSpringBoardOK": @(mgSpringBoardOK),
+            @"userHomeDirOK": @(userHomeDirOK),
+            @"nsDefaultsOK": @(nsDefaultsOK),
+            @"auditBlockedOK": @(auditBlockedOK),
+            @"motionActOK": @(motionActOK),
+            @"dpClass7OK": @(dpClass7OK),
+            @"uid501OK": @(uid501OK),
+            @"ipv6IoctlOK": @(ipv6IoctlOK),
+            @"urlSessionUAOK": @(urlSessionUAOK),
+            @"compatAssertOK": @(compatAssertOK),
         };
         PT_EMIT_JSON(out);
     }
@@ -10483,7 +10699,7 @@ int main(int argc, const char *argv[]) {
             target="arm64-apple-ios18.0-macabi",
             frameworks=(
                 "Foundation", "CoreFoundation", "UIKit", "WebKit", "CloudKit",
-                "HealthKit", "IOKit", "Metal", "NetworkExtension", "StoreKit", "UserNotifications",
+                "CoreMotion", "HealthKit", "IOKit", "Metal", "NetworkExtension", "StoreKit", "UserNotifications",
             ),
             use_modules=False,
             use_arch_arm64=True,
@@ -10649,7 +10865,7 @@ int main(int argc, const char *argv[]) {
                              alertStyleVal == UNAlertStyleNone &&
                              showPreviewsVal == UNShowPreviewsSettingNever &&
                              authWait == 0 && authCompleted && !authGranted &&
-                             authErr != nil && authErr.code == 1 &&
+                             authErr == nil &&
                              badgeWait == 0 && badgeCompleted &&
                              badgeErr != nil && badgeErr.code == 1);
         PT_EMIT_JSON((@{
@@ -10704,6 +10920,8 @@ int main(int argc, const char *argv[]) {
         )
         proc20, info20 = run_probe_json([str(b20_bin)], env20, timeout=15)
 
+        write_plist(plist20_path, {"bypass": True, "reportedIOSVersion": "compat18_3"})
+        proc20_sym, info20_sym = run_probe_json([str(b20_bin), "--compat18-3-probe"], env20, timeout=15)
         write_plist(plist20_path, {"bypass": True, "iosDeviceModel": "iPad16,6"})
         proc20_gpu, info20_gpu = run_probe_json([str(b20_bin), "--gpu-clamp-probe"], env20, timeout=15)
         write_plist(plist20_path, {"bypass": True})
@@ -10734,7 +10952,13 @@ int main(int argc, const char *argv[]) {
                 "ckSubOK", "hkExecOK", "neTunnelOK", "kvsStealthOK", "suspendOK",
                 "dlsymInterposeOK", "getattrlistOK", "symlinkEscapeOK", "unCompatOK",
                 "kvsSelectorsOK", "hiddenClassesOK", "dladdrDyldParityOK", "userNameHiddenOK",
+                "dscPathOK", "basePlatformOK", "cfSysVerOK", "ioRootHiddenOK",
+                "mgSpringBoardOK", "userHomeDirOK", "nsDefaultsOK", "auditBlockedOK",
+                "motionActOK", "dpClass7OK", "uid501OK", "ipv6IoctlOK",
+                "urlSessionUAOK", "compatAssertOK",
             ]),
+            proc20_sym.returncode == 0,
+            *assert_true_keys(info20_sym, ["post18_3SymbolHidden", "validSymbolPresent"]),
             proc20_gpu.returncode == 0,
             info20_gpu.get("gpuIdentityOK") is True,
             proc20_dis.returncode == 0,

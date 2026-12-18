@@ -886,4 +886,15 @@ struct MCContainerManagerAndCLITests {
         #expect(imgStatAfter.st_ino == imgStatBefore.st_ino)
         #expect(cacheStatAfter.st_ino == cacheStatBefore.st_ino)
     }
+
+    @Test
+    func validateCLIIdentifierRejectsUnsafeTokens() throws {
+        #expect(try MCVPhoneBackendDriver.validateCLIIdentifier("iphone-26", field: "vmName") == "iphone-26")
+        #expect(try MCVPhoneBackendDriver.validateCLIIdentifier("26.1.0_beta-1", field: "ver") == "26.1.0_beta-1")
+        for bad in ["", "-flag", "--option", "../escape", "has space", "bad\nline"] {
+            #expect(throws: (any Error).self) {
+                _ = try MCVPhoneBackendDriver.validateCLIIdentifier(bad, field: "vmName")
+            }
+        }
+    }
 }

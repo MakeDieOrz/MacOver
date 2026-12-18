@@ -1827,13 +1827,30 @@ struct PlayCoverNetworkSPMTests {
         }
         // Masked client->server text frame "yo" (mask 0x01 0x02 0x03 0x04)
         let maskedFrame: [UInt8] = [0x81, 0x82, 0x01, 0x02, 0x03, 0x04, 0x79 ^ 0x01, 0x6F ^ 0x02]
-        try await Task.sleep(for: .milliseconds(80))
+        let wsWaitDeadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < wsWaitDeadline {
+            if captureStore.entries().contains(where: { $0.isWebSocket && $0.statusCode == 101 }) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             wsConn.send(content: Data(maskedFrame), completion: .contentProcessed { err in
                 if let err { cont.resume(throwing: err) } else { cont.resume() }
             })
         }
-        try await Task.sleep(for: .milliseconds(150))
+        let wsFrameDeadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < wsFrameDeadline {
+            if let wsEntry = captureStore.entries().first(where: { $0.isWebSocket && $0.statusCode == 101 }) {
+                let currentFrames = captureStore.webSocketFrames(for: wsEntry.id)
+                let hasInbound = currentFrames.contains { $0.direction == .inbound && $0.previewText == "hi" }
+                let hasOutbound = currentFrames.contains { $0.direction == .outbound && $0.previewText == "yo" }
+                if hasInbound && hasOutbound {
+                    break
+                }
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
         wsConn.cancel()
 
         let entries = captureStore.entries()
@@ -3546,6 +3563,107 @@ struct PlayCoverNetworkSPMTests {
             _ = try BufferedConnection.parseChunkSize(from: ";0")
         }
         #expect(try BufferedConnection.parseChunkSize(from: "a;ext=1") == 10)
+    }
+
+    @Test
+    func auditFixesLoopbackDefaultRedactionAndNeutralCA() throws {
+        let defaultCfg = MITMServerConfiguration(bundleID: "com.example.audit")
+        #expect(defaultCfg.blockLoopbackTargets == true)
+
+        let entry = MITMCaptureEntry(
+            bundleID: "com.example.audit",
+            method: "POST",
+            scheme: "https",
+            host: "api.example.test",
+            port: 443,
+            path: "/v1/items?api_key=secretkey12345",
+            urlString: "https://api.example.test/v1/items?api_key=secretkey12345",
+            requestHeaders: [
+                "Authorization": "Bearer supersecret-jwt-token",
+                "X-Custom": "token sk-abcdefghijklmnopqrstuvwxyz12 and AKIAIOSFODNN7EXAMPLE"
+            ],
+            requestBody: Data("ghp_1234567890abcdef12 and hf_abcdef1234567890".utf8),
+            statusCode: 200,
+            disposition: .decrypted
+        )
+        let redactedCurl = MITMCurlExporter.cURLCommand(for: entry, redactSensitive: true)
+        #expect(!redactedCurl.contains("secretkey12345"))
+        #expect(!redactedCurl.contains("supersecret-jwt-token"))
+        #expect(!redactedCurl.contains("sk-abcdefghijklmnopqrstuvwxyz12"))
+        #expect(!redactedCurl.contains("AKIAIOSFODNN7EXAMPLE"))
+        #expect(!redactedCurl.contains("ghp_1234567890abcdef12"))
+        #expect(!redactedCurl.contains("hf_abcdef1234567890"))
+        #expect(redactedCurl.contains("[REDACTED]"))
+
+        let certBaseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CertStoreAudit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: certBaseDir) }
+        let certStore = PerAppCertificateStore(
+            certificatesBaseURL: certBaseDir.appendingPathComponent("certs", isDirectory: true),
+            appSettingsBaseURL: certBaseDir.appendingPathComponent("settings", isDirectory: true)
+        )
+        let rootMaterial = try certStore.ensureBuiltInRootCA(for: "com.example.certaudit")
+        let inspected = try X509CertificateInspector.inspect(
+            der: rootMaterial.certificateDER,
+            label: rootMaterial.record.label,
+            source: .generatedBuiltIn,
+            enabled: true
+        )
+        #expect(!inspected.label.localizedCaseInsensitiveContains("macover"))
+        #expect(!inspected.subject.localizedCaseInsensitiveContains("macover"))
+        #expect(!inspected.issuer.localizedCaseInsensitiveContains("macover"))
+
+        let leafIssuer = try X509LeafIssuer(
+            rootCertificateDER: rootMaterial.certificateDER,
+            rootPrivateKeyDER: rootMaterial.privateKeyDER
+        )
+        let leafDER = try leafIssuer.leafCertificateDER(for: "api.example.test")
+        let inspectedLeaf = try X509CertificateInspector.inspect(
+            der: leafDER,
+            label: "api.example.test",
+            source: .imported,
+            enabled: true
+        )
+        #expect(!inspectedLeaf.subject.localizedCaseInsensitiveContains("macover"))
+        #expect(!inspectedLeaf.issuer.localizedCaseInsensitiveContains("macover"))
+    }
+
+    @Test
+    func batch5ReDoSRejectionAndCurlBinaryRedaction() {
+        #expect(!NetworkRewriteEngine.isSafeRegexPattern("(a?a?)+b"))
+        #expect(!NetworkRewriteEngine.isSafeRegexPattern("(a+)+$"))
+        #expect(NetworkRewriteEngine.isSafeRegexPattern(#"^https://api\.example\.com/v\d+/items$"#))
+
+        let binaryPayload = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF])
+        let entry = MITMCaptureEntry(
+            bundleID: "com.example.curl",
+            method: "POST",
+            scheme: "https",
+            host: "api.example.test",
+            port: 443,
+            path: "/upload?token=topsecret999",
+            urlString: "https://api.example.test/upload?token=topsecret999",
+            requestHeaders: [
+                "Authorization": "Bearer supersecret-jwt-token",
+                "Content-Type": "application/octet-stream"
+            ],
+            requestBody: binaryPayload,
+            statusCode: 200,
+            responseHeaders: ["Content-Type": "text/plain"],
+            responseBody: Data("ok".utf8),
+            durationMs: 12.0,
+            disposition: .decrypted
+        )
+        let redactedCurl = MITMCurlExporter.cURLCommand(for: entry, redactSensitive: true)
+        #expect(!redactedCurl.contains("topsecret999"))
+        #expect(!redactedCurl.contains("supersecret-jwt-token"))
+        #expect(redactedCurl.contains("[REDACTED]"))
+        #expect(redactedCurl.contains("[redacted binary body, 10 bytes]"))
+        #expect(!redactedCurl.contains("\0"))
+
+        let rawCurl = MITMCurlExporter.cURLCommand(for: entry, redactSensitive: false)
+        #expect(rawCurl.contains("--data-binary @-"))
+        #expect(rawCurl.contains("base64 -d"))
     }
 }
 

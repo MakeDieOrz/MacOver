@@ -136,7 +136,8 @@ final class PlaySettingsTests {
         let loaded = PlaySettings(
             settingsURL: settingsURL,
             bundleIdentifier: "com.example.test",
-            keymappingStateURL: stateURL
+            keymappingStateURL: stateURL,
+            hostAppleGPUFamilyOverride: 1010
         )
         #expect((loaded.oemID as String) == "D84AP")
         #expect(!loaded.quitOnWindowClose)
@@ -311,9 +312,70 @@ final class PlaySettingsTests {
             let encoder = PropertyListEncoder()
             encoder.outputFormat = .xml
             try encoder.encode(data).write(to: url)
-            let ps = PlaySettings(settingsURL: url, bundleIdentifier: "com.oem.\(index)")
+            let ps = PlaySettings(
+                settingsURL: url,
+                bundleIdentifier: "com.oem.\(index)",
+                hostAppleGPUFamilyOverride: 1010
+            )
             #expect((ps.oemID as String) == entry.oem)
         }
+
+        // Verify deterministic host Apple GPU family coercion when bypass is active
+        let gpuTestURL = tempDir.appendingPathComponent("gpu_coerce_phone.plist")
+        var phoneData = AppSettingsData()
+        phoneData.iosDeviceModel = "iPhone16,2"
+        phoneData.bypass = true
+        let gpuEncoder = PropertyListEncoder()
+        gpuEncoder.outputFormat = .xml
+        try gpuEncoder.encode(phoneData).write(to: gpuTestURL)
+        let phoneM1 = PlaySettings(
+            settingsURL: gpuTestURL,
+            bundleIdentifier: "com.gpu.phone.m1",
+            hostAppleGPUFamilyOverride: 1007
+        )
+        #expect((phoneM1.deviceModel as String) == "iPhone13,4")
+        #expect((phoneM1.oemID as String) == "D54pAP")
+        let phoneM2 = PlaySettings(
+            settingsURL: gpuTestURL,
+            bundleIdentifier: "com.gpu.phone.m2",
+            hostAppleGPUFamilyOverride: 1008
+        )
+        #expect((phoneM2.deviceModel as String) == "iPhone15,3")
+        #expect((phoneM2.oemID as String) == "D74AP")
+
+        let padGpuURL = tempDir.appendingPathComponent("gpu_coerce_pad.plist")
+        var padGpuData = AppSettingsData()
+        padGpuData.iosDeviceModel = "iPad16,6"
+        padGpuData.bypass = true
+        try gpuEncoder.encode(padGpuData).write(to: padGpuURL)
+        let padM1 = PlaySettings(
+            settingsURL: padGpuURL,
+            bundleIdentifier: "com.gpu.pad.m1",
+            hostAppleGPUFamilyOverride: 1007
+        )
+        #expect((padM1.deviceModel as String) == "iPad13,8")
+        #expect((padM1.oemID as String) == "J522AP")
+        let padM2 = PlaySettings(
+            settingsURL: padGpuURL,
+            bundleIdentifier: "com.gpu.pad.m2",
+            hostAppleGPUFamilyOverride: 1008
+        )
+        #expect((padM2.deviceModel as String) == "iPad14,5")
+        #expect((padM2.oemID as String) == "J620AP")
+
+        let noBypassURL = tempDir.appendingPathComponent("gpu_no_bypass.plist")
+        var noBypassData = AppSettingsData()
+        noBypassData.iosDeviceModel = "iPhone16,2"
+        noBypassData.bypass = false
+        noBypassData.strictEmulationMode = false
+        try gpuEncoder.encode(noBypassData).write(to: noBypassURL)
+        let uncoerced = PlaySettings(
+            settingsURL: noBypassURL,
+            bundleIdentifier: "com.gpu.nobypass",
+            hostAppleGPUFamilyOverride: 1007
+        )
+        #expect((uncoerced.deviceModel as String) == "iPhone16,2")
+        #expect((uncoerced.oemID as String) == "D84AP")
 
         // EOL iPads coerce to supported iPad13,8 when target iOS exceeds their upper bound
         var eolData = AppSettingsData()
@@ -688,11 +750,24 @@ final class PlaySettingsTests {
         landscapePad.iosDeviceModel = "iPad16,6"
         let padURL = tempDir.appendingPathComponent("com.example.strict.ipad.plist")
         try encoder.encode(landscapePad).write(to: padURL)
-        let padSettings = PlaySettings(settingsURL: padURL, bundleIdentifier: "com.example.strict.ipad")
+        let padSettings = PlaySettings(
+            settingsURL: padURL,
+            bundleIdentifier: "com.example.strict.ipad",
+            hostAppleGPUFamilyOverride: 1009
+        )
         #expect(padSettings.customScaler == 2.0)
         #expect(padSettings.windowSizeWidth == 1376)
         #expect(padSettings.windowSizeHeight == 1032)
         #expect(padSettings.displayRotation == 0)
+
+        let padCoercedM2 = PlaySettings(
+            settingsURL: padURL,
+            bundleIdentifier: "com.example.strict.ipad.m2",
+            hostAppleGPUFamilyOverride: 1008
+        )
+        #expect((padCoercedM2.deviceModel as String) == "iPad14,5")
+        #expect(padCoercedM2.windowSizeWidth == 1366)
+        #expect(padCoercedM2.windowSizeHeight == 1024)
 
         // Safe Mode still supersedes strict mode overrides cleanly
         _ = PTSafeMode.shared.evaluateAndBeginLaunch(environment: ["PLAYTOOLS_SAFE_MODE": "1"])

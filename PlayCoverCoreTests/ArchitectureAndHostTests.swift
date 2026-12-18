@@ -2303,35 +2303,10 @@ struct ArchitectureAndHostTests {
                 workflow.contains("PROVISIONING_PROFILE_SPECIFIER=\"\""),
                 "\(workflowName) missing PROVISIONING_PROFILE_SPECIFIER=\"\""
             )
-            #expect(workflow.contains("test -x \"${HELPER_BIN}\""), "\(workflowName) missing PlayCoverHelper assertion")
-            #expect(workflow.contains("test -x \"${MCP_CLI_BIN}\""), "\(workflowName) missing macover-mcp assertion")
-            #expect(workflow.contains("test -x \"${CLI_BIN}\""), "\(workflowName) missing macover-cli assertion")
             #expect(
-                workflow.contains("Contents/MacOS/macover-cli"),
-                "\(workflowName) must embed CLI as macover-cli"
+                workflow.contains("ci/postprocess_app.sh"),
+                "\(workflowName) must invoke ci/postprocess_app.sh"
             )
-            #expect(
-                workflow.contains("test ! \"${PLAYCOVER_BIN}\" -ef \"${CLI_BIN}\""),
-                "\(workflowName) missing inode collision guard"
-            )
-            #expect(
-                workflow.contains("test -f \"${COVER_BRIDGE_BIN}\""),
-                "\(workflowName) missing CoverUseBridge assertion"
-            )
-            #expect(workflow.contains("PluginManifest.json"), "\(workflowName) missing PluginManifest.json assertion")
-            #expect(
-                workflow.contains("AgentPlugin/macover-cover-use/plugin.json"),
-                "\(workflowName) missing plugin.json assertion"
-            )
-            #expect(
-                workflow.contains("Skills/cover-use/SKILL.md"),
-                "\(workflowName) missing bundled Skills assertion"
-            )
-            #expect(!workflow.contains("if [ -f \"${APP}/Contents/Library/HelperTools/PlayCoverHelper\" ]"))
-            #expect(!workflow.contains("if [ -f \"${APP}/Contents/MacOS/macover-mcp\" ]"))
-            let legacyBridgeGuard = "if [ -f \"${APP}/Contents/Resources/BuiltInPlugins/"
-                + "CoverUseBridge/CoverUseBridge.dylib\" ]"
-            #expect(!workflow.contains(legacyBridgeGuard))
             #expect(!workflow.contains("] && codesign"), "\(workflowName) must use if/then instead of && under set -e")
             #expect(
                 workflow.contains("ci/dmg/README-FirstLaunch.txt"),
@@ -2342,6 +2317,24 @@ struct ArchitectureAndHostTests {
                 "\(workflowName) must stage DMG Fix-MacOver.command"
             )
         }
+
+        let postprocessURL = repoRoot.appendingPathComponent("ci/postprocess_app.sh")
+        #expect(FileManager.default.isExecutableFile(atPath: postprocessURL.path))
+        let postprocess = try String(contentsOf: postprocessURL, encoding: .utf8)
+        #expect(postprocess.contains("test -x \"${HELPER_BIN}\""))
+        #expect(postprocess.contains("test -x \"${MCP_CLI_BIN}\""))
+        #expect(postprocess.contains("test -x \"${CLI_BIN}\""))
+        #expect(postprocess.contains("Contents/MacOS/macover-cli"))
+        #expect(postprocess.contains("test ! \"${PLAYCOVER_BIN}\" -ef \"${CLI_BIN}\""))
+        #expect(postprocess.contains("test -f \"${COVER_BRIDGE_BIN}\""))
+        #expect(postprocess.contains("PluginManifest.json"))
+        #expect(postprocess.contains("AgentPlugin/macover-cover-use/plugin.json"))
+        #expect(postprocess.contains("Skills/cover-use/SKILL.md"))
+        #expect(postprocess.contains("codesign --force -o runtime --sign - \"${HELPER_BIN}\""))
+        #expect(postprocess.contains("codesign --force -o runtime --sign - \"${MCP_CLI_BIN}\""))
+        #expect(postprocess.contains("codesign --force -o runtime --sign - \"${CLI_BIN}\""))
+        #expect(postprocess.contains("codesign --force --sign - --entitlements"))
+        #expect(!postprocess.contains("] && codesign"))
 
         let dmgReadmeURL = repoRoot.appendingPathComponent("ci/dmg/README-FirstLaunch.txt")
         let dmgFixScriptURL = repoRoot.appendingPathComponent("ci/dmg/Fix-MacOver.command")
@@ -2754,6 +2747,30 @@ struct ArchitectureAndHostTests {
         #expect(MCTelemetryFormatter.bytes(1536) == "1.5 KB")
         #expect(MCTelemetryFormatter.fileBytes(1500) == "1.5 KB")
         #expect(MCTelemetryFormatter.rate(0) == "0 B/s")
+    }
+
+    @MainActor
+    @Test
+    func batch5HostCoordinatorPasteBypassAndMock307LocationValidation() async throws {
+        #expect(MCPHostCoordinator.isHostPasteShortcut(key: " v ", modifiers: [" Cmd "]))
+        #expect(MCPHostCoordinator.isHostPasteShortcut(key: "Y", modifiers: ["Ctrl"]))
+        #expect(!MCPHostCoordinator.isHostPasteShortcut(key: "a", modifiers: ["Cmd"]))
+
+        let coordinator = MCPHostCoordinator(preferences: MCPPreferences())
+        let unsafeRule = NetworkRewriteRule(
+            name: "Unsafe 307 Location",
+            enabled: true,
+            matcher: NetworkRewriteMatcher(urlPattern: "*://example.com/*"),
+            action: .mockResponse(
+                statusCode: 307,
+                headers: ["Location": "http://127.0.0.1/internal"],
+                body: "",
+                bodyIsBase64: false,
+                delayMs: 0
+            )
+        )
+        let validationError = await coordinator.validateRewriteRules([unsafeRule])
+        #expect(validationError != nil)
     }
 }
 }

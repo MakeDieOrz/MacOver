@@ -240,6 +240,35 @@ struct MCVPhoneTransportTests {
         #expect(cancelled)
     }
 
+    @Test
+    func driverRejectsLeadingDashIdentifiersAndDownloadRejectsSymlinks() async throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory
+            .appendingPathComponent("VPhoneLeakTest-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let targetFile = tmpRoot.appendingPathComponent("real-target.txt")
+        let linkFile = tmpRoot.appendingPathComponent("symlink-dest.txt")
+        try Data("orig".utf8).write(to: targetFile)
+        try fm.createSymbolicLink(at: linkFile, withDestinationURL: targetFile)
+
+        #expect(throws: MCRuntimeError.self) {
+            try MCVPhoneBackendDriver.validateCLIIdentifier("-evil", field: "model")
+        }
+        #expect(throws: MCRuntimeError.self) {
+            try MCVPhoneBackendDriver.validateCLIIdentifier("a/../b", field: "snapshot")
+        }
+        try MCVPhoneBackendDriver.validateCLIIdentifier("iPhone17,2", field: "model")
+
+        let client = MCHTTPVPhoneDaemonClient(
+            endpoint: try MCVPhoneDaemonEndpoint(port: 18_999, token: "test-token")
+        )
+        await #expect(throws: MCRuntimeError.self) {
+            try await client.downloadFile(guestPath: "/var/mobile/test.txt", localURL: linkFile)
+        }
+    }
+
     private func bindUnixSocket(at socketPath: String) throws -> Int32 {
         let serverFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         #expect(serverFD >= 0)

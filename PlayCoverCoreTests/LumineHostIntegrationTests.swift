@@ -235,7 +235,7 @@ struct LumineHostIntegrationTests {
     }
 
     @Test
-    func playAppPreCreates8192ByteSyntheticInputShmFileWithSafePermissions() throws {
+    func lumineSHMClientLazilyCreates8192ByteRegularFileAndRejectsSymlinks() throws {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("MacOverSynthSHM-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
@@ -243,19 +243,25 @@ struct LumineHostIntegrationTests {
 
         let bundleID = "com.example.luminegame"
         let shmURL = tmpDir.appendingPathComponent("\(bundleID).shm")
-        // Place a symlink decoy to confirm prepareSyntheticInputShmFile unlinks non-regular files.
+        // Confirm symlink decoys are rejected before any open/create occurs.
         try FileManager.default.createSymbolicLink(
             at: shmURL,
             withDestinationURL: tmpDir.appendingPathComponent("decoy")
         )
+        let decoyClient = LuminePlayToolsSHMClient(bundleID: bundleID, baseDirectoryURL: tmpDir)
+        #expect(throws: LumineSHMError.symlinkRejected(shmURL.path)) {
+            try decoyClient.openAndInitialize()
+        }
 
-        PlayApp.prepareSyntheticInputShmFile(bundleID: bundleID, in: tmpDir)
+        try FileManager.default.removeItem(at: shmURL)
+        let client = LuminePlayToolsSHMClient(bundleID: bundleID, baseDirectoryURL: tmpDir)
+        try client.openAndInitialize()
 
         var st = Darwin.stat()
         #expect(Darwin.lstat(shmURL.path, &st) == 0)
         #expect((st.st_mode & S_IFMT) == S_IFREG)
         #expect((st.st_mode & 0o777) == 0o600)
-        #expect(st.st_size == 8192)
+        #expect(st.st_size >= 8192)
     }
 
     @MainActor

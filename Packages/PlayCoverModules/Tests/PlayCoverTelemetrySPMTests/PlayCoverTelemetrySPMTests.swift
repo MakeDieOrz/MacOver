@@ -754,4 +754,23 @@ struct PlayCoverTelemetrySPMTests {
         #expect(channel.snapshot?.sampledAt == t2)
         #expect(store.hostGPU.deviceUtilizationPercent == 60)
     }
+
+    @Test
+    func shieldProbeCatalogSaturatesAtUInt64MaxWithoutOverflow() {
+        var probes = [UInt64](repeating: 0, count: 64)
+        let firstNonGauge = ShieldProbeCatalog.probes.first { $0.id != 18 && !$0.isSecurityProbe }
+        let secProbes = ShieldProbeCatalog.probes.filter { $0.isSecurityProbe && $0.id < 64 }
+        if secProbes.count >= 2 {
+            probes[secProbes[0].id] = UInt64.max
+            probes[secProbes[1].id] = 42
+        } else if let idx = firstNonGauge?.id {
+            probes[idx] = UInt64.max
+        }
+        let summary = ShieldProbeCatalog.summarizeDomains(
+            probes: probes,
+            previousProbes: nil,
+            elapsedSeconds: 1.0
+        )
+        #expect(summary.totalHits == UInt64.max)
+    }
 }

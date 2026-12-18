@@ -1076,11 +1076,44 @@ struct PlayCoverSandboxSPMTests {
 
         #expect(sbpl.contains("app.makedie.MacOver/VPhoneRuntime"))
         #expect(sbpl.contains("app.makedie.MacOver/Modules"))
+        #expect(sbpl.contains("app.makedie.MacOver/MCP"))
+        #expect(sbpl.contains(".vphone"))
         #expect(sbpl.contains("app.makedie.MacOver/SyntheticInput"))
         #expect(sbpl.contains(
             "file-read* file-write* file-write-data file-read-metadata file-test-existence"
         ))
         #expect(sbpl.contains("SyntheticInput/com.example.lumine.shm"))
         #expect(!sbpl.contains("SyntheticInput/com.other.game.shm"))
+
+        var strictSettings = AppSettingsData()
+        strictSettings.strictEmulationMode = true
+        let strictSBPL = composeSBPLLines(
+            bundleID: "com.example.lumine",
+            bundlePath: "/Applications/LumineTest.app",
+            settings: strictSettings
+        ).joined(separator: "\n")
+        #expect(!strictSBPL.contains("SyntheticInput/com.example.lumine.shm"))
+    }
+
+    @Test
+    func escapeSBPLRegexHandlesParenthesesAndCompilesWithSandboxExec() throws {
+        let escaped = try #require(EntitlementsComposer.escapeSBPLRegex("/tmp/app(v1)[2]"))
+        #expect(escaped.contains(#"\("#))
+        #expect(escaped.contains(#"\)"#))
+        #expect(escaped.contains(#"\["#))
+
+        let profile = """
+        (version 1)
+        (allow default)
+        (deny file-read* (regex #"^\(escaped)/.*$"))
+        """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        proc.arguments = ["-p", profile, "/usr/bin/true"]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = Pipe()
+        try proc.run()
+        proc.waitUntilExit()
+        #expect(proc.terminationStatus == 0)
     }
 }

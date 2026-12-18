@@ -2432,6 +2432,50 @@ struct PlayCoverMCPSPMTests {
             "cp", "myctr:/tmp/x", "~/.ZSHRC"
         ]) != nil)
     }
+
+    @Test
+    func envLeakAuditMCPExecutorAndLogRedactionRegression() throws {
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: ["cp", "myctr:/tmp/x", "~/.config/gh/hosts.yml"]) != nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: ["cp", "myctr:/tmp/x", "~/.vphone/daemon.sock"]) != nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: [
+            "cp", "myctr:/tmp/x", "~/Library/Application Support/MacOver/daemon.json"
+        ]) != nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: [
+            "cp", "myctr:/tmp/x", "~/Library/Containers/app.makedie.MacOver/keycover.json"
+        ]) != nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: ["bundle", "verify", "~/.ssh/id_rsa"]) != nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: ["cp", "--", "~/.vphone/secret"]) != nil)
+
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory
+            .appendingPathComponent("MCPCoverfileSec-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let coverfile = "FROM base:latest\nCOPY ../../.ssh/id_rsa /tmp/id_rsa\n"
+        try coverfile.write(to: tmpRoot.appendingPathComponent("Coverfile"), atomically: true, encoding: .utf8)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: ["build", tmpRoot.path]) != nil)
+
+        let rawLog = """
+        token=supersecret123 sk-abcdefghijklmnopqrstuvwxyz12 ghp_1234567890abcdef12
+        hf_abcdef1234567890 AKIAIOSFODNN7EXAMPLE eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig1234
+        """
+        let scrubbed = MCPDiagnosticsFilter.redactLogText(rawLog)
+        #expect(!scrubbed.contains("supersecret123"))
+        #expect(!scrubbed.contains("sk-abcdefghijklmnopqrstuvwxyz12"))
+        #expect(!scrubbed.contains("ghp_1234567890abcdef12"))
+        #expect(!scrubbed.contains("hf_abcdef1234567890"))
+        #expect(!scrubbed.contains("AKIAIOSFODNN7EXAMPLE"))
+        #expect(!scrubbed.contains("eyJhbGciOiJIUzI1NiJ9"))
+    }
+
+    @Test
+    func batch5CLICommandPathValidationAndConfirmation() {
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: ["--format", "json", "logs"]) == nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: ["rm", "-f", "my-container"]) == nil)
+        #expect(MCPCLICommandExecutor.validateHostPaths(in: ["build", "-t", "1.0", "-f", "/etc/passwd"]) != nil)
+        #expect(MCPCLICommandExecutor.confirmationRequirement(for: ["rm", "-f", "my-container"]) != nil)
+    }
 }
 
 private final class AtomicCounterBox: @unchecked Sendable {

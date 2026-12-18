@@ -2284,10 +2284,23 @@ struct PlayCoverCoreSPMTests {
         final class RecordingExecutor: LocalSigningCommandExecuting, @unchecked Sendable {
             private let lock = NSLock()
             var recorded: [(String, [String])] = []
+            var recordedStdins: [String?] = []
             var identityCreated = false
 
             func run(executablePath: String, arguments: [String]) throws -> LocalSigningCommandResult {
-                lock.withLock { recorded.append((executablePath, arguments)) }
+                try run(executablePath: executablePath, arguments: arguments, stdin: nil)
+            }
+
+            func run(
+                executablePath: String,
+                arguments: [String],
+                stdin: Data?
+            ) throws -> LocalSigningCommandResult {
+                let stdinText = stdin.flatMap { String(data: $0, encoding: .utf8) }
+                lock.withLock {
+                    recorded.append((executablePath, arguments))
+                    recordedStdins.append(stdinText)
+                }
                 let sha = "11223344556677889900AABBCCDDEEFF00112233"
                 if executablePath == "/usr/bin/security", arguments.first == "find-identity" {
                     let hasCert = lock.withLock { identityCreated }
@@ -2296,7 +2309,9 @@ struct PlayCoverCoreSPMTests {
                         output: hasCert ? "  1) \(sha) \"MakeDieOrz Local Signer\"\n" : "0 valid identities found\n"
                     )
                 }
-                if executablePath == "/usr/bin/security", arguments.first == "import" {
+                if executablePath == "/usr/bin/security",
+                   arguments == ["-i"],
+                   stdinText?.contains("import ") == true {
                     lock.withLock { identityCreated = true }
                     return LocalSigningCommandResult(exitCode: 0, output: "")
                 }
@@ -2386,6 +2401,40 @@ struct PlayCoverCoreSPMTests {
             executor: exec
         )
         #expect(exec.recorded.contains { $0.0 == "/usr/bin/security" && $0.1.first == "delete-certificate" })
+        #expect(!exec.recorded.contains { $0.0 == "/usr/bin/security" && $0.1.contains("-P") })
+        #expect(exec.recorded.contains { $0.0 == "/usr/bin/security" && $0.1 == ["-i"] })
+        #expect(exec.recordedStdins.contains { ($0 ?? "").contains("import ") })
+    }
+
+    @Test
+    func sanitizedBaseEnvironmentAndHomebrewEnvStripSecrets() {
+        let dirtyEnv = [
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/Users/tester",
+            "GITHUB_TOKEN": "ghp_secret1234567890",
+            "OPENAI_API_KEY": "sk-secret1234567890",
+            "DB_PASSWORD": "hunter2",
+            "AWS_SECRET_ACCESS_KEY": "secret",
+            "HTTPS_PROXY": "http://127.0.0.1:8080",
+            "HOMEBREW_CASK_OPTS": "--no-quarantine"
+        ]
+        let cleaned = Shell.sanitizedBaseEnvironment(from: dirtyEnv, preserveProxy: false)
+        #expect(cleaned["PATH"] == "/usr/bin:/bin")
+        #expect(cleaned["GITHUB_TOKEN"] == nil)
+        #expect(cleaned["OPENAI_API_KEY"] == nil)
+        #expect(cleaned["DB_PASSWORD"] == nil)
+        #expect(cleaned["AWS_SECRET_ACCESS_KEY"] == nil)
+        #expect(cleaned["HTTPS_PROXY"] == nil)
+
+        let hbEnv = HomebrewProcessEnvironment.build(
+            brewPrefix: "/opt/homebrew",
+            baseEnvironment: dirtyEnv,
+            systemProxySettings: nil
+        )
+        #expect(hbEnv["GITHUB_TOKEN"] == nil)
+        #expect(hbEnv["OPENAI_API_KEY"] == nil)
+        #expect(hbEnv["HTTPS_PROXY"] == "http://127.0.0.1:8080")
+        #expect(hbEnv["HOMEBREW_CASK_OPTS"] == "--no-quarantine")
     }
 
     @Test
@@ -2933,6 +2982,65 @@ struct PlayCoverCoreSPMTests {
             Issue.record("Expected CancellationError from cancelled Shell.runStreaming")
         } catch is CancellationError {
             // Expected
+        }
+    }
+
+    @Test
+    func batch5HostIPClassifierShellTokenAndUpdaterRegressions() throws {
+        // 1. HostIPClassifier NAT64, 6to4, and multicast IPv4/IPv6
+        #expect(HostIPClassifier.classify("64:ff9b::10.0.0.1") == .privateLAN)
+        #expect(HostIPClassifier.classify("64:ff9b::127.0.0.1") == .loopback)
+        #expect(HostIPClassifier.classify("2002:0a00:0001::1") == .privateLAN)
+        #expect(HostIPClassifier.classify("2002:0808:0808::1") == .multicastReserved)
+        #expect(HostIPClassifier.classify("224.0.0.1") == .multicastReserved)
+        #expect(HostIPClassifier.classify("ff02::1") == .multicastReserved)
+
+        // 2. Shell.buildLLDBTerminalCommand strips sensitive tokens while lldb non-terminal preserves
+        let dummyApp = URL(fileURLWithPath: "/Applications/Sample.app/Sample")
+        let termCmd = try Shell.buildLLDBTerminalCommand(
+            for: dummyApp,
+            environment: ["MACOVER_AUTOMATION_TOKEN": "tok-secret", "PLAYTOOLS_DEBUG": "1"]
+        )
+        #expect(!termCmd.contains("MACOVER_AUTOMATION_TOKEN"))
+        #expect(!termCmd.contains("tok-secret"))
+        #expect(termCmd.contains("PLAYTOOLS_DEBUG"))
+
+        let nonTermEnv = Shell.sanitizedLLDBEnvironment([
+            "MACOVER_AUTOMATION_TOKEN": "tok-keep",
+            "BAD\nKEY": "x"
+        ])
+        #expect(nonTermEnv["MACOVER_AUTOMATION_TOKEN"] == "tok-keep")
+        #expect(nonTermEnv["BAD\nKEY"] == nil)
+
+        // 3. GitHubReleaseUpdateParser non-ASCII anchor resolution & prerelease ordering
+        let rendered = GitHubReleaseUpdateParser.renderInlineMarkdown(
+            "[节](docs/说明.md#版本-说明)",
+            releaseTag: "v1.3.0"
+        )
+        #expect(rendered.runs.contains { $0.link?.fragment != nil })
+        let hashOnly = GitHubReleaseUpdateParser.renderInlineMarkdown(
+            "[节](#版本-说明)",
+            releaseTag: "v1.3.0"
+        )
+        #expect(!hashOnly.runs.contains { $0.link != nil })
+        #expect(MacOverVersionComparator.isNewer("1.3.0-rc.1", than: "1.3.0-beta.2"))
+        #expect(MacOverVersionComparator.isNewer("1.3.0-rc.10", than: "1.3.0-rc.2"))
+        #expect(MacOverVersionComparator.isNewer("1.3.0", than: "1.3.0-rc.1"))
+
+        // 4. LocalCodeSigningManager rejects newline in interactive security import arguments
+        struct MockSignerExec: LocalSigningCommandExecuting {
+            func run(executablePath: String, arguments: [String]) throws -> LocalSigningCommandResult {
+                if executablePath == "/usr/bin/security" && arguments.first == "find-identity" {
+                    return LocalSigningCommandResult(exitCode: 0, output: "0 valid identities found")
+                }
+                return LocalSigningCommandResult(exitCode: 0, output: "")
+            }
+        }
+        #expect(throws: LocalCodeSigningError.self) {
+            _ = try LocalCodeSigningManager.setupLocalCertificate(
+                keychainPath: "/tmp/evil\nimport /tmp/bad.p12",
+                executor: MockSignerExec()
+            )
         }
     }
 }

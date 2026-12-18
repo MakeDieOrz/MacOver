@@ -1,12 +1,16 @@
 #include <assert.h>
 #include <ctype.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <mach-o/loader.h>
 #include <regex.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "PTArm64StubMath.h"
 #include "PTCallerAddressMath.h"
@@ -707,28 +711,22 @@ static void test_round3_cdhash_kernel_version_and_l1i(void) {
 }
 
 static void test_round3_fs_case_gid_and_prot(void) {
-    /* Three-way APFS case-sensitivity bit: VOL_CAP_FMT_CASE_SENSITIVE = 0x00000020 */
-    const uint32_t kVolCapFmtCaseSensitive = 0x00000020U;
-    uint32_t caps_format = 0x00000001U; /* initially case-insensitive macOS APFS */
-    uint32_t valid_format = 0x00000001U;
-    caps_format |= kVolCapFmtCaseSensitive;
-    valid_format |= kVolCapFmtCaseSensitive;
-    assert((caps_format & kVolCapFmtCaseSensitive) != 0U);
-    assert((valid_format & kVolCapFmtCaseSensitive) != 0U);
+    /* Production C rules: SecAccessControlCreateWithFlags remains visible while macOS-only frameworks hide
+     * case-insensitively */
+    assert(!pt_is_hidden_macos_only_dlsym_symbol_cstr("SecAccessControlCreateWithFlags"));
+    assert(pt_is_hidden_macos_only_dlsym_symbol_cstr("AuthorizationCreate"));
+    assert(pt_is_macos_only_framework_path_cstr("/system/library/frameworks/appkit.framework/appkit"));
+    assert(pt_is_macos_only_framework_path_cstr("/SYSTEM/LIBRARY/FRAMEWORKS/QUARTZ.FRAMEWORK/QUARTZ"));
+    assert(!pt_is_macos_only_framework_path_cstr("/system/library/frameworks/quartzcore.framework/quartzcore"));
 
-    /* st_gid 20 (staff) -> 501 (mobile), other gids preserved */
-    uint32_t gids_in[3] = {20U, 501U, 0U};
-    uint32_t gids_exp[3] = {501U, 501U, 0U};
-    for (size_t i = 0; i < 3; i++) {
-        uint32_t mapped = (gids_in[i] == 20U) ? 501U : gids_in[i];
-        assert(mapped == gids_exp[i]);
-    }
+    /* Production host Apple GPU family inference returns Apple7+ (>= 1007) */
+    assert(pt_infer_host_apple_gpu_family() >= 1007);
 
-    /* F_GETPROTECTIONCLASS: macOS returns 0 (PROTECTION_CLASS_NONE) -> spoof to 3
-     * (NSFileProtectionCompleteUntilFirstUserAuthentication) */
-    int raw_prot = 0;
-    int spoofed_prot = (raw_prot == 0) ? 3 : raw_prot;
-    assert(spoofed_prot > 0 && spoofed_prot == 3);
+    /* Production desktop supplemental gid filter keeps staff(20)/mobile(501) and hides everyone(12)/admin(80) */
+    assert(pt_is_desktop_supplemental_gid_c(12U));
+    assert(pt_is_desktop_supplemental_gid_c(80U));
+    assert(!pt_is_desktop_supplemental_gid_c(20U));
+    assert(!pt_is_desktop_supplemental_gid_c(501U));
 }
 
 static int verify_swift_length_prefixed_mangling(const char *s) {
@@ -813,82 +811,59 @@ static void test_round3_hidden_bundle_ids_regression(void) {
 }
 
 static void test_round4_audit_regressions(void) {
-    /* 1. Preferences dict filtering with >64 keys must use dynamic allocation and never overflow/truncate */
-    const size_t n_keys = 128U;
-    char (*keys)[32] = (char (*)[32])calloc(n_keys, 32U);
-    int *kept = (int *)calloc(n_keys, sizeof(int));
-    assert(keys != NULL && kept != NULL);
-    size_t kept_count = 0;
-    for (size_t i = 0; i < n_keys; i++) {
-        if (i == 10U || i == 75U || i == 120U) {
-            snprintf(keys[i], 32U, "com.apple.trackpad.k%zu", i);
-        } else {
-            snprintf(keys[i], 32U, "app.benign.key_%zu", i);
-        }
-        int hidden = (strncmp(keys[i], "com.apple.trackpad.", 19U) == 0);
-        if (!hidden)
-            kept[kept_count++] = (int)i;
+    /* 1. Production macOS preference keys & runtime artifacts filtering */
+    assert(pt_is_hidden_macos_pref_key_cstr("com.apple.trackpad.scaling"));
+    assert(!pt_is_hidden_macos_pref_key_cstr("app.benign.key_75"));
+    assert(pt_is_hidden_runtime_artifact_name_cstr("CoverUseBridge.framework"));
+    assert(pt_is_hidden_runtime_artifact_name_cstr("PlayTools-123.log"));
+    assert(pt_is_hidden_runtime_artifact_name_cstr("app.makedie.PlayTools"));
+    assert(!pt_is_hidden_runtime_artifact_name_cstr("DemoGameSave.plist"));
+
+    /* 2. Production IO hardware name sanitization for M-series SoC / AGX / Board IDs */
+    char io_soc[64] = "AppleT6021IO";
+    pt_sanitize_io_hardware_name_cstr(io_soc, sizeof(io_soc), "t8130", "G16P", "D84AP", "applegpu_g16p", false);
+    assert(strcmp(io_soc, "AppleT8130IO") == 0);
+    char io_agx[64] = "AGXAcceleratorG14X";
+    pt_sanitize_io_hardware_name_cstr(io_agx, sizeof(io_agx), "t8130", "G16P", "D84AP", "applegpu_g16p", false);
+    assert(strstr(io_agx, "G14") == NULL && strstr(io_agx, "G16") != NULL);
+    char io_board[64] = "AppleJ414Board";
+    pt_sanitize_io_hardware_name_cstr(io_board, sizeof(io_board), "t8130", "G16P", "D84AP", "applegpu_g16p", false);
+    assert(strcmp(io_board, "AppleD84Board") == 0);
+
+    /* 3. Production PTMetalLibRewriter bounds safety on malformed/truncated inputs */
+    const uint8_t tiny_bad[8] = { 'M', 'T', 'L', 'B', 1, 0, 0, 0 };
+    uint8_t *ml_out = NULL;
+    size_t ml_len = 0;
+    assert(!pt_metallib_rewrite_constexpr_samplers_nearest(tiny_bad, sizeof(tiny_bad), &ml_out, &ml_len));
+    assert(ml_out == NULL);
+
+    /* 4. Production PTSyntheticInputShm keystroke clamp & PTRegistration hidden FD lifecycle */
+    pt_synth_shm_v1_t shm;
+    memset(&shm, 0, sizeof(shm));
+    shm.host.magic = PT_SYNTH_SHM_MAGIC;
+    shm.host.version = PT_SYNTH_SHM_VERSION;
+    shm.host.write_index = 1ULL;
+    shm.host.slots[0].seq = 1ULL;
+    shm.host.slots[0].key_count = (uint8_t)(PT_SYNTH_MAX_KEYS + 32U);
+    for (uint16_t k = 0; k < PT_SYNTH_MAX_KEYS; k++) {
+        shm.host.slots[0].key_codes[k] = (uint16_t)(k + 1U);
     }
-    assert(kept_count == 125U);
-    assert(kept[kept_count - 1U] == 127);
-    free(kept);
-    free(keys);
+    pt_synthetic_input_reset_for_testing();
+    assert(pt_synthetic_input_init_with_buffer_for_testing(&shm, sizeof(shm)));
+    uint8_t clamped_keys = 0U;
+    uint16_t polled_keys[PT_SYNTH_MAX_KEYS] = { 0 };
+    assert(pt_synthetic_input_poll_slot_fields(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                                               &clamped_keys, polled_keys));
+    assert(clamped_keys == PT_SYNTH_MAX_KEYS);
+    assert(polled_keys[PT_SYNTH_MAX_KEYS - 1U] == PT_SYNTH_MAX_KEYS);
+    pt_synthetic_input_reset_for_testing();
 
-    /* 2. Dual-signed SuperBlob (slot 0 SHA-1 + slot 0x1000 SHA-256): prefer SHA-256 CDHash */
-    uint8_t cd_sha1[64], cd_sha256[64];
-    memset(cd_sha1, 0x11, sizeof(cd_sha1));
-    memset(cd_sha256, 0x22, sizeof(cd_sha256));
-    uint8_t h_sha1[20], h_sha256[32];
-    test_sha1_raw(cd_sha1, sizeof(cd_sha1), h_sha1);
-    test_sha256_raw(cd_sha256, sizeof(cd_sha256), h_sha256);
-    /* Simulate XNU csops(5) picking SHA-256 alt CD (0x1000) over SHA-1 primary CD (0) */
-    uint8_t kernel_cdhash[20];
-    memcpy(kernel_cdhash, h_sha256, 20U);
-    assert(memcmp(kernel_cdhash, h_sha1, 20U) != 0);
-    int matched_any = (memcmp(kernel_cdhash, h_sha1, 20U) == 0) || (memcmp(kernel_cdhash, h_sha256, 20U) == 0);
-    assert(matched_any == 1);
+    pt_register_hidden_fd(42);
+    assert(pt_is_hidden_fd(42));
+    pt_unregister_hidden_fd(42);
+    assert(!pt_is_hidden_fd(42));
 
-    /* 3. F_GETPROTECTIONCLASS: negative error (e.g. -1 / EBADF) must NEVER be rewritten to 3; only ret == 0 spoofs to 3
-     */
-    int dp_err = -1;
-    int dp_mac_zero = 0;
-    int dp_existing = 4;
-    int out_err = (dp_err == 0) ? 3 : dp_err;
-    int out_zero = (dp_mac_zero == 0) ? 3 : dp_mac_zero;
-    int out_existing = (dp_existing == 0) ? 3 : dp_existing;
-    assert(out_err == -1);
-    assert(out_zero == 3);
-    assert(out_existing == 4);
-
-    /* 4. protocol_copyMethodDescriptionList full-list copy with sentinel {NULL, NULL} never overflows */
-    typedef struct {
-        const char *name;
-        const char *types;
-    } MockMethodDesc;
-    const size_t cnt = 4U;
-    MockMethodDesc src[4] = {{"m1", "v@:"}, {"m2", "v@:"}, {"m3", "v@:"}, {"m4", "v@:"}};
-    /* Allocate (cnt + 1) slots so full copy + terminating {NULL, NULL} never writes out of bounds */
-    MockMethodDesc *dst = (MockMethodDesc *)calloc(cnt + 1U, sizeof(MockMethodDesc));
-    assert(dst != NULL);
-    size_t w = 0;
-    for (size_t i = 0; i < cnt; i++)
-        dst[w++] = src[i];
-    dst[w].name = NULL;
-    dst[w].types = NULL;
-    assert(w == cnt && dst[cnt].name == NULL && dst[cnt].types == NULL);
-    free(dst);
-
-    /* 5. NSVersionOfRunTimeLibrary: hidden macOS libs and unloaded libs must return -1 */
-    const char *hidden_or_unloaded[] = {"AppKit", "Cocoa", "ServiceManagement", "NonExistentLibXYZ"};
-    for (size_t i = 0; i < sizeof(hidden_or_unloaded) / sizeof(hidden_or_unloaded[0]); i++) {
-        int is_hidden = (strcmp(hidden_or_unloaded[i], "AppKit") == 0 || strcmp(hidden_or_unloaded[i], "Cocoa") == 0 ||
-                         strcmp(hidden_or_unloaded[i], "ServiceManagement") == 0);
-        int is_loaded = 0;
-        int32_t ver = (is_hidden || !is_loaded) ? -1 : (1677 << 16);
-        assert(ver == -1);
-    }
-
-    /* 6. Multi-digit en10+ interface matching via production PTDetectionRules */
+    /* 5. Multi-digit en10+ interface matching via production PTDetectionRules */
     assert(!pt_is_secondary_en_ifname_cstr("en0"));
     assert(pt_is_secondary_en_ifname_cstr("en1"));
     assert(pt_is_secondary_en_ifname_cstr("en9"));
@@ -896,24 +871,7 @@ static void test_round4_audit_regressions(void) {
     assert(pt_is_secondary_en_ifname_cstr("en15"));
     assert(!pt_is_secondary_en_ifname_cstr("en1a"));
 
-    /* 7. MTLDevice compat13_7 three-property symmetry: supportsBCTextureCompression, supports32BitMSAA,
-     * supports32BitFloatFiltering */
-    const char *compat13_mtl_props[] = {"supportsBCTextureCompression", "supports32BitMSAA",
-                                        "supports32BitFloatFiltering"};
-    for (size_t i = 0; i < 3U; i++) {
-        assert(strncmp(compat13_mtl_props[i], "supports", 8U) == 0);
-    }
-
-    /* 8. Darwin syscall numbers: SYS_openat_dprotected_np == 218 does NOT collide with SYS_open_dprotected_np (216) or
-     * 478 (SYS_proc_uuid_policy / other) */
-    const int kSysOpenDprotectedNp = 216;
-    const int kSysOpenatDprotectedNp = 218;
-    const int kSysOther478 = 478;
-    assert(kSysOpenatDprotectedNp != kSysOpenDprotectedNp);
-    assert(kSysOpenatDprotectedNp != kSysOther478);
-    assert(kSysOpenatDprotectedNp == 218);
-
-    /* 9. Path-component boundary, app-embedded bundle exemption & post-13.7 framework filter via production
+    /* 6. Path-component boundary, app-embedded bundle exemption & post-13.7 framework filter via production
      * PTDetectionRules */
     assert(pt_path_has_component("/System/Library/Frameworks/Cocoa.framework/Cocoa", "Cocoa.framework"));
     assert(pt_path_has_component("/System/Library/Frameworks/Cocoa.framework", "Cocoa.framework"));
@@ -1764,6 +1722,17 @@ static void test_v41_metallib_rewriter(void) {
     total = pt_test_build_synthetic_metallib(mtlb, sizeof(mtlb), UINT64_C(0x807bff0000080049),
                                              UINT64_C(0x807bff0000082049), &bc_off, &bc_len, &hash_off);
     assert(!pt_metallib_rewrite_constexpr_samplers_nearest(mtlb, total, &out, &out_len));
+
+    /* Nearest filters with non-zero max_anisotropy bits (0x00F00000) get cleared cleanly */
+    total = pt_test_build_synthetic_metallib(mtlb, sizeof(mtlb), UINT64_C(0x807bff0000380049),
+                                             UINT64_C(0x807bff0000282049), &bc_off, &bc_len, &hash_off);
+    assert(pt_metallib_rewrite_constexpr_samplers_nearest(mtlb, total, &out, &out_len));
+    assert(out != NULL && out_len == total);
+    CC_SHA256(out + bc_off, (CC_LONG)bc_len, expected_sha);
+    assert(memcmp(out + hash_off, expected_sha, CC_SHA256_DIGEST_LENGTH) == 0);
+    assert(!pt_metallib_rewrite_constexpr_samplers_nearest(out, out_len, &out2, &out2_len));
+    assert(out2 == NULL);
+    free(out);
 }
 
 static void test_perf_sorted_rules_and_reverse_dlsym_parity(void) {
@@ -2201,13 +2170,13 @@ static void test_lumine_synthetic_input_shm_and_payment_guard(void) {
 static void test_wave3a_detection_rules_and_metallib_optimizations(void) {
     /* 1. dlsym macOS-only switch(symbol[0]) dispatch coverage across every bucket + negatives */
     PT_ASSERT_CSTR(pt_is_hidden_macos_only_dlsym_symbol_cstr, true, "SecCodeCopySelf", "SCPreferencesCreate",
-                   "AudioObjectGetPropertyData", "AuthorizationCreate", "MTLCopyAllDevices", "MDQueryCreate",
-                   "CGMainDisplayID", "CGDisplayBounds", "CVDisplayLinkCreateWithActiveCGDisplays",
+                   "AudioObjectGetPropertyData", "AuthorizationCreate", "MTLCopyAllDevicesWithObserver",
+                   "MDQueryCreate", "CGMainDisplayID", "CGDisplayBounds", "CVDisplayLinkCreateWithActiveCGDisplays",
                    "CTFontManagerCopyAvailableFontURLs", "FSEventStreamCreate", "LSOpenCFURLRef", "csr_check",
                    "IOBluetoothDevice", "IOHIDManagerCreate", "_dyld_present", "_LSASNCreate", "NSAddImage",
                    "dyld_shared_cache_for_each_subcache4Rosetta");
     PT_ASSERT_CSTR(pt_is_hidden_macos_only_dlsym_symbol_cstr, false, "printf", "objc_msgSend",
-                   "MTLCreateSystemDefaultDevice", "CGContextDrawImage", "SecItemCopyMatching",
+                   "MTLCreateSystemDefaultDevice", "MTLCopyAllDevices", "CGContextDrawImage", "SecItemCopyMatching",
                    "SCNetworkReachabilityCreateWithName", "NSLog", "", NULL);
 
     /* 2. Single-pass Swift mangled type matcher & qualified token switch(tok[0]) */
@@ -2429,6 +2398,89 @@ static void test_wave3b_caller_math_and_sysctl_optimizations(void) {
     }
 }
 
+static void test_env_leak_audit_regressions(void) {
+    assert(pt_is_hidden_runtime_artifact_name_cstr("PlayTools-1234.log"));
+    assert(pt_is_hidden_runtime_artifact_name_cstr("CoverUseBridge.dylib"));
+    assert(!pt_is_hidden_runtime_artifact_name_cstr("normal_game.log"));
+
+    assert(pt_is_hidden_thread_name_cstr("com.apple.uikit.axbridge"));
+    assert(pt_is_hidden_thread_name_cstr("CoverUseWorker"));
+    assert(pt_is_hidden_thread_name_cstr("LumineInput"));
+
+    assert(pt_is_hidden_env_key_cstr("PLAYSHADOW_FOO"));
+    assert(pt_is_hidden_env_key_cstr("LUMINE_BRIDGE"));
+    assert(pt_is_hidden_env_key_cstr("VPHONE_API_TOKEN"));
+    assert(pt_is_hidden_env_key_cstr("CFNETWORK_DIAGNOSTICS"));
+    assert(pt_is_hidden_env_key_cstr("OBJC_PRINT_IMAGES"));
+    assert(pt_is_hidden_env_key_cstr("MallocScribble"));
+
+    assert(pt_is_hidden_macos_pref_key_cstr("NSUserKeyEquivalents"));
+    assert(pt_is_hidden_macos_pref_key_cstr("NSNavLastRootDirectory"));
+
+    pt_synthetic_input_reset_for_testing();
+    char tmp_root[] = "/tmp/pt_synth_lazy_XXXXXX";
+    assert(mkdtemp(tmp_root) != NULL);
+    pt_synthetic_input_shm_init("com.example.lazy", tmp_root);
+
+    char synth_dir[PATH_MAX];
+    snprintf(synth_dir, sizeof(synth_dir), "%s/Library/Containers/app.makedie.MacOver/SyntheticInput", tmp_root);
+    assert(access(synth_dir, F_OK) != 0);
+    assert(!pt_synthetic_input_try_attach());
+
+    char lib_dir[PATH_MAX];
+    char cont_dir[PATH_MAX];
+    char macover_dir[PATH_MAX];
+    snprintf(lib_dir, sizeof(lib_dir), "%s/Library", tmp_root);
+    snprintf(cont_dir, sizeof(cont_dir), "%s/Library/Containers", tmp_root);
+    snprintf(macover_dir, sizeof(macover_dir), "%s/Library/Containers/app.makedie.MacOver", tmp_root);
+    assert(mkdir(lib_dir, 0700) == 0);
+    assert(mkdir(cont_dir, 0700) == 0);
+    assert(mkdir(macover_dir, 0700) == 0);
+    assert(mkdir(synth_dir, 0700) == 0);
+
+    char shm_file[PATH_MAX];
+    snprintf(shm_file, sizeof(shm_file), "%s/com.example.lazy.shm", synth_dir);
+    int fd = open(shm_file, O_RDWR | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0);
+    assert(ftruncate(fd, (off_t)PT_SYNTH_SHM_SIZE) == 0);
+    close(fd);
+
+    assert(pt_synthetic_input_try_attach());
+    pt_synthetic_input_reset_for_testing();
+    unlink(shm_file);
+    rmdir(synth_dir);
+    rmdir(macover_dir);
+    rmdir(cont_dir);
+    rmdir(lib_dir);
+    rmdir(tmp_root);
+}
+
+static void test_batch_c_rules_and_sfsymbols(void) {
+    /* SF Symbols 18.4+ denylist */
+    assert(pt_is_post18_3_sf_symbol_name_cstr("1.calendar"));
+    assert(pt_is_post18_3_sf_symbol_name_cstr("1.calendar.ar"));
+    assert(!pt_is_post18_3_sf_symbol_name_cstr("star.fill"));
+    assert(!pt_is_post18_3_sf_symbol_name_cstr("apple.intelligence"));
+    assert(!pt_is_post18_3_sf_symbol_name_cstr(""));
+    assert(!pt_is_post18_3_sf_symbol_name_cstr(NULL));
+
+    /* Supplemental & system font visibility rules */
+    assert(pt_is_ios_present_supplemental_font_filename_cstr("ChalkboardSE.ttc"));
+    assert(pt_is_ios_present_supplemental_font_filename_cstr("Bodoni 72.ttc"));
+    assert(pt_is_ios_present_supplemental_font_filename_cstr("Arial.ttf"));
+    assert(!pt_is_ios_present_supplemental_font_filename_cstr("Chalkboard.ttc"));
+    assert(!pt_is_ios_present_supplemental_font_filename_cstr("Geneva.ttf"));
+
+    assert(pt_is_hidden_macos_system_font_filename_cstr("Monaco.ttf"));
+    assert(pt_is_hidden_macos_system_font_filename_cstr("Apple Braille.ttf"));
+    assert(!pt_is_hidden_macos_system_font_filename_cstr("Helvetica.ttc"));
+    assert(!pt_is_hidden_macos_system_font_filename_cstr("NotoSansKannada.ttc"));
+
+    assert(pt_is_hidden_desktop_font_name_cstr("Chalkboard"));
+    assert(!pt_is_hidden_desktop_font_name_cstr("Chalkboard SE"));
+    assert(!pt_is_hidden_desktop_font_name_cstr("Noto Sans Kannada"));
+}
+
 int main(void) {
     test_der_entitlements_encoding_and_superblob_rewrite();
     test_attr_ref_zero_fill();
@@ -2466,6 +2518,8 @@ int main(void) {
     test_lumine_synthetic_input_shm_and_payment_guard();
     test_wave3a_detection_rules_and_metallib_optimizations();
     test_wave3b_caller_math_and_sysctl_optimizations();
+    test_env_leak_audit_regressions();
+    test_batch_c_rules_and_sfsymbols();
 
     /* Wave 5 post-audit regression: .pt_metallib_ cache & temp artifacts stay hidden */
     assert(pt_is_hidden_runtime_artifact_name_cstr(".pt_metallib_cache"));
