@@ -398,7 +398,8 @@ struct StudioTrafficBrowser: View {
         }
         .disabled(entry.isMetadataOnly)
         Button("studio.traffic.copyCurl", systemImage: "terminal") {
-            MITMCurlExporter.cURLCommand(for: entry).copyToClipBoard()
+            MITMCurlExporter.cURLCommand(for: entry, redactSensitive: true)
+                .copyToClipBoard(transient: true)
         }
         Button("studio.traffic.mockFromResponse", systemImage: "wand.and.stars") {
             guard let app else { return }
@@ -446,7 +447,9 @@ struct StudioTrafficBrowser: View {
         }
         .disabled(app == nil)
         Divider()
-        Button("studio.traffic.copyURL", systemImage: "link") { entry.urlString.copyToClipBoard() }
+        Button("studio.traffic.copyURL", systemImage: "link") {
+            HARExporter.redactURLString(entry.urlString).copyToClipBoard(transient: true)
+        }
     }
 
     private func updateAppSettings(_ app: PlayApp, _ mutate: (inout AppSettingsData) -> Void) {
@@ -480,7 +483,11 @@ struct StudioTrafficBrowser: View {
             Task.detached(priority: .userInitiated) {
                 do {
                     let data = try store.exportHAR()
-                    try data.write(to: url, options: .atomic)
+                    try POSIXFileIO.writeFileAtomicallyNoFollow(
+                        data: data,
+                        to: url,
+                        permissions: 0o600
+                    )
                 } catch {
                     await MainActor.run {
                         PlayCoverDiagnostics.reportError(error)
@@ -609,7 +616,12 @@ struct StudioTrafficDetail: View {
             let hex = needHex ? HTTPBodyDecoder.hexString(for: hexPreviewSlice) : nil
             let decodedCG: CGImage?
             if needsImageDecode, let source = CGImageSourceCreateWithData(rawData as CFData, nil) {
-                decodedCG = CGImageSourceCreateImageAtIndex(source, 0, nil)
+                let thumbOpts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 640,
+                    kCGImageSourceCreateThumbnailWithTransform: true
+                ]
+                decodedCG = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary)
             } else {
                 decodedCG = nil
             }
@@ -624,8 +636,6 @@ struct StudioTrafficDetail: View {
                     cgImage: cgImage,
                     size: NSSize(width: cgImage.width, height: cgImage.height)
                 )
-            } else if needsImageDecode {
-                decodedPreviewImage = NSImage(data: rawData)
             } else {
                 decodedPreviewImage = nil
             }
@@ -684,7 +694,8 @@ struct StudioTrafficDetail: View {
                         .help("studio.traffic.editReplay")
                 }
                 Button {
-                    MITMCurlExporter.cURLCommand(for: entry).copyToClipBoard()
+                    MITMCurlExporter.cURLCommand(for: entry, redactSensitive: true)
+                        .copyToClipBoard(transient: true)
                 } label: {
                     Image(systemName: "terminal")
                 }

@@ -130,6 +130,14 @@ nonisolated extension PlayApp {
     }
 
     func createAlias() {
+        guard Shell.isValidBundleIdentifier(info.bundleIdentifier) else {
+            return
+        }
+        let aliasDirPath = PlayApp.aliasDirectory.standardizedFileURL.path
+        let aliasDirPrefix = aliasDirPath.hasSuffix("/") ? aliasDirPath : (aliasDirPath + "/")
+        guard aliasURL.standardizedFileURL.path.hasPrefix(aliasDirPrefix) else {
+            return
+        }
         do {
             try FileManager.default.createDirectory(atPath: PlayApp.aliasDirectory.path,
                                                     withIntermediateDirectories: true,

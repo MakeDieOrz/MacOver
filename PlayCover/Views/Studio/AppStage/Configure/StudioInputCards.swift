@@ -17,7 +17,7 @@ struct StudioInputCards: View {
     var app: PlayApp
     @Bindable var settings: AppSettings
 
-    @State private var keymapVM: KeymapViewVM
+    @State private var keymapVM: KeymapViewVM?
     @State private var newKeymapName = ""
     @State private var renamingURL: URL?
     @State private var renameText = ""
@@ -28,7 +28,6 @@ struct StudioInputCards: View {
     init(app: PlayApp, settings: AppSettings) {
         self.app = app
         self.settings = settings
-        _keymapVM = State(initialValue: KeymapViewVM(app: app, loadCacheImmediately: false))
     }
 
     private func validate(_ name: String) -> StudioKeymapNameValidation {
@@ -41,7 +40,15 @@ struct StudioInputCards: View {
             controllerCard
             keymapsCard
         }
-        .onAppear { keymapVM.ensureLoaded() }
+        .task(id: app.info.bundleIdentifier) {
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            if keymapVM == nil || keymapVM?.app !== app {
+                keymapVM = KeymapViewVM(app: app, loadCacheImmediately: true)
+            } else {
+                keymapVM?.ensureLoaded()
+            }
+        }
         .alert("confirm.resetKeymap.title", isPresented: isPresented($pendingReset)) {
             Button("button.Cancel", role: .cancel) { pendingReset = nil }
             Button("button.Reset", role: .destructive) {
@@ -160,7 +167,9 @@ struct StudioInputCards: View {
         range: ClosedRange<Float>
     ) -> some View {
         MCSettingRow(title: Text(verbatim: MCLocalizer.format(key, locale: locale, value.wrappedValue * 100))) {
-            Slider(value: value, in: range)
+            Slider(value: value, in: range) { editing in
+                if !editing { _ = settings.flush() }
+            }
                 .frame(maxWidth: 200)
         }
     }
@@ -170,7 +179,9 @@ struct StudioInputCards: View {
         value: Binding<Float>
     ) -> some View {
         MCSettingRow(title: Text(verbatim: MCLocalizer.format(key, locale: locale, value.wrappedValue))) {
-            Slider(value: value, in: 1.0...24.0)
+            Slider(value: value, in: 1.0...24.0) { editing in
+                if !editing { _ = settings.flush() }
+            }
                 .frame(maxWidth: 200)
         }
     }
@@ -191,7 +202,7 @@ struct StudioInputCards: View {
             }
             .controlSize(.small)
             .padding(.bottom, MCSpacing.small)
-            ForEach(keymapVM.keymapURLS, id: \.self) { url in
+            ForEach(keymapVM?.keymapURLS ?? [], id: \.self) { url in
                 keymapRow(url)
             }
         }
@@ -200,7 +211,7 @@ struct StudioInputCards: View {
     @ViewBuilder
     private func keymapRow(_ url: URL) -> some View {
         let name = StudioKeymapController.displayName(for: url)
-        let isDefault = url == keymapVM.defaultKm
+        let isDefault = url == keymapVM?.defaultKm
         if renamingURL == url {
             let validation = validate(renameText)
             HStack(spacing: MCSpacing.small) {
@@ -233,7 +244,7 @@ struct StudioInputCards: View {
                 }
                 Spacer(minLength: MCSpacing.small)
                 if !isDefault {
-                    Button("settings.defaultKm") { keymapVM.setDefaultKeymap(keymap: url) }
+                    Button("settings.defaultKm") { keymapVM?.setDefaultKeymap(keymap: url) }
                         .controlSize(.small)
                 }
                 iconButton("tag", help: "lumine.keymap.annotateButton") {
@@ -269,7 +280,7 @@ struct StudioInputCards: View {
     private func createKeymap() {
         if app.keymapping.createEmptyKeymap(name: newKeymapName) {
             newKeymapName = ""
-            keymapVM.reloadKeymapCache()
+            keymapVM?.reloadKeymapCache()
         } else {
             PlayCoverDiagnostics.reportError(MCLocalizer.localized("alert.errorKmCreated", locale: locale))
         }
@@ -278,7 +289,7 @@ struct StudioInputCards: View {
     private func importKeymap() {
         let target = newKeymapName
         app.keymapping.importKeymap(name: target) { success in
-            keymapVM.reloadKeymapCache()
+            keymapVM?.reloadKeymapCache()
             if success {
                 newKeymapName = ""
             } else {
@@ -292,7 +303,7 @@ struct StudioInputCards: View {
         renamingURL = nil
         renameText = ""
         if app.keymapping.renameKeymap(prevName: previous, newName: next) {
-            keymapVM.reloadKeymapCache()
+            keymapVM?.reloadKeymapCache()
         } else {
             PlayCoverDiagnostics.reportError(MCLocalizer.localized("alert.errorRenameKm", locale: locale))
         }
@@ -302,7 +313,7 @@ struct StudioInputCards: View {
         if !app.keymapping.deleteKeymap(name: name) {
             PlayCoverDiagnostics.reportError(MCLocalizer.format("settings.deleteKmFailed", locale: locale, name))
         }
-        keymapVM.reloadKeymapCache()
+        keymapVM?.reloadKeymapCache()
     }
 }
 

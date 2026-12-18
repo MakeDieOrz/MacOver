@@ -36,6 +36,13 @@ nonisolated enum LumineTakeoverError: Error, LocalizedError, Sendable {
     }
 }
 
+nonisolated private final class WeakTakeoverMonitorBox: @unchecked Sendable {
+    weak var monitor: LumineHumanTakeoverMonitor?
+    init(_ monitor: LumineHumanTakeoverMonitor) {
+        self.monitor = monitor
+    }
+}
+
 nonisolated final class LumineHumanTakeoverMonitor: @unchecked Sendable {
     typealias TakeoverCallback = @Sendable (LumineTakeoverReason) -> Void
 
@@ -47,6 +54,7 @@ nonisolated final class LumineHumanTakeoverMonitor: @unchecked Sendable {
     private var runLoopSource: CFRunLoopSource?
     private var tapRunLoop: CFRunLoop?
     private var tapThread: Thread?
+    private var tapExitSemaphore: DispatchSemaphore?
     private var callback: TakeoverCallback?
     private var monitorMode: LumineTakeoverMonitorMode = .emergencyStopOnly
     private var lastMousePoint: CGPoint?
@@ -149,7 +157,8 @@ nonisolated final class LumineHumanTakeoverMonitor: @unchecked Sendable {
                 | (1 << CGEventType.scrollWheel.rawValue)
         }
 
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let callbackBox = WeakTakeoverMonitorBox(self)
+        let boxPtr = Unmanaged.passRetained(callbackBox).toOpaque()
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -159,12 +168,13 @@ nonisolated final class LumineHumanTakeoverMonitor: @unchecked Sendable {
                 guard let userInfo else {
                     return Unmanaged.passUnretained(event)
                 }
-                let monitor = Unmanaged<LumineHumanTakeoverMonitor>.fromOpaque(userInfo).takeUnretainedValue()
-                monitor.processCGEvent(type: type, event: event)
+                let box = Unmanaged<WeakTakeoverMonitorBox>.fromOpaque(userInfo).takeUnretainedValue()
+                box.monitor?.processCGEvent(type: type, event: event)
                 return Unmanaged.passUnretained(event)
             },
-            userInfo: selfPtr
+            userInfo: boxPtr
         ) else {
+            Unmanaged<WeakTakeoverMonitorBox>.fromOpaque(boxPtr).release()
             throw LumineTakeoverError.eventTapCreationFailed
         }
 
@@ -179,7 +189,14 @@ nonisolated final class LumineHumanTakeoverMonitor: @unchecked Sendable {
         }
 
         let readySem = DispatchSemaphore(value: 0)
+        let exitSem = DispatchSemaphore(value: 0)
+        let retainedBox = callbackBox
         let thread = Thread { [weak self] in
+            defer {
+                retainedBox.monitor = nil
+                Unmanaged.passUnretained(retainedBox).release()
+                exitSem.signal()
+            }
             let rl = CFRunLoopGetCurrent()
             if let source {
                 CFRunLoopAddSource(rl, source, .commonModes)
@@ -196,18 +213,20 @@ nonisolated final class LumineHumanTakeoverMonitor: @unchecked Sendable {
 
         lock.withLock {
             tapThread = thread
+            tapExitSemaphore = exitSem
         }
         thread.start()
         readySem.wait()
     }
 
     func stop() {
-        let state: (CFMachPort?, CFRunLoopSource?, CFRunLoop?) = lock.withLock {
-            let captured = (eventTap, runLoopSource, tapRunLoop)
+        let state: (CFMachPort?, CFRunLoopSource?, CFRunLoop?, DispatchSemaphore?) = lock.withLock {
+            let captured = (eventTap, runLoopSource, tapRunLoop, tapExitSemaphore)
             eventTap = nil
             runLoopSource = nil
             tapRunLoop = nil
             tapThread = nil
+            tapExitSemaphore = nil
             callback = nil
             lastMousePoint = nil
             triggered = false
@@ -223,6 +242,9 @@ nonisolated final class LumineHumanTakeoverMonitor: @unchecked Sendable {
         }
         if let rl = state.2 {
             CFRunLoopStop(rl)
+        }
+        if let exitSem = state.3 {
+            _ = exitSem.wait(timeout: .now() + .seconds(1))
         }
     }
 

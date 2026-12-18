@@ -64,7 +64,7 @@ struct StudioRunningAppChip: View {
     }
 
     private var telemetryLine: String? {
-        guard let snap = dependencies.telemetryStore.snapshot(for: app.info.bundleIdentifier) else {
+        guard let snap = dependencies.telemetryStore.channel(for: app.info.bundleIdentifier).snapshot else {
             return nil
         }
         var parts: [String] = []

@@ -365,7 +365,7 @@ final class MCPExtensionRunner {
             guard let net = step.network else {
                 throw AXBridgeError.actionFailed("Missing network filter")
             }
-            let extracted = try coordinator.extractLatestNetworkEntry(
+            let extracted = try await coordinator.extractLatestNetworkEntry(
                 bundleID: bundleID,
                 filter: net,
                 args: args
@@ -459,9 +459,7 @@ final class MCPExtensionRunner {
                     lastStableText = snap.text
                     stableSince = now
                 }
-            } else if let waitTarget = step.target ?? step.until?.text.map({
-                MCPExtensionTarget(text: MCPExtensionValidator.interpolate($0, args: args))
-            }) {
+            } else if let waitTarget = step.target ?? step.until?.text.map({ MCPExtensionTarget(text: $0) }) {
                 do {
                     let useFastOCR = Self.canUseFastOCR(for: waitTarget, args: args)
                     _ = try await resolveTarget(waitTarget, app: app, pid: pid, args: args, fastOCR: useFastOCR)

@@ -260,7 +260,7 @@ nonisolated class Uninstaller {
             format: NSLocalizedString("uninstaller.fda.message", comment: ""),
             err.localizedDescription
         )
-        let presenter = alertPresenter ?? AlertPresenter()
+        guard let presenter = alertPresenter else { return }
         let response = await presenter.present(
             PlayCoverAlertRequest(
                 title: NSLocalizedString("uninstaller.fda.title", comment: ""),
@@ -565,6 +565,7 @@ nonisolated class Uninstaller {
                     fullPruneURLs.append(contentsOf: cacheURLs)
 
                     let prunedIdsBox = Mutex<Set<String>>([])
+                    let failedIdsBox = Mutex<Set<String>>([])
 
                     let hostCacheDirNames: Set<String> = [
                         "Containers",
@@ -583,21 +584,27 @@ nonisolated class Uninstaller {
                                 if isHostCacheDir && !isSafeToClearHostCaches(for: resolvedId) {
                                     return
                                 }
-                                if isContainersDir {
-                                    try clearAppContainer(file, bundleId: resolvedId)
-                                } else {
-                                    try removeOrTrashItem(file)
-                                    if dirName == "App Settings" {
-                                        let certsBundle = file.appendingPathExtension("certs")
-                                        try? removeOrTrashItem(certsBundle)
+                                do {
+                                    if isContainersDir {
+                                        try clearAppContainer(file, bundleId: resolvedId)
+                                    } else {
+                                        try removeOrTrashItem(file)
+                                        if dirName == "App Settings" {
+                                            let certsBundle = file.appendingPathExtension("certs")
+                                            try? removeOrTrashItem(certsBundle)
+                                        }
                                     }
+                                    prunedIdsBox.withLock { _ = $0.insert(resolvedId) }
+                                } catch {
+                                    failedIdsBox.withLock { _ = $0.insert(resolvedId) }
+                                    PlayCoverDiagnostics.reportError(error)
                                 }
-                                prunedIdsBox.withLock { _ = $0.insert(resolvedId) }
                             }
                         }
                     }
 
-                    let prunedIds = prunedIdsBox.withLock { $0 }
+                    let failedIds = failedIdsBox.withLock { $0 }
+                    let prunedIds = prunedIdsBox.withLock { $0 }.subtracting(failedIds)
 
                     let remaining = cachedIds.filter { !$0.isEmpty && !prunedIds.contains($0) }
                     let output = remaining.isEmpty ? "" : "\(remaining.joined(separator: "\n"))\n"

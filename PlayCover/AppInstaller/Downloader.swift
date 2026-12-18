@@ -264,9 +264,12 @@ nonisolated final class DownloadApp: Sendable {
     }
 
     private func proceedDownload(_ finalURL: URL) {
-        guard let scheme = finalURL.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" else {
+        guard finalURL.isValidRemoteWebURL() else {
             PlayCoverDiagnostics.log("Refused download for unsupported URL scheme: \(finalURL)", isError: true)
+            Task { @MainActor in
+                downloadVM.next(.failed, 0, 1)
+                downloadVM.storeAppData = nil
+            }
             return
         }
         Task { @MainActor in

@@ -495,6 +495,9 @@ actor AXAccessibilityEngine {
         }
         let metrics = Self.queryWindowContentMetricsDirect(pid: pid, windowFrame: windowFrame)
         if Self.isProcessTrusted(prompt: false) {
+            if viewportMetricsCache.count >= 64, let oldestKey = viewportMetricsCache.keys.first {
+                viewportMetricsCache.removeValue(forKey: oldestKey)
+            }
             viewportMetricsCache[key] = CachedViewportMetrics(
                 contentFrame: metrics.contentFrame,
                 titlebarHeight: metrics.titlebarHeight,
@@ -711,8 +714,16 @@ actor AXAccessibilityEngine {
         )
         let baseOrigin = metrics.contentFrame?.origin ?? CGPoint(x: winFrame.x, y: winFrame.y)
         let topOffset = metrics.contentFrame == nil ? (metrics.titlebarHeight ?? 0) : 0
-        let screenX = Float(baseOrigin.x + logicalPoint.x)
-        let screenY = Float(baseOrigin.y + topOffset + logicalPoint.y)
+        let contentSize = metrics.contentFrame?.size ?? CGSize(
+            width: winFrame.width,
+            height: max(1, winFrame.height - topOffset)
+        )
+        let scaleX = winFrame.width > 0 ? (contentSize.width / winFrame.width) : 1.0
+        let scaleY = (winFrame.height - topOffset) > 0
+            ? (contentSize.height / max(1, winFrame.height - topOffset))
+            : 1.0
+        let screenX = Float(baseOrigin.x + logicalPoint.x * scaleX)
+        let screenY = Float(baseOrigin.y + topOffset + logicalPoint.y * scaleY)
 
         var hitElement: AXUIElement?
         let hitErr = AXUIElementCopyElementAtPosition(appElement, screenX, screenY, &hitElement)
@@ -873,7 +884,11 @@ actor AXAccessibilityEngine {
         Task { [weak self] in
             do {
                 try await pooled.start(window: window)
-                await self?.registerWarmedStream(pooled, pid: pid)
+                guard let self else {
+                    await pooled.stop()
+                    return
+                }
+                await self.registerWarmedStream(pooled, pid: pid)
             } catch {
                 await self?.finishWarmAttempt(pid: pid, failedStream: pooled)
             }
@@ -991,7 +1006,8 @@ actor AXAccessibilityEngine {
         if !options.drawGrid && options.overlayNodes.isEmpty && !needsResize {
             finalImage = workingImage
         } else {
-            let colorSpace = workingImage.colorSpace ?? sharedSRGBColorSpace
+            let candidateCS = workingImage.colorSpace
+            let colorSpace = (candidateCS?.model == .rgb) ? (candidateCS ?? sharedSRGBColorSpace) : sharedSRGBColorSpace
             guard let ctx = CGContext(
                 data: nil,
                 width: targetW,
@@ -1262,6 +1278,32 @@ actor AXAccessibilityEngine {
         ctx.restoreGState()
     }
 
+    static func normalizedKeyName(_ rawKey: String) -> String {
+        rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    static func normalizedModifiers(_ modifiers: [String]) -> Set<String> {
+        var result: Set<String> = []
+        for mod in modifiers {
+            switch mod.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "cmd", "command", "meta", "super":
+                result.insert("cmd")
+            case "shift":
+                result.insert("shift")
+            case "opt", "option", "alt":
+                result.insert("opt")
+            case "ctrl", "control":
+                result.insert("ctrl")
+            default:
+                let cleaned = mod.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !cleaned.isEmpty {
+                    result.insert(cleaned)
+                }
+            }
+        }
+        return result
+    }
+
     func sendKeyboardEvent(pid: pid_t, key: String, modifiers: [String]) throws {
         guard Self.isProcessTrusted(prompt: false) else {
             throw AXBridgeError.permissionDenied
@@ -1275,15 +1317,15 @@ actor AXAccessibilityEngine {
             throw AXBridgeError.actionFailed("Failed to allocate CGEvent for key '\(key)'")
         }
         var flags: CGEventFlags = []
-        for mod in modifiers {
-            switch mod.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "cmd", "command", "meta":
+        for mod in Self.normalizedModifiers(modifiers) {
+            switch mod {
+            case "cmd":
                 flags.insert(.maskCommand)
             case "shift":
                 flags.insert(.maskShift)
-            case "opt", "option", "alt":
+            case "opt":
                 flags.insert(.maskAlternate)
-            case "ctrl", "control":
+            case "ctrl":
                 flags.insert(.maskControl)
             default:
                 break
@@ -1313,7 +1355,6 @@ actor AXAccessibilityEngine {
     ]
 
     private static func virtualKeyCode(for rawKey: String) -> CGKeyCode? {
-        let lower = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return keyCodeTable[lower]
+        keyCodeTable[normalizedKeyName(rawKey)]
     }
 }

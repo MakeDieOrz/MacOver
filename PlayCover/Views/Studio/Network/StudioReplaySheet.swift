@@ -134,17 +134,32 @@ struct StudioReplaySheet: View {
         isSending = true
         errorMessage = nil
         let parsedHeaders = Self.parseHeaders(headersText)
-        let originalKeys = Set(entry.requestHeaders.keys.map { $0.lowercased() })
+        let originalByLower: [String: String] = Dictionary(
+            entry.requestHeaders.map { ($0.key.lowercased(), $0.value) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let originalKeys = Set(originalByLower.keys)
         let updatedKeys = Set(parsedHeaders.keys.map { $0.lowercased() })
         let removedKeys = entry.requestHeaders.keys.filter { key in
             let lower = key.lowercased()
             return originalKeys.contains(lower) && !updatedKeys.contains(lower)
         }
-        let bodyData: Data? = bodyText.isEmpty ? nil : Data(bodyText.utf8)
+        let changedHeaders = parsedHeaders.filter { pair in
+            originalByLower[pair.key.lowercased()] != pair.value
+        }
+        let hadInitialBody = !(entry.requestBody?.isEmpty ?? true)
+        let bodyData: Data?
+        if !bodyText.isEmpty {
+            bodyData = Data(bodyText.utf8)
+        } else if hadInitialBody {
+            bodyData = Data()
+        } else {
+            bodyData = nil
+        }
         let overrides = MITMReplayOverrides(
             method: method,
             urlString: urlString.trimmingCharacters(in: .whitespacesAndNewlines),
-            setHeaders: parsedHeaders,
+            setHeaders: changedHeaders,
             removeHeaders: removedKeys,
             body: bodyData
         )

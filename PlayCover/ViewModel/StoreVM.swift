@@ -294,7 +294,8 @@ class StoreVM {
 
         do {
             let decodedData = try JSONDecoder().decode(SourceJSON.self, from: dataToDecode)
-            let boundData = SourceJSON(name: decodedData.name, data: decodedData.data, id: sourceId)
+            let sanitized = sanitizeFeedApps(decodedData.data)
+            let boundData = SourceJSON(name: decodedData.name, data: sanitized, id: sourceId)
             return (boundData, .valid)
         } catch {
             do {
@@ -302,12 +303,36 @@ class StoreVM {
                     ? url.deletingPathExtension().lastPathComponent
                     : (url.host ?? url.absoluteString)
                 let oldTypeJson = try JSONDecoder().decode([SourceAppsData].self, from: dataToDecode)
-                let decodedData = SourceJSON(name: sourceName, data: oldTypeJson, id: sourceId)
+                let sanitized = sanitizeFeedApps(oldTypeJson)
+                let decodedData = SourceJSON(name: sourceName, data: sanitized, id: sourceId)
                 return (decodedData, .valid)
             } catch {
                 debugPrint("Error decoding JSON from URL: \(url): \(error)")
                 return (nil, .badjson)
             }
+        }
+    }
+
+    private static func sanitizeFeedApps(_ apps: [SourceAppsData]) -> [SourceAppsData] {
+        apps.compactMap { entry in
+            guard let linkURL = URL(string: entry.link), linkURL.isValidRemoteWebURL() else {
+                return nil
+            }
+            let safeLookup: String
+            if let lookupURL = URL(string: entry.itunesLookup),
+               lookupURL.isValidRemoteWebURL(requireHTTPS: true) {
+                safeLookup = entry.itunesLookup
+            } else {
+                safeLookup = ""
+            }
+            return SourceAppsData(
+                bundleID: entry.bundleID,
+                name: entry.name,
+                version: entry.version,
+                itunesLookup: safeLookup,
+                link: entry.link,
+                checksum: entry.checksum
+            )
         }
     }
 

@@ -108,6 +108,7 @@ final class UpdaterViewModel {
     @ObservationIgnored var performUpdateTermination: (@MainActor () async -> Void)?
     @ObservationIgnored private var homebrewUpdateTask: Task<Void, Never>?
     @ObservationIgnored private var updateRunGeneration: Int = 0
+    @ObservationIgnored private var checkGeneration: Int = 0
     @ObservationIgnored private var pendingManualPresentationTarget: GitHubUpdatePresentationTarget?
 
     var isHomebrewUpdating: Bool {
@@ -128,6 +129,7 @@ final class UpdaterViewModel {
         didSet {
             guard releaseChannel != oldValue else { return }
             userDefaults.set(releaseChannel.rawValue, forKey: Self.releaseChannelKey)
+            checkGeneration &+= 1
             currentCheckTask?.cancel()
             currentCheckTask = nil
             isCheckingGitHubUpdates = false
@@ -512,6 +514,8 @@ final class UpdaterViewModel {
             return
         }
 
+        checkGeneration &+= 1
+        let gen = checkGeneration
         isCheckingGitHubUpdates = true
         pendingManualPresentationTarget = userInitiated ? resolvePresentationTarget(preferred: presentationTarget) : nil
         if userInitiated {
@@ -519,50 +523,30 @@ final class UpdaterViewModel {
             githubUpdateStatusIsError = false
         }
 
+        let channel = self.releaseChannel
+        let currentVer = self.currentAppVersion
         currentCheckTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.isCheckingGitHubUpdates = false
-                self.currentCheckTask = nil
-                self.pendingManualPresentationTarget = nil
+                if self.checkGeneration == gen {
+                    self.isCheckingGitHubUpdates = false
+                    self.currentCheckTask = nil
+                    self.pendingManualPresentationTarget = nil
+                }
             }
 
-            guard let releaseURL = GitHubReleaseUpdateParser.allReleasesAPIURL else { return }
-            var request = URLRequest(
-                url: releaseURL,
-                cachePolicy: .reloadIgnoringLocalCacheData,
-                timeoutInterval: 10
-            )
-            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-            request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
-            request.setValue("MacOver/\(self.currentAppVersion)", forHTTPHeaderField: "User-Agent")
-
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
-                guard let http = response as? HTTPURLResponse else {
-                    throw URLError(.badServerResponse)
-                }
-                guard (200..<300).contains(http.statusCode) else {
-                    throw NSError(
-                        domain: "GitHubReleaseUpdate",
-                        code: http.statusCode,
-                        userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
-                    )
-                }
+                let resolvedRelease = try await Self.fetchBestGitHubRelease(
+                    channel: channel,
+                    currentVersion: currentVer
+                )
+                guard !Task.isCancelled, self.checkGeneration == gen else { return }
                 self.githubLastCheckedAt = Date()
                 let wasManual = userInitiated || self.pendingManualPresentationTarget != nil
                 let resolvedTarget = self.pendingManualPresentationTarget
                     ?? self.resolvePresentationTarget(preferred: presentationTarget)
 
-                let parsedReleases = try GitHubReleaseUpdateParser.parseReleases(
-                    from: data,
-                    channel: self.releaseChannel
-                )
-                if let release = GitHubReleaseUpdateParser.selectBestUpdate(
-                    from: parsedReleases,
-                    channel: self.releaseChannel,
-                    currentVersion: self.currentAppVersion
-                ) {
+                if let release = resolvedRelease {
                     let skippedTag = self.userDefaults.string(forKey: Self.skippedGitHubTagKey)
                     if !wasManual && skippedTag == release.tagName {
                         self.availableGitHubRelease = nil
@@ -592,7 +576,12 @@ final class UpdaterViewModel {
                         }
                     }
                 }
+            } catch is CancellationError {
+                return
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                return
             } catch {
+                guard self.checkGeneration == gen else { return }
                 let wasManual = userInitiated || self.pendingManualPresentationTarget != nil
                 guard wasManual else { return }
                 let failText = String(
@@ -604,6 +593,53 @@ final class UpdaterViewModel {
                 PlayCoverDiagnostics.showToast(toastType: .error, toastDetails: failText)
             }
         }
+    }
+
+    private static func fetchGitHubJSON(from url: URL, userAgentVersion: String) async throws -> Data {
+        var request = URLRequest(
+            url: url,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 10
+        )
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        request.setValue("MacOver/\(userAgentVersion)", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw NSError(
+                domain: "GitHubReleaseUpdate",
+                code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
+            )
+        }
+        return data
+    }
+
+    private static func fetchBestGitHubRelease(
+        channel: MacOverReleaseChannel,
+        currentVersion: String
+    ) async throws -> GitHubReleaseInfo? {
+        if channel == .stable, let latestURL = GitHubReleaseUpdateParser.latestReleaseAPIURL {
+            if let latestData = try? await fetchGitHubJSON(from: latestURL, userAgentVersion: currentVersion),
+               let latest = try? GitHubReleaseUpdateParser.parseLatestRelease(from: latestData) {
+                return GitHubReleaseUpdateParser.selectBestUpdate(
+                    from: [latest],
+                    channel: .stable,
+                    currentVersion: currentVersion
+                )
+            }
+        }
+        guard let allURL = GitHubReleaseUpdateParser.allReleasesAPIURL else { return nil }
+        let data = try await fetchGitHubJSON(from: allURL, userAgentVersion: currentVersion)
+        let parsed = try GitHubReleaseUpdateParser.parseReleases(from: data, channel: channel)
+        return GitHubReleaseUpdateParser.selectBestUpdate(
+            from: parsed,
+            channel: channel,
+            currentVersion: currentVersion
+        )
     }
 
     func presentGitHubUpdatePrompt(target: GitHubUpdatePresentationTarget = .mainWindow) {

@@ -174,9 +174,9 @@ private struct StudioSessionMultiple: View {
     let onOpen: () -> Void
 
     var body: some View {
-        let store = dependencies.telemetryStore
-        let snapshot = store.snapshot(for: app.info.bundleIdentifier)
-        let history = store.history(for: app.info.bundleIdentifier).suffix(60)
+        let channel = dependencies.telemetryStore.channel(for: app.info.bundleIdentifier)
+        let snapshot = channel.snapshot
+        let history = channel.history.suffix(60)
         VStack(alignment: .leading, spacing: MCSpacing.small) {
             HStack(spacing: MCSpacing.small) {
                 AppIconView(app: app, size: 26, cornerRadius: 6)

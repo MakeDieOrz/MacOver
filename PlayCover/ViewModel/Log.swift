@@ -50,11 +50,16 @@ nonisolated final class Log: Sendable {
         }
     }
 
+    private static let maxLogBufferBytes = 512 * 1024
     private let logLock = Mutex<String>("\(ProcessInfo.processInfo.operatingSystemVersionString)\n")
 
     var logdata: String {
         get { logLock.withLock { $0 } }
-        set { logLock.withLock { $0 = newValue } }
+        set {
+            logLock.withLock { buffer in
+                buffer = Self.boundedLogString(newValue)
+            }
+        }
     }
 
     func log(_ str: String, isError: Bool = false) {
@@ -65,7 +70,19 @@ nonisolated final class Log: Sendable {
             }
             buffer.append(str)
             buffer.append("\n")
+            if buffer.utf8.count > Self.maxLogBufferBytes {
+                buffer = Self.boundedLogString(buffer)
+            }
         }
+    }
+
+    private static func boundedLogString(_ raw: String) -> String {
+        guard raw.utf8.count > maxLogBufferBytes else { return raw }
+        let suffix = String(raw.suffix(maxLogBufferBytes / 2))
+        if let firstNL = suffix.firstIndex(of: "\n") {
+            return "[...earlier logs trimmed...]\n" + String(suffix[suffix.index(after: firstNL)...])
+        }
+        return "[...earlier logs trimmed...]\n" + suffix
     }
 
     @MainActor

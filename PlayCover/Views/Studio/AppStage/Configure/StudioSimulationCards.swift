@@ -114,7 +114,13 @@ struct StudioVirtualLocationCards: View {
             presetsAndFavoritesStrip
             MCSettingRow("sim.location.altitude") {
                 HStack(spacing: 6) {
-                    Slider(value: settings.binding(\.virtualLocationAltitude, flush: true), in: -50...1500, step: 1)
+                    Slider(
+                        value: settings.binding(\.virtualLocationAltitude, flush: false),
+                        in: -50...1500,
+                        step: 1
+                    ) { editing in
+                        if !editing { _ = settings.flush() }
+                    }
                         .frame(width: 120)
                     Text(verbatim: String(format: "%.0f m", settings.settings.virtualLocationAltitude))
                         .font(MCTypography.captionMono)
@@ -123,7 +129,13 @@ struct StudioVirtualLocationCards: View {
             }
             MCSettingRow("sim.location.jitter") {
                 HStack(spacing: 6) {
-                    Slider(value: settings.binding(\.virtualLocationJitterMeters, flush: true), in: 0...15, step: 0.5)
+                    Slider(
+                        value: settings.binding(\.virtualLocationJitterMeters, flush: false),
+                        in: 0...15,
+                        step: 0.5
+                    ) { editing in
+                        if !editing { _ = settings.flush() }
+                    }
                         .frame(width: 120)
                     Text(verbatim: String(format: "±%.1f m", settings.settings.virtualLocationJitterMeters))
                         .font(MCTypography.captionMono)
@@ -445,16 +457,15 @@ struct StudioVirtualCameraCards: View {
             streamParametersCard
         }
         .onAppear {
-            previewImage = VirtualCameraMediaStore.loadPreviewImage(for: bundleID)
             qrDraft = settings.settings.virtualCameraQRText
+        }
+        .task(id: "\(bundleID)|\(settings.settings.virtualCameraMediaRevision)") {
+            await loadPreviewAsync()
         }
         .onChange(of: settings.settings.virtualCameraQRText) { _, newText in
             if qrDraft != newText {
                 qrDraft = newText
             }
-        }
-        .onChange(of: settings.settings.virtualCameraMediaRevision) { _, _ in
-            previewImage = VirtualCameraMediaStore.loadPreviewImage(for: bundleID)
         }
     }
 
@@ -671,21 +682,57 @@ struct StudioVirtualCameraCards: View {
         .padding(.vertical, MCSpacing.xSmall)
     }
 
+    private func loadPreviewAsync() async {
+        let targetBundle = bundleID
+        let loaded = await Task.detached(priority: .userInitiated) {
+            VirtualCameraMediaStore.loadPreviewImage(for: targetBundle)
+        }.value
+        guard !Task.isCancelled else { return }
+        previewImage = loaded
+    }
+
     private func refreshAfterImport(error: String?) {
         mediaError = error
         if error == nil {
-            previewImage = VirtualCameraMediaStore.loadPreviewImage(for: bundleID)
+            Task { await loadPreviewAsync() }
         }
     }
 
     private func applyGeneratedQR() {
-        let err = VirtualCameraUIHelper.generateQR(text: qrDraft, bundleID: bundleID, settings: settings)
-        refreshAfterImport(error: err)
+        let draft = qrDraft
+        let targetBundle = bundleID
+        let appSettings = settings
+        Task {
+            let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let result: Result<VirtualCameraImportResult, Error> = await Task.detached(priority: .userInitiated) {
+                Result { try VirtualCameraMediaStore.generateQRCode(text: trimmed, for: targetBundle) }
+            }.value
+            switch result {
+            case .success(let importResult):
+                appSettings.update { $0.virtualCameraQRText = trimmed }
+                VirtualCameraUIHelper.applyImportResult(importResult, source: .qrText, settings: appSettings)
+                refreshAfterImport(error: nil)
+            case .failure(let err):
+                refreshAfterImport(error: err.localizedDescription)
+            }
+        }
     }
 
     private func clearCameraMedia() {
-        VirtualCameraUIHelper.clearMedia(bundleID: bundleID, settings: settings)
-        previewImage = nil
-        mediaError = nil
+        let targetBundle = bundleID
+        let appSettings = settings
+        Task {
+            await Task.detached(priority: .userInitiated) {
+                VirtualCameraMediaStore.clearMedia(for: targetBundle)
+            }.value
+            appSettings.update {
+                $0.virtualCameraDetectedQRPayload = ""
+                $0.virtualCameraMediaRevision += 1
+            }
+            _ = appSettings.flush()
+            previewImage = nil
+            mediaError = nil
+        }
     }
 }

@@ -45,6 +45,7 @@ private struct KeyCoverDialogShell<Fields: View>: View {
             }
         }
         .disabled(isWorking)
+        .interactiveDismissDisabled(isWorking)
         .padding(20)
         .frame(width: 440)
     }
@@ -132,19 +133,20 @@ struct KeyCoverInitialSetupView: View {
     }
 
     private func submit() {
+        guard !isEncrypting else { return }
         keyCoverPasswordError = false
         keyCoverConfirmError = false
         saveFailedError = false
         if keyCoverPassword.isEmpty { keyCoverPasswordError = true; return }
         if keyCoverPassword != keyCoverPasswordConfirmed { keyCoverConfirmError = true; return }
 
+        isEncrypting = true
         let selectedOption = keyOption
         let newPassword = keyCoverPassword
         let passwordStore = dependencies.keyCoverPassword
         let preferences = dependencies.keyCoverPreferences
         let log = dependencies.log
         Task { @MainActor in
-            isEncrypting = true
             defer { isEncrypting = false }
 
             let succeeded = await Task.detached(priority: .userInitiated) {
@@ -214,11 +216,13 @@ struct KeyCoverUpdatePasswordView: View {
     }
 
     private func submit() {
+        guard !isWorking else { return }
         oldKeyCoverPasswordError = false
         keyCoverPasswordError = false
         keyCoverPasswordConfirmError = false
         saveFailedError = false
 
+        isWorking = true
         let oldPassword = oldKeyCoverPassword
         let newPassword = keyCoverPassword
         let confirmPassword = keyCoverPasswordConfirm
@@ -228,7 +232,6 @@ struct KeyCoverUpdatePasswordView: View {
         let log = dependencies.log
 
         Task { @MainActor in
-            isWorking = true
             defer { isWorking = false }
 
             let currentMode = preferences.keyCoverEnabled
@@ -321,12 +324,13 @@ struct KeyCoverRemovalView: View {
     }
 
     private func submit() {
+        guard !isWorking else { return }
         keyCoverPasswordError = false
+        isWorking = true
         let password = keyCoverPassword
         let currentOption = keyOption
         let passwordStore = dependencies.keyCoverPassword
         Task { @MainActor in
-            isWorking = true
             defer { isWorking = false }
 
             if currentOption == .selfGeneratedPassword {

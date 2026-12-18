@@ -64,6 +64,7 @@ struct StudioLumineAgentView: View {
     @State private var uiErrorMessage: String?
     @State private var showResetPromptConfirm: Bool = false
     @State private var showKeymapAnnotator: Bool = false
+    @State private var pendingDeleteModel: LumineLocalModelRecord?
 
     private var coordinator: LumineAgentCoordinator {
         context.dependencies.lumineCoordinator
@@ -108,6 +109,25 @@ struct StudioLumineAgentView: View {
             }
         } message: {
             Text("lumine.prompt.resetConfirm.message")
+        }
+        .alert(
+            "lumine.models.delete",
+            isPresented: Binding(
+                get: { pendingDeleteModel != nil },
+                set: { if !$0 { pendingDeleteModel = nil } }
+            )
+        ) {
+            Button("button.Cancel", role: .cancel) {
+                pendingDeleteModel = nil
+            }
+            Button("lumine.models.delete", role: .destructive) {
+                if let model = pendingDeleteModel {
+                    pendingDeleteModel = nil
+                    coordinator.deleteLocalModel(model)
+                }
+            }
+        } message: {
+            Text(verbatim: pendingDeleteModel?.id ?? "")
         }
         .accessibilityIdentifier("studio.lumine")
     }
@@ -424,7 +444,7 @@ struct StudioLumineAgentView: View {
                             $0.directoryPath == coordinator.selectedLocalModelPath
                         }) {
                             Button(role: .destructive) {
-                                coordinator.deleteLocalModel(selected)
+                                pendingDeleteModel = selected
                             } label: {
                                 Image(systemName: "trash")
                             }

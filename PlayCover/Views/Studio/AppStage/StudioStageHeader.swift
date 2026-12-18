@@ -64,7 +64,8 @@ struct StudioStageHeader: View {
 
     @ViewBuilder
     private var liveMetrics: some View {
-        if let snapshot = dependencies.telemetryStore.snapshot(for: app.info.bundleIdentifier), snapshot.pid != nil {
+        let channel = dependencies.telemetryStore.channel(for: app.info.bundleIdentifier)
+        if let snapshot = channel.snapshot, snapshot.pid != nil {
             HStack(spacing: MCSpacing.large) {
                 metric(
                     "studio.telemetry.fps",

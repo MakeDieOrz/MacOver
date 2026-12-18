@@ -325,7 +325,7 @@ nonisolated enum SafeIPAExtractor {
         let reader: ZipArchiveReader
         let entries: [ZipEntry]
         do {
-            reader = try ZipArchiveReader(url: archiveURL, enableMmap: true)
+            reader = try ZipArchiveReader(url: archiveURL, enableMmap: false)
             entries = try reader.readCentralDirectory(options: ZipReadOptions(
                 maxEntryCount: maxEntryCount,
                 maxCentralDirectoryBytes: maxCentralDirectoryBytes,

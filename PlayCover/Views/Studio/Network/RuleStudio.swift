@@ -62,8 +62,10 @@ struct RuleStudio: View {
                 searchBar
                 dryRunSection
             }
-            ForEach(StudioRuleListController.filtered(rules, query: query), id: \.offset) { item in
-                ruleRow(index: item.offset, rule: item.element)
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(StudioRuleListController.filtered(rules, query: query), id: \.offset) { item in
+                    ruleRow(index: item.offset, rule: item.element)
+                }
             }
         }
         .alert("confirm.clearNetworkRules.title", isPresented: $showClearConfirm) {
@@ -356,9 +358,11 @@ struct RuleStudio: View {
         let types: [UTType] = [.plainText, .text, .data]
             + ["conf", "list"].compactMap { UTType(filenameExtension: $0) }
         MCFilePanels.openSingle(MCFilePanels.OpenConfig(allowedContentTypes: types)) { url in
-            Task { @MainActor in
+            Task {
                 do {
-                    let content = try String(contentsOf: url, encoding: .utf8)
+                    let content = try await Task.detached(priority: .userInitiated) {
+                        try String(contentsOf: url, encoding: .utf8)
+                    }.value
                     addRaw(content)
                 } catch {
                     PlayCoverDiagnostics.reportError(error)
@@ -375,10 +379,14 @@ struct RuleStudio: View {
             allowedContentTypes: [UTType(filenameExtension: "conf") ?? .plainText, .plainText]
         )
         MCFilePanels.save(config) { url in
-            do {
-                try content.write(to: url, atomically: true, encoding: .utf8)
-            } catch {
-                PlayCoverDiagnostics.reportError(error)
+            Task {
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try content.write(to: url, atomically: true, encoding: .utf8)
+                    }.value
+                } catch {
+                    PlayCoverDiagnostics.reportError(error)
+                }
             }
         }
     }

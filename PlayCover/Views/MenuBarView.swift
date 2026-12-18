@@ -121,11 +121,10 @@ struct PlayCoverViewMenuView: Commands {
         }
         CommandGroup(before: .sidebar) {
             Button("menubar.clearCache", systemImage: "eraser.fill") {
-                LocalDataCache.shared.cleanAll()
-                dependencies.cacher.removeImageCache()
-
                 let deps = dependencies
                 Task.detached(priority: .utility) {
+                    LocalDataCache.shared.cleanAll()
+                    deps.cacher.removeImageCache()
                     if let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
                        let bundleID = Bundle.main.bundleIdentifier {
                         FileManager.default.delete(at: cacheDir.appendingPathComponent(bundleID)

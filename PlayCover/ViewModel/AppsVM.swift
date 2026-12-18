@@ -266,7 +266,6 @@ class AppsVM {
                                     } else {
                                         app = PlayApp(appUrl: sub, dependencies: deps)
                                     }
-                                    app.dependencies = deps
 
                                     let execStamp = PlayTools.fileStamp(for: app.executable)
                                     let installedPT = AppsVM.resolveHasPlayTools(
@@ -375,6 +374,7 @@ class AppsVM {
             )
 
             for item in result {
+                item.app.dependencies = self.dependencies
                 item.app.hasPlayToolsCached = item.hasPlayTools
                 item.app.applySettingsSummary(
                     strictEmulationMode: item.settingsSummary.strictEmulationMode,

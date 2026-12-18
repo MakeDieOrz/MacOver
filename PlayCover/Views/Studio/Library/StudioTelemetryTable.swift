@@ -203,7 +203,7 @@ struct StudioTelemetryTable: View {
                 AppIconView(app: app, size: 24, cornerRadius: 6)
                     .environment(dependencies)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(app.name)
+                    Text(verbatim: app.name)
                         .fontWeight(.medium)
                         .lineLimit(1)
                     Text(verbatim: app.info.bundleIdentifier)
@@ -217,7 +217,7 @@ struct StudioTelemetryTable: View {
             HStack(spacing: MCSpacing.small) {
                 containerRowIcon(record)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(record.name)
+                    Text(verbatim: record.name)
                         .fontWeight(.medium)
                         .lineLimit(1)
                     Text(verbatim: record.bundleIdentifier)
@@ -232,27 +232,12 @@ struct StudioTelemetryTable: View {
 
     @ViewBuilder
     private func containerRowIcon(_ record: MCInstalledContainerAppRecord) -> some View {
-        if let nsImage = containerRuntime?.iconImage(for: record) {
-            Image(nsImage: nsImage)
-                .resizable()
-                .scaledToFill()
-                .frame(width: 24, height: 24)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        } else if let nativeMatch = appsVM?.apps.first(where: {
-            $0.info.bundleIdentifier == record.bundleIdentifier
-        }) {
-            AppIconView(app: nativeMatch, size: 24, cornerRadius: 6)
-                .environment(dependencies)
-        } else {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.16))
-                Image(systemName: "shippingbox.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-            }
-            .frame(width: 24, height: 24)
-        }
+        let nativeMatch = appsVM?.apps.first(where: { $0.info.bundleIdentifier == record.bundleIdentifier })
+        ContainerRowIconView(
+            record: record,
+            containerRuntime: containerRuntime,
+            nativeMatch: nativeMatch
+        )
     }
 
     @ViewBuilder
@@ -499,6 +484,45 @@ private struct NativeShieldNetCell: View {
             Text(verbatim: "—")
                 .font(MCTypography.captionMono)
                 .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct ContainerRowIconView: View {
+    @Environment(PlayCoverDependencies.self) private var dependencies
+    let record: MCInstalledContainerAppRecord
+    let containerRuntime: MCContainerRuntimeCoordinator?
+    let nativeMatch: PlayApp?
+
+    @State private var loadedIcon: NSImage?
+
+    var body: some View {
+        let resolvedIcon = loadedIcon ?? containerRuntime?.cachedIconImage(for: record)
+        Group {
+            if let nsImage = resolvedIcon {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 24, height: 24)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            } else if let nativeMatch {
+                AppIconView(app: nativeMatch, size: 24, cornerRadius: 6)
+                    .environment(dependencies)
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.16))
+                    Image(systemName: "shippingbox.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+                .frame(width: 24, height: 24)
+            }
+        }
+        .task(id: record.id) {
+            if let containerRuntime {
+                loadedIcon = await containerRuntime.loadIconImageIfNeeded(for: record)
+            }
         }
     }
 }

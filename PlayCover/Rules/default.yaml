@@ -134,6 +134,8 @@ blacklist:
     - ${HomeDirectory}/Library/Containers/app.makedie.MacOver/Certificates
     - ${HomeDirectory}/Library/Containers/app.makedie.MacOver/PlayChain
     - ${HomeDirectory}/Library/Containers/app.makedie.MacOver/Telemetry
+    - ${HomeDirectory}/Library/Containers/app.makedie.MacOver/MCP
+    - ${HomeDirectory}/.vphone
     - ${HomeDirectory}/Library/Containers/app.makedie.MacOver/PlayTools/UserPlugins
     - ${HomeDirectory}/Library/Containers/app.makedie.MacOver/Data
     - ${HomeDirectory}/Library/Containers/io.playcover.PlayCover/CACHE
@@ -162,4 +164,3 @@ bypass:
     - '(allow file-read-data (regex #"^/private/var/db/mds/"))'
     - (allow file-ioctl file-read* file-read-data file-read-metadata (subpath "/private/var/db/mds/system/"))
     - '(allow file-read-metadata file-read* (regex #"^/private/var/db/mds/[0-9]+(/|$)"))'
-    - (allow file-read-data (literal "${HomeDirectory}/Library/Preferences/com.apple.CloudKit.plist"))

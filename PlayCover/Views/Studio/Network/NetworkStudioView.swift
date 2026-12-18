@@ -178,6 +178,7 @@ final class NetworkStudioFeedModel {
     @ObservationIgnored private var pendingSourceBundleID: String?
     @ObservationIgnored private var throttleTask: Task<Void, Never>?
     @ObservationIgnored private var immediateTask: Task<Void, Never>?
+    @ObservationIgnored private var feedGeneration: UInt64 = 0
     @ObservationIgnored private var lastDispatchInstant: ContinuousClock.Instant?
 
     private static let coalesceInterval: Duration = .milliseconds(150)
@@ -187,23 +188,22 @@ final class NetworkStudioFeedModel {
         revisions: [String: UInt64],
         sourceBundleID: String?
     ) {
+        feedGeneration &+= 1
+        let expectedGen = feedGeneration
         throttleTask?.cancel()
         throttleTask = nil
         pendingSnapshot = nil
         immediateTask?.cancel()
         lastDispatchInstant = .now
-        apply(NetworkStudioAggregator.processSync(
-            capturedEntries: capturedEntries,
-            revisions: revisions,
-            sourceBundleID: sourceBundleID
-        ))
         immediateTask = Task { [weak self] in
             guard let self else { return }
-            _ = await aggregator.process(
+            let result = await aggregator.process(
                 capturedEntries: capturedEntries,
                 revisions: revisions,
                 sourceBundleID: sourceBundleID
             )
+            guard !Task.isCancelled, self.feedGeneration == expectedGen else { return }
+            self.apply(result)
         }
     }
 
@@ -217,15 +217,22 @@ final class NetworkStudioFeedModel {
         pendingSourceBundleID = sourceBundleID
         guard throttleTask == nil else { return }
 
+        feedGeneration &+= 1
+        let expectedGen = feedGeneration
         throttleTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.feedGeneration == expectedGen {
+                    self.throttleTask = nil
+                }
+            }
             if let last = lastDispatchInstant {
                 let elapsed = last.duration(to: .now)
                 if elapsed < Self.coalesceInterval {
                     try? await Task.sleep(for: Self.coalesceInterval - elapsed)
                 }
             }
-            while !Task.isCancelled, let snapshot = pendingSnapshot {
+            while !Task.isCancelled, self.feedGeneration == expectedGen, let snapshot = pendingSnapshot {
                 pendingSnapshot = nil
                 let revs = pendingRevisions
                 let targetBundleID = pendingSourceBundleID
@@ -235,17 +242,17 @@ final class NetworkStudioFeedModel {
                     revisions: revs,
                     sourceBundleID: targetBundleID
                 )
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled, self.feedGeneration == expectedGen else { break }
                 apply(result)
                 if pendingSnapshot != nil {
                     try? await Task.sleep(for: Self.coalesceInterval)
                 }
             }
-            throttleTask = nil
         }
     }
 
     func cancel() {
+        feedGeneration &+= 1
         throttleTask?.cancel()
         throttleTask = nil
         immediateTask?.cancel()
@@ -308,7 +315,15 @@ struct NetworkStudioView: View {
                 Divider().opacity(0.5)
                 HStack(spacing: 0) {
                     if !isCompact {
-                        sourceList.frame(width: 210)
+                        NetworkSourceListView(
+                            apps: sortedApps,
+                            mitm: mitm,
+                            telemetryStore: dependencies.telemetryStore,
+                            nonEmptyCaptureBundleIDs: feedModel.nonEmptyCaptureBundleIDs,
+                            sourceBundleID: $sourceBundleID,
+                            pane: $pane
+                        )
+                        .frame(width: 210)
                         Divider().opacity(0.5)
                     }
                     VStack(spacing: 0) {
@@ -318,6 +333,11 @@ struct NetworkStudioView: View {
                     }
                 }
             }
+            NetworkCaptureObserverBridge(
+                mitm: mitm,
+                sourceBundleID: sourceBundleID,
+                feedModel: feedModel
+            )
         }
         .background { MCCanvasBackdrop(tone: .positive) }
         .onAppear {
@@ -334,79 +354,10 @@ struct NetworkStudioView: View {
                 sourceBundleID: newBundleID
             )
         }
-        .onChange(of: mitm.captureRevisions) { _, newRevisions in
-            feedModel.scheduleCoalescedUpdate(
-                capturedEntries: mitm.capturedEntries,
-                revisions: newRevisions,
-                sourceBundleID: sourceBundleID
-            )
-        }
         .onDisappear {
             feedModel.cancel()
         }
         .accessibilityIdentifier("studio.network")
-    }
-
-    private var sourceList: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: MCSpacing.xxSmall) {
-                sourceRow(title: Text("studio.network.allSessions"), icon: AnyView(Image(systemName: "tray.full")),
-                          isSelected: sourceBundleID == nil, badge: nil) {
-                    sourceBundleID = nil
-                    pane = .traffic
-                }
-                Divider().padding(.vertical, MCSpacing.xxSmall)
-                ForEach(sortedApps) { app in
-                    let bundleID = app.info.bundleIdentifier
-                    let mitmPort = mitm.activePorts[bundleID]
-                    let isDirectLive = dependencies.telemetryStore.snapshots[bundleID] != nil
-                        || feedModel.nonEmptyCaptureBundleIDs.contains(bundleID)
-                    let badge = mitmPort.map { ":\($0)" } ?? (isDirectLive ? "DIRECT" : nil)
-                    let badgeTone: MCTone = mitmPort != nil ? .positive : .info
-                    sourceRow(
-                        title: Text(app.name),
-                        icon: AnyView(AppIconView(app: app, size: 18, cornerRadius: 4)),
-                        isSelected: sourceBundleID == bundleID,
-                        badge: badge,
-                        badgeTone: badgeTone
-                    ) {
-                        sourceBundleID = bundleID
-                    }
-                }
-            }
-            .padding(MCSpacing.small)
-        }
-    }
-
-    private func sourceRow(
-        title: Text,
-        icon: AnyView,
-        isSelected: Bool,
-        badge: String?,
-        badgeTone: MCTone = .positive,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: MCSpacing.small) {
-                icon
-                title.font(.callout).lineLimit(1)
-                Spacer(minLength: 0)
-                if let badge {
-                    Text(verbatim: badge)
-                        .font(MCTypography.captionMono)
-                        .foregroundStyle(badgeTone.color)
-                }
-            }
-            .padding(.horizontal, MCSpacing.small)
-            .padding(.vertical, MCSpacing.xSmall)
-            .background(
-                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 
     private func paneBar(isCompact: Bool) -> some View {
@@ -501,5 +452,100 @@ private struct NetworkSummaryStripView: View {
             )
             StudioMetricCell(titleKey: "studio.network.metric.rewritten", value: "\(mutatedCount)")
         }
+    }
+}
+
+private struct NetworkCaptureObserverBridge: View {
+    let mitm: MITMProxyCoordinator
+    let sourceBundleID: String?
+    let feedModel: NetworkStudioFeedModel
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: mitm.captureRevisions) { _, newRevisions in
+                feedModel.scheduleCoalescedUpdate(
+                    capturedEntries: mitm.capturedEntries,
+                    revisions: newRevisions,
+                    sourceBundleID: sourceBundleID
+                )
+            }
+    }
+}
+
+private struct NetworkSourceListView: View {
+    let apps: [PlayApp]
+    let mitm: MITMProxyCoordinator
+    let telemetryStore: TelemetryStore
+    let nonEmptyCaptureBundleIDs: Set<String>
+    @Binding var sourceBundleID: String?
+    @Binding var pane: NetworkStudioPane
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: MCSpacing.xxSmall) {
+                sourceRow(
+                    title: Text("studio.network.allSessions"),
+                    isSelected: sourceBundleID == nil,
+                    badge: nil
+                ) {
+                    Image(systemName: "tray.full")
+                } action: {
+                    sourceBundleID = nil
+                    pane = .traffic
+                }
+                Divider().padding(.vertical, MCSpacing.xxSmall)
+                ForEach(apps) { app in
+                    let bundleID = app.info.bundleIdentifier
+                    let mitmPort = mitm.activePorts[bundleID]
+                    let isDirectLive = telemetryStore.channel(for: bundleID).snapshot != nil
+                        || nonEmptyCaptureBundleIDs.contains(bundleID)
+                    let badge = mitmPort.map { ":\($0)" } ?? (isDirectLive ? "DIRECT" : nil)
+                    let badgeTone: MCTone = mitmPort != nil ? .positive : .info
+                    sourceRow(
+                        title: Text(app.name),
+                        isSelected: sourceBundleID == bundleID,
+                        badge: badge,
+                        badgeTone: badgeTone
+                    ) {
+                        AppIconView(app: app, size: 18, cornerRadius: 4)
+                    } action: {
+                        sourceBundleID = bundleID
+                    }
+                }
+            }
+            .padding(MCSpacing.small)
+        }
+    }
+
+    private func sourceRow<Icon: View>(
+        title: Text,
+        isSelected: Bool,
+        badge: String?,
+        badgeTone: MCTone = .positive,
+        @ViewBuilder icon: () -> Icon,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: MCSpacing.small) {
+                icon()
+                title.font(.callout).lineLimit(1)
+                Spacer(minLength: 0)
+                if let badge {
+                    Text(verbatim: badge)
+                        .font(MCTypography.captionMono)
+                        .foregroundStyle(badgeTone.color)
+                }
+            }
+            .padding(.horizontal, MCSpacing.small)
+            .padding(.vertical, MCSpacing.xSmall)
+            .background(
+                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 }

@@ -318,10 +318,22 @@ final class MITMProxyCoordinator {
         if lastSyncedCertInjectState[bundleID] != shouldInject {
             let store = certificateStore
             let syncTask = Task { @MainActor [weak self] in
-                await Task.detached(priority: .userInitiated) {
-                    _ = try? store.syncRuntimeCertificates(for: bundleID, enabled: shouldInject)
+                let syncSucceeded = await Task.detached(priority: .userInitiated) {
+                    do {
+                        try store.syncRuntimeCertificates(for: bundleID, enabled: shouldInject)
+                        return true
+                    } catch {
+                        PlayCoverDiagnostics.log(
+                            "Failed to sync runtime certificates for \(bundleID): \(error.localizedDescription)",
+                            isError: true
+                        )
+                        return false
+                    }
                 }.value
-                self?.lastSyncedCertInjectState[bundleID] = shouldInject
+                if syncSucceeded {
+                    self?.lastSyncedCertInjectState[bundleID] = shouldInject
+                    self?.bumpCertificateRevision(for: bundleID)
+                }
                 self?.pendingCertSyncTasks.removeValue(forKey: bundleID)
             }
             pendingCertSyncTasks[bundleID] = syncTask

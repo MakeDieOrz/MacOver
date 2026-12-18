@@ -347,6 +347,7 @@ struct MCContainerDetailSheet: View {
 
     @State private var tab: MCContainerDetailTab = .checkpoints
     @State private var checkpointName = ""
+    @State private var pendingRemoveCheckpoint: String?
     @State private var commandLine = "ps aux"
     @State private var crashesOnly = false
 
@@ -449,9 +450,29 @@ struct MCContainerDetailSheet: View {
                     }
                     .disabled(isLive || runtime.isBusy)
                     Button("containers.action.remove", role: .destructive) {
-                        Task { await runtime.removeCheckpoint(containerID: container.id, name: snap.name) }
+                        pendingRemoveCheckpoint = snap.name
+                    }
+                    .disabled(isLive || runtime.isBusy)
+                }
+            }
+            .alert(
+                "containers.action.remove",
+                isPresented: Binding(
+                    get: { pendingRemoveCheckpoint != nil },
+                    set: { if !$0 { pendingRemoveCheckpoint = nil } }
+                )
+            ) {
+                Button("button.Cancel", role: .cancel) {
+                    pendingRemoveCheckpoint = nil
+                }
+                Button("containers.action.remove", role: .destructive) {
+                    if let name = pendingRemoveCheckpoint {
+                        pendingRemoveCheckpoint = nil
+                        Task { await runtime.removeCheckpoint(containerID: container.id, name: name) }
                     }
                 }
+            } message: {
+                Text(verbatim: pendingRemoveCheckpoint ?? "")
             }
         }
     }
@@ -565,6 +586,7 @@ struct MCInstallToContainerSheet: View {
     let onInstalled: () -> Void
 
     @State private var ipaPath = ""
+    @State private var ipaPathExists = false
     @State private var ipaFileSizeBytes: Int64?
     @State private var metadata: MCIPAMetadata?
     @State private var placement: MCContainerInstallPlacement = .shared
@@ -597,11 +619,8 @@ struct MCInstallToContainerSheet: View {
             return false
         }
         let trimmed = ipaPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let expanded = (trimmed as NSString).expandingTildeInPath
-        var isDirectory: ObjCBool = false
         guard !trimmed.isEmpty,
-              FileManager.default.fileExists(atPath: expanded, isDirectory: &isDirectory),
-              !isDirectory.boolValue,
+              ipaPathExists,
               (ipaFileSizeBytes ?? 1) > 0 else {
             return false
         }
@@ -732,10 +751,9 @@ struct MCInstallToContainerSheet: View {
                 selectedImageRef = resolvedBaseImageRef
             }
             runtime.reloadStoreSnapshots(reconcile: false)
-            inspectSelectedIPA(at: ipaPath)
         }
-        .onChange(of: ipaPath) { _, newValue in
-            inspectSelectedIPA(at: newValue)
+        .task(id: ipaPath) {
+            await inspectSelectedIPAAsync(at: ipaPath)
         }
     }
 
@@ -780,28 +798,39 @@ struct MCInstallToContainerSheet: View {
         }
     }
 
-    private func inspectSelectedIPA(at rawPath: String) {
+    private func inspectSelectedIPAAsync(at rawPath: String) async {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let expanded = (trimmed as NSString).expandingTildeInPath
-        var isDirectory: ObjCBool = false
-        guard !expanded.isEmpty,
-              FileManager.default.fileExists(atPath: expanded, isDirectory: &isDirectory),
-              !isDirectory.boolValue else {
+        guard !expanded.isEmpty else {
+            ipaPathExists = false
             metadata = nil
             ipaFileSizeBytes = nil
             return
         }
-        let url = URL(fileURLWithPath: expanded)
-        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-        ipaFileSizeBytes = (attrs?[.size] as? NSNumber)?.int64Value
-        metadata = MCIPAInspector.inspect(ipaURL: url)
+        let info: (exists: Bool, size: Int64?, metadata: MCIPAMetadata?) = await Task.detached(
+            priority: .userInitiated
+        ) {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: expanded, isDirectory: &isDirectory),
+                  !isDirectory.boolValue else {
+                return (false, nil, nil)
+            }
+            let url = URL(fileURLWithPath: expanded)
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value
+            let meta = MCIPAInspector.inspect(ipaURL: url)
+            return (true, size, meta)
+        }.value
+        guard !Task.isCancelled else { return }
+        ipaPathExists = info.exists
+        ipaFileSizeBytes = info.size
+        metadata = info.metadata
     }
 
     private func pickIPA() {
         let ipaType = UTType(filenameExtension: "ipa") ?? .item
         if let url = MCFilePanels.openModal(MCFilePanels.OpenConfig(allowedContentTypes: [ipaType])).first {
             ipaPath = url.path
-            inspectSelectedIPA(at: url.path)
             installError = nil
         }
     }

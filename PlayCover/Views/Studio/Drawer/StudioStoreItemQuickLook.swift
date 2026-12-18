@@ -109,12 +109,14 @@ struct StudioStoreItemQuickLook: View {
             copyRow("settings.info.bundleIdentifier", value: entry.bundleID)
             copyRow("ipaLibrary.info.checksum", value: checksum.isEmpty ? nil : checksum)
             HStack(spacing: MCSpacing.medium) {
-                if let lookupURL = URL(string: entry.itunesLookup) {
+                if let lookupURL = URL(string: entry.itunesLookup),
+                   lookupURL.isValidRemoteWebURL(requireHTTPS: true) {
                     Link(destination: lookupURL) {
                         Label("ipaLibrary.info.itunes", systemImage: "arrow.up.right.square")
                     }
                 }
-                if let downloadURL = URL(string: entry.link) {
+                if let downloadURL = URL(string: entry.link),
+                   downloadURL.isValidRemoteWebURL() {
                     Link(destination: downloadURL) {
                         Label("settings.info.url", systemImage: "link")
                     }
@@ -155,7 +157,7 @@ struct StudioStoreItemQuickLook: View {
     }
 
     private func startDownload() {
-        guard let url = URL(string: entry.link) else { return }
+        guard let url = URL(string: entry.link), url.isValidRemoteWebURL() else { return }
         guard !downloadVM.inProgress else {
             PlayCoverDiagnostics.reportError(PlayCoverError.waitDownload)
             return

@@ -94,7 +94,7 @@ struct StudioRunConsoleTab: View {
                 let status = StudioAppStatus(app: app)
                 MCStatusPill(status.titleKey, tone: status.tone, systemImage: status.systemImage)
             }
-            let snapshot = dependencies.telemetryStore.snapshot(for: app.info.bundleIdentifier)
+            let snapshot = dependencies.telemetryStore.channel(for: app.info.bundleIdentifier).snapshot
             if let launchMs = snapshot?.lastLaunchDurationMs {
                 MCSettingRow("studio.telemetry.launch") {
                     Text(verbatim: String(format: "%.0f ms", launchMs))

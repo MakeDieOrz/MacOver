@@ -34,7 +34,7 @@ final class VersionCheck {
         case 0:
             return false
         case 1:
-            if let url = URL(string: app.link) {
+            if let url = URL(string: app.link), url.isValidRemoteWebURL() {
                 if dependencies?.downloadVM.inProgress == true {
                     PlayCoverDiagnostics.reportError(PlayCoverError.waitDownload)
                 } else {

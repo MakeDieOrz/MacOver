@@ -121,7 +121,23 @@ nonisolated final class SCWindowFrameBuffer: NSObject, SCStreamOutput, SCStreamD
         }
         if shouldAbort { return }
 
-        try await stream.startCapture()
+        do {
+            try await stream.startCapture()
+        } catch {
+            stateLock.withLock {
+                if activeStream === stream {
+                    activeStream = nil
+                }
+            }
+            throw error
+        }
+
+        let abortedAfterStart = stateLock.withLock {
+            closed || activeStream !== stream
+        }
+        if abortedAfterStart {
+            try? await stream.stopCapture()
+        }
     }
 
     func stop(permanently: Bool = false) async {

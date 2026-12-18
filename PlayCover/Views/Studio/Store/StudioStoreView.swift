@@ -335,7 +335,7 @@ struct StudioStoreView: View {
         catalogState: StudioCatalogState? = nil,
         installedByID: [String: PlayApp]? = nil
     ) {
-        guard let url = URL(string: entry.link) else { return }
+        guard let url = URL(string: entry.link), url.isValidRemoteWebURL() else { return }
         guard !downloadVM.inProgress else {
             PlayCoverDiagnostics.reportError(PlayCoverError.waitDownload)
             return
@@ -424,7 +424,8 @@ private struct StudioCatalogRow: View {
                     toastDetails: "\(NSLocalizedString("action.copy", comment: "")): \(entry.bundleID)"
                 )
             }
-            if let lookupURL = URL(string: entry.itunesLookup) {
+            if let lookupURL = URL(string: entry.itunesLookup),
+               lookupURL.isValidRemoteWebURL(requireHTTPS: true) {
                 Button("ipaLibrary.info.itunes", systemImage: "arrow.up.right.square") {
                     NSWorkspace.shared.open(lookupURL)
                 }

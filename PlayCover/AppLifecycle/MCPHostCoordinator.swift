@@ -73,6 +73,8 @@ final class MCPHostCoordinator {
     )
     @ObservationIgnored private var daemonServer: MCPLoopbackServer?
     @ObservationIgnored private var startedDeferred = false
+    @ObservationIgnored private var clipboardBusy = false
+    @ObservationIgnored private var clipboardWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var appActiveObserver: NSObjectProtocol?
 
     init(
@@ -127,6 +129,7 @@ final class MCPHostCoordinator {
                 return result
             }
             let (dPort, token) = try server.start()
+            self.daemonServer = server
             let session = MCPDaemonSession(
                 port: dPort,
                 token: token,
@@ -134,7 +137,6 @@ final class MCPHostCoordinator {
                 version: MCPProtocol.serverVersion
             )
             try MCPDaemonSessionFile.write(session)
-            self.daemonServer = server
             self.daemonPort = dPort
             self.bridgePort = bPort
             self.isRunning = true
@@ -321,7 +323,11 @@ final class MCPHostCoordinator {
 
     private func handleCLITool(_ args: [String: MCPJSONValue]) async -> MCPToolCallResult {
         let manager = dependencies?.containerRuntime.manager ?? MCContainerManager()
-        let outcome = await MCPCLICommandExecutor.executeDetailed(arguments: args, manager: manager)
+        let outcome = await MCPCLICommandExecutor.executeDetailed(
+            arguments: args,
+            manager: manager,
+            redactSensitiveLogs: !preferences.allowSensitiveHeaders
+        )
         if outcome.shouldReloadRuntime {
             dependencies?.containerRuntime.reloadStoreSnapshots(reconcile: false)
         }
@@ -451,8 +457,12 @@ final class MCPHostCoordinator {
             }
             if useBridge && !safeMode {
                 let deadline = Date().addingTimeInterval(5.0)
-                while bridgeHub.sessionInfo(for: bundleID) == nil && Date() < deadline {
-                    try? await Task.sleep(nanoseconds: 100_000_000)
+                while !Task.isCancelled && bridgeHub.sessionInfo(for: bundleID) == nil && Date() < deadline {
+                    do {
+                        try await Task.sleep(nanoseconds: 100_000_000)
+                    } catch {
+                        break
+                    }
                 }
             }
             syncBridgeState()
@@ -741,6 +751,11 @@ final class MCPHostCoordinator {
             let modifiers = step.stringArray("modifiers") ?? []
             switch target {
             case .native(let app, let pid):
+                if !preferences.allowSensitiveHeaders && Self.isHostPasteShortcut(key: keyName, modifiers: modifiers) {
+                    throw AXBridgeError.actionFailed(
+                        "Pasting host clipboard requires enabling 'Allow Sensitive Headers' in Settings -> MCP."
+                    )
+                }
                 try await sendKeyToApp(app: app, pid: pid, key: keyName, modifiers: modifiers)
             case .container(let daemon):
                 let cmd = ContainerUITreeNormalizer.buildKeyCommand(key: keyName, modifiers: modifiers)
@@ -756,7 +771,11 @@ final class MCPHostCoordinator {
             switch target {
             case .native:
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
+                let transientItem = NSPasteboardItem()
+                transientItem.setString(text, forType: .string)
+                let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+                transientItem.setData(Data(), forType: transientType)
+                NSPasteboard.general.writeObjects([transientItem])
             case .container(let daemon):
                 _ = try await daemon.clipboardSet(text: text)
             }
@@ -1276,7 +1295,7 @@ final class MCPHostCoordinator {
         switch parseScreenshotRequest(
             args: args,
             revisionKey: bundleID,
-            clampQualityAndValidateFormat: false,
+            clampQualityAndValidateFormat: true,
             viewportProvider: { resolvedViewport(for: app, bridgeSession: bridgeHub.sessionInfo(for: bundleID)) }
         ) {
         case .success(let req):
@@ -1401,7 +1420,13 @@ final class MCPHostCoordinator {
                 return .text(msg, isError: true)
             }
             if op == "curl" {
-                return .text(MITMCurlExporter.cURLCommand(for: makeSafeCurlEntry(entry, allowSecrets: allowSecrets)))
+                let safePath = visiblePathString(entry.path, allowSensitiveHeaders: allowSecrets)
+                let cmd = await Self.buildCurlCommandOffMainActor(
+                    entry: entry,
+                    safePath: safePath,
+                    allowSecrets: allowSecrets
+                )
+                return .text(cmd)
             }
             let detailObj = await Self.buildNetworkDetailPayload(
                 entry: entry,
@@ -1468,7 +1493,7 @@ final class MCPHostCoordinator {
                 try await Self.writeExclusiveHARFile(harData, to: targetURL, rootURL: exportRoot)
                 return .json(.object([
                     "bundleID": .string(bundleID),
-                    "path": .string(targetURL.path),
+                    "path": .string(Self.abbreviatePath(targetURL.path)),
                     "bytes": .int(harData.count),
                     "sensitiveRedacted": .bool(!allowSecrets)
                 ]))
@@ -1483,33 +1508,10 @@ final class MCPHostCoordinator {
             let limit = max(1, min(200, args.int("limit") ?? 50))
             let frames = mitm.webSocketFrames(for: bundleID, entryID: targetID)
             let slice = Array(frames.suffix(limit))
-            let formatter = ISO8601DateFormatter()
-            let frameItems: [MCPJSONValue] = slice.map { frame in
-                var textPreview = frame.previewText
-                if !allowSecrets, let rawText = textPreview, !rawText.isEmpty {
-                    if let extracted = BodyExtractor.extract(
-                        rawData: Data(rawText.utf8),
-                        headers: [:],
-                        maxBodyBytes: 8_192,
-                        redactSensitive: true
-                    ) {
-                        textPreview = extracted.text
-                    } else {
-                        textPreview = HeaderRedactor.redactKeyValueDelimitedString(rawText, separator: "&")
-                    }
-                }
-                return .object([
-                    "id": .string(frame.id.uuidString),
-                    "timestamp": .string(formatter.string(from: frame.timestamp)),
-                    "direction": .string(frame.direction.rawValue),
-                    "opcode": .int(Int(frame.opcode)),
-                    "isText": .bool(frame.isText),
-                    "isFin": .bool(frame.isFin),
-                    "payloadSize": .int(frame.payloadSize),
-                    "previewText": textPreview.map { .string($0) } ?? .null,
-                    "payloadHex": .string(allowSecrets ? frame.payloadHex : "")
-                ])
-            }
+            let frameItems = await Self.buildWSFramesPayloadOffMainActor(
+                slice: slice,
+                allowSecrets: allowSecrets
+            )
             return .json(.object([
                 "entryID": .string(targetID.uuidString),
                 "total": .int(frames.count),
@@ -1573,7 +1575,59 @@ final class MCPHostCoordinator {
         return overrides
     }
 
-    private func makeSafeCurlEntry(_ entry: MITMCaptureEntry, allowSecrets: Bool) -> MITMCaptureEntry {
+    private nonisolated static func abbreviatePath(_ path: String) -> String {
+        (path as NSString).abbreviatingWithTildeInPath
+    }
+
+    @concurrent
+    private nonisolated static func buildCurlCommandOffMainActor(
+        entry: MITMCaptureEntry,
+        safePath: String,
+        allowSecrets: Bool
+    ) async -> String {
+        let prepared = makeSafeCurlEntry(entry, safePath: safePath, allowSecrets: allowSecrets)
+        return MITMCurlExporter.cURLCommand(for: prepared, redactSensitive: !allowSecrets)
+    }
+
+    @concurrent
+    private nonisolated static func buildWSFramesPayloadOffMainActor(
+        slice: [MITMWebSocketFrame],
+        allowSecrets: Bool
+    ) async -> [MCPJSONValue] {
+        let formatter = ISO8601DateFormatter()
+        return slice.map { frame in
+            var textPreview = frame.previewText
+            if !allowSecrets, let rawText = textPreview, !rawText.isEmpty {
+                if let extracted = BodyExtractor.extract(
+                    rawData: Data(rawText.utf8),
+                    headers: [:],
+                    maxBodyBytes: 8_192,
+                    redactSensitive: true
+                ) {
+                    textPreview = extracted.text
+                } else {
+                    textPreview = HeaderRedactor.redactKeyValueDelimitedString(rawText, separator: "&")
+                }
+            }
+            return .object([
+                "id": .string(frame.id.uuidString),
+                "timestamp": .string(formatter.string(from: frame.timestamp)),
+                "direction": .string(frame.direction.rawValue),
+                "opcode": .int(Int(frame.opcode)),
+                "isText": .bool(frame.isText),
+                "isFin": .bool(frame.isFin),
+                "payloadSize": .int(frame.payloadSize),
+                "previewText": textPreview.map { .string($0) } ?? .null,
+                "payloadHex": .string(allowSecrets ? frame.payloadHex : "")
+            ])
+        }
+    }
+
+    private nonisolated static func makeSafeCurlEntry(
+        _ entry: MITMCaptureEntry,
+        safePath: String,
+        allowSecrets: Bool
+    ) -> MITMCaptureEntry {
         guard !allowSecrets else { return entry }
         let safeURL = HeaderRedactor.redactURL(entry.urlString, allowSensitiveHeaders: false)
         var safeHeaders = HeaderRedactor.redact(headers: entry.requestHeaders, allowSensitiveHeaders: false)
@@ -1598,7 +1652,7 @@ final class MCPHostCoordinator {
             scheme: entry.scheme,
             host: entry.host,
             port: entry.port,
-            path: visiblePathString(entry.path, allowSensitiveHeaders: false),
+            path: safePath,
             urlString: safeURL,
             requestHeaders: safeHeaders,
             requestBody: safeBody,
@@ -1622,8 +1676,65 @@ final class MCPHostCoordinator {
         return .success(entry)
     }
 
-    private func validateRewriteRules(_ rules: [NetworkRewriteRule]) async -> String? {
-        func validateHeaderMap(_ headers: [String: String], kind: String, ruleName: String) -> String? {
+    func validateRewriteRules(_ rules: [NetworkRewriteRule]) async -> String? {
+        func extractRefreshURL(from headerValue: String) -> String? {
+            let parts = headerValue.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+            let rest = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            if rest.lowercased().hasPrefix("url=") {
+                return String(rest.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            }
+            return nil
+        }
+
+        func validateRedirectDestination(
+            _ rawDest: String,
+            patternURL: URL?,
+            kind: String,
+            ruleName: String
+        ) async -> String? {
+            let trimmed = rawDest.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            if trimmed.hasPrefix("/") && !trimmed.hasPrefix("//") {
+                return nil
+            }
+            guard let parsed = URL(string: trimmed),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = parsed.host, !host.isEmpty else {
+                return "Rewrite rule '\(ruleName)' has invalid \(kind) destination."
+            }
+            if patternURL?.scheme?.lowercased() == "https" && scheme == "http" {
+                return "Rewrite rule '\(ruleName)' cannot downgrade HTTPS to HTTP in \(kind)."
+            }
+            if let patternURL {
+                let pScheme = patternURL.scheme?.lowercased() ?? scheme
+                let pHost = patternURL.host?.lowercased() ?? ""
+                let pPort = patternURL.port ?? (pScheme == "https" ? 443 : 80)
+                let tPort = parsed.port ?? (scheme == "https" ? 443 : 80)
+                let sameOrigin = (pScheme == scheme && pHost == host.lowercased() && pPort == tPort)
+                if !preferences.allowSensitiveHeaders && !sameOrigin {
+                    return "Rewrite rule '\(ruleName)' cross-origin \(kind) requires enabling "
+                        + "'Allow Sensitive Headers' in Settings -> MCP."
+                }
+            } else if !preferences.allowSensitiveHeaders {
+                return "Rewrite rule '\(ruleName)' cross-origin \(kind) requires enabling "
+                    + "'Allow Sensitive Headers' in Settings -> MCP."
+            }
+            if await NetworkReplayClient.isBlockedTargetHostAsync(host) {
+                return "Rewrite rule '\(ruleName)' \(kind) target '\(host)' is blocked by SSRF policy."
+            }
+            return nil
+        }
+
+        func validateHeaderMap(
+            _ headers: [String: String],
+            kind: String,
+            ruleName: String,
+            patternURL: URL?,
+            checkRedirectHeaders: Bool
+        ) async -> String? {
             for (name, value) in headers {
                 let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard NetworkRewriteEngine.isValidHeaderName(trimmedName) else {
@@ -1632,17 +1743,48 @@ final class MCPHostCoordinator {
                 guard !NetworkRewriteEngine.containsControlNewlineOrNull(value) else {
                     return "Rewrite rule '\(ruleName)' contains illegal CR/LF/NUL characters in \(kind)."
                 }
+                if checkRedirectHeaders {
+                    let lowerName = trimmedName.lowercased()
+                    if lowerName == "location" {
+                        if let err = await validateRedirectDestination(
+                            value,
+                            patternURL: patternURL,
+                            kind: "\(kind) Location",
+                            ruleName: ruleName
+                        ) {
+                            return err
+                        }
+                    } else if lowerName == "refresh", let refreshURL = extractRefreshURL(from: value) {
+                        if let err = await validateRedirectDestination(
+                            refreshURL,
+                            patternURL: patternURL,
+                            kind: "\(kind) Refresh",
+                            ruleName: ruleName
+                        ) {
+                            return err
+                        }
+                    }
+                }
             }
             return nil
         }
 
         for rule in rules {
             let trimmedPattern = rule.matcher.urlPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            let patternURL = URL(string: trimmedPattern)
             switch rule.action {
             case let .mapRemote(targetScheme, targetHost, targetPort, targetPathPrefix):
-                let unrestrictedPatterns: Set<String> = ["*", "*://*", "http://*", "https://*", "/"]
-                guard !trimmedPattern.isEmpty, !unrestrictedPatterns.contains(trimmedPattern.lowercased()) else {
-                    return "Rewrite rule '\(rule.name)' with mapRemote requires an origin/host-scoped urlPattern."
+                guard preferences.allowSensitiveHeaders else {
+                    return "Rewrite rule '\(rule.name)' with mapRemote requires enabling "
+                        + "'Allow Sensitive Headers' in Settings -> MCP."
+                }
+                guard !trimmedPattern.isEmpty,
+                      !trimmedPattern.contains("*"),
+                      let pURL = patternURL,
+                      let pScheme = pURL.scheme?.lowercased(),
+                      pScheme == "http" || pScheme == "https",
+                      let pHost = pURL.host, !pHost.isEmpty, !pHost.contains("*") else {
+                    return "Rewrite rule '\(rule.name)' with mapRemote requires a concrete origin/host urlPattern."
                 }
                 if let scheme = targetScheme?.trimmingCharacters(in: .whitespacesAndNewlines), !scheme.isEmpty {
                     guard !NetworkRewriteEngine.containsControlNewlineOrNull(scheme),
@@ -1651,7 +1793,9 @@ final class MCPHostCoordinator {
                     }
                 }
                 let cleanHost = targetHost.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !cleanHost.isEmpty, !NetworkRewriteEngine.containsControlNewlineOrNull(cleanHost) else {
+                guard !cleanHost.isEmpty,
+                      !cleanHost.contains("*"),
+                      !NetworkRewriteEngine.containsControlNewlineOrNull(cleanHost) else {
                     return "Rewrite rule '\(rule.name)' has invalid mapRemote targetHost."
                 }
                 if await NetworkReplayClient.isBlockedTargetHostAsync(cleanHost) {
@@ -1664,22 +1808,35 @@ final class MCPHostCoordinator {
                     return "Rewrite rule '\(rule.name)' has illegal CR/LF/NUL characters in targetPathPrefix."
                 }
             case let .redirect(targetURL, _):
-                guard !NetworkRewriteEngine.containsControlNewlineOrNull(targetURL),
-                      let parsed = URL(string: targetURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-                      let scheme = parsed.scheme?.lowercased(),
-                      scheme == "http" || scheme == "https",
-                      let host = parsed.host, !host.isEmpty else {
+                guard !NetworkRewriteEngine.containsControlNewlineOrNull(targetURL) else {
                     return "Rewrite rule '\(rule.name)' has invalid redirect targetURL."
                 }
-                if await NetworkReplayClient.isBlockedTargetHostAsync(host) {
-                    return "Rewrite rule '\(rule.name)' redirect target '\(host)' is blocked by SSRF policy."
-                }
-            case let .modifyHeaders(_, set, _):
-                if let err = validateHeaderMap(set, kind: "HTTP header", ruleName: rule.name) {
+                if let err = await validateRedirectDestination(
+                    targetURL,
+                    patternURL: patternURL,
+                    kind: "redirect",
+                    ruleName: rule.name
+                ) {
                     return err
                 }
-            case let .mockResponse(_, headers, _, _, _):
-                if let err = validateHeaderMap(headers, kind: "mock header", ruleName: rule.name) {
+            case let .modifyHeaders(_, set, _):
+                if let err = await validateHeaderMap(
+                    set,
+                    kind: "HTTP header",
+                    ruleName: rule.name,
+                    patternURL: patternURL,
+                    checkRedirectHeaders: true
+                ) {
+                    return err
+                }
+            case let .mockResponse(statusCode, headers, _, _, _):
+                if let err = await validateHeaderMap(
+                    headers,
+                    kind: "mock header",
+                    ruleName: rule.name,
+                    patternURL: patternURL,
+                    checkRedirectHeaders: (300..<400).contains(statusCode)
+                ) {
                     return err
                 }
             case let .replaceBody(_, find, _, isRegex):
@@ -2033,7 +2190,7 @@ final class MCPHostCoordinator {
                         MCPJSONValue.string($0.lastPathComponent)
                     }
                     continuation.resume(returning: .object([
-                        "executable": .string(execURL.path),
+                        "executable": .string(Self.abbreviatePath(execURL.path)),
                         "hasPlayTools": .bool(inspection?.hasPlayTools ?? false),
                         "isCatalyst": .bool(inspection?.isCatalyst ?? false),
                         "userPlugins": .array(plugins)
@@ -2048,7 +2205,7 @@ final class MCPHostCoordinator {
                 .appendingPathComponent("Data/Library/Caches/app.makedie.PlayTools/.launching_in_progress")
             payload["safemode"] = .object([
                 "breadcrumbPresent": .bool(FileManager.default.fileExists(atPath: breadcrumb.path)),
-                "breadcrumbPath": .string(breadcrumb.path)
+                "breadcrumbPath": .string(Self.abbreviatePath(breadcrumb.path))
             ])
         }
 
@@ -2336,7 +2493,7 @@ final class MCPHostCoordinator {
                            let summary = IPSCrashReportParser.parseReport(at: url) {
                             return .object([
                                 "id": .string(summary.id),
-                                "filePath": .string(summary.filePath),
+                                "filePath": .string(Self.abbreviatePath(summary.filePath)),
                                 "bundleID": .string(summary.bundleID),
                                 "processName": .string(summary.processName),
                                 "exceptionType": .string(summary.exceptionType),
@@ -2348,7 +2505,7 @@ final class MCPHostCoordinator {
                                 "topFrames": .array(summary.topFrames.map { .string($0) })
                             ])
                         }
-                        return .object(["filePath": .string(url.path)])
+                        return .object(["filePath": .string(Self.abbreviatePath(url.path))])
                     }
                 continuation.resume(returning: formatted)
             }
@@ -2673,7 +2830,19 @@ final class MCPHostCoordinator {
         return AXTreeCompactor.compact(snapshot: result.snapshot, query: query, revision: 0)
     }
 
+    static func isHostPasteShortcut(key: String, modifiers: [String]) -> Bool {
+        let lowerKey = AXAccessibilityEngine.normalizedKeyName(key)
+        let normalizedMods = AXAccessibilityEngine.normalizedModifiers(modifiers)
+        return (normalizedMods.contains("cmd") && lowerKey == "v")
+            || (normalizedMods.contains("ctrl") && lowerKey == "y")
+    }
+
     func sendKeyToApp(app: PlayApp, pid: pid_t, key: String, modifiers: [String]) async throws {
+        if !preferences.allowSensitiveHeaders && Self.isHostPasteShortcut(key: key, modifiers: modifiers) {
+            throw AXBridgeError.actionFailed(
+                "Pasting host clipboard requires enabling 'Allow Sensitive Headers' in Settings -> MCP."
+            )
+        }
         resolvedRunningApp(for: app)?.activate(options: [])
         try await axEngine.sendKeyboardEvent(pid: pid, key: key, modifiers: modifiers)
     }
@@ -2803,40 +2972,62 @@ final class MCPHostCoordinator {
         try await performFocusedTextEntry(app: app, pid: pid, text: text, clear: clear)
     }
 
-    func performFocusedTextEntry(app: PlayApp, pid: pid_t, text: String, clear: Bool = true) async throws {
-        let pasteboard = NSPasteboard.general
-        let savedItems: [NSPasteboardItem] = (pasteboard.pasteboardItems ?? []).compactMap { item in
-            let copy = NSPasteboardItem()
-            var hasData = false
-            for type in item.types {
-                if let data = item.data(forType: type) {
-                    copy.setData(data, forType: type)
-                    hasData = true
-                }
+    private func withSerializedClipboard<T>(_ body: () async throws -> T) async throws -> T {
+        while clipboardBusy {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                clipboardWaiters.append(cont)
             }
-            return hasData ? copy : nil
         }
-        let savedChangeCount = pasteboard.changeCount
-        var didModifyPasteboard = false
+        clipboardBusy = true
         defer {
-            if didModifyPasteboard && pasteboard.changeCount == savedChangeCount + 1 {
-                pasteboard.clearContents()
-                if !savedItems.isEmpty {
-                    pasteboard.writeObjects(savedItems)
-                }
+            clipboardBusy = false
+            if !clipboardWaiters.isEmpty {
+                clipboardWaiters.removeFirst().resume()
             }
         }
+        return try await body()
+    }
 
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        didModifyPasteboard = true
-        resolvedRunningApp(for: app)?.activate(options: [])
-        if clear {
-            try await axEngine.sendKeyboardEvent(pid: pid, key: "a", modifiers: ["cmd"])
-            try? await Task.sleep(nanoseconds: 50_000_000)
+    func performFocusedTextEntry(app: PlayApp, pid: pid_t, text: String, clear: Bool = true) async throws {
+        try await withSerializedClipboard {
+            let pasteboard = NSPasteboard.general
+            let savedItems: [NSPasteboardItem] = (pasteboard.pasteboardItems ?? []).compactMap { item in
+                let copy = NSPasteboardItem()
+                var hasData = false
+                for type in item.types {
+                    if let data = item.data(forType: type) {
+                        copy.setData(data, forType: type)
+                        hasData = true
+                    }
+                }
+                return hasData ? copy : nil
+            }
+            let savedChangeCount = pasteboard.changeCount
+            var didModifyPasteboard = false
+            defer {
+                if didModifyPasteboard && pasteboard.changeCount == savedChangeCount + 1 {
+                    pasteboard.clearContents()
+                    if !savedItems.isEmpty {
+                        pasteboard.writeObjects(savedItems)
+                    }
+                }
+            }
+
+            pasteboard.clearContents()
+            let transientItem = NSPasteboardItem()
+            transientItem.setString(text, forType: .string)
+            transientItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+            transientItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+            pasteboard.writeObjects([transientItem])
+            didModifyPasteboard = true
+            resolvedRunningApp(for: app)?.activate(options: [])
+            if clear {
+                try await axEngine.sendKeyboardEvent(pid: pid, key: "a", modifiers: ["cmd"])
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            try await axEngine.sendKeyboardEvent(pid: pid, key: "v", modifiers: ["cmd"])
+            try? await Task.sleep(nanoseconds: 60_000_000)
         }
-        try await axEngine.sendKeyboardEvent(pid: pid, key: "v", modifiers: ["cmd"])
-        try? await Task.sleep(nanoseconds: 60_000_000)
     }
 
     func hasMatchingNetworkEntry(
@@ -2851,11 +3042,16 @@ final class MCPHostCoordinator {
         bundleID: String,
         filter: MCPExtensionNetworkFilter,
         args: [String: MCPJSONValue]
-    ) throws -> MCPJSONValue {
+    ) async throws -> MCPJSONValue {
         guard let entry = latestMatchingNetworkEntry(bundleID: bundleID, filter: filter, args: args) else {
             throw AXBridgeError.actionFailed("No captured network request matched filter for '\(bundleID)'")
         }
-        return formatNetworkExtract(entry, filter: filter, args: args)
+        return await Self.formatNetworkExtract(
+            entry,
+            filter: filter,
+            args: args,
+            allowSecrets: preferences.allowSensitiveHeaders
+        )
     }
 
     func replayMatchingNetworkEntry(
@@ -2881,7 +3077,12 @@ final class MCPHostCoordinator {
             allowSensitiveHeaders: preferences.allowSensitiveHeaders,
             blockLoopbackTargets: true
         )
-        return formatNetworkExtract(replayed, filter: filter, args: args)
+        return await Self.formatNetworkExtract(
+            replayed,
+            filter: filter,
+            args: args,
+            allowSecrets: preferences.allowSensitiveHeaders
+        )
     }
 
     private struct NetworkEntryFilter {
@@ -2975,12 +3176,13 @@ final class MCPHostCoordinator {
         }
     }
 
-    private func formatNetworkExtract(
+    @concurrent
+    private nonisolated static func formatNetworkExtract(
         _ entry: MITMCaptureEntry,
         filter: MCPExtensionNetworkFilter,
-        args: [String: MCPJSONValue]
-    ) -> MCPJSONValue {
-        let allowSecrets = preferences.allowSensitiveHeaders
+        args: [String: MCPJSONValue],
+        allowSecrets: Bool
+    ) async -> MCPJSONValue {
         let safeURL = HeaderRedactor.redactURL(entry.urlString, allowSensitiveHeaders: allowSecrets)
         let jsonPath = filter.jsonPath.map { MCPExtensionValidator.interpolate($0, args: args) }
         let grep = filter.grep.map { MCPExtensionValidator.interpolate($0, args: args) }
@@ -3154,7 +3356,11 @@ final class MCPHostCoordinator {
             method: "get_ui_tree",
             as: RawUITreeSnapshot.self
         )
-        bridgeHub.updateViewport(for: bundleID, width: snap.width, height: snap.height, isLive: true)
+        if snap.width.isFinite, snap.height.isFinite, snap.width > 0, snap.height > 0 {
+            let safeW = min(32_768.0, snap.width)
+            let safeH = min(32_768.0, snap.height)
+            bridgeHub.updateViewport(for: bundleID, width: safeW, height: safeH, isLive: true)
+        }
 
         if Self.containsEmptyWebNode(snap.root),
            let webResp = try? await bridgeHub.sendRequestDecodableAsync(
@@ -4106,12 +4312,20 @@ final class MCPHostCoordinator {
             .object(["name": .string(item.name), "value": .string(item.value)])
         }
         let appliedMutations: [MCPJSONValue] = entry.appliedMutations.map { mut in
-            .object([
+            let safeSummary = allowSecrets
+                ? mut.summary
+                : HeaderRedactor.redactInlineTokens(
+                    in: HeaderRedactor.redactURL(mut.summary, allowSensitiveHeaders: false)
+                )
+            let finalSummary = (!allowSecrets && mut.actionType == "replaceBody")
+                ? "Body replace [redacted]"
+                : safeSummary
+            return .object([
                 "ruleID": .string(mut.ruleID.uuidString),
                 "ruleName": .string(mut.ruleName),
                 "phase": .string(mut.phase),
                 "actionType": .string(mut.actionType),
-                "summary": .string(mut.summary)
+                "summary": .string(finalSummary)
             ])
         }
         let origReqHeaders: MCPJSONValue = entry.originalRequestHeaders.map { raw in

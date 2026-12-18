@@ -173,8 +173,16 @@ final class LumineAgentCoordinator {
     @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
     @ObservationIgnored private var modelPreparationTask: Task<Void, Never>?
     @ObservationIgnored private var envRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var activeCleanupTask: Task<Bool, Never>?
     @ObservationIgnored private var envRefreshGeneration: UInt64 = 0
     @ObservationIgnored private var sessionGeneration: UInt64 = 0
+
+    private final class WeakCoordinatorBox: @unchecked Sendable {
+        weak var coordinator: LumineAgentCoordinator?
+        init(_ coordinator: LumineAgentCoordinator) {
+            self.coordinator = coordinator
+        }
+    }
     @ObservationIgnored private var managedProcess: LumineManagedProcess?
     @ObservationIgnored private var activeSHMClient: LuminePlayToolsSHMClient?
     @ObservationIgnored private var activeWireClient: LumineWireClient?
@@ -349,8 +357,7 @@ final class LumineAgentCoordinator {
 
     @discardableResult
     func importSchemaPromptTemplate(from fileURL: URL) throws -> LumineGamePromptTemplate {
-        let data = try Data(contentsOf: fileURL)
-        let imported = try LuminePromptCatalog.loadSchemaTemplate(from: data)
+        let imported = try LuminePromptCatalog.loadSchemaTemplate(at: fileURL)
         var updated = customPromptTemplates.filter { $0.id != imported.id }
         updated.append(imported)
         customPromptTemplates = updated
@@ -439,7 +446,10 @@ final class LumineAgentCoordinator {
             }
 
             do {
-                let runtime = try self.runtimeManager.resolveCurrentRuntime()
+                let runtimeMgr = self.runtimeManager
+                let runtime = try await Task.detached(priority: .utility) {
+                    try runtimeMgr.resolveCurrentRuntime()
+                }.value
                 self.runtimeInstallInfo = runtime
                 if runtime.version.lowercased().contains("mock") {
                     throw LumineRuntimeInstallError.runtimeCheckFailed(
@@ -458,12 +468,26 @@ final class LumineAgentCoordinator {
                 }
 
                 let endpointTrimmed = self.hfEndpointOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                let validatedEndpoint: String?
+                if endpointTrimmed.isEmpty {
+                    validatedEndpoint = nil
+                } else {
+                    guard let parsed = URL(string: endpointTrimmed),
+                          parsed.scheme?.lowercased() == "https",
+                          let host = parsed.host,
+                          !host.isEmpty else {
+                        throw LumineWeightManagerError.invalidModelManifest(
+                            "HuggingFace endpoint override must use https:// with a valid host."
+                        )
+                    }
+                    validatedEndpoint = endpointTrimmed
+                }
                 let prepReq = LumineModelPreparationRequest(
                     manifest: manifest,
                     verifiedIndexURL: indexURL,
                     runtimeInfo: runtime,
                     quantProfile: self.selectedQuantProfile,
-                    hfEndpoint: endpointTrimmed.isEmpty ? nil : endpointTrimmed
+                    hfEndpoint: validatedEndpoint
                 )
                 self.appendEvent("Preparing weights for \(manifest.modelId) (\(self.selectedQuantProfile.rawValue))")
                 let summary = try await self.weightManager.prepareModel(request: prepReq) { progress in
@@ -505,15 +529,29 @@ final class LumineAgentCoordinator {
 
     func deleteLocalModel(_ record: LumineLocalModelRecord) {
         modelPreparationError = nil
-        do {
-            try weightManager.deleteLocalModel(at: record.directoryURL)
-            if selectedLocalModelPath == record.directoryPath {
-                selectedLocalModelPath = nil
+        let removedPath = record.directoryPath
+        let removedID = record.id
+        let url = record.directoryURL
+        if selectedLocalModelPath == removedPath {
+            selectedLocalModelPath = nil
+        }
+        installedLocalModels.removeAll { $0.directoryPath == removedPath }
+        let weightMgr = weightManager
+        Task.detached(priority: .utility) { [weak self] in
+            do {
+                try weightMgr.deleteLocalModel(at: url)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.reloadCachedWeightCatalogAndModels()
+                    self.appendEvent("Removed local model \(removedID)")
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.modelPreparationError = error.localizedDescription
+                    self.reloadCachedWeightCatalogAndModels()
+                }
             }
-            reloadCachedWeightCatalogAndModels()
-            appendEvent("Removed local model \(record.id)")
-        } catch {
-            modelPreparationError = error.localizedDescription
         }
     }
 
@@ -569,13 +607,17 @@ final class LumineAgentCoordinator {
     }
 
     private func reloadCachedWeightCatalogAndModels() {
-        envRefreshGeneration &+= 1
-        envRefreshTask?.cancel()
-        envRefreshTask = nil
-        applyWeightCatalogAndModels(
-            cachedIndex: try? runtimeManager.loadCachedVerifiedIndex(),
-            models: weightManager.scanInstalledModels()
-        )
+        if ProcessInfo.isRunningUnitTests {
+            envRefreshGeneration &+= 1
+            envRefreshTask?.cancel()
+            envRefreshTask = nil
+            applyWeightCatalogAndModels(
+                cachedIndex: try? runtimeManager.loadCachedVerifiedIndex(),
+                models: weightManager.scanInstalledModels()
+            )
+            return
+        }
+        refreshEnvironmentStatus()
     }
 
     private func applyWeightCatalogAndModels(
@@ -657,7 +699,7 @@ final class LumineAgentCoordinator {
         templateID: String? = nil,
         instruction: String? = nil
     ) async throws {
-        guard !sessionState.isRunning else {
+        guard !sessionState.isRunning, sessionState != .stopping else {
             throw LumineCoordinatorError.alreadyRunning
         }
 
@@ -721,33 +763,33 @@ final class LumineAgentCoordinator {
             : nil
 
         do {
-            let resolved = try await prepareWireClient(for: configuredEndpoint)
-            let wireClient = resolved.client
-            let launchedProcess = resolved.process
+            let runtimeCfg = try await prepareWireClient(for: configuredEndpoint)
             if sessionGeneration != launchGen {
-                await cleanupAbortedLaunch(process: launchedProcess, shmClient: nil, stopCapture: false)
+                await cleanupAbortedLaunch(process: runtimeCfg.process, shmClient: nil, stopCapture: false)
                 return
             }
+            let wireClient = runtimeCfg.client
+            let launchedProcess = runtimeCfg.process
 
             let shmClient = LuminePlayToolsSHMClient(bundleID: trimmedBundleID)
             try shmClient.openAndInitialize()
             let baselineGuardGen = await shmClient.pollFeedback()?.guardTripGeneration ?? 0
-            lastObservedGuardGeneration = baselineGuardGen
-            try shmClient.setAgentActive(true)
             if sessionGeneration != launchGen {
                 await cleanupAbortedLaunch(process: launchedProcess, shmClient: shmClient, stopCapture: false)
                 return
             }
+            lastObservedGuardGeneration = baselineGuardGen
+            try shmClient.setAgentActive(true)
 
             managedProcess = launchedProcess
             activeSHMClient = shmClient
             activeWireClient = wireClient
-            activeServerActionOnlySupported = resolved.health?.actionOnlySupported
-            activeServerForceThinkingSteps = resolved.health?.forceThinkingSteps
+            activeServerActionOnlySupported = runtimeCfg.health?.actionOnlySupported
+            activeServerForceThinkingSteps = runtimeCfg.health?.forceThinkingSteps
 
             _ = try await wireClient.reset()
             if sessionGeneration != launchGen {
-                await cleanupAbortedLaunch(process: nil, shmClient: nil, stopCapture: false)
+                await cleanupAbortedLaunch(process: nil, shmClient: nil, stopCapture: true)
                 return
             }
 
@@ -779,12 +821,15 @@ final class LumineAgentCoordinator {
                 }
             }
 
+            sessionGeneration &+= 1
+            let activeSessionGen = sessionGeneration
+
             let monitorMode = Self.takeoverMonitorMode(usesSHMExecutor: true)
             try takeoverMonitor.start(mode: monitorMode) { [weak self] reason in
                 // Triggered directly on background CGEventTap thread for < 1 ms SHM release.
                 self?.abortGate.tripAndReleaseImmediately()
                 Task { @MainActor [weak self] in
-                    self?.handleTakeover(reason: reason)
+                    self?.handleTakeover(reason: reason, expectedGeneration: activeSessionGen)
                 }
             }
 
@@ -805,9 +850,6 @@ final class LumineAgentCoordinator {
                 shouldAbort: { [abortGate] in abortGate.isAborted }
             )
             activeSlicePlayer = slicePlayer
-
-            sessionGeneration &+= 1
-            let activeSessionGen = sessionGeneration
             sessionState = .running
             appendEvent("Started Lumine 2 on \(trimmedBundleID) via \(configuredEndpoint.displayName)")
 
@@ -825,8 +867,9 @@ final class LumineAgentCoordinator {
                     initialGuardGeneration: baselineGuardGen
                 )
             )
-            loopTask = Task.detached(priority: .userInitiated) { [weak self] in
-                await Self.executeControlLoop(loopConfig, coordinator: self)
+            let coordBox = WeakCoordinatorBox(self)
+            loopTask = Task.detached(priority: .userInitiated) {
+                await Self.executeControlLoop(loopConfig, coordinatorBox: coordBox)
             }
         } catch {
             if sessionGeneration == launchGen {
@@ -853,10 +896,18 @@ final class LumineAgentCoordinator {
         }
     }
 
-    func stopSession(reason: String = "Stopped by user") async {
+    func stopSession(reason: String = "Stopped by user", expectedGeneration: UInt64? = nil) async {
         guard sessionState != .idle else { return }
-        await cleanupActiveSession(finalState: .idle)
-        appendEvent("Stopped: \(reason)")
+        if let expectedGeneration, expectedGeneration != sessionGeneration {
+            return
+        }
+        let cleaned = await cleanupActiveSession(
+            finalState: .idle,
+            expectedGeneration: expectedGeneration
+        )
+        if cleaned {
+            appendEvent("Stopped: \(reason)")
+        }
     }
 
     func applyPromptChangeWithReset() async throws {
@@ -924,8 +975,9 @@ final class LumineAgentCoordinator {
                 initialGuardGeneration: lastObservedGuardGeneration
             )
         )
-        loopTask = Task.detached(priority: .userInitiated) { [weak self] in
-            await Self.executeControlLoop(loopConfig, coordinator: self)
+        let coordBox = WeakCoordinatorBox(self)
+        loopTask = Task.detached(priority: .userInitiated) {
+            await Self.executeControlLoop(loopConfig, coordinatorBox: coordBox)
         }
     }
 
@@ -989,14 +1041,23 @@ final class LumineAgentCoordinator {
 
     // MARK: - Private Control Loop & Helpers
 
-    private func handleTakeover(reason: LumineTakeoverReason) {
+    private func handleTakeover(reason: LumineTakeoverReason, expectedGeneration: UInt64? = nil) {
         Task { @MainActor [weak self] in
             guard let self else { return }
+            if let expectedGeneration, expectedGeneration != self.sessionGeneration {
+                return
+            }
             switch reason {
             case .humanInput:
-                await self.pauseSession(reason: "Human input detected (instant takeover)")
+                await self.pauseSession(
+                    reason: "Human input detected (instant takeover)",
+                    expectedGeneration: expectedGeneration
+                )
             case .emergencyStop:
-                await self.stopSession(reason: "Emergency stop shortcut Cmd+Shift+.")
+                await self.stopSession(
+                    reason: "Emergency stop shortcut Cmd+Shift+.",
+                    expectedGeneration: expectedGeneration
+                )
             }
         }
     }
@@ -1025,13 +1086,21 @@ final class LumineAgentCoordinator {
     ) async throws -> (client: LumineWireClient, process: LumineManagedProcess?, health: LumineHealthResponse?) {
         switch endpoint.kind {
         case .local:
-            let installInfo = try runtimeManager.resolveCurrentRuntime()
+            let runtimeMgr = runtimeManager
+            let installInfo = try await Task.detached(priority: .utility) {
+                try runtimeMgr.resolveCurrentRuntime()
+            }.value
             runtimeInstallInfo = installInfo
             try LumineExternalRuntimeManager.validateLocalMLXMemory(
                 runtimeVersion: installInfo.version
             )
             if ProcessInfo.processInfo.physicalMemory < LumineExternalRuntimeManager.minimumLocalMLXMemoryBytes {
                 appendEvent("Exempted 24 GB memory gate for pre-release host/runtime (\(installInfo.version))")
+            }
+            if !installInfo.version.lowercased().contains("mock"),
+               let selectedPath = selectedLocalModelPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !selectedPath.isEmpty {
+                try Self.validateLocalModelDirectory(selectedPath, allowedRoot: weightManager.modelsRootURL)
             }
             let launchConfig = try Self.buildLocalLaunchConfiguration(
                 runtimeInfo: installInfo,
@@ -1211,7 +1280,7 @@ final class LumineAgentCoordinator {
 
     nonisolated private static func executeControlLoop(
         _ config: LumineControlLoopConfig,
-        coordinator: LumineAgentCoordinator?
+        coordinatorBox: WeakCoordinatorBox
     ) async {
         let wireClient = config.wireClient
         let shmClient = config.shmClient
@@ -1248,12 +1317,14 @@ final class LumineAgentCoordinator {
                 abortGate.tripAndReleaseImmediately()
                 await MainActor.run {
                     Task {
-                        let cleaned = await coordinator?.cleanupActiveSession(
+                        let cleaned = await coordinatorBox.coordinator?.cleanupActiveSession(
                             finalState: .idle,
                             expectedGeneration: config.sessionGeneration
                         ) ?? false
                         if cleaned {
-                            coordinator?.appendEvent("Stopped: target application (PID \(config.targetPID)) exited")
+                            coordinatorBox.coordinator?.appendEvent(
+                                "Stopped: target application (PID \(config.targetPID)) exited"
+                            )
                         }
                     }
                 }
@@ -1270,7 +1341,7 @@ final class LumineAgentCoordinator {
                 abortGate.tripAndReleaseImmediately()
                 await MainActor.run {
                     Task {
-                        await coordinator?.pauseSession(
+                        await coordinatorBox.coordinator?.pauseSession(
                             reason: limitReason,
                             expectedGeneration: config.sessionGeneration
                         )
@@ -1290,7 +1361,7 @@ final class LumineAgentCoordinator {
                         : "\(feedback.guardTripReason.descriptionText): \(feedback.guardTripDetail)"
                     await MainActor.run {
                         Task {
-                            await coordinator?.handleGuardTripFeedback(
+                            await coordinatorBox.coordinator?.handleGuardTripFeedback(
                                 generation: guardGen,
                                 detail: detail,
                                 expectedSessionGeneration: config.sessionGeneration
@@ -1302,8 +1373,8 @@ final class LumineAgentCoordinator {
                 if feedback.actualMode == .textInput {
                     slicePlayer.stopAndRelease()
                     await MainActor.run {
-                        if coordinator?.sessionGeneration == config.sessionGeneration {
-                            coordinator?.guestMode = feedback.actualMode
+                        if coordinatorBox.coordinator?.sessionGeneration == config.sessionGeneration {
+                            coordinatorBox.coordinator?.guestMode = feedback.actualMode
                         }
                     }
                     try? await Task.sleep(for: .milliseconds(100))
@@ -1316,7 +1387,7 @@ final class LumineAgentCoordinator {
                shmUnattached {
                 warnedUnattachedSHM = true
                 Task { @MainActor in
-                    coordinator?.appendEvent(
+                    coordinatorBox.coordinator?.appendEvent(
                         "Warning: PlayTools synthetic input is not attached "
                             + "(verify Keymapping is enabled and Safe Mode is off)"
                     )
@@ -1326,7 +1397,7 @@ final class LumineAgentCoordinator {
             if let streamErr = capture.consumeStreamError() {
                 await MainActor.run {
                     Task {
-                        await coordinator?.cleanupActiveSession(
+                        await coordinatorBox.coordinator?.cleanupActiveSession(
                             finalState: .error(streamErr.localizedDescription),
                             expectedGeneration: config.sessionGeneration
                         )
@@ -1346,7 +1417,7 @@ final class LumineAgentCoordinator {
                     abortGate.tripAndReleaseImmediately()
                     await MainActor.run {
                         Task {
-                            await coordinator?.pauseSession(
+                            await coordinatorBox.coordinator?.pauseSession(
                                 reason: "Target window appears minimized or inactive",
                                 expectedGeneration: config.sessionGeneration
                             )
@@ -1381,7 +1452,7 @@ final class LumineAgentCoordinator {
                 slicePlayer.stopAndRelease()
                 await shmClient.releaseAllInputs()
                 await MainActor.run {
-                    coordinator?.lastFrameDelta = analysis.meanAbsoluteDelta
+                    coordinatorBox.coordinator?.lastFrameDelta = analysis.meanAbsoluteDelta
                 }
                 try? await Task.sleep(for: .milliseconds(200))
                 continue
@@ -1468,7 +1539,7 @@ final class LumineAgentCoordinator {
                     slicesSummary: summary
                 )
                 Task { @MainActor in
-                    coordinator?.applyTurnMetrics(metrics, expectedGeneration: config.sessionGeneration)
+                    coordinatorBox.coordinator?.applyTurnMetrics(metrics, expectedGeneration: config.sessionGeneration)
                 }
 
                 // Non-blocking enqueue overlaps 6-slice 200ms execution with Turn T+1 capture/inference.
@@ -1494,7 +1565,9 @@ final class LumineAgentCoordinator {
             } catch LumineWireError.actionOnlyViolation {
                 serverAllowsActionOnly = false
                 Task { @MainActor in
-                    coordinator?.appendEvent("Disabled action_only after server 409 violation; retrying cleanly")
+                    coordinatorBox.coordinator?.appendEvent(
+                        "Disabled action_only after server 409 violation; retrying cleanly"
+                    )
                 }
             } catch is CancellationError {
                 return
@@ -1511,7 +1584,9 @@ final class LumineAgentCoordinator {
                     let attempt = consecutiveTransientErrors
                     let errDetail = error.localizedDescription
                     Task { @MainActor in
-                        coordinator?.appendEvent("Transient loop error (retry \(attempt)/2): \(errDetail)")
+                        coordinatorBox.coordinator?.appendEvent(
+                            "Transient loop error (retry \(attempt)/2): \(errDetail)"
+                        )
                     }
                     try? await Task.sleep(for: .milliseconds(250))
                     continue
@@ -1519,12 +1594,12 @@ final class LumineAgentCoordinator {
                 let message = error.localizedDescription
                 await MainActor.run {
                     Task {
-                        let cleaned = await coordinator?.cleanupActiveSession(
+                        let cleaned = await coordinatorBox.coordinator?.cleanupActiveSession(
                             finalState: .error(message),
                             expectedGeneration: config.sessionGeneration
                         ) ?? false
                         if cleaned {
-                            coordinator?.appendEvent("Control loop stopped: \(message)")
+                            coordinatorBox.coordinator?.appendEvent("Control loop stopped: \(message)")
                         }
                     }
                 }
@@ -1542,58 +1617,99 @@ final class LumineAgentCoordinator {
         }
     }
 
+    nonisolated private static func validateLocalModelDirectory(_ path: String, allowedRoot: URL) throws {
+        var st = stat()
+        guard lstat(path, &st) == 0 else {
+            throw LumineWeightManagerError.modelDirectoryInvalid("Model directory does not exist: \(path)")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw LumineWeightManagerError.modelDirectoryInvalid("Model path is not a regular directory: \(path)")
+        }
+        let uid = Darwin.getuid()
+        guard st.st_uid == uid || st.st_uid == 0 else {
+            throw LumineWeightManagerError.modelDirectoryInvalid(
+                "Model directory has unexpected owner UID \(st.st_uid)"
+            )
+        }
+        let canonicalModel = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        let canonicalRoot = allowedRoot.resolvingSymlinksInPath().path
+        let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+        guard canonicalModel.hasPrefix(rootPrefix) else {
+            throw LumineWeightManagerError.modelDirectoryInvalid(
+                "Model directory must remain inside \(canonicalRoot)"
+            )
+        }
+    }
+
     @discardableResult
     private func cleanupActiveSession(
         finalState: LumineSessionState,
         expectedGeneration: UInt64? = nil
     ) async -> Bool {
+        if let activeCleanup = activeCleanupTask {
+            _ = await activeCleanup.value
+            if let expectedGeneration, expectedGeneration != sessionGeneration {
+                return false
+            }
+            if sessionState == finalState {
+                return true
+            }
+        }
         if let expectedGeneration, expectedGeneration != sessionGeneration {
             return false
         }
-        sessionGeneration &+= 1
-        sessionState = .stopping
-        abortGate.tripAndReleaseImmediately()
-        takeoverMonitor.stop()
+        if sessionState == .stopping {
+            return false
+        }
+        let task = Task<Bool, Never> { @MainActor in
+            sessionGeneration &+= 1
+            sessionState = .stopping
+            abortGate.tripAndReleaseImmediately()
+            takeoverMonitor.stop()
 
-        let currentHeartbeat = heartbeatTask
-        heartbeatTask = nil
-        currentHeartbeat?.cancel()
+            let currentHeartbeat = heartbeatTask
+            heartbeatTask = nil
+            currentHeartbeat?.cancel()
 
-        let currentTask = loopTask
-        loopTask = nil
-        currentTask?.cancel()
+            let currentTask = loopTask
+            loopTask = nil
+            currentTask?.cancel()
 
-        let slicePlayer = activeSlicePlayer
-        activeSlicePlayer = nil
-        slicePlayer?.stopAndRelease()
+            let slicePlayer = activeSlicePlayer
+            activeSlicePlayer = nil
+            slicePlayer?.stopAndRelease()
 
-        await withCheckedContinuation { continuation in
-            Self.evalRecordQueue.async {
-                continuation.resume()
+            await withCheckedContinuation { continuation in
+                Self.evalRecordQueue.async {
+                    continuation.resume()
+                }
             }
-        }
 
-        await capture.stop()
-        if let shm = activeSHMClient {
-            await shm.releaseAllInputs()
-        }
-        activeSHMClient = nil
-        activeWireClient = nil
-        activeEvalRecorder = nil
-        abortGate.disarm()
+            await capture.stop()
+            if let shm = activeSHMClient {
+                await shm.releaseAllInputs()
+            }
+            activeSHMClient = nil
+            activeWireClient = nil
+            activeEvalRecorder = nil
+            abortGate.disarm()
 
-        if let proc = managedProcess {
-            managedProcess = nil
-            await Task.detached(priority: .utility) {
-                _ = proc.stopGracefully(waitSeconds: 2.0)
-            }.value
+            if let proc = managedProcess {
+                managedProcess = nil
+                await Task.detached(priority: .utility) {
+                    _ = proc.stopGracefully(waitSeconds: 2.0)
+                }.value
+            }
+            guestMode = .off
+            activeSessionPromptSHA256 = nil
+            activeSessionInstruction = nil
+            activeSessionTemplateID = nil
+            sessionState = finalState
+            return true
         }
-        guestMode = .off
-        activeSessionPromptSHA256 = nil
-        activeSessionInstruction = nil
-        activeSessionTemplateID = nil
-        sessionState = finalState
-        return true
+        activeCleanupTask = task
+        defer { activeCleanupTask = nil }
+        return await task.value
     }
 
     func activeKeymapName(for app: PlayApp) -> String {
@@ -1629,9 +1745,17 @@ final class LumineAgentCoordinator {
     }
 
     private func makeEvalSessionDirectory(bundleID: String) -> URL {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+        var safeID = String(bundleID.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
+        safeID = safeID.replacingOccurrences(of: "..", with: "_")
+        if safeID.isEmpty || safeID == "." {
+            safeID = "unknown.app"
+        }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let suffix = UUID().uuidString.prefix(8).lowercased()
         let root = PlayTools.playCoverContainer
             .appendingPathComponent("LumineEval", isDirectory: true)
-            .appendingPathComponent("\(bundleID)-\(Int(Date().timeIntervalSince1970))", isDirectory: true)
+            .appendingPathComponent("\(safeID)-\(stamp)-\(suffix)", isDirectory: true)
         return root
     }
 

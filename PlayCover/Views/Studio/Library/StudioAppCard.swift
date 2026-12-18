@@ -96,7 +96,7 @@ private struct StudioCardHeader<Icon: View>: View {
         HStack(spacing: MCSpacing.medium) {
             icon
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
+                Text(verbatim: title)
                     .font(.headline)
                     .lineLimit(1)
                 Text(verbatim: bundleID)
@@ -328,6 +328,7 @@ struct StudioContainerAppCard: View {
 
     @State private var isHovered = false
     @State private var pendingUninstallRemoveContainer: Bool?
+    @State private var containerIcon: NSImage?
 
     private var isContainerLive: Bool {
         guard let state = container?.state else { return false }
@@ -445,29 +446,37 @@ struct StudioContainerAppCard: View {
 
     @ViewBuilder
     private var iconBadge: some View {
-        if let nsImage = runtime.iconImage(for: app) {
-            Image(nsImage: nsImage)
-                .resizable()
-                .scaledToFill()
-                .frame(width: 52, height: 52)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        } else if let nativeMatch = appsVM?.apps.first(where: { $0.info.bundleIdentifier == app.bundleIdentifier }) {
-            AppIconView(app: nativeMatch, size: 52, cornerRadius: 12)
-        } else {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.accentColor.opacity(0.24), Color.accentColor.opacity(0.10)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
+        let resolvedIcon = containerIcon ?? runtime.cachedIconImage(for: app)
+        Group {
+            if let nsImage = resolvedIcon {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 52, height: 52)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if let nativeMatch = appsVM?.apps.first(where: {
+                $0.info.bundleIdentifier == app.bundleIdentifier
+            }) {
+                AppIconView(app: nativeMatch, size: 52, cornerRadius: 12)
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color.accentColor.opacity(0.24), Color.accentColor.opacity(0.10)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
                         )
-                    )
-                Image(systemName: "shippingbox.fill")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                    Image(systemName: "shippingbox.fill")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+                .frame(width: 52, height: 52)
             }
-            .frame(width: 52, height: 52)
+        }
+        .task(id: app.id) {
+            containerIcon = await runtime.loadIconImageIfNeeded(for: app)
         }
     }
 

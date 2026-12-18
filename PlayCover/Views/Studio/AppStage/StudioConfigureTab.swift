@@ -26,13 +26,18 @@ enum StudioConfigureScrollSpy {
     }
 }
 
+@MainActor
+private final class ConfigureScrollSpyBox {
+    var sectionMinYs: [StudioConfigureSection: CGFloat] = [:]
+    var scrolledToBottom = false
+    var suppressScrollSpyUntil: Date = .distantPast
+}
+
 struct StudioConfigureTab: View {
     let context: MCStageContext
 
     @State private var highlightedSection: StudioConfigureSection?
-    @State private var sectionMinYs: [StudioConfigureSection: CGFloat] = [:]
-    @State private var scrolledToBottom = false
-    @State private var suppressScrollSpyUntil: Date = .distantPast
+    @State private var scrollSpy = ConfigureScrollSpyBox()
     @State private var scrollTargetSection: StudioConfigureSection?
     @State private var scrollNonce = 0
 
@@ -57,7 +62,7 @@ struct StudioConfigureTab: View {
                                     .onGeometryChange(for: CGFloat.self) { geo in
                                         geo.frame(in: .named("studio.configure.scroll")).minY
                                     } action: { newMinY in
-                                        sectionMinYs[section] = newMinY
+                                        scrollSpy.sectionMinYs[section] = newMinY
                                         syncHighlightedSectionFromScroll()
                                     }
                             }
@@ -69,26 +74,26 @@ struct StudioConfigureTab: View {
                         geo.contentSize.height > geo.containerSize.height + 8 &&
                             (geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 24)
                     } action: { _, atBottom in
-                        scrolledToBottom = atBottom
+                        scrollSpy.scrolledToBottom = atBottom
                         syncHighlightedSectionFromScroll()
                     }
                     .scrollEdgeEffectStyle(.soft, for: .top)
                     .onAppear {
                         let initial = currentSection
                         highlightedSection = initial
-                        suppressScrollSpyUntil = Date().addingTimeInterval(0.35)
+                        scrollSpy.suppressScrollSpyUntil = Date().addingTimeInterval(0.35)
                         reader.scrollTo(initial.rawValue, anchor: .top)
                     }
                     .onChange(of: context.sectionNonce) { _, _ in
                         let target = currentSection
-                        suppressScrollSpyUntil = Date().addingTimeInterval(0.45)
+                        scrollSpy.suppressScrollSpyUntil = Date().addingTimeInterval(0.45)
                         highlightedSection = target
                         withAnimation(.snappy(duration: 0.25)) {
                             reader.scrollTo(target.rawValue, anchor: .top)
                         }
                     }
                     .onChange(of: currentSection) { _, newValue in
-                        suppressScrollSpyUntil = Date().addingTimeInterval(0.45)
+                        scrollSpy.suppressScrollSpyUntil = Date().addingTimeInterval(0.45)
                         highlightedSection = newValue
                         withAnimation(.snappy(duration: 0.25)) {
                             reader.scrollTo(newValue.rawValue, anchor: .top)
@@ -114,10 +119,10 @@ struct StudioConfigureTab: View {
     }
 
     private func syncHighlightedSectionFromScroll() {
-        guard Date() >= suppressScrollSpyUntil else { return }
+        guard Date() >= scrollSpy.suppressScrollSpyUntil else { return }
         let next = StudioConfigureScrollSpy.resolvedSection(
-            minYs: sectionMinYs,
-            scrolledToBottom: scrolledToBottom
+            minYs: scrollSpy.sectionMinYs,
+            scrolledToBottom: scrollSpy.scrolledToBottom
         )
         if highlightedSection != next {
             withAnimation(.easeInOut(duration: 0.14)) {
@@ -177,7 +182,7 @@ struct StudioConfigureTab: View {
     }
 
     private func select(_ section: StudioConfigureSection) {
-        suppressScrollSpyUntil = Date().addingTimeInterval(0.45)
+        scrollSpy.suppressScrollSpyUntil = Date().addingTimeInterval(0.45)
         highlightedSection = section
         scrollTargetSection = section
         scrollNonce += 1

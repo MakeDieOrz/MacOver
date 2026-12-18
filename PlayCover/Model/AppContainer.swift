@@ -219,7 +219,7 @@ nonisolated struct AppContainer {
 
     static func resolveContainerURL(for bundleId: String) -> URL {
         let directURL = containersURL.appendingEscapedPathComponent(bundleId)
-        guard !bundleId.isEmpty else { return directURL }
+        guard !bundleId.isEmpty, Shell.isValidBundleIdentifier(bundleId) else { return directURL }
         if FileManager.default.fileExists(atPath: directURL.path) {
             return directURL
         }

@@ -12,14 +12,14 @@ import SwiftUI
 enum StudioPerformanceModel {
     /// FPS bands used by the distribution histogram.
     static func fpsBins(_ samples: [Double]) -> [MCHistogramBin] {
-        let bands: [(String, ClosedRange<Double>, MCTone)] = [
-            ("<30", 0...29.99, .critical),
-            ("30–45", 30...44.99, .caution),
-            ("45–58", 45...57.99, .caution),
-            ("58–62", 58...61.99, .positive),
-            ("62–90", 62...89.99, .positive),
-            ("90–118", 90...117.99, .info),
-            ("≥118", 118...10_000, .info)
+        let bands: [(String, Range<Double>, MCTone)] = [
+            ("<30", 0..<30, .critical),
+            ("30–45", 30..<45, .caution),
+            ("45–58", 45..<58, .caution),
+            ("58–62", 58..<62, .positive),
+            ("62–90", 62..<90, .positive),
+            ("90–118", 90..<118, .info),
+            ("≥118", 118..<Double.greatestFiniteMagnitude, .info)
         ]
         let valid = samples.filter { $0 > 0 }
         return bands.map { label, range, tone in

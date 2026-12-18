@@ -331,52 +331,83 @@ struct StudioCertificateShelf: View {
     }
 
     private func reload() {
-        certificates = mitm.certificateStore.listCertificates(for: bundleID)
+        let store = mitm.certificateStore
+        let targetBundle = bundleID
+        Task {
+            let list = await Task.detached(priority: .userInitiated) {
+                store.listCertificates(for: targetBundle)
+            }.value
+            guard targetBundle == bundleID else { return }
+            certificates = list
+        }
     }
 
-    private func perform(_ operation: () throws -> Void) {
-        do {
-            try operation()
-            mitm.syncCertificates(for: bundleID, settings: settings.settings)
-            reload()
-        } catch {
-            PlayCoverDiagnostics.reportError(error)
+    private func perform(_ operation: @escaping @Sendable () throws -> Void) {
+        let targetBundle = bundleID
+        let snapshot = settings.settings
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try operation()
+                }.value
+                mitm.syncCertificates(for: targetBundle, settings: snapshot)
+                reload()
+            } catch {
+                PlayCoverDiagnostics.reportError(error)
+            }
         }
     }
 
     private func importCertificates() {
         let types: [UTType] = [.x509Certificate, .data]
             + ["pem", "cer", "crt", "der"].compactMap { UTType(filenameExtension: $0) }
+        let store = mitm.certificateStore
+        let targetBundle = bundleID
         MCFilePanels.open(MCFilePanels.OpenConfig(allowedContentTypes: types, allowsMultipleSelection: true)) { urls in
             Task { @MainActor in
-                perform {
-                    for url in urls {
-                        _ = try mitm.certificateStore.importCertificates(from: url, for: bundleID)
-                    }
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        for url in urls {
+                            _ = try store.importCertificates(from: url, for: targetBundle)
+                        }
+                    }.value
                     if !settings.settings.enableCustomCertificates {
                         settings.update { $0.enableCustomCertificates = true }
                     }
+                    mitm.syncCertificates(for: targetBundle, settings: settings.settings)
+                    reload()
+                } catch {
+                    PlayCoverDiagnostics.reportError(error)
                 }
             }
         }
     }
 
     private func export(_ certificate: AppCertificateRecord) {
-        let der: Data
-        do {
-            der = try mitm.certificateStore.certificateDER(id: certificate.id, for: bundleID)
-        } catch {
-            PlayCoverDiagnostics.reportError(error)
-            return
-        }
-        let pem = X509CertificateInspector.exportPEM(der: der)
-        let config = MCFilePanels.SaveConfig(
-            nameFieldStringValue: "\(bundleID)-\(certificate.id.prefix(8)).pem",
-            allowedContentTypes: [UTType(filenameExtension: "pem") ?? .plainText, .plainText]
-        )
-        MCFilePanels.save(config) { url in
+        let store = mitm.certificateStore
+        let targetBundle = bundleID
+        let certID = certificate.id
+        Task {
             do {
-                try pem.write(to: url, atomically: true, encoding: .utf8)
+                let pem = try await Task.detached(priority: .userInitiated) {
+                    let der = try store.certificateDER(id: certID, for: targetBundle)
+                    return X509CertificateInspector.exportPEM(der: der)
+                }.value
+                let config = MCFilePanels.SaveConfig(
+                    nameFieldStringValue: "\(targetBundle)-\(certID.prefix(8)).pem",
+                    allowedContentTypes: [UTType(filenameExtension: "pem") ?? .plainText, .plainText]
+                )
+                MCFilePanels.save(config) { url in
+                    Task.detached(priority: .userInitiated) {
+                        do {
+                            try pem.write(to: url, atomically: true, encoding: .utf8)
+                        } catch {
+                            await MainActor.run {
+                                PlayCoverDiagnostics.reportError(error)
+                            }
+                        }
+                    }
+                }
             } catch {
                 PlayCoverDiagnostics.reportError(error)
             }

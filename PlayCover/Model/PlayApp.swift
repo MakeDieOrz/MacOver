@@ -212,7 +212,14 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
     }
 
     var name: String {
-        info.displayName.isEmpty ? info.bundleName : info.displayName
+        let raw = info.displayName.isEmpty ? info.bundleName : info.displayName
+        let cleaned = String(raw.map { ch in
+            (ch == "/" || ch.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }) ? "_" : ch
+        }).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleaned.isEmpty && cleaned != "." && cleaned != ".." {
+            return cleaned
+        }
+        return Shell.isValidBundleIdentifier(info.bundleIdentifier) ? info.bundleIdentifier : "App"
     }
 
     // MARK: - Paths / Singletons
@@ -221,8 +228,18 @@ nonisolated class PlayApp: BaseApp, Identifiable, Hashable, @unchecked Sendable 
         .appendingPathComponent("MacOver")
 
     var aliasURL: URL {
-        PlayApp.aliasDirectory
+        let baseAliasDir = PlayApp.aliasDirectory.standardizedFileURL.path
+        let candidate = PlayApp.aliasDirectory
             .appendingEscapedPathComponent(name)
+            .appendingPathExtension("app")
+        let candidatePath = candidate.standardizedFileURL.path
+        let prefix = baseAliasDir.hasSuffix("/") ? baseAliasDir : (baseAliasDir + "/")
+        if candidatePath.hasPrefix(prefix) {
+            return candidate
+        }
+        let fallback = Shell.isValidBundleIdentifier(info.bundleIdentifier) ? info.bundleIdentifier : "App"
+        return PlayApp.aliasDirectory
+            .appendingEscapedPathComponent(fallback)
             .appendingPathExtension("app")
     }
     var playChainURL: URL {
@@ -894,9 +911,15 @@ nonisolated extension PlayApp {
 
     func deletePreferences() {
         let appID = info.bundleIdentifier
+        guard Shell.isValidBundleIdentifier(appID) else {
+            PlayCoverDiagnostics.reportError(PlayCoverError.appCorrupted)
+            return
+        }
         let plistURL = AppContainer(bundleId: appID).userPrefsUrl
 
-        _ = try? Shell.run(print: false, "/usr/bin/defaults", "delete", appID)
+        Task.detached(priority: .utility) {
+            _ = try? Shell.run(print: false, "/usr/bin/defaults", "delete", appID)
+        }
 
         do {
             _ = try SecureContainerFS.unlinkRelativeFile(
@@ -1218,8 +1241,10 @@ nonisolated extension PlayApp {
         }
 
         let syntheticInputRoot = containerRoot.appendingPathComponent("SyntheticInput", isDirectory: true)
-        try Self.ensureSecureDirectory(at: syntheticInputRoot)
-        Self.prepareSyntheticInputShmFile(bundleID: bundleID, in: syntheticInputRoot)
+        if FileManager.default.fileExists(atPath: syntheticInputRoot.path) {
+            let shmURL = syntheticInputRoot.appendingPathComponent("\(bundleID).shm")
+            FileManager.default.delete(at: shmURL)
+        }
 
         if FileManager.default.fileExists(atPath: entitlements.path),
            let entDict = try? [String: Any].read(entitlements) {
@@ -1311,10 +1336,6 @@ nonisolated extension PlayApp {
         prepareShmFile(bundleID: bundleID, in: telemetryRoot, fileSize: 16384, zeroCount: 1088)
     }
 
-    static func prepareSyntheticInputShmFile(bundleID: String, in syntheticRoot: URL) {
-        prepareShmFile(bundleID: bundleID, in: syntheticRoot, fileSize: 8192, zeroCount: 4096)
-    }
-
     private static func cleanupLegacyPlayChainBackups(bundleID: String, in playChainRoot: URL) {
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: playChainRoot,
@@ -1329,6 +1350,14 @@ nonisolated extension PlayApp {
     }
 
     func clearPlayChain() {
+        guard Shell.isValidBundleIdentifier(info.bundleIdentifier) else {
+            return
+        }
+        let rootPath = KeyCover.playChainPath.standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : (rootPath + "/")
+        guard playChainURL.standardizedFileURL.path.hasPrefix(rootPrefix) else {
+            return
+        }
         FileManager.default.delete(at: playChainURL)
         FileManager.default.delete(at: playChainURL.appendingPathExtension("key"))
         FileManager.default.delete(at: playChainURL.appendingPathExtension("keyCover"))

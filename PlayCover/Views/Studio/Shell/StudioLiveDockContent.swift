@@ -136,7 +136,7 @@ private struct StudioRunningDockChip: View {
     let context: MCDockContext
 
     private var snapshot: AppTelemetrySnapshot? {
-        context.dependencies.telemetryStore.snapshot(for: app.info.bundleIdentifier)
+        context.dependencies.telemetryStore.channel(for: app.info.bundleIdentifier).snapshot
     }
 
     private var metricText: String? {
@@ -192,7 +192,7 @@ private struct StudioRunningDockChip: View {
     @ViewBuilder
     private var sparkline: some View {
         if !context.isCompact {
-            let history = context.dependencies.telemetryStore.history(for: app.info.bundleIdentifier)
+            let history = context.dependencies.telemetryStore.channel(for: app.info.bundleIdentifier).history
             let series = history.suffix(16).map { $0.fps > 0 ? $0.fps : $0.cpuPercent }
             if series.count >= 2 {
                 MCSparkline(values: Array(series), tone: .positive)

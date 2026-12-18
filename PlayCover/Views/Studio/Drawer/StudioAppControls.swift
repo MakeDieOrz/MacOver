@@ -135,7 +135,8 @@ struct StudioLiveStrip: View {
     private var bundleID: String { app.info.bundleIdentifier }
 
     var body: some View {
-        let snapshot = dependencies.telemetryStore.snapshot(for: bundleID)
+        let channel = dependencies.telemetryStore.channel(for: bundleID)
+        let snapshot = channel.snapshot
         VStack(alignment: .leading, spacing: MCSpacing.small) {
             HStack {
                 Label("studio.inspector.telemetry.title", systemImage: "waveform.path.ecg")
@@ -165,7 +166,7 @@ struct StudioLiveStrip: View {
     }
 
     private func liveGrid(_ snapshot: AppTelemetrySnapshot) -> some View {
-        let history = dependencies.telemetryStore.history(for: bundleID)
+        let history = dependencies.telemetryStore.channel(for: bundleID).history
         return VStack(alignment: .leading, spacing: MCSpacing.small) {
             HStack(alignment: .top, spacing: MCSpacing.medium) {
                 cell(

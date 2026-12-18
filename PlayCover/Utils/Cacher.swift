@@ -241,7 +241,7 @@ nonisolated final class Cacher: @unchecked Sendable {
             remoteImageMemoryCache.setObject(diskImage, forKey: cacheKey)
             return diskImage
         }
-        guard let url = URL(string: urlString) else { return nil }
+        guard let url = URL(string: urlString), url.isValidRemoteWebURL() else { return nil }
         do {
             let (data, _) = try await imageURLSession.data(from: url)
             guard let image = NSImage(data: data) else { return nil }

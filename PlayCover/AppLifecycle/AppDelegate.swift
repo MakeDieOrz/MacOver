@@ -156,6 +156,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             performHostTerminationCleanup()
             Darwin.exit(0)
         }
+
+        // Wait while applicationShouldTerminate asynchronously stops active VPhone containers.
+        let deadline = ContinuousClock.now + .seconds(28)
+        while isStoppingContainersForTermination && !didRunWillTerminateCleanup && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        let finishDeadline = ContinuousClock.now + .seconds(2)
+        while didEnterTerminationFlow && !didRunWillTerminateCleanup && ContinuousClock.now < finishDeadline {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
     }
 
     static func dismissAttachedSheets(in application: NSApplication) {

@@ -63,16 +63,17 @@ struct KeyCoverUnlockingPrompt: View {
         }
         .padding(20)
         .frame(width: 440)
+        .interactiveDismissDisabled(isUnlocking)
     }
 
     func unlock() {
         guard !isUnlocking else { return }
         passwordError = false
+        isUnlocking = true
         let enteredPassword = password
         let passwordStore = dependencies.keyCoverPassword
         let keyCover = dependencies.keyCover
         Task { @MainActor in
-            isUnlocking = true
             defer { isUnlocking = false }
 
             let valid = await Task.detached(priority: .userInitiated) {

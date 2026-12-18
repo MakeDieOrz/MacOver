@@ -110,7 +110,10 @@ struct KeyCoverSettings: View {
         }
         .alert("keycover.forceReset.title", isPresented: $showForceResetAlert) {
             Button("keycover.forceReset.confirm", role: .destructive) {
-                dependencies.keyCoverPassword.forceResetKeyCoverPassword()
+                let passwordStore = dependencies.keyCoverPassword
+                Task.detached(priority: .userInitiated) {
+                    passwordStore.forceResetKeyCoverPassword()
+                }
             }
             Button("button.Cancel", role: .cancel) {}
         } message: {

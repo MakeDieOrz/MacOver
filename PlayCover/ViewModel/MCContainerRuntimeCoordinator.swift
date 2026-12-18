@@ -29,6 +29,18 @@ nonisolated private final class ContainerStopTimeoutGate: Sendable {
         }
     }
 
+    func cancelAll() {
+        let tasks = state.withLock { current -> [Task<Void, Never>] in
+            current.didResume = true
+            let list = current.tasks
+            current.tasks.removeAll()
+            return list
+        }
+        for task in tasks {
+            task.cancel()
+        }
+    }
+
     func finish(continuation: CheckedContinuation<Void, Never>) {
         let outcome: (Bool, [Task<Void, Never>]) = state.withLock { current in
             guard !current.didResume else { return (false, []) }
@@ -127,7 +139,7 @@ final class MCContainerRuntimeCoordinator {
     }
 
     var cliSymlinkCommand: String {
-        "sudo ln -sf \"\(bundledCLIBinaryURL.path)\" /usr/local/bin/macover"
+        "sudo ln -sf \(Shell.posixSingleQuoted(bundledCLIBinaryURL.path)) /usr/local/bin/macover"
     }
 
     var isCLISymlinkInstalled: Bool {
@@ -503,7 +515,12 @@ final class MCContainerRuntimeCoordinator {
         containers.first(where: { $0.id == app.containerID })
     }
 
-    func iconImage(for app: MCInstalledContainerAppRecord) -> NSImage? {
+    func cachedIconImage(for app: MCInstalledContainerAppRecord) -> NSImage? {
+        let key = "\(app.containerID)/\(app.bundleIdentifier)/\(app.iconFileName ?? "")"
+        return iconCache[key]
+    }
+
+    func loadIconImageIfNeeded(for app: MCInstalledContainerAppRecord) async -> NSImage? {
         let key = "\(app.containerID)/\(app.bundleIdentifier)/\(app.iconFileName ?? "")"
         if let cached = iconCache[key] {
             return cached
@@ -511,21 +528,37 @@ final class MCContainerRuntimeCoordinator {
         if missingIconKeys.contains(key) {
             return nil
         }
-        guard let url = manager.appIconURL(for: app),
-              let data = try? Data(contentsOf: url, options: .mappedIfSafe),
-              let cgImage = Cacher.downsampleCGImage(from: data, maxPixelSize: 128) else {
-            if missingIconKeys.count >= 512 {
-                missingIconKeys.removeAll(keepingCapacity: true)
-            }
-            missingIconKeys.insert(key)
+        guard let url = manager.appIconURL(for: app) else {
+            recordMissingIcon(key: key)
             return nil
         }
-        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        let image = await Task.detached(priority: .utility) { () -> NSImage? in
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                  let cgImage = Cacher.downsampleCGImage(from: data, maxPixelSize: 128) else {
+                return nil
+            }
+            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        }.value
+        guard let image else {
+            recordMissingIcon(key: key)
+            return nil
+        }
         if iconCache.count >= 256 {
             iconCache.removeAll(keepingCapacity: true)
         }
         iconCache[key] = image
         return image
+    }
+
+    private func recordMissingIcon(key: String) {
+        if missingIconKeys.count >= 512 {
+            missingIconKeys.removeAll(keepingCapacity: true)
+        }
+        missingIconKeys.insert(key)
+    }
+
+    func iconImage(for app: MCInstalledContainerAppRecord) -> NSImage? {
+        cachedIconImage(for: app)
     }
 
     private func beginAppOperation(id: String) {
@@ -623,8 +656,6 @@ final class MCContainerRuntimeCoordinator {
         let effectiveTimeout = max(0.05, timeoutSeconds)
         let nanos = UInt64(effectiveTimeout * 1_000_000_000)
         let gate = ContainerStopTimeoutGate()
-        var stopTaskRef: Task<Void, Never>?
-        var timeoutTaskRef: Task<Void, Never>?
 
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -632,19 +663,16 @@ final class MCContainerRuntimeCoordinator {
                     _ = await containerManager.stopAllRunningContainers()
                     gate.finish(continuation: continuation)
                 }
-                stopTaskRef = stopTask
                 gate.register(stopTask)
 
                 let timeoutTask = Task.detached(priority: .userInitiated) {
                     try? await Task.sleep(nanoseconds: nanos)
                     gate.finish(continuation: continuation)
                 }
-                timeoutTaskRef = timeoutTask
                 gate.register(timeoutTask)
             }
         } onCancel: {
-            stopTaskRef?.cancel()
-            timeoutTaskRef?.cancel()
+            gate.cancelAll()
         }
         containers = (try? manager.listContainers(all: true)) ?? containers
         installedApps = (try? manager.listInstalledContainerApps()) ?? installedApps

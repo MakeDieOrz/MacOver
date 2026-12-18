@@ -22,7 +22,11 @@ nonisolated final class KeyCover: Sendable {
 
         if !FileManager.default.fileExists(atPath: playChainDir.path) {
             do {
-                try FileManager.default.createDirectory(at: playChainDir, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(
+                    at: playChainDir,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
             } catch {
                 PlayCoverDiagnostics.reportError(error)
             }
@@ -471,11 +475,11 @@ nonisolated final class KeyCoverPassword: Sendable {
 
         var decryptedForRotation: [KeyCoverKey] = []
         if let oldKey = resolvedOldKey, !encryptedChains.isEmpty {
+            if encryptedChains.contains(where: { runningBundleIDs.contains($0.appBundleID) }) {
+                return false
+            }
             keyCover?.keyCoverPlainTextKey = oldKey
             for chain in encryptedChains {
-                if runningBundleIDs.contains(chain.appBundleID) {
-                    return false
-                }
                 do {
                     try withOptionalChainLock(for: chain.appBundleID) {
                         try chain.decryptKeyDB(plainTextKey: oldKey)
@@ -483,7 +487,9 @@ nonisolated final class KeyCoverPassword: Sendable {
                     decryptedForRotation.append(chain)
                 } catch {
                     for rolledBack in decryptedForRotation {
-                        try? rolledBack.encryptKeyDB(plainTextKey: oldKey)
+                        try? withOptionalChainLock(for: rolledBack.appBundleID) {
+                            try rolledBack.encryptKeyDB(plainTextKey: oldKey)
+                        }
                     }
                     return false
                 }
@@ -497,7 +503,9 @@ nonisolated final class KeyCoverPassword: Sendable {
             print("Error storing KeyCover configuration: \(error)")
             if let oldKey = resolvedOldKey {
                 for rolledBack in decryptedForRotation {
-                    try? rolledBack.encryptKeyDB(plainTextKey: oldKey)
+                    try? withOptionalChainLock(for: rolledBack.appBundleID) {
+                        try rolledBack.encryptKeyDB(plainTextKey: oldKey)
+                    }
                 }
                 if !decryptedForRotation.isEmpty {
                     keyCover?.keyCoverPlainTextKey = oldKey
@@ -551,6 +559,10 @@ nonisolated final class KeyCoverPassword: Sendable {
         }
 
         if !encryptedChains.isEmpty {
+            let runningBundleIDs = Self.currentRunningBundleIDs()
+            if encryptedChains.contains(where: { runningBundleIDs.contains($0.appBundleID) }) {
+                return false
+            }
             guard let activeKey else { return false }
             if readRecord() == nil {
                 guard validatePassword(activeKey) else { return false }
@@ -561,11 +573,15 @@ nonisolated final class KeyCoverPassword: Sendable {
             var decryptedChains: [KeyCoverKey] = []
             for chain in encryptedChains {
                 do {
-                    try chain.decryptKeyDB(plainTextKey: activeKey)
+                    try withOptionalChainLock(for: chain.appBundleID) {
+                        try chain.decryptKeyDB(plainTextKey: activeKey)
+                    }
                     decryptedChains.append(chain)
                 } catch {
                     for rolledBack in decryptedChains {
-                        try? rolledBack.encryptKeyDB(plainTextKey: activeKey)
+                        try? withOptionalChainLock(for: rolledBack.appBundleID) {
+                            try rolledBack.encryptKeyDB(plainTextKey: activeKey)
+                        }
                     }
                     return false
                 }
