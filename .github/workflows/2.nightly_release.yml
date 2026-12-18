@@ -19,10 +19,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Cache Xcode SPM source packages
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/spm-packages
           key: xcode-spm-xcode27-${{ hashFiles('**/Package.resolved') }}
@@ -30,7 +30,7 @@ jobs:
             xcode-spm-xcode27-
 
       - name: Cache Xcode compilation cache (CAS)
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/xcode-cas
           key: xcode-cas-xcode27-nightly-${{ hashFiles('Config/*.xcconfig', '**/Package.resolved', 'PlayCover/**', 'PlayCoverHelper/**', 'PlayTools/**', 'Packages/PlayCoverModules/**') }}
@@ -42,7 +42,8 @@ jobs:
       - name: Set build number
         shell: bash
         run: |
-          sed -i '' "s/^CURRENT_PROJECT_VERSION = .*/CURRENT_PROJECT_VERSION = ${{ github.run_number }}/" Config/Base.xcconfig
+          NIGHTLY_BUILD_NUM=$((10000 + ${GITHUB_RUN_NUMBER:-1}))
+          sed -i '' "s/^CURRENT_PROJECT_VERSION = .*/CURRENT_PROJECT_VERSION = ${NIGHTLY_BUILD_NUM}/" Config/Base.xcconfig
 
       - name: Build MacOver (Nightly)
         shell: bash
@@ -59,9 +60,9 @@ jobs:
             CLANG_ENABLE_PREFIX_MAPPING=YES \
             CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES \
             SWIFT_ENABLE_PREFIX_MAPPING=YES \
-            SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=NO \
+            SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=YES \
             COMPILER_INDEX_STORE_ENABLE=NO \
-            DEBUG_INFORMATION_FORMAT=dwarf \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
             CODE_SIGN_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
@@ -72,84 +73,11 @@ jobs:
       - name: Ad-hoc sign & verify MacOver.app
         shell: bash
         run: |
-          set -euo pipefail
-          STAGE_DIR="${RUNNER_TEMP}/dmg-stage"
-          APP="${STAGE_DIR}/MacOver.app"
-          FW="${APP}/Contents/Frameworks"
-
-          rm -rf "${STAGE_DIR}"
-          mkdir -p "${STAGE_DIR}"
-          ditto "${RUNNER_TEMP}/dd-nightly/Build/Products/Nightly/MacOver.app" "${APP}"
-          xattr -cr "${APP}"
-
-          PLAYCOVER_BIN="${APP}/Contents/MacOS/MacOver"
-          PLAYTOOLS_BIN="${FW}/PlayTools.framework/Versions/A/PlayTools"
-          AKINTERFACE_BIN="${FW}/PlayTools.framework/Versions/A/PlugIns/AKInterface.bundle/Contents/MacOS/AKInterface"
-          HELPER_BIN="${APP}/Contents/Library/HelperTools/PlayCoverHelper"
-          HELPER_PLIST="${APP}/Contents/Library/LaunchDaemons/app.makedie.MacOver.Helper.plist"
-          MCP_CLI_BIN="${APP}/Contents/MacOS/macover-mcp"
-          CLI_BIN="${APP}/Contents/MacOS/macover-cli"
-          COVER_BRIDGE_BIN="${APP}/Contents/Resources/BuiltInPlugins/CoverUseBridge/CoverUseBridge.dylib"
-          COVER_BRIDGE_MANIFEST="${APP}/Contents/Resources/BuiltInPlugins/CoverUseBridge/PluginManifest.json"
-          AGENT_PLUGIN_JSON="${APP}/Contents/Resources/AgentPlugin/macover-cover-use/plugin.json"
-          AGENT_MCP_CONFIG="${APP}/Contents/Resources/AgentPlugin/macover-cover-use/mcp_config.json"
-          BUNDLED_SKILL_MD="${APP}/Contents/Resources/Skills/cover-use/SKILL.md"
-
-          test -x "${PLAYCOVER_BIN}"
-          test -f "${PLAYTOOLS_BIN}"
-          test -x "${AKINTERFACE_BIN}"
-          test -x "${HELPER_BIN}"
-          test -x "${MCP_CLI_BIN}"
-          test -x "${CLI_BIN}"
-          test ! "${PLAYCOVER_BIN}" -ef "${CLI_BIN}"
-          test -f "${COVER_BRIDGE_BIN}"
-          test -f "${COVER_BRIDGE_MANIFEST}"
-          test -f "${AGENT_PLUGIN_JSON}"
-          test -f "${AGENT_MCP_CONFIG}"
-          test -f "${BUNDLED_SKILL_MD}"
-          plutil -lint "${HELPER_PLIST}"
-          python3 -m json.tool "${COVER_BRIDGE_MANIFEST}" >/dev/null
-          python3 -m json.tool "${AGENT_PLUGIN_JSON}" >/dev/null
-          python3 -m json.tool "${AGENT_MCP_CONFIG}" >/dev/null
-          otool -s __TEXT __info_plist "${MCP_CLI_BIN}" | grep -F "Contents of (__TEXT,__info_plist)" >/dev/null
-          otool -s __TEXT __info_plist "${CLI_BIN}" | grep -F "Contents of (__TEXT,__info_plist)" >/dev/null
-          xcrun vtool -show-build "${PLAYCOVER_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${MCP_CLI_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${CLI_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${COVER_BRIDGE_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${HELPER_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${PLAYTOOLS_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${AKINTERFACE_BIN}" | grep -F "minos 26.0" >/dev/null
-          otool -l "${PLAYTOOLS_BIN}" | grep -F "__interpose" >/dev/null
-
-          codesign --force --sign - "${FW}/PlayTools.framework/PlugIns/AKInterface.bundle"
-          codesign --force --sign - "${FW}/PlayTools.framework"
-
-          if [ -d "${FW}/Sparkle.framework" ]; then
-            if [ -e "${FW}/Sparkle.framework/Versions/B/Autoupdate" ]; then
-              codesign --force --sign - "${FW}/Sparkle.framework/Versions/B/Autoupdate"
-            fi
-            if [ -d "${FW}/Sparkle.framework/Versions/B/Updater.app" ]; then
-              codesign --force --sign - "${FW}/Sparkle.framework/Versions/B/Updater.app"
-            fi
-            if [ -d "${FW}/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc" ]; then
-              codesign --force --sign - "${FW}/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc"
-            fi
-            if [ -d "${FW}/Sparkle.framework/Versions/B/XPCServices/Installer.xpc" ]; then
-              codesign --force --sign - "${FW}/Sparkle.framework/Versions/B/XPCServices/Installer.xpc"
-            fi
-            codesign --force --sign - "${FW}/Sparkle.framework"
-          fi
-
-          codesign --force --sign - "${HELPER_BIN}"
-          codesign --force --sign - "${MCP_CLI_BIN}"
-          codesign --force --sign - "${CLI_BIN}"
-          codesign --force --sign - "${COVER_BRIDGE_BIN}"
-          codesign -dv "${MCP_CLI_BIN}" 2>&1 | grep -F "Identifier=app.makedie.MacOver.MCP" >/dev/null
-          codesign -dv "${CLI_BIN}" 2>&1 | grep -F "Identifier=app.makedie.MacOver.CLI" >/dev/null
-
-          codesign --force --sign - --entitlements PlayCover/PlayCoverRelease.entitlements "${APP}"
-          codesign --verify --deep --strict --verbose=2 "${APP}"
+          ./ci/postprocess_app.sh \
+            --app-source "${RUNNER_TEMP}/dd-nightly/Build/Products/Nightly/MacOver.app" \
+            --stage-dir "${RUNNER_TEMP}/dmg-stage" \
+            --dsym-dir "${RUNNER_TEMP}/dd-nightly/Build/Products/Nightly" \
+            --dsym-out "./output/MacOver_nightly_${{ github.run_number }}.dSYMs.zip"
 
       - name: Create & verify DMG
         shell: bash
@@ -177,9 +105,10 @@ jobs:
           cat "${DMG_PATH}.sha256"
 
       - name: Upload Artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: MacOver_nightly_${{ github.run_number }}.dmg
           path: |
             output/MacOver_nightly_${{ github.run_number }}.dmg
             output/MacOver_nightly_${{ github.run_number }}.dmg.sha256
+            output/MacOver_nightly_${{ github.run_number }}.dSYMs.zip

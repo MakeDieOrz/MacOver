@@ -46,7 +46,7 @@ jobs:
 
       - name: Checkout MakeDieOrz/homebrew-tap via Deploy Key
         if: steps.auth.outputs.has_deploy_key == 'true'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: MakeDieOrz/homebrew-tap
           ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
@@ -65,12 +65,17 @@ jobs:
           import re
           import sys
           import urllib.error
+          import urllib.parse
           import urllib.request
           from pathlib import Path
 
           tag = (os.environ.get("INPUT_TAG") or os.environ.get("RELEASE_TAG") or "").strip()
           if tag:
-              api_url = f"https://api.github.com/repos/MakeDieOrz/MacOver/releases/tags/{tag}"
+              if not re.fullmatch(r"[A-Za-z0-9._-]+", tag):
+                  print(f"Unsupported release tag format: {tag!r}", file=sys.stderr)
+                  sys.exit(1)
+              quoted_tag = urllib.parse.quote(tag, safe="")
+              api_url = f"https://api.github.com/repos/MakeDieOrz/MacOver/releases/tags/{quoted_tag}"
           else:
               api_url = "https://api.github.com/repos/MakeDieOrz/MacOver/releases/latest"
 
@@ -157,6 +162,8 @@ jobs:
           import json
           import os
           import re
+          import sys
+          import urllib.error
           import urllib.request
           import xml.etree.ElementTree as ET
           from pathlib import Path
@@ -336,12 +343,33 @@ jobs:
           if token:
               headers["Authorization"] = f"Bearer {token}"
 
-          req = urllib.request.Request(
-              "https://api.github.com/repos/MakeDieOrz/MacOver/releases?per_page=30",
-              headers=headers,
-          )
-          with urllib.request.urlopen(req, timeout=30) as resp:
-              releases = json.loads(resp.read().decode("utf-8"))
+          releases = []
+          for page in range(1, 11):
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/MakeDieOrz/MacOver/releases?per_page=100&page={page}",
+                  headers=headers,
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  page_items = json.loads(resp.read().decode("utf-8"))
+              if not isinstance(page_items, list) or not page_items:
+                  break
+              releases.extend(page_items)
+              if len(page_items) < 100:
+                  break
+
+          try:
+              latest_req = urllib.request.Request(
+                  "https://api.github.com/repos/MakeDieOrz/MacOver/releases/latest",
+                  headers=headers,
+              )
+              with urllib.request.urlopen(latest_req, timeout=30) as lresp:
+                  latest_rel = json.loads(lresp.read().decode("utf-8"))
+              if isinstance(latest_rel, dict) and latest_rel.get("id") is not None:
+                  seen_ids = {r.get("id") for r in releases}
+                  if latest_rel.get("id") not in seen_ids:
+                      releases.insert(0, latest_rel)
+          except urllib.error.HTTPError:
+              pass
 
           collected = []
           for release in releases:
@@ -393,6 +421,9 @@ jobs:
               pub_date = str(release.get("published_at") or "")
               collected.append((build_num, pub_date, item))
 
+          if not collected:
+              print("Refusing to write empty appcast/macover.xml: no valid release appcast items found.", file=sys.stderr)
+              sys.exit(1)
           collected.sort(key=lambda row: (row[0], row[1]), reverse=True)
 
           rss = ET.Element("rss", {"version": "2.0"})

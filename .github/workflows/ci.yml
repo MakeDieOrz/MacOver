@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches:
@@ -27,7 +30,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Inspect toolchain
         run: |
@@ -45,7 +48,7 @@ jobs:
         run: ./ci/run_unit_tests_c.sh
 
       - name: Cache PlayCoverModules SwiftPM build
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: Packages/PlayCoverModules/.build
           key: spm-modules-xcode27-${{ hashFiles('Packages/PlayCoverModules/Package.swift', 'Packages/PlayCoverModules/Sources/**', 'Packages/PlayCoverModules/Tests/**') }}
@@ -56,7 +59,7 @@ jobs:
         run: swift test --package-path Packages/PlayCoverModules
 
       - name: Cache Xcode compilation cache (CAS)
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/xcode-cas
           key: xcode-cas-xcode27-analyze-${{ hashFiles('Config/*.xcconfig', 'PlayTools/**', 'Packages/PlayCoverModules/Sources/CPlayCoverNetRules/**') }}
@@ -76,10 +79,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Cache Xcode SPM source packages
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/spm-packages
           key: xcode-spm-xcode27-${{ hashFiles('**/Package.resolved') }}
@@ -112,10 +115,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Cache Xcode SPM source packages
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/spm-packages
           key: xcode-spm-xcode27-${{ hashFiles('**/Package.resolved') }}
@@ -123,7 +126,7 @@ jobs:
             xcode-spm-xcode27-
 
       - name: Cache Xcode compilation cache (CAS)
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/xcode-cas
           key: xcode-cas-xcode27-release-${{ hashFiles('Config/*.xcconfig', '**/Package.resolved', 'PlayCover/**', 'PlayCoverHelper/**', 'PlayTools/**', 'Packages/PlayCoverModules/**') }}
@@ -132,7 +135,7 @@ jobs:
             xcode-cas-xcode27-
 
       - name: Cache runtime harness compiled binaries
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/harness-build-cache
           key: harness-cache-xcode27-${{ hashFiles('Tests/RuntimeHarness/run_runtime_harness.py', 'PlayTools/**', 'Config/*.xcconfig') }}
@@ -153,7 +156,7 @@ jobs:
             CLANG_ENABLE_PREFIX_MAPPING=YES \
             CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES \
             SWIFT_ENABLE_PREFIX_MAPPING=YES \
-            SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=NO \
+            SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=YES \
             COMPILER_INDEX_STORE_ENABLE=NO \
             DEBUG_INFORMATION_FORMAT=dwarf \
             CODE_SIGN_IDENTITY=- \
@@ -162,59 +165,9 @@ jobs:
             PROVISIONING_PROFILE_SPECIFIER="" \
             build
 
-          PLAYTOOLS_BIN="${RUNNER_TEMP}/dd-release/Build/Products/Release/MacOver.app/Contents/Frameworks/PlayTools.framework/Versions/A/PlayTools"
-          python3 - "${PLAYTOOLS_BIN}" <<'PY'
-          import re
-          import subprocess
-          import sys
-
-          out = subprocess.check_output(["otool", "-l", sys.argv[1]], text=True)
-          match = re.search(r"sectname __interpose\s+segname (__DATA(?:_CONST)?)\s+addr\s+0x[0-9a-fA-F]+\s+size\s+(0x[0-9a-fA-F]+)", out)
-          if not match:
-              sys.exit("Missing __DATA/__DATA_CONST,__interpose section")
-          segname = match.group(1)
-          size = int(match.group(2), 16)
-          if size < 0x1100 or size % 16 != 0:
-              sys.exit(f"Unexpected __interpose size: {hex(size)}")
-          print(f"Verified {segname},__interpose size={hex(size)} ({size // 16} entries)")
-          PY
-
-          APP_DIR="${RUNNER_TEMP}/dd-release/Build/Products/Release/MacOver.app"
-          PLAYCOVER_BIN="${APP_DIR}/Contents/MacOS/MacOver"
-          MCP_CLI_BIN="${APP_DIR}/Contents/MacOS/macover-mcp"
-          CLI_BIN="${APP_DIR}/Contents/MacOS/macover-cli"
-          COVER_BRIDGE_BIN="${APP_DIR}/Contents/Resources/BuiltInPlugins/CoverUseBridge/CoverUseBridge.dylib"
-          COVER_BRIDGE_MANIFEST="${APP_DIR}/Contents/Resources/BuiltInPlugins/CoverUseBridge/PluginManifest.json"
-          AGENT_PLUGIN_JSON="${APP_DIR}/Contents/Resources/AgentPlugin/macover-cover-use/plugin.json"
-          AGENT_MCP_CONFIG="${APP_DIR}/Contents/Resources/AgentPlugin/macover-cover-use/mcp_config.json"
-          BUNDLED_SKILL_MD="${APP_DIR}/Contents/Resources/Skills/cover-use/SKILL.md"
-          HELPER_BIN="${APP_DIR}/Contents/Library/HelperTools/PlayCoverHelper"
-          HELPER_PLIST="${APP_DIR}/Contents/Library/LaunchDaemons/app.makedie.MacOver.Helper.plist"
-          AKINTERFACE_BIN="${APP_DIR}/Contents/Frameworks/PlayTools.framework/Versions/A/PlugIns/AKInterface.bundle/Contents/MacOS/AKInterface"
-          test -x "${PLAYCOVER_BIN}"
-          test -x "${MCP_CLI_BIN}"
-          test -x "${CLI_BIN}"
-          test ! "${PLAYCOVER_BIN}" -ef "${CLI_BIN}"
-          test -f "${COVER_BRIDGE_BIN}"
-          test -f "${COVER_BRIDGE_MANIFEST}"
-          test -f "${AGENT_PLUGIN_JSON}"
-          test -f "${AGENT_MCP_CONFIG}"
-          test -f "${BUNDLED_SKILL_MD}"
-          test -x "${HELPER_BIN}"
-          test -x "${AKINTERFACE_BIN}"
-          plutil -lint "${HELPER_PLIST}"
-          python3 -m json.tool "${COVER_BRIDGE_MANIFEST}" >/dev/null
-          python3 -m json.tool "${AGENT_PLUGIN_JSON}" >/dev/null
-          python3 -m json.tool "${AGENT_MCP_CONFIG}" >/dev/null
-          otool -s __TEXT __info_plist "${MCP_CLI_BIN}" | grep -F "Contents of (__TEXT,__info_plist)" >/dev/null
-          otool -s __TEXT __info_plist "${CLI_BIN}" | grep -F "Contents of (__TEXT,__info_plist)" >/dev/null
-          xcrun vtool -show-build "${PLAYCOVER_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${MCP_CLI_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${CLI_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${COVER_BRIDGE_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${HELPER_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${PLAYTOOLS_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${AKINTERFACE_BIN}" | grep -F "minos 26.0" >/dev/null
+          ./ci/postprocess_app.sh \
+            --app-source "${RUNNER_TEMP}/dd-release/Build/Products/Release/MacOver.app" \
+            --stage-dir "${RUNNER_TEMP}/postprocess-stage"
 
           INCR_LOG=$(xcodebuild \
             -workspace PlayCover.xcworkspace \
@@ -228,7 +181,7 @@ jobs:
             CLANG_ENABLE_PREFIX_MAPPING=YES \
             CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES \
             SWIFT_ENABLE_PREFIX_MAPPING=YES \
-            SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=NO \
+            SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=YES \
             COMPILER_INDEX_STORE_ENABLE=NO \
             DEBUG_INFORMATION_FORMAT=dwarf \
             CODE_SIGN_IDENTITY=- \

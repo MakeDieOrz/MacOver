@@ -12,7 +12,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -25,12 +25,14 @@ jobs:
   build:
     runs-on: xcode-27
     timeout-minutes: 45
+    outputs:
+      tag_name: ${{ steps.tag_version.outputs.tag_name }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Cache Xcode SPM source packages
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/spm-packages
           key: xcode-spm-xcode27-${{ hashFiles('**/Package.resolved') }}
@@ -38,7 +40,7 @@ jobs:
             xcode-spm-xcode27-
 
       - name: Cache Xcode compilation cache (CAS)
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/xcode-cas
           key: xcode-cas-xcode27-release-${{ hashFiles('Config/*.xcconfig', '**/Package.resolved', 'PlayCover/**', 'PlayCoverHelper/**', 'PlayTools/**', 'Packages/PlayCoverModules/**') }}
@@ -48,9 +50,11 @@ jobs:
 
       - name: Resolve version tag
         id: tag_version
+        env:
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
         shell: bash
         run: |
-          RAW_TAG="${{ inputs.tag_name }}"
+          RAW_TAG="${INPUT_TAG_NAME}"
           if [[ -z "${RAW_TAG}" && "${GITHUB_REF}" == refs/tags/* ]]; then
             RAW_TAG="${GITHUB_REF#refs/tags/}"
           fi
@@ -58,7 +62,12 @@ jobs:
             RAW_TAG="$(git describe --tags --always)"
           fi
           RAW_TAG="${RAW_TAG//\//-}"
+          if [[ ! "${RAW_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "error: invalid release tag '${RAW_TAG}'" >&2
+            exit 1
+          fi
           echo "TAG_NAME=${RAW_TAG}" >> "$GITHUB_ENV"
+          echo "tag_name=${RAW_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Build MacOver (Release)
         shell: bash
@@ -75,9 +84,9 @@ jobs:
             CLANG_ENABLE_PREFIX_MAPPING=YES \
             CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES \
             SWIFT_ENABLE_PREFIX_MAPPING=YES \
-            SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=NO \
+            SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=YES \
             COMPILER_INDEX_STORE_ENABLE=NO \
-            DEBUG_INFORMATION_FORMAT=dwarf \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
             CODE_SIGN_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
@@ -86,100 +95,25 @@ jobs:
             build
 
       - name: Ad-hoc sign & verify MacOver.app
+        env:
+          RELEASE_TAG: ${{ env.TAG_NAME }}
         shell: bash
         run: |
-          set -euo pipefail
-          STAGE_DIR="${RUNNER_TEMP}/dmg-stage"
-          APP="${STAGE_DIR}/MacOver.app"
-          FW="${APP}/Contents/Frameworks"
-
-          rm -rf "${STAGE_DIR}"
-          mkdir -p "${STAGE_DIR}"
-          ditto "${RUNNER_TEMP}/dd-release/Build/Products/Release/MacOver.app" "${APP}"
-          xattr -cr "${APP}"
-
-          PLAYCOVER_BIN="${APP}/Contents/MacOS/MacOver"
-          PLAYTOOLS_BIN="${FW}/PlayTools.framework/Versions/A/PlayTools"
-          AKINTERFACE_BIN="${FW}/PlayTools.framework/Versions/A/PlugIns/AKInterface.bundle/Contents/MacOS/AKInterface"
-          HELPER_BIN="${APP}/Contents/Library/HelperTools/PlayCoverHelper"
-          HELPER_PLIST="${APP}/Contents/Library/LaunchDaemons/app.makedie.MacOver.Helper.plist"
-          MCP_CLI_BIN="${APP}/Contents/MacOS/macover-mcp"
-          CLI_BIN="${APP}/Contents/MacOS/macover-cli"
-          COVER_BRIDGE_BIN="${APP}/Contents/Resources/BuiltInPlugins/CoverUseBridge/CoverUseBridge.dylib"
-          COVER_BRIDGE_MANIFEST="${APP}/Contents/Resources/BuiltInPlugins/CoverUseBridge/PluginManifest.json"
-          AGENT_PLUGIN_JSON="${APP}/Contents/Resources/AgentPlugin/macover-cover-use/plugin.json"
-          AGENT_MCP_CONFIG="${APP}/Contents/Resources/AgentPlugin/macover-cover-use/mcp_config.json"
-          BUNDLED_SKILL_MD="${APP}/Contents/Resources/Skills/cover-use/SKILL.md"
-
-          test -x "${PLAYCOVER_BIN}"
-          test -f "${PLAYTOOLS_BIN}"
-          test -x "${AKINTERFACE_BIN}"
-          test -x "${HELPER_BIN}"
-          test -x "${MCP_CLI_BIN}"
-          test -x "${CLI_BIN}"
-          test ! "${PLAYCOVER_BIN}" -ef "${CLI_BIN}"
-          test -f "${COVER_BRIDGE_BIN}"
-          test -f "${COVER_BRIDGE_MANIFEST}"
-          test -f "${AGENT_PLUGIN_JSON}"
-          test -f "${AGENT_MCP_CONFIG}"
-          test -f "${BUNDLED_SKILL_MD}"
-          plutil -lint "${HELPER_PLIST}"
-          python3 -m json.tool "${COVER_BRIDGE_MANIFEST}" >/dev/null
-          python3 -m json.tool "${AGENT_PLUGIN_JSON}" >/dev/null
-          python3 -m json.tool "${AGENT_MCP_CONFIG}" >/dev/null
-          otool -s __TEXT __info_plist "${MCP_CLI_BIN}" | grep -F "Contents of (__TEXT,__info_plist)" >/dev/null
-          otool -s __TEXT __info_plist "${CLI_BIN}" | grep -F "Contents of (__TEXT,__info_plist)" >/dev/null
-          xcrun vtool -show-build "${PLAYCOVER_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${MCP_CLI_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${CLI_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${COVER_BRIDGE_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${HELPER_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${PLAYTOOLS_BIN}" | grep -F "minos 26.0" >/dev/null
-          xcrun vtool -show-build "${AKINTERFACE_BIN}" | grep -F "minos 26.0" >/dev/null
-          otool -l "${PLAYTOOLS_BIN}" | grep -F "__interpose" >/dev/null
-
-          RELEASE_TAG="${{ env.TAG_NAME }}"
-          INFO_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP}/Contents/Info.plist")"
-          if [[ "${RELEASE_TAG}" =~ ^v[0-9] ]] && [ "${INFO_VERSION}" != "${RELEASE_TAG#v}" ]; then
-            echo "error: Info.plist version '${INFO_VERSION}' does not match tag '${RELEASE_TAG}'" >&2
-            exit 1
-          fi
-
-          codesign --force --sign - "${FW}/PlayTools.framework/PlugIns/AKInterface.bundle"
-          codesign --force --sign - "${FW}/PlayTools.framework"
-
-          if [ -d "${FW}/Sparkle.framework" ]; then
-            if [ -e "${FW}/Sparkle.framework/Versions/B/Autoupdate" ]; then
-              codesign --force --sign - "${FW}/Sparkle.framework/Versions/B/Autoupdate"
-            fi
-            if [ -d "${FW}/Sparkle.framework/Versions/B/Updater.app" ]; then
-              codesign --force --sign - "${FW}/Sparkle.framework/Versions/B/Updater.app"
-            fi
-            if [ -d "${FW}/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc" ]; then
-              codesign --force --sign - "${FW}/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc"
-            fi
-            if [ -d "${FW}/Sparkle.framework/Versions/B/XPCServices/Installer.xpc" ]; then
-              codesign --force --sign - "${FW}/Sparkle.framework/Versions/B/XPCServices/Installer.xpc"
-            fi
-            codesign --force --sign - "${FW}/Sparkle.framework"
-          fi
-
-          codesign --force --sign - "${HELPER_BIN}"
-          codesign --force --sign - "${MCP_CLI_BIN}"
-          codesign --force --sign - "${CLI_BIN}"
-          codesign --force --sign - "${COVER_BRIDGE_BIN}"
-          codesign -dv "${MCP_CLI_BIN}" 2>&1 | grep -F "Identifier=app.makedie.MacOver.MCP" >/dev/null
-          codesign -dv "${CLI_BIN}" 2>&1 | grep -F "Identifier=app.makedie.MacOver.CLI" >/dev/null
-
-          codesign --force --sign - --entitlements PlayCover/PlayCoverRelease.entitlements "${APP}"
-          codesign --verify --deep --strict --verbose=2 "${APP}"
+          ./ci/postprocess_app.sh \
+            --app-source "${RUNNER_TEMP}/dd-release/Build/Products/Release/MacOver.app" \
+            --stage-dir "${RUNNER_TEMP}/dmg-stage" \
+            --release-tag "${RELEASE_TAG}" \
+            --dsym-dir "${RUNNER_TEMP}/dd-release/Build/Products/Release" \
+            --dsym-out "./output/MacOver_${RELEASE_TAG}.dSYMs.zip"
 
       - name: Create & verify DMG
+        env:
+          TAG_NAME: ${{ env.TAG_NAME }}
         shell: bash
         run: |
           set -euo pipefail
           STAGE_DIR="${RUNNER_TEMP}/dmg-stage"
-          DMG_NAME="MacOver_${{ env.TAG_NAME }}.dmg"
+          DMG_NAME="MacOver_${TAG_NAME}.dmg"
           DMG_PATH="./output/${DMG_NAME}"
 
           ln -s /Applications "${STAGE_DIR}/Applications"
@@ -189,7 +123,7 @@ jobs:
           rm -f "${DMG_PATH}" "${DMG_PATH}.sha256"
 
           hdiutil create \
-            -volname "MacOver ${{ env.TAG_NAME }}" \
+            -volname "MacOver ${TAG_NAME}" \
             -srcfolder "${STAGE_DIR}" \
             -ov \
             -format UDZO \
@@ -202,15 +136,20 @@ jobs:
       - name: Sign DMG with Sparkle EdDSA & generate appcast.xml
         env:
           SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
+          TAG_NAME: ${{ env.TAG_NAME }}
         shell: bash
         run: |
           set -euo pipefail
           if [ -z "${SPARKLE_EDDSA_PRIVATE_KEY:-}" ]; then
+            if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              echo "error: SPARKLE_EDDSA_PRIVATE_KEY must be configured for tag release '${GITHUB_REF}'." >&2
+              exit 1
+            fi
             echo "::notice::SPARKLE_EDDSA_PRIVATE_KEY is not configured; skipping Sparkle EdDSA appcast generation."
             exit 0
           fi
           STAGE_APP="${RUNNER_TEMP}/dmg-stage/MacOver.app"
-          DMG_NAME="MacOver_${{ env.TAG_NAME }}.dmg"
+          DMG_NAME="MacOver_${TAG_NAME}.dmg"
           DMG_PATH="./output/${DMG_NAME}"
           SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${STAGE_APP}/Contents/Info.plist")"
           BUILD_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${STAGE_APP}/Contents/Info.plist")"
@@ -248,46 +187,76 @@ jobs:
           EOF
           )"
 
-          CHANNEL_LINE=""
-          if [[ "${{ env.TAG_NAME }}" == *-* ]]; then
-            CHANNEL_LINE="      <sparkle:channel>prerelease</sparkle:channel>"
-          fi
+          export SHORT_VER BUILD_VER PUB_DATE TAG_NAME DMG_NAME DMG_LEN ED_SIG
+          python3 - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from xml.sax.saxutils import escape
 
-          cat > ./output/appcast.xml <<EOF
-          <?xml version="1.0" encoding="utf-8"?>
-          <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:dc="http://purl.org/dc/elements/1.1/">
-            <channel>
-              <title>MacOver Updates</title>
-              <item>
-                <title>MacOver ${SHORT_VER}</title>
-                <pubDate>${PUB_DATE}</pubDate>
-                <sparkle:version>${BUILD_VER}</sparkle:version>
-                <sparkle:shortVersionString>${SHORT_VER}</sparkle:shortVersionString>
-                <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-                <sparkle:fullReleaseNotesLink>https://github.com/MakeDieOrz/MacOver/releases/tag/${{ env.TAG_NAME }}</sparkle:fullReleaseNotesLink>
-                <enclosure url="https://github.com/MakeDieOrz/MacOver/releases/download/${{ env.TAG_NAME }}/${DMG_NAME}" length="${DMG_LEN}" type="application/octet-stream" sparkle:edSignature="${ED_SIG}" />
-          ${CHANNEL_LINE}
-              </item>
-            </channel>
-          </rss>
-          EOF
+          short_ver = escape(os.environ["SHORT_VER"])
+          build_ver = escape(os.environ["BUILD_VER"])
+          pub_date = escape(os.environ["PUB_DATE"])
+          tag_name = escape(os.environ["TAG_NAME"], {'"': "&quot;"})
+          dmg_name = escape(os.environ["DMG_NAME"], {'"': "&quot;"})
+          dmg_len = escape(os.environ["DMG_LEN"], {'"': "&quot;"})
+          ed_sig = escape(os.environ["ED_SIG"], {'"': "&quot;"})
+          channel_line = "      <sparkle:channel>prerelease</sparkle:channel>\n" if "-" in os.environ["TAG_NAME"] else ""
+
+          xml_body = (
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" '
+              'xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
+              '  <channel>\n'
+              '    <title>MacOver Updates</title>\n'
+              '    <item>\n'
+              f'      <title>MacOver {short_ver}</title>\n'
+              f'      <pubDate>{pub_date}</pubDate>\n'
+              f'      <sparkle:version>{build_ver}</sparkle:version>\n'
+              f'      <sparkle:shortVersionString>{short_ver}</sparkle:shortVersionString>\n'
+              '      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>\n'
+              f'      <sparkle:fullReleaseNotesLink>https://github.com/MakeDieOrz/MacOver/releases/tag/{tag_name}</sparkle:fullReleaseNotesLink>\n'
+              f'      <enclosure url="https://github.com/MakeDieOrz/MacOver/releases/download/{tag_name}/{dmg_name}" '
+              f'length="{dmg_len}" type="application/octet-stream" sparkle:edSignature="{ed_sig}" />\n'
+              f'{channel_line}'
+              '    </item>\n'
+              '  </channel>\n'
+              '</rss>\n'
+          )
+          ET.fromstring(xml_body)
+          with open("./output/appcast.xml", "w", encoding="utf-8") as fh:
+              fh.write(xml_body)
+          PY
 
       - name: Upload Artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: MacOver_${{ env.TAG_NAME }}.dmg
           path: |
             output/MacOver_${{ env.TAG_NAME }}.dmg
             output/MacOver_${{ env.TAG_NAME }}.dmg.sha256
+            output/MacOver_${{ env.TAG_NAME }}.dSYMs.zip
             output/appcast*.xml
 
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: MacOver_${{ needs.build.outputs.tag_name }}.dmg
+          path: output
+
       - name: Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         with:
           draft: true
-          prerelease: ${{ contains(env.TAG_NAME, '-') }}
+          prerelease: ${{ contains(needs.build.outputs.tag_name, '-') }}
           files: |
-            output/MacOver_${{ env.TAG_NAME }}.dmg
-            output/MacOver_${{ env.TAG_NAME }}.dmg.sha256
+            output/MacOver_${{ needs.build.outputs.tag_name }}.dmg
+            output/MacOver_${{ needs.build.outputs.tag_name }}.dmg.sha256
+            output/MacOver_${{ needs.build.outputs.tag_name }}.dSYMs.zip
             output/appcast*.xml

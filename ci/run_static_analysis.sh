@@ -73,6 +73,8 @@ if [[ "${CHECK_FORMAT}" -eq 1 ]]; then
     "${REPO_ROOT}/PlayTools/PlayTools/Subsystems/PTMetalLibRewriter.c"
     "${REPO_ROOT}/PlayTools/PlayTools/Subsystems/PTTelemetryShm.h"
     "${REPO_ROOT}/PlayTools/PlayTools/Subsystems/PTTelemetryShm.c"
+    "${REPO_ROOT}/PlayTools/PlayTools/Subsystems/PTSyntheticInputShm.h"
+    "${REPO_ROOT}/PlayTools/PlayTools/Subsystems/PTSyntheticInputShm.c"
     "${REPO_ROOT}/Packages/PlayCoverModules/Sources/CPlayCoverNetRules/include/PTNetRuleCore.h"
     "${REPO_ROOT}/Packages/PlayCoverModules/Sources/CPlayCoverNetRules/PTNetRuleCore.c"
     "${REPO_ROOT}/Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/include/CPlayCoverLumineShm.h"

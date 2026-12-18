@@ -22,62 +22,66 @@ platform :mac do
   lane :custom_lane do
     # add actions here: https://docs.fastlane.tools/actions
   end
-end
 
-
-lane :release do
-  setup_ci if ENV['CI']
-  match(type: "developer_id", readonly: true)
-  build_mac_app(
-    workspace: "PlayCover.xcworkspace",
-    configuration: "Release",
-    scheme: "PlayCover",
-    output_directory: "output",
-    output_name: "MacOver",
-    export_method: "developer-id",
-    destination: "generic/platform=macOS",
-    skip_package_pkg: true,
-    xcargs: "FASTLANE=1",
+  lane :release do
+    setup_ci if ENV['CI']
+    match(type: "developer_id", readonly: true)
+    build_mac_app(
+      workspace: "PlayCover.xcworkspace",
+      configuration: "Release",
+      scheme: "PlayCover",
+      output_directory: "output",
+      output_name: "MacOver",
+      export_method: "developer-id",
+      destination: "generic/platform=macOS",
+      skip_package_pkg: true,
+      xcargs: "FASTLANE=1",
     )
-end
+  end
 
-lane :nightly do
-  setup_ci if ENV['CI']
-  match(type: "developer_id", readonly: true)
-  build_mac_app(
-    workspace: "PlayCover.xcworkspace",
-    configuration: "Nightly",
-    scheme: "PlayCover",
-    output_directory: "output",
-    output_name: "MacOver",
-    export_method: "developer-id",
-    destination: "generic/platform=macOS",
-    skip_package_pkg: true,
-    xcargs: "FASTLANE=1",
+  lane :nightly do
+    setup_ci if ENV['CI']
+    match(type: "developer_id", readonly: true)
+    build_mac_app(
+      workspace: "PlayCover.xcworkspace",
+      configuration: "Nightly",
+      scheme: "PlayCover",
+      output_directory: "output",
+      output_name: "MacOver",
+      export_method: "developer-id",
+      destination: "generic/platform=macOS",
+      skip_package_pkg: true,
+      xcargs: "FASTLANE=1",
     )
-end
+  end
 
-lane :notarize_app do
-  notarize(
-    package: "output/MacOver.app",
-    api_key_path: "apikey.json",
-    bundle_id: bundle_id,
-  )
-end
+  lane :notarize_app do
+    notarize(
+      use_notarytool: true,
+      package: "output/MacOver.app",
+      api_key_path: "apikey.json",
+      bundle_id: bundle_id,
+    )
+  end
 
-lane :notarize_dmg do |options|
-  notarize(
-    use_notarytool: true,
-    package: options[:package],
-    api_key_path: "apikey.json",
-    bundle_id: bundle_id,
-    print_log: true,
-    # verbose: true,
-  )
-end
+  lane :notarize_dmg do |options|
+    notarize(
+      use_notarytool: true,
+      package: options[:package],
+      api_key_path: "apikey.json",
+      bundle_id: bundle_id,
+      print_log: true,
+    )
+  end
 
-lane :rename_dmg do
-  sh(
-    "cd .. && find output -name '*.dmg' -exec mv {} output/MacOver.dmg \\;",
-  )
+  lane :rename_dmg do
+    dmgs = Dir.glob("../output/*.dmg").reject { |p| File.basename(p) == "MacOver.dmg" }.sort
+    if dmgs.empty?
+      UI.user_error!("No source .dmg found in output/ to rename") unless File.exist?("../output/MacOver.dmg")
+    elsif dmgs.length > 1
+      UI.user_error!("Multiple .dmg files found in output/: #{dmgs.join(', ')}")
+    else
+      File.rename(dmgs.first, "../output/MacOver.dmg")
+    end
+  end
 end

@@ -18,18 +18,18 @@ Pod::Spec.new do |s|
   #   * Finally, don't worry about the indent, CocoaPods strips it!
   
     s.description      = <<-DESC
-  TODO: Add long description of the pod here.
+  MacOver runtime compatibility framework (PlayTools) enabling iOS/iPadOS applications on Apple Silicon Macs with viewport, input, and system integration.
                          DESC
   
-    s.homepage         = 'https://playcover.github.io/'
+    s.homepage         = 'https://github.com/MakeDieOrz/MacOver'
     # s.screenshots     = 'www.example.com/screenshots_1', 'www.example.com/screenshots_2'
     s.license          = { :type => 'AGPLv3', :file => 'LICENSE' }
-    s.author           = { 'lucas lee' => 'lixin9311@gmail.com' }
-    s.source           = { :git => 'https://github.com/PlayCover/PlayTools.git', :tag => s.version.to_s }
+    s.author           = { 'MacOver Maintainers' => 'maintainers@makedie.app' }
+    s.source           = { :git => 'https://github.com/MakeDieOrz/MacOver.git', :tag => "v#{s.version}" }
     # s.social_media_url = 'https://twitter.com/<TWITTER_USERNAME>'
   
-    s.platforms = { :ios => "26.0" }
-    s.source_files = 'PlayTools/**/*'
+    s.platforms = { :osx => '26.0', :ios => '26.0' }
+    s.source_files = 'PlayTools/**/*.{h,m,c,swift}'
   
     # s.resource_bundles = {
     #   'GoChannel' => ['GoChannel/Assets/*.png']

@@ -171,7 +171,7 @@ else
       esac
 
       case "${file}" in
-        Tests/UnitTests/*|ci/run_unit_tests_c.sh|ci/_xcode_env.sh|ci/fast_check.sh|PlayTools/PlayTools/PTCallerAddressMath.*|PlayTools/PlayTools/Subsystems/PTDebugTrace.*|PlayTools/PlayTools/Subsystems/PTRegistration.*|PlayTools/PlayTools/Subsystems/PTInterposeRegistry.*|PlayTools/PlayTools/Subsystems/PTCodeSignParser.*|PlayTools/PlayTools/Subsystems/PTArm64StubMath.*|PlayTools/PlayTools/Subsystems/PTDetectionRules.*|PlayTools/PlayTools/Subsystems/PTSFSymbols13Allowlist.h|PlayTools/PlayTools/Subsystems/PTMetalLibRewriter.*|PlayTools/PlayTools/Subsystems/PTSyntheticInputShm.*|Packages/PlayCoverModules/Sources/CPlayCoverNetRules/*|Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/*)
+        Tests/UnitTests/*|ci/run_unit_tests_c.sh|ci/_xcode_env.sh|ci/fast_check.sh|PlayTools/PlayTools/PTCallerAddressMath.*|PlayTools/PlayTools/Subsystems/PTDebugTrace.*|PlayTools/PlayTools/Subsystems/PTRegistration.*|PlayTools/PlayTools/Subsystems/PTInterposeRegistry.*|PlayTools/PlayTools/Subsystems/PTCodeSignParser.*|PlayTools/PlayTools/Subsystems/PTArm64StubMath.*|PlayTools/PlayTools/Subsystems/PTDetectionRules.*|PlayTools/PlayTools/Subsystems/PTSFSymbols13Allowlist.h|PlayTools/PlayTools/Subsystems/PTSFSymbolsPost18_3Denylist.h|PlayTools/PlayTools/Subsystems/PTMetalLibRewriter.*|PlayTools/PlayTools/Subsystems/PTSyntheticInputShm.*|Packages/PlayCoverModules/Sources/CPlayCoverNetRules/*|Packages/PlayCoverModules/Sources/CPlayCoverLumineShm/*)
           RUN_C_TESTS=1
           ;;
       esac
@@ -271,7 +271,8 @@ else
         PlayTools/*)
           RUN_HARNESS_FLAG=1
           case "${file}" in
-            *PTSafeMode*|*UserPluginLoader*|*PlayLoader*) add_scenarios "1-3" ;;
+            *PTSafeMode*|*UserPluginLoader*) add_scenarios "1-3" ;;
+            *PlayLoader*) add_scenarios "1-3,7-12,16,17" ;;
             *PTDebugTrace*) add_scenarios "4" ;;
             *PlaySettings*|*PlayScreen*|*PTGraphicsVirtualizer*) add_scenarios "5,6,12,15,20" ;;
             *PTFSVirtualizer*|*PTFS*) add_scenarios "7,8,10,11,12,20" ;;
@@ -402,7 +403,16 @@ run_xcode_tests_job() {
     -destination 'platform=macOS,arch=arm64' \
     -derivedDataPath "${TESTS_DD}" \
     -clonedSourcePackagesDirPath "${local_spm}" \
-    "${MACOVER_XCODE_FULL_CACHE_ARGS[@]}" \
+    "${MACOVER_XCODE_BASE_CACHE_ARGS[@]}" \
+    COMPILATION_CACHE_ENABLE_CACHING=NO \
+    CLANG_ENABLE_COMPILE_CACHE=NO \
+    SWIFT_ENABLE_COMPILE_CACHE=NO \
+    CLANG_ENABLE_PREFIX_MAPPING=NO \
+    SWIFT_ENABLE_PREFIX_MAPPING=NO \
+    COMPILER_INDEX_STORE_ENABLE=NO \
+    CODE_SIGN_IDENTITY=- \
+    CODE_SIGNING_REQUIRED=NO \
+    CODE_SIGNING_ALLOWED=NO \
     test
 }
 
